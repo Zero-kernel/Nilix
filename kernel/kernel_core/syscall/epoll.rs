@@ -693,7 +693,8 @@ pub(super) fn sys_epoll_create1_fast_on_cpu(
     files_ptr: usize,
     cap_ptr: usize,
     rlim_nofile_cur: u32,
-    euid_egid: u64,
+    audit_host_euid_egid: u64,
+    audit_user_ns_id: u64,
     cgroup_id: u64,
 ) -> Option<SyscallResult> {
     if (flags & !EPOLL_CLOEXEC) != 0 {
@@ -722,7 +723,8 @@ pub(super) fn sys_epoll_create1_fast_on_cpu(
         files_ptr,
         cap_ptr,
         rlim_nofile_cur,
-        euid_egid,
+        audit_host_euid_egid,
+        audit_user_ns_id,
         cloexec,
         cap_entry,
         |cap_id| descriptor.finalize(EpollFile::new_with_cached(cap_id, ep_id, Some(ep))),
@@ -1290,7 +1292,7 @@ fn epoll_pwait_common(
             let mut p = proc_arc.lock();
             let old = p.blocked;
             p.blocked = mask;
-            crate::process::bump_syscall_slow_event_seq();
+            p.bump_task_slow_event_seq();
             let released = p.recalc_shared_signals_mask(true);
             let retarget = (released != 0).then(|| (Arc::clone(&p.thread_group), released));
             (old, retarget)
@@ -1310,11 +1312,11 @@ fn epoll_pwait_common(
                 && crate::signal::has_deliverable_signal_locked(&p)
             {
                 p.poll_restore_blocked = Some(old);
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 None
             } else {
                 p.blocked = old;
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 if p.thread_group.members() > 1 {
                     let released = p.recalc_shared_signals_mask(false);
                     (released != 0).then(|| (Arc::clone(&p.thread_group), released))

@@ -1,4 +1,4 @@
-.PHONY: all build build-shell run run-shell run-shell-gui run-blk run-blk-serial run-smp run-smp-debug ensure-ext3-image clean lint-release lint-smap lint-fetch-add lint-repr-c-copy lint-fallible lint-fallible-selftest abi-check lint test test-hosted-subcrates test-ext3 test-ring3-mm test-strict test-strict-smp4 boot-check boot-rollback-gate kernel-rolling-gate distro-validate declarative-blocks-gate musl-check test-smp test-smp-4core test-smp-extended test-smp-32core stress-test-selftest stress-test stress-test-extended build-stress-runner build-stress run-stress build-conformance-runner build-conformance conformance-libc-test conformance-ltp build-busybox-init build-busybox build-dynamic-busybox busybox-gate dynamic-gate tcc-gate gcc-gate nginx-gate userspace-rootfs-gate userspace-selfhost-tcc-gate userspace-selfhost-gcc-gate userspace-selfhost-rust-gate perf-baseline test-perf test-megatest test-security-mitigations test-melting test-comprehensive test-quick fmt fmt-check clippy hooks afl-seeds afl-fuzz afl-fuzz-parallel afl-triage build-fuzz-runner run-fuzz-runner build-kcov-runner build-kcov run-kcov test-kcov build-syz-fuzzer build-syz-executor run-syz-fuzz test-syz
+.PHONY: all build build-shell run run-shell run-shell-gui run-blk run-blk-serial run-smp run-smp-debug ensure-ext3-image clean lint-release lint-smap lint-klog-internals lint-fetch-add lint-repr-c-copy lint-fallible lint-fallible-selftest lint-quota-maps lint-quota-maps-selftest abi-check lint test test-hosted-subcrates test-ext3 test-ring3-mm test-strict test-strict-smp4 boot-check boot-rollback-gate kernel-rolling-gate distro-validate declarative-blocks-gate musl-check test-smp test-smp-4core test-smp-extended test-smp-32core stress-test-selftest stress-test stress-test-extended build-stress-runner build-stress run-stress build-conformance-runner build-conformance conformance-libc-test conformance-ltp build-busybox-init build-busybox build-dynamic-busybox busybox-gate dynamic-gate tcc-gate gcc-gate nginx-gate userspace-rootfs-gate userspace-selfhost-tcc-gate userspace-selfhost-gcc-gate userspace-selfhost-rust-gate perf-baseline test-perf test-megatest test-security-mitigations test-melting test-comprehensive test-quick fmt fmt-check clippy hooks afl-seeds afl-fuzz afl-fuzz-parallel afl-triage build-fuzz-runner run-fuzz-runner build-kcov-runner build-kcov run-kcov test-kcov build-syz-fuzzer build-syz-executor run-syz-fuzz test-syz
 
 OVMF_PATH = $(shell \
 	if [ -f /usr/share/qemu/OVMF.fd ]; then \
@@ -1197,8 +1197,63 @@ abi-check:
 	python3 scripts/tools/abi_layout_oracle.py --self-test
 	python3 scripts/tools/abi_layout_oracle.py --check --work-dir target/abi-oracle
 
+# S7 (#685): Reject new bespoke per-UID / per-namespace quota maps and
+# duplicated host-UID resolver helpers outside `mm::resource_ledger` and
+# `kernel_core::resource_owner`.
+lint-quota-maps: lint-quota-maps-selftest
+	@echo "=== Lint: S7 shared resource ledger (no bespoke quota maps) ==="
+	@HITS=$$(bash scripts/tools/lint_quota_maps.sh kernel) ; \
+	if [ -n "$$HITS" ]; then \
+		echo "ERROR: bespoke quota map or duplicated host-UID resolver found:"; \
+		echo "$$HITS"; \
+		echo ""; \
+		echo "Use mm::resource_ledger (ResourceLedger / StaticAtomicLedger) and"; \
+		echo "kernel_core::resource_owner instead (see kernel/mm/resource_ledger.rs)."; \
+		echo "If a legitimate non-quota map, annotate within 3 lines above:"; \
+		echo "  // lint-quota-maps: allow (<reason>)"; \
+		exit 1; \
+	else \
+		echo "OK: no bespoke per-UID / per-namespace quota maps found."; \
+	fi
+
+lint-quota-maps-selftest:
+	@echo "=== Lint: S7 quota-map lint self-test (fixtures) ==="
+	@N=$$(bash scripts/tools/lint_quota_maps.sh scripts/lint_quota_maps_fixtures/violation.rs | grep -c .) ; \
+	if [ "$$N" -ne 7 ]; then \
+		echo "ERROR: violation fixture caught $$N lines, expected 7."; \
+		exit 1; \
+	fi ; \
+	P=$$(bash scripts/tools/lint_quota_maps.sh scripts/lint_quota_maps_fixtures/annotated_pass.rs | grep -c .) ; \
+	if [ "$$P" -ne 0 ]; then \
+		echo "ERROR: annotated_pass fixture produced $$P false positive(s), expected 0."; \
+		bash scripts/tools/lint_quota_maps.sh scripts/lint_quota_maps_fixtures/annotated_pass.rs; \
+		exit 1; \
+	fi ; \
+	echo "OK: lint-quota-maps self-test (7 caught / 0 false positives)."
+
+# Prevent kernel crates from bypassing klog's public API and calling
+# #[doc(hidden)] macro helpers whose signatures are internal to kernel/klog.
+lint-klog-internals:
+	@echo "=== Lint: checking for direct klog #[doc(hidden)] helper usage ==="
+	@HITS=$$(grep -rnE '(^|[^A-Za-z0-9_])(_klog_(print|print_forced|print_ratelimited|output|always_enabled)|klog::OutputMode)([^A-Za-z0-9_]|$$)' kernel/ \
+		--include='*.rs' \
+		--exclude-dir=klog \
+		| grep -vE '^[^:]+:[0-9]+:[[:space:]]*//' \
+		| grep -vE '//.*(_klog_(print|print_forced|print_ratelimited|output|always_enabled)|klog::OutputMode)' \
+		|| true) ; \
+	if [ -n "$$HITS" ]; then \
+		echo "ERROR: Direct use of klog #[doc(hidden)] internal helper outside kernel/klog/:"; \
+		echo "$$HITS"; \
+		echo ""; \
+		echo "Use klog's public macros (klog!, klog_ratelimited!, klog_force!) or public"; \
+		echo "writers (klog::ring_only_print, klog::nonblocking_print) instead."; \
+		exit 1; \
+	else \
+		echo "OK: No direct klog internal helper usage outside kernel/klog/."; \
+	fi
+
 # Unified lint target: runs all CI lint checks.
-lint: lint-release lint-smap lint-fetch-add lint-repr-c-copy lint-fallible abi-check
+lint: lint-release lint-smap lint-klog-internals lint-fetch-add lint-repr-c-copy lint-fallible lint-quota-maps abi-check
 
 # ============================================================================
 # Extended Test Suite - Stress, Performance, Security, SMP
@@ -1449,7 +1504,7 @@ help:
 	@echo "  make test         - 运行时套件门禁（Test Summary + panic/NX；exit 0/1/2）"
 	@echo "  make test-strict  - 严格运行时门禁（ZERO_OS_STRICT_TESTS=1，QUALIFIED 记为失败）"
 	@echo "  make test-strict-smp4 - 同上，4 个 vCPU（KERNEL_TEST_CPUS=4）"
-	@echo "  make test-hosted-subcrates - 主机侧内核子 crate 测试（638 tests + 3 compile checks，默认并行，精确计数门禁）"
+	@echo "  make test-hosted-subcrates - 主机侧内核子 crate 测试（动态测试清单 + 3 compile checks，默认并行，精确身份门禁）"
 	@echo ""
 	@echo "SMP多核模式:"
 	@echo "  make run-smp      - 启用SMP多核模式（默认2核）"

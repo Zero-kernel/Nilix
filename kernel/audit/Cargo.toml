@@ -27,3 +27,5 @@ default = []
 verbose = []
 # Disable audit entirely (compile out all code)
 disabled = []
+# Hosted test-only fault injection / FIPS state reset forwarding.
+test_fault_hooks = ["kernel_crypto/test_fault_hooks"]

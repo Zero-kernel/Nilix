@@ -195,7 +195,7 @@ pub(super) fn sys_prlimit64(
         let stored = validate_rlimit_change(old, nv, can_raise_max)?;
         if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
             proc.rlimits[idx] = stored;
-            crate::process::bump_syscall_slow_event_seq();
+            proc.bump_task_slow_event_seq();
         }
         old
     };
@@ -367,6 +367,9 @@ pub(super) fn sys_sched_setaffinity_self_fast_on_cpu(
     if cpusetsize < core::mem::size_of::<u64>() {
         return Some(Err(SyscallError::EINVAL));
     }
+    if crate::cgroup::has_active_cpuset_overrides() {
+        return None;
+    }
     let is_self = target_pid == 0
         || (target_pid > 0
             && (target_pid as u64 == ns_tid || (ns_tgid != 0 && target_pid as u64 == ns_tgid)));
@@ -442,6 +445,10 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
     // Global CBS admission covers all online CPUs; disallow narrowing a
     // SCHED_DEADLINE task's affinity below the online CPU set (matching Linux).
     let online_mask = crate::process::sched_online_cpu_mask();
+    let cg_cpus = crate::cgroup::effective_cpuset_cpus(proc.cgroup_id, online_mask);
+    if cg_cpus == 0 || (new_mask & cg_cpus) == 0 {
+        return Err(SyscallError::EINVAL);
+    }
     if proc.sched_policy == SCHED_DEADLINE
         && online_mask != 0
         && (new_mask & online_mask) != online_mask
@@ -455,7 +462,7 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
         // and may now have to steal it. Publish under the PCB lock, after
         // the mask is written.
         crate::process::note_publication(target_pid);
-        crate::process::bump_syscall_slow_event_seq();
+        proc.bump_task_slow_event_seq();
     }
     let is_on_cpu = proc.on_cpu.load(core::sync::atomic::Ordering::Acquire);
     drop(proc);
@@ -465,8 +472,8 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
     // idle if no local peer exists) and pushes the task to an allowed CPU.
     if target_pid == caller_pid && is_on_cpu {
         let cpu_id = current_cpu_id();
-        // new_mask is never 0 here (normalize_affinity_mask rejects it)
-        let cpu_still_allowed = cpu_id < 64 && (new_mask & (1u64 << cpu_id)) != 0;
+        let effective_mask = new_mask & cg_cpus;
+        let cpu_still_allowed = cpu_id < 64 && (effective_mask & (1u64 << cpu_id)) != 0;
         if !cpu_still_allowed {
             current_cpu().set_need_resched();
         }
@@ -498,6 +505,7 @@ pub(super) fn sys_sched_getaffinity_self_fast(
     cpusetsize: usize,
     mask: *mut u8,
     allowed_cpus: u64,
+    cgroup_id: u64,
 ) -> SyscallResult {
     use core::mem::size_of;
     if mask.is_null() {
@@ -507,11 +515,18 @@ pub(super) fn sys_sched_getaffinity_self_fast(
         return Err(SyscallError::EINVAL);
     }
     let usable = usable_cpu_mask();
-    let affinity = if allowed_cpus == 0 {
+    let mut affinity = if allowed_cpus == 0 {
         usable
     } else {
         allowed_cpus & usable
     };
+    if crate::cgroup::has_active_cpuset_overrides() {
+        let cg_cpus = crate::cgroup::effective_cpuset_cpus(cgroup_id, usable);
+        if cg_cpus != 0 {
+            let eff = affinity & cg_cpus;
+            affinity = if eff != 0 { eff } else { cg_cpus };
+        }
+    }
     crate::usercopy::copy_to_user_safe(mask, &affinity.to_ne_bytes())
         .map_err(|_| SyscallError::EFAULT)?;
     Ok(size_of::<u64>())
@@ -548,10 +563,13 @@ pub(super) fn sys_sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u8) 
 
     // Resolve target PID through namespace translation.
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let mut affinity = if pid == 0 {
+    let (mut affinity, target_cgroup_id) = if pid == 0 {
         // Self query: always permitted, single lock via `with_process_ref` (zero Arc clone).
-        crate::process::with_process_ref(caller_pid, |proc_arc| proc_arc.lock().allowed_cpus)
-            .ok_or(SyscallError::ESRCH)?
+        crate::process::with_process_ref(caller_pid, |proc_arc| {
+            let proc = proc_arc.lock();
+            (proc.allowed_cpus, proc.cgroup_id)
+        })
+        .ok_or(SyscallError::ESRCH)?
     } else {
         let caller_ns = {
             let proc_arc = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
@@ -567,8 +585,8 @@ pub(super) fn sys_sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u8) 
         // Permission check (permissive - just verify process exists + namespace visibility)
         can_get_affinity(target_pid)?;
         let proc_arc = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
-        let allowed = proc_arc.lock().allowed_cpus;
-        allowed
+        let proc = proc_arc.lock();
+        (proc.allowed_cpus, proc.cgroup_id)
     };
 
     // Normalize the mask to the system's usable CPUs
@@ -581,6 +599,13 @@ pub(super) fn sys_sched_getaffinity(pid: i32, cpusetsize: usize, mask: *mut u8) 
     } else {
         // Normalize: mask off every currently offline CPU ID.
         affinity &= usable;
+    }
+    if crate::cgroup::has_active_cpuset_overrides() {
+        let cg_cpus = crate::cgroup::effective_cpuset_cpus(target_cgroup_id, usable);
+        if cg_cpus != 0 {
+            let eff = affinity & cg_cpus;
+            affinity = if eff != 0 { eff } else { cg_cpus };
+        }
     }
 
     // Copy mask to userspace
@@ -1836,7 +1861,7 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
                     p.base_dynamic_priority = sched_prio;
                     p.recompute_effective_priority();
                     p.refresh_eevdf_weight();
-                    crate::process::bump_syscall_slow_event_seq();
+                    p.bump_task_slow_event_seq();
                     changed = true;
                 }
                 Ok(changed)
@@ -2299,10 +2324,12 @@ pub(super) fn sys_sched_setparam(pid: i32, param: *const i32) -> SyscallResult {
         if changed && sched_policy_is_rt(t.sched_policy) {
             t.eevdf.rt_enqueue_seq = 0;
         }
+        if changed {
+            t.bump_task_slow_event_seq();
+        }
         changed
     };
     if changed {
-        crate::process::bump_syscall_slow_event_seq();
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
     Ok(0)
@@ -2382,10 +2409,12 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
                 t.eevdf.needs_vruntime_place = true;
             }
         }
+        if changed {
+            t.bump_task_slow_event_seq();
+        }
         changed
     };
     if changed {
-        crate::process::bump_syscall_slow_event_seq();
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
     Ok(0)
@@ -2727,7 +2756,7 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
     match nice_changed {
         Ok((nice_delta, sched_delta)) => {
             if nice_delta || sched_delta {
-                crate::process::bump_syscall_slow_event_seq();
+                crate::process::bump_current_task_slow_event_seq();
             }
             if sched_delta {
                 crate::scheduler_hook::notify_sched_param_changed(pid);
@@ -3006,11 +3035,12 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
                 t.eevdf.needs_vruntime_place = true;
             }
         }
-        (old_nice != new_nice, policy_or_prio_changed)
+        let nice_changed = (old_nice != new_nice, policy_or_prio_changed);
+        if nice_changed.0 || nice_changed.1 {
+            t.bump_task_slow_event_seq();
+        }
+        nice_changed
     };
-    if nice_changed.0 || nice_changed.1 {
-        crate::process::bump_syscall_slow_event_seq();
-    }
     if nice_changed.1 {
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
@@ -3342,9 +3372,9 @@ pub(super) static AUDIT_EXPORT_LIMITER: spin::Mutex<AuditExportTokenBucket> =
 /// # ABI
 ///
 /// The buffer is filled with:
-/// - [`audit::AuditExportHeader`] (96 bytes): magic `"ZAUD"`, version 3, record_count, next cursor,
+/// - [`audit::AuditExportHeader`] (96 bytes): magic `"ZAUD"`, version 4, record_count, next cursor,
 ///   tail_hash, dropped_since_cursor, ring_usage, backpressure_high_water_bps, batch_first_prev_hash
-/// - [`audit::AuditExportRecord`] array (128 bytes each): fixed-size per-event records
+/// - [`audit::AuditExportRecord`] array (136 bytes each): fixed-size per-event records (includes `user_ns_id`)
 ///
 /// The header's `cursor` field is the next cursor to use (`last_id + 1`).
 ///
@@ -3355,7 +3385,9 @@ pub(super) static AUDIT_EXPORT_LIMITER: spin::Mutex<AuditExportTokenBucket> =
 ///   - EFAULT: Invalid pointer
 ///   - ENOSPC: Buffer too small for header + ≥1 record
 ///   - EINVAL: `max_events == 0`
-///   - EAGAIN: Rate limited
+///   - EAGAIN: Rate limited or concurrent audit contention
+///   - ENOMEM: Out of memory reserving capture storage
+///   - ENOSYS: Audit subsystem not initialized
 pub(super) fn sys_audit_export(
     buf: *mut u8,
     buf_len: usize,
@@ -3425,6 +3457,10 @@ pub(super) fn sys_audit_export(
         Err(audit::AuditError::Uninitialized) => {
             AUDIT_EXPORT_LIMITER.lock().refund(reserved);
             return Err(SyscallError::ENOSYS);
+        }
+        Err(audit::AuditError::OutOfMemory | audit::AuditError::NoMemory) => {
+            AUDIT_EXPORT_LIMITER.lock().refund(reserved);
+            return Err(SyscallError::ENOMEM);
         }
         Err(_) => {
             AUDIT_EXPORT_LIMITER.lock().refund(reserved);
@@ -3620,6 +3656,7 @@ pub(super) fn sys_kpatch_enable_all() -> Result<usize, SyscallError> {
         match result {
             -1 => Err(SyscallError::EPERM),
             -2 => Err(SyscallError::ENOENT),
+            -12 => Err(SyscallError::ENOMEM),
             -13 => Err(SyscallError::EACCES),
             -16 => Err(SyscallError::EBUSY),
             -22 => Err(SyscallError::EINVAL),
@@ -3654,6 +3691,7 @@ pub(super) fn sys_kpatch_disable_all() -> Result<usize, SyscallError> {
         match result {
             -1 => Err(SyscallError::EPERM),
             -2 => Err(SyscallError::ENOENT),
+            -12 => Err(SyscallError::ENOMEM),
             -16 => Err(SyscallError::EBUSY),
             -22 => Err(SyscallError::EINVAL),
             -38 => Err(SyscallError::ENOSYS),

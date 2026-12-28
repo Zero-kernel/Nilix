@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use block::{BlockDevice, BlockError};
 use kernel_core::process::FileDescriptor;
-use mm::{AdmittedMap, AdmittedVec, HeapClass};
+use mm::{arc_charge_bytes, try_reserve_heap, AdmittedMap, AdmittedVec, HeapCharge, HeapClass};
 use spin::Mutex;
 
 use crate::ext2::BlockMountLease;
@@ -82,7 +82,7 @@ fn map_block_error(err: BlockError) -> FsError {
         BlockError::Invalid | BlockError::TooLarge => FsError::Invalid,
         BlockError::NotSupported => FsError::NotSupported,
         BlockError::PermissionDenied => FsError::PermDenied,
-        BlockError::Busy => FsError::Busy,
+        BlockError::Busy | BlockError::Suspended => FsError::Busy,
         BlockError::NotFound => FsError::NotFound,
         BlockError::Io | BlockError::Offline | BlockError::MediaError => FsError::Io,
     }
@@ -478,8 +478,133 @@ fn inflate_huffman_block(
     }
 }
 
+fn measure_huffman_block_len(
+    br: &mut BitReader<'_>,
+    lit_table: &HuffmanTable<DEFLATE_MAX_LITLEN>,
+    dist_table: &HuffmanTable<DEFLATE_MAX_DIST>,
+    out_len: &mut usize,
+    max_out: usize,
+) -> Result<(), FsError> {
+    loop {
+        let sym = lit_table.decode(br)?;
+        if sym < 256 {
+            if *out_len >= max_out {
+                return Err(FsError::Invalid);
+            }
+            *out_len += 1;
+        } else if sym == 256 {
+            return Ok(());
+        } else {
+            let len_idx = (sym as usize).checked_sub(257).ok_or(FsError::Invalid)?;
+            if len_idx >= LEN_BASE.len() {
+                return Err(FsError::Invalid);
+            }
+            let match_len =
+                usize::from(LEN_BASE[len_idx]) + (br.read_bits(LEN_EXTRA[len_idx])? as usize);
+            let dist_sym = dist_table.decode(br)? as usize;
+            if dist_sym >= DIST_BASE.len() {
+                return Err(FsError::Invalid);
+            }
+            let dist =
+                usize::from(DIST_BASE[dist_sym]) + (br.read_bits(DIST_EXTRA[dist_sym])? as usize);
+            if dist == 0 || dist > *out_len {
+                return Err(FsError::Invalid);
+            }
+            let new_len = out_len.checked_add(match_len).ok_or(FsError::Invalid)?;
+            if new_len > max_out {
+                return Err(FsError::Invalid);
+            }
+            *out_len = new_len;
+        }
+    }
+}
+
+/// Zero-allocation pass over an RFC 1950 ZLIB stream that determines its exact
+/// decompressed length (bounded by `max_out`) so callers under tight `HeapClass::Vfs`
+/// ceilings can reserve the exact output size once without `AdmittedVec` growth
+/// double-charging.
+fn zlib_measure_decompressed_len(src: &[u8], max_out: usize) -> Result<usize, FsError> {
+    if src.len() < 6 {
+        return Err(FsError::Invalid);
+    }
+    let cmf = src[0];
+    let flg = src[1];
+    if (cmf & 0x0f) != 8
+        || (cmf >> 4) > 7
+        || ((u16::from(cmf) * 256 + u16::from(flg)) % 31) != 0
+        || (flg & 0x20) != 0
+    {
+        return Err(FsError::Invalid);
+    }
+
+    let mut br = BitReader::new(&src[2..]);
+    let mut out_len = 0usize;
+    loop {
+        let bfinal = br.read_bits(1)?;
+        let btype = br.read_bits(2)?;
+        match btype {
+            0 => {
+                br.align_byte();
+                let len = br.read_aligned_u16_le()? as usize;
+                let nlen = br.read_aligned_u16_le()?;
+                if (len as u16) != !nlen {
+                    return Err(FsError::Invalid);
+                }
+                let new_len = out_len.checked_add(len).ok_or(FsError::Invalid)?;
+                if new_len > max_out {
+                    return Err(FsError::Invalid);
+                }
+                for _ in 0..len {
+                    let _ = br.read_aligned_u8()?;
+                }
+                out_len = new_len;
+            }
+            1 => {
+                let (lit_tbl, dist_tbl) = build_fixed_tables()?;
+                measure_huffman_block_len(&mut br, &lit_tbl, &dist_tbl, &mut out_len, max_out)?;
+            }
+            2 => {
+                let (lit_tbl, dist_tbl) = build_dynamic_tables(&mut br)?;
+                measure_huffman_block_len(&mut br, &lit_tbl, &dist_tbl, &mut out_len, max_out)?;
+            }
+            _ => return Err(FsError::Invalid),
+        }
+        if bfinal != 0 {
+            break;
+        }
+    }
+    br.align_byte();
+    let _ = br.read_aligned_u32_be()?;
+    Ok(out_len)
+}
+
 /// Decompress an RFC 1950 ZLIB stream into a heap-admitted buffer bounded by `max_out`.
+///
+/// Always measures the exact decoded length in zero allocations before reserving
+/// so a small valid stream with a large `max_out` upper bound neither over-pins
+/// the VFS heap budget nor triggers unnecessary cache eviction.
 pub(crate) fn zlib_decompress(src: &[u8], max_out: usize) -> Result<AdmittedVec<u8>, FsError> {
+    let exact_len = zlib_measure_decompressed_len(src, max_out)?;
+    zlib_decompress_exact(src, max_out, exact_len)
+}
+
+fn zlib_decompress_exact(
+    src: &[u8],
+    max_out: usize,
+    reserve_len: usize,
+) -> Result<AdmittedVec<u8>, FsError> {
+    let mut out: AdmittedVec<u8> = AdmittedVec::new(HeapClass::Vfs);
+    out.try_reserve_exact(reserve_len.min(max_out))
+        .map_err(|_| FsError::NoMem)?;
+    zlib_decompress_into(src, max_out, &mut out)?;
+    Ok(out)
+}
+
+fn zlib_decompress_into(
+    src: &[u8],
+    max_out: usize,
+    out: &mut AdmittedVec<u8>,
+) -> Result<(), FsError> {
     if src.len() < 6 {
         return Err(FsError::Invalid);
     }
@@ -495,9 +620,6 @@ pub(crate) fn zlib_decompress(src: &[u8], max_out: usize) -> Result<AdmittedVec<
     }
 
     let mut br = BitReader::new(&src[2..]);
-    let mut out: AdmittedVec<u8> = AdmittedVec::new(HeapClass::Vfs);
-    let init_cap = max_out.min(4096);
-    out.try_reserve(init_cap).map_err(|_| FsError::NoMem)?;
 
     loop {
         let bfinal = br.read_bits(1)?;
@@ -522,11 +644,11 @@ pub(crate) fn zlib_decompress(src: &[u8], max_out: usize) -> Result<AdmittedVec<
             }
             1 => {
                 let (lit_tbl, dist_tbl) = build_fixed_tables()?;
-                inflate_huffman_block(&mut br, &lit_tbl, &dist_tbl, &mut out, max_out)?;
+                inflate_huffman_block(&mut br, &lit_tbl, &dist_tbl, out, max_out)?;
             }
             2 => {
                 let (lit_tbl, dist_tbl) = build_dynamic_tables(&mut br)?;
-                inflate_huffman_block(&mut br, &lit_tbl, &dist_tbl, &mut out, max_out)?;
+                inflate_huffman_block(&mut br, &lit_tbl, &dist_tbl, out, max_out)?;
             }
             _ => return Err(FsError::Invalid),
         }
@@ -540,7 +662,7 @@ pub(crate) fn zlib_decompress(src: &[u8], max_out: usize) -> Result<AdmittedVec<
     if adler32(out.as_slice()) != expected_adler {
         return Err(FsError::Invalid);
     }
-    Ok(out)
+    Ok(())
 }
 
 // ============================================================================
@@ -663,13 +785,30 @@ fn read_raw_bytes(
     if sec_sz < 512 || sec_sz > 4096 || !sec_sz.is_power_of_two() {
         return Err(FsError::Invalid);
     }
+    // Full sectors go straight into the caller's buffer. Only the two
+    // possible partial sectors need scratch space.
+    let max_sectors =
+        (dev.max_sectors_per_bio().max(1) as usize).min(block::MAX_BIO_BYTES / sec_sz);
     let mut sector_buf = [0u8; 4096];
     let mut cur_off = offset;
     let mut written = 0usize;
     while written < dst.len() {
         let lba = cur_off / sector_size;
         let in_sec = (cur_off % sector_size) as usize;
-        let to_copy = (sec_sz - in_sec).min(dst.len() - written);
+        let remaining = dst.len() - written;
+        if in_sec == 0 && remaining >= sec_sz {
+            let chunk = (remaining / sec_sz).min(max_sectors) * sec_sz;
+            let n = dev
+                .read_sync(lba, &mut dst[written..written + chunk])
+                .map_err(map_block_error)?;
+            if n != chunk {
+                return Err(FsError::Io);
+            }
+            cur_off += chunk as u64;
+            written += chunk;
+            continue;
+        }
+        let to_copy = (sec_sz - in_sec).min(remaining);
         let n = dev
             .read_sync(lba, &mut sector_buf[..sec_sz])
             .map_err(map_block_error)?;
@@ -683,10 +822,53 @@ fn read_raw_bytes(
     Ok(())
 }
 
+/// Heap-admitted decoded SquashFS block whose `Arc` wrapper allocation carries
+/// its own `HeapClass::Vfs` charge alongside the `AdmittedVec<u8>` payload.
+struct CachedSquashBlock {
+    data: AdmittedVec<u8>,
+    _arc_charge: HeapCharge,
+}
+
+impl CachedSquashBlock {
+    #[inline]
+    fn as_slice(&self) -> &[u8] {
+        self.data.as_slice()
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    #[inline]
+    fn admitted_bytes(&self) -> usize {
+        let vec_bytes = mm::vec_charge_bytes::<u8>(self.data.capacity()).unwrap_or(usize::MAX);
+        let arc_bytes = arc_charge_bytes::<Self>().unwrap_or(usize::MAX);
+        vec_bytes.saturating_add(arc_bytes)
+    }
+
+    #[inline]
+    fn charge_owner_key(&self) -> usize {
+        let key = self.data.charge_owner_key();
+        if key != 0 {
+            key
+        } else {
+            self._arc_charge.owner_key()
+        }
+    }
+
+    #[inline]
+    fn charge_host_uid(&self) -> Option<u32> {
+        self.data
+            .charge_host_uid()
+            .or_else(|| self._arc_charge.try_host_uid())
+    }
+}
+
 struct MetaCacheSlot {
     disk_off: u64,
     next_disk_off: u64,
-    data: Arc<AdmittedVec<u8>>,
+    data: Arc<CachedSquashBlock>,
     stamp: u64,
 }
 
@@ -702,14 +884,311 @@ impl MetaCache {
             clock: 0,
         }
     }
+
+    fn pop_lru(&mut self) -> Option<Arc<CachedSquashBlock>> {
+        let mut victim: Option<(usize, u64)> = None;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(entry) = slot {
+                if victim.is_none_or(|(_, stamp)| entry.stamp < stamp) {
+                    victim = Some((idx, entry.stamp));
+                }
+            }
+        }
+        victim.and_then(|(idx, _)| self.slots[idx].take().map(|s| s.data))
+    }
+
+    fn pop_matching<F>(&mut self, mut predicate: F) -> Option<Arc<CachedSquashBlock>>
+    where
+        F: FnMut(&CachedSquashBlock) -> bool,
+    {
+        for slot in self.slots.iter_mut() {
+            if slot.as_ref().is_some_and(|s| predicate(&s.data)) {
+                return slot.take().map(|s| s.data);
+            }
+        }
+        None
+    }
+
+    fn pop_matching_owner(&mut self, owner_key: usize) -> Option<Arc<CachedSquashBlock>> {
+        self.pop_matching(|blk| blk.charge_owner_key() == owner_key)
+    }
+}
+
+/// Detached per-mount block caches registered in [`SQUASHFS_MOUNT_REGISTRY`].
+///
+/// Storing `Weak<SquashFsCaches>` instead of `Weak<SquashFs>` ensures heap
+/// admission reclaim callbacks never become the final owner of a `SquashFs`
+/// mount (whose `Drop` acquires registry/page-cache locks).
+struct SquashFsCaches {
+    meta_cache: Mutex<MetaCache>,
+    data_cache: Mutex<DataBlockCache>,
+    _heap_charge: HeapCharge,
 }
 
 const SQUASHFS_DATA_CACHE_SLOTS: usize = 8;
+/// Cap a single SquashFS mount's decompressed data-block cache at 1/8 of the
+/// shared `HeapClass::Vfs` runtime budget (`#466 vfs-otherfs-15`).
+const SQUASHFS_DATA_CACHE_BUDGET_DIVISOR: usize = 8;
+/// Maximum live SquashFS mounts tracked by the global shrinker registry
+/// (matches `ext2.rs`'s 64 block-mount ceiling).
+const SQUASHFS_MAX_REGISTERED_MOUNTS: usize = 64;
+
+static SQUASHFS_MOUNT_REGISTRY: Mutex<
+    [Option<Weak<SquashFsCaches>>; SQUASHFS_MAX_REGISTERED_MOUNTS],
+> = Mutex::new([const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS]);
+static SQUASHFS_RECLAIM_REG: spin::Once<()> = spin::Once::new();
+
+fn register_squashfs_mount(caches: &Arc<SquashFsCaches>) {
+    SQUASHFS_RECLAIM_REG.call_once(|| {
+        mm::heap_admission::register_scoped_cache_reclaim_callback(reclaim_squashfs_caches_scoped);
+        mm::heap_admission::register_owner_cache_drain_callback(drain_squashfs_caches_for_owner);
+    });
+    let mut reg = SQUASHFS_MOUNT_REGISTRY.lock();
+    let mut free_idx: Option<usize> = None;
+    for (idx, slot) in reg.iter_mut().enumerate() {
+        let dead = slot.as_ref().is_none_or(|w| w.strong_count() == 0);
+        if dead {
+            *slot = None;
+            if free_idx.is_none() {
+                free_idx = Some(idx);
+            }
+        }
+    }
+    if let Some(idx) = free_idx {
+        reg[idx] = Some(Arc::downgrade(caches));
+    }
+}
+
+fn unregister_squashfs_mount(caches_ptr: *const SquashFsCaches) {
+    let mut reg = SQUASHFS_MOUNT_REGISTRY.lock();
+    for slot in reg.iter_mut() {
+        let remove = slot
+            .as_ref()
+            .is_some_and(|w| w.strong_count() == 0 || core::ptr::eq(w.as_ptr(), caches_ptr));
+        if remove {
+            *slot = None;
+        }
+    }
+}
+
+/// Non-blocking scoped heap-admission reclaim callback (`try_lock()` only):
+/// - Global or `HeapClass::Vfs` class pressure reclaims all uncontended
+///   SquashFS data and metadata buffers across live mounts;
+/// - Owner-local (`OwnerLimit` / `OwnerClassLimit(Vfs)`) pressure reclaims
+///   ONLY buffers charged to `owner_key`;
+/// - UID-local (`UidLimit` / `UidClassLimit(Vfs)`) pressure reclaims ONLY
+///   buffers charged to `host_uid`;
+/// - Non-VFS class pressure (e.g. `Pipe`) leaves SquashFS caches untouched.
+fn reclaim_squashfs_caches_scoped(
+    err: mm::HeapAdmissionError,
+    class: HeapClass,
+    owner_key: usize,
+    host_uid: Option<u32>,
+) -> usize {
+    match err {
+        mm::HeapAdmissionError::GlobalLimit => reclaim_squashfs_caches_nonblocking(|_| true),
+        mm::HeapAdmissionError::ClassLimit if class == HeapClass::Vfs => {
+            reclaim_squashfs_caches_nonblocking(|_| true)
+        }
+        mm::HeapAdmissionError::OwnerLimit => {
+            if owner_key == 0 {
+                0
+            } else {
+                reclaim_squashfs_caches_nonblocking(|buf| buf.charge_owner_key() == owner_key)
+            }
+        }
+        mm::HeapAdmissionError::OwnerClassLimit if class == HeapClass::Vfs => {
+            if owner_key == 0 {
+                0
+            } else {
+                reclaim_squashfs_caches_nonblocking(|buf| buf.charge_owner_key() == owner_key)
+            }
+        }
+        mm::HeapAdmissionError::UidLimit => match host_uid {
+            Some(uid) => {
+                reclaim_squashfs_caches_nonblocking(|buf| buf.charge_host_uid() == Some(uid))
+            }
+            None => 0,
+        },
+        mm::HeapAdmissionError::UidClassLimit if class == HeapClass::Vfs => match host_uid {
+            Some(uid) => {
+                reclaim_squashfs_caches_nonblocking(|buf| buf.charge_host_uid() == Some(uid))
+            }
+            None => 0,
+        },
+        _ => 0,
+    }
+}
+
+fn reclaim_squashfs_caches_nonblocking<F>(mut predicate: F) -> usize
+where
+    F: FnMut(&CachedSquashBlock) -> bool,
+{
+    let mut mounts: [Option<Arc<SquashFsCaches>>; SQUASHFS_MAX_REGISTERED_MOUNTS] =
+        [const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS];
+    let mut mount_cnt = 0usize;
+    {
+        let Some(mut reg) = SQUASHFS_MOUNT_REGISTRY.try_lock() else {
+            return 0;
+        };
+        for slot in reg.iter_mut() {
+            if let Some(weak) = slot.as_ref() {
+                if let Some(caches) = weak.upgrade() {
+                    mounts[mount_cnt] = Some(caches);
+                    mount_cnt += 1;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    let mut evicted = 0usize;
+    for caches in mounts[..mount_cnt].iter().flatten() {
+        for _ in 0..SQUASHFS_DATA_CACHE_SLOTS {
+            let popped = match caches.data_cache.try_lock() {
+                Some(mut cache) => cache.pop_matching(&mut predicate),
+                None => break,
+            };
+            if let Some(buf) = popped {
+                drop(buf);
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+        for _ in 0..SQUASHFS_META_CACHE_SLOTS {
+            let popped = match caches.meta_cache.try_lock() {
+                Some(mut cache) => cache.pop_matching(&mut predicate),
+                None => break,
+            };
+            if let Some(buf) = popped {
+                drop(buf);
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    evicted
+}
+
+/// Per-owner heap-admission cache drain callback invoked on process reap so
+/// cached SquashFS blocks charged to an exiting `HeapOwner` release their
+/// retained charges and owner references immediately.
+fn drain_squashfs_caches_for_owner(owner_key: usize) -> usize {
+    if owner_key == 0 {
+        return 0;
+    }
+    let mut mounts: [Option<Arc<SquashFsCaches>>; SQUASHFS_MAX_REGISTERED_MOUNTS] =
+        [const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS];
+    let mut mount_cnt = 0usize;
+    {
+        let mut reg = SQUASHFS_MOUNT_REGISTRY.lock();
+        for slot in reg.iter_mut() {
+            if let Some(weak) = slot.as_ref() {
+                if let Some(caches) = weak.upgrade() {
+                    mounts[mount_cnt] = Some(caches);
+                    mount_cnt += 1;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    let mut evicted = 0usize;
+    for caches in mounts[..mount_cnt].iter().flatten() {
+        for _ in 0..SQUASHFS_DATA_CACHE_SLOTS {
+            let popped = caches.data_cache.lock().pop_matching_owner(owner_key);
+            if let Some(buf) = popped {
+                drop(buf);
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+        for _ in 0..SQUASHFS_META_CACHE_SLOTS {
+            let popped = caches.meta_cache.lock().pop_matching_owner(owner_key);
+            if let Some(buf) = popped {
+                drop(buf);
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    evicted
+}
+
+/// Evict up to `max_slots` LRU decompressed data-cache blocks across all live
+/// SquashFS mounts, dropping freed `AdmittedVec` buffers strictly outside
+/// registry and cache locks (`#466 vfs-otherfs-15`).
+pub fn shrink_squashfs_caches(max_slots: usize) -> usize {
+    if max_slots == 0 {
+        return 0;
+    }
+    let mut mounts: [Option<Arc<SquashFsCaches>>; SQUASHFS_MAX_REGISTERED_MOUNTS] =
+        [const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS];
+    let mut mount_cnt = 0usize;
+    {
+        let mut reg = SQUASHFS_MOUNT_REGISTRY.lock();
+        for slot in reg.iter_mut() {
+            if let Some(weak) = slot.as_ref() {
+                if let Some(caches) = weak.upgrade() {
+                    mounts[mount_cnt] = Some(caches);
+                    mount_cnt += 1;
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+    }
+
+    // Cap total evictions to the snapshot slot capacity across live mounts so
+    // `shrink_squashfs_caches(usize::MAX)` (e.g. `drop_caches`) always
+    // terminates even if concurrent readers continuously refill evicted slots.
+    // Reclaim data caches first, then metadata caches when data caches are empty.
+    let target = max_slots
+        .min(mount_cnt.saturating_mul(SQUASHFS_DATA_CACHE_SLOTS + SQUASHFS_META_CACHE_SLOTS));
+    let mut evicted = 0usize;
+    while evicted < target {
+        let mut made_progress = false;
+        for mount in mounts[..mount_cnt].iter().flatten() {
+            if evicted >= target {
+                break;
+            }
+            let popped = mount.data_cache.lock().pop_lru();
+            if let Some(buf) = popped {
+                drop(buf);
+                evicted += 1;
+                made_progress = true;
+            }
+        }
+        if !made_progress {
+            for mount in mounts[..mount_cnt].iter().flatten() {
+                if evicted >= target {
+                    break;
+                }
+                let popped = mount.meta_cache.lock().pop_lru();
+                if let Some(buf) = popped {
+                    drop(buf);
+                    evicted += 1;
+                    made_progress = true;
+                }
+            }
+        }
+        if !made_progress {
+            break;
+        }
+    }
+    evicted
+}
 
 struct DataCacheSlot {
     phys_off: u64,
     size_word: u32,
-    data: Arc<AdmittedVec<u8>>,
+    data: Arc<CachedSquashBlock>,
     stamp: u64,
 }
 
@@ -725,6 +1204,51 @@ impl DataBlockCache {
             clock: 0,
         }
     }
+
+    #[inline]
+    fn max_cached_bytes() -> usize {
+        mm::heap_class_snapshot(HeapClass::Vfs).capacity_bytes / SQUASHFS_DATA_CACHE_BUDGET_DIVISOR
+    }
+
+    #[inline]
+    fn slot_admitted_bytes(data: &AdmittedVec<u8>) -> usize {
+        mm::vec_charge_bytes::<u8>(data.capacity()).unwrap_or(usize::MAX)
+    }
+
+    fn cached_bytes(&self) -> usize {
+        self.slots
+            .iter()
+            .flatten()
+            .fold(0usize, |acc, s| acc.saturating_add(s.data.admitted_bytes()))
+    }
+
+    fn pop_lru(&mut self) -> Option<Arc<CachedSquashBlock>> {
+        let mut victim: Option<(usize, u64)> = None;
+        for (idx, slot) in self.slots.iter().enumerate() {
+            if let Some(entry) = slot {
+                if victim.is_none_or(|(_, stamp)| entry.stamp < stamp) {
+                    victim = Some((idx, entry.stamp));
+                }
+            }
+        }
+        victim.and_then(|(idx, _)| self.slots[idx].take().map(|s| s.data))
+    }
+
+    fn pop_matching<F>(&mut self, mut predicate: F) -> Option<Arc<CachedSquashBlock>>
+    where
+        F: FnMut(&CachedSquashBlock) -> bool,
+    {
+        for slot in self.slots.iter_mut() {
+            if slot.as_ref().is_some_and(|s| predicate(&s.data)) {
+                return slot.take().map(|s| s.data);
+            }
+        }
+        None
+    }
+
+    fn pop_matching_owner(&mut self, owner_key: usize) -> Option<Arc<CachedSquashBlock>> {
+        self.pop_matching(|blk| blk.charge_owner_key() == owner_key)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -733,12 +1257,31 @@ struct MetaCursor {
     byte_off: usize,
 }
 
+/// Position before the next real entry, including a partially read header group.
+#[derive(Clone, Copy)]
+struct DirCursor {
+    meta: MetaCursor,
+    bytes_left: u32,
+    index: usize,
+    group_left: u32,
+    inode_block: u32,
+    ino_base: u32,
+}
+
+struct DirRecord<'a> {
+    name: &'a str,
+    ino: u64,
+    inode_ref: u64,
+    file_type: FileType,
+}
+
 #[derive(Debug, Clone, Copy)]
 enum SquashFsInodeKind {
     Dir {
         start_block: u32,
         offset: u16,
         dir_size: u32,
+        parent_inode: u32,
     },
     File {
         blocks_start: u64,
@@ -753,6 +1296,36 @@ enum SquashFsInodeKind {
         target_len: u32,
     },
     Special,
+}
+
+/// Maximum number of directory edges from root, independent of tree width.
+const SQUASHFS_MAX_DIR_DEPTH: usize = 4096;
+
+/// A live directory pins only its own immutable ancestry. No mount-wide
+/// history, references back to children, or on-disk export table required.
+struct DirParent {
+    inode_ref: u64,
+    meta: ParsedInode,
+    parent: Option<Arc<DirParent>>,
+    _charge: HeapCharge,
+}
+
+impl Drop for DirParent {
+    fn drop(&mut self) {
+        // Releasing a deep, unshared path must not recurse on the kernel stack.
+        let mut link = self.parent.take();
+        while let Some(mut node) = link.and_then(Arc::into_inner) {
+            link = node.parent.take();
+        }
+    }
+}
+
+struct SquashFsExportHandle {
+    fs_id: u64,
+    inode_ref: u64,
+    parent: Option<Arc<DirParent>>,
+    meta: ParsedInode,
+    _charge: HeapCharge,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -794,9 +1367,9 @@ pub struct SquashFs {
     sector_size: u64,
     dev_capacity: u64,
     sb: SquashFsSuper,
-    meta_cache: Mutex<MetaCache>,
-    data_cache: Mutex<DataBlockCache>,
-    dir_parents: Mutex<AdmittedMap<u64, (u64, u64)>>,
+    caches: Arc<SquashFsCaches>,
+    #[cfg(test)]
+    parsed_records: AtomicU64,
     cached_inodes: Mutex<AdmittedMap<u64, ()>>,
     self_ref: Mutex<Option<Weak<SquashFs>>>,
     root_inode: Mutex<Option<Arc<SquashFsInode>>>,
@@ -805,6 +1378,7 @@ pub struct SquashFs {
 
 impl Drop for SquashFs {
     fn drop(&mut self) {
+        unregister_squashfs_mount(Arc::as_ptr(&self.caches));
         let mut guard = self.cached_inodes.lock();
         for (&cache_id, ()) in guard.iter() {
             mm::PAGE_CACHE.retire_inode(cache_id);
@@ -818,12 +1392,13 @@ pub struct SquashFsInode {
     fs: Weak<SquashFs>,
     fs_id: u64,
     inode_ref: u64,
-    parent_ref: u64,
-    parent_ino: u64,
+    parent: Option<Arc<DirParent>>,
+    last_dir_pos: Mutex<Option<DirCursor>>,
     meta: ParsedInode,
     /// Cached `(blk_idx, phys_off, block_sizes_cursor)` avoiding O(N^2)
     /// block-list re-walks across sequential reads on large files.
     last_blk_pos: Mutex<Option<(usize, u64, MetaCursor)>>,
+    _charge: HeapCharge,
 }
 
 impl SquashFs {
@@ -853,6 +1428,16 @@ impl SquashFs {
 
         let fs_id = crate::identity::allocate_fs_id()?;
         let cache_mount_id = alloc_squashfs_cache_mount_id()?;
+        let caches_bytes = arc_charge_bytes::<SquashFsCaches>().map_err(|_| FsError::NoMem)?;
+        let caches_res =
+            try_reserve_heap(HeapClass::Vfs, caches_bytes).map_err(|_| FsError::NoMem)?;
+        let caches_charge = caches_res.commit().map_err(|_| FsError::NoMem)?;
+        let caches = Arc::try_new(SquashFsCaches {
+            meta_cache: Mutex::new(MetaCache::new()),
+            data_cache: Mutex::new(DataBlockCache::new()),
+            _heap_charge: caches_charge,
+        })
+        .map_err(|_| FsError::NoMem)?;
         let fs = Arc::try_new(Self {
             fs_id,
             cache_mount_id,
@@ -860,9 +1445,9 @@ impl SquashFs {
             sector_size,
             dev_capacity,
             sb,
-            meta_cache: Mutex::new(MetaCache::new()),
-            data_cache: Mutex::new(DataBlockCache::new()),
-            dir_parents: Mutex::new(AdmittedMap::new(HeapClass::Vfs)),
+            caches,
+            #[cfg(test)]
+            parsed_records: AtomicU64::new(0),
             cached_inodes: Mutex::new(AdmittedMap::new(HeapClass::Vfs)),
             self_ref: Mutex::new(None),
             root_inode: Mutex::new(None),
@@ -871,25 +1456,255 @@ impl SquashFs {
         .map_err(|_| FsError::NoMem)?;
 
         *fs.self_ref.lock() = Some(Arc::downgrade(&fs));
+        register_squashfs_mount(&fs.caches);
 
         // Parse and verify root inode (must be a directory).
         let root_meta = fs.parse_inode_ref(sb.root_inode_ref)?;
         if !matches!(root_meta.kind, SquashFsInodeKind::Dir { .. }) {
             return Err(FsError::Invalid);
         }
-        let root_arc = Arc::try_new(SquashFsInode {
-            fs: Arc::downgrade(&fs),
+        let root_arc = SquashFsInode::try_new_admitted(
+            Arc::downgrade(&fs),
             fs_id,
-            inode_ref: sb.root_inode_ref,
-            parent_ref: sb.root_inode_ref,
-            parent_ino: root_meta.ino,
-            meta: root_meta,
-            last_blk_pos: Mutex::new(None),
-        })
-        .map_err(|_| FsError::NoMem)?;
+            sb.root_inode_ref,
+            root_meta,
+            None,
+        )?;
         *fs.root_inode.lock() = Some(root_arc);
 
         Ok(fs)
+    }
+
+    /// Maximum evictions permitted per `NoMem` recovery pass: bounded by the
+    /// full global registry capacity so every live mount's data + metadata
+    /// slots can be reclaimed without stopping prematurely.
+    const MAX_NOMEM_EVICTIONS: usize =
+        SQUASHFS_MAX_REGISTERED_MOUNTS * (SQUASHFS_DATA_CACHE_SLOTS + SQUASHFS_META_CACHE_SLOTS);
+
+    /// Release one LRU cached block (local data -> local metadata -> cross-mount
+    /// SquashFS data/metadata cache) strictly outside cache locks to recover
+    /// `HeapClass::Vfs` headroom after a `NoMem` refusal.
+    fn evict_one_for_nomem(&self) -> bool {
+        let evicted = self.caches.data_cache.lock().pop_lru();
+        if let Some(buf) = evicted {
+            drop(buf);
+            return true;
+        }
+        let evicted = self.caches.meta_cache.lock().pop_lru();
+        if let Some(buf) = evicted {
+            drop(buf);
+            return true;
+        }
+        shrink_squashfs_caches(1) > 0
+    }
+
+    /// Effective `HeapClass::Vfs` allocation ceiling for the current caller:
+    /// respects the per-owner 3/4 class limit when an owner is active so
+    /// impossible allocations fail immediately without evicting unrelated caches.
+    #[inline]
+    fn effective_vfs_ceiling() -> usize {
+        let vfs_cap = mm::heap_class_snapshot(HeapClass::Vfs).capacity_bytes;
+        if mm::heap_admission::current_owner_key() != 0 {
+            vfs_cap / 4 * 3
+        } else {
+            vfs_cap
+        }
+    }
+
+    /// Evict one cached block matching `predicate` (local data -> local meta ->
+    /// cross-mount SquashFS caches) strictly outside cache locks.
+    fn evict_one_matching<F>(&self, mut predicate: F) -> bool
+    where
+        F: FnMut(&CachedSquashBlock) -> bool,
+    {
+        let evicted = self.caches.data_cache.lock().pop_matching(&mut predicate);
+        if let Some(buf) = evicted {
+            drop(buf);
+            return true;
+        }
+        let evicted = self.caches.meta_cache.lock().pop_matching(&mut predicate);
+        if let Some(buf) = evicted {
+            drop(buf);
+            return true;
+        }
+        let mut mounts: [Option<Arc<SquashFsCaches>>; SQUASHFS_MAX_REGISTERED_MOUNTS] =
+            [const { None }; SQUASHFS_MAX_REGISTERED_MOUNTS];
+        let mut mount_cnt = 0usize;
+        {
+            let mut reg = SQUASHFS_MOUNT_REGISTRY.lock();
+            for slot in reg.iter_mut() {
+                if let Some(weak) = slot.as_ref() {
+                    if let Some(caches) = weak.upgrade() {
+                        mounts[mount_cnt] = Some(caches);
+                        mount_cnt += 1;
+                    } else {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        for caches in mounts[..mount_cnt].iter().flatten() {
+            let popped = caches.data_cache.lock().pop_matching(&mut predicate);
+            if let Some(buf) = popped {
+                drop(buf);
+                return true;
+            }
+        }
+        for caches in mounts[..mount_cnt].iter().flatten() {
+            let popped = caches.meta_cache.lock().pop_matching(&mut predicate);
+            if let Some(buf) = popped {
+                drop(buf);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Evict strictly according to the admission refusal scope so an owner or
+    /// UID at its own quota never flushes unrelated tenants' cached blocks.
+    fn evict_one_for_alloc_error(
+        &self,
+        err: mm::AdmittedAllocError,
+        scope: mm::heap_admission::HeapRefusalScope,
+    ) -> bool {
+        match err {
+            mm::AdmittedAllocError::AllocationFailed
+            | mm::AdmittedAllocError::Admission(
+                mm::HeapAdmissionError::GlobalLimit | mm::HeapAdmissionError::ClassLimit,
+            ) => self.evict_one_for_nomem(),
+            mm::AdmittedAllocError::Admission(
+                mm::HeapAdmissionError::OwnerLimit | mm::HeapAdmissionError::OwnerClassLimit,
+            ) => {
+                scope.owner_key != 0
+                    && self.evict_one_matching(|buf| buf.charge_owner_key() == scope.owner_key)
+            }
+            mm::AdmittedAllocError::Admission(
+                mm::HeapAdmissionError::UidLimit | mm::HeapAdmissionError::UidClassLimit,
+            ) => match scope.host_uid {
+                Some(uid) => self.evict_one_matching(|buf| buf.charge_host_uid() == Some(uid)),
+                None => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn alloc_cached_block_with_reclaim(
+        &self,
+        data: AdmittedVec<u8>,
+    ) -> Result<Arc<CachedSquashBlock>, FsError> {
+        let arc_bytes = arc_charge_bytes::<CachedSquashBlock>().map_err(|_| FsError::NoMem)?;
+        let mut charge: Option<HeapCharge> = None;
+        for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
+            match mm::heap_admission::try_reserve_with_scope(HeapClass::Vfs, arc_bytes) {
+                Ok(res) => {
+                    charge = Some(res.commit().map_err(|_| FsError::NoMem)?);
+                    break;
+                }
+                Err((err, scope)) => {
+                    if attempt < Self::MAX_NOMEM_EVICTIONS
+                        && self.evict_one_for_alloc_error(mm::AdmittedAllocError::from(err), scope)
+                    {
+                        continue;
+                    }
+                    return Err(FsError::NoMem);
+                }
+            }
+        }
+        let arc_charge = charge.ok_or(FsError::NoMem)?;
+        Arc::try_new(CachedSquashBlock {
+            data,
+            _arc_charge: arc_charge,
+        })
+        .map_err(|_| FsError::NoMem)
+    }
+
+    fn alloc_vfs_zeroed_with_reclaim(&self, len: usize) -> Result<AdmittedVec<u8>, FsError> {
+        let needed = mm::vec_charge_bytes::<u8>(len).map_err(|_| FsError::NoMem)?;
+        if needed > Self::effective_vfs_ceiling() {
+            return Err(FsError::NoMem);
+        }
+        for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
+            match AdmittedVec::try_zeroed_with_scope(HeapClass::Vfs, len) {
+                Ok(v) => return Ok(v),
+                Err((err, scope)) => {
+                    if attempt < Self::MAX_NOMEM_EVICTIONS
+                        && self.evict_one_for_alloc_error(err, scope)
+                    {
+                        continue;
+                    }
+                    return Err(FsError::NoMem);
+                }
+            }
+        }
+        Err(FsError::NoMem)
+    }
+
+    fn alloc_vfs_capacity_with_reclaim(&self, cap: usize) -> Result<AdmittedVec<u8>, FsError> {
+        let needed = mm::vec_charge_bytes::<u8>(cap).map_err(|_| FsError::NoMem)?;
+        if needed > Self::effective_vfs_ceiling() {
+            return Err(FsError::NoMem);
+        }
+        for attempt in 0..=Self::MAX_NOMEM_EVICTIONS {
+            let mut v = AdmittedVec::new(HeapClass::Vfs);
+            match v.try_reserve_exact_with_scope(cap) {
+                Ok(()) => return Ok(v),
+                Err((err, scope)) => {
+                    drop(v);
+                    if attempt < Self::MAX_NOMEM_EVICTIONS
+                        && self.evict_one_for_alloc_error(err, scope)
+                    {
+                        continue;
+                    }
+                    return Err(FsError::NoMem);
+                }
+            }
+        }
+        Err(FsError::NoMem)
+    }
+
+    fn decompress_with_reclaim(
+        &self,
+        raw: &AdmittedVec<u8>,
+        max_out: usize,
+        min_out_len: Option<usize>,
+        exact_out: bool,
+    ) -> Result<AdmittedVec<u8>, FsError> {
+        let raw_bytes = DataBlockCache::slot_admitted_bytes(raw);
+        let ceiling = Self::effective_vfs_ceiling();
+        if let Some(min_out) = min_out_len {
+            let min_bytes = mm::vec_charge_bytes::<u8>(min_out).map_err(|_| FsError::NoMem)?;
+            if raw_bytes.saturating_add(min_bytes) > ceiling {
+                return Err(FsError::NoMem);
+            }
+        }
+        // For variable-length streams (fragments, metadata) or whenever `max_out`
+        // exceeds the effective ceiling, measure the exact decoded length in zero
+        // allocations before reserving so small fragments never temporarily pin a
+        // full `sb.block_size` Vfs budget against concurrent readers.
+        let reserve_len = if !exact_out
+            || !mm::vec_charge_bytes::<u8>(max_out)
+                .is_ok_and(|full_bytes| raw_bytes.saturating_add(full_bytes) <= ceiling)
+        {
+            let exact_len = zlib_measure_decompressed_len(raw.as_slice(), max_out)?;
+            if exact_out && exact_len != max_out {
+                return Err(FsError::Invalid);
+            }
+            if let Some(min_out) = min_out_len {
+                if exact_len < min_out {
+                    return Err(FsError::Invalid);
+                }
+            }
+            let exact_bytes = mm::vec_charge_bytes::<u8>(exact_len).map_err(|_| FsError::NoMem)?;
+            if raw_bytes.saturating_add(exact_bytes) > ceiling {
+                return Err(FsError::NoMem);
+            }
+            exact_len
+        } else {
+            max_out
+        };
+        let mut out = self.alloc_vfs_capacity_with_reclaim(reserve_len.min(max_out))?;
+        zlib_decompress_into(raw.as_slice(), max_out, &mut out)?;
+        Ok(out)
     }
 
     fn read_disk(&self, offset: u64, dst: &mut [u8]) -> Result<(), FsError> {
@@ -910,9 +1725,9 @@ impl SquashFs {
 
     /// Read (and cache) one SquashFS metadata block starting at absolute disk offset `disk_off`.
     /// Returns `(next_disk_off, Arc<decompressed_bytes>)` so cache hits are O(1) without copying.
-    fn load_meta_block(&self, disk_off: u64) -> Result<(u64, Arc<AdmittedVec<u8>>), FsError> {
+    fn load_meta_block(&self, disk_off: u64) -> Result<(u64, Arc<CachedSquashBlock>), FsError> {
         {
-            let mut cache = self.meta_cache.lock();
+            let mut cache = self.caches.meta_cache.lock();
             cache.clock = cache.clock.wrapping_add(1);
             let now = cache.clock;
             for slot in cache.slots.iter_mut().flatten() {
@@ -939,51 +1754,61 @@ impl SquashFs {
             return Err(FsError::Invalid);
         }
 
-        let mut raw =
-            AdmittedVec::try_zeroed(HeapClass::Vfs, disk_len).map_err(|_| FsError::NoMem)?;
+        if !uncompressed && self.sb.compression != SQUASHFS_COMP_GZIP {
+            return Err(FsError::NotSupported);
+        }
+        let mut raw = self.alloc_vfs_zeroed_with_reclaim(disk_len)?;
         self.read_disk(payload_off, raw.as_mut_slice())?;
-
         let decoded = if uncompressed {
             raw
         } else {
-            if self.sb.compression != SQUASHFS_COMP_GZIP {
-                return Err(FsError::NotSupported);
-            }
-            zlib_decompress(raw.as_slice(), SQUASHFS_METADATA_SIZE)?
+            let out = self.decompress_with_reclaim(&raw, SQUASHFS_METADATA_SIZE, None, false)?;
+            drop(raw);
+            out
         };
-        let shared = Arc::try_new(decoded).map_err(|_| FsError::NoMem)?;
+        let shared = self.alloc_cached_block_with_reclaim(decoded)?;
 
-        // Insert shared reference into the bounded LRU cache.
-        {
-            let mut cache = self.meta_cache.lock();
+        // Insert shared reference into the bounded LRU cache, dropping any
+        // replaced slot strictly outside `self.meta_cache`. Deduplicate by
+        // `disk_off` across all slots BEFORE picking an empty slot so holes
+        // created by `pop_lru()` cannot retain duplicate decoded blocks.
+        let replaced = {
+            let mut cache = self.caches.meta_cache.lock();
             cache.clock = cache.clock.wrapping_add(1);
             let now = cache.clock;
-            let mut victim = 0usize;
-            let mut oldest = u64::MAX;
-            for (i, slot) in cache.slots.iter().enumerate() {
-                match slot {
-                    None => {
-                        victim = i;
-                        break;
+            if let Some(existing) = cache
+                .slots
+                .iter_mut()
+                .flatten()
+                .find(|s| s.disk_off == disk_off)
+            {
+                existing.stamp = now;
+                None
+            } else {
+                let mut victim = 0usize;
+                let mut oldest = u64::MAX;
+                for (i, slot) in cache.slots.iter().enumerate() {
+                    match slot {
+                        None => {
+                            victim = i;
+                            break;
+                        }
+                        Some(s) if s.stamp < oldest => {
+                            oldest = s.stamp;
+                            victim = i;
+                        }
+                        _ => {}
                     }
-                    Some(s) if s.disk_off == disk_off => {
-                        victim = i;
-                        break;
-                    }
-                    Some(s) if s.stamp < oldest => {
-                        oldest = s.stamp;
-                        victim = i;
-                    }
-                    _ => {}
                 }
+                cache.slots[victim].replace(MetaCacheSlot {
+                    disk_off,
+                    next_disk_off,
+                    data: Arc::clone(&shared),
+                    stamp: now,
+                })
             }
-            cache.slots[victim] = Some(MetaCacheSlot {
-                disk_off,
-                next_disk_off,
-                data: Arc::clone(&shared),
-                stamp: now,
-            });
-        }
+        };
+        drop(replaced);
 
         Ok((next_disk_off, shared))
     }
@@ -1100,6 +1925,7 @@ impl SquashFs {
                         start_block,
                         offset,
                         dir_size,
+                        parent_inode: read_u32_le(&body, 12)?,
                     },
                 })
             }
@@ -1123,6 +1949,7 @@ impl SquashFs {
                         start_block,
                         offset,
                         dir_size,
+                        parent_inode: read_u32_le(&body, 12)?,
                     },
                 })
             }
@@ -1248,115 +2075,121 @@ impl SquashFs {
         }
     }
 
-    /// Stream directory entries from the directory table without allocating strings for
-    /// skipped entries. Invokes `on_entry(idx, name, ino, inode_ref, file_type)` for each
-    /// entry and stops early as soon as `on_entry` returns `Ok(true)`.
-    fn scan_dir_entries<F>(
-        &self,
-        start_block: u32,
-        offset: u16,
-        dir_size: u32,
-        mut on_entry: F,
-    ) -> Result<(), FsError>
-    where
-        F: FnMut(usize, &str, u64, u64, FileType) -> Result<bool, FsError>,
-    {
-        if dir_size == 0 {
-            return Ok(());
-        }
-        if usize::from(offset) >= SQUASHFS_METADATA_SIZE {
-            return Err(FsError::Invalid);
-        }
-        let disk_off = self
-            .sb
-            .directory_table_start
-            .checked_add(u64::from(start_block))
-            .ok_or(FsError::Invalid)?;
-        if disk_off >= self.sb.bytes_used {
-            return Err(FsError::Invalid);
-        }
-
-        let mut cursor = MetaCursor {
-            block_disk_off: disk_off,
-            byte_off: usize::from(offset),
+    fn dir_start(&self, kind: SquashFsInodeKind) -> Result<DirCursor, FsError> {
+        let SquashFsInodeKind::Dir {
+            start_block,
+            offset,
+            dir_size,
+            ..
+        } = kind
+        else {
+            return Err(FsError::NotDir);
         };
-        let mut consumed = 0u32;
-        let mut entry_idx = 0usize;
-        while consumed < dir_size {
-            if dir_size - consumed < 12 {
+        // Empty directories need no valid directory-table address.
+        let disk_off = if dir_size == 0 {
+            0
+        } else {
+            let off = self
+                .sb
+                .directory_table_start
+                .checked_add(u64::from(start_block))
+                .ok_or(FsError::Invalid)?;
+            if off >= self.sb.bytes_used || usize::from(offset) >= SQUASHFS_METADATA_SIZE {
                 return Err(FsError::Invalid);
             }
+            off
+        };
+        Ok(DirCursor {
+            meta: MetaCursor {
+                block_disk_off: disk_off,
+                byte_off: usize::from(offset),
+            },
+            bytes_left: dir_size,
+            index: 0,
+            group_left: 0,
+            inode_block: 0,
+            ino_base: 0,
+        })
+    }
+
+    /// Decode one record without allocating a name. Callers discard the
+    /// local cursor on errors, including a truncated final header group.
+    fn next_dir_entry<'a>(
+        &self,
+        pos: &mut DirCursor,
+        name_raw: &'a mut [u8; SQUASHFS_MAX_NAME_LEN],
+    ) -> Result<Option<DirRecord<'a>>, FsError> {
+        if pos.group_left == 0 {
+            if pos.bytes_left == 0 {
+                return Ok(None);
+            }
+            pos.bytes_left = pos.bytes_left.checked_sub(12).ok_or(FsError::Invalid)?;
             let mut hdr = [0u8; 12];
-            self.read_meta_bytes(&mut cursor, &mut hdr)?;
-            consumed += 12;
-
+            self.read_meta_bytes(&mut pos.meta, &mut hdr)?;
             let count_raw = read_u32_le(&hdr, 0)?;
-            let count = count_raw.checked_add(1).ok_or(FsError::Invalid)?;
-            if count > SQUASHFS_MAX_DIR_HDR_COUNT {
+            if count_raw >= SQUASHFS_MAX_DIR_HDR_COUNT {
                 return Err(FsError::Invalid);
             }
-            let hdr_start_block = read_u32_le(&hdr, 4)?;
-            let hdr_ino_base = read_u32_le(&hdr, 8)?;
-
-            for _ in 0..count {
-                if entry_idx >= SQUASHFS_MAX_DIR_ENTRIES {
-                    return Err(FsError::Invalid);
-                }
-                if dir_size - consumed < 8 {
-                    return Err(FsError::Invalid);
-                }
-                let mut ent = [0u8; 8];
-                self.read_meta_bytes(&mut cursor, &mut ent)?;
-                consumed += 8;
-
-                let ent_offset = read_u16_le(&ent, 0)?;
-                let ino_delta = read_i16_le(&ent, 2)?;
-                let ent_type = read_u16_le(&ent, 4)?;
-                let name_len = usize::from(read_u16_le(&ent, 6)?) + 1;
-                if name_len > SQUASHFS_MAX_NAME_LEN || (dir_size - consumed) < name_len as u32 {
-                    return Err(FsError::Invalid);
-                }
-
-                let mut name_raw = [0u8; SQUASHFS_MAX_NAME_LEN];
-                self.read_meta_bytes(&mut cursor, &mut name_raw[..name_len])?;
-                consumed += name_len as u32;
-
-                let name_str =
-                    core::str::from_utf8(&name_raw[..name_len]).map_err(|_| FsError::Invalid)?;
-                if name_str.is_empty()
-                    || name_str == "."
-                    || name_str == ".."
-                    || name_str.bytes().any(|b| b == b'/' || b == 0)
-                {
-                    return Err(FsError::Invalid);
-                }
-
-                let target_ino = i64::from(hdr_ino_base)
-                    .checked_add(i64::from(ino_delta))
-                    .ok_or(FsError::Invalid)?;
-                if target_ino <= 0 || target_ino > i64::from(self.sb.inodes) {
-                    return Err(FsError::Invalid);
-                }
-
-                let file_type = match ent_type {
-                    SQUASHFS_DIR_TYPE | SQUASHFS_LDIR_TYPE => FileType::Directory,
-                    SQUASHFS_REG_TYPE | SQUASHFS_LREG_TYPE => FileType::Regular,
-                    SQUASHFS_SYMLINK_TYPE | SQUASHFS_LSYMLINK_TYPE => FileType::Symlink,
-                    SQUASHFS_BLKDEV_TYPE | SQUASHFS_LBLKDEV_TYPE => FileType::BlockDevice,
-                    SQUASHFS_CHRDEV_TYPE | SQUASHFS_LCHRDEV_TYPE => FileType::CharDevice,
-                    SQUASHFS_FIFO_TYPE | SQUASHFS_LFIFO_TYPE => FileType::Fifo,
-                    SQUASHFS_SOCKET_TYPE | SQUASHFS_LSOCKET_TYPE => FileType::Socket,
-                    _ => return Err(FsError::Invalid),
-                };
-
-                let inode_ref = (u64::from(hdr_start_block) << 16) | u64::from(ent_offset);
-                if on_entry(entry_idx, name_str, target_ino as u64, inode_ref, file_type)? {
-                    return Ok(());
-                }
-                entry_idx += 1;
-            }
+            pos.group_left = count_raw + 1;
+            pos.inode_block = read_u32_le(&hdr, 4)?;
+            pos.ino_base = read_u32_le(&hdr, 8)?;
         }
-        Ok(())
+        if pos.index >= SQUASHFS_MAX_DIR_ENTRIES {
+            return Err(FsError::Invalid);
+        }
+        pos.bytes_left = pos.bytes_left.checked_sub(8).ok_or(FsError::Invalid)?;
+        let mut ent = [0u8; 8];
+        self.read_meta_bytes(&mut pos.meta, &mut ent)?;
+        let ent_offset = read_u16_le(&ent, 0)?;
+        let ino_delta = read_i16_le(&ent, 2)?;
+        let ent_type = read_u16_le(&ent, 4)?;
+        let name_len = usize::from(read_u16_le(&ent, 6)?) + 1;
+        if name_len > SQUASHFS_MAX_NAME_LEN || pos.bytes_left < name_len as u32 {
+            return Err(FsError::Invalid);
+        }
+
+        self.read_meta_bytes(&mut pos.meta, &mut name_raw[..name_len])?;
+        pos.bytes_left -= name_len as u32;
+
+        let name_str = core::str::from_utf8(&name_raw[..name_len]).map_err(|_| FsError::Invalid)?;
+        if name_str.is_empty()
+            || name_str == "."
+            || name_str == ".."
+            || name_str.bytes().any(|b| b == b'/' || b == 0)
+        {
+            return Err(FsError::Invalid);
+        }
+
+        let target_ino = i64::from(pos.ino_base)
+            .checked_add(i64::from(ino_delta))
+            .ok_or(FsError::Invalid)?;
+        if target_ino <= 0 || target_ino > i64::from(self.sb.inodes) {
+            return Err(FsError::Invalid);
+        }
+
+        let file_type = match ent_type {
+            SQUASHFS_DIR_TYPE | SQUASHFS_LDIR_TYPE => FileType::Directory,
+            SQUASHFS_REG_TYPE | SQUASHFS_LREG_TYPE => FileType::Regular,
+            SQUASHFS_SYMLINK_TYPE | SQUASHFS_LSYMLINK_TYPE => FileType::Symlink,
+            SQUASHFS_BLKDEV_TYPE | SQUASHFS_LBLKDEV_TYPE => FileType::BlockDevice,
+            SQUASHFS_CHRDEV_TYPE | SQUASHFS_LCHRDEV_TYPE => FileType::CharDevice,
+            SQUASHFS_FIFO_TYPE | SQUASHFS_LFIFO_TYPE => FileType::Fifo,
+            SQUASHFS_SOCKET_TYPE | SQUASHFS_LSOCKET_TYPE => FileType::Socket,
+            _ => return Err(FsError::Invalid),
+        };
+
+        let inode_ref = (u64::from(pos.inode_block) << 16) | u64::from(ent_offset);
+        pos.index += 1;
+        pos.group_left -= 1;
+        #[cfg(test)]
+        // lint-fetch-add: allow (test-only parser work counter)
+        self.parsed_records.fetch_add(1, Ordering::Relaxed);
+        Ok(Some(DirRecord {
+            name: name_str,
+            ino: target_ino as u64,
+            inode_ref,
+            file_type,
+        }))
     }
 
     /// Read (and LRU-cache) one decompressed data or fragment block from disk.
@@ -1364,14 +2197,31 @@ impl SquashFs {
         &self,
         phys_off: u64,
         size_word: u32,
-        expected_max: usize,
-    ) -> Result<Arc<AdmittedVec<u8>>, FsError> {
+        min_out_len: usize,
+        max_out_len: usize,
+        exact_out: bool,
+    ) -> Result<Arc<CachedSquashBlock>, FsError> {
+        if min_out_len > max_out_len {
+            return Err(FsError::Invalid);
+        }
+        let validate_decoded_len = |len: usize| -> Result<(), FsError> {
+            if exact_out {
+                if len != max_out_len {
+                    return Err(FsError::Invalid);
+                }
+            } else if len < min_out_len || len > max_out_len {
+                return Err(FsError::Invalid);
+            }
+            Ok(())
+        };
+
         {
-            let mut cache = self.data_cache.lock();
+            let mut cache = self.caches.data_cache.lock();
             cache.clock = cache.clock.wrapping_add(1);
             let now = cache.clock;
             for slot in cache.slots.iter_mut().flatten() {
                 if slot.phys_off == phys_off && slot.size_word == size_word {
+                    validate_decoded_len(slot.data.len())?;
                     slot.stamp = now;
                     return Ok(Arc::clone(&slot.data));
                 }
@@ -1380,63 +2230,116 @@ impl SquashFs {
 
         let uncompressed = (size_word & SQUASHFS_DATA_UNCOMPRESSED_BIT) != 0;
         let disk_len = (size_word & SQUASHFS_DATA_SIZE_MASK) as usize;
+        // Separate the on-disk compressed input bound (based on `sb.block_size`
+        // plus worst-case RFC 1950 stored-DEFLATE header/block framing overhead
+        // for up to 1 MiB blocks) from the logical decoded output bound.
         let max_disk = if uncompressed {
-            expected_max
+            max_out_len
         } else {
-            expected_max.saturating_add(64)
+            (self.sb.block_size as usize).saturating_add(128)
         };
         if disk_len == 0 || disk_len > max_disk {
             return Err(FsError::Invalid);
         }
-        let mut raw =
-            AdmittedVec::try_zeroed(HeapClass::Vfs, disk_len).map_err(|_| FsError::NoMem)?;
+        if uncompressed {
+            validate_decoded_len(disk_len)?;
+        }
+        if !uncompressed && self.sb.compression != SQUASHFS_COMP_GZIP {
+            return Err(FsError::NotSupported);
+        }
+        if !uncompressed {
+            let raw_est = mm::vec_charge_bytes::<u8>(disk_len).map_err(|_| FsError::NoMem)?;
+            let out_est = mm::vec_charge_bytes::<u8>(min_out_len).map_err(|_| FsError::NoMem)?;
+            if raw_est.saturating_add(out_est) > Self::effective_vfs_ceiling() {
+                return Err(FsError::NoMem);
+            }
+        }
+        let mut raw = self.alloc_vfs_zeroed_with_reclaim(disk_len)?;
         self.read_disk(phys_off, raw.as_mut_slice())?;
         let decoded = if uncompressed {
             raw
         } else {
-            if self.sb.compression != SQUASHFS_COMP_GZIP {
-                return Err(FsError::NotSupported);
-            }
-            zlib_decompress(raw.as_slice(), expected_max)?
+            let out =
+                self.decompress_with_reclaim(&raw, max_out_len, Some(min_out_len), exact_out)?;
+            // Release compressed input before retaining/caching output.
+            drop(raw);
+            validate_decoded_len(out.len())?;
+            out
         };
-        let shared = Arc::try_new(decoded).map_err(|_| FsError::NoMem)?;
+        let shared = self.alloc_cached_block_with_reclaim(decoded)?;
 
-        {
-            let mut cache = self.data_cache.lock();
-            cache.clock = cache.clock.wrapping_add(1);
-            let now = cache.clock;
-            let mut victim_idx = 0usize;
-            let mut oldest_stamp = u64::MAX;
-            for (idx, slot) in cache.slots.iter().enumerate() {
-                match slot {
-                    None => {
-                        victim_idx = idx;
-                        break;
+        // Only cache decompressed blocks whose exact admitted charge fits within
+        // 1/8 of the shared `HeapClass::Vfs` budget, evicting LRU slots first so
+        // cached data never starves subsequent reads or unrelated VFS allocations.
+        let entry_bytes = shared.admitted_bytes();
+        let cache_budget = DataBlockCache::max_cached_bytes();
+        if entry_bytes <= cache_budget {
+            let mut evicted: [Option<Arc<CachedSquashBlock>>; SQUASHFS_DATA_CACHE_SLOTS] =
+                [None, None, None, None, None, None, None, None];
+            let mut evicted_len = 0usize;
+            {
+                let mut cache = self.caches.data_cache.lock();
+                cache.clock = cache.clock.wrapping_add(1);
+                let now = cache.clock;
+                // Deduplicate if another reader inserted the same block concurrently.
+                if let Some(existing) = cache
+                    .slots
+                    .iter_mut()
+                    .flatten()
+                    .find(|s| s.phys_off == phys_off && s.size_word == size_word)
+                {
+                    existing.stamp = now;
+                } else {
+                    while cache.cached_bytes().saturating_add(entry_bytes) > cache_budget {
+                        let Some(old) = cache.pop_lru() else {
+                            break;
+                        };
+                        if evicted_len < evicted.len() {
+                            evicted[evicted_len] = Some(old);
+                            evicted_len += 1;
+                        }
                     }
-                    Some(existing)
-                        if existing.phys_off == phys_off && existing.size_word == size_word =>
-                    {
-                        victim_idx = idx;
-                        break;
+                    let mut victim_idx = 0usize;
+                    let mut oldest_stamp = u64::MAX;
+                    for (idx, slot) in cache.slots.iter().enumerate() {
+                        match slot {
+                            None => {
+                                victim_idx = idx;
+                                break;
+                            }
+                            Some(existing) if existing.stamp < oldest_stamp => {
+                                oldest_stamp = existing.stamp;
+                                victim_idx = idx;
+                            }
+                            Some(_) => {}
+                        }
                     }
-                    Some(existing) if existing.stamp < oldest_stamp => {
-                        oldest_stamp = existing.stamp;
-                        victim_idx = idx;
+                    if let Some(prev) = cache.slots[victim_idx].replace(DataCacheSlot {
+                        phys_off,
+                        size_word,
+                        data: Arc::clone(&shared),
+                        stamp: now,
+                    }) {
+                        if evicted_len < evicted.len() {
+                            evicted[evicted_len] = Some(prev.data);
+                            evicted_len += 1;
+                        }
                     }
-                    Some(_) => {}
                 }
             }
-            cache.slots[victim_idx] = Some(DataCacheSlot {
-                phys_off,
-                size_word,
-                data: Arc::clone(&shared),
-                stamp: now,
-            });
+            // Drop evicted buffers strictly outside `self.data_cache`.
+            for slot in &mut evicted[..evicted_len] {
+                drop(slot.take());
+            }
         }
         Ok(shared)
     }
 
-    fn read_fragment_block(&self, fragment_idx: u32) -> Result<Arc<AdmittedVec<u8>>, FsError> {
+    fn read_fragment_block(
+        &self,
+        fragment_idx: u32,
+        min_out_len: usize,
+    ) -> Result<Arc<CachedSquashBlock>, FsError> {
         if fragment_idx >= self.sb.fragments || self.sb.fragment_table_start == SQUASHFS_INVALID_BLK
         {
             return Err(FsError::Invalid);
@@ -1455,7 +2358,16 @@ impl SquashFs {
         let (_, blk) = self.load_meta_block(meta_disk_off)?;
         let start = read_u64_le(blk.as_slice(), in_blk_off)?;
         let size_word = read_u32_le(blk.as_slice(), in_blk_off + 8)?;
-        self.read_data_block(start, size_word, self.sb.block_size as usize)
+        // Drop the metadata Arc before allocating/decompressing the fragment so
+        // its Vfs reservation cannot pin headroom during tight-budget reads.
+        drop(blk);
+        self.read_data_block(
+            start,
+            size_word,
+            min_out_len,
+            self.sb.block_size as usize,
+            false,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1536,8 +2448,9 @@ impl SquashFs {
                                 // Sparse zero block.
                                 dst[total_copied..total_copied + want].fill(0);
                             } else {
-                                let blk_data =
-                                    self.read_data_block(cur_phys, size_word, blk_sz as usize)?;
+                                let blk_data = self.read_data_block(
+                                    cur_phys, size_word, blk_valid, blk_valid, true,
+                                )?;
                                 if in_blk.checked_add(want).is_none_or(|e| e > blk_data.len()) {
                                     return Err(FsError::Invalid);
                                 }
@@ -1563,15 +2476,20 @@ impl SquashFs {
             if !has_fragment {
                 return Err(FsError::Invalid);
             }
+            let tail_len =
+                usize::try_from(file_size - full_bytes_end).map_err(|_| FsError::Invalid)?;
             let tail_start = (offset + (total_copied as u64))
                 .checked_sub(full_bytes_end)
                 .ok_or(FsError::Invalid)? as usize;
             let want = max_read - total_copied;
-            let frag_data = self.read_fragment_block(fragment_idx)?;
+            let frag_min_len = (fragment_off as usize)
+                .checked_add(tail_len)
+                .ok_or(FsError::Invalid)?;
             let src_start = (fragment_off as usize)
                 .checked_add(tail_start)
                 .ok_or(FsError::Invalid)?;
             let src_end = src_start.checked_add(want).ok_or(FsError::Invalid)?;
+            let frag_data = self.read_fragment_block(fragment_idx, frag_min_len)?;
             if src_end > frag_data.len() {
                 return Err(FsError::Invalid);
             }
@@ -1610,12 +2528,76 @@ impl FileSystem for SquashFs {
                     .is_some_and(|p| p.starts_with("loop")))
     }
 
+    fn visit_backing_block_devices(&self, visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {
+        visit(&self.dev);
+    }
+
     fn root_inode(&self) -> Arc<dyn Inode> {
         self.root_inode
             .lock()
             .as_ref()
             .expect("squashfs: root inode missing")
             .clone()
+    }
+
+    fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
+        true
+    }
+
+    fn encode_file_handle(
+        &self,
+        inode: &Arc<dyn Inode>,
+    ) -> Result<Option<crate::traits::ExportHandleToken>, FsError> {
+        if inode.fs_id() != self.fs_id {
+            return Ok(None);
+        }
+        let Some(sq) = inode.as_any().downcast_ref::<SquashFsInode>() else {
+            return Ok(None);
+        };
+        let bytes = arc_charge_bytes::<SquashFsExportHandle>().map_err(|_| FsError::NoMem)?;
+        let charge = try_reserve_heap(HeapClass::Vfs, bytes)
+            .and_then(|r| r.commit())
+            .map_err(|_| FsError::NoMem)?;
+        let payload: Arc<dyn Any + Send + Sync> = Arc::try_new(SquashFsExportHandle {
+            fs_id: self.fs_id,
+            inode_ref: sq.inode_ref,
+            parent: sq.parent.clone(),
+            meta: sq.meta,
+            _charge: charge,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Ok(Some(crate::traits::ExportHandleToken {
+            inode_gen: 1,
+            payload,
+        }))
+    }
+
+    fn decode_file_handle(
+        &self,
+        ino: u64,
+        token: &(dyn Any + Send + Sync),
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        let Some(tok) = token.downcast_ref::<SquashFsExportHandle>() else {
+            return Ok(None);
+        };
+        if tok.fs_id != self.fs_id || tok.meta.ino != ino {
+            return Ok(None);
+        }
+        if tok.inode_ref == self.sb.root_inode_ref {
+            return Ok(Some(self.root_inode()));
+        }
+        if matches!(tok.meta.kind, SquashFsInodeKind::Dir { .. }) && tok.parent.is_none() {
+            return Err(FsError::Invalid);
+        }
+        let weak_self = self.self_ref.lock().clone().ok_or(FsError::Io)?;
+        let node = SquashFsInode::try_new_admitted(
+            weak_self,
+            self.fs_id,
+            tok.inode_ref,
+            tok.meta,
+            tok.parent.clone(),
+        )?;
+        Ok(Some(node as Arc<dyn Inode>))
     }
 
     fn lookup(&self, parent: &Arc<dyn Inode>, name: &str) -> Result<Arc<dyn Inode>, FsError> {
@@ -1626,15 +2608,9 @@ impl FileSystem for SquashFs {
             .as_any()
             .downcast_ref::<SquashFsInode>()
             .ok_or(FsError::Invalid)?;
-        let SquashFsInodeKind::Dir {
-            start_block,
-            offset,
-            dir_size,
-        } = parent_sq.meta.kind
-        else {
+        if !parent_sq.is_dir() {
             return Err(FsError::NotDir);
-        };
-
+        }
         if name.is_empty() {
             return Err(FsError::NotFound);
         }
@@ -1645,65 +2621,47 @@ impl FileSystem for SquashFs {
             if parent_sq.inode_ref == self.sb.root_inode_ref {
                 return Ok(self.root_inode());
             }
-            if parent_sq.parent_ref == self.sb.root_inode_ref {
+            let link = parent_sq.parent.as_ref().ok_or(FsError::Invalid)?;
+            if link.inode_ref == self.sb.root_inode_ref {
                 return Ok(self.root_inode());
             }
-            let pmeta = self.parse_inode_ref(parent_sq.parent_ref)?;
-            let cached_gp = self.dir_parents.lock().get(&parent_sq.parent_ref).copied();
-            let (gp_ref, gp_ino) =
-                cached_gp.unwrap_or_else(|| (self.sb.root_inode_ref, self.root_inode().ino()));
-            let weak_self = self.self_ref.lock().clone().ok_or(FsError::Io)?;
-            return Arc::try_new(SquashFsInode {
-                fs: weak_self,
-                fs_id: self.fs_id,
-                inode_ref: parent_sq.parent_ref,
-                parent_ref: gp_ref,
-                parent_ino: gp_ino,
-                meta: pmeta,
-                last_blk_pos: Mutex::new(None),
-            })
-            .map(|a| a as Arc<dyn Inode>)
-            .map_err(|_| FsError::NoMem);
+            return parent_sq.new_inode(link.inode_ref, link.meta, link.parent.clone());
         }
 
-        let mut matched_ref: Option<u64> = None;
-        self.scan_dir_entries(
-            start_block,
-            offset,
-            dir_size,
-            |_idx, ename, _ino, iref, _ft| {
-                if ename == name {
-                    matched_ref = Some(iref);
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            },
-        )?;
-        let entry_inode_ref = matched_ref.ok_or(FsError::NotFound)?;
-        let child_meta = self.parse_inode_ref(entry_inode_ref)?;
-        if matches!(child_meta.kind, SquashFsInodeKind::Dir { .. })
-            && entry_inode_ref != self.sb.root_inode_ref
-            && entry_inode_ref != parent_sq.inode_ref
-        {
-            let mut parents = self.dir_parents.lock();
-            if parents.get(&entry_inode_ref).is_none() && parents.len() < SQUASHFS_MAX_DIR_PARENTS {
-                let _ =
-                    parents.try_insert(entry_inode_ref, (parent_sq.inode_ref, parent_sq.meta.ino));
+        let mut pos = self.dir_start(parent_sq.meta.kind)?;
+        let mut name_buf = [0; SQUASHFS_MAX_NAME_LEN];
+        while let Some(entry) = self.next_dir_entry(&mut pos, &mut name_buf)? {
+            if entry.name != name {
+                continue;
             }
+            let meta = self.parse_inode_ref(entry.inode_ref)?;
+            if meta.ino != entry.ino || meta.mode.file_type != entry.file_type {
+                return Err(FsError::Invalid);
+            }
+            let parent_link = if let SquashFsInodeKind::Dir { parent_inode, .. } = meta.kind {
+                if u64::from(parent_inode) != parent_sq.meta.ino {
+                    return Err(FsError::Invalid);
+                }
+                parent_sq.validate_dir_child(meta.ino, entry.inode_ref, self.sb.root_inode_ref)?;
+                let bytes = arc_charge_bytes::<DirParent>().map_err(|_| FsError::NoMem)?;
+                let charge = try_reserve_heap(HeapClass::Vfs, bytes)
+                    .and_then(|r| r.commit())
+                    .map_err(|_| FsError::NoMem)?;
+                Some(
+                    Arc::try_new(DirParent {
+                        inode_ref: parent_sq.inode_ref,
+                        meta: parent_sq.meta,
+                        parent: parent_sq.parent.clone(),
+                        _charge: charge,
+                    })
+                    .map_err(|_| FsError::NoMem)?,
+                )
+            } else {
+                None
+            };
+            return parent_sq.new_inode(entry.inode_ref, meta, parent_link);
         }
-        let weak_self = self.self_ref.lock().clone().ok_or(FsError::Io)?;
-        let child = Arc::try_new(SquashFsInode {
-            fs: weak_self,
-            fs_id: self.fs_id,
-            inode_ref: entry_inode_ref,
-            parent_ref: parent_sq.inode_ref,
-            parent_ino: parent_sq.meta.ino,
-            meta: child_meta,
-            last_blk_pos: Mutex::new(None),
-        })
-        .map_err(|_| FsError::NoMem)?;
-        Ok(child)
+        Err(FsError::NotFound)
     }
 
     fn directory_parent(&self, inode: &Arc<dyn Inode>) -> Result<Option<DirectoryParent>, FsError> {
@@ -1725,34 +2683,21 @@ impl FileSystem for SquashFs {
             .as_any()
             .downcast_ref::<SquashFsInode>()
             .ok_or(FsError::Invalid)?;
-        let SquashFsInodeKind::Dir {
-            start_block,
-            offset,
-            dir_size,
-        } = parent_sq.meta.kind
-        else {
-            return Err(FsError::NotDir);
-        };
-        let mut found_name: Option<String> = None;
-        self.scan_dir_entries(
-            start_block,
-            offset,
-            dir_size,
-            |_idx, ename, _ino, iref, _ft| {
-                if iref == sq.inode_ref {
-                    found_name = Some(try_dirent_name(ename)?);
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            },
-        )?;
-        let name = found_name.ok_or(FsError::NotFound)?;
-        Ok(Some(DirectoryParent {
-            inode: parent_arc,
-            name,
-            attached: true,
-        }))
+        let mut pos = self.dir_start(parent_sq.meta.kind)?;
+        let mut name_buf = [0; SQUASHFS_MAX_NAME_LEN];
+        while let Some(entry) = self.next_dir_entry(&mut pos, &mut name_buf)? {
+            if entry.inode_ref == sq.inode_ref
+                && entry.ino == sq.meta.ino
+                && entry.file_type == FileType::Directory
+            {
+                return Ok(Some(DirectoryParent {
+                    inode: parent_arc,
+                    name: try_dirent_name(entry.name)?,
+                    attached: true,
+                }));
+            }
+        }
+        Err(FsError::NotFound)
     }
 
     fn create(
@@ -1835,6 +2780,151 @@ impl FileSystem for SquashFs {
     }
 }
 
+impl SquashFsInode {
+    /// VFS path equality uses ino, while SquashFS locates records by inode_ref.
+    /// Require both identities to be new on this path, including at the root.
+    fn validate_dir_child(
+        &self,
+        child_ino: u64,
+        child_ref: u64,
+        root_ref: u64,
+    ) -> Result<(), FsError> {
+        let mut ancestor = (self.meta.ino, self.inode_ref, self.parent.as_deref());
+        // The child's depth equals its number of ancestors. The real root
+        // must terminate the chain within that budget, before we allocate.
+        for _ in 0..SQUASHFS_MAX_DIR_DEPTH {
+            let (ino, inode_ref, parent) = ancestor;
+            if child_ino == ino || child_ref == inode_ref {
+                return Err(FsError::Invalid);
+            }
+            if inode_ref == root_ref && parent.is_none() {
+                return Ok(());
+            }
+            let link = parent.ok_or(FsError::Invalid)?;
+            ancestor = (link.meta.ino, link.inode_ref, link.parent.as_deref());
+        }
+        Err(FsError::Invalid)
+    }
+
+    fn try_new_admitted(
+        fs: Weak<SquashFs>,
+        fs_id: u64,
+        inode_ref: u64,
+        meta: ParsedInode,
+        parent: Option<Arc<DirParent>>,
+    ) -> Result<Arc<Self>, FsError> {
+        let bytes = arc_charge_bytes::<Self>().map_err(|_| FsError::NoMem)?;
+        let charge = try_reserve_heap(HeapClass::Vfs, bytes)
+            .and_then(|r| r.commit())
+            .map_err(|_| FsError::NoMem)?;
+        Arc::try_new(Self {
+            fs,
+            fs_id,
+            inode_ref,
+            parent,
+            meta,
+            last_dir_pos: Mutex::new(None),
+            last_blk_pos: Mutex::new(None),
+            _charge: charge,
+        })
+        .map_err(|_| FsError::NoMem)
+    }
+
+    fn new_inode(
+        &self,
+        inode_ref: u64,
+        meta: ParsedInode,
+        parent: Option<Arc<DirParent>>,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        Self::try_new_admitted(self.fs.clone(), self.fs_id, inode_ref, meta, parent)
+            .map(|node| node as Arc<dyn Inode>)
+    }
+
+    /// Cookies remain entry indices (including the two synthetic entries).
+    /// Take a copy of the hint so no spinlock spans I/O or the caller's emit.
+    /// A rewind or retry at an earlier cookie simply restarts the parser.
+    fn with_dir_entry<T>(
+        &self,
+        fs: &SquashFs,
+        offset: usize,
+        emit: impl FnOnce(&str, u64, FileType) -> Result<T, FsError>,
+    ) -> Result<Option<T>, FsError> {
+        if !self.is_dir() {
+            return Err(FsError::NotDir);
+        }
+        if offset == 0 {
+            return emit(".", self.meta.ino, FileType::Directory).map(Some);
+        }
+        if offset == 1 {
+            let ino = if self.inode_ref == fs.sb.root_inode_ref {
+                self.meta.ino
+            } else {
+                self.parent.as_ref().ok_or(FsError::Invalid)?.meta.ino
+            };
+            return emit("..", ino, FileType::Directory).map(Some);
+        }
+        let index = offset - 2;
+        let hint = *self.last_dir_pos.lock();
+        let mut pos = match hint {
+            Some(pos) if pos.index <= index => pos,
+            _ => fs.dir_start(self.meta.kind)?,
+        };
+        let mut name_buf = [0; SQUASHFS_MAX_NAME_LEN];
+        while let Some(entry) = fs.next_dir_entry(&mut pos, &mut name_buf)? {
+            if pos.index - 1 == index {
+                let result = emit(entry.name, entry.ino, entry.file_type)?;
+                *self.last_dir_pos.lock() = Some(pos);
+                return Ok(Some(result));
+            }
+        }
+        Ok(None)
+    }
+
+    fn readdir_wire_batch(
+        &self,
+        mut offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+        legacy: bool,
+    ) -> Result<(usize, usize), FsError> {
+        const HEADER: usize = kernel_core::syscall::LINUX_DIRENT64_NAME_OFFSET;
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let mut written = 0;
+        loop {
+            let result = self.with_dir_entry(&fs, offset, |name, ino, ty| {
+                // Both ABIs have the same size. Legacy puts d_type at the end.
+                let len = (HEADER + name.len() + 1).next_multiple_of(8);
+                let rec = dst[written..].get_mut(..len).ok_or(FsError::Invalid)?;
+                rec[..8].write_copy_of_slice(&ino.to_le_bytes());
+                // Only real entries reach here, so the directory entry limit
+                // bounds the next cookie, even after a seek to usize::MAX.
+                rec[8..16].write_copy_of_slice(&((offset + 1) as u64).to_le_bytes());
+                rec[16..18].write_copy_of_slice(&(len as u16).to_le_bytes());
+                let start = if legacy { 18 } else { HEADER };
+                let end = start + name.len();
+                rec[start..end].write_copy_of_slice(name.as_bytes());
+                rec[end..].fill(core::mem::MaybeUninit::new(0));
+                rec[if legacy { len - 1 } else { 18 }].write((ty.to_mode_bits() >> 12) as u8);
+                Ok(len)
+            });
+            match result {
+                Ok(Some(len)) => {
+                    written += len;
+                    offset += 1;
+                    if dst.len() - written < 24 {
+                        break;
+                    }
+                }
+                Ok(None) => break,
+                // Publish only complete records. Retry the failing entry on
+                // the next call, including when it did not fit this buffer.
+                Err(_) if written > 0 => break,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok((written, offset))
+    }
+}
+
 impl Inode for SquashFsInode {
     fn ino(&self) -> u64 {
         self.meta.ino
@@ -1883,7 +2973,13 @@ impl Inode for SquashFsInode {
             return Err(FsError::ReadOnly);
         }
         let seekable = matches!(self.meta.kind, SquashFsInodeKind::File { .. });
-        let inode: Arc<dyn Inode> = self;
+        // Independent opens (especially of the shared root) must not evict
+        // each other's sequential readdir hints.
+        let inode: Arc<dyn Inode> = if self.is_dir() {
+            self.new_inode(self.inode_ref, self.meta, self.parent.clone())?
+        } else {
+            self
+        };
         Ok(prepared.finalize(inode, flags, seekable))
     }
 
@@ -1906,56 +3002,47 @@ impl Inode for SquashFsInode {
         }
     }
 
+    fn open_dir_scan(&self, _pin: &Arc<dyn Inode>) -> Result<Arc<dyn Inode>, FsError> {
+        self.new_inode(self.inode_ref, self.meta, self.parent.clone())
+    }
+
     fn readdir(&self, offset: usize) -> Result<Option<(usize, DirEntry)>, FsError> {
-        let SquashFsInodeKind::Dir {
-            start_block,
-            offset: dir_off,
-            dir_size,
-        } = self.meta.kind
-        else {
-            return Err(FsError::NotDir);
-        };
-        if offset == 0 {
-            return Ok(Some((
-                1,
-                DirEntry {
-                    name: try_dirent_name(".")?,
-                    ino: self.meta.ino,
-                    file_type: FileType::Directory,
-                },
-            )));
-        }
-        if offset == 1 {
-            return Ok(Some((
-                2,
-                DirEntry {
-                    name: try_dirent_name("..")?,
-                    ino: self.parent_ino,
-                    file_type: FileType::Directory,
-                },
-            )));
-        }
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
-        let idx = offset - 2;
-        let mut matched: Option<DirEntry> = None;
-        fs.scan_dir_entries(
-            start_block,
-            dir_off,
-            dir_size,
-            |cur_idx, ename, ino, _iref, ft| {
-                if cur_idx == idx {
-                    matched = Some(DirEntry {
-                        name: try_dirent_name(ename)?,
-                        ino,
-                        file_type: ft,
-                    });
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            },
-        )?;
-        Ok(matched.map(|entry| (offset + 1, entry)))
+        self.with_dir_entry(&fs, offset, |name, ino, file_type| {
+            Ok((
+                offset + 1,
+                DirEntry {
+                    name: try_dirent_name(name)?,
+                    ino,
+                    file_type,
+                },
+            ))
+        })
+    }
+
+    fn supports_dirent64_batch(&self) -> bool {
+        self.is_dir()
+    }
+
+    fn supports_dirent64_leaf_fast(&self) -> bool {
+        // Metadata misses can block on device I/O.
+        false
+    }
+
+    fn readdir_dirent64_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        Some(self.readdir_wire_batch(start_offset, dst, false))
+    }
+
+    fn readdir_dirent_legacy_batch(
+        &self,
+        start_offset: usize,
+        dst: &mut [core::mem::MaybeUninit<u8>],
+    ) -> Option<Result<(usize, usize), FsError>> {
+        Some(self.readdir_wire_batch(start_offset, dst, true))
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
@@ -2143,6 +3230,10 @@ mod tests {
     struct MemBlockDev {
         name: String,
         data: Mutex<Vec<u8>>,
+        sector_size: u32,
+        short_read: bool,
+        // (single-sector requests, multi-sector requests)
+        reads: Mutex<(usize, usize)>,
     }
 
     impl MemBlockDev {
@@ -2153,6 +3244,9 @@ mod tests {
             Arc::new(Self {
                 name: String::from(name),
                 data: Mutex::new(data),
+                sector_size: 512,
+                short_read: false,
+                reads: Mutex::new((0, 0)),
             })
         }
     }
@@ -2162,8 +3256,12 @@ mod tests {
             &self.name
         }
 
+        fn sector_size(&self) -> u32 {
+            self.sector_size
+        }
+
         fn capacity_sectors(&self) -> u64 {
-            (self.data.lock().len() / 512) as u64
+            (self.data.lock().len() / self.sector_size as usize) as u64
         }
 
         fn is_read_only(&self) -> bool {
@@ -2175,9 +3273,25 @@ mod tests {
             Err(BlockError::NotSupported)
         }
 
+        fn max_sectors_per_bio(&self) -> u32 {
+            256
+        }
+
         fn read_sync(&self, lba: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
-            let off = (lba as usize).checked_mul(512).ok_or(BlockError::Invalid)?;
+            let sector = self.sector_size as usize;
+            assert_eq!(buf.len() % sector, 0);
+            assert!(buf.len() / sector <= self.max_sectors_per_bio() as usize);
+            if buf.len() == sector {
+                self.reads.lock().0 += 1;
+            } else {
+                self.reads.lock().1 += 1;
+            }
+            let off = (lba as usize)
+                .checked_mul(sector)
+                .ok_or(BlockError::Invalid)?;
             let data = self.data.lock();
+            let len = buf.len() - usize::from(self.short_read);
+            let buf = &mut buf[..len];
             let end = off.checked_add(buf.len()).ok_or(BlockError::Invalid)?;
             if end > data.len() {
                 return Err(BlockError::Invalid);
@@ -2560,6 +3674,394 @@ mod tests {
         img
     }
 
+    fn dir_name(ino: usize) -> String {
+        crate::types::try_dirent_name_from_u64(10_000 + ino as u64).unwrap()
+    }
+
+    /// Breadth-first numbering with 32-byte basic directories. A nonzero
+    /// fanout adds a second level and one final child at depth three.
+    fn directory_image(width: usize, fanout: usize) -> Vec<u8> {
+        let last = 1 + width + width * fanout;
+        let count = last + usize::from(fanout != 0);
+        directory_tree(count, |ino| {
+            if ino == 1 {
+                (1, 2, width)
+            } else if ino <= width + 1 {
+                (1, width + 2 + (ino - 2) * fanout, fanout)
+            } else if ino <= last {
+                (
+                    2 + (ino - width - 2) / fanout,
+                    last + 1,
+                    usize::from(ino == last),
+                )
+            } else {
+                (last, 0, 0)
+            }
+        })
+    }
+
+    /// Layout gives each inode's parent, first child and child count.
+    fn directory_tree(count: usize, layout: impl Fn(usize) -> (usize, usize, usize)) -> Vec<u8> {
+        const BLOCK: usize = SQUASHFS_METADATA_SIZE;
+        let block_off = |pos: usize| ((pos / BLOCK) * (BLOCK + 2)) as u32;
+        let mut inodes = Vec::new();
+        let mut dirs = Vec::new();
+        inodes.try_reserve_exact(32 * count).unwrap();
+        dirs.try_reserve_exact(25 * count).unwrap();
+        for ino in 1..=count {
+            let (parent, mut child, children) = layout(ino);
+            let start = dirs.len();
+            let end = child + children;
+            while child < end {
+                // A header covers at most one inode metadata block.
+                let base = child;
+                let group = (end - child).min(256 - (child - 1) % 256);
+                dirs.extend_from_slice(&((group - 1) as u32).to_le_bytes());
+                dirs.extend_from_slice(&block_off((child - 1) * 32).to_le_bytes());
+                dirs.extend_from_slice(&(base as u32).to_le_bytes());
+                for _ in 0..group {
+                    let name = dir_name(child);
+                    let off = ((child - 1) * 32 % BLOCK) as u16;
+                    dirs.extend_from_slice(&off.to_le_bytes());
+                    dirs.extend_from_slice(&((child - base) as i16).to_le_bytes());
+                    dirs.extend_from_slice(&SQUASHFS_DIR_TYPE.to_le_bytes());
+                    dirs.extend_from_slice(&((name.len() - 1) as u16).to_le_bytes());
+                    dirs.extend_from_slice(name.as_bytes());
+                    child += 1;
+                }
+            }
+            let mut raw = [0u8; 32];
+            raw[0..2].copy_from_slice(&SQUASHFS_DIR_TYPE.to_le_bytes());
+            raw[2..4].copy_from_slice(&0o755u16.to_le_bytes());
+            raw[12..16].copy_from_slice(&(ino as u32).to_le_bytes());
+            raw[16..20].copy_from_slice(&block_off(start).to_le_bytes());
+            raw[20..24].copy_from_slice(&((children + 2) as u32).to_le_bytes());
+            raw[24..26].copy_from_slice(&((dirs.len() - start + 3) as u16).to_le_bytes());
+            raw[26..28].copy_from_slice(&((start % BLOCK) as u16).to_le_bytes());
+            raw[28..32].copy_from_slice(&(parent as u32).to_le_bytes());
+            inodes.extend_from_slice(&raw);
+        }
+
+        let mut img = Vec::new();
+        img.try_reserve_exact(4096 + count * 60).unwrap();
+        img.resize(SQUASHFS_SUPER_LEN, 0);
+        for chunk in inodes.chunks(BLOCK) {
+            emit_meta_block(&mut img, chunk, false);
+        }
+        let dir_table = img.len() as u64;
+        for chunk in dirs.chunks(BLOCK) {
+            emit_meta_block(&mut img, chunk, false);
+        }
+        let ids = emit_meta_block(&mut img, &[0; 4], false);
+        let id_table = img.len() as u64;
+        img.extend_from_slice(&ids.to_le_bytes());
+        let used = img.len() as u64;
+        img[0..4].copy_from_slice(&SQUASHFS_MAGIC.to_le_bytes());
+        img[4..8].copy_from_slice(&(count as u32).to_le_bytes());
+        img[12..16].copy_from_slice(&4096u32.to_le_bytes());
+        img[20..22].copy_from_slice(&SQUASHFS_COMP_GZIP.to_le_bytes());
+        img[22..24].copy_from_slice(&12u16.to_le_bytes());
+        img[26..28].copy_from_slice(&1u16.to_le_bytes());
+        img[28..30].copy_from_slice(&SQUASHFS_MAJOR.to_le_bytes());
+        img[40..48].copy_from_slice(&used.to_le_bytes());
+        img[48..56].copy_from_slice(&id_table.to_le_bytes());
+        img[56..64].fill(0xff);
+        img[64..72].copy_from_slice(&(SQUASHFS_SUPER_LEN as u64).to_le_bytes());
+        img[72..80].copy_from_slice(&dir_table.to_le_bytes());
+        img[80..96].fill(0xff);
+        img
+    }
+
+    #[test]
+    fn squashfs_sequential_readdir_and_both_batches_parse_linearly() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        const N: usize = 2500;
+        let fs = SquashFs::mount(MemBlockDev::new("sqwide", directory_image(N, 0))).unwrap();
+        let root = fs.root_inode();
+        assert!(root.supports_dirent64_batch());
+        assert!(!root.supports_dirent64_leaf_fast());
+        let mut offset = 2;
+        while let Some((next, entry)) = root.readdir(offset).unwrap() {
+            assert_eq!(next, offset + 1);
+            assert_eq!(entry.ino, offset as u64);
+            assert_eq!(entry.name, dir_name(offset));
+            offset = next;
+        }
+        assert_eq!(offset, N + 2);
+        assert_eq!(fs.parsed_records.load(Ordering::Relaxed), N as u64);
+        assert_eq!(root.readdir(258).unwrap().unwrap().1.name, dir_name(258));
+        assert_eq!(root.readdir(2).unwrap().unwrap().1.name, dir_name(2));
+        assert!(root.readdir(usize::MAX).unwrap().is_none());
+
+        for legacy in [false, true] {
+            let scan = root.open_dir_scan(&root).unwrap();
+            let batch = |off, dst: &mut [core::mem::MaybeUninit<u8>]| {
+                if legacy {
+                    scan.readdir_dirent_legacy_batch(off, dst)
+                } else {
+                    scan.readdir_dirent64_batch(off, dst)
+                }
+                .unwrap()
+            };
+            let mut buf = [core::mem::MaybeUninit::new(0xa5); 120];
+            assert_eq!(batch(2, &mut buf[..31]), Err(FsError::Invalid));
+            fs.parsed_records.store(0, Ordering::Relaxed);
+            let mut cookie = 0;
+            loop {
+                let (written, next) = batch(cookie, &mut buf).unwrap();
+                if written == 0 {
+                    assert_eq!(cookie, N + 2);
+                    assert_eq!(next, cookie);
+                    break;
+                }
+                // Every byte was initialized to a sentinel before serialization.
+                let bytes = buf.map(|b| unsafe { b.assume_init() });
+                let mut pos = 0;
+                while pos < written {
+                    let rec = &bytes[pos..written];
+                    let len = read_u16_le(rec, 16).unwrap() as usize;
+                    let name = match cookie {
+                        0 => try_dirent_name(".").unwrap(),
+                        1 => try_dirent_name("..").unwrap(),
+                        _ => dir_name(cookie),
+                    };
+                    assert_eq!(len, if cookie < 2 { 24 } else { 32 });
+                    assert_eq!(read_u64_le(rec, 0).unwrap(), cookie.max(1) as u64);
+                    assert_eq!(read_u64_le(rec, 8).unwrap(), (cookie + 1) as u64);
+                    assert_eq!(rec[if legacy { len - 1 } else { 18 }], 4);
+                    let start = if legacy { 18 } else { 19 };
+                    let end = start + name.len();
+                    assert_eq!(&rec[start..end], name.as_bytes());
+                    assert!(rec[end..len - usize::from(legacy)].iter().all(|&b| b == 0));
+                    cookie += 1;
+                    pos += len;
+                }
+                assert_eq!((pos, cookie), (written, next));
+            }
+            // At most one extra parse per short buffer, never a prefix rescan.
+            assert!(fs.parsed_records.load(Ordering::Relaxed) <= 2 * N as u64);
+        }
+    }
+
+    #[test]
+    fn squashfs_late_directory_retains_ancestors_across_handle_export() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SquashFs::mount(MemBlockDev::new("sqdeep", directory_image(50, 100))).unwrap();
+        let root = fs.root_inode();
+        let mut late = None;
+        let mut ino = 52;
+        for group in 2..=51 {
+            let dir = fs.lookup(&root, &dir_name(group)).unwrap();
+            for _ in 0..100 {
+                late = Some(fs.lookup(&dir, &dir_name(ino)).unwrap());
+                ino += 1;
+            }
+        }
+        assert!(ino > SQUASHFS_MAX_DIR_PARENTS);
+        let leaf = fs.lookup(&late.unwrap(), &dir_name(5052)).unwrap();
+        assert_eq!(leaf.readdir(1).unwrap().unwrap().1.ino, 5051);
+        let parent = fs.lookup(&leaf, "..").unwrap();
+        assert_eq!(parent.ino(), 5051);
+        assert_eq!(fs.lookup(&parent, "..").unwrap().ino(), 51);
+        drop(parent);
+        let token = fs.encode_file_handle(&leaf).unwrap().unwrap();
+        drop(leaf);
+        let leaf = fs
+            .decode_file_handle(5052, token.payload.as_ref())
+            .unwrap()
+            .unwrap();
+        let first = fs.directory_parent(&leaf).unwrap().unwrap();
+        assert_eq!(first.name, dir_name(5052));
+        assert_eq!(first.inode.ino(), 5051);
+        let second = fs.directory_parent(&first.inode).unwrap().unwrap();
+        assert_eq!(second.name, dir_name(5051));
+        assert_eq!(second.inode.ino(), 51);
+        assert_eq!(fs.lookup(&second.inode, "..").unwrap().ino(), 1);
+        assert!(fs.directory_parent(&root).unwrap().is_none());
+
+        // Simulate losing a link. Neither upward API may substitute the root.
+        let sq = leaf.as_any().downcast_ref::<SquashFsInode>().unwrap();
+        let orphan = sq.new_inode(sq.inode_ref, sq.meta, None).unwrap();
+        assert!(matches!(fs.lookup(&orphan, ".."), Err(FsError::Invalid)));
+        assert!(matches!(
+            fs.directory_parent(&orphan),
+            Err(FsError::Invalid)
+        ));
+        assert!(matches!(orphan.readdir(1), Err(FsError::Invalid)));
+        let bad_token = fs.encode_file_handle(&orphan).unwrap().unwrap();
+        assert!(matches!(
+            fs.decode_file_handle(orphan.ino(), bad_token.payload.as_ref()),
+            Err(FsError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn squashfs_rejects_repeated_directory_identities() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        for reused in [1u32, 2] {
+            // In 1/2/3/4, give the last record an ancestor's number in
+            // both the inode and directory header. Its parent is still 3.
+            let mut img = directory_image(1, 1);
+            let inodes = SQUASHFS_SUPER_LEN + 2;
+            let leaf_ino = inodes + 3 * 32 + 12;
+            let dirs = read_u64_le(&img, 72).unwrap() as usize + 2;
+            let offset = read_u16_le(&img, inodes + 2 * 32 + 26).unwrap() as usize;
+            let base = dirs + offset + 8;
+            img[leaf_ino..leaf_ino + 4].copy_from_slice(&reused.to_le_bytes());
+            img[base..base + 4].copy_from_slice(&reused.to_le_bytes());
+            let fs = SquashFs::mount(MemBlockDev::new("sqalias", img)).unwrap();
+            let first = fs.lookup(&fs.root_inode(), &dir_name(2)).unwrap();
+            let second = fs.lookup(&first, &dir_name(3)).unwrap();
+            assert!(matches!(
+                fs.lookup(&second, &dir_name(4)),
+                Err(FsError::Invalid)
+            ));
+
+            // Also exercise the reference check independently of the number.
+            let ancestor = first.as_any().downcast_ref::<SquashFsInode>().unwrap();
+            let parent = second.as_any().downcast_ref::<SquashFsInode>().unwrap();
+            assert_eq!(
+                parent.validate_dir_child(4, ancestor.inode_ref, fs.sb.root_inode_ref),
+                Err(FsError::Invalid)
+            );
+        }
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn squashfs_limits_depth_per_path_at_the_exact_boundary() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let _restore = ScaleRestore(mm::admission_scale());
+        mm::heap_admission::set_scale_for_host_test(8);
+        let count = SQUASHFS_MAX_DIR_DEPTH + 2;
+        let img = directory_tree(count, |ino| {
+            ((ino - 1).max(1), ino + 1, usize::from(ino < count))
+        });
+        let fs = SquashFs::mount(MemBlockDev::new("sqdepth", img)).unwrap();
+        let mut dir = fs.root_inode();
+        for ino in 2..count {
+            dir = fs.lookup(&dir, &dir_name(ino)).unwrap();
+        }
+        assert_eq!(dir.ino(), (count - 1) as u64);
+        assert!(matches!(
+            fs.lookup(&dir, &dir_name(count)),
+            Err(FsError::Invalid)
+        ));
+        assert_eq!(fs.lookup(&dir, "..").unwrap().ino(), (count - 2) as u64);
+    }
+
+    #[test]
+    fn squashfs_shared_readdir_keeps_concurrent_offsets_independent() {
+        extern crate std;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SquashFs::mount(MemBlockDev::new("sqshared", directory_image(700, 0))).unwrap();
+        let root = fs.root_inode.lock().as_ref().unwrap().clone();
+        let start = std::sync::Barrier::new(3);
+        std::thread::scope(|scope| {
+            // Overlap scans across header groups and an 8 KiB metadata boundary.
+            for first in [2usize, 250, 616] {
+                let dir = Arc::clone(&root);
+                let start = &start;
+                scope.spawn(move || {
+                    start.wait();
+                    for offset in first..first + 80 {
+                        let (next, entry) = dir.readdir(offset).unwrap().unwrap();
+                        assert_eq!((next, entry.ino), (offset + 1, offset as u64));
+                        assert_eq!(entry.name, dir_name(offset));
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn squashfs_raw_4k_sectors_overflow_and_short_reads() {
+        const SECTOR: usize = 4096;
+        let mut data = Vec::new();
+        data.try_reserve_exact(5 * SECTOR).unwrap();
+        data.extend((0..5 * SECTOR).map(|i| (i ^ (i >> 12)) as u8));
+        let mut dev = MemBlockDev::new("sq4k", data);
+        let dev = Arc::get_mut(&mut dev).unwrap();
+        dev.sector_size = SECTOR as u32;
+        let cap = dev.geometry().unwrap().capacity_bytes();
+        let mut dst = [0u8; 3 * SECTOR];
+        read_raw_bytes(dev, SECTOR as u64, cap, 73, &mut dst).unwrap();
+        assert_eq!(dst, dev.data.lock()[73..73 + dst.len()]);
+        assert_eq!(*dev.reads.lock(), (2, 1));
+        assert_eq!(
+            read_raw_bytes(dev, SECTOR as u64, u64::MAX, u64::MAX - 1, &mut dst),
+            Err(FsError::Invalid)
+        );
+        assert_eq!(*dev.reads.lock(), (2, 1));
+        dev.short_read = true;
+        for offset in [0, 73] {
+            assert_eq!(
+                read_raw_bytes(dev, SECTOR as u64, cap, offset, &mut dst),
+                Err(FsError::Io)
+            );
+        }
+    }
+
+    #[test]
+    fn squashfs_rejects_inconsistent_disk_parent() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let mut img = directory_image(1, 1);
+        // Inode 3 claims root instead of inode 2 as its parent.
+        let off = SQUASHFS_SUPER_LEN + 2 + 2 * 32 + 28;
+        img[off..off + 4].copy_from_slice(&1u32.to_le_bytes());
+        let fs = SquashFs::mount(MemBlockDev::new("sqbadparent", img)).unwrap();
+        let dir = fs.lookup(&fs.root_inode(), &dir_name(2)).unwrap();
+        assert!(matches!(
+            fs.lookup(&dir, &dir_name(3)),
+            Err(FsError::Invalid)
+        ));
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn squashfs_uncompressed_megabyte_uses_bounded_multi_sector_reads() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let _restore = ScaleRestore(mm::admission_scale());
+        mm::heap_admission::set_scale_for_host_test(8);
+        const SIZE: usize = 1024 * 1024;
+        let mut img = directory_image(1, 0);
+        let start = img.len().next_multiple_of(512);
+        let end = start + SIZE;
+        img.try_reserve_exact(end - img.len()).unwrap();
+        img.resize(end, 0);
+        for (i, b) in img[start..].iter_mut().enumerate() {
+            *b = (i ^ (i >> 9) ^ (i >> 17)) as u8;
+        }
+        img[12..16].copy_from_slice(&(SIZE as u32).to_le_bytes());
+        img[22..24].copy_from_slice(&20u16.to_le_bytes());
+        img[40..48].copy_from_slice(&(end as u64).to_le_bytes());
+        let dev = MemBlockDev::new("sqbulk", img);
+        let fs = SquashFs::mount(dev.clone()).unwrap();
+        *dev.reads.lock() = (0, 0);
+        let block = fs
+            .read_data_block(
+                start as u64,
+                SQUASHFS_DATA_UNCOMPRESSED_BIT | SIZE as u32,
+                SIZE,
+                SIZE,
+                true,
+            )
+            .unwrap();
+        assert_eq!(*dev.reads.lock(), (0, 8));
+        assert_eq!(block.as_slice(), &dev.data.lock()[start..end]);
+
+        *dev.reads.lock() = (0, 0);
+        let mut partial = [0; 2048];
+        fs.read_disk(start as u64 + 97, &mut partial).unwrap();
+        assert_eq!(*dev.reads.lock(), (2, 1));
+        assert_eq!(&partial, &block.as_slice()[97..97 + partial.len()]);
+    }
+
     #[test]
     fn squashfs_zlib_inflate_stored_fixed_and_corruption_checks() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
@@ -2767,5 +4269,438 @@ mod tests {
         drop(sub);
         drop(root);
         drop(fs);
+    }
+
+    #[cfg(feature = "host_harness")]
+    struct ScaleRestore(usize);
+    #[cfg(feature = "host_harness")]
+    impl Drop for ScaleRestore {
+        fn drop(&mut self) {
+            mm::heap_admission::set_scale_for_host_test(self.0);
+        }
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test for #466 vfs-otherfs-15)
+    fn squashfs_large_block_reads_succeed_under_1mib_vfs_class_budget() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let prev_scale = mm::admission_scale();
+        let _restore = ScaleRestore(prev_scale);
+        // Scale 2 => HeapClass::Vfs capacity = 2 * 512 KiB = 1 MiB.
+        mm::heap_admission::set_scale_for_host_test(2);
+        assert_eq!(
+            mm::heap_class_snapshot(HeapClass::Vfs).capacity_bytes,
+            1024 * 1024
+        );
+
+        // Build a valid SquashFS v4.0 image with 256 KiB blocks and 20 distinct
+        // ZLIB-compressed blocks (5 MiB total), plus a small 16 KiB-block image
+        // to test cache budget cap and shrinker reclamation.
+        const BLOCK_SIZE: usize = 256 * 1024;
+        const BLOCK_LOG: u16 = 18;
+        const NUM_BLOCKS: usize = 20;
+
+        let mut img = vec![0u8; SQUASHFS_SUPER_LEN];
+        let blocks_start = img.len() as u64;
+        let mut block_sizes = Vec::with_capacity(NUM_BLOCKS);
+        for blk_idx in 0..NUM_BLOCKS {
+            let pat = (blk_idx as u8).wrapping_mul(11).wrapping_add(0x21);
+            let mut plain = vec![pat; BLOCK_SIZE];
+            plain[0] = blk_idx as u8;
+            plain[BLOCK_SIZE - 1] = !(blk_idx as u8);
+            let compressed = zlib_compress_stored(&plain);
+            block_sizes.push(compressed.len() as u32);
+            img.extend_from_slice(&compressed);
+        }
+
+        let mut inode_stream = Vec::new();
+        let push_hdr = |v: &mut Vec<u8>, ty: u16, perm: u16, ino: u32| {
+            v.extend_from_slice(&ty.to_le_bytes());
+            v.extend_from_slice(&perm.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&0u16.to_le_bytes());
+            v.extend_from_slice(&1_700_000_000u32.to_le_bytes());
+            v.extend_from_slice(&ino.to_le_bytes());
+        };
+
+        // Inode 2: `/big.bin` (ExtendedFile, 20 * 256 KiB = 5 MiB, no fragment).
+        let ino2_off = inode_stream.len() as u16;
+        push_hdr(&mut inode_stream, SQUASHFS_LREG_TYPE, 0o444, 2);
+        inode_stream.extend_from_slice(&blocks_start.to_le_bytes());
+        inode_stream.extend_from_slice(&((NUM_BLOCKS * BLOCK_SIZE) as u64).to_le_bytes());
+        inode_stream.extend_from_slice(&0u64.to_le_bytes()); // sparse
+        inode_stream.extend_from_slice(&1u32.to_le_bytes()); // nlink
+        inode_stream.extend_from_slice(&u32::MAX.to_le_bytes()); // fragment_idx (none)
+        inode_stream.extend_from_slice(&0u32.to_le_bytes()); // fragment_off
+        inode_stream.extend_from_slice(&u32::MAX.to_le_bytes()); // xattr_idx (none)
+        for sz in &block_sizes {
+            inode_stream.extend_from_slice(&sz.to_le_bytes());
+        }
+
+        // Root directory containing `/big.bin`.
+        let mut dir_stream = Vec::new();
+        let root_dir_off = dir_stream.len() as u16;
+        dir_stream.extend_from_slice(&0u32.to_le_bytes()); // count - 1 = 0 (1 entry)
+        dir_stream.extend_from_slice(&0u32.to_le_bytes()); // start_block = 0
+        dir_stream.extend_from_slice(&2u32.to_le_bytes()); // ino_base = 2
+        dir_stream.extend_from_slice(&ino2_off.to_le_bytes());
+        dir_stream.extend_from_slice(&0i16.to_le_bytes());
+        dir_stream.extend_from_slice(&SQUASHFS_LREG_TYPE.to_le_bytes());
+        dir_stream.extend_from_slice(&6u16.to_le_bytes()); // "big.bin".len() - 1
+        dir_stream.extend_from_slice(b"big.bin");
+        let root_dir_bytes = (dir_stream.len() - usize::from(root_dir_off)) as u16;
+
+        let root_ino_off = inode_stream.len() as u16;
+        push_hdr(&mut inode_stream, SQUASHFS_DIR_TYPE, 0o755, 1);
+        inode_stream.extend_from_slice(&0u32.to_le_bytes());
+        inode_stream.extend_from_slice(&2u32.to_le_bytes());
+        inode_stream.extend_from_slice(&(root_dir_bytes + 3).to_le_bytes());
+        inode_stream.extend_from_slice(&root_dir_off.to_le_bytes());
+        inode_stream.extend_from_slice(&1u32.to_le_bytes());
+
+        let inode_table_start = emit_meta_block(&mut img, &inode_stream, false);
+        let dir_table_start = emit_meta_block(&mut img, &dir_stream, false);
+        let id_block_start = emit_meta_block(&mut img, &0u32.to_le_bytes(), false);
+        let id_table_start = img.len() as u64;
+        img.extend_from_slice(&id_block_start.to_le_bytes());
+        let bytes_used = img.len() as u64;
+        let padded_len = ((bytes_used as usize + 4095) / 4096) * 4096;
+        img.resize(padded_len, 0);
+
+        let sb = &mut img[..SQUASHFS_SUPER_LEN];
+        sb[0..4].copy_from_slice(&SQUASHFS_MAGIC.to_le_bytes());
+        sb[4..8].copy_from_slice(&2u32.to_le_bytes());
+        sb[8..12].copy_from_slice(&1_700_000_000u32.to_le_bytes());
+        sb[12..16].copy_from_slice(&(BLOCK_SIZE as u32).to_le_bytes());
+        sb[16..20].copy_from_slice(&0u32.to_le_bytes());
+        sb[20..22].copy_from_slice(&SQUASHFS_COMP_GZIP.to_le_bytes());
+        sb[22..24].copy_from_slice(&BLOCK_LOG.to_le_bytes());
+        sb[24..26].copy_from_slice(&0u16.to_le_bytes());
+        sb[26..28].copy_from_slice(&1u16.to_le_bytes());
+        sb[28..30].copy_from_slice(&SQUASHFS_MAJOR.to_le_bytes());
+        sb[30..32].copy_from_slice(&SQUASHFS_MINOR.to_le_bytes());
+        sb[32..40].copy_from_slice(&u64::from(root_ino_off).to_le_bytes());
+        sb[40..48].copy_from_slice(&bytes_used.to_le_bytes());
+        sb[48..56].copy_from_slice(&id_table_start.to_le_bytes());
+        sb[56..64].copy_from_slice(&SQUASHFS_INVALID_BLK.to_le_bytes());
+        sb[64..72].copy_from_slice(&inode_table_start.to_le_bytes());
+        sb[72..80].copy_from_slice(&dir_table_start.to_le_bytes());
+        sb[80..88].copy_from_slice(&SQUASHFS_INVALID_BLK.to_le_bytes());
+        sb[88..96].copy_from_slice(&SQUASHFS_INVALID_BLK.to_le_bytes());
+
+        let fs = SquashFs::mount(MemBlockDev::new("sqbig256k", img)).expect("mount 256K squashfs");
+        let root = fs.root_inode();
+        let big = fs.lookup(&root, "big.bin").expect("lookup big.bin");
+
+        // Read all 20 distinct 256 KiB blocks under a 1 MiB HeapClass::Vfs budget:
+        // every read must succeed and verify exact contents without exhausting Vfs!
+        let mut buf = vec![0u8; 64];
+        for blk_idx in 0..NUM_BLOCKS {
+            let pat = (blk_idx as u8).wrapping_mul(11).wrapping_add(0x21);
+            let base = (blk_idx * BLOCK_SIZE) as u64;
+            let n1 = big
+                .read_at(base, &mut buf)
+                .expect("256 KiB block head read must succeed under 1 MiB Vfs budget");
+            assert_eq!(n1, buf.len());
+            assert_eq!(buf[0], blk_idx as u8);
+            assert_eq!(buf[1], pat);
+            let n2 = big
+                .read_at(base + (BLOCK_SIZE as u64) - 1, &mut buf[..1])
+                .expect("256 KiB block tail read must succeed");
+            assert_eq!(n2, 1);
+            assert_eq!(buf[0], !(blk_idx as u8));
+        }
+
+        // Blocks larger than 1/8 of Vfs (128 KiB) must not remain pinned in data_cache.
+        assert_eq!(fs.caches.data_cache.lock().cached_bytes(), 0);
+        drop(big);
+        drop(root);
+        drop(fs);
+
+        // Also verify small-block caching respects the 1/8 budget AND global shrinker
+        // reclaims cached blocks cleanly.
+        let small_fs = SquashFs::mount(MemBlockDev::new(
+            "sqsmall_shrink",
+            build_test_squashfs_image(),
+        ))
+        .expect("mount small squashfs");
+        let sroot = small_fs.root_inode();
+        let hello = small_fs.lookup(&sroot, "hello.txt").expect("lookup hello");
+        let mut tmp = [0u8; 16];
+        assert_eq!(hello.read_at(0, &mut tmp).expect("read hello"), 16);
+        assert!(
+            small_fs.caches.data_cache.lock().cached_bytes() > 0,
+            "4 KiB block fits inside 1/8 Vfs budget and should be cached"
+        );
+        assert!(
+            small_fs.caches.data_cache.lock().cached_bytes() <= DataBlockCache::max_cached_bytes(),
+            "cached bytes must never exceed 1/8 of HeapClass::Vfs"
+        );
+        assert!(shrink_squashfs_caches(usize::MAX) >= 1);
+        assert_eq!(small_fs.caches.data_cache.lock().cached_bytes(), 0);
+        drop(hello);
+        drop(sroot);
+        drop(small_fs);
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn squashfs_dir_view_and_handle_admission_and_independent_opens_linear() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let img = directory_image(128, 0);
+        let fs = SquashFs::mount(MemBlockDev::new("sqadmit", img)).expect("mount squashfs");
+        let root = fs.root_inode();
+        let inode_bytes = arc_charge_bytes::<SquashFsInode>().expect("inode arc charge bytes");
+        let handle_bytes =
+            arc_charge_bytes::<SquashFsExportHandle>().expect("handle arc charge bytes");
+
+        // 1. Directory `open()`, `open_dir_scan()`, and `encode_file_handle()` all
+        //    charge `HeapClass::Vfs` and restore exact usage on drop.
+        let before = mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes;
+        let scan = root.open_dir_scan(&root).expect("open_dir_scan");
+        assert_eq!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes,
+            before + inode_bytes
+        );
+        let prepared = PreparedFileHandle::try_new()
+            .expect("prepare open")
+            .bind_filesystem(fs.clone());
+        let after_prep = mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes;
+        let fd = root
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                prepared,
+            )
+            .expect("open directory");
+        assert_eq!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes,
+            after_prep + inode_bytes
+        );
+        let tok = fs
+            .encode_file_handle(&root)
+            .expect("encode")
+            .expect("handle token");
+        assert_eq!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes,
+            after_prep + inode_bytes + handle_bytes
+        );
+        // Cross-mount token decode must cleanly reject with Ok(None).
+        let other_fs = SquashFs::mount(MemBlockDev::new("sqother", directory_image(0, 0)))
+            .expect("mount empty squashfs");
+        assert!(other_fs
+            .decode_file_handle(root.ino(), tok.payload.as_ref())
+            .expect("cross-mount decode")
+            .is_none());
+        // Empty directory getdents64 yields `.` and `..` then EOF.
+        let mut empty_buf = [core::mem::MaybeUninit::new(0u8); 128];
+        let empty_root = other_fs.root_inode();
+        let (ebytes, enext) = empty_root
+            .readdir_dirent64_batch(0, &mut empty_buf)
+            .expect("empty getdents64 supported")
+            .expect("empty getdents64");
+        assert!(ebytes > 0 && enext == 2);
+        assert_eq!(
+            empty_root
+                .readdir_dirent64_batch(enext, &mut empty_buf)
+                .expect("empty eof supported")
+                .expect("empty eof"),
+            (0, 2)
+        );
+        drop(empty_root);
+        drop(other_fs);
+        drop(tok);
+        drop(fd);
+        drop(scan);
+        assert_eq!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes,
+            before
+        );
+
+        // 2. Exhausting `HeapClass::Vfs` (after draining reclaimable caches) fails
+        //    `open()` and `open_dir_scan()` cleanly with `FsError::NoMem` without
+        //    leaking any accounting.
+        let _ = shrink_squashfs_caches(usize::MAX);
+        let mut pins: Vec<HeapCharge> = Vec::new();
+        loop {
+            let snap = mm::heap_admission::class_snapshot(HeapClass::Vfs);
+            let rem = snap
+                .capacity_bytes
+                .saturating_sub(snap.committed_bytes + snap.reserved_bytes);
+            if rem == 0 {
+                // Trigger any remaining shrinker callbacks once more; if they
+                // freed nothing we are truly at the hard class limit.
+                match try_reserve_heap(HeapClass::Vfs, 1) {
+                    Ok(r) => pins.push(r.commit().expect("commit 1b")),
+                    Err(_) => break,
+                }
+            } else if let Ok(r) = try_reserve_heap(HeapClass::Vfs, rem) {
+                pins.push(r.commit().expect("commit rem"));
+            } else {
+                break;
+            }
+        }
+        assert!(matches!(root.open_dir_scan(&root), Err(FsError::NoMem)));
+        pins.clear();
+        let before_open_fail = mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes;
+
+        let prep_before_pin = PreparedFileHandle::try_new()
+            .expect("prep before pin")
+            .bind_filesystem(fs.clone());
+        loop {
+            let snap = mm::heap_admission::class_snapshot(HeapClass::Vfs);
+            let rem = snap
+                .capacity_bytes
+                .saturating_sub(snap.committed_bytes + snap.reserved_bytes);
+            if rem == 0 {
+                match try_reserve_heap(HeapClass::Vfs, 1) {
+                    Ok(r) => pins.push(r.commit().expect("commit 1b 2")),
+                    Err(_) => break,
+                }
+            } else if let Ok(r) = try_reserve_heap(HeapClass::Vfs, rem) {
+                pins.push(r.commit().expect("commit rem 2"));
+            } else {
+                break;
+            }
+        }
+        assert!(matches!(
+            root.clone().open(
+                OpenFlags(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                prep_before_pin,
+            ),
+            Err(FsError::NoMem)
+        ));
+        // Failed `open()` dropped `prep_before_pin` cleanly; releasing `pins`
+        // restores exact pre-open usage.
+        pins.clear();
+        assert_eq!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes,
+            before_open_fail,
+            "failed open must restore exact pre-open VFS heap usage"
+        );
+
+        // 3. Two independent `open()` directory views interleaved across all 128
+        //    entries each advance linearly without evicting each other's cursors.
+        let fd_a = root
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                PreparedFileHandle::try_new()
+                    .expect("prep a")
+                    .bind_filesystem(fs.clone()),
+            )
+            .expect("open a");
+        let fd_b = root
+            .clone()
+            .open(
+                OpenFlags(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                PreparedFileHandle::try_new()
+                    .expect("prep b")
+                    .bind_filesystem(fs.clone()),
+            )
+            .expect("open b");
+        let dir_a = fd_a
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("fh a")
+            .inode();
+        let dir_b = fd_b
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("fh b")
+            .inode();
+        fs.parsed_records.store(0, Ordering::SeqCst);
+        let mut off_a = 0usize;
+        let mut off_b = 0usize;
+        let mut count_a = 0usize;
+        let mut count_b = 0usize;
+        loop {
+            let step_a = dir_a.readdir(off_a).expect("readdir a");
+            let step_b = dir_b.readdir(off_b).expect("readdir b");
+            if let Some((next, _)) = step_a {
+                off_a = next;
+                count_a += 1;
+            }
+            if let Some((next, _)) = step_b {
+                off_b = next;
+                count_b += 1;
+            }
+            if step_a.is_none() && step_b.is_none() {
+                break;
+            }
+        }
+        assert_eq!(count_a, 130);
+        assert_eq!(count_b, 130);
+        // Each open parses each of the 128 real entries exactly once (256 total),
+        // rather than quadratic O(N^2) re-scans.
+        assert_eq!(fs.parsed_records.load(Ordering::SeqCst), 256);
+        drop(dir_a);
+        drop(dir_b);
+        drop(fd_a);
+        drop(fd_b);
+
+        // 4. Registering a reconstructible SquashFS export handle in the VFS
+        //    handle registry must NOT retain a redundant `Weak<dyn Inode>` shell
+        //    past strong-reference release, must still reconstruct on lookup,
+        //    and must release its token charge cleanly on eviction.
+        let child = fs.lookup(&root, &dir_name(2)).expect("lookup dir 2");
+        let child_ino = child.ino();
+        let child_tok = fs
+            .encode_file_handle(&child)
+            .expect("encode child")
+            .expect("child token");
+        let parent_tok = fs
+            .encode_file_handle(&root)
+            .expect("encode root")
+            .expect("root token");
+        let retirement = crate::topology::Retirement::<crate::path::Mount>::try_new(HeapClass::Vfs)
+            .expect("retirement");
+        let mount =
+            crate::path::Mount::try_new(fs.clone() as Arc<dyn FileSystem>, None, &retirement)
+                .expect("mount");
+        let before_reg = mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes;
+        let handle_gen = crate::manager::register_exported_file_handle(
+            fs.fs_id(),
+            child_ino,
+            Arc::clone(&child),
+            Some(child_tok),
+            Arc::clone(&mount),
+            Some(Arc::clone(&root)),
+            Some(parent_tok),
+        )
+        .expect("register exported handle");
+        // No Weak<dyn Inode> shell should have been retained for token-backed SquashFS!
+        assert_eq!(
+            Arc::weak_count(&child),
+            0,
+            "token-backed SquashFS export must not pin a Weak<dyn Inode> shell"
+        );
+        // Dropping the strong child immediately frees both its allocation and its
+        // HeapClass::Vfs inode charge while leaving the registered token (and its
+        // shared DirParent) reconstructible until eviction.
+        let before_drop_child = mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes;
+        drop(child);
+        assert_eq!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes,
+            before_drop_child - inode_bytes
+        );
+        let (reloaded, _, reloaded_parent) =
+            crate::manager::lookup_exported_file_handle(fs.fs_id(), child_ino, handle_gen)
+                .expect("reconstruct SquashFS handle after strong drop");
+        assert_eq!(reloaded.ino(), child_ino);
+        assert_eq!(reloaded_parent.expect("reloaded parent").ino(), root.ino());
+        drop(reloaded);
+        crate::manager::evict_exported_file_handle_unlinked(fs.fs_id(), child_ino);
+        assert!(
+            crate::manager::lookup_exported_file_handle(fs.fs_id(), child_ino, handle_gen)
+                .is_none()
+        );
+        assert!(
+            mm::heap_admission::class_snapshot(HeapClass::Vfs).committed_bytes <= before_reg,
+            "evicting exported SquashFS handle must release token and registry charges"
+        );
     }
 }

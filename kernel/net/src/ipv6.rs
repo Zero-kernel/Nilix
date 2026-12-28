@@ -419,33 +419,14 @@ pub fn compute_ipv6_upper_checksum(
     next_header: u8,
     payload: &[u8],
 ) -> u16 {
-    let mut sum: u32 = 0;
-
-    let add_slice = |sum: &mut u32, bytes: &[u8]| {
-        let mut i = 0usize;
-        while i + 1 < bytes.len() {
-            let word = u16::from_be_bytes([bytes[i], bytes[i + 1]]);
-            *sum = sum.wrapping_add(word as u32);
-            i += 2;
-        }
-        if i < bytes.len() {
-            let word = u16::from_be_bytes([bytes[i], 0]);
-            *sum = sum.wrapping_add(word as u32);
-        }
-    };
-
-    add_slice(&mut sum, &src.0);
-    add_slice(&mut sum, &dst.0);
-    let upper_len = (payload.len() as u32).to_be_bytes();
-    add_slice(&mut sum, &upper_len);
-    let proto_word = [0u8, 0u8, 0u8, next_header];
-    add_slice(&mut sum, &proto_word);
-    add_slice(&mut sum, payload);
-
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xffff) + (sum >> 16);
-    }
-    !(sum as u16)
+    // RFC 8200 §8.1 40-byte IPv6 pseudo-header (exact multiple of 8 bytes)
+    // routed through the shared 8-byte-chunked one's-complement accumulator.
+    let mut pseudo = [0u8; 40];
+    pseudo[0..16].copy_from_slice(&src.0);
+    pseudo[16..32].copy_from_slice(&dst.0);
+    pseudo[32..36].copy_from_slice(&(payload.len() as u32).to_be_bytes());
+    pseudo[39] = next_header;
+    crate::ipv4::calculate_checksum_with_pseudo(&pseudo, payload)
 }
 
 /// Parsed ICMPv6 header (first 4 bytes).
@@ -713,5 +694,89 @@ mod tests {
         );
         let (na_hdr, _) = parse_icmpv6(dst, src, &na).unwrap();
         assert_eq!(na_hdr.msg_type, ICMPV6_TYPE_NEIGHBOR_ADVERTISEMENT);
+    }
+
+    fn reference_ipv6_upper_checksum_2byte(
+        src: Ipv6Addr,
+        dst: Ipv6Addr,
+        next_header: u8,
+        payload: &[u8],
+    ) -> u16 {
+        let mut sum: u32 = 0;
+        let add_slice = |sum: &mut u32, bytes: &[u8]| {
+            let mut i = 0usize;
+            while i + 1 < bytes.len() {
+                *sum = sum.wrapping_add(u16::from_be_bytes([bytes[i], bytes[i + 1]]) as u32);
+                i += 2;
+            }
+            if i < bytes.len() {
+                *sum = sum.wrapping_add(u16::from_be_bytes([bytes[i], 0]) as u32);
+            }
+        };
+        add_slice(&mut sum, &src.0);
+        add_slice(&mut sum, &dst.0);
+        add_slice(&mut sum, &(payload.len() as u32).to_be_bytes());
+        add_slice(&mut sum, &[0, 0, 0, next_header]);
+        add_slice(&mut sum, payload);
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[test]
+    fn ipv6_upper_checksum_8byte_matches_2byte_reference_across_random_odd_and_ff_inputs() {
+        let ff_addr = Ipv6Addr([0xff; 16]);
+        let all_ff = alloc::vec![0xffu8; 4097];
+        for next_hdr in [IPV6_NEXT_TCP, IPV6_NEXT_UDP, IPV6_NEXT_ICMPV6] {
+            for len in [
+                0usize, 1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1280, 1499, 4095, 4096, 4097,
+            ] {
+                let slice = &all_ff[..len];
+                assert_eq!(
+                    compute_ipv6_upper_checksum(ff_addr, ff_addr, next_hdr, slice),
+                    reference_ipv6_upper_checksum_2byte(ff_addr, ff_addr, next_hdr, slice),
+                    "all-0xff mismatch proto={next_hdr} len={len}"
+                );
+            }
+        }
+
+        let src = Ipv6Addr::from_eui64(EthAddr([0x52, 0x54, 0x00, 0x12, 0x34, 0x56])).unwrap();
+        let dst = Ipv6Addr::from_eui64(EthAddr([0x52, 0x54, 0x00, 0xaa, 0xbb, 0xcc])).unwrap();
+        let mut rng = 0xD1B5_4A32_D192_ED03u64;
+        let mut buf = alloc::vec![0u8; 4100];
+        for b in &mut buf {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *b = rng as u8;
+        }
+        for len in 0..=130 {
+            let off = len % 7;
+            let slice = &buf[off..off + len];
+            assert_eq!(
+                compute_ipv6_upper_checksum(src, dst, IPV6_NEXT_UDP, slice),
+                reference_ipv6_upper_checksum_2byte(src, dst, IPV6_NEXT_UDP, slice),
+                "small random mismatch at len={len}"
+            );
+        }
+        for case in 0..128 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let len = (rng as usize) % 4096;
+            let off = (case % 3) + 1;
+            let slice = &buf[off..off + len];
+            let proto = match case % 3 {
+                0 => IPV6_NEXT_TCP,
+                1 => IPV6_NEXT_UDP,
+                _ => IPV6_NEXT_ICMPV6,
+            };
+            assert_eq!(
+                compute_ipv6_upper_checksum(src, dst, proto, slice),
+                reference_ipv6_upper_checksum_2byte(src, dst, proto, slice),
+                "random mismatch case={case} proto={proto} len={len}"
+            );
+        }
     }
 }
