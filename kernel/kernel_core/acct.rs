@@ -68,7 +68,7 @@ pub const AHZ: u64 = 100;
 /// Nanoseconds per Linux `AHZ` accounting clock tick, derived from [`AHZ`].
 const ACCT_NS_PER_TICK: u64 = 1_000_000_000 / AHZ;
 
-/// VFS callbacks registered by `vfs` for opening and appending to the
+/// VFS callbacks registered by `vfs` for opening, appending, and syncing the
 /// process accounting backing file without touching process FD tables.
 #[derive(Clone, Copy)]
 pub struct VfsAcctCallbacks {
@@ -78,6 +78,10 @@ pub struct VfsAcctCallbacks {
     pub open_existing_regular: fn(&str) -> Result<FileDescriptor, SyscallError>,
     /// Append `data` to the end of the accounting file.
     pub append: fn(&FileDescriptor, &[u8]) -> Result<usize, SyscallError>,
+    /// Flush any buffered writes and backing filesystem metadata/journal for
+    /// this accounting descriptor through its own pinned filesystem reference
+    /// (ensuring durability even after `MNT_DETACH` lazy unmount).
+    pub sync: fn(&FileDescriptor) -> Result<(), SyscallError>,
 }
 
 /// Snapshot of process accounting queue and writeback counters.
@@ -116,6 +120,21 @@ enum AppendOutcome {
 struct AcctTarget {
     fd: FileDescriptor,
     _charge: mm::HeapCharge,
+}
+
+impl Drop for AcctTarget {
+    fn drop(&mut self) {
+        // Persist any buffered accounting writes through the descriptor's own
+        // pinned filesystem reference BEFORE releasing `self.fd` (and its
+        // `MountWriterGuard`), so lazily detached mounts (`MNT_DETACH`) with
+        // other retained references still flush every drained record to media
+        // before rotation, `acct(NULL)`, or terminal shutdown power-off.
+        // Safe because the final `Arc<AcctTarget>` drops strictly from live
+        // sleepable context (never in Zombie exit or under `ACCT_STATE`).
+        if let Some(cbs) = VFS_ACCT_CALLBACKS.get() {
+            let _ = (cbs.sync)(&self.fd);
+        }
+    }
 }
 
 impl AcctTarget {

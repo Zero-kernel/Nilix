@@ -4177,7 +4177,7 @@ impl Vfs {
         res
     }
 
-    fn umount2_syscall_with_context(
+    pub(crate) fn umount2_syscall_with_context(
         &self,
         name: &str,
         flags: u32,

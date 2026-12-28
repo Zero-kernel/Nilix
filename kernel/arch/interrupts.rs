@@ -2016,7 +2016,7 @@ fn check_pending_kill_on_exception_return(stack_frame: &InterruptStackFrameValue
         if let Some(exit_code) = kernel_core::process::take_pending_process_exit(pid) {
             // Issue #109 §2.1: entry stub already established kernel GS + KPTI root.
             crate::syscall::assert_kernel_gs_base();
-            kernel_core::process::terminate_self_and_halt(pid, exit_code);
+            kernel_core::process::terminate_pending_exit_and_halt(pid, exit_code);
         }
     }
 }

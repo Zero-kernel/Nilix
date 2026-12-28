@@ -924,7 +924,7 @@ fn handle_userfault_block_inner(
                 drop(_cleanup);
                 drop(guard);
                 drop(uffd);
-                crate::process::terminate_self_and_halt(pid, code);
+                crate::process::terminate_pending_exit_and_halt(pid, code);
             }
             // Only abort for unblocked fatal signals (e.g. SIGKILL/SIGTERM with SIG_DFL);
             // breaking out for catchable signals would re-trap the same `#PF` on `IRETQ`
@@ -936,7 +936,7 @@ fn handle_userfault_block_inner(
                 drop(guard);
                 drop(uffd);
                 if let Some(code) = crate::process::take_pending_process_exit(pid) {
-                    crate::process::terminate_self_and_halt(pid, code);
+                    crate::process::terminate_pending_exit_and_halt(pid, code);
                 }
                 crate::process::terminate_group_with_signal_and_halt(pid, sig as u8);
             }

@@ -107,6 +107,18 @@ pub(crate) fn append_acct_record_to_handle(
         .map_err(fs_error_to_syscall)
 }
 
+/// Persist any buffered accounting writes on `handle` (including backing
+/// filesystem metadata and journal checkpointing) through the descriptor's own
+/// pinned filesystem reference so records survive `MNT_DETACH` + power-off even
+/// while other references keep the detached filesystem alive.
+pub(crate) fn sync_acct_target_handle(
+    handle: &crate::traits::FileHandle,
+) -> Result<(), SyscallError> {
+    let fsync_res = handle.fsync();
+    let shutdown_res = handle.filesystem().shutdown_sync();
+    fsync_res.and(shutdown_res).map_err(fs_error_to_syscall)
+}
+
 /// Cryptographic path identifier for LSM contexts.  Policy decisions must not
 /// be keyed by a forgeable FNV hash: an attacker who can choose a colliding
 /// path could otherwise alias another policy entry.  The first eight bytes of
@@ -1425,6 +1437,13 @@ pub fn register_syscall_callbacks() {
                 .downcast_ref::<crate::traits::FileHandle>()
                 .ok_or(SyscallError::EBADF)?;
             append_acct_record_to_handle(handle, buf)
+        },
+        sync: |fd| {
+            let handle = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .ok_or(SyscallError::EBADF)?;
+            sync_acct_target_handle(handle)
         },
     });
     kernel_core::swap::register_vfs_swap_callbacks(kernel_core::swap::VfsSwapCallbacks {

@@ -31362,4 +31362,101 @@ mod ext2_fastpath_tests {
         drop((files, root));
         FileSystem::shutdown_sync(&*fs).unwrap();
     }
+
+    #[test]
+    fn ext2_acct_target_sync_persists_record_after_mnt_detach_with_retained_ref() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).expect("mount ext3");
+        assert!(fs.buffered_writeback_enabled());
+        let root_ino = fs.root_inode();
+        {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            fs.create(&root_ino, "pacct", FileMode::regular(0o644), &ctx)
+                .expect("create pacct");
+            fs.create(&root_ino, "keep", FileMode::regular(0o644), &ctx)
+                .expect("create keep");
+        }
+        drop(root_ino);
+        FileSystem::shutdown_sync(&*fs).unwrap();
+
+        let vfs = crate::manager::Vfs::new();
+        let root_ns = &*kernel_core::ROOT_MNT_NAMESPACE;
+        let root_ramfs = crate::ramfs::RamFs::try_new().expect("root ramfs");
+        let root_dir = root_ramfs.root_inode();
+        vfs.mount_in_namespace(root_ns, "/", root_ramfs.clone())
+            .expect("mount root");
+        {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            let _ = root_ramfs
+                .create(&root_dir, "mnt", FileMode::directory(0o755), &ctx)
+                .expect("mkdir /mnt");
+        }
+        drop(root_dir);
+        vfs.mount_in_namespace(root_ns, "/mnt", fs)
+            .expect("mount ext3 at /mnt");
+
+        // Open the accounting target AND an independent retained descriptor so
+        // `MNT_DETACH` removes `/mnt` from the mount table while keeping `Ext2Fs`
+        // alive even after the accounting descriptor itself drops.
+        let acct_ctx = vfs.trusted_context(root_ns).expect("trusted ctx");
+        let acct_fd = vfs
+            .open_acct_target_with_context("/mnt/pacct", acct_ctx)
+            .expect("open_acct_target /mnt/pacct");
+        let keep_fd = vfs
+            .open_trusted(
+                "/mnt/keep",
+                crate::types::OpenFlags(crate::types::OpenFlags::O_RDONLY),
+                0,
+            )
+            .expect("open retained /mnt/keep");
+
+        // Lazily unmount `/mnt` (`MNT_DETACH = 2`).
+        let umount_ctx = vfs.trusted_context(root_ns).expect("umount ctx");
+        vfs.umount2_syscall_with_context("/mnt", 2, true, Some(umount_ctx))
+            .expect("umount2 MNT_DETACH /mnt");
+
+        // Append one 64-byte accounting record via buffered ext2 writeback, then
+        // run `sync_acct_target_handle` (the exact `AcctTarget::drop` /
+        // `VfsAcctCallbacks::sync` hook) and release `acct_fd` while `keep_fd`
+        // STILL keeps `Ext2Fs` alive (so `Ext2Fs::drop()` has NOT run).
+        let record = [0xA5u8; 64];
+        {
+            let acct_handle = acct_fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .expect("FileHandle");
+            assert_eq!(
+                crate::manager::append_acct_record_to_handle(acct_handle, &record),
+                Ok(64)
+            );
+            crate::manager::sync_acct_target_handle(acct_handle)
+                .expect("sync detached accounting target");
+        }
+        drop(acct_fd);
+
+        // Snapshot durable on-disk bytes BEFORE dropping `keep_fd` or `vfs`
+        // (simulating immediate hardware power-off after `kacctd` retires the
+        // target while another task still pins the lazily detached filesystem).
+        let durable_img = dev.durable_snapshot();
+        let verify_dev = Arc::try_new(CoalescingCrashDevice::new(durable_img)).unwrap();
+        let verify_fs = Ext2Fs::mount(verify_dev).expect("remount durable snapshot");
+        let verify_root = verify_fs.root_inode();
+        let pacct_ino = verify_fs
+            .lookup(&verify_root, "pacct")
+            .expect("lookup pacct on durable snapshot");
+        let mut read_back = [0u8; 64];
+        assert_eq!(pacct_ino.read_at(0, &mut read_back).unwrap(), 64);
+        assert_eq!(
+            read_back, record,
+            "buffered ext2 accounting record on MNT_DETACH mount must be durable before power-off"
+        );
+        assert_eq!(pacct_ino.stat().unwrap().size, 64);
+
+        drop((pacct_ino, verify_root, verify_fs, keep_fd, vfs));
+    }
 }
