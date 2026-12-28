@@ -1062,15 +1062,10 @@ fn drm_final_pin_survives_preflight_uffd_eviction_refusal() {
     // `MmState` VMA/file_region ownership alongside UFFD preflight.
     {
         let mut mm = mm_arc.lock();
+        let drm_entry = kernel_core::syscall::MmapEntry::shared_file_rw_for_test(mm::PAGE_SIZE);
+        assert!(drm_entry.is_shared() && drm_entry.is_file());
         mm.mmap_regions
-            .try_insert(
-                0x1000_0000,
-                kernel_core::syscall::MmapEntry::from_len_flags(
-                    mm::PAGE_SIZE,
-                    kernel_core::syscall::MMAP_REGION_FLAG_PROT_READ
-                        | kernel_core::syscall::MMAP_REGION_FLAG_PROT_WRITE,
-                ),
-            )
+            .try_insert(0x1000_0000, drm_entry)
             .expect("insert DRM VMA");
         mm.file_regions
             .try_insert(

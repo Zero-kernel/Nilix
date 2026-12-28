@@ -2555,6 +2555,19 @@ impl MmapEntry {
         MmapEntry(len | MMAP_REGION_FLAG_PROT_NONE)
     }
 
+    /// Production-equivalent `MAP_SHARED | FILE` read/write VMA entry for
+    /// hosted regression tests.
+    #[cfg(feature = "host_harness")]
+    #[inline]
+    pub const fn shared_file_rw_for_test(len: usize) -> Self {
+        MmapEntry(
+            len | MMAP_REGION_FLAG_PROT_READ
+                | MMAP_REGION_FLAG_PROT_WRITE
+                | MMAP_REGION_FLAG_SHARED
+                | MMAP_REGION_FLAG_FILE,
+        )
+    }
+
     /// File-backed PROT_NONE reservation — preserves `MMAP_REGION_FLAG_FILE`
     /// so a later `mprotect(PROT_READ)` repopulates from `MmState::file_regions`.
     #[inline]
@@ -15750,17 +15763,22 @@ fn evict_map_fixed_overlaps_with_uffd(
                     .map_err(|_| SyscallError::ENOMEM)?;
             }
         }
-        let prepared_uffd_removal = mm.try_prepare_remove_uffd_ranges(
+        let mut prepared_uffd_removal = mm.try_prepare_remove_uffd_ranges(
             fast_uffd_clip_ranges.as_slice(),
             live_uffd_clip_ranges.as_slice(),
         )?;
         drop(fast_uffd_clip_ranges);
         drop(live_uffd_clip_ranges);
-        if prepared_uffd_removal.is_none()
-            && extra_live_uffd.is_some()
-            && !mm.can_arm_uffd_evict_inhibit()
-        {
-            return Err(SyscallError::EAGAIN);
+        if extra_live_uffd.is_some() {
+            if let Some(ref mut prepared) = prepared_uffd_removal {
+                // Fast-only destination UFFD removal (`fast_woken_cap > 0 &&
+                // live_overlap_cap == 0`) must STILL arm `UffdEvictGuard` so
+                // an initially-unregistered MREMAP_FIXED source stays protected
+                // against concurrent `UFFDIO_REGISTER` until Phase 1 claims it.
+                prepared.require_inhibit();
+            } else if !mm.can_arm_uffd_evict_inhibit() {
+                return Err(SyscallError::EAGAIN);
+            }
         }
         let mut fast_remove: mm::AdmittedVec<(usize, usize, usize)> =
             mm::AdmittedVec::new(mm::HeapClass::CoreProcess);

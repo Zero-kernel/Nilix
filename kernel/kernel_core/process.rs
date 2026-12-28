@@ -4228,6 +4228,18 @@ pub struct PreparedUffdRemoval {
     arm_inhibit: bool,
 }
 
+impl PreparedUffdRemoval {
+    /// Require [`MmState::commit_prepared_uffd_removal`] to arm an
+    /// [`UffdEvictGuard`] even when only fast-path UFFD ranges overlapped
+    /// (`fast_woken_cap > 0 && live_overlap_cap == 0`). Used by `MREMAP_FIXED`
+    /// so an initially-unregistered source cannot be registered between
+    /// destination eviction and Phase-1 claiming.
+    #[inline]
+    pub fn require_inhibit(&mut self) {
+        self.arm_inhibit = true;
+    }
+}
+
 #[derive(Debug)]
 pub struct MmState {
     /// mmap region tracking (base_addr -> length_with_flags).
@@ -38038,6 +38050,43 @@ mod process_hotpath_tests {
         assert!(mm_arc.lock().has_uffd_inhibit());
         drop(g2);
         assert!(!mm_arc.lock().has_uffd_inhibit());
+
+        // Fast-only destination UFFD removal with an initially-unregistered
+        // MREMAP_FIXED source (`fast_woken_cap > 0 && live_overlap_cap == 0`):
+        // calling `require_inhibit()` guarantees `commit_prepared_uffd_removal`
+        // still returns an armed `UffdEvictGuard` that blocks concurrent
+        // registration through source claim and reclaims empty backing on drop.
+        let (fast_only_retired, fast_only_woken, _lw, _lr, fast_only_guard) = {
+            let mut mm = mm_arc.lock();
+            mm.uffd_ranges
+                .try_push(crate::userfaultfd::MmUffdRange {
+                    start: 0x8000_0000,
+                    end: 0x8000_2000,
+                    mode: 1,
+                    reg_seq: 1,
+                    uffd: Arc::clone(&uffd_a),
+                })
+                .expect("push fast-only dest reg");
+            let mut prepared = mm
+                .try_prepare_remove_uffd_ranges(
+                    &[(0x8000_0000, 0x8000_2000)],
+                    &[(0x9000_0000, 0x9000_2000)],
+                )
+                .expect("prepare fast-only dest + unregistered src")
+                .expect("fast overlap expected");
+            prepared.require_inhibit();
+            mm.commit_prepared_uffd_removal(prepared, &mm_arc)
+        };
+        assert_eq!(fast_only_retired.len(), 1);
+        assert_eq!(fast_only_woken.len(), 1);
+        assert!(fast_only_guard.is_armed());
+        assert!(mm_arc.lock().has_uffd_inhibit());
+        assert!(mm_arc.lock().uffd_ranges.is_empty());
+        drop(fast_only_retired);
+        drop(fast_only_woken);
+        drop(fast_only_guard);
+        assert!(!mm_arc.lock().has_uffd_inhibit());
+        assert_eq!(mm_arc.lock().uffd_ranges.capacity(), 0);
     }
 
     #[test]
