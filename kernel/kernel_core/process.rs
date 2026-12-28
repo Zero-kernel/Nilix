@@ -4340,9 +4340,10 @@ pub struct MmState {
     /// per-fork heap allocations.
     pub elf_segments: Option<Arc<Vec<(usize, usize)>>>,
 
-    /// Demand-paged file-backed ELF `PT_LOAD` segment descriptors installed on
-    /// `execve()` for large regular-file executables and shared via `Arc` across
-    /// `fork()`. `None` for eager-loaded images (zero per-process heap overhead).
+    /// Demand-paged ELF `PT_LOAD` segment descriptors (file-backed demand
+    /// segments for large regular-file executables and demand-zero anonymous
+    /// BSS tails for `execve()` images), shared via `Arc` across `fork()`.
+    /// `None` when an image has neither (zero per-process heap overhead).
     pub elf_demand_segments: Option<Arc<Vec<crate::elf_loader::DemandElfSegment>>>,
 
     /// Saved auxiliary vector `(tag, val)` pairs populated on `execve` and shared via
@@ -4407,7 +4408,9 @@ pub struct MmState {
     /// Per-address-space `membarrier(2)` registration bitmask
     /// (`PRIVATE_EXPEDITED`, `PRIVATE_EXPEDITED_SYNC_CORE`, `GLOBAL_EXPEDITED`).
     /// Shared across `CLONE_VM` threads, inherited on `fork()`, and reset to `0` on `exec()`.
-    pub membarrier_state: u32,
+    /// Stored as `u8` (only bits 0..=2 exist) so `MmState` stays within the 888-byte
+    /// 1x boot `CoreProcess` budget alongside `elf_unfaulted_pages`.
+    pub membarrier_state: u8,
 
     /// N4: Linux address-space dumpability (`SUID_DUMP_USER` = `true`,
     /// `SUID_DUMP_DISABLE` = `false`). Inherited on `fork()`, reset on `exec()`
@@ -4425,6 +4428,14 @@ pub struct MmState {
     /// Cgroup memory bytes charged by the ELF loader for PT_LOAD segments
     /// and the initial user stack. Uncharged on last-exit or subsequent exec.
     pub elf_charged_bytes: u64,
+
+    /// Unfaulted 4 KiB page count covered by `elf_demand_segments` (file-backed
+    /// demand ELF segments and demand-zero anonymous BSS tails). Never charged
+    /// to cgroup memory; decremented by 1 page as each demand ELF page faults in
+    /// so `elf_as_bytes()` stays invariant for `RLIMIT_AS` checks. Stored as `u32`
+    /// (up to 16 TiB, matching `private_file_resident_pages`/`shared_fault_resident_pages`)
+    /// so `MmState` stays within the 888-byte 1x boot `CoreProcess` budget.
+    pub elf_unfaulted_pages: u32,
 
     /// Cgroup MEMORY-controller bytes charged for the INTERMEDIATE
     /// page-table frames (PT/PD/PDPT) that `map_to` allocated to back this
@@ -4816,6 +4827,26 @@ impl MmState {
         false
     }
 
+    /// Total virtual address-space bytes attributed to loaded ELF segments
+    /// (both resident/charged pages and unfaulted demand-paged/BSS tails) plus
+    /// committed user stack, for `RLIMIT_AS` admission checks.
+    #[inline]
+    pub fn elf_as_bytes(&self) -> u64 {
+        self.elf_charged_bytes
+            .saturating_add(u64::from(self.elf_unfaulted_pages).saturating_mul(4096))
+    }
+
+    /// Account a newly faulted 4 KiB demand page into `elf_charged_bytes`,
+    /// transferring one page out of `elf_unfaulted_pages` for `DemandSource::Elf`
+    /// faults so `elf_as_bytes()` remains invariant across demand BSS / ELF faults.
+    #[inline]
+    pub(crate) fn commit_elf_demand_page_charge(&mut self, is_elf_demand: bool) {
+        self.elf_charged_bytes = self.elf_charged_bytes.saturating_add(4096);
+        if is_elf_demand {
+            self.elf_unfaulted_pages = self.elf_unfaulted_pages.saturating_sub(1);
+        }
+    }
+
     /// Find an unmapped, `align`-aligned half-open gap `[base, base + len)`
     /// inside `[min_addr, max_addr)` that avoids all VMAs in `self.mmap_regions`,
     /// all loaded ELF segments (`self.elf_segments` / `self.elf_demand_segments`),
@@ -4998,7 +5029,6 @@ impl MmState {
         None
     }
 
-    /// Return `true` if `page_base` belongs to a direct-map-unmapped
     /// Current mandatory `memfd_secret(447)` locked bytes charged to this address space.
     #[inline]
     pub fn secret_locked_vm_bytes(&self) -> u64 {
@@ -5027,6 +5057,7 @@ impl MmState {
         Ok(counter)
     }
 
+    /// Return `true` if `page_base` belongs to a direct-map-unmapped
     /// `memfd_secret(447)` region (must never be read/written via `phys_to_virt`
     /// by `ptrace`, `process_vm_readv`/`writev`, or coredump).
     #[inline]
@@ -6386,6 +6417,7 @@ impl MmState {
             dumpable: true,
             user_ns: crate::user_namespace::root_user_namespace(),
             elf_charged_bytes: 0,
+            elf_unfaulted_pages: 0,
             pt_charged_bytes: 0,
             // Fresh AS — empty ledger, no inherited
             // basis, authoritative (INVARIANT I' holds: 0 == 0 + 0).
@@ -14491,6 +14523,7 @@ impl Process {
             mm.record_pt_charge(&load_result.pt_frames);
         }
         mm.elf_charged_bytes = load_result.charged_bytes;
+        mm.elf_unfaulted_pages = 0;
         mm.elf_segments = elf_segments;
         mm.stack_floor_committed = load_result.stack_floor as usize;
         mm.stack_top = load_result.stack_top as usize;
@@ -34121,6 +34154,7 @@ fn detach_sole_owner_mm_for_exit(
         total_uncharge = total_uncharge.saturating_add(elf_bytes);
         mm.elf_charged_bytes = 0;
     }
+    mm.elf_unfaulted_pages = 0;
 
     let pt_bytes = mm.pt_charged_bytes;
     if pt_bytes > 0 {
@@ -34254,6 +34288,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
             total_uncharge = total_uncharge.saturating_add(elf_bytes);
             mm.elf_charged_bytes = 0;
         }
+        mm.elf_unfaulted_pages = 0;
 
         // Uncharge the page-table-frame kmem (PT/PD/PDPT frames charged
         // by sys_mmap). The intermediate tables are freed below by
