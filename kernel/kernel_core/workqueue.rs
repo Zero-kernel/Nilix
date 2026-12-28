@@ -1039,6 +1039,10 @@ struct WorkqueueCore {
     /// so `try_queue_work_nosleep` NEVER invokes blocking `wait_q.wake_all()`
     /// (`SOCKET_WAITERS`/`PROCESS_TABLE`/`Process` locks).
     deferred_wake_pending: AtomicBool,
+    /// Conservative fast-path hint set under `inner.lock()` whenever at least
+    /// one delayed work item is queued, avoiding spurious `inner.lock()`
+    /// contention from global delayed-work scans on idle queues.
+    has_delayed_work: AtomicBool,
     workers_started: AtomicBool,
     starting_workers: AtomicBool,
     /// Set when the last backing worker exited abnormally while work remained,
@@ -1602,6 +1606,7 @@ impl WorkqueueCore {
             inner: Mutex::new(inner),
             wait_q: net::WaitQueue::new(HeapClass::Scheduler),
             deferred_wake_pending: AtomicBool::new(false),
+            has_delayed_work: AtomicBool::new(false),
             workers_started: AtomicBool::new(false),
             starting_workers: AtomicBool::new(false),
             needs_worker_respawn: AtomicBool::new(false),
@@ -2017,6 +2022,7 @@ impl WorkqueueCore {
                 func,
                 arg,
             })?;
+            self.has_delayed_work.store(true, Ordering::Release);
             inner.live_workers == 0 && (self.auto_start_workers || inner.ever_started_workers)
         };
         if need_respawn {
@@ -2049,6 +2055,9 @@ impl WorkqueueCore {
     /// so `poll_all_delayed_work` does not re-arm soft-progress on every syscall
     /// safe point; draining a `pending` slot immediately rearms promotion.
     pub fn poll_delayed_work_with_next(&self, now_ms: u64) -> (usize, Option<u64>) {
+        if !self.has_delayed_work.load(Ordering::Acquire) {
+            return (0, None);
+        }
         let mut promoted = 0usize;
         let next_deadline = {
             let mut inner = self.inner.lock();
@@ -2072,6 +2081,9 @@ impl WorkqueueCore {
                     arg: d.arg,
                 });
                 promoted += 1;
+            }
+            if inner.delayed.is_empty() {
+                self.has_delayed_work.store(false, Ordering::Release);
             }
             inner.delayed_backpressured = backpressured;
             if backpressured {
@@ -3147,6 +3159,7 @@ mod tests {
                 inner: Mutex::new(WorkqueueInner::new()),
                 wait_q: net::WaitQueue::new(HeapClass::Scheduler),
                 deferred_wake_pending: AtomicBool::new(false),
+                has_delayed_work: AtomicBool::new(false),
                 workers_started: AtomicBool::new(false),
                 starting_workers: AtomicBool::new(false),
                 needs_worker_respawn: AtomicBool::new(false),
@@ -3172,6 +3185,7 @@ mod tests {
             inner: Mutex::new(WorkqueueInner::new()),
             wait_q: net::WaitQueue::new(HeapClass::Scheduler),
             deferred_wake_pending: AtomicBool::new(false),
+            has_delayed_work: AtomicBool::new(false),
             workers_started: AtomicBool::new(false),
             starting_workers: AtomicBool::new(false),
             needs_worker_respawn: AtomicBool::new(false),
