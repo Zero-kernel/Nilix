@@ -25,8 +25,6 @@
 
 use alloc::string::String;
 use core::fmt::Write;
-#[cfg(test)]
-use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use mm::{AdmittedMap, AdmittedVec, HeapClass};
 use spin::RwLock;
@@ -1202,12 +1200,22 @@ fn is_valid_nat_host_ip(ip: Ipv4Addr) -> bool {
 static NAT_ANY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NAT_STATE: RwLock<NatState> = RwLock::new(NatState::new());
 #[cfg(test)]
-static NAT_WRITE_LOCK_ACQUIRES: AtomicUsize = AtomicUsize::new(0);
+extern crate std;
+#[cfg(test)]
+std::thread_local! {
+    static NAT_WRITE_LOCK_ACQUIRES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+fn nat_write_lock_acquires() -> usize {
+    NAT_WRITE_LOCK_ACQUIRES.with(|c| c.get())
+}
 
 #[inline]
 fn lock_nat_write() -> spin::RwLockWriteGuard<'static, NatState> {
     #[cfg(test)]
-    NAT_WRITE_LOCK_ACQUIRES.fetch_add(1, Ordering::Relaxed);
+    NAT_WRITE_LOCK_ACQUIRES.with(|c| c.set(c.get().wrapping_add(1)));
     NAT_STATE.write()
 }
 
@@ -1313,16 +1321,33 @@ pub fn nat_add_rule(ns_id: u64, rule: NatRule) -> Result<(), NatError> {
         }
     };
 
-    let mut state = lock_nat_write();
-    let cfg = state.ensure_ns_config(ns_id)?;
-    if cfg.rules.len() >= MAX_NAT_RULES_PER_NS {
-        return Err(NatError::TableFull);
+    let rule_oif = match validated {
+        NatRule::Masquerade { out_ifindex, .. } | NatRule::Snat { out_ifindex, .. } => out_ifindex,
+        NatRule::Dnat { .. } => 0,
+    };
+    let commit = || {
+        let mut state = lock_nat_write();
+        let cfg = state.ensure_ns_config(ns_id)?;
+        if cfg.rules.len() >= MAX_NAT_RULES_PER_NS {
+            state.prune_empty_ns_config(ns_id);
+            return Err(NatError::TableFull);
+        }
+        if cfg.rules.try_push(validated).is_err() {
+            state.prune_empty_ns_config(ns_id);
+            return Err(NatError::NoMemory);
+        }
+        NAT_ANY_ACTIVE.store(true, Ordering::Release);
+        Ok(())
+    };
+    if rule_oif != 0 && crate::is_virtual_ifindex(rule_oif) {
+        let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+        if !crate::virtual_ifindex_exists_in_ns(ns_id, rule_oif) {
+            return Err(NatError::InvalidArgument);
+        }
+        commit()
+    } else {
+        commit()
     }
-    cfg.rules
-        .try_push(validated)
-        .map_err(|_| NatError::NoMemory)?;
-    NAT_ANY_ACTIVE.store(true, Ordering::Release);
-    Ok(())
 }
 
 /// Flush all NAT rules and active bindings belonging to `ns_id` (preserves `ip_forward`).
@@ -1351,6 +1376,22 @@ pub fn nat_purge_ip(ns_id: u64, ip: Ipv4Addr) {
     if !NAT_ANY_ACTIVE.load(Ordering::Acquire) {
         return;
     }
+    // Fast read-only precheck so link/address teardown in namespaces with no
+    // active NAT bindings never contends on the global `NAT_STATE` write lock.
+    {
+        let state = NAT_STATE.read();
+        let has_binding = state
+            .by_orig
+            .range((
+                core::ops::Bound::Included(NatTuple::ns_min(ns_id)),
+                core::ops::Bound::Included(NatTuple::ns_max(ns_id)),
+            ))
+            .next()
+            .is_some();
+        if !has_binding {
+            return;
+        }
+    }
     let ip_bytes = ip.0;
     let mut state = lock_nat_write();
     drain_bindings_in_range(
@@ -1373,6 +1414,14 @@ pub fn nat_purge_ip(ns_id: u64, ip: Ipv4Addr) {
 pub fn nat_purge_ifindex(ns_id: u64, ifindex: u32) {
     if ifindex == 0 || !NAT_ANY_ACTIVE.load(Ordering::Acquire) {
         return;
+    }
+    // Fast read-only precheck so link teardown in namespaces without NAT config
+    // never contends on the global `NAT_STATE` write lock.
+    {
+        let state = NAT_STATE.read();
+        if !state.ns_configs.contains_key(&ns_id) {
+            return;
+        }
     }
     let mut state = lock_nat_write();
     if let Some(cfg) = state.ns_configs.get_mut(&ns_id) {
@@ -2579,9 +2628,12 @@ mod tests {
         let ns_id = 910_001;
         nat_drain_ns(ns_id);
 
+        let (oif_a, _oif_b) =
+            crate::veth::create_veth_pair(ns_id, "nat0", ns_id, "nat1").expect("create nat veth");
         set_ip_forward(ns_id, true).expect("enable forward");
         assert!(is_ip_forward_enabled(ns_id));
-        try_apply_nat_control_command(ns_id, "masquerade 10.200.0.0/24 oif 3")
+        let cmd = alloc::format!("masquerade 10.200.0.0/24 oif {}", oif_a);
+        try_apply_nat_control_command(ns_id, &cmd)
             .expect("recognized command")
             .expect("add masquerade rule");
 
@@ -2592,13 +2644,13 @@ mod tests {
         // Outbound packet from client -> server gets Masqueraded to router_ext_ip.
         let mut out_pkt = make_udp_ipv4_packet(client_ip, server_ip, 50000, 8080, b"hello-nat");
         assert_eq!(
-            apply_postrouting_nat(ns_id, 3, Some(router_ext_ip), &mut out_pkt, 1_000),
+            apply_postrouting_nat(ns_id, oif_a, Some(router_ext_ip), &mut out_pkt, 1_000),
             NatPostroutingOutcome::Translated
         );
         // Masquerade without egress IP must fail closed (Drop), never leaking raw private IP.
         let mut no_ip_pkt = make_udp_ipv4_packet(client_ip, server_ip, 50001, 8080, b"noleak");
         assert_eq!(
-            apply_postrouting_nat(ns_id, 3, None, &mut no_ip_pkt, 1_000),
+            apply_postrouting_nat(ns_id, oif_a, None, &mut no_ip_pkt, 1_000),
             NatPostroutingOutcome::Drop
         );
         let (ip_hdr, _, l4) = parse_ipv4(&out_pkt).expect("valid rewritten IPv4");
@@ -2626,7 +2678,7 @@ mod tests {
         let client2_ip = Ipv4Addr([10, 200, 0, 3]);
         let mut out2 = make_udp_ipv4_packet(client2_ip, server_ip, 50000, 8080, b"host2");
         assert_eq!(
-            apply_postrouting_nat(ns_id, 3, Some(router_ext_ip), &mut out2, 2_000),
+            apply_postrouting_nat(ns_id, oif_a, Some(router_ext_ip), &mut out2, 2_000),
             NatPostroutingOutcome::Translated
         );
         let (ip2, _, l42) = parse_ipv4(&out2).expect("valid host2 IPv4");
@@ -2639,6 +2691,7 @@ mod tests {
         assert_eq!(nat_sweep(2_000 + NAT_UDP_UNREPLIED_TTL_MS + 1), 1);
         assert_eq!(nat_sweep(1_500 + NAT_UDP_REPLIED_TTL_MS + 1), 1);
         nat_drain_ns(ns_id);
+        let _ = crate::veth::delete_veth_link(ns_id, oif_a);
     }
 
     #[test]
@@ -2889,6 +2942,8 @@ mod tests {
         // `NAT_ANY_ACTIVE`.
         let ns_id = 910_101;
         nat_drain_ns(ns_id);
+        let (oif, _peer) = crate::veth::create_veth_pair(ns_id, "natev0", ns_id, "natev1")
+            .expect("create nat eviction veth");
         let client_ip = Ipv4Addr([10, 201, 0, 2]);
         let ext_ip = Ipv4Addr([10, 0, 2, 16]);
         let server_ip = Ipv4Addr([10, 0, 2, 101]);
@@ -2897,7 +2952,7 @@ mod tests {
             NatRule::Masquerade {
                 src_net: Ipv4Addr([10, 201, 0, 0]),
                 prefix_len: 24,
-                out_ifindex: 4,
+                out_ifindex: oif,
             },
         )
         .expect("add masq");
@@ -2906,13 +2961,13 @@ mod tests {
         let mut bad_pkt = make_udp_ipv4_packet(client_ip, server_ip, 51000, 8080, b"corrupt");
         let last = bad_pkt.len() - 1;
         bad_pkt[last] ^= 0xff;
-        let writes_before = NAT_WRITE_LOCK_ACQUIRES.load(Ordering::Relaxed);
+        let writes_before = nat_write_lock_acquires();
         assert_eq!(
-            apply_postrouting_nat(ns_id, 4, Some(ext_ip), &mut bad_pkt, 1_000),
+            apply_postrouting_nat(ns_id, oif, Some(ext_ip), &mut bad_pkt, 1_000),
             NatPostroutingOutcome::Drop
         );
         assert_eq!(
-            NAT_WRITE_LOCK_ACQUIRES.load(Ordering::Relaxed),
+            nat_write_lock_acquires(),
             writes_before,
             "corrupt packet must not acquire NAT_STATE write lock"
         );
@@ -2920,26 +2975,27 @@ mod tests {
         // First valid forward packet creates the binding (1 write lock).
         let mut p1 = make_udp_ipv4_packet(client_ip, server_ip, 51001, 8080, b"first");
         assert_eq!(
-            apply_postrouting_nat(ns_id, 4, Some(ext_ip), &mut p1, 1_000),
+            apply_postrouting_nat(ns_id, oif, Some(ext_ip), &mut p1, 1_000),
             NatPostroutingOutcome::Translated
         );
 
         // Subsequent forward & reply hits must take ZERO write locks.
-        let writes_after_create = NAT_WRITE_LOCK_ACQUIRES.load(Ordering::Relaxed);
+        let writes_after_create = nat_write_lock_acquires();
         let mut p2 = make_udp_ipv4_packet(client_ip, server_ip, 51001, 8080, b"second");
         assert_eq!(
-            apply_postrouting_nat(ns_id, 4, Some(ext_ip), &mut p2, 2_000),
+            apply_postrouting_nat(ns_id, oif, Some(ext_ip), &mut p2, 2_000),
             NatPostroutingOutcome::Translated
         );
         let mut r1 = make_udp_ipv4_packet(server_ip, ext_ip, 8080, 51001, b"reply");
         assert!(apply_prerouting_nat(ns_id, &mut r1, 2_500).is_reverse_reply());
         assert_eq!(
-            NAT_WRITE_LOCK_ACQUIRES.load(Ordering::Relaxed),
+            nat_write_lock_acquires(),
             writes_after_create,
             "existing binding forward and reply hits must use read lock only"
         );
 
         nat_drain_ns(ns_id);
+        let _ = crate::veth::veth_drain_ns(ns_id);
         // Verify NAT_ANY_ACTIVE resets once no configs or bindings remain anywhere.
         let empty = {
             let st = NAT_STATE.read();
@@ -3137,6 +3193,8 @@ mod tests {
         mm::publish_heap_budgets();
         let ns_id = 910_102;
         nat_drain_ns(ns_id);
+        let (oif, _peer) = crate::veth::create_veth_pair(ns_id, "nattcp0", ns_id, "nattcp1")
+            .expect("create nat tcp veth");
 
         let client_ip = Ipv4Addr([10, 202, 0, 2]);
         let ext_ip = Ipv4Addr([10, 0, 2, 17]);
@@ -3146,7 +3204,7 @@ mod tests {
             NatRule::Masquerade {
                 src_net: Ipv4Addr([10, 202, 0, 0]),
                 prefix_len: 24,
-                out_ifindex: 5,
+                out_ifindex: oif,
             },
         )
         .expect("add masq");
@@ -3154,7 +3212,7 @@ mod tests {
         // 3-way TCP handshake: SYN -> SYN-ACK -> ACK => TcpEstablished.
         let mut syn = make_tcp_ipv4_packet(client_ip, server_ip, 52000, 443, TCP_FLAG_SYN, &[]);
         assert_eq!(
-            apply_postrouting_nat(ns_id, 5, Some(ext_ip), &mut syn, 1_000),
+            apply_postrouting_nat(ns_id, oif, Some(ext_ip), &mut syn, 1_000),
             NatPostroutingOutcome::Translated
         );
         let mut syn_ack = make_tcp_ipv4_packet(
@@ -3168,7 +3226,7 @@ mod tests {
         assert!(apply_prerouting_nat(ns_id, &mut syn_ack, 1_010).is_reverse_reply());
         let mut ack = make_tcp_ipv4_packet(client_ip, server_ip, 52000, 443, TCP_FLAG_ACK, &[]);
         assert_eq!(
-            apply_postrouting_nat(ns_id, 5, Some(ext_ip), &mut ack, 1_020),
+            apply_postrouting_nat(ns_id, oif, Some(ext_ip), &mut ack, 1_020),
             NatPostroutingOutcome::Translated
         );
 
@@ -3192,7 +3250,7 @@ mod tests {
         // FIN transitions an established TCP flow to Closing (120s TTL).
         let mut syn2 = make_tcp_ipv4_packet(client_ip, server_ip, 52001, 443, TCP_FLAG_SYN, &[]);
         assert_eq!(
-            apply_postrouting_nat(ns_id, 5, Some(ext_ip), &mut syn2, 10_000),
+            apply_postrouting_nat(ns_id, oif, Some(ext_ip), &mut syn2, 10_000),
             NatPostroutingOutcome::Translated
         );
         let mut syn_ack2 = make_tcp_ipv4_packet(
@@ -3206,7 +3264,7 @@ mod tests {
         assert!(apply_prerouting_nat(ns_id, &mut syn_ack2, 10_010).is_reverse_reply());
         let mut ack2 = make_tcp_ipv4_packet(client_ip, server_ip, 52001, 443, TCP_FLAG_ACK, &[]);
         assert_eq!(
-            apply_postrouting_nat(ns_id, 5, Some(ext_ip), &mut ack2, 10_020),
+            apply_postrouting_nat(ns_id, oif, Some(ext_ip), &mut ack2, 10_020),
             NatPostroutingOutcome::Translated
         );
         let mut fin2 = make_tcp_ipv4_packet(
@@ -3218,12 +3276,13 @@ mod tests {
             &[],
         );
         assert_eq!(
-            apply_postrouting_nat(ns_id, 5, Some(ext_ip), &mut fin2, 10_030),
+            apply_postrouting_nat(ns_id, oif, Some(ext_ip), &mut fin2, 10_030),
             NatPostroutingOutcome::Translated
         );
         assert_eq!(nat_sweep(10_030 + NAT_TCP_CLOSING_TTL_MS - 1), 0);
         assert_eq!(nat_sweep(10_030 + NAT_TCP_CLOSING_TTL_MS), 1);
 
         nat_drain_ns(ns_id);
+        let _ = crate::veth::veth_drain_ns(ns_id);
     }
 }
