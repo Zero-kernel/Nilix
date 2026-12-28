@@ -3258,6 +3258,92 @@ const DEFERRED_URING_ENOMEM_BACKOFF_NS: u64 = DEFERRED_URING_ENOMEM_BACKOFF_MS *
 static DEFERRED_URING_ENOMEM_RETRY_RING_IDS: [AtomicU64; DEFERRED_URING_ENOMEM_RETRY_SLOTS] =
     [const { AtomicU64::new(0) }; DEFERRED_URING_ENOMEM_RETRY_SLOTS];
 static DEFERRED_URING_ENOMEM_RETRY_OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+/// Lock-free deferred completion-drain handoff queue used when a readiness
+/// callback (`has_pending_cqes` under `FilesTable`) flushes an overflow CQE
+/// into the shared CQ ring on an idle ring (`DRAIN_IDLE`), guaranteeing
+/// timely count-timeout completion without acquiring `async_reqs` under
+/// `FilesTable` (`A18-M1 / C17-M1`).
+const DEFERRED_URING_COMPLETION_DRAIN_SLOTS: usize = 32;
+static DEFERRED_URING_COMPLETION_DRAIN_RING_IDS: [AtomicU64;
+    DEFERRED_URING_COMPLETION_DRAIN_SLOTS] =
+    [const { AtomicU64::new(0) }; DEFERRED_URING_COMPLETION_DRAIN_SLOTS];
+static DEFERRED_URING_COMPLETION_DRAIN_OVERFLOW: AtomicBool = AtomicBool::new(false);
+static DEFERRED_URING_COMPLETION_DRAIN_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Strictly non-sleeping, non-blocking, lock-free deferred work handoff safe
+/// to invoke while holding leaf/table locks such as `FilesTable` (never runs
+/// `drain_deferred_uring_perf_wakes_process_ctx` inline and never calls
+/// sleeping `schedule_work`).
+#[inline]
+fn schedule_deferred_uring_perf_wake_work_nosleep() {
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if DEFERRED_URING_WAKE_WORK_QUEUED
+        .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+        .is_err()
+    {
+        return;
+    }
+    let queued = {
+        #[cfg(feature = "host_harness")]
+        {
+            crate::workqueue::system_wq().is_some_and(|wq| wq.workers_started())
+                && crate::workqueue::try_schedule_work_nosleep(
+                    drain_deferred_uring_perf_wakes_work,
+                    0,
+                )
+                .is_ok()
+        }
+        #[cfg(not(feature = "host_harness"))]
+        {
+            crate::workqueue::try_schedule_work_nosleep(drain_deferred_uring_perf_wakes_work, 0)
+                .is_ok()
+        }
+    };
+    if !queued {
+        DEFERRED_URING_WAKE_WORK_QUEUED.store(false, Ordering::Release);
+        DEFERRED_URING_WAKE_WORK_RETRY.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_PERF_PROCESS_WORK,
+        );
+    }
+}
+
+#[inline]
+fn enqueue_deferred_uring_completion_drain_nosleep(ring_id: u64) {
+    if ring_id == 0 {
+        return;
+    }
+    let start = (ring_id as usize) % DEFERRED_URING_COMPLETION_DRAIN_SLOTS;
+    let mut queued = false;
+    for off in 0..DEFERRED_URING_COMPLETION_DRAIN_SLOTS {
+        let slot = &DEFERRED_URING_COMPLETION_DRAIN_RING_IDS
+            [(start + off) % DEFERRED_URING_COMPLETION_DRAIN_SLOTS];
+        let cur = slot.load(Ordering::Acquire);
+        if cur == ring_id {
+            queued = true;
+            break;
+        }
+        if cur == 0 {
+            match slot.compare_exchange(0, ring_id, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => {
+                    queued = true;
+                    break;
+                }
+                Err(existing) if existing == ring_id => {
+                    queued = true;
+                    break;
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    if !queued {
+        DEFERRED_URING_COMPLETION_DRAIN_OVERFLOW.store(true, Ordering::Release);
+    }
+    DEFERRED_URING_COMPLETION_DRAIN_PENDING.store(true, Ordering::Release);
+    schedule_deferred_uring_perf_wake_work_nosleep();
+}
 static DEFERRED_URING_ENOMEM_RETRY_PENDING: AtomicBool = AtomicBool::new(false);
 static DEFERRED_URING_ENOMEM_RETRY_SCHEDULED: AtomicBool = AtomicBool::new(false);
 static DEFERRED_URING_ENOMEM_RETRY_NEXT_NS: AtomicU64 = AtomicU64::new(0);
@@ -3698,6 +3784,8 @@ fn has_pending_deferred_uring_wakes() -> bool {
         || DEFERRED_URING_EPOLL_WAKE_OVERFLOW.load(Ordering::Acquire)
         || URING_TRACKED_KEY_DIRTY.load(Ordering::Acquire)
         || DEFERRED_URING_FALLBACK_OVERFLOW.load(Ordering::Acquire)
+        || DEFERRED_URING_COMPLETION_DRAIN_PENDING.load(Ordering::Acquire)
+        || DEFERRED_URING_COMPLETION_DRAIN_OVERFLOW.load(Ordering::Acquire)
     {
         return true;
     }
@@ -3708,6 +3796,12 @@ fn has_pending_deferred_uring_wakes() -> bool {
         return true;
     }
     if DEFERRED_URING_EPOLL_WAKE_IDS
+        .iter()
+        .any(|s| s.load(Ordering::Acquire) != 0)
+    {
+        return true;
+    }
+    if DEFERRED_URING_COMPLETION_DRAIN_RING_IDS
         .iter()
         .any(|s| s.load(Ordering::Acquire) != 0)
     {
@@ -3937,6 +4031,7 @@ fn drain_deferred_uring_perf_wakes_process_ctx() {
                     let st = IO_URING_RINGS.lock().get(&rid).and_then(|w| w.upgrade());
                     if let Some(state) = st {
                         let _ = check_async_polls(&state);
+                        let _ = flush_retained_completions_for_enter(&state);
                     }
                 }
                 let Some(next) = rids[n - 1].checked_add(1) else {
@@ -3945,6 +4040,69 @@ fn drain_deferred_uring_perf_wakes_process_ctx() {
                 cursor = next;
                 if n < rids.len() {
                     break;
+                }
+            }
+        }
+
+        // 6. Drain deferred completion-drain handoffs queued by lock-free
+        //    readiness overflow flushes (`A18-M1 / C17-M1`).
+        if DEFERRED_URING_COMPLETION_DRAIN_PENDING.swap(false, Ordering::AcqRel)
+            || DEFERRED_URING_COMPLETION_DRAIN_OVERFLOW.load(Ordering::Acquire)
+            || DEFERRED_URING_COMPLETION_DRAIN_RING_IDS
+                .iter()
+                .any(|s| s.load(Ordering::Acquire) != 0)
+        {
+            let mut drain_ids = [0u64; DEFERRED_URING_COMPLETION_DRAIN_SLOTS];
+            let mut drain_cnt = 0usize;
+            for slot in DEFERRED_URING_COMPLETION_DRAIN_RING_IDS.iter() {
+                let rid = slot.swap(0, Ordering::AcqRel);
+                if rid != 0 {
+                    drain_ids[drain_cnt] = rid;
+                    drain_cnt += 1;
+                }
+            }
+            let drain_overflow =
+                DEFERRED_URING_COMPLETION_DRAIN_OVERFLOW.swap(false, Ordering::AcqRel);
+            for &rid in drain_ids.iter().take(drain_cnt) {
+                let st = IO_URING_RINGS.lock().get(&rid).and_then(|w| w.upgrade());
+                if let Some(state) = st {
+                    drain_ring_completions(&state);
+                }
+            }
+            if drain_overflow {
+                let mut cursor = 0u64;
+                loop {
+                    let mut rids = [0u64; 16];
+                    let mut n = 0usize;
+                    {
+                        let rings = IO_URING_RINGS.lock();
+                        for (&rid, _) in rings.range(cursor..=u64::MAX) {
+                            rids[n] = rid;
+                            n += 1;
+                            if n == rids.len() {
+                                break;
+                            }
+                        }
+                    }
+                    if n == 0 {
+                        break;
+                    }
+                    for &rid in rids.iter().take(n) {
+                        if drain_ids[..drain_cnt].contains(&rid) {
+                            continue;
+                        }
+                        let st = IO_URING_RINGS.lock().get(&rid).and_then(|w| w.upgrade());
+                        if let Some(state) = st {
+                            drain_ring_completions(&state);
+                        }
+                    }
+                    let Some(next) = rids[n - 1].checked_add(1) else {
+                        break;
+                    };
+                    cursor = next;
+                    if n < rids.len() {
+                        break;
+                    }
                 }
             }
         }
@@ -4128,47 +4286,52 @@ fn io_uring_timeout_work(req_id_arg: usize) {
                 match wq.queue_delayed_work(io_uring_timeout_work, req_id as usize, delay_ms.max(1))
                 {
                     Ok(wid) => {
-                        let stored = {
+                        let (stored, satisfied_now) = {
                             let mut reqs = state.async_reqs.lock();
                             if let Some(entry) =
                                 reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
                             {
-                                if matches!(
-                                    entry.kind,
+                                match entry.kind {
                                     AsyncReqKind::Timeout {
+                                        start_cq_seq,
+                                        target_events,
+                                        linked_target_id: lt,
                                         timer_gen,
                                         claimed_by_worker: false,
                                         satisfied_pending: false,
                                         completed_res: None,
                                         ..
-                                    } if timer_gen == expected_gen
-                                ) {
-                                    entry.work_id = Some(wid);
-                                    true
-                                } else {
-                                    // Keep the timer only if a newly queued
-                                    // callback already fired on a still-live
-                                    // entry (`timer_gen != expected_gen`); if
-                                    // the entry was canceled/completed/claimed
-                                    // in place, cancel `wid` immediately.
-                                    matches!(
-                                        entry.kind,
-                                        AsyncReqKind::Timeout {
-                                            timer_gen,
-                                            claimed_by_worker: false,
-                                            satisfied_pending: false,
-                                            completed_res: None,
-                                            ..
-                                        } if timer_gen != expected_gen
-                                    )
+                                    } => {
+                                        let sat = lt.is_none()
+                                            && count_timeout_is_satisfied(
+                                                &state,
+                                                start_cq_seq,
+                                                target_events,
+                                                false,
+                                            );
+                                        if sat {
+                                            (false, true)
+                                        } else if timer_gen == expected_gen {
+                                            entry.work_id = Some(wid);
+                                            (true, false)
+                                        } else {
+                                            // Newly queued callback already fired on a
+                                            // still-live entry (`timer_gen != expected_gen`).
+                                            (true, false)
+                                        }
+                                    }
+                                    _ => (false, false),
                                 }
                             } else {
-                                false
+                                (false, false)
                             }
                         };
                         if !stored {
                             let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
                             let _ = wq.cancel_work_sync(wid);
+                            if satisfied_now {
+                                drain_ring_completions(&state);
+                            }
                         }
                         rearmed = true;
                     }
@@ -4189,64 +4352,142 @@ fn io_uring_timeout_work(req_id_arg: usize) {
             }
         };
         if !rearmed {
-            // Do not strand a timeout on an idle ring if re-arming fails, but
-            // ONLY roll back if no concurrent cancel, completion, worker claim,
-            // satisfaction, or newer timer_gen intervened (`A17-M3`).
-            let removed = {
+            // Do not strand a timeout on an idle ring if re-arming fails,
+            // ONLY commit `-EAGAIN` if no concurrent cancel/completion/claim/
+            // satisfaction/rearm intervened (`A17-M3`), and retain `-EAGAIN`
+            // durably in place inside `state.async_reqs` whenever CQ+overflow
+            // are saturated (`A18-B1 / C17-B1`, zero emergency-queue drops).
+            #[allow(clippy::large_enum_variant)]
+            enum RearmFailAction {
+                PostedAndRemoved {
+                    entry: AsyncReqEntry,
+                    is_standalone: bool,
+                },
+                RetainedInPlace {
+                    linked_timeout_id: Option<u64>,
+                },
+                DrainSatisfied,
+                NoOp,
+            }
+            let action = {
                 let mut reqs = state.async_reqs.lock();
                 if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) {
-                    let can_fail_rearm = match reqs.as_slice()[pos].kind {
+                    let state_info = match reqs.as_slice()[pos].kind {
                         AsyncReqKind::Timeout {
                             start_cq_seq,
                             target_events,
                             linked_target_id: lt,
                             timer_gen,
                             claimed_by_worker: false,
-                            satisfied_pending: false,
+                            satisfied_pending,
                             completed_res: None,
                             ..
                         } => {
-                            timer_gen == expected_gen
-                                && (lt.is_some()
-                                    || !count_timeout_is_satisfied(
-                                        &state,
-                                        start_cq_seq,
-                                        target_events,
-                                        false,
-                                    ))
+                            let sat = lt.is_none()
+                                && count_timeout_is_satisfied(
+                                    &state,
+                                    start_cq_seq,
+                                    target_events,
+                                    satisfied_pending,
+                                );
+                            if sat {
+                                Some((true, lt))
+                            } else if timer_gen == expected_gen && !satisfied_pending {
+                                Some((false, lt))
+                            } else {
+                                None
+                            }
                         }
-                        _ => false,
+                        _ => None,
                     };
-                    if can_fail_rearm {
-                        let t = reqs.remove(pos);
-                        if let Some(AsyncReqEntry {
-                            kind:
-                                AsyncReqKind::Timeout {
-                                    linked_target_id: Some(tid),
-                                    ..
-                                },
-                            ..
-                        }) = t.as_ref()
-                        {
-                            if let Some(target) =
-                                reqs.as_mut_slice().iter_mut().find(|r| r.req_id == *tid)
+                    match state_info {
+                        Some((true, _)) => RearmFailAction::DrainSatisfied,
+                        Some((false, lt)) => {
+                            let user_data = reqs.as_slice()[pos].user_data;
+                            let is_standalone = lt.is_none();
+                            if let Some(tid) = lt {
+                                if let Some(target) =
+                                    reqs.as_mut_slice().iter_mut().find(|r| r.req_id == tid)
+                                {
+                                    if target.linked_timeout_id == Some(req_id) {
+                                        target.linked_timeout_id = None;
+                                    }
+                                }
+                            }
+                            if write_cqe_slot_full(
+                                &state,
+                                user_data,
+                                SyscallError::EAGAIN as i32,
+                                0,
+                                false,
+                                is_standalone,
+                                None,
+                                0,
+                                false,
+                            )
+                            .is_some()
                             {
-                                if target.linked_timeout_id == Some(req_id) {
-                                    target.linked_timeout_id = None;
+                                if let Some(mut entry) = reqs.remove(pos) {
+                                    entry.work_id = None;
+                                    RearmFailAction::PostedAndRemoved {
+                                        entry,
+                                        is_standalone,
+                                    }
+                                } else {
+                                    RearmFailAction::NoOp
+                                }
+                            } else {
+                                reqs.as_mut_slice()[pos].work_id = None;
+                                if let AsyncReqKind::Timeout {
+                                    ref mut claimed_by_worker,
+                                    ref mut completed_res,
+                                    ..
+                                } = reqs.as_mut_slice()[pos].kind
+                                {
+                                    *claimed_by_worker = false;
+                                    *completed_res = Some(SyscallError::EAGAIN as i32);
+                                }
+                                let attached_lt = if is_standalone {
+                                    reqs.as_mut_slice()[pos].linked_timeout_id.take()
+                                } else {
+                                    None
+                                };
+                                RearmFailAction::RetainedInPlace {
+                                    linked_timeout_id: attached_lt,
                                 }
                             }
                         }
-                        t
-                    } else {
-                        None
+                        None => RearmFailAction::NoOp,
                     }
                 } else {
-                    None
+                    RearmFailAction::NoOp
                 }
             };
-            if let Some(mut entry) = removed {
-                entry.work_id = None;
-                finalize_removed_async_req(&state, entry, SyscallError::EAGAIN as i32, 0);
+            match action {
+                RearmFailAction::PostedAndRemoved {
+                    entry,
+                    is_standalone,
+                } => {
+                    let _ = finalize_removed_async_req_inner(
+                        &state,
+                        entry,
+                        SyscallError::EAGAIN as i32,
+                        0,
+                        is_standalone,
+                        true,
+                    );
+                    drain_ring_completions(&state);
+                }
+                RearmFailAction::RetainedInPlace { linked_timeout_id } => {
+                    let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
+                    if let Some(lt_id) = linked_timeout_id {
+                        cancel_linked_timeout_no_drain(&state, lt_id);
+                    }
+                }
+                RearmFailAction::DrainSatisfied => {
+                    drain_ring_completions(&state);
+                }
+                RearmFailAction::NoOp => {}
             }
         }
     }
@@ -4561,10 +4802,13 @@ impl IoUringState {
         // Must NOT acquire `self.async_reqs` here because bare-metal fast
         // poll/select invokes `poll_ready()` while holding `FilesTable`
         // (`A17-B2`). `flush_cq_overflow_raw` advances monotonic
-        // `cq_non_timeout_seq` and sets `DRAIN_NEEDED` under `submit_lock ->
-        // cq_overflow` only, which already protects satisfied timeouts against
-        // expiry/cancellation via `count_timeout_is_satisfied`.
-        let _ = flush_cq_overflow_raw(self);
+        // `cq_non_timeout_seq` under `submit_lock -> cq_overflow` only; if no
+        // completion drain is active (`DRAIN_IDLE`), hand off a lock-free
+        // deferred drain so newly satisfied count timeouts complete promptly
+        // without waiting for another ring op (`A18-M1 / C17-M1`).
+        if flush_cq_overflow_raw(self) && !mark_completion_drain_needed_if_active(self) {
+            enqueue_deferred_uring_completion_drain_nosleep(self.id);
+        }
         let cq_head = self
             .ring_pages
             .load_u32_acquire(RING_OFF_CQ_HEAD)
@@ -4648,6 +4892,14 @@ static TEST_BEFORE_REPARK_UNDER_GUARD_HOOK: spin::Mutex<Option<fn(u64)>> = spin:
 #[cfg(test)]
 static TEST_TIMEOUT_REARM_BEFORE_ROLLBACK_HOOK: spin::Mutex<Option<fn(u64, u64)>> =
     spin::Mutex::new(None);
+#[cfg(test)]
+static TEST_TIMEOUT_BEFORE_STORE_WORK_ID_HOOK: spin::Mutex<Option<fn(u64, u64)>> =
+    spin::Mutex::new(None);
+#[cfg(test)]
+static TEST_EXEC_SWEEP_AFTER_ACTION_HOOK: spin::Mutex<Option<fn(u64, u64)>> =
+    spin::Mutex::new(None);
+#[cfg(test)]
+static TEST_EXEC_SWEEP_PASS_RESTART_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 /// RAII guard holding `remaining` atomically reserved, pre-backed CQE slots on
 /// `state` (maintained under `submit_lock` + `cq_overflow.lock()`). Any unused
@@ -6167,13 +6419,21 @@ const DRAIN_ACTIVE: u8 = 1;
 const DRAIN_NEEDED: u8 = 2;
 
 #[inline]
-fn mark_completion_drain_needed(state: &IoUringState) {
-    let _ = state.completion_drain_state.compare_exchange(
+fn mark_completion_drain_needed_if_active(state: &IoUringState) -> bool {
+    match state.completion_drain_state.compare_exchange(
         DRAIN_ACTIVE,
         DRAIN_NEEDED,
         Ordering::AcqRel,
         Ordering::Acquire,
-    );
+    ) {
+        Ok(_) | Err(DRAIN_NEEDED) => true,
+        Err(_) => false,
+    }
+}
+
+#[inline]
+fn mark_completion_drain_needed(state: &IoUringState) {
+    let _ = mark_completion_drain_needed_if_active(state);
 }
 
 /// Shared satisfaction predicate for standalone count-based `IORING_OP_TIMEOUT`
@@ -7416,7 +7676,9 @@ fn check_async_polls(state: &IoUringState) -> usize {
 
 #[inline]
 fn cq_has_free_slot(state: &IoUringState) -> bool {
-    let _ = flush_cq_overflow_raw(state);
+    if flush_cq_overflow_raw(state) && !mark_completion_drain_needed_if_active(state) {
+        enqueue_deferred_uring_completion_drain_nosleep(state.id);
+    }
     if (state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW) != 0 {
         return false;
     }
@@ -9278,6 +9540,13 @@ fn sweep_io_uring_state_for_exec(
                     notify_cqe_published(state, true);
                     mark_completion_drain_needed(state);
                 }
+                #[cfg(test)]
+                {
+                    let hook = *TEST_EXEC_SWEEP_AFTER_ACTION_HOOK.lock();
+                    if let Some(f) = hook {
+                        f(state.id, scan_after_req_id);
+                    }
+                }
                 continue;
             }
             None => {}
@@ -9298,6 +9567,9 @@ fn sweep_io_uring_state_for_exec(
             // and transitioned to idle while higher-ID entries were processed;
             // restart from 0 so its pre-exec resources/chains are guaranteed
             // detached (`A17-M1`).
+            #[cfg(test)]
+            // lint-fetch-add: allow
+            TEST_EXEC_SWEEP_PASS_RESTART_COUNT.fetch_add(1, Ordering::AcqRel);
             scan_after_req_id = 0;
             pass_saw_in_progress = false;
             continue;
@@ -10031,25 +10303,62 @@ fn arm_async_timeout(
         } else {
             match wq.queue_delayed_work(io_uring_timeout_work, req_id as usize, delay_ms.max(1)) {
                 Ok(wid) => {
-                    let keep_timer = {
+                    #[cfg(test)]
+                    {
+                        let hook = *TEST_TIMEOUT_BEFORE_STORE_WORK_ID_HOOK.lock();
+                        if let Some(f) = hook {
+                            f(state.id, req_id);
+                        }
+                    }
+                    let (keep_timer, satisfied_now) = {
                         let mut reqs = state.async_reqs.lock();
                         if let Some(entry) =
                             reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
                         {
-                            // Only store `wid` if `io_uring_timeout_work` has NOT already
-                            // started firing (`timer_gen == 0`), avoiding any race where
-                            // we overwrite the cleared handle of an executing callback.
-                            if matches!(entry.kind, AsyncReqKind::Timeout { timer_gen: 0, .. }) {
-                                entry.work_id = Some(wid);
+                            // Store `wid` ONLY if the timeout is still live,
+                            // unclaimed, non-terminal, and not count-satisfied
+                            // (`A18-M2`).
+                            match entry.kind {
+                                AsyncReqKind::Timeout {
+                                    start_cq_seq,
+                                    target_events,
+                                    linked_target_id: lt,
+                                    timer_gen,
+                                    claimed_by_worker: false,
+                                    satisfied_pending: false,
+                                    completed_res: None,
+                                    ..
+                                } => {
+                                    let sat = lt.is_none()
+                                        && count_timeout_is_satisfied(
+                                            state,
+                                            start_cq_seq,
+                                            target_events,
+                                            false,
+                                        );
+                                    if sat {
+                                        (false, true)
+                                    } else if timer_gen == 0 {
+                                        entry.work_id = Some(wid);
+                                        (true, false)
+                                    } else {
+                                        // Newly queued timer already started
+                                        // firing on a still-live entry.
+                                        (true, false)
+                                    }
+                                }
+                                _ => (false, false),
                             }
-                            true
                         } else {
-                            false
+                            (false, false)
                         }
                     };
                     if !keep_timer {
                         let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
                         let _ = wq.cancel_work_sync(wid);
+                        if satisfied_now {
+                            drain_ring_completions(state);
+                        }
                     }
                     None
                 }
@@ -10077,6 +10386,7 @@ fn arm_async_timeout(
     if let Some(err) = schedule_err {
         // Roll back the unpublished timer entry ONLY if it has NOT already been
         // claimed, canceled, completed in place, or count-satisfied (`A16-B1`).
+        let mut satisfied_now = false;
         let removed = {
             let mut reqs = state.async_reqs.lock();
             if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) {
@@ -10086,17 +10396,23 @@ fn arm_async_timeout(
                         target_events,
                         linked_target_id: lt,
                         claimed_by_worker: false,
-                        satisfied_pending: false,
+                        satisfied_pending,
                         completed_res: None,
                         ..
                     } => {
-                        lt.is_some()
-                            || !count_timeout_is_satisfied(
+                        let sat = lt.is_none()
+                            && count_timeout_is_satisfied(
                                 state,
                                 start_cq_seq,
                                 target_events,
-                                false,
-                            )
+                                satisfied_pending,
+                            );
+                        if sat {
+                            satisfied_now = true;
+                            false
+                        } else {
+                            !satisfied_pending
+                        }
                     }
                     _ => false,
                 };
@@ -10125,6 +10441,9 @@ fn arm_async_timeout(
                 state.wake_sqpoll();
             }
             return Err(err);
+        }
+        if satisfied_now {
+            drain_ring_completions(state);
         }
     }
 
@@ -53578,6 +53897,9 @@ mod uring_wave4_tests {
             fn drop(&mut self) {
                 TEST_FORCE_CQ_OVERFLOW_OOM.store(false, Ordering::Release);
                 *TEST_TIMEOUT_REARM_BEFORE_ROLLBACK_HOOK.lock() = None;
+                *TEST_TIMEOUT_BEFORE_STORE_WORK_ID_HOOK.lock() = None;
+                *TEST_EXEC_SWEEP_AFTER_ACTION_HOOK.lock() = None;
+                *TEST_HOSTED_TIMESPEC.lock() = None;
                 for rid in &self.ring_ids {
                     let _ = IO_URING_RINGS.lock().remove(rid);
                 }
@@ -53778,19 +54100,37 @@ mod uring_wave4_tests {
             };
             a_cqes.push(c);
         }
-        assert!(
-            a_cqes.contains(&(0x17_A102, IORING_ERR_ETIME, 0)),
-            "retained linked timeout -ETIME must flush after exec, got {:?}",
+        let a_primary_cnt = a_cqes
+            .iter()
+            .filter(|&&c| c == (0x17_A101, IORING_ERR_ECANCELED, 0))
+            .count();
+        let a_lt_cnt = a_cqes
+            .iter()
+            .filter(|&&c| c == (0x17_A102, IORING_ERR_ETIME, 0))
+            .count();
+        assert_eq!(
+            a_primary_cnt, 1,
+            "retained primary -ECANCELED must flush exactly once, got {:?}",
             a_cqes
         );
+        assert_eq!(
+            a_lt_cnt, 1,
+            "retained linked timeout -ETIME must flush exactly once, got {:?}",
+            a_cqes
+        );
+        assert!(r_a.async_reqs.lock().is_empty());
+        assert_eq!(r_a.inflight_sqes.load(Ordering::Acquire), 0);
         drop(r_a);
 
-        // Part B (`A17-M1`):
-        // Ascending exec sweep encounters lower-ID `req_low` (`running = true`)
-        // and higher-ID `req_high` (idle) under CQ saturation; while `req_high`
-        // is processed (advancing `scan_after_req_id` past `req_low`), `req_low`
-        // finishes with `completed_cqe` and attached pre-exec `deferred_chain` ->
-        // sweep MUST restart from 0 and detach `req_low.deferred_chain`!
+        // Part B (`A17-M1` & `A18-m1 / C17-N1`):
+        // Deterministic single-threaded reproduction of `pass_saw_in_progress`:
+        // Ascending exec sweep observes lower-ID `req_low` (`running = true`),
+        // processes higher-ID `req_high` (advancing `scan_after_req_id` to
+        // `b_high_id`), and `TEST_EXEC_SWEEP_AFTER_ACTION_HOOK` transitions
+        // `req_low` to idle with `completed_cqe` + attached pre-exec
+        // `deferred_chain` strictly BEFORE the next scan -> sweep MUST take
+        // the `pass_saw_in_progress` restart branch (asserted via counter) and
+        // detach `req_low.deferred_chain`!
         let proc_b = crate::process::Process::try_new_pcb(
             0,
             0,
@@ -53867,52 +54207,47 @@ mod uring_wave4_tests {
             let mm_b = Arc::clone(&proc_b.lock().mm);
             mm_b.lock().mm_exec_gen = mm_b_gen.wrapping_add(1);
         }
-        TEST_FORCE_CQ_OVERFLOW_OOM.store(true, Ordering::Release);
-        extern crate std;
-        std::thread::scope(|s| {
-            let r_b_ref = &r_b;
-            let worker = s.spawn(move || {
-                // Wait until sweep's pass 1 marks `b_high` in place (advancing
-                // `scan_after_req_id` to `b_high_id`), then transition `b_low`
-                // from `running = true` to idle with `completed_cqe`!
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                while std::time::Instant::now() < deadline {
-                    let mut reqs = r_b_ref.async_reqs.lock();
-                    let high_marked = reqs.as_slice().iter().any(|r| {
-                        r.req_id == b_high_id
-                            && matches!(
-                                r.kind,
-                                AsyncReqKind::Timeout {
-                                    completed_res: Some(_),
-                                    ..
-                                }
-                            )
-                    });
-                    if high_marked {
-                        if let Some(low) = reqs
-                            .as_mut_slice()
-                            .iter_mut()
-                            .find(|r| r.req_id == b_low_id)
-                        {
-                            if let AsyncReqKind::IoWq {
-                                ref mut running,
-                                ref mut completed_cqe,
-                                ..
-                            } = low.kind
-                            {
-                                *running = false;
-                                *completed_cqe = Some((5, 0));
-                            }
-                        }
-                        break;
+        static B17_CTX: spin::Mutex<Option<(Arc<IoUringState>, u64, u64)>> = spin::Mutex::new(None);
+        fn b17_finish_low_after_high(rid: u64, handled_req_id: u64) {
+            if rid == 999_981 {
+                let taken = {
+                    let mut guard = B17_CTX.lock();
+                    if guard
+                        .as_ref()
+                        .is_some_and(|&(_, _, hi)| hi == handled_req_id)
+                    {
+                        guard.take()
+                    } else {
+                        None
                     }
-                    drop(reqs);
-                    std::thread::yield_now();
+                };
+                if let Some((st, low_id, _)) = taken {
+                    let mut reqs = st.async_reqs.lock();
+                    if let Some(low) = reqs.as_mut_slice().iter_mut().find(|r| r.req_id == low_id) {
+                        if let AsyncReqKind::IoWq {
+                            ref mut running,
+                            ref mut completed_cqe,
+                            ..
+                        } = low.kind
+                        {
+                            *running = false;
+                            *completed_cqe = Some((5, 0));
+                        }
+                    }
                 }
-            });
-            cancel_io_uring_for_exec(pid_b, pid_b_gen, mm_b_ptr, mm_b_gen);
-            worker.join().expect("join r17_b worker");
-        });
+            }
+        }
+        let restarts_before = TEST_EXEC_SWEEP_PASS_RESTART_COUNT.load(Ordering::Acquire);
+        *B17_CTX.lock() = Some((Arc::clone(&r_b), b_low_id, b_high_id));
+        *TEST_EXEC_SWEEP_AFTER_ACTION_HOOK.lock() = Some(b17_finish_low_after_high);
+        TEST_FORCE_CQ_OVERFLOW_OOM.store(true, Ordering::Release);
+        cancel_io_uring_for_exec(pid_b, pid_b_gen, mm_b_ptr, mm_b_gen);
+        *TEST_EXEC_SWEEP_AFTER_ACTION_HOOK.lock() = None;
+        *B17_CTX.lock() = None;
+        assert!(
+            TEST_EXEC_SWEEP_PASS_RESTART_COUNT.load(Ordering::Acquire) > restarts_before,
+            "Part B MUST deterministically execute the pass_saw_in_progress restart branch"
+        );
         // Sweep MUST have restarted from 0 and detached `b_low.deferred_chain`!
         {
             let reqs = r_b.async_reqs.lock();
@@ -54178,5 +54513,249 @@ mod uring_wave4_tests {
             Some(IORING_ERR_ECANCELED),
             "rearm failure MUST preserve intervening in-place cancellation instead of overwriting with EAGAIN"
         );
+        drop(r_d);
+
+        // Part E (`A18-B1 / C17-B1`):
+        // 40 failed timeout rearms while CQ + overflow are saturated AND all 32
+        // emergency `pending_nodrop_cqes` slots are ALREADY full MUST retain
+        // all 40 `-EAGAIN` completions durably inside `state.async_reqs` with
+        // 0 dropped CQEs (`RING_OFF_CQ_OVERFLOW == 0`) and deliver each once!
+        let r_e = make_test_io_uring_state(999_984, 4, 4);
+        cleanup.ring_ids.push(999_984);
+        for i in 0..4u64 {
+            assert!(write_cqe_slot_inner(&r_e, 0x17_E000 + i, 0, 0, false).is_some());
+        }
+        // Pre-fill ALL 32 emergency slots!
+        for i in 0..IORING_PENDING_NODROP_CAP as u64 {
+            assert!(try_push_pending_nodrop_cqe_kind(
+                &r_e,
+                0x17_EF00 + i,
+                0,
+                0,
+                true,
+                false,
+                None
+            ));
+        }
+        assert_eq!(
+            r_e.pending_nodrop_count.load(Ordering::Acquire) as usize,
+            IORING_PENDING_NODROP_CAP
+        );
+        let mut e_tids = alloc::vec::Vec::new();
+        for i in 0..40u64 {
+            let tid = next_async_req_id().expect("e_tid");
+            e_tids.push(tid);
+            // lint-fetch-add: allow
+            r_e.inflight_sqes.fetch_add(1, Ordering::AcqRel);
+            r_e.async_reqs
+                .lock()
+                .try_push(AsyncReqEntry {
+                    req_id: tid,
+                    user_data: 0x17_E100 + i,
+                    kind: AsyncReqKind::Timeout {
+                        deadline_ns: crate::time::monotonic_ns().saturating_add(60_000_000_000),
+                        start_cq_seq: 0,
+                        target_events: 0,
+                        linked_target_id: None,
+                        timer_gen: 0,
+                        claimed_by_worker: false,
+                        satisfied_pending: false,
+                        completed_res: None,
+                        submitter: None,
+                    },
+                    poll_arm_gen: 0,
+                    linked_timeout_id: None,
+                    work_id: None,
+                    deferred_chain: None,
+                })
+                .expect("push e_tid");
+            assert!(IO_URING_TIMEOUT_JOBS.lock().try_insert(tid, r_e.id).is_ok());
+        }
+        fn e17_force_rearm_fail(_rid: u64, _req_id: u64) {}
+        *TEST_TIMEOUT_REARM_BEFORE_ROLLBACK_HOOK.lock() = Some(e17_force_rearm_fail);
+        TEST_FORCE_CQ_OVERFLOW_OOM.store(true, Ordering::Release);
+        for &tid in &e_tids {
+            io_uring_timeout_work(tid as usize);
+        }
+        *TEST_TIMEOUT_REARM_BEFORE_ROLLBACK_HOOK.lock() = None;
+        assert_eq!(
+            r_e.ring_pages.load_u32_acquire(RING_OFF_CQ_OVERFLOW),
+            Some(0),
+            "40 failed timeout rearms with full CQ + full emergency FIFO must drop 0 CQEs"
+        );
+        let mut e_eagain_uds = alloc::vec::Vec::new();
+        for _ in 0..120 {
+            let _ = flush_retained_completions_for_enter(&r_e);
+            if let Some((ud, res, _)) = pop_test_cqe(&r_e) {
+                if (0x17_E100..0x17_E100 + 40).contains(&ud) {
+                    assert_eq!(res, SyscallError::EAGAIN as i32);
+                    e_eagain_uds.push(ud);
+                }
+            } else if r_e.async_reqs.lock().is_empty()
+                && r_e.pending_nodrop_count.load(Ordering::Acquire) == 0
+            {
+                break;
+            }
+        }
+        TEST_FORCE_CQ_OVERFLOW_OOM.store(false, Ordering::Release);
+        assert_eq!(
+            e_eagain_uds.len(),
+            40,
+            "all 40 failed rearm -EAGAIN CQEs must flush exactly once"
+        );
+        assert!(r_e.async_reqs.lock().is_empty());
+        assert_eq!(r_e.inflight_sqes.load(Ordering::Acquire), 0);
+        drop(r_e);
+
+        // Part F (`A18-M1 / C17-M1`):
+        // Ring-FD readiness callback (`has_pending_cqes()`) flushing an
+        // overflow CQE on a `DRAIN_IDLE` ring with an armed standalone count-1
+        // timeout MUST enqueue a lock-free deferred completion drain so the
+        // satisfied timeout's `res = 0` CQE is published without any
+        // subsequent `io_uring_enter`!
+        let r_f = make_test_io_uring_state(999_985, 4, 4);
+        cleanup.ring_ids.push(999_985);
+        for i in 0..4u64 {
+            assert!(write_cqe_slot_inner(&r_f, 0x17_F000 + i, 0, 0, false).is_some());
+        }
+        let f_start = r_f.cq_non_timeout_seq.load(Ordering::Acquire);
+        let f_tid = next_async_req_id().expect("f_tid");
+        // lint-fetch-add: allow
+        r_f.inflight_sqes.fetch_add(1, Ordering::AcqRel);
+        r_f.async_reqs
+            .lock()
+            .try_push(AsyncReqEntry {
+                req_id: f_tid,
+                user_data: 0x17_F199,
+                kind: AsyncReqKind::Timeout {
+                    deadline_ns: u64::MAX,
+                    start_cq_seq: f_start,
+                    target_events: 1,
+                    linked_target_id: None,
+                    timer_gen: 0,
+                    claimed_by_worker: false,
+                    satisfied_pending: false,
+                    completed_res: None,
+                    submitter: None,
+                },
+                poll_arm_gen: 0,
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: None,
+            })
+            .expect("push f_tid");
+        // Park 1 ordinary CQE in software overflow (shared CQ is full).
+        assert!(publish_cqe(&r_f, 0x17_F150, 0, 0, true));
+        assert_eq!(r_f.cq_overflow.lock().len(), 1);
+        assert_eq!(
+            r_f.completion_drain_state.load(Ordering::Acquire),
+            DRAIN_IDLE
+        );
+        // Userspace reaps 2 CQ slots, then readiness callback `has_pending_cqes()`
+        // runs on the `DRAIN_IDLE` ring!
+        assert!(pop_test_cqe(&r_f).is_some());
+        assert!(pop_test_cqe(&r_f).is_some());
+        assert!(r_f.has_pending_cqes());
+        // Process-context deferred drain runs (NO `io_uring_enter`!).
+        drain_deferred_uring_perf_wakes_process_ctx();
+        assert!(
+            r_f.async_reqs.lock().is_empty(),
+            "readiness overflow flush on idle ring must trigger deferred drain and complete satisfied count-1 timeout"
+        );
+        let mut f_cqes = alloc::vec::Vec::new();
+        while let Some(c) = pop_test_cqe(&r_f) {
+            f_cqes.push(c);
+        }
+        assert!(
+            f_cqes.contains(&(0x17_F199, 0, 0)),
+            "satisfied count-1 timeout CQE must be delivered after readiness flush + deferred drain, got {:?}",
+            f_cqes
+        );
+        drop(r_f);
+
+        // Part G (`A18-M2`):
+        // Initial `arm_async_timeout()` racing with in-place cancellation
+        // BEFORE storing `work_id` MUST NOT attach `work_id` to the terminal
+        // entry and MUST clean up `IO_URING_TIMEOUT_JOBS`!
+        let r_g = make_test_io_uring_state(999_986, 4, 4);
+        cleanup.ring_ids.push(999_986);
+        for i in 0..4u64 {
+            assert!(write_cqe_slot_inner(&r_g, 0x17_7000 + i, 0, 0, false).is_some());
+        }
+        static G17_RING: spin::Mutex<Option<Arc<IoUringState>>> = spin::Mutex::new(None);
+        static G17_HOOK_FIRED: AtomicBool = AtomicBool::new(false);
+        G17_HOOK_FIRED.store(false, Ordering::Release);
+        fn g17_cancel_before_store_wid(rid: u64, _req_id: u64) {
+            if rid == 999_986 {
+                if let Some(st) = G17_RING.lock().take() {
+                    G17_HOOK_FIRED.store(true, Ordering::Release);
+                    let res = cancel_async_reqs_with_credit(
+                        &st,
+                        &IoUringSqe {
+                            opcode: IORING_OP_TIMEOUT_REMOVE,
+                            addr: 0x17_7199,
+                            ..IoUringSqe::default()
+                        },
+                        true,
+                        false,
+                        None,
+                    );
+                    assert_eq!(res, Ok(0));
+                }
+            }
+        }
+        let mut ts_60s = [0u8; 16];
+        ts_60s[0..8].copy_from_slice(&60i64.to_ne_bytes());
+        *TEST_HOSTED_TIMESPEC.lock() = Some((0x17_7188, ts_60s));
+        *G17_RING.lock() = Some(Arc::clone(&r_g));
+        *TEST_TIMEOUT_BEFORE_STORE_WORK_ID_HOOK.lock() = Some(g17_cancel_before_store_wid);
+        TEST_FORCE_CQ_OVERFLOW_OOM.store(true, Ordering::Release);
+        let mut g_def = None;
+        let g_sqe = IoUringSqe {
+            opcode: IORING_OP_TIMEOUT,
+            len: 1,
+            addr: 0x17_7188,
+            user_data: 0x17_7199,
+            ..IoUringSqe::default()
+        };
+        let g_arm = arm_async_timeout(&r_g, &g_sqe, None, None, &mut g_def);
+        *TEST_TIMEOUT_BEFORE_STORE_WORK_ID_HOOK.lock() = None;
+        *G17_RING.lock() = None;
+        *TEST_HOSTED_TIMESPEC.lock() = None;
+        TEST_FORCE_CQ_OVERFLOW_OOM.store(false, Ordering::Release);
+        assert!(
+            G17_HOOK_FIRED.load(Ordering::Acquire),
+            "Part G must deterministically fire TEST_TIMEOUT_BEFORE_STORE_WORK_ID_HOOK"
+        );
+        let Ok(TimeoutArmOutcome::Armed(g_rid)) = g_arm else {
+            panic!("expected Armed, got {:?}", g_arm);
+        };
+        assert!(
+            !IO_URING_TIMEOUT_JOBS.lock().contains_key(&g_rid),
+            "canceled terminal timeout must not retain IO_URING_TIMEOUT_JOBS entry"
+        );
+        {
+            let reqs = r_g.async_reqs.lock();
+            let entry = reqs
+                .as_slice()
+                .iter()
+                .find(|r| r.req_id == g_rid)
+                .expect("retained terminal entry");
+            assert!(
+                entry.work_id.is_none(),
+                "arm_async_timeout MUST NOT attach work_id onto an already-canceled terminal entry"
+            );
+        }
+        let mut g_found = None;
+        loop {
+            let _ = flush_retained_completions_for_enter(&r_g);
+            let Some((ud, res, _)) = pop_test_cqe(&r_g) else {
+                break;
+            };
+            if ud == 0x17_7199 {
+                g_found = Some(res);
+            }
+        }
+        assert_eq!(g_found, Some(IORING_ERR_ECANCELED));
     }
 }
