@@ -3392,6 +3392,10 @@ impl FileSystem for Fat32Fs {
         "vfat"
     }
 
+    fn is_case_insensitive(&self) -> bool {
+        true
+    }
+
     fn supports_idmap(&self) -> bool {
         true
     }
@@ -3910,7 +3914,8 @@ impl FileSystem for Fat32Fs {
         if let Some((dst_first_slot, dst_short_slot, dst_first_cluster, dst_ino, dst_is_dir)) =
             replacing_dst
         {
-            let _ = self.mark_slots_deleted(new_dir_cluster, dst_first_slot, dst_short_slot);
+            self.mark_slots_deleted(new_dir_cluster, dst_first_slot, dst_short_slot)?;
+            _context.mark_target_removed();
             st.loc_to_ino.remove(&DirEntryLoc {
                 parent_cluster: new_dir_cluster,
                 short_slot: dst_short_slot,

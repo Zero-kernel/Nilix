@@ -132,13 +132,15 @@ pub(crate) fn write() -> WriteGuard {
     let prev_structural_seq = STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
     // Monotonic directory DAC generation counter, never an identity. lint-fetch-add: allow
     DIR_META_GEN.fetch_add(1, Ordering::Release);
-    // Invalidate all per-CPU open-path cache entries and VFS dcache/icache
-    // while holding the exclusive topology write lock (zero readers active, and
-    // before unlink/umount removes any live directory/mount reference so cached
-    // Arcs never drop the last ref).
+    // Invalidate per-CPU open-path cache and VFS dcache under the exclusive
+    // topology write lock (zero strong inode drops), and bump the atomic
+    // `icache` epoch so pre-existing cached inodes become immediately
+    // unreachable while their actual strong-ref retirement runs strictly
+    // outside `topology` on `WriteGuard::drop`.
     UNTARGETED_WRITE_ACTIVE.store(true, Ordering::Release);
     crate::manager::operations::clear_open_path_cache();
-    crate::cache::invalidate_all();
+    crate::cache::invalidate_dcache_all();
+    crate::cache::bump_icache_epoch();
     WriteGuard {
         lock: Some(lock),
         structural: true,
@@ -276,12 +278,13 @@ trait DeferredDrain: Send + Sync {
     fn release(&self);
 }
 
-/// Only a VFS write transaction can construct this token. Filesystem metadata
-/// mutators use its prepared host IDs; none reread ambient credentials.
 /// Late-reply callback attached to a `MutationContext` for userspace-blocking
 /// (FUSE) namespace mutations.
 pub(crate) type LateCompletionCallback = Box<dyn FnOnce(i32) + Send>;
 
+/// Only a VFS write transaction can construct this token. Filesystem metadata
+/// mutators use its prepared host IDs; none reread ambient credentials.
+/// Carries backend partial/committed removal state for a single transaction.
 pub struct MutationContext<'a> {
     _guard: &'a WriteGuard,
     pub uid: u32,
@@ -290,10 +293,14 @@ pub struct MutationContext<'a> {
     /// caller runs in an unmapped child user namespace, so callers like cgroupfs
     /// never mistake the `65534` fallback for an explicitly delegated `nobody` UID).
     mapped: bool,
-    /// Set by backends (e.g. Ext2 cross-directory overwrite) immediately after
-    /// committing destination/victim removal so partial-failure error paths
-    /// know authoritatively without an allocating recovery lookup.
+    /// Set by backends (e.g. Ext2/Fat32) immediately after committing
+    /// destination/victim removal so partial-failure error paths know
+    /// authoritatively without an allocating recovery lookup.
     target_removed: AtomicBool,
+    /// Set by backends when an overwrite/rename transaction committed on disk
+    /// before a post-commit journal error so error-path reconciliation updates
+    /// both destination detaches and moved-source covered entries/exec handles.
+    rename_committed: AtomicBool,
     /// Optional late-reply callback attached on userspace-blocking (FUSE)
     /// namespace mutations so an interrupted in-flight RPC reconciles VFS
     /// state if the daemon eventually replies with success.
@@ -317,6 +324,16 @@ impl MutationContext<'_> {
     }
 
     #[inline]
+    pub(crate) fn mark_rename_committed(&self) {
+        self.rename_committed.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn rename_committed(&self) -> bool {
+        self.rename_committed.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub(crate) fn set_late_completion(&self, cb: LateCompletionCallback) {
         *self.late_completion.lock() = Some(cb);
     }
@@ -335,6 +352,7 @@ impl WriteGuard {
             gid: authority.fsgid.unwrap_or(65534),
             mapped: authority.fsuid.is_some() && authority.fsgid.is_some(),
             target_removed: AtomicBool::new(false),
+            rename_committed: AtomicBool::new(false),
             late_completion: Mutex::new(None),
         }
     }
@@ -355,6 +373,7 @@ impl WriteGuard {
             gid,
             mapped: true,
             target_removed: AtomicBool::new(false),
+            rename_committed: AtomicBool::new(false),
             late_completion: Mutex::new(None),
         })
     }
@@ -381,6 +400,7 @@ impl WriteGuard {
             gid,
             mapped: true,
             target_removed: AtomicBool::new(false),
+            rename_committed: AtomicBool::new(false),
             late_completion: Mutex::new(None),
         })
     }
@@ -393,6 +413,7 @@ impl WriteGuard {
             gid,
             mapped: true,
             target_removed: AtomicBool::new(false),
+            rename_committed: AtomicBool::new(false),
             late_completion: Mutex::new(None),
         }
     }
@@ -413,11 +434,11 @@ impl WriteGuard {
 
 impl Drop for WriteGuard {
     fn drop(&mut self) {
-        let mut flush_icache_outside_lock = false;
+        let mut flush_icache_before_epoch: Option<u64> = None;
         if let Some(lock) = self.lock.take() {
             if self.untargeted_cache_flush {
                 crate::cache::invalidate_dcache_all();
-                flush_icache_outside_lock = true;
+                flush_icache_before_epoch = Some(crate::cache::bump_icache_epoch());
                 UNTARGETED_WRITE_ACTIVE.store(false, Ordering::Release);
             }
             // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
@@ -428,8 +449,8 @@ impl Drop for WriteGuard {
             }
             drop(lock);
         }
-        if flush_icache_outside_lock {
-            crate::cache::invalidate_icache_all();
+        if let Some(min_epoch) = flush_icache_before_epoch {
+            crate::cache::invalidate_icache_before(min_epoch);
         }
         for owner in self.deferred.get_mut().iter_mut() {
             if let Some((_, owner)) = owner.take() {

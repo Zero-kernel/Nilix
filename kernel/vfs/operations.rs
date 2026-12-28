@@ -13,6 +13,7 @@ use spin::Mutex;
 struct PinnedMountNode {
     parent_idx: Option<usize>,
     covered_inode: Option<Arc<dyn Inode>>,
+    covered_entry: Option<crate::path::CoveredEntry>,
     fs: Arc<dyn FileSystem>,
     /// Root inode of this mount (preserves subdirectory/file bind-mount roots
     /// so `open_tree(OPEN_TREE_CLONE)` + `move_mount`/`openat` cannot escape to
@@ -38,6 +39,59 @@ pub(crate) struct UnlockedEntryKey {
     pub fs_id: u64,
     pub parent_ino: u64,
     pub name: crate::path::ExecEntryName,
+    pub case_insensitive: bool,
+}
+
+impl UnlockedEntryKey {
+    #[inline]
+    fn new(
+        fs_id: u64,
+        parent_ino: u64,
+        name: crate::path::ExecEntryName,
+        case_insensitive: bool,
+    ) -> Self {
+        Self {
+            fs_id,
+            parent_ino,
+            name,
+            case_insensitive,
+        }
+    }
+
+    #[inline]
+    fn wait_key(&self) -> kernel_core::wait_key::WaitKey {
+        let mut h = self.fs_id.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            ^ self.parent_ino.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        for &b in self.name.as_str().as_bytes() {
+            let folded = if self.case_insensitive {
+                b.to_ascii_lowercase()
+            } else {
+                b
+            };
+            h ^= u64::from(folded);
+            h = h.wrapping_mul(0x1000_0000_01b3);
+        }
+        kernel_core::wait_key::WaitKey::VfsUnlockedEntry(h)
+    }
+
+    #[inline]
+    fn cmp_name(&self, other: &Self) -> core::cmp::Ordering {
+        if self.case_insensitive || other.case_insensitive {
+            let mut a = self.name.as_str().bytes().map(|b| b.to_ascii_lowercase());
+            let mut b = other.name.as_str().bytes().map(|b| b.to_ascii_lowercase());
+            loop {
+                match (a.next(), b.next()) {
+                    (Some(x), Some(y)) if x == y => continue,
+                    (Some(x), Some(y)) => return x.cmp(&y),
+                    (None, Some(_)) => return core::cmp::Ordering::Less,
+                    (Some(_), None) => return core::cmp::Ordering::Greater,
+                    (None, None) => return core::cmp::Ordering::Equal,
+                }
+            }
+        } else {
+            self.name.as_str().cmp(other.name.as_str())
+        }
+    }
 }
 
 impl PartialEq for UnlockedEntryKey {
@@ -45,7 +99,7 @@ impl PartialEq for UnlockedEntryKey {
     fn eq(&self, other: &Self) -> bool {
         self.fs_id == other.fs_id
             && self.parent_ino == other.parent_ino
-            && self.name.as_str() == other.name.as_str()
+            && self.cmp_name(other) == core::cmp::Ordering::Equal
     }
 }
 
@@ -61,11 +115,9 @@ impl PartialOrd for UnlockedEntryKey {
 impl Ord for UnlockedEntryKey {
     #[inline]
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        (self.fs_id, self.parent_ino, self.name.as_str()).cmp(&(
-            other.fs_id,
-            other.parent_ino,
-            other.name.as_str(),
-        ))
+        (self.fs_id, self.parent_ino)
+            .cmp(&(other.fs_id, other.parent_ino))
+            .then_with(|| self.cmp_name(other))
     }
 }
 
@@ -97,6 +149,12 @@ impl UnlockedEntryGuard {
             Some(b_key) => [Some(a), Some(b_key)],
         };
         let need = if keys[1].is_some() { 2 } else { 1 };
+        let mut wait_keys = [kernel_core::wait_key::WaitKey::VfsUnlockedEntry(0); 2];
+        let mut wait_len = 0usize;
+        for k in keys.iter().flatten() {
+            wait_keys[wait_len] = k.wait_key();
+            wait_len += 1;
+        }
         loop {
             {
                 let mut active = shared.unlocked_mutations.lock();
@@ -114,19 +172,43 @@ impl UnlockedEntryGuard {
                     });
                 }
             }
-            #[cfg(not(test))]
+            if let Some(wait_guard) =
+                kernel_core::wait_key::PollWaitGuard::try_acquire(&wait_keys[..wait_len])
             {
+                wait_guard.prepare_scan();
+                {
+                    let active = shared.unlocked_mutations.lock();
+                    let conflict = keys.iter().flatten().any(|k| active.iter().any(|e| e == k));
+                    if !conflict {
+                        continue;
+                    }
+                }
+                #[cfg(not(test))]
                 if kernel_core::process::current_pid().is_some_and(|pid| {
                     kernel_core::process::wait_should_abort(pid)
                         || kernel_core::signal::has_deliverable_signal(pid)
                 }) {
                     return Err(FsError::Interrupted);
                 }
-                kernel_core::scheduler_hook::cond_resched();
-            }
-            #[cfg(test)]
-            {
-                core::hint::spin_loop();
+                let outcome = wait_guard.wait_with_timeout(Some(10_000_000));
+                if matches!(outcome, kernel_core::wait_key::WaitOutcome::Interrupted) {
+                    return Err(FsError::Interrupted);
+                }
+            } else {
+                #[cfg(not(test))]
+                {
+                    if kernel_core::process::current_pid().is_some_and(|pid| {
+                        kernel_core::process::wait_should_abort(pid)
+                            || kernel_core::signal::has_deliverable_signal(pid)
+                    }) {
+                        return Err(FsError::Interrupted);
+                    }
+                    kernel_core::scheduler_hook::force_reschedule();
+                }
+                #[cfg(test)]
+                {
+                    core::hint::spin_loop();
+                }
             }
         }
     }
@@ -134,17 +216,22 @@ impl UnlockedEntryGuard {
 
 impl Drop for UnlockedEntryGuard {
     fn drop(&mut self) {
-        let mut active = self.shared.unlocked_mutations.lock();
+        {
+            let mut active = self.shared.unlocked_mutations.lock();
+            for key in self.keys.iter().flatten() {
+                let mut removed = false;
+                active.retain(|e| {
+                    if !removed && e == key {
+                        removed = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
         for key in self.keys.iter().flatten() {
-            let mut removed = false;
-            active.retain(|e| {
-                if !removed && e == key {
-                    removed = true;
-                    false
-                } else {
-                    true
-                }
-            });
+            kernel_core::wait_key::notify_wait_key(key.wait_key());
         }
     }
 }
@@ -160,6 +247,9 @@ enum UnlockedMutationKind {
         victim_ino: u64,
         victim_is_dir: bool,
         notify_exec: bool,
+        emit_fs_notify: bool,
+        last_link: bool,
+        victim_weak: Option<alloc::sync::Weak<dyn Inode>>,
     },
     Rename {
         fs: Arc<dyn FileSystem>,
@@ -170,6 +260,7 @@ enum UnlockedMutationKind {
         source: Arc<dyn Inode>,
         dest: Option<Arc<dyn Inode>>,
         same_inode_noop: bool,
+        emit_fs_notify: bool,
     },
     Exchange {
         old_parent: ResolvedPath,
@@ -179,6 +270,7 @@ enum UnlockedMutationKind {
         source: Arc<dyn Inode>,
         dest: Arc<dyn Inode>,
         same_inode_noop: bool,
+        emit_fs_notify: bool,
     },
 }
 
@@ -187,6 +279,13 @@ struct UnlockedCommitPlan {
     caller_ns_id: NamespaceId,
     kind: UnlockedMutationKind,
     _entry_guard: UnlockedEntryGuard,
+}
+
+/// Heap-charged holder for an in-flight `UnlockedCommitPlan` shared between
+/// synchronous completion and `CancelCleanup::LateCallback`.
+struct LateCommitHolder {
+    plan: Mutex<Option<UnlockedCommitPlan>>,
+    _charge: mm::HeapCharge,
 }
 
 /// One planned mount removal in a foreign mount namespace during unlink/rename.
@@ -230,8 +329,9 @@ struct ForeignDetachGuard {
     sorted_ids: mm::AdmittedVec<u64>,
     inline_exec_handle: Option<Arc<crate::path::ExecFileHandle>>,
     deferred_exec_handles: mm::AdmittedVec<Arc<crate::path::ExecFileHandle>>,
-    inline_deferred_path: Option<ResolvedPath>,
+    inline_deferred_paths: [Option<ResolvedPath>; 8],
     deferred_paths: mm::AdmittedVec<ResolvedPath>,
+    used_intrusive_exec_retire: bool,
     did_detach: bool,
 }
 
@@ -246,8 +346,9 @@ impl ForeignDetachGuard {
             sorted_ids: mm::AdmittedVec::new(mm::HeapClass::Vfs),
             inline_exec_handle: None,
             deferred_exec_handles: mm::AdmittedVec::new(mm::HeapClass::Vfs),
-            inline_deferred_path: None,
+            inline_deferred_paths: [const { None }; 8],
             deferred_paths: mm::AdmittedVec::new(mm::HeapClass::Vfs),
+            used_intrusive_exec_retire: false,
             did_detach: false,
         }
     }
@@ -263,29 +364,112 @@ impl ForeignDetachGuard {
                 .try_reserve(handle_count - 1)
                 .map_err(|_| FsError::NoMem)?;
         }
-        if max_paths > 1 {
+        if max_paths > 8 {
             self.deferred_paths
-                .try_reserve(max_paths - 1)
+                .try_reserve(max_paths - 8)
                 .map_err(|_| FsError::NoMem)?;
         }
         Ok(())
     }
 
+    /// Defer dropping `handle` (and an optional displaced `ResolvedPath`) until
+    /// strictly outside `topology` and `exec_handles`. Falls back to the
+    /// zero-allocation intrusive retirement list on `VfsSharedRegistry` if
+    /// heap capacity is exhausted during post-RPC publication, guaranteeing
+    /// that neither `handle` nor `displaced` is ever dropped under spinlocks.
     #[inline]
-    fn defer_exec_handle(&mut self, handle: Arc<crate::path::ExecFileHandle>) {
-        if self.inline_exec_handle.is_none() {
-            self.inline_exec_handle = Some(handle);
+    fn defer_exec_handle_and_path(
+        &mut self,
+        shared: &crate::manager::VfsSharedRegistry,
+        handle: Arc<crate::path::ExecFileHandle>,
+        mut displaced: Option<ResolvedPath>,
+    ) {
+        if let Some(path) = displaced.take() {
+            let mut pending = Some(path);
+            for slot in self.inline_deferred_paths.iter_mut() {
+                if slot.is_none() {
+                    *slot = pending.take();
+                    break;
+                }
+            }
+            if let Some(path) = pending {
+                if let Err((_, returned_path)) = self.deferred_paths.try_push(path) {
+                    let mut rp_slot = handle.retire_path.lock();
+                    if rp_slot.is_none() {
+                        *rp_slot = Some(returned_path);
+                    } else {
+                        // Extreme double-OOM fallback: preserve `returned_path` on
+                        // `handle` and push previous into deferred_paths best-effort.
+                        let prev = rp_slot.replace(returned_path);
+                        drop(rp_slot);
+                        displaced = prev;
+                    }
+                }
+            }
+        }
+        let need_intrusive_for_path = handle.retire_path.lock().is_some();
+        if !need_intrusive_for_path {
+            if self.inline_exec_handle.is_none() {
+                self.inline_exec_handle = Some(handle);
+                return;
+            }
+            match self.deferred_exec_handles.try_push(handle) {
+                Ok(()) => return,
+                Err((_, returned_handle)) => {
+                    Self::enqueue_intrusive_exec_retire(shared, returned_handle);
+                    self.used_intrusive_exec_retire = true;
+                }
+            }
         } else {
-            let _ = self.deferred_exec_handles.try_push(handle);
+            Self::enqueue_intrusive_exec_retire(shared, handle);
+            self.used_intrusive_exec_retire = true;
+        }
+        if let Some(leftover) = displaced {
+            let _ = self.deferred_paths.try_push(leftover);
         }
     }
 
-    #[inline]
-    fn defer_path(&mut self, path: ResolvedPath) {
-        if self.inline_deferred_path.is_none() {
-            self.inline_deferred_path = Some(path);
+    /// Push `handle` onto `shared.deferred_exec_retire` with zero allocations.
+    /// If already queued while `q` is held, `q` retains a strong `Arc`
+    /// (`strong_count >= 2`), so dropping the duplicate handle cannot run
+    /// `ExecFileHandle::drop` under the lock.
+    fn enqueue_intrusive_exec_retire(
+        shared: &crate::manager::VfsSharedRegistry,
+        handle: Arc<crate::path::ExecFileHandle>,
+    ) {
+        let mut q = shared.deferred_exec_retire.lock();
+        if !handle.retire_queued.load(Ordering::Relaxed) {
+            handle.retire_queued.store(true, Ordering::Relaxed);
+            *handle.retire_next.lock() = q.take();
+            *q = Some(handle);
         } else {
-            let _ = self.deferred_paths.try_push(path);
+            // `q` already holds a live strong reference to `handle`, so
+            // `Arc::strong_count(&handle) >= 2` while `q` is held.
+            drop(handle);
+        }
+    }
+
+    /// Drain all queued intrusive `ExecFileHandle` and displaced `ResolvedPath`
+    /// retirements strictly outside `topology` and `exec_handles`.
+    fn drain_intrusive_exec_retire(shared: &crate::manager::VfsSharedRegistry) {
+        loop {
+            let next = {
+                let mut q = shared.deferred_exec_retire.lock();
+                if let Some(node) = q.take() {
+                    let tail = node.retire_next.lock().take();
+                    node.retire_queued.store(false, Ordering::Relaxed);
+                    *q = tail;
+                    Some(node)
+                } else {
+                    None
+                }
+            };
+            let Some(node) = next else {
+                break;
+            };
+            let displaced = { node.retire_path.lock().take() };
+            drop(displaced);
+            drop(node);
         }
     }
 
@@ -293,18 +477,26 @@ impl ForeignDetachGuard {
     /// namespace-table references strictly outside `topology`, flushing `icache`
     /// and syncing any filesystem whose final exclusive reference is released
     /// here (best-effort, matching `MNT_DETACH`).
-    fn finish(mut self) {
+    fn finish_with_shared(mut self, shared: Option<&crate::manager::VfsSharedRegistry>) {
         let did_detach = self.did_detach;
+        let drain_intrusive = self.used_intrusive_exec_retire;
         // Release temporary candidate table references and deferred exec handles
         // outside topology first so no stale reference pins mount state while
         // we inspect exclusive ownership below.
         self.inline_table = None;
         self.tables.clear();
         self.sorted_ids.clear();
-        self.inline_deferred_path = None;
+        for slot in self.inline_deferred_paths.iter_mut() {
+            drop(slot.take());
+        }
         self.deferred_paths.clear();
         self.inline_exec_handle = None;
         self.deferred_exec_handles.clear();
+        if drain_intrusive {
+            if let Some(s) = shared {
+                Self::drain_intrusive_exec_retire(s);
+            }
+        }
         if did_detach {
             crate::cache::invalidate_icache_all();
             invalidate_exec_image_cache_all();
@@ -321,6 +513,10 @@ impl ForeignDetachGuard {
                 Self::finalize_detached_mount(m);
             }
         }
+    }
+
+    fn finish(self) {
+        self.finish_with_shared(None);
     }
 
     fn finalize_detached_mount(m: Arc<Mount>) {
@@ -980,10 +1176,20 @@ impl Vfs {
         if let Some(s) = self.shared.get() {
             return Ok(s);
         }
+        let charge = mm::try_reserve_heap(
+            HeapClass::Vfs,
+            core::mem::size_of::<crate::manager::VfsSharedRegistry>()
+                + core::mem::size_of::<usize>() * 2,
+        )
+        .map_err(|_| FsError::NoMem)?
+        .commit()
+        .map_err(|_| FsError::NoMem)?;
         let allocated = Arc::try_new(crate::manager::VfsSharedRegistry {
             mount_tables: RwLock::new(mm::AdmittedMap::new(HeapClass::Vfs)),
             exec_handles: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
             unlocked_mutations: Mutex::new(mm::AdmittedVec::new(HeapClass::Vfs)),
+            deferred_exec_retire: Mutex::new(None),
+            _charge: charge,
         })
         .map_err(|_| FsError::NoMem)?;
         Ok(self.shared.call_once(|| allocated))
@@ -991,28 +1197,33 @@ impl Vfs {
 
     #[inline]
     fn exec_handles_len(&self) -> usize {
-        self.shared_if_init()
-            .map_or(0, |s| s.exec_handles.read().len())
+        self.shared_if_init().map_or(0, |s| {
+            s.exec_handles
+                .read()
+                .iter()
+                .filter(|w| w.strong_count() > 0)
+                .count()
+        })
     }
 
     /// Verify a mount is still active in its owning namespace table (rejecting
-    /// detached descendants removed as part of an enclosing foreign subtree).
+    /// detached descendants removed as part of an enclosing foreign subtree,
+    /// including permanently retired mounts whose owner table has expired).
     fn is_mount_active_in_owner(mount: &Mount) -> bool {
-        if mount.is_detached() {
+        if mount.is_detached() || mount.is_retired() {
             return false;
         }
         let Some(owner_table) = mount.owner_table() else {
-            return true;
+            return !mount.has_owner();
         };
         let owner_view = owner_table.view.read();
-        owner_view
-            .mounts
-            .get(&mount.id)
-            .is_some_and(|m| Arc::ptr_eq(&m.state, &mount.state) && !m.is_detached())
+        owner_view.mounts.get(&mount.id).is_some_and(|m| {
+            Arc::ptr_eq(&m.state, &mount.state) && !m.is_detached() && !m.is_retired()
+        })
     }
 
     /// Serialize mount attachment onto a userspace-blocking target entry
-    /// against concurrent unlocked unlink/rename operations on the same entry.
+    /// against concurrent unlocked unlink/rename/create operations on the same entry.
     fn acquire_mount_blocking_entry_guard(
         &self,
         covered_blocking: bool,
@@ -1034,12 +1245,13 @@ impl Vfs {
         let shared = self
             .ensure_shared()
             .map_err(crate::manager::fs_error_to_syscall)?;
-        let key = UnlockedEntryKey {
-            fs_id: parent.inode.fs_id(),
-            parent_ino: parent.inode.ino(),
-            name: crate::path::ExecEntryName::try_new(leaf_s)
+        let key = UnlockedEntryKey::new(
+            parent.inode.fs_id(),
+            parent.inode.ino(),
+            crate::path::ExecEntryName::try_new(leaf_s)
                 .map_err(crate::manager::fs_error_to_syscall)?,
-        };
+            parent.mount.fs.is_case_insensitive(),
+        );
         let guard = UnlockedEntryGuard::acquire_one(shared, key)
             .map_err(crate::manager::fs_error_to_syscall)?;
         let cur = parent
@@ -1078,7 +1290,7 @@ impl Vfs {
                 return false;
             };
             handle.mark_unlinked_if_matches(parent, name, expected_ino);
-            guard.defer_exec_handle(handle);
+            guard.defer_exec_handle_and_path(shared, handle, None);
             true
         });
     }
@@ -1111,17 +1323,15 @@ impl Vfs {
             let Some(handle) = w.upgrade() else {
                 return false;
             };
-            if let Some(displaced) = handle.apply_rename(
+            let displaced = handle.apply_rename(
                 old_parent,
                 old_name,
                 new_parent,
                 new_name,
                 moved_inode,
                 expected_overwritten_ino,
-            ) {
-                guard.defer_path(displaced);
-            }
-            guard.defer_exec_handle(handle);
+            );
+            guard.defer_exec_handle_and_path(shared, handle, displaced);
             true
         });
     }
@@ -1169,7 +1379,7 @@ impl Vfs {
             let Some(handle) = w.upgrade() else {
                 return false;
             };
-            if let Some(displaced) = handle.apply_rename_exchange(
+            let displaced = handle.apply_rename_exchange(
                 parent_a,
                 name_a,
                 name_a_exec,
@@ -1178,10 +1388,8 @@ impl Vfs {
                 name_b,
                 name_b_exec,
                 inode_b,
-            ) {
-                guard.defer_path(displaced);
-            }
-            guard.defer_exec_handle(handle);
+            );
+            guard.defer_exec_handle_and_path(shared, handle, displaced);
             true
         });
     }
@@ -2088,6 +2296,38 @@ impl Vfs {
         idmap: Option<Arc<kernel_core::user_namespace::MountIdmap>>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Mount>, FsError> {
+        self.insert_mount_with_root_fs_state_idmap_and_entry(
+            owner_table,
+            view,
+            covered,
+            None,
+            fs,
+            root_override,
+            flags,
+            propagation,
+            shared_fs_state,
+            source,
+            idmap,
+            retirement,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_mount_with_root_fs_state_idmap_and_entry(
+        &self,
+        owner_table: &Arc<NamespaceMountTable>,
+        view: &mut MountView,
+        covered: Option<&ResolvedPath>,
+        covered_entry: Option<crate::path::CoveredEntry>,
+        fs: Arc<dyn FileSystem>,
+        root_override: Option<Arc<dyn Inode>>,
+        flags: u64,
+        propagation: u32,
+        shared_fs_state: Option<Arc<crate::path::FsWriteState>>,
+        source: Option<Arc<crate::path::MountSource>>,
+        idmap: Option<Arc<kernel_core::user_namespace::MountIdmap>>,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Mount>, FsError> {
         if view.mounts.len() >= crate::mount_namespace::MAX_MOUNTS_PER_NS {
             return Err(FsError::NoMem);
         }
@@ -2115,11 +2355,16 @@ impl Vfs {
             {
                 return Err(FsError::Busy);
             }
+            let entry_ref = covered_entry
+                .as_ref()
+                .map(|e| (e.parent_ino, e.name.as_str()));
             if view.mounts.values().any(|m| {
                 m.parent_id == covered.mount.id
-                    && m.covered_fs_id == covered.inode.fs_id()
-                    && m.covered_ino == covered.inode.ino()
-                    && m.covered.is_some()
+                    && m.matches_covered_entry(
+                        covered.inode.fs_id(),
+                        covered.inode.ino(),
+                        entry_ref,
+                    )
             }) {
                 return Err(FsError::Busy);
             }
@@ -2151,6 +2396,9 @@ impl Vfs {
             idmap,
             retirement,
         )?;
+        if let Some(entry) = covered_entry {
+            mount.set_covered_entry(entry);
+        }
         mount.bind_owner_table(view.ns_id, owner_table);
         let id = mount.id;
         let ret = mount.clone();
@@ -2297,12 +2545,18 @@ impl Vfs {
                     }
                 }
             }
+            let created_entry = created.covered_entry();
+            let created_entry_ref = created_entry
+                .as_ref()
+                .map(|e| (e.parent_ino, e.name.as_str()));
             for peer_mount in matching_peers.iter() {
                 let already_covered = other_view.mounts.values().any(|c| {
                     c.parent_id == peer_mount.id
-                        && c.covered_fs_id == covered_inode.fs_id()
-                        && c.covered_ino == covered_inode.ino()
-                        && c.covered.is_some()
+                        && c.matches_covered_entry(
+                            covered_inode.fs_id(),
+                            covered_inode.ino(),
+                            created_entry_ref,
+                        )
                 });
                 if already_covered {
                     continue;
@@ -2321,10 +2575,11 @@ impl Vfs {
                     inode: Arc::clone(covered_inode),
                     epoch: other_view.epoch,
                 };
-                if let Ok(prop_mount) = self.insert_mount_with_root_fs_state_and_idmap(
+                if let Ok(prop_mount) = self.insert_mount_with_root_fs_state_idmap_and_entry(
                     other_table,
                     &mut other_view,
                     Some(&peer_covered),
+                    created_entry.clone(),
                     created.fs.clone(),
                     Some(created.root_inode()),
                     created.flags(),
@@ -2346,9 +2601,6 @@ impl Vfs {
                     if let Some(track) = created.covered_leaf_track() {
                         prop_mount.set_covered_leaf_track(track);
                     }
-                    if let Some(entry) = created.covered_entry() {
-                        prop_mount.set_covered_entry(entry);
-                    }
                 }
             }
         }
@@ -2366,6 +2618,7 @@ impl Vfs {
         parent_pg: u64,
         covered_fs_id: u64,
         covered_ino: u64,
+        covered_entry: Option<&crate::path::CoveredEntry>,
         target_fs_id: u64,
         target_root_ino: u64,
         detach: bool,
@@ -2404,8 +2657,8 @@ impl Vfs {
                 if Some(m.id) == other_view.root {
                     continue;
                 }
-                if m.covered_fs_id != covered_fs_id
-                    || m.covered_ino != covered_ino
+                let cov_entry_ref = covered_entry.map(|e| (e.parent_ino, e.name.as_str()));
+                if !m.matches_covered_entry(covered_fs_id, covered_ino, cov_entry_ref)
                     || m.fs.fs_id() != target_fs_id
                     || m.root_inode().ino() != target_root_ino
                 {
@@ -2452,6 +2705,7 @@ impl Vfs {
                 };
                 for &mid in ids.iter() {
                     if let Some(m) = other_view.mounts.remove(&mid) {
+                        m.mark_retired();
                         if detach && mid == vid {
                             m.mark_detached();
                         }
@@ -2468,12 +2722,40 @@ impl Vfs {
         if !context.has_root_cap(kernel_core::process::CAP_SYS_ADMIN) {
             return Err(FsError::PermDenied);
         }
-        let (covered, covered_blocking) =
-            self.lookup_using_tracked(name, ResolveFlags::empty(), FinalLink::Follow, &context)?;
+        let ns_table = self.ensure_namespace_table(context.mount_namespace())?;
+        let mut locks = path::ViewLock::new_releasable(&ns_table);
+        let (res, _all_static, covered_parent, covered_leaf) =
+            path::resolve_at_tracked_with_parent_locks(
+                &context,
+                &mut locks,
+                None,
+                name,
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                false,
+                true,
+            )?;
+        let covered = res.found()?;
+        let covered_blocking = locks.touched_blocking() || covered.mount.fs.is_userspace_blocking();
+        drop(locks);
         lsm::hook_file_permission(&context.subject, covered.inode.ino(), 1)
             .map_err(|_| FsError::PermDenied)?;
         lsm::hook_file_mount(&context.subject, 0, hash_path(name), 0, 0)
             .map_err(|_| FsError::PermDenied)?;
+        let _mount_entry_guard = self
+            .acquire_mount_blocking_entry_guard(
+                covered_blocking,
+                &covered,
+                covered_parent.as_ref(),
+                covered_leaf.as_ref(),
+                name,
+            )
+            .map_err(|e| match e {
+                kernel_core::SyscallError::ENOMEM => FsError::NoMem,
+                kernel_core::SyscallError::EINTR => FsError::Interrupted,
+                kernel_core::SyscallError::ENOENT => FsError::NotFound,
+                _ => FsError::Again,
+            })?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let retirement = self.retirement()?;
         let topology = topology::write();
@@ -2764,7 +3046,7 @@ impl Vfs {
                 .ensure_namespace_table(context.mount_namespace())
                 .map_err(crate::manager::fs_error_to_syscall)?;
             let mut locks = path::ViewLock::new_releasable(&ns_table);
-            let (res, blocking, parent_opt, leaf) = path::resolve_at_tracked_with_parent_locks(
+            let (res, _all_static, parent_opt, leaf) = path::resolve_at_tracked_with_parent_locks(
                 &context,
                 &mut locks,
                 None,
@@ -2776,6 +3058,7 @@ impl Vfs {
             )
             .map_err(crate::manager::fs_error_to_syscall)?;
             let found = res.found().map_err(crate::manager::fs_error_to_syscall)?;
+            let blocking = locks.touched_blocking() || found.mount.fs.is_userspace_blocking();
             (found, blocking, parent_opt, leaf)
         } else {
             let (found, blocking) = self
@@ -2987,6 +3270,7 @@ impl Vfs {
                         parent_ino: parent.inode.ino(),
                         name: crate::path::ExecEntryName::try_new(leaf_s)
                             .map_err(crate::manager::fs_error_to_syscall)?,
+                        case_insensitive: parent.mount.fs.is_case_insensitive(),
                     })
                 } else {
                     None
@@ -3121,10 +3405,11 @@ impl Vfs {
                 None
             };
             let root_bind = self
-                .insert_mount_with_root_fs_state_and_idmap(
+                .insert_mount_with_root_fs_state_idmap_and_entry(
                     &table,
                     &mut view,
                     Some(&current_dst),
+                    bind_covered_entry,
                     current_src.mount.fs.clone(),
                     Some(current_src.inode.clone()),
                     bind_flags,
@@ -3137,9 +3422,6 @@ impl Vfs {
                 .map_err(crate::manager::fs_error_to_syscall)?;
             if let Some(track) = single_file_bind_track {
                 root_bind.set_covered_leaf_track(track);
-            }
-            if let Some(entry) = bind_covered_entry {
-                root_bind.set_covered_entry(entry);
             }
             if bind_prop == crate::path::MOUNT_PROP_SHARED && src_pg != 0 {
                 root_bind
@@ -3462,6 +3744,7 @@ impl Vfs {
                             parent_ino: parent.inode.ino(),
                             name: crate::path::ExecEntryName::try_new(leaf_s)
                                 .map_err(crate::manager::fs_error_to_syscall)?,
+                            case_insensitive: parent.mount.fs.is_case_insensitive(),
                         })
                     } else {
                         None
@@ -4144,6 +4427,15 @@ impl Vfs {
                     _ => None,
                 };
 
+                // Serialize blocking overlay target attachment before acquiring
+                // `topology::write()` so concurrent FUSE unlink/rename cannot race.
+                let _mount_entry_guard = self.acquire_mount_blocking_entry_guard(
+                    covered_blocking,
+                    &covered,
+                    covered_parent.as_ref(),
+                    covered_leaf.as_ref(),
+                    target,
+                )?;
                 // Revalidate non-blocking layers, acquire writer guards, validate
                 // overlap/workdir emptiness, and publish atomically under
                 // `topology::write()` + `table.view.write()`.
@@ -4955,6 +5247,7 @@ impl Vfs {
                         p.peer_group(),
                         tm.covered_fs_id,
                         tm.covered_ino,
+                        tm.covered_entry(),
                         tm.fs.fs_id(),
                         tm.root_inode().ino(),
                     ))
@@ -4964,6 +5257,7 @@ impl Vfs {
             });
             for &mid in to_remove.iter() {
                 if let Some(m) = view.mounts.remove(&mid) {
+                    m.mark_retired();
                     if (flags & MNT_DETACH) != 0 && mid == target_mount_id {
                         // Disconnect the detached subtree root from its former
                         // parent edge so `..` from retained descriptors stays at
@@ -4975,12 +5269,15 @@ impl Vfs {
             }
             view.recompute_covered_bloom();
             drop(view);
-            if let Some((parent_pg, cov_fs, cov_ino, tgt_fs, tgt_root)) = umount_prop_info {
+            if let Some((parent_pg, cov_fs, cov_ino, cov_entry, tgt_fs, tgt_root)) =
+                umount_prop_info
+            {
                 self.propagate_umount_to_peers(
                     origin_ns_id,
                     parent_pg,
                     cov_fs,
                     cov_ino,
+                    cov_entry.as_ref(),
                     tgt_fs,
                     tgt_root,
                     (flags & MNT_DETACH) != 0,
@@ -7995,8 +8292,14 @@ impl Vfs {
             }
         }
         drop(view);
-        let exec_len = self.exec_handles_len();
-        foreign_detach.reserve_exec_drops(exec_len, exec_len)?;
+        let exec_len = if same_inode_noop {
+            0
+        } else {
+            self.exec_handles_len()
+        };
+        if exec_len > 0 {
+            foreign_detach.reserve_exec_drops(exec_len, exec_len)?;
+        }
         let need_covered_entry_update = !same_inode_noop
             && self.shared_if_init().is_some_and(|s| {
                 s.mount_tables
@@ -8044,20 +8347,20 @@ impl Vfs {
             dest.as_ref().map(|d| d.ino()),
             &mutation,
         ) {
-            if let Some((dest_fs_id, dest_ino, dest_is_dir)) = overwritten_dest {
-                self.maybe_reconcile_partial_removal_on_error_locked(
-                    &mut foreign_detach,
-                    &mutation,
-                    &new_parent,
-                    new_name,
-                    dest_fs_id,
-                    dest_ino,
-                    dest_is_dir,
-                );
-            }
+            self.maybe_reconcile_rename_on_error_locked(
+                &mut foreign_detach,
+                &mutation,
+                &old_parent,
+                old_name,
+                &new_parent,
+                new_name,
+                prepared_exec_name.as_ref(),
+                &source,
+                overwritten_dest,
+            );
             drop(mutation);
             drop(topology);
-            foreign_detach.finish();
+            foreign_detach.finish_with_shared(self.shared_if_init().map(Arc::as_ref));
             return Err(err);
         }
         if !same_inode_noop {
@@ -9349,6 +9652,16 @@ impl Vfs {
                 open_parent_dir = Some(Arc::clone(&parent.inode));
                 let mode = context.creation_mode(FileMode::regular(mode & 0o7777));
                 let parent_ino = parent.inode.ino();
+                let shared = Arc::clone(self.ensure_shared()?);
+                let _create_entry_guard = UnlockedEntryGuard::acquire_one(
+                    &shared,
+                    UnlockedEntryKey::new(
+                        parent.inode.fs_id(),
+                        parent_ino,
+                        crate::path::ExecEntryName::try_new(&create_name)?,
+                        parent.mount.fs.is_case_insensitive(),
+                    ),
+                )?;
                 let unlocked = topology::unlocked_for_userspace_fs();
                 let mutation = unlocked.try_create_context_on_mount(&context, &parent.mount)?;
                 let inode =
@@ -9372,6 +9685,7 @@ impl Vfs {
                         Err(other) => return Err(other),
                     };
                 topology::notify_unlocked_mutation();
+                drop(_create_entry_guard);
                 (
                     ResolvedPath {
                         mount: parent.mount,
@@ -9848,6 +10162,16 @@ impl Vfs {
                     let fs_id = parent.inode.fs_id();
                     let mount_id = parent.mount.id;
                     let parent_ino = parent.inode.ino();
+                    let shared = Arc::clone(self.ensure_shared()?);
+                    let _create_entry_guard = UnlockedEntryGuard::acquire_one(
+                        &shared,
+                        UnlockedEntryKey::new(
+                            fs_id,
+                            parent_ino,
+                            crate::path::ExecEntryName::try_new(&name)?,
+                            parent.mount.fs.is_case_insensitive(),
+                        ),
+                    )?;
                     let unlocked = topology::unlocked_for_userspace_fs();
                     let mutation = unlocked.try_create_context_on_mount(&context, &parent.mount)?;
                     let created = parent
@@ -9855,6 +10179,7 @@ impl Vfs {
                         .fs
                         .create(&parent.inode, &name, mode, &mutation)?;
                     topology::notify_unlocked_mutation();
+                    drop(_create_entry_guard);
                     let child_ino = created.ino();
                     let obj = crate::traits::make_fanotify_object(&parent.mount, &created);
                     let mut mask = kernel_core::fs_notify::IN_CREATE;
@@ -10003,6 +10328,16 @@ impl Vfs {
             if parent.mount.is_readonly() {
                 return Err(FsError::ReadOnly);
             }
+            let shared = Arc::clone(self.ensure_shared()?);
+            let _sym_entry_guard = UnlockedEntryGuard::acquire_one(
+                &shared,
+                UnlockedEntryKey::new(
+                    parent.inode.fs_id(),
+                    parent.inode.ino(),
+                    crate::path::ExecEntryName::try_new(&name)?,
+                    parent.mount.fs.is_case_insensitive(),
+                ),
+            )?;
             let unlocked = topology::unlocked_for_userspace_fs();
             let mutation = unlocked.try_create_context_on_mount(&context, &parent.mount)?;
             parent
@@ -10010,6 +10345,7 @@ impl Vfs {
                 .fs
                 .symlink(&parent.inode, &name, target, &mutation)?;
             topology::notify_unlocked_mutation();
+            drop(_sym_entry_guard);
             return Ok(());
         }
         let table = self.ensure_namespace_table(context.mount_namespace())?;
@@ -10097,10 +10433,10 @@ impl Vfs {
         ino: u64,
     ) -> bool {
         let registry = shared.mount_tables.read();
-        registry.len() > 1
-            && registry
-                .iter()
-                .any(|(&ns_id, tbl)| ns_id != caller_ns_id && tbl.may_cover_ino(ino))
+        let found = registry
+            .iter()
+            .any(|(&ns_id, tbl)| ns_id != caller_ns_id && tbl.may_cover_ino(ino));
+        found
     }
 
     /// Phase 1 (fallible) preparation of all foreign mount removals covering
@@ -10122,9 +10458,6 @@ impl Vfs {
     ) -> Result<(), FsError> {
         {
             let registry = shared.mount_tables.read();
-            if registry.len() <= 1 {
-                return Ok(());
-            }
             for (&ns_id, tbl) in registry.iter() {
                 if ns_id == caller_ns_id || !tbl.may_cover_ino(ino) {
                     continue;
@@ -10475,6 +10808,7 @@ impl Vfs {
             if let Some(ref table) = guard.inline_table {
                 let mut other_view = table.write_view();
                 if let Some(m) = other_view.mounts.remove(&entry.mount_id) {
+                    m.mark_retired();
                     if entry.is_subtree_root {
                         m.mark_detached();
                     }
@@ -10492,6 +10826,7 @@ impl Vfs {
             let mut removed_any = false;
             for entry in &mut guard.entries.as_mut_slice()[tp.entry_start..tp.entry_end] {
                 if let Some(m) = other_view.mounts.get(&entry.mount_id) {
+                    m.mark_retired();
                     if entry.is_subtree_root {
                         m.mark_detached();
                     }
@@ -10556,6 +10891,67 @@ impl Vfs {
             Self::commit_foreign_detach_locked(guard);
         }
         removed
+    }
+
+    /// Reconcile a rename error when the backend committed either a partial
+    /// destination removal (`mutation.target_removed()`) or a full on-disk
+    /// rename (`mutation.rename_committed()`, e.g. Ext2 committed journal error).
+    #[allow(clippy::too_many_arguments)]
+    fn maybe_reconcile_rename_on_error_locked(
+        &self,
+        guard: &mut ForeignDetachGuard,
+        mutation: &topology::MutationContext<'_>,
+        old_parent: &ResolvedPath,
+        old_name: &str,
+        new_parent: &ResolvedPath,
+        new_name: &str,
+        new_exec_name: Option<&crate::path::ExecEntryName>,
+        source: &Arc<dyn Inode>,
+        overwritten_dest: Option<(u64, u64, bool)>,
+    ) -> bool {
+        if mutation.rename_committed() {
+            if let Some((_dest_fs_id, dest_ino, dest_is_dir)) = overwritten_dest {
+                crate::manager::evict_exported_file_handle_on_unlink(
+                    &new_parent.mount.fs,
+                    dest_ino,
+                    dest_is_dir,
+                );
+                invalidate_exec_image_cache_ino(dest_ino);
+                Self::commit_foreign_detach_locked(guard);
+            }
+            if let Some(exec_name) = new_exec_name {
+                self.update_covered_entries_on_rename(
+                    source.fs_id(),
+                    source.ino(),
+                    old_parent.inode.ino(),
+                    old_name,
+                    new_parent.inode.ino(),
+                    exec_name,
+                );
+                self.notify_exec_handles_renamed(
+                    old_parent,
+                    old_name,
+                    new_parent,
+                    exec_name,
+                    source,
+                    overwritten_dest.map(|(_, ino, _)| ino),
+                    guard,
+                );
+            }
+            return true;
+        }
+        if let Some((dest_fs_id, dest_ino, dest_is_dir)) = overwritten_dest {
+            return self.maybe_reconcile_partial_removal_on_error_locked(
+                guard,
+                mutation,
+                new_parent,
+                new_name,
+                dest_fs_id,
+                dest_ino,
+                dest_is_dir,
+            );
+        }
+        false
     }
 
     /// Zero-allocation, `O(N log N)` single-transaction fallback for post-RPC
@@ -10667,6 +11063,7 @@ impl Vfs {
             for m in other_view.mounts.values() {
                 let mark = m.detach_mark.load(Ordering::Relaxed);
                 if mark >= MARK_DETACH_DESC {
+                    m.mark_retired();
                     if mark == MARK_DETACH_ROOT {
                         m.mark_detached();
                     }
@@ -10796,7 +11193,12 @@ impl Vfs {
         on_publish: impl FnOnce(&mut ForeignDetachGuard),
     ) {
         let mut foreign_detach = ForeignDetachGuard::new();
-        let exec_len = shared.exec_handles.read().len();
+        let exec_len = shared
+            .exec_handles
+            .read()
+            .iter()
+            .filter(|w| w.strong_count() > 0)
+            .count();
         let _ = foreign_detach.reserve_exec_drops(exec_len, exec_len);
         let mut intrusive_detached: Option<Arc<Mount>> = None;
         let mut intrusive_did_detach = false;
@@ -10832,7 +11234,7 @@ impl Vfs {
             }
             on_publish(&mut foreign_detach);
         }
-        foreign_detach.finish();
+        foreign_detach.finish_with_shared(Some(shared));
         if intrusive_did_detach {
             crate::cache::invalidate_icache_all();
             invalidate_exec_image_cache_all();
@@ -10841,9 +11243,9 @@ impl Vfs {
     }
 
     /// Execute publication, exported-handle eviction, covered-entry updates,
-    /// foreign-mount detachment, and exec-handle notifications for an unlocked
-    /// (userspace-blocking) mutation plan, releasing its per-entry reservation
-    /// strictly AFTER publication completes.
+    /// foreign-mount detachment, exec-handle notifications, and fsnotify event
+    /// delivery for an unlocked (userspace-blocking) mutation plan, releasing
+    /// its per-entry reservation strictly AFTER publication & notification.
     fn commit_unlocked_plan(plan: UnlockedCommitPlan) {
         let UnlockedCommitPlan {
             shared,
@@ -10860,12 +11262,17 @@ impl Vfs {
                 victim_ino,
                 victim_is_dir,
                 notify_exec,
+                emit_fs_notify,
+                last_link,
+                victim_weak,
             } => {
                 crate::manager::evict_exported_file_handle_on_unlink(
                     &fs,
                     victim_ino,
                     victim_is_dir,
                 );
+                let fs_id = parent.inode.fs_id();
+                let mount_id = parent.mount.id;
                 let parent_ino = parent.inode.ino();
                 Self::publish_unlocked_mutation_and_detach_foreign_shared(
                     &shared,
@@ -10884,6 +11291,25 @@ impl Vfs {
                         }
                     },
                 );
+                if emit_fs_notify {
+                    let mut mask = kernel_core::fs_notify::IN_DELETE;
+                    if victim_is_dir {
+                        mask |= kernel_core::fs_notify::IN_ISDIR;
+                    }
+                    kernel_core::fs_notify::emit_vfs_event_with_object(
+                        fs_id,
+                        mount_id,
+                        victim_ino,
+                        Some(parent_ino),
+                        mask,
+                        0,
+                        Some(name.as_str()),
+                        None,
+                    );
+                    if last_link && victim_weak.as_ref().is_some_and(|w| w.strong_count() == 0) {
+                        kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
+                    }
+                }
             }
             UnlockedMutationKind::Rename {
                 fs,
@@ -10894,6 +11320,7 @@ impl Vfs {
                 source,
                 dest,
                 same_inode_noop,
+                emit_fs_notify,
             } => {
                 if !same_inode_noop {
                     if let Some(ref dest_inode) = dest {
@@ -10916,12 +11343,12 @@ impl Vfs {
                 } else {
                     None
                 };
-                Self::publish_unlocked_mutation_and_detach_foreign_shared(
-                    &shared,
-                    caller_ns_id,
-                    detach_target,
-                    |guard| {
-                        if !same_inode_noop {
+                if !same_inode_noop {
+                    Self::publish_unlocked_mutation_and_detach_foreign_shared(
+                        &shared,
+                        caller_ns_id,
+                        detach_target,
+                        |guard| {
                             Self::update_covered_entries_on_rename_shared(
                                 &shared,
                                 source.fs_id(),
@@ -10941,9 +11368,55 @@ impl Vfs {
                                 dest.as_ref().map(|d| d.ino()),
                                 guard,
                             );
-                        }
-                    },
-                );
+                        },
+                    );
+                    if emit_fs_notify {
+                        let fs_id = source.fs_id();
+                        let src_ino = source.ino();
+                        let old_mount_id = old_parent.mount.id;
+                        let new_mount_id = new_parent.mount.id;
+                        let src_is_dir = source.is_dir();
+                        let old_parent_ino = old_parent.inode.ino();
+                        let new_parent_ino = new_parent.inode.ino();
+                        let obj = crate::traits::make_fanotify_object(&new_parent.mount, &source);
+                        let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
+                        let dir_bit = if src_is_dir {
+                            kernel_core::fs_notify::IN_ISDIR
+                        } else {
+                            0
+                        };
+                        kernel_core::fs_notify::emit_vfs_event_with_object(
+                            fs_id,
+                            old_mount_id,
+                            src_ino,
+                            Some(old_parent_ino),
+                            kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
+                            cookie,
+                            Some(old_name.as_str()),
+                            obj.clone(),
+                        );
+                        kernel_core::fs_notify::emit_vfs_event_with_object(
+                            fs_id,
+                            new_mount_id,
+                            src_ino,
+                            Some(new_parent_ino),
+                            kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
+                            cookie,
+                            Some(new_name.as_str()),
+                            obj.clone(),
+                        );
+                        kernel_core::fs_notify::emit_vfs_event_with_object(
+                            fs_id,
+                            new_mount_id,
+                            src_ino,
+                            None,
+                            kernel_core::fs_notify::IN_MOVE_SELF,
+                            0,
+                            None,
+                            obj,
+                        );
+                    }
+                }
             }
             UnlockedMutationKind::Exchange {
                 old_parent,
@@ -10953,13 +11426,14 @@ impl Vfs {
                 source,
                 dest,
                 same_inode_noop,
+                emit_fs_notify,
             } => {
-                Self::publish_unlocked_mutation_and_detach_foreign_shared(
-                    &shared,
-                    caller_ns_id,
-                    None,
-                    |guard| {
-                        if !same_inode_noop {
+                if !same_inode_noop {
+                    Self::publish_unlocked_mutation_and_detach_foreign_shared(
+                        &shared,
+                        caller_ns_id,
+                        None,
+                        |guard| {
                             Self::update_covered_entries_on_exchange_shared(
                                 &shared,
                                 source.fs_id(),
@@ -10984,9 +11458,26 @@ impl Vfs {
                                 &dest,
                                 guard,
                             );
-                        }
-                    },
-                );
+                        },
+                    );
+                    if emit_fs_notify {
+                        Self::emit_rename_exchange_notify(
+                            source.fs_id(),
+                            source.ino(),
+                            source.is_dir(),
+                            old_parent.mount.id,
+                            old_parent.inode.ino(),
+                            old_name.as_str(),
+                            dest.ino(),
+                            dest.is_dir(),
+                            new_parent.mount.id,
+                            new_parent.inode.ino(),
+                            new_name.as_str(),
+                            crate::traits::make_fanotify_object(&new_parent.mount, &source),
+                            crate::traits::make_fanotify_object(&old_parent.mount, &dest),
+                        );
+                    }
+                }
             }
         }
         drop(_entry_guard);
@@ -11002,24 +11493,47 @@ impl Vfs {
         plan: UnlockedCommitPlan,
         rpc: impl FnOnce() -> Result<T, FsError>,
     ) -> Result<T, FsError> {
-        let holder = Arc::try_new(Mutex::new(Some(plan))).map_err(|_| FsError::NoMem)?;
+        let holder_charge = mm::try_reserve_heap(
+            HeapClass::Vfs,
+            core::mem::size_of::<LateCommitHolder>() + core::mem::size_of::<usize>() * 2,
+        )
+        .map_err(|_| FsError::NoMem)?
+        .commit()
+        .map_err(|_| FsError::NoMem)?;
+        let holder = Arc::try_new(LateCommitHolder {
+            plan: Mutex::new(Some(plan)),
+            _charge: holder_charge,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        let cb_charge = mm::try_reserve_heap(
+            HeapClass::Vfs,
+            core::mem::size_of::<Arc<LateCommitHolder>>() + core::mem::size_of::<mm::HeapCharge>(),
+        )
+        .map_err(|_| FsError::NoMem)?
+        .commit()
+        .map_err(|_| FsError::NoMem)?;
         let cb_holder = Arc::clone(&holder);
-        let cb: alloc::boxed::Box<dyn FnOnce(i32) + Send> =
-            alloc::boxed::Box::try_new(move |err| {
-                if let Some(p) = cb_holder.lock().take() {
-                    if err == 0 {
-                        Self::commit_unlocked_plan(p);
-                    } else {
-                        drop(p);
-                    }
+        let cb: topology::LateCompletionCallback = alloc::boxed::Box::try_new(move |err| {
+            let _charge = cb_charge;
+            // Extract the owned plan in a separate statement so `cb_holder.plan`
+            // mutex guard drops strictly BEFORE `commit_unlocked_plan` or `drop`.
+            let taken = { cb_holder.plan.lock().take() };
+            if let Some(p) = taken {
+                if err == 0 {
+                    Self::commit_unlocked_plan(p);
+                } else {
+                    drop(p);
                 }
-            })
-            .map_err(|_| FsError::NoMem)?;
+            }
+        })
+        .map_err(|_| FsError::NoMem)?;
         mutation.set_late_completion(cb);
         match rpc() {
             Ok(val) => {
-                let _ = mutation.take_late_completion();
-                if let Some(p) = holder.lock().take() {
+                let unused_cb = mutation.take_late_completion();
+                drop(unused_cb);
+                let taken = { holder.plan.lock().take() };
+                if let Some(p) = taken {
                     Self::commit_unlocked_plan(p);
                 }
                 Ok(val)
@@ -11027,11 +11541,13 @@ impl Vfs {
             Err(err) => {
                 // If the backend did not consume the callback (e.g. non-FUSE
                 // blocking double or pre-dispatch error), or returned a
-                // definitive non-EINTR error, reclaim and release immediately.
+                // definitive non-EINTR error, reclaim and release immediately
+                // with no spinlock guard held during drop.
                 let unused_cb = mutation.take_late_completion();
                 drop(unused_cb);
                 if err != FsError::Interrupted || Arc::strong_count(&holder) == 1 {
-                    let _ = holder.lock().take();
+                    let taken = { holder.plan.lock().take() };
+                    drop(taken);
                 }
                 Err(err)
             }
@@ -11119,11 +11635,12 @@ impl Vfs {
                     let entry_name = crate::path::ExecEntryName::try_new(&name)?;
                     let entry_guard = UnlockedEntryGuard::acquire_one(
                         &shared,
-                        UnlockedEntryKey {
-                            fs_id: parent.inode.fs_id(),
-                            parent_ino: parent.inode.ino(),
-                            name: entry_name.clone(),
-                        },
+                        UnlockedEntryKey::new(
+                            parent.inode.fs_id(),
+                            parent.inode.ino(),
+                            entry_name.clone(),
+                            parent.mount.fs.is_case_insensitive(),
+                        ),
                     )?;
                     let current_victim = parent.mount.fs.lookup(&parent.inode, &name)?;
                     if current_victim.fs_id() != victim.fs_id()
@@ -11144,15 +11661,12 @@ impl Vfs {
                     if parent.mount.is_readonly() {
                         return Err(FsError::ReadOnly);
                     }
-                    let fs_id = parent.inode.fs_id();
-                    let mount_id = parent.mount.id;
-                    let parent_ino = parent.inode.ino();
                     let victim_fs_id = current_victim.fs_id();
                     let victim_ino = current_victim.ino();
                     let victim_is_dir = child_stat.mode.is_dir();
                     let last_link = child_stat.nlink <= 1;
                     drop(victim);
-                    let victim_exclusive = Arc::strong_count(&current_victim) == 1;
+                    let victim_weak = Some(Arc::downgrade(&current_victim));
                     drop(current_victim);
                     let unlocked = topology::unlocked_for_userspace_fs();
                     let mutation = unlocked.context(&context);
@@ -11167,6 +11681,9 @@ impl Vfs {
                             victim_ino,
                             victim_is_dir,
                             notify_exec: true,
+                            emit_fs_notify: true,
+                            last_link,
+                            victim_weak,
                         },
                         _entry_guard: entry_guard,
                     };
@@ -11179,23 +11696,6 @@ impl Vfs {
                             &mutation,
                         )
                     })?;
-                    let mut mask = kernel_core::fs_notify::IN_DELETE;
-                    if victim_is_dir {
-                        mask |= kernel_core::fs_notify::IN_ISDIR;
-                    }
-                    kernel_core::fs_notify::emit_vfs_event_with_object(
-                        fs_id,
-                        mount_id,
-                        victim_ino,
-                        Some(parent_ino),
-                        mask,
-                        0,
-                        Some(&name),
-                        None,
-                    );
-                    if last_link && victim_exclusive {
-                        kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
-                    }
                     return Ok(());
                 }
                 Some((parent, name, victim, touched_blocking))
@@ -11452,18 +11952,21 @@ impl Vfs {
                     let shared = Arc::clone(self.ensure_shared()?);
                     let prepared_old_name = crate::path::ExecEntryName::try_new(&old_name)?;
                     let prepared_exec_name = crate::path::ExecEntryName::try_new(&new_name)?;
+                    let ci = old_parent.mount.fs.is_case_insensitive();
                     let entry_guard = UnlockedEntryGuard::acquire_pair(
                         &shared,
-                        UnlockedEntryKey {
-                            fs_id: old_parent.inode.fs_id(),
-                            parent_ino: old_parent.inode.ino(),
-                            name: prepared_old_name.clone(),
-                        },
-                        Some(UnlockedEntryKey {
-                            fs_id: new_parent.inode.fs_id(),
-                            parent_ino: new_parent.inode.ino(),
-                            name: prepared_exec_name.clone(),
-                        }),
+                        UnlockedEntryKey::new(
+                            old_parent.inode.fs_id(),
+                            old_parent.inode.ino(),
+                            prepared_old_name.clone(),
+                            ci,
+                        ),
+                        Some(UnlockedEntryKey::new(
+                            new_parent.inode.fs_id(),
+                            new_parent.inode.ino(),
+                            prepared_exec_name.clone(),
+                            ci,
+                        )),
                     )?;
                     let cur_source = old_parent.mount.fs.lookup(&old_parent.inode, &old_name)?;
                     let cur_dest = match old_parent.mount.fs.lookup(&new_parent.inode, &new_name) {
@@ -11527,6 +12030,7 @@ impl Vfs {
                             source: cur_source.clone(),
                             dest: cur_dest.clone(),
                             same_inode_noop,
+                            emit_fs_notify: true,
                         },
                         _entry_guard: entry_guard,
                     };
@@ -11542,51 +12046,6 @@ impl Vfs {
                             &mutation,
                         )
                     })?;
-                    let fs_id = cur_source.fs_id();
-                    let old_mount_id = old_parent.mount.id;
-                    let new_mount_id = new_parent.mount.id;
-                    let src_is_dir = cur_source.is_dir();
-                    let old_parent_ino = old_parent.inode.ino();
-                    let new_parent_ino = new_parent.inode.ino();
-                    let obj = crate::traits::make_fanotify_object(&new_parent.mount, &cur_source);
-                    if !same_inode_noop {
-                        let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
-                        let dir_bit = if src_is_dir {
-                            kernel_core::fs_notify::IN_ISDIR
-                        } else {
-                            0
-                        };
-                        kernel_core::fs_notify::emit_vfs_event_with_object(
-                            fs_id,
-                            old_mount_id,
-                            src_ino,
-                            Some(old_parent_ino),
-                            kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
-                            cookie,
-                            Some(&old_name),
-                            obj.clone(),
-                        );
-                        kernel_core::fs_notify::emit_vfs_event_with_object(
-                            fs_id,
-                            new_mount_id,
-                            src_ino,
-                            Some(new_parent_ino),
-                            kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
-                            cookie,
-                            Some(&new_name),
-                            obj.clone(),
-                        );
-                        kernel_core::fs_notify::emit_vfs_event_with_object(
-                            fs_id,
-                            new_mount_id,
-                            src_ino,
-                            None,
-                            kernel_core::fs_notify::IN_MOVE_SELF,
-                            0,
-                            None,
-                            obj,
-                        );
-                    }
                     return Ok(());
                 }
                 Some((
@@ -11720,9 +12179,19 @@ impl Vfs {
                 }
             }
             drop(view);
-            let exec_len = self.exec_handles_len();
-            foreign_detach.reserve_exec_drops(exec_len, exec_len)?;
-            let prepared_exec_name = crate::path::ExecEntryName::try_new(&current_new_name)?;
+            let exec_len = if same_inode_noop {
+                0
+            } else {
+                self.exec_handles_len()
+            };
+            if exec_len > 0 {
+                foreign_detach.reserve_exec_drops(exec_len, exec_len)?;
+            }
+            let prepared_exec_name = if same_inode_noop {
+                None
+            } else {
+                Some(crate::path::ExecEntryName::try_new(&current_new_name)?)
+            };
             let overwritten_dest = (!same_inode_noop)
                 .then(|| {
                     current_dest
@@ -11761,20 +12230,20 @@ impl Vfs {
                 current_dest.as_ref().map(|dest| dest.ino()),
                 &mutation,
             ) {
-                if let Some((dest_fs_id, dest_ino, dest_is_dir)) = overwritten_dest {
-                    self.maybe_reconcile_partial_removal_on_error_locked(
-                        &mut foreign_detach,
-                        &mutation,
-                        &current_new,
-                        &current_new_name,
-                        dest_fs_id,
-                        dest_ino,
-                        dest_is_dir,
-                    );
-                }
+                self.maybe_reconcile_rename_on_error_locked(
+                    &mut foreign_detach,
+                    &mutation,
+                    &current_old,
+                    &current_old_name,
+                    &current_new,
+                    &current_new_name,
+                    prepared_exec_name.as_ref(),
+                    &current_source,
+                    overwritten_dest,
+                );
                 drop(mutation);
                 drop(topology);
-                foreign_detach.finish();
+                foreign_detach.finish_with_shared(self.shared_if_init().map(Arc::as_ref));
                 return Err(err);
             }
             let fs_id = current_source.fs_id();
@@ -11793,28 +12262,30 @@ impl Vfs {
                         dest_inode.is_dir(),
                     );
                 }
-                self.update_covered_entries_on_rename(
-                    fs_id,
-                    src_ino,
-                    old_parent_ino,
-                    &current_old_name,
-                    new_parent_ino,
-                    &prepared_exec_name,
-                );
-                self.notify_exec_handles_renamed(
-                    &current_old,
-                    &current_old_name,
-                    &current_new,
-                    &prepared_exec_name,
-                    &current_source,
-                    current_dest.as_ref().map(|d| d.ino()),
-                    &mut foreign_detach,
-                );
+                if let Some(ref prepared_exec_name) = prepared_exec_name {
+                    self.update_covered_entries_on_rename(
+                        fs_id,
+                        src_ino,
+                        old_parent_ino,
+                        &current_old_name,
+                        new_parent_ino,
+                        prepared_exec_name,
+                    );
+                    self.notify_exec_handles_renamed(
+                        &current_old,
+                        &current_old_name,
+                        &current_new,
+                        prepared_exec_name,
+                        &current_source,
+                        current_dest.as_ref().map(|d| d.ino()),
+                        &mut foreign_detach,
+                    );
+                }
             }
             Self::commit_foreign_detach_locked(&mut foreign_detach);
             drop(mutation);
             drop(topology);
-            foreign_detach.finish();
+            foreign_detach.finish_with_shared(self.shared_if_init().map(Arc::as_ref));
             if !same_inode_noop {
                 let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
                 let dir_bit = if src_is_dir {
@@ -13086,6 +13557,7 @@ impl Vfs {
                             .try_push(PinnedMountNode {
                                 parent_idx: None,
                                 covered_inode: None,
+                                covered_entry: None,
                                 fs: Arc::clone(&built_fs),
                                 root_inode: Arc::clone(&built_root),
                                 fs_state: Arc::clone(&built_fs_state),
@@ -14671,11 +15143,12 @@ impl Vfs {
             let entry_name = crate::path::ExecEntryName::try_new(&name)?;
             let entry_guard = UnlockedEntryGuard::acquire_one(
                 &shared,
-                UnlockedEntryKey {
-                    fs_id: parent.inode.fs_id(),
-                    parent_ino: parent.inode.ino(),
-                    name: entry_name.clone(),
-                },
+                UnlockedEntryKey::new(
+                    parent.inode.fs_id(),
+                    parent.inode.ino(),
+                    entry_name.clone(),
+                    parent.mount.fs.is_case_insensitive(),
+                ),
             )?;
             let current_victim = match parent.mount.fs.lookup(&parent.inode, &name) {
                 Ok(v) => v,
@@ -14713,6 +15186,9 @@ impl Vfs {
                     victim_ino: expected.ino,
                     victim_is_dir: false,
                     notify_exec: false,
+                    emit_fs_notify: false,
+                    last_link: false,
+                    victim_weak: None,
                 },
                 _entry_guard: entry_guard,
             };
@@ -14938,6 +15414,16 @@ impl Vfs {
                     let fs_id = parent.inode.fs_id();
                     let mount_id = parent.mount.id;
                     let parent_ino = parent.inode.ino();
+                    let shared = Arc::clone(self.ensure_shared()?);
+                    let _create_entry_guard = UnlockedEntryGuard::acquire_one(
+                        &shared,
+                        UnlockedEntryKey::new(
+                            fs_id,
+                            parent_ino,
+                            crate::path::ExecEntryName::try_new(&name)?,
+                            parent.mount.fs.is_case_insensitive(),
+                        ),
+                    )?;
                     let unlocked = topology::unlocked_for_userspace_fs();
                     let mutation = unlocked.try_create_context_on_mount(&context, &parent.mount)?;
                     let created = match rdev {
@@ -14954,6 +15440,7 @@ impl Vfs {
                             .create(&parent.inode, &name, mode, &mutation)?,
                     };
                     topology::notify_unlocked_mutation();
+                    drop(_create_entry_guard);
                     let child_ino = created.ino();
                     let obj = crate::traits::make_fanotify_object(&parent.mount, &created);
                     let mut mask = kernel_core::fs_notify::IN_CREATE;
@@ -15146,11 +15633,12 @@ impl Vfs {
                     let entry_name = crate::path::ExecEntryName::try_new(&name)?;
                     let entry_guard = UnlockedEntryGuard::acquire_one(
                         &shared,
-                        UnlockedEntryKey {
-                            fs_id: parent.inode.fs_id(),
-                            parent_ino: parent.inode.ino(),
-                            name: entry_name.clone(),
-                        },
+                        UnlockedEntryKey::new(
+                            parent.inode.fs_id(),
+                            parent.inode.ino(),
+                            entry_name.clone(),
+                            parent.mount.fs.is_case_insensitive(),
+                        ),
                     )?;
                     let current_victim = parent.mount.fs.lookup(&parent.inode, &name)?;
                     if current_victim.fs_id() != victim.fs_id()
@@ -15171,15 +15659,12 @@ impl Vfs {
                     if parent.mount.is_readonly() {
                         return Err(FsError::ReadOnly);
                     }
-                    let fs_id = parent.inode.fs_id();
-                    let mount_id = parent.mount.id;
-                    let parent_ino = parent.inode.ino();
                     let victim_fs_id = current_victim.fs_id();
                     let victim_ino = current_victim.ino();
                     let victim_is_dir = child_stat.mode.is_dir();
                     let last_link = child_stat.nlink <= 1;
                     drop(victim);
-                    let victim_exclusive = Arc::strong_count(&current_victim) == 1;
+                    let victim_weak = Some(Arc::downgrade(&current_victim));
                     drop(current_victim);
                     let unlocked = topology::unlocked_for_userspace_fs();
                     let mutation = unlocked.context(&context);
@@ -15194,6 +15679,9 @@ impl Vfs {
                             victim_ino,
                             victim_is_dir,
                             notify_exec: true,
+                            emit_fs_notify: true,
+                            last_link,
+                            victim_weak,
                         },
                         _entry_guard: entry_guard,
                     };
@@ -15206,23 +15694,6 @@ impl Vfs {
                             &mutation,
                         )
                     })?;
-                    let mut mask = kernel_core::fs_notify::IN_DELETE;
-                    if victim_is_dir {
-                        mask |= kernel_core::fs_notify::IN_ISDIR;
-                    }
-                    kernel_core::fs_notify::emit_vfs_event_with_object(
-                        fs_id,
-                        mount_id,
-                        victim_ino,
-                        Some(parent_ino),
-                        mask,
-                        0,
-                        Some(&name),
-                        None,
-                    );
-                    if last_link && victim_exclusive {
-                        kernel_core::fs_notify::notify_inode_destroyed(fs_id, victim_ino);
-                    }
                     return Ok(());
                 }
                 Some((parent, name, victim, touched_blocking))
@@ -15525,18 +15996,21 @@ impl Vfs {
                     let shared = Arc::clone(self.ensure_shared()?);
                     let prepared_exec_old = crate::path::ExecEntryName::try_new(&old_name)?;
                     let prepared_exec_new = crate::path::ExecEntryName::try_new(&new_name)?;
+                    let ci = old_parent.mount.fs.is_case_insensitive();
                     let entry_guard = UnlockedEntryGuard::acquire_pair(
                         &shared,
-                        UnlockedEntryKey {
-                            fs_id: old_parent.inode.fs_id(),
-                            parent_ino: old_parent.inode.ino(),
-                            name: prepared_exec_old.clone(),
-                        },
-                        Some(UnlockedEntryKey {
-                            fs_id: new_parent.inode.fs_id(),
-                            parent_ino: new_parent.inode.ino(),
-                            name: prepared_exec_new.clone(),
-                        }),
+                        UnlockedEntryKey::new(
+                            old_parent.inode.fs_id(),
+                            old_parent.inode.ino(),
+                            prepared_exec_old.clone(),
+                            ci,
+                        ),
+                        Some(UnlockedEntryKey::new(
+                            new_parent.inode.fs_id(),
+                            new_parent.inode.ino(),
+                            prepared_exec_new.clone(),
+                            ci,
+                        )),
                     )?;
                     let cur_source = old_parent.mount.fs.lookup(&old_parent.inode, &old_name)?;
                     let cur_dest = old_parent.mount.fs.lookup(&new_parent.inode, &new_name)?;
@@ -15585,6 +16059,7 @@ impl Vfs {
                             source: cur_source.clone(),
                             dest: cur_dest.clone(),
                             same_inode_noop,
+                            emit_fs_notify: true,
                         },
                         _entry_guard: entry_guard,
                     };
@@ -15599,23 +16074,6 @@ impl Vfs {
                             &mutation,
                         )
                     })?;
-                    if !same_inode_noop {
-                        Self::emit_rename_exchange_notify(
-                            cur_source.fs_id(),
-                            src_ino,
-                            cur_source.is_dir(),
-                            old_parent.mount.id,
-                            old_parent.inode.ino(),
-                            &old_name,
-                            dest_ino,
-                            cur_dest.is_dir(),
-                            new_parent.mount.id,
-                            new_parent.inode.ino(),
-                            &new_name,
-                            crate::traits::make_fanotify_object(&new_parent.mount, &cur_source),
-                            crate::traits::make_fanotify_object(&old_parent.mount, &cur_dest),
-                        );
-                    }
                     return Ok(());
                 }
                 Some((
@@ -15728,10 +16186,24 @@ impl Vfs {
                 return Err(FsError::Busy);
             }
             drop(view);
-            let exec_len = self.exec_handles_len();
-            foreign_detach.reserve_exec_drops(exec_len, exec_len)?;
-            let prepared_exec_new = crate::path::ExecEntryName::try_new(&current_new_name)?;
-            let prepared_exec_old = crate::path::ExecEntryName::try_new(&current_old_name)?;
+            let exec_len = if same_inode_noop {
+                0
+            } else {
+                self.exec_handles_len()
+            };
+            if exec_len > 0 {
+                foreign_detach.reserve_exec_drops(exec_len, exec_len)?;
+            }
+            let prepared_exec_new = if same_inode_noop {
+                None
+            } else {
+                Some(crate::path::ExecEntryName::try_new(&current_new_name)?)
+            };
+            let prepared_exec_old = if same_inode_noop {
+                None
+            } else {
+                Some(crate::path::ExecEntryName::try_new(&current_old_name)?)
+            };
             let src_is_dir = current_source.is_dir();
             let dest_is_dir = current_dest.is_dir();
             crate::cache::invalidate_for_rename_exchange(
@@ -15762,32 +16234,36 @@ impl Vfs {
             let src_obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
             let dest_obj = crate::traits::make_fanotify_object(&current_old.mount, &current_dest);
             if !same_inode_noop {
-                self.update_covered_entries_on_exchange(
-                    fs_id,
-                    src_ino,
-                    old_parent_ino,
-                    &current_old_name,
-                    &prepared_exec_old,
-                    dest_ino,
-                    new_parent_ino,
-                    &current_new_name,
-                    &prepared_exec_new,
-                );
-                self.notify_exec_handles_exchanged(
-                    &current_old,
-                    &current_old_name,
-                    &prepared_exec_old,
-                    &current_source,
-                    &current_new,
-                    &current_new_name,
-                    &prepared_exec_new,
-                    &current_dest,
-                    &mut foreign_detach,
-                );
+                if let (Some(ref prepared_exec_old), Some(ref prepared_exec_new)) =
+                    (&prepared_exec_old, &prepared_exec_new)
+                {
+                    self.update_covered_entries_on_exchange(
+                        fs_id,
+                        src_ino,
+                        old_parent_ino,
+                        &current_old_name,
+                        prepared_exec_old,
+                        dest_ino,
+                        new_parent_ino,
+                        &current_new_name,
+                        prepared_exec_new,
+                    );
+                    self.notify_exec_handles_exchanged(
+                        &current_old,
+                        &current_old_name,
+                        prepared_exec_old,
+                        &current_source,
+                        &current_new,
+                        &current_new_name,
+                        prepared_exec_new,
+                        &current_dest,
+                        &mut foreign_detach,
+                    );
+                }
             }
             drop(mutation);
             drop(topology);
-            foreign_detach.finish();
+            foreign_detach.finish_with_shared(self.shared_if_init().map(Arc::as_ref));
             if !same_inode_noop {
                 Self::emit_rename_exchange_notify(
                     fs_id,
@@ -15929,18 +16405,21 @@ impl Vfs {
                     let shared = Arc::clone(self.ensure_shared()?);
                     let prepared_old_name = crate::path::ExecEntryName::try_new(&old_name)?;
                     let prepared_exec_name = crate::path::ExecEntryName::try_new(&new_name)?;
+                    let ci = old_parent.mount.fs.is_case_insensitive();
                     let entry_guard = UnlockedEntryGuard::acquire_pair(
                         &shared,
-                        UnlockedEntryKey {
-                            fs_id: old_parent.inode.fs_id(),
-                            parent_ino: old_parent.inode.ino(),
-                            name: prepared_old_name.clone(),
-                        },
-                        Some(UnlockedEntryKey {
-                            fs_id: new_parent.inode.fs_id(),
-                            parent_ino: new_parent.inode.ino(),
-                            name: prepared_exec_name.clone(),
-                        }),
+                        UnlockedEntryKey::new(
+                            old_parent.inode.fs_id(),
+                            old_parent.inode.ino(),
+                            prepared_old_name.clone(),
+                            ci,
+                        ),
+                        Some(UnlockedEntryKey::new(
+                            new_parent.inode.fs_id(),
+                            new_parent.inode.ino(),
+                            prepared_exec_name.clone(),
+                            ci,
+                        )),
                     )?;
                     let cur_source = old_parent.mount.fs.lookup(&old_parent.inode, &old_name)?;
                     let cur_dest = match old_parent.mount.fs.lookup(&new_parent.inode, &new_name) {
@@ -16003,6 +16482,7 @@ impl Vfs {
                             source: cur_source.clone(),
                             dest: cur_dest.clone(),
                             same_inode_noop,
+                            emit_fs_notify: true,
                         },
                         _entry_guard: entry_guard,
                     };
@@ -16039,51 +16519,6 @@ impl Vfs {
                                 &mutation,
                             )
                         })?;
-                    }
-                    let fs_id = cur_source.fs_id();
-                    let old_mount_id = old_parent.mount.id;
-                    let new_mount_id = new_parent.mount.id;
-                    let src_is_dir = cur_source.is_dir();
-                    let old_parent_ino = old_parent.inode.ino();
-                    let new_parent_ino = new_parent.inode.ino();
-                    let obj = crate::traits::make_fanotify_object(&new_parent.mount, &cur_source);
-                    if !same_inode_noop {
-                        let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
-                        let dir_bit = if src_is_dir {
-                            kernel_core::fs_notify::IN_ISDIR
-                        } else {
-                            0
-                        };
-                        kernel_core::fs_notify::emit_vfs_event_with_object(
-                            fs_id,
-                            old_mount_id,
-                            src_ino,
-                            Some(old_parent_ino),
-                            kernel_core::fs_notify::IN_MOVED_FROM | dir_bit,
-                            cookie,
-                            Some(&old_name),
-                            obj.clone(),
-                        );
-                        kernel_core::fs_notify::emit_vfs_event_with_object(
-                            fs_id,
-                            new_mount_id,
-                            src_ino,
-                            Some(new_parent_ino),
-                            kernel_core::fs_notify::IN_MOVED_TO | dir_bit,
-                            cookie,
-                            Some(&new_name),
-                            obj.clone(),
-                        );
-                        kernel_core::fs_notify::emit_vfs_event_with_object(
-                            fs_id,
-                            new_mount_id,
-                            src_ino,
-                            None,
-                            kernel_core::fs_notify::IN_MOVE_SELF,
-                            0,
-                            None,
-                            obj,
-                        );
                     }
                     return Ok(());
                 }
@@ -16221,9 +16656,19 @@ impl Vfs {
                 }
             }
             drop(view);
-            let exec_len = self.exec_handles_len();
-            foreign_detach.reserve_exec_drops(exec_len, exec_len)?;
-            let prepared_exec_name = crate::path::ExecEntryName::try_new(&current_new_name)?;
+            let exec_len = if same_inode_noop {
+                0
+            } else {
+                self.exec_handles_len()
+            };
+            if exec_len > 0 {
+                foreign_detach.reserve_exec_drops(exec_len, exec_len)?;
+            }
+            let prepared_exec_name = if same_inode_noop {
+                None
+            } else {
+                Some(crate::path::ExecEntryName::try_new(&current_new_name)?)
+            };
             let overwritten_dest = (!same_inode_noop)
                 .then(|| {
                     current_dest
@@ -16283,20 +16728,20 @@ impl Vfs {
                 )
             };
             if let Err(err) = rename_res {
-                if let Some((dest_fs_id, dest_ino, dest_is_dir)) = overwritten_dest {
-                    self.maybe_reconcile_partial_removal_on_error_locked(
-                        &mut foreign_detach,
-                        &mutation,
-                        &current_new,
-                        &current_new_name,
-                        dest_fs_id,
-                        dest_ino,
-                        dest_is_dir,
-                    );
-                }
+                self.maybe_reconcile_rename_on_error_locked(
+                    &mut foreign_detach,
+                    &mutation,
+                    &current_old,
+                    &current_old_name,
+                    &current_new,
+                    &current_new_name,
+                    prepared_exec_name.as_ref(),
+                    &current_source,
+                    overwritten_dest,
+                );
                 drop(mutation);
                 drop(topology);
-                foreign_detach.finish();
+                foreign_detach.finish_with_shared(self.shared_if_init().map(Arc::as_ref));
                 return Err(err);
             }
             let fs_id = current_source.fs_id();
@@ -16315,28 +16760,30 @@ impl Vfs {
                         dest_inode.is_dir(),
                     );
                 }
-                self.update_covered_entries_on_rename(
-                    fs_id,
-                    src_ino,
-                    old_parent_ino,
-                    &current_old_name,
-                    new_parent_ino,
-                    &prepared_exec_name,
-                );
-                self.notify_exec_handles_renamed(
-                    &current_old,
-                    &current_old_name,
-                    &current_new,
-                    &prepared_exec_name,
-                    &current_source,
-                    current_dest.as_ref().map(|d| d.ino()),
-                    &mut foreign_detach,
-                );
+                if let Some(ref prepared_exec_name) = prepared_exec_name {
+                    self.update_covered_entries_on_rename(
+                        fs_id,
+                        src_ino,
+                        old_parent_ino,
+                        &current_old_name,
+                        new_parent_ino,
+                        prepared_exec_name,
+                    );
+                    self.notify_exec_handles_renamed(
+                        &current_old,
+                        &current_old_name,
+                        &current_new,
+                        prepared_exec_name,
+                        &current_source,
+                        current_dest.as_ref().map(|d| d.ino()),
+                        &mut foreign_detach,
+                    );
+                }
             }
             Self::commit_foreign_detach_locked(&mut foreign_detach);
             drop(mutation);
             drop(topology);
-            foreign_detach.finish();
+            foreign_detach.finish_with_shared(self.shared_if_init().map(Arc::as_ref));
             if !same_inode_noop {
                 let cookie = (src_ino as u32).wrapping_mul(2654435761) | 1;
                 let dir_bit = if src_is_dir {
@@ -16425,6 +16872,16 @@ impl Vfs {
             if parent.mount.is_readonly() {
                 return Err(FsError::ReadOnly);
             }
+            let shared = Arc::clone(self.ensure_shared()?);
+            let _sym_entry_guard = UnlockedEntryGuard::acquire_one(
+                &shared,
+                UnlockedEntryKey::new(
+                    parent.inode.fs_id(),
+                    parent.inode.ino(),
+                    crate::path::ExecEntryName::try_new(&name)?,
+                    parent.mount.fs.is_case_insensitive(),
+                ),
+            )?;
             let unlocked = topology::unlocked_for_userspace_fs();
             let mutation = unlocked.try_create_context_on_mount(&context, &parent.mount)?;
             parent
@@ -16432,6 +16889,7 @@ impl Vfs {
                 .fs
                 .symlink(&parent.inode, &name, target, &mutation)?;
             topology::notify_unlocked_mutation();
+            drop(_sym_entry_guard);
             return Ok(());
         }
         let table = self.ensure_namespace_table(context.mount_namespace())?;
@@ -17991,6 +18449,11 @@ impl Vfs {
                         } else {
                             None
                         },
+                        covered_entry: if parent_idx.is_some() {
+                            m.covered_entry()
+                        } else {
+                            None
+                        },
                         fs: m.fs.clone(),
                         root_inode: m.root_inode(),
                         fs_state: Arc::clone(&m.state.fs_state),
@@ -18074,9 +18537,9 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        let (pre_target, target_blocking) = self
+        let (pre_target, target_parent, target_blocking) = self
             .observe_locks(&context, |locks| {
-                let r = Self::resolve_target_in_locks(
+                let (r, parent_opt) = Self::resolve_target_in_locks_with_parent(
                     &context,
                     locks,
                     to_dfd,
@@ -18086,9 +18549,37 @@ impl Vfs {
                     to_empty,
                 )?;
                 let blocking = locks.touched_blocking() || r.mount.fs.is_userspace_blocking();
-                Ok((r, blocking))
+                Ok((r, parent_opt, blocking))
             })
             .map_err(crate::manager::fs_error_to_syscall)?;
+        let root_covered_entry = if !pre_target.inode.is_dir()
+            && pre_target.inode.ino() != pre_target.mount.root_inode().ino()
+        {
+            let leaf_str = path_str
+                .trim_end_matches('/')
+                .rsplit('/')
+                .next()
+                .filter(|s| !s.is_empty());
+            if let (Some(parent), Some(leaf_s)) = (target_parent.as_ref(), leaf_str) {
+                Some(crate::path::CoveredEntry {
+                    parent_ino: parent.inode.ino(),
+                    name: crate::path::ExecEntryName::try_new(leaf_s)
+                        .map_err(crate::manager::fs_error_to_syscall)?,
+                    case_insensitive: parent.mount.fs.is_case_insensitive(),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _mount_entry_guard = self.acquire_mount_blocking_entry_guard(
+            target_blocking,
+            &pre_target,
+            target_parent.as_ref(),
+            None,
+            path_str,
+        )?;
         let table = self
             .ensure_namespace_table(context.mount_namespace())
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -18140,11 +18631,12 @@ impl Vfs {
         {
             return Err(SyscallError::EBUSY);
         }
+        let root_entry_ref = root_covered_entry
+            .as_ref()
+            .map(|e| (e.parent_ino, e.name.as_str()));
         if view.mounts.values().any(|m| {
             m.parent_id == target.mount.id
-                && m.covered_fs_id == target.inode.fs_id()
-                && m.covered_ino == target.inode.ino()
-                && m.covered.is_some()
+                && m.matches_covered_entry(target.inode.fs_id(), target.inode.ino(), root_entry_ref)
         }) {
             return Err(SyscallError::EBUSY);
         }
@@ -18202,6 +18694,13 @@ impl Vfs {
             };
             if node.locked {
                 mount.mark_locked();
+            }
+            if i == 0 {
+                if let Some(ref entry) = root_covered_entry {
+                    mount.set_covered_entry(entry.clone());
+                }
+            } else if let Some(ref entry) = node.covered_entry {
+                mount.set_covered_entry(entry.clone());
             }
             mount.bind_owner_table(view.ns_id, &table);
             let id = mount.id;
@@ -18286,7 +18785,7 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        let (pre_src, pre_dst, move_blocking) = self
+        let (pre_src, pre_dst, dst_parent, move_blocking) = self
             .observe_locks(&context, |locks| {
                 let s = Self::resolve_target_in_locks(
                     &context,
@@ -18297,7 +18796,7 @@ impl Vfs {
                     from_final,
                     from_empty,
                 )?;
-                let d = Self::resolve_target_in_locks(
+                let (d, d_parent) = Self::resolve_target_in_locks_with_parent(
                     &context,
                     locks,
                     to_dfd,
@@ -18309,9 +18808,16 @@ impl Vfs {
                 let blocking = locks.touched_blocking()
                     || s.mount.fs.is_userspace_blocking()
                     || d.mount.fs.is_userspace_blocking();
-                Ok((s, d, blocking))
+                Ok((s, d, d_parent, blocking))
             })
             .map_err(crate::manager::fs_error_to_syscall)?;
+        let _mount_entry_guard = self.acquire_mount_blocking_entry_guard(
+            move_blocking,
+            &pre_dst,
+            dst_parent.as_ref(),
+            None,
+            to_str,
+        )?;
         let table = self
             .ensure_namespace_table(context.mount_namespace())
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -19285,6 +19791,16 @@ impl Vfs {
                     if new_parent.mount.is_readonly() {
                         return Err(FsError::ReadOnly);
                     }
+                    let shared = Arc::clone(self.ensure_shared()?);
+                    let _link_entry_guard = UnlockedEntryGuard::acquire_one(
+                        &shared,
+                        UnlockedEntryKey::new(
+                            new_parent.inode.fs_id(),
+                            new_parent.inode.ino(),
+                            crate::path::ExecEntryName::try_new(&new_name)?,
+                            new_parent.mount.fs.is_case_insensitive(),
+                        ),
+                    )?;
                     let unlocked = topology::unlocked_for_userspace_fs();
                     let mutation = unlocked.context(&context);
                     let res = new_parent.mount.fs.link(
@@ -19294,6 +19810,7 @@ impl Vfs {
                         &mutation,
                     );
                     topology::notify_unlocked_mutation();
+                    drop(_link_entry_guard);
                     return res;
                 }
                 Some((target, new_parent, new_name, touched_blocking))
@@ -19505,10 +20022,42 @@ impl Vfs {
         H: FnOnce(&OperationContext, &ResolvedPath, &ResolvedPath) -> Result<(), FsError>,
     {
         Self::check_landlock_mount(&context)?;
-        let (new_root, put_old, pivot_blocking) = self.observe_locks(&context, |locks| {
-            Self::pivot_pair_locks(&context, locks, new_name, old_name)
-        })?;
+        let (new_root, put_old, put_old_parent, pivot_blocking) =
+            self.observe_locks(&context, |locks| {
+                let (nr, po, blocking) =
+                    Self::pivot_pair_locks(&context, locks, new_name, old_name)?;
+                let po_parent = if blocking {
+                    path::resolve_at_with_parent_locks(
+                        &context,
+                        locks,
+                        None,
+                        old_name,
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        false,
+                    )
+                    .ok()
+                    .and_then(|(_, p)| p)
+                } else {
+                    None
+                };
+                Ok((nr, po, po_parent, blocking))
+            })?;
         authorize(&context, &new_root, &put_old)?;
+        let _pivot_entry_guard = self
+            .acquire_mount_blocking_entry_guard(
+                pivot_blocking,
+                &put_old,
+                put_old_parent.as_ref(),
+                None,
+                old_name,
+            )
+            .map_err(|e| match e {
+                kernel_core::SyscallError::ENOMEM => FsError::NoMem,
+                kernel_core::SyscallError::EINTR => FsError::Interrupted,
+                kernel_core::SyscallError::ENOENT => FsError::NotFound,
+                _ => FsError::Again,
+            })?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let retirement = self.retirement()?;
         let (old_view, old_init) = {
@@ -28569,13 +29118,15 @@ mod tests {
         drop_outside_topology: Arc<core::sync::atomic::AtomicBool>,
         unlink_calls: Arc<core::sync::atomic::AtomicUsize>,
         rename_calls: Arc<core::sync::atomic::AtomicUsize>,
+        exchange_calls: Arc<core::sync::atomic::AtomicUsize>,
+        whiteout_calls: Arc<core::sync::atomic::AtomicUsize>,
         callbacks_unlocked: Arc<core::sync::atomic::AtomicBool>,
         drop_order_log: Option<Arc<spin::Mutex<alloc::vec::Vec<usize>>>>,
         drop_order_tag: usize,
         fail_rename_after_dest_unlink: core::sync::atomic::AtomicBool,
         fail_lookup_nomem: core::sync::atomic::AtomicBool,
         fail_unlink_before_commit: core::sync::atomic::AtomicBool,
-        captured_late_cb: spin::Mutex<Option<alloc::boxed::Box<dyn FnOnce(i32) + Send>>>,
+        captured_late_cb: spin::Mutex<Option<topology::LateCompletionCallback>>,
         inject_eintr_unlink: core::sync::atomic::AtomicBool,
     }
 
@@ -28602,6 +29153,8 @@ mod tests {
                 drop_outside_topology: Arc::clone(&drop_outside_topology),
                 unlink_calls: Arc::try_new(core::sync::atomic::AtomicUsize::new(0)).unwrap(),
                 rename_calls: Arc::try_new(core::sync::atomic::AtomicUsize::new(0)).unwrap(),
+                exchange_calls: Arc::try_new(core::sync::atomic::AtomicUsize::new(0)).unwrap(),
+                whiteout_calls: Arc::try_new(core::sync::atomic::AtomicUsize::new(0)).unwrap(),
                 callbacks_unlocked: Arc::try_new(core::sync::atomic::AtomicBool::new(true))
                     .unwrap(),
                 drop_order_log: None,
@@ -28632,6 +29185,8 @@ mod tests {
                     .unwrap(),
                 unlink_calls: Arc::try_new(core::sync::atomic::AtomicUsize::new(0)).unwrap(),
                 rename_calls: Arc::try_new(core::sync::atomic::AtomicUsize::new(0)).unwrap(),
+                exchange_calls: Arc::try_new(core::sync::atomic::AtomicUsize::new(0)).unwrap(),
+                whiteout_calls: Arc::try_new(core::sync::atomic::AtomicUsize::new(0)).unwrap(),
                 callbacks_unlocked: Arc::try_new(core::sync::atomic::AtomicBool::new(true))
                     .unwrap(),
                 drop_order_log: Some(log),
@@ -28665,7 +29220,11 @@ mod tests {
             self.inner.fs_id()
         }
         fn fs_type(&self) -> &'static str {
-            "ramfs"
+            if self.blocking {
+                "fuse"
+            } else {
+                "ramfs"
+            }
         }
         fn is_userspace_blocking(&self) -> bool {
             self.blocking
@@ -28755,6 +29314,9 @@ mod tests {
                     self.inner
                         .unlink(new_parent, new_name, dest_ino, Some(false), mutation)?;
                     mutation.mark_target_removed();
+                    // Force any fallback recovery lookup to fail with NoMem so
+                    // reconciliation must rely on `mutation.target_removed()`.
+                    self.fail_lookup_nomem.store(true, Ordering::Release);
                 }
                 return Err(FsError::Io);
             }
@@ -28779,6 +29341,8 @@ mod tests {
             expected_dest_ino: u64,
             mutation: &topology::MutationContext<'_>,
         ) -> Result<(), FsError> {
+            // Test-only call counter, never an identity. lint-fetch-add: allow
+            self.exchange_calls.fetch_add(1, Ordering::AcqRel);
             if self.blocking && topology::is_write_locked() {
                 self.callbacks_unlocked.store(false, Ordering::Release);
             }
@@ -28803,6 +29367,8 @@ mod tests {
             expected_dest_ino: Option<u64>,
             mutation: &topology::MutationContext<'_>,
         ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+            // Test-only call counter, never an identity. lint-fetch-add: allow
+            self.whiteout_calls.fetch_add(1, Ordering::AcqRel);
             if self.blocking && topology::is_write_locked() {
                 self.callbacks_unlocked.store(false, Ordering::Release);
             }
@@ -30036,19 +30602,103 @@ mod tests {
                 &child_ctx(),
             )
             .unwrap();
+        let exp_file = vfs
+            .create_using("/oom_sub/n/exp_f", FileMode::regular(0o644), child_ctx())
+            .unwrap();
+        let exp_gen = crate::manager::register_exported_file_handle(
+            ret_c.mount.fs.fs_id(),
+            exp_file.ino(),
+            Arc::clone(&exp_file),
+            None,
+            Arc::clone(&ret_c.mount),
+            Some(Arc::clone(&ret_c.inode)),
+            None,
+        )
+        .expect("export real file handle before detach");
         let mid_p = ret_p.mount.id;
         let mid_c = ret_c.mount.id;
         let retained_c_for_handle = ret_c.mount.clone();
+        // Prove the exported handle reopens cleanly BEFORE detachment.
+        vfs.open_exported_file_handle_using(
+            Some(retained_c_for_handle.clone()),
+            retained_c_for_handle.fs.fs_id(),
+            exp_file.ino(),
+            exp_gen,
+            OpenFlags::O_RDONLY,
+            child_ctx(),
+        )
+        .expect("exported handle must reopen before foreign detachment");
         drop(ret_c);
         drop(ret_p);
 
+        // Register 3 live ExecFileHandles to prove post-RPC OOM fallback never
+        // drops upgraded ExecFileHandle / displaced ResolvedPath under locks.
+        let exec_dir_a = vfs
+            .create_trusted("/exec_a", FileMode::directory(0o755))
+            .unwrap();
+        let exec_dir_b = vfs
+            .create_trusted("/exec_b", FileMode::directory(0o755))
+            .unwrap();
+        let _ = (exec_dir_a, exec_dir_b);
+        let exec_bin = vfs
+            .create_trusted("/exec_a/bin", FileMode::regular(0o755))
+            .unwrap();
+        let exec_parent_a = vfs
+            .lookup_using(
+                "/exec_a",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap();
+        let exec_parent_b = vfs
+            .lookup_using(
+                "/exec_b",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap();
+        let exec_target_rp = vfs
+            .lookup_using(
+                "/exec_a/bin",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap();
+        let exec_name_a = crate::path::ExecEntryName::try_new("bin").unwrap();
+        let exec_name_b = crate::path::ExecEntryName::try_new("bin_moved").unwrap();
+        let mut live_exec_handles = alloc::vec::Vec::with_capacity(4);
+        for _ in 0..3 {
+            let h = crate::path::ExecFileHandle::try_new(
+                exec_target_rp.clone(),
+                Some((exec_parent_a.clone(), exec_name_a.clone())),
+            )
+            .unwrap();
+            vfs.register_exec_handle(&h).unwrap();
+            live_exec_handles.push(h);
+        }
+
         let seq_before = topology::sequence();
         crate::allocation_probe::fail_allocations_from(0);
+        let shared_ref = vfs.shared_if_init().unwrap();
         Vfs::publish_unlocked_mutation_and_detach_foreign_shared(
-            vfs.shared_if_init().unwrap(),
+            shared_ref,
             ROOT_MNT_NAMESPACE.id(),
             Some((blk_oom_dir.fs_id(), blk_oom_dir.ino(), root_ino, "oom_sub")),
-            |_| {},
+            |guard| {
+                Vfs::notify_exec_handles_renamed_shared(
+                    shared_ref,
+                    &exec_parent_a,
+                    "bin",
+                    &exec_parent_b,
+                    &exec_name_b,
+                    &exec_bin,
+                    None,
+                    guard,
+                );
+            },
         );
         let oom_triggered = crate::allocation_probe::finish_failure();
         assert!(
@@ -30060,6 +30710,13 @@ mod tests {
             seq_before + 2,
             "post-RPC OOM fallback must complete atomically in ONE topology::write() transaction"
         );
+        for h in &live_exec_handles {
+            let loc = h.location().expect("exec handle location updated");
+            assert_eq!(loc.parent.inode.ino(), exec_parent_b.inode.ino());
+            assert_eq!(loc.name.as_str(), "bin_moved");
+            assert!(!loc.unlinked);
+        }
+        drop(live_exec_handles);
         assert!(!child_table.view.read().mounts.contains_key(&mid_p));
         assert!(!child_table.view.read().mounts.contains_key(&mid_c));
         assert!(!table2.view.read().covers_entry(
@@ -30071,22 +30728,44 @@ mod tests {
         assert_eq!(oom_b_shut.load(Ordering::Acquire), 1);
         assert!(oom_b_sout.load(Ordering::Acquire) && oom_b_dout.load(Ordering::Acquire));
 
-        // Verify M6: retained nested descendant mount FD is rejected with ESTALE
-        // even though `is_detached()` is only set on the outermost root.
+        // Verify M6 & M3: retained nested descendant mount FD is rejected with
+        // ESTALE even though `is_detached()` is only set on the outermost root,
+        // AND stays rejected even after its owning namespace & table disappear!
         assert!(!retained_c_for_handle.is_detached());
+        assert!(retained_c_for_handle.is_retired());
         assert!(!Vfs::is_mount_active_in_owner(&retained_c_for_handle));
         assert_eq!(
             vfs.open_exported_file_handle_using(
                 Some(retained_c_for_handle.clone()),
                 retained_c_for_handle.fs.fs_id(),
-                retained_c_for_handle.root_inode().ino(),
-                1,
+                exp_file.ino(),
+                exp_gen,
                 OpenFlags::O_RDONLY,
                 root_ctx(),
             )
             .err(),
             Some(SyscallError::ESTALE)
         );
+        let child_ns_id = child_ns.id();
+        drop(child_table);
+        drop(child_ns);
+        vfs.remove_namespace_id(child_ns_id);
+        assert!(retained_c_for_handle.owner_table().is_none());
+        assert!(!Vfs::is_mount_active_in_owner(&retained_c_for_handle));
+        assert_eq!(
+            vfs.open_exported_file_handle_using(
+                Some(retained_c_for_handle.clone()),
+                retained_c_for_handle.fs.fs_id(),
+                exp_file.ino(),
+                exp_gen,
+                OpenFlags::O_RDONLY,
+                root_ctx(),
+            )
+            .err(),
+            Some(SyscallError::ESTALE),
+            "retired nested descendant mount must remain ESTALE after owner table expires"
+        );
+        drop(exp_file);
         drop(retained_c_for_handle);
         let observed = drop_log.lock().clone();
         assert_eq!(observed.len(), 16);
@@ -30159,18 +30838,35 @@ mod tests {
             Err(FsError::Io)
         );
         assert!(
+            pfail_probe.fail_lookup_nomem.load(Ordering::Acquire),
+            "partial-failure test must have activated lookup OOM right after dest removal"
+        );
+        pfail_probe
+            .fail_lookup_nomem
+            .store(false, Ordering::Release);
+        assert!(
             !tbl_pf
                 .view
                 .read()
                 .covers_entry(pf_dst.fs_id(), pf_dst.ino(), pf_root_ino, "dst"),
-            "partial backend overwrite that removed destination must detach foreign mount even on Err(Io)"
+            "partial backend overwrite that removed destination must detach foreign mount even on Err(Io) + lookup NoMem"
         );
 
-        // 3. Independent `*at` paths (C-m3): unlink_at_using & rename_at_replace_using.
+        // 3. Independent `*at` paths (C-m3) with pinned dirfd + relative names,
+        //    fast-path hardlink sibling stat parity (B2/A2), independent bind mounts
+        //    on two hardlinks (A4), and late completion after caller NS teardown (A8).
+        let child_at =
+            kernel_core::clone_mount_namespace(ROOT_MNT_NAMESPACE.clone()).expect("clone child_at");
+        vfs.materialize_namespace(&child_at).unwrap();
+        let ctx_at = || vfs.trusted_context(&child_at).unwrap();
+        let tbl_at = vfs.ensure_namespace_table(&child_at).unwrap();
         vfs.create_trusted("/atdir", FileMode::directory(0o755))
             .unwrap();
         let at_ov = vfs
             .create_trusted("/atdir/ov", FileMode::regular(0o644))
+            .unwrap();
+        let at_ov2 = vfs
+            .create_trusted("/atdir/ov2", FileMode::regular(0o644))
             .unwrap();
         let at_u = vfs
             .create_trusted("/atdir/u", FileMode::regular(0o644))
@@ -30181,16 +30877,75 @@ mod tests {
         let at_d = vfs
             .create_trusted("/atdir/d", FileMode::regular(0o644))
             .unwrap();
-        let at_dir_ino = vfs
+        let at_dir_rp = vfs
             .lookup_using(
                 "/atdir",
                 ResolveFlags::empty(),
                 FinalLink::Follow,
                 &root_ctx(),
             )
-            .unwrap()
-            .inode
-            .ino();
+            .unwrap();
+        let at_dir_ino = at_dir_rp.inode.ino();
+        // Hardlink pair `/atdir/hl_a` & `/atdir/hl_b`: mount `/atdir/ov` on `hl_a`,
+        // verify fast_stat_abs("/atdir/hl_b") resolves the unmounted backing inode
+        // (not `ov`), AND verify mounting `/atdir/ov2` on `hl_b` succeeds (no false EBUSY).
+        let hl_a = vfs
+            .create_trusted("/atdir/hl_a", FileMode::regular(0o644))
+            .unwrap();
+        {
+            let topo = topology::write();
+            let mctx = topo.setup(0, 0);
+            at_dir_rp
+                .mount
+                .fs
+                .link(&at_dir_rp.inode, "hl_b", &hl_a, &mctx)
+                .unwrap();
+        }
+        vfs.mount_syscall_with_context(
+            Some("/atdir/ov"),
+            "/atdir/hl_a",
+            None,
+            MS_BIND_T,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("bind mount hl_a");
+        let seq = kernel_core::process::syscall_slow_event_seq();
+        let fast_a = vfs
+            .fast_stat_abs("/atdir/hl_a", true, 0, 0, seq)
+            .expect("fast_stat hl_a")
+            .expect("fast_stat hl_a hit");
+        let fast_b = vfs
+            .fast_stat_abs("/atdir/hl_b", true, 0, 0, seq)
+            .expect("fast_stat hl_b")
+            .expect("fast_stat hl_b hit");
+        assert_eq!(
+            fast_a.0.ino,
+            at_ov.ino(),
+            "fast_stat hl_a must cross bind mount"
+        );
+        assert_eq!(
+            fast_b.0.ino,
+            hl_a.ino(),
+            "fast_stat unmounted hardlink sibling hl_b must NOT cross hl_a's mount"
+        );
+        vfs.mount_syscall_with_context(
+            Some("/atdir/ov2"),
+            "/atdir/hl_b",
+            None,
+            MS_BIND_T,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("independent bind mount on sibling hardlink hl_b must succeed without EBUSY");
+        let fast_b2 = vfs
+            .fast_stat_abs("/atdir/hl_b", true, 0, 0, seq)
+            .expect("fast_stat hl_b after independent bind")
+            .expect("fast_stat hl_b2 hit");
+        assert_eq!(fast_b2.0.ino, at_ov2.ino());
+
         for p in ["/atdir/u", "/atdir/d"] {
             vfs.mount_syscall_with_context(
                 Some("/atdir/ov"),
@@ -30199,23 +30954,119 @@ mod tests {
                 MS_BIND_T,
                 None,
                 true,
-                Some(child_ctx()),
+                Some(ctx_at()),
             )
             .unwrap();
         }
-        vfs.unlink_at_using(-100, "/atdir/u", Some(false), root_ctx())
-            .expect("unlink_at_using foreign-covered file");
-        assert!(!child_table
+        // Exercise relative `*at` paths via `context_at(&vfs, "/", "/atdir", 0)` (`AT_FDCWD` = `/atdir`).
+        let at_cwd_ctx = || context_at(&vfs, "/", "/atdir", 0);
+        vfs.unlink_at_using(-100, "u", Some(false), at_cwd_ctx())
+            .expect("relative unlink_at_using foreign-covered file");
+        assert!(!tbl_at
             .view
             .read()
             .covers_entry(at_u.fs_id(), at_u.ino(), at_dir_ino, "u"));
-        vfs.rename_at_replace_using(-100, "/atdir/s", -100, "/atdir/d", false, false, root_ctx())
-            .expect("rename_at_replace_using foreign-covered dest");
-        assert!(!child_table
+        vfs.rename_at_replace_using(-100, "s", -100, "d", false, false, at_cwd_ctx())
+            .expect("relative rename_at_replace_using foreign-covered dest");
+        assert!(!tbl_at
             .view
             .read()
             .covers_entry(at_d.fs_id(), at_d.ino(), at_dir_ino, "d"));
-        let _ = (at_ov, at_s);
+
+        // 4. Late completion after caller namespace destruction (A8 / B-M4):
+        //    create a blocking FS, cover a file in root NS, start interrupted
+        //    unlink from a temporary child NS, destroy child NS so ONLY root NS
+        //    remains in `mount_tables`, then deliver late daemon `Ok(0)` reply!
+        vfs.create_trusted("/late_ns", FileMode::directory(0o755))
+            .unwrap();
+        let (late_fs, _, _, _) = ForeignDetachTestFs::new(true);
+        let late_probe = Arc::clone(&late_fs);
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/late_ns", late_fs)
+            .unwrap();
+        let late_ov = vfs
+            .create_using("/late_ns/ov", FileMode::regular(0o644), root_ctx())
+            .unwrap();
+        let late_tgt = vfs
+            .create_using("/late_ns/tgt", FileMode::regular(0o644), root_ctx())
+            .unwrap();
+        let late_root_ino = vfs
+            .lookup_using(
+                "/late_ns",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap()
+            .inode
+            .ino();
+        vfs.mount_syscall_with_context(
+            Some("/late_ns/ov"),
+            "/late_ns/tgt",
+            None,
+            MS_BIND_T,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .unwrap();
+        let temp_ns =
+            kernel_core::clone_mount_namespace(ROOT_MNT_NAMESPACE.clone()).expect("clone temp_ns");
+        vfs.materialize_namespace(&temp_ns).unwrap();
+        let temp_ctx = || vfs.trusted_context(&temp_ns).unwrap();
+        // Unmount `/late_ns/tgt` in `temp_ns` so `temp_ns` can unlink it while root NS covers it.
+        vfs.umount2_syscall_with_context("/late_ns/tgt", 0, true, Some(temp_ctx()))
+            .unwrap();
+        late_probe
+            .inject_eintr_unlink
+            .store(true, Ordering::Release);
+        assert_eq!(
+            vfs.unlink_using("/late_ns/tgt", Some(false), temp_ctx()),
+            Err(FsError::Interrupted)
+        );
+        // Destroy all other child namespaces so ONLY root NS remains in `mount_tables` (len == 1)!
+        let temp_ns_id = temp_ns.id();
+        let child_at_id = child_at.id();
+        let child_pf_id = child_pf.id();
+        let child_ns2_id = child_ns2.id();
+        drop(tbl_at);
+        drop(child_at);
+        vfs.remove_namespace_id(child_at_id);
+        drop(tbl_pf);
+        drop(child_pf);
+        vfs.remove_namespace_id(child_pf_id);
+        drop(table2);
+        drop(child_ns2);
+        vfs.remove_namespace_id(child_ns2_id);
+        drop(temp_ns);
+        vfs.remove_namespace_id(temp_ns_id);
+        let root_table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
+        assert_eq!(
+            vfs.shared_if_init().unwrap().mount_tables.read().len(),
+            1,
+            "only root namespace table must remain when late reply arrives"
+        );
+        assert!(root_table.view.read().covers_entry(
+            late_tgt.fs_id(),
+            late_tgt.ino(),
+            late_root_ino,
+            "tgt"
+        ));
+        let late_cb = late_probe
+            .captured_late_cb
+            .lock()
+            .take()
+            .expect("late callback must be captured");
+        late_cb(0);
+        assert!(
+            !root_table.view.read().covers_entry(
+                late_tgt.fs_id(),
+                late_tgt.ino(),
+                late_root_ino,
+                "tgt"
+            ),
+            "late FUSE completion after caller NS teardown must still detach sole remaining foreign mount"
+        );
+        let _ = (at_ov, at_ov2, at_s, late_ov);
     }
 
     #[test]

@@ -255,6 +255,14 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Returns true if directory entry name lookups on this filesystem match
+    /// ASCII names case-insensitively (e.g. FAT32 / `vfat`). Used so covered-
+    /// entry mount checks, rename updates, and unlocked-entry reservations stay
+    /// consistent with backend lookup equivalence.
+    fn is_case_insensitive(&self) -> bool {
+        false
+    }
+
     /// Returns true if this filesystem is mounted on a loop block device (or a
     /// partition of a loop block device), used to reject recursive loop-on-loop
     /// attachment.

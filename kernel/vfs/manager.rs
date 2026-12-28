@@ -330,6 +330,11 @@ pub(crate) struct VfsSharedRegistry {
     pub(crate) exec_handles:
         RwLock<mm::AdmittedVec<alloc::sync::Weak<crate::path::ExecFileHandle>>>,
     pub(crate) unlocked_mutations: spin::Mutex<mm::AdmittedVec<operations::UnlockedEntryKey>>,
+    /// Zero-allocation intrusive retirement list for `Arc<ExecFileHandle>` (and
+    /// their displaced `ResolvedPath`s) when `ForeignDetachGuard` encounters OOM
+    /// on post-RPC publication; drained strictly outside `topology`.
+    pub(crate) deferred_exec_retire: spin::Mutex<Option<Arc<crate::path::ExecFileHandle>>>,
+    pub(crate) _charge: mm::HeapCharge,
 }
 
 /// Global VFS registry; namespace identities own tables through their destruction hook.

@@ -2443,13 +2443,15 @@ impl FuseChannel {
         let reply_key = reply_wait_key(self.conn_id, unique);
         let cancel_and_reap_late_open = |req: &Arc<FusePendingRequest>| {
             self.cancel_request(unique);
-            // If `write_reply` completed this open/create/lookup right before
-            // `cancel_request` acquired `self.inner`, release any granted handle
-            // and forget any newly granted lookup reference immediately.
-            match core::mem::replace(&mut *req.outcome.lock(), RequestOutcome::Pending) {
+            // Extract both outcome and cleanup spec into owned locals strictly
+            // BEFORE matching/invoking/dropping so no spinlock guard stays live
+            // across callbacks or nested acquisitions.
+            let outcome = { core::mem::replace(&mut *req.outcome.lock(), RequestOutcome::Pending) };
+            match outcome {
                 RequestOutcome::Completed(Ok(reply)) => {
                     let reply = &reply.bytes;
-                    if let Some(spec) = req.cancel_release.lock().take() {
+                    let spec = { req.cancel_release.lock().take() };
+                    if let Some(spec) = spec {
                         match spec {
                             CancelCleanup::Release {
                                 release_opcode,
@@ -2511,14 +2513,26 @@ impl FuseChannel {
                         }
                     }
                 }
-                RequestOutcome::Completed(Err(_)) | RequestOutcome::Aborted => {
-                    if matches!(
-                        req.cancel_release.lock().take(),
-                        Some(CancelCleanup::EntryForget { .. })
-                    ) {
+                RequestOutcome::Completed(Err(err)) => {
+                    let spec = { req.cancel_release.lock().take() };
+                    match spec {
+                        Some(CancelCleanup::EntryForget { .. }) => {
+                            let mut st = self.inner.lock();
+                            st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                        }
+                        Some(CancelCleanup::LateCallback(cb)) => {
+                            cb(err);
+                        }
+                        other => drop(other),
+                    }
+                }
+                RequestOutcome::Aborted => {
+                    let spec = { req.cancel_release.lock().take() };
+                    if matches!(spec, Some(CancelCleanup::EntryForget { .. })) {
                         let mut st = self.inner.lock();
                         st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                     }
+                    drop(spec);
                 }
                 RequestOutcome::Pending => {}
             }
@@ -2585,6 +2599,7 @@ impl FuseChannel {
 
     fn cancel_request(&self, unique: u64) {
         let mut dropped_req: Option<Arc<FusePendingRequest>> = None;
+        let mut dropped_cleanup: Option<CancelCleanup> = None;
         let wake_dev = {
             let mut st = self.inner.lock();
             if let Some(pos) = st.pending_reqs.iter().position(|r| r.unique == unique) {
@@ -2594,12 +2609,11 @@ impl FuseChannel {
                 } else {
                     st.pending_foreground = st.pending_foreground.saturating_sub(1);
                 }
-                if matches!(
-                    removed.cancel_release.lock().take(),
-                    Some(CancelCleanup::EntryForget { .. })
-                ) {
+                let taken_cleanup = removed.cancel_release.lock().take();
+                if matches!(taken_cleanup, Some(CancelCleanup::EntryForget { .. })) {
                     st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                 }
+                dropped_cleanup = taken_cleanup;
                 let wake = st.untrack_request(&removed, false);
                 st.reclaim_idle_tracking_capacity();
                 dropped_req = Some(removed);
@@ -2661,6 +2675,7 @@ impl FuseChannel {
                 false
             }
         };
+        drop(dropped_cleanup);
         drop(dropped_req);
         if wake_dev {
             wait_key::notify_wait_key(WaitKey::FuseDev(self.conn_id));

@@ -19824,9 +19824,9 @@ impl FileSystem for Ext2Fs {
         name: &str,
         expected_ino: u64,
         must_be_dir: Option<bool>,
-        _context: &crate::topology::MutationContext<'_>,
+        context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
-        self.unlink_namespace(parent, name, expected_ino, must_be_dir)
+        self.unlink_namespace(parent, name, expected_ino, must_be_dir, Some(context))
     }
 
     fn symlink(
@@ -20056,12 +20056,12 @@ impl FileSystem for Ext2Fs {
                 // `new_name` never disappears on crash or to concurrent readers, and
                 // any `new_name` length is supported (both non-dirs and empty dirs).
                 return self.rename_overwrite_namespace(
-                    old_parent, old_name, new_name, source_ino, dest_ino,
+                    old_parent, old_name, new_name, source_ino, dest_ino, context,
                 );
             }
             if src_mode == EXT2_S_IFDIR && dest_mode == EXT2_S_IFDIR {
                 return self.rename_dir_overwrite_cross_namespace(
-                    old_parent, old_name, new_parent, new_name, source_ino, dest_ino,
+                    old_parent, old_name, new_parent, new_name, source_ino, dest_ino, context,
                 );
             }
             if matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
@@ -20117,16 +20117,27 @@ impl FileSystem for Ext2Fs {
                     return Err(FsError::Again);
                 }
                 let src_dyn: Arc<dyn Inode> = src_inode.clone();
-                self.unlink_namespace(new_parent, new_name, dest_ino_u64, Some(false))?;
-                context.mark_target_removed();
+                self.unlink_namespace(
+                    new_parent,
+                    new_name,
+                    dest_ino_u64,
+                    Some(false),
+                    Some(context),
+                )?;
                 self.link_namespace(new_parent, new_name, &src_dyn)?;
                 if let Err(err) =
-                    self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false))
+                    self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false), None)
                 {
-                    let _ =
-                        self.unlink_namespace(new_parent, new_name, expected_src_ino, Some(false));
+                    let _ = self.unlink_namespace(
+                        new_parent,
+                        new_name,
+                        expected_src_ino,
+                        Some(false),
+                        None,
+                    );
                     return Err(err);
                 }
+                context.mark_rename_committed();
                 return Ok(());
             }
             return Err(FsError::NotSupported);
@@ -20326,6 +20337,7 @@ impl FileSystem for Ext2Fs {
                     ) {
                         Ok(()) => {}
                         Err(failure) if failure.committed => {
+                            context.mark_rename_committed();
                             *raw_guard = new_parent_inode;
                             if failure.poison {
                                 fs.io_faulted.store(true, Ordering::Release);
@@ -20365,9 +20377,11 @@ impl FileSystem for Ext2Fs {
         self.require_verified_links()?;
         let src_dyn: Arc<dyn Inode> = src_inode.clone();
         self.link_namespace(new_parent, new_name, &src_dyn)?;
-        if let Err(err) = self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false))
+        if let Err(err) =
+            self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false), None)
         {
-            let _ = self.unlink_namespace(new_parent, new_name, expected_src_ino, Some(false));
+            let _ =
+                self.unlink_namespace(new_parent, new_name, expected_src_ino, Some(false), None);
             return Err(err);
         }
         Ok(())

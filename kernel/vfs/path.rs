@@ -187,6 +187,12 @@ pub(crate) struct MountState {
     /// traversal from retained descriptors stops at the detached mount root instead
     /// of escaping through its former parent edge.
     pub detached: AtomicBool,
+    /// Permanent retirement flag set on EVERY mount removed from its owning
+    /// namespace view (both outermost detached roots AND nested descendants),
+    /// ensuring retained descendant FDs stay invalid even if the owning
+    /// `NamespaceMountTable` is later destroyed while preserving `detached`
+    /// strictly on outermost roots for internal `..` traversal.
+    pub retired: AtomicBool,
     /// Linux `MNT_LOCKED`: set on mounts cloned across a user-namespace privilege
     /// boundary so less-privileged user namespaces cannot unmount or non-recursively
     /// bind-bypass overmounts / masked paths inherited from an ancestor namespace.
@@ -259,6 +265,7 @@ impl MountState {
             peer_group: AtomicU64::new(peer_group),
             expire_marked: AtomicBool::new(false),
             detached: AtomicBool::new(false),
+            retired: AtomicBool::new(false),
             locked: AtomicBool::new(false),
             owner_ns_id: AtomicU64::new(0),
             owner_table: spin::Once::new(),
@@ -281,6 +288,21 @@ impl MountState {
     #[inline]
     pub(crate) fn owner_table(&self) -> Option<Arc<NamespaceMountTable>> {
         self.owner_table.get().and_then(Weak::upgrade)
+    }
+
+    #[inline]
+    pub(crate) fn has_owner(&self) -> bool {
+        self.owner_table.get().is_some()
+    }
+
+    #[inline]
+    pub(crate) fn mark_retired(&self) {
+        self.retired.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_retired(&self) -> bool {
+        self.retired.load(Ordering::Acquire)
     }
 }
 
@@ -311,7 +333,7 @@ impl MountIdentityRef {
     #[inline]
     pub(crate) fn upgrade_table(&self) -> Option<(Arc<MountState>, Arc<NamespaceMountTable>)> {
         let state = self.state.upgrade()?;
-        if state.detached.load(Ordering::Acquire) {
+        if state.detached.load(Ordering::Acquire) || state.retired.load(Ordering::Acquire) {
             return None;
         }
         let table = state.owner_table()?;
@@ -349,6 +371,18 @@ impl MountIdentityRef {
 pub(crate) struct CoveredEntry {
     pub parent_ino: u64,
     pub name: ExecEntryName,
+    pub case_insensitive: bool,
+}
+
+impl CoveredEntry {
+    #[inline]
+    pub(crate) fn matches_name(&self, name: &str) -> bool {
+        if self.case_insensitive {
+            self.name.as_str().eq_ignore_ascii_case(name)
+        } else {
+            self.name.as_str() == name
+        }
+    }
 }
 
 pub(crate) struct Mount {
@@ -704,7 +738,7 @@ impl Mount {
         let guard = self.covered_entry.read();
         guard
             .as_ref()
-            .is_some_and(|e| e.parent_ino == parent_ino && e.name.as_str() == name)
+            .is_some_and(|e| e.parent_ino == parent_ino && e.matches_name(name))
     }
 
     /// Infallibly update this mount's covered entry when a moved source file is
@@ -728,7 +762,7 @@ impl Mount {
         }
         let mut guard = self.covered_entry.write();
         if let Some(e) = guard.as_mut() {
-            if e.parent_ino == old_parent_ino && e.name.as_str() == old_name {
+            if e.parent_ino == old_parent_ino && e.matches_name(old_name) {
                 e.parent_ino = new_parent_ino;
                 e.name = new_name.clone();
                 return true;
@@ -761,12 +795,12 @@ impl Mount {
         }
         let mut guard = self.covered_entry.write();
         if let Some(e) = guard.as_mut() {
-            if self.covered_ino == ino_a && e.parent_ino == parent_a && e.name.as_str() == name_a {
+            if self.covered_ino == ino_a && e.parent_ino == parent_a && e.matches_name(name_a) {
                 e.parent_ino = parent_b;
                 e.name = exec_b.clone();
                 return true;
             }
-            if self.covered_ino == ino_b && e.parent_ino == parent_b && e.name.as_str() == name_b {
+            if self.covered_ino == ino_b && e.parent_ino == parent_b && e.matches_name(name_b) {
                 e.parent_ino = parent_a;
                 e.name = exec_a.clone();
                 return true;
@@ -937,6 +971,21 @@ impl Mount {
     #[inline]
     pub(crate) fn is_detached(&self) -> bool {
         self.state.detached.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_retired(&self) {
+        self.state.mark_retired();
+    }
+
+    #[inline]
+    pub(crate) fn is_retired(&self) -> bool {
+        self.state.is_retired()
+    }
+
+    #[inline]
+    pub(crate) fn has_owner(&self) -> bool {
+        self.state.has_owner()
     }
 
     #[inline]
@@ -2523,6 +2572,12 @@ pub(crate) struct ExecLocation {
 pub(crate) struct ExecFileHandle {
     pub target: ResolvedPath,
     location: RwLock<Option<ExecLocation>>,
+    /// Intrusive zero-allocation deferred retirement links used when
+    /// `ForeignDetachGuard` hits OOM on post-RPC publication (guarded by
+    /// `VfsSharedRegistry::deferred_exec_retire`).
+    pub(crate) retire_queued: AtomicBool,
+    pub(crate) retire_next: spin::Mutex<Option<Arc<ExecFileHandle>>>,
+    pub(crate) retire_path: spin::Mutex<Option<ResolvedPath>>,
     _charge: HeapCharge,
 }
 
@@ -2539,6 +2594,9 @@ impl ExecFileHandle {
         let handle = Self {
             target,
             location: RwLock::new(initial),
+            retire_queued: AtomicBool::new(false),
+            retire_next: spin::Mutex::new(None),
+            retire_path: spin::Mutex::new(None),
             _charge: charge_arc::<Self>()?,
         };
         Arc::try_new(handle).map_err(|_| FsError::NoMem)
@@ -2600,6 +2658,11 @@ impl ExecFileHandle {
             && self.target.inode.fs_id() == moved_inode.fs_id()
             && self.target.inode.ino() == moved_inode.ino()
         {
+            loc.name = new_name.clone();
+            if loc.parent.same_inode(new_parent) {
+                loc.parent.epoch = new_parent.epoch;
+                return None;
+            }
             let prev_mount = loc.parent.mount.clone();
             let displaced = core::mem::replace(
                 &mut loc.parent,
@@ -2609,12 +2672,11 @@ impl ExecFileHandle {
                     epoch: new_parent.epoch,
                 },
             );
-            loc.name = new_name.clone();
             return Some(displaced);
         }
         if loc.parent.same_inode(new_parent)
             && loc.name.as_str() == new_name.as_str()
-            && expected_overwritten_ino.is_none_or(|ino| {
+            && expected_overwritten_ino.is_some_and(|ino| {
                 self.target.inode.fs_id() == new_parent.inode.fs_id()
                     && self.target.inode.ino() == ino
             })
@@ -2652,6 +2714,11 @@ impl ExecFileHandle {
             && self.target.inode.fs_id() == inode_a.fs_id()
             && self.target.inode.ino() == inode_a.ino()
         {
+            loc.name = name_b_exec.clone();
+            if loc.parent.same_inode(parent_b) {
+                loc.parent.epoch = parent_b.epoch;
+                return None;
+            }
             let prev_mount = loc.parent.mount.clone();
             let displaced = core::mem::replace(
                 &mut loc.parent,
@@ -2661,7 +2728,6 @@ impl ExecFileHandle {
                     epoch: parent_b.epoch,
                 },
             );
-            loc.name = name_b_exec.clone();
             return Some(displaced);
         }
         if loc.parent.same_inode(parent_b)
@@ -2669,6 +2735,11 @@ impl ExecFileHandle {
             && self.target.inode.fs_id() == inode_b.fs_id()
             && self.target.inode.ino() == inode_b.ino()
         {
+            loc.name = name_a_exec.clone();
+            if loc.parent.same_inode(parent_a) {
+                loc.parent.epoch = parent_a.epoch;
+                return None;
+            }
             let prev_mount = loc.parent.mount.clone();
             let displaced = core::mem::replace(
                 &mut loc.parent,
@@ -2678,7 +2749,6 @@ impl ExecFileHandle {
                     epoch: parent_a.epoch,
                 },
             );
-            loc.name = name_a_exec.clone();
             return Some(displaced);
         }
         None
@@ -4049,6 +4119,7 @@ fn resolve_from_start_fast_tracked(
         if component == ".." {
             return Ok(None);
         }
+        let parent_ino = current.inode.ino();
         let inode = crate::cache::lookup_cached(&current.mount.fs, &current.inode, component)?;
         if inode.fs_id() != current.mount.fs.fs_id() {
             return Err(FsError::CrossDev);
@@ -4072,6 +4143,7 @@ fn resolve_from_start_fast_tracked(
         if has_submounts {
             let cur_ino = current.inode.ino();
             if !bloom_valid || (view.covered_ino_bloom & (1u64 << (cur_ino & 63))) != 0 {
+                let mut cur_entry = Some((parent_ino, component));
                 for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
                     let cur_ino = current.inode.ino();
                     if bloom_valid && (view.covered_ino_bloom & (1u64 << (cur_ino & 63))) == 0 {
@@ -4081,13 +4153,12 @@ fn resolve_from_start_fast_tracked(
                     let cur_fs_id = current.inode.fs_id();
                     let crossing = view.mounts.values().find(|mount| {
                         mount.parent_id == cur_mount_id
-                            && mount.covered_fs_id == cur_fs_id
-                            && mount.covered_ino == cur_ino
-                            && mount.covered.is_some()
+                            && mount.matches_covered_entry(cur_fs_id, cur_ino, cur_entry)
                     });
                     let Some(mount) = crossing else {
                         break;
                     };
+                    cur_entry = None;
                     if current.inode.is_dir() && euid != 0 {
                         let dac = current.inode.dac_meta()?;
                         if !crate::manager::permission_bits_allow_strict(

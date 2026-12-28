@@ -306,3 +306,182 @@ fn early_async_reply_during_efault_copyout_does_not_requeue_or_panic() {
     drop(pressure);
     ch.abort();
 }
+
+#[test]
+fn late_callback_delivers_success_error_and_drops_on_pre_dispatch_cancel_and_abort() {
+    use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+
+    let ep = FuseDevEndpoint::open_new().expect("open fuse dev");
+    let ch = ep.channel().clone();
+    ch.bind_mount().expect("bind mount");
+    let mut buf = [0u8; 256];
+    ep.read(&mut buf, true).unwrap();
+    let init_unique = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    let mut init_reply = [0u8; FUSE_OUT_HEADER_LEN + 64];
+    let init_reply_len = init_reply.len() as u32;
+    init_reply[0..4].copy_from_slice(&init_reply_len.to_le_bytes());
+    init_reply[8..16].copy_from_slice(&init_unique.to_le_bytes());
+    init_reply[16..20].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+    init_reply[20..24].copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+    ep.write(&init_reply).unwrap();
+
+    // 1. Late success reply after in-flight cancel invokes cb(0) outside lock.
+    let cb1_calls = Arc::new(AtomicUsize::new(0));
+    let cb1_err = Arc::new(AtomicI32::new(999));
+    let c1 = Arc::clone(&cb1_calls);
+    let e1 = Arc::clone(&cb1_err);
+    let ch_probe = Arc::clone(&ch);
+    let req1 = FusePendingRequest::try_new(
+        ch.alloc_unique().unwrap(),
+        FUSE_UNLINK,
+        FUSE_ROOT_ID,
+        0,
+        0,
+        1,
+        b"a\0",
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+    *req1.cancel_release.lock() = Some(CancelCleanup::LateCallback(alloc::boxed::Box::new(
+        move |err| {
+            // Verify `ch.inner` is NOT held when callback runs.
+            assert!(ch_probe.inner.try_lock().is_some());
+            // lint-fetch-add: allow
+            c1.fetch_add(1, Ordering::AcqRel);
+            e1.store(err, Ordering::Release);
+        },
+    )));
+    ch.inner.lock().queue_foreground(&req1).unwrap();
+    assert!(ep.read(&mut buf, true).is_ok());
+    ch.cancel_request(req1.unique);
+    let mut ok_reply = [0u8; FUSE_OUT_HEADER_LEN];
+    let ok_len = ok_reply.len() as u32;
+    ok_reply[0..4].copy_from_slice(&ok_len.to_le_bytes());
+    ok_reply[8..16].copy_from_slice(&req1.unique.to_le_bytes());
+    assert_eq!(ep.write(&ok_reply), Ok(ok_reply.len()));
+    assert_eq!(cb1_calls.load(Ordering::Acquire), 1);
+    assert_eq!(cb1_err.load(Ordering::Acquire), 0);
+
+    // 2. Late error reply after in-flight cancel invokes cb(-5) outside lock.
+    let cb2_calls = Arc::new(AtomicUsize::new(0));
+    let cb2_err = Arc::new(AtomicI32::new(999));
+    let c2 = Arc::clone(&cb2_calls);
+    let e2 = Arc::clone(&cb2_err);
+    let ch_probe2 = Arc::clone(&ch);
+    let req2 = FusePendingRequest::try_new(
+        ch.alloc_unique().unwrap(),
+        FUSE_UNLINK,
+        FUSE_ROOT_ID,
+        0,
+        0,
+        1,
+        b"b\0",
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+    *req2.cancel_release.lock() = Some(CancelCleanup::LateCallback(alloc::boxed::Box::new(
+        move |err| {
+            assert!(ch_probe2.inner.try_lock().is_some());
+            // lint-fetch-add: allow
+            c2.fetch_add(1, Ordering::AcqRel);
+            e2.store(err, Ordering::Release);
+        },
+    )));
+    ch.inner.lock().queue_foreground(&req2).unwrap();
+    assert!(ep.read(&mut buf, true).is_ok());
+    ch.cancel_request(req2.unique);
+    let mut err_reply = [0u8; FUSE_OUT_HEADER_LEN];
+    let err_len = err_reply.len() as u32;
+    err_reply[0..4].copy_from_slice(&err_len.to_le_bytes());
+    err_reply[4..8].copy_from_slice(&(-5i32).to_le_bytes());
+    err_reply[8..16].copy_from_slice(&req2.unique.to_le_bytes());
+    assert_eq!(ep.write(&err_reply), Ok(err_reply.len()));
+    assert_eq!(cb2_calls.load(Ordering::Acquire), 1);
+    assert_eq!(cb2_err.load(Ordering::Acquire), -5);
+
+    // 3. Pre-dispatch cancel drops callback OUTSIDE `ch.inner.lock()` without invoking it.
+    struct DropGuard {
+        ch: Arc<FuseChannel>,
+        dropped_unlocked: Arc<AtomicUsize>,
+    }
+    impl Drop for DropGuard {
+        fn drop(&mut self) {
+            if self.ch.inner.try_lock().is_some() {
+                // lint-fetch-add: allow
+                self.dropped_unlocked.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+    let cb3_calls = Arc::new(AtomicUsize::new(0));
+    let cb3_dropped = Arc::new(AtomicUsize::new(0));
+    let c3 = Arc::clone(&cb3_calls);
+    let dg3 = DropGuard {
+        ch: Arc::clone(&ch),
+        dropped_unlocked: Arc::clone(&cb3_dropped),
+    };
+    let req3 = FusePendingRequest::try_new(
+        ch.alloc_unique().unwrap(),
+        FUSE_UNLINK,
+        FUSE_ROOT_ID,
+        0,
+        0,
+        1,
+        b"c\0",
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+    *req3.cancel_release.lock() = Some(CancelCleanup::LateCallback(alloc::boxed::Box::new(
+        move |_| {
+            let _keep = dg3;
+            // lint-fetch-add: allow
+            c3.fetch_add(1, Ordering::AcqRel);
+        },
+    )));
+    ch.inner.lock().queue_foreground(&req3).unwrap();
+    ch.cancel_request(req3.unique);
+    assert_eq!(cb3_calls.load(Ordering::Acquire), 0);
+    assert_eq!(cb3_dropped.load(Ordering::Acquire), 1);
+
+    // 4. Channel abort drops in-flight callback outside lock without invoking it.
+    let cb4_calls = Arc::new(AtomicUsize::new(0));
+    let cb4_dropped = Arc::new(AtomicUsize::new(0));
+    let c4 = Arc::clone(&cb4_calls);
+    let dg4 = DropGuard {
+        ch: Arc::clone(&ch),
+        dropped_unlocked: Arc::clone(&cb4_dropped),
+    };
+    let req4 = FusePendingRequest::try_new(
+        ch.alloc_unique().unwrap(),
+        FUSE_UNLINK,
+        FUSE_ROOT_ID,
+        0,
+        0,
+        1,
+        b"d\0",
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+    *req4.cancel_release.lock() = Some(CancelCleanup::LateCallback(alloc::boxed::Box::new(
+        move |_| {
+            let _keep = dg4;
+            // lint-fetch-add: allow
+            c4.fetch_add(1, Ordering::AcqRel);
+        },
+    )));
+    ch.inner.lock().queue_foreground(&req4).unwrap();
+    assert!(ep.read(&mut buf, true).is_ok());
+    ch.cancel_request(req4.unique);
+    ch.abort();
+    assert_eq!(cb4_calls.load(Ordering::Acquire), 0);
+    assert_eq!(cb4_dropped.load(Ordering::Acquire), 1);
+}
