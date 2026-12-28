@@ -7283,6 +7283,10 @@ impl ProcSysKernelDirInode {
                 content: "0\n",
                 _heap_charge: Some(charge),
             })?),
+            "perf_event_paranoid" => Ok(try_new_procfs_arc(|charge| ProcPerfEventParanoidInode {
+                fs_id: self.fs_id,
+                _heap_charge: Some(charge),
+            })?),
             "random" => Ok(try_new_procfs_arc(|charge| ProcSysKernelRandomDirInode {
                 fs_id: self.fs_id,
                 _heap_charge: Some(charge),
@@ -7481,8 +7485,117 @@ impl Inode for ProcSysKernelDirInode {
                     file_type: FileType::Regular,
                 },
             ))),
+            18 => Ok(Some((
+                19,
+                DirEntry {
+                    name: crate::types::try_dirent_name("perf_event_paranoid")?,
+                    ino: 85,
+                    file_type: FileType::Regular,
+                },
+            ))),
             _ => Ok(None),
         }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
+}
+
+/// `/proc/sys/kernel/perf_event_paranoid` sysctl file (inode 85).
+struct ProcPerfEventParanoidInode {
+    fs_id: u64,
+    _heap_charge: Option<HeapCharge>,
+}
+
+impl Inode for ProcPerfEventParanoidInode {
+    fn ino(&self) -> u64 {
+        85
+    }
+
+    fn fs_id(&self) -> u64 {
+        self.fs_id
+    }
+
+    fn stat(&self) -> Result<Stat, FsError> {
+        Ok(Stat {
+            dev: self.fs_id,
+            ino: 85,
+            mode: FileMode::regular(0o644),
+            nlink: 1,
+            uid: 0,
+            gid: 0,
+            rdev: 0,
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: TimeSpec::now(),
+            mtime: TimeSpec::now(),
+            ctime: TimeSpec::now(),
+        })
+    }
+
+    fn open(
+        self: Arc<Self>,
+        flags: OpenFlags,
+        prepared: PreparedFileHandle,
+    ) -> Result<FileDescriptor, FsError> {
+        if flags.is_writable() && !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let inode: Arc<dyn Inode> = self;
+        Ok(prepared.finalize(inode, flags, false))
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+        let val = kernel_core::syscall::perf_event_paranoid();
+        let mut tmp = [0u8; 24];
+        let mut cursor = tmp.len();
+        cursor -= 1;
+        tmp[cursor] = b'\n';
+        let neg = val < 0;
+        let mut mag = val.unsigned_abs();
+        if mag == 0 {
+            cursor -= 1;
+            tmp[cursor] = b'0';
+        } else {
+            while mag > 0 {
+                cursor -= 1;
+                tmp[cursor] = b'0' + (mag % 10) as u8;
+                mag /= 10;
+            }
+        }
+        if neg {
+            cursor -= 1;
+            tmp[cursor] = b'-';
+        }
+        let slice = &tmp[cursor..];
+        let off = offset as usize;
+        if off >= slice.len() {
+            return Ok(0);
+        }
+        let avail = &slice[off..];
+        let n = avail.len().min(buf.len());
+        buf[..n].copy_from_slice(&avail[..n]);
+        Ok(n)
+    }
+
+    fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if !current_is_root_sysctl_writer() {
+            return Err(FsError::PermDenied);
+        }
+        let text = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
+        let val = text.trim().parse::<i32>().map_err(|_| FsError::Invalid)?;
+        kernel_core::syscall::set_perf_event_paranoid(val).map_err(|_| FsError::Invalid)?;
+        Ok(data.len())
+    }
+
+    fn truncate(&self, _length: u64) -> Result<(), FsError> {
+        Ok(())
     }
 
     fn as_any(&self) -> &dyn Any {

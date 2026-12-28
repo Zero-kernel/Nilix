@@ -95,6 +95,7 @@ pub struct OwnedPollProbe {
     write: unsafe fn(*const ()) -> PollStatus,
     clone_owner: unsafe fn(*const ()) -> *const (),
     drop_owner: unsafe fn(*const ()),
+    readiness_epoch: Option<unsafe fn(*const ()) -> u64>,
     lockfree: bool,
 }
 
@@ -126,6 +127,7 @@ impl OwnedPollProbe {
             write,
             clone_owner,
             drop_owner,
+            readiness_epoch: None,
             lockfree: false,
         }
     }
@@ -154,8 +156,31 @@ impl OwnedPollProbe {
             write,
             clone_owner,
             drop_owner,
+            readiness_epoch: None,
             lockfree: true,
         }
+    }
+
+    /// Attach an exact, collision-free per-instance readiness generation callback
+    /// used by `EPOLLET` edge detection instead of the shared 256-slot hashed
+    /// `WAIT_KEY_EPOCHS` array.
+    ///
+    /// # Safety
+    ///
+    /// `readiness_epoch` must operate solely on the same live allocation as `ptr`
+    /// and perform only lock-free atomic loads.
+    #[inline]
+    pub unsafe fn with_readiness_epoch(
+        mut self,
+        readiness_epoch: unsafe fn(*const ()) -> u64,
+    ) -> Self {
+        self.readiness_epoch = Some(readiness_epoch);
+        self
+    }
+
+    #[inline]
+    pub fn readiness_epoch(&self) -> Option<u64> {
+        self.readiness_epoch.map(|f| unsafe { f(self.ptr) })
     }
 
     #[inline]
@@ -184,6 +209,7 @@ impl Clone for OwnedPollProbe {
             write: self.write,
             clone_owner: self.clone_owner,
             drop_owner: self.drop_owner,
+            readiness_epoch: self.readiness_epoch,
             lockfree: self.lockfree,
         }
     }

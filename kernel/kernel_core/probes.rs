@@ -1421,7 +1421,10 @@ struct KprobeInt3Slot {
     /// Lock-free fallback flag set when a non-sleepable perf retirement cannot
     /// fit into `DEFERRED_PERF_PROBE_REMOVALS` or when kprobe disarm transiently
     /// fails; reaped by `reap_deferred_perf_probes()`.
-    deferred_remove: AtomicBool,
+    /// Identity-tagged deferred removal marker (`0` = none, otherwise the exact
+    /// monotonic `slot.id` requested for deferred removal when the perf probe
+    /// overflow queue is saturated). Prevents ABA/slot-reuse mismatches.
+    deferred_remove_id: AtomicU64,
     name_len: AtomicU8,
     symbol_len: AtomicU8,
     name: Mutex<[u8; 32]>,
@@ -1451,7 +1454,7 @@ impl KprobeInt3Slot {
             hits: AtomicU64::new(0),
             nmissed: AtomicU64::new(0),
             perf_event_id: AtomicU64::new(0),
-            deferred_remove: AtomicBool::new(false),
+            deferred_remove_id: AtomicU64::new(0),
             name_len: AtomicU8::new(0),
             symbol_len: AtomicU8::new(0),
             name: Mutex::new([u8::MIN; 32]),
@@ -1613,7 +1616,13 @@ pub fn install_int3_kprobe(
         slot.hits.store(0, Ordering::Relaxed);
         slot.nmissed.store(0, Ordering::Relaxed);
         slot.perf_event_id.store(perf_event_id, Ordering::Relaxed);
-        slot.deferred_remove.store(false, Ordering::Release);
+        // Clear any stale deferred-remove ID left from a previously retired slot
+        // before publishing the new `slot.id` and `SLOT_ARMED`.
+        let _ = slot
+            .deferred_remove_id
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur != slot_id).then_some(0)
+            });
         slot.state.store(SLOT_ARMED, Ordering::Release);
         // lint-fetch-add: allow (bounded by MAX_INT3_KPROBES = 64)
         ACTIVE_INT3_KPROBES.fetch_add(1, Ordering::AcqRel);
@@ -1697,7 +1706,12 @@ fn disarm_kprobe_slot(
         slot.insn_len.store(0, Ordering::Relaxed);
         slot.id.store(0, Ordering::Relaxed);
         slot.perf_event_id.store(0, Ordering::Relaxed);
-        slot.deferred_remove.store(false, Ordering::Release);
+        let _ = slot.deferred_remove_id.compare_exchange(
+            slot_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         slot.state.store(SLOT_EMPTY, Ordering::Release);
         let _ = ACTIVE_INT3_KPROBES
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
@@ -2061,7 +2075,10 @@ struct UprobeInt3Slot {
     stepping_threads: AtomicU32,
     in_flight: AtomicU32,
     pending_disarm: AtomicBool,
-    deferred_remove: AtomicBool,
+    /// Identity-tagged deferred removal marker (`0` = none, otherwise the exact
+    /// monotonic `slot.id` requested for deferred removal when the perf probe
+    /// overflow queue is saturated). Prevents ABA/slot-reuse mismatches.
+    deferred_remove_id: AtomicU64,
     hits: AtomicU64,
     perf_event_id: AtomicU64,
     name_len: AtomicU8,
@@ -2089,7 +2106,7 @@ impl UprobeInt3Slot {
             stepping_threads: AtomicU32::new(0),
             in_flight: AtomicU32::new(0),
             pending_disarm: AtomicBool::new(false),
-            deferred_remove: AtomicBool::new(false),
+            deferred_remove_id: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             perf_event_id: AtomicU64::new(0),
             name_len: AtomicU8::new(0),
@@ -2945,7 +2962,11 @@ pub fn install_int3_uprobe(
                 slot.stepping_threads.store(0, Ordering::Relaxed);
                 slot.in_flight.store(0, Ordering::Relaxed);
                 slot.pending_disarm.store(false, Ordering::Relaxed);
-                slot.deferred_remove.store(false, Ordering::Release);
+                let _ = slot.deferred_remove_id.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| (cur != slot_id).then_some(0),
+                );
                 slot.hits.store(0, Ordering::Relaxed);
                 slot.perf_event_id.store(perf_event_id, Ordering::Relaxed);
                 slot.state.store(SLOT_ARMED, Ordering::Release);
@@ -3014,7 +3035,7 @@ pub fn install_int3_uprobe(
 /// Clear all metadata on `slot`, transition to `SLOT_EMPTY`, and decrement
 /// `ACTIVE_INT3_UPROBES`. Caller MUST hold `UPROBE_ADMIN`, `IF=0`, and `slot.step_lock`.
 fn clear_uprobe_slot_locked(slot: &UprobeInt3Slot) {
-    slot.id.store(0, Ordering::Relaxed);
+    let old_id = slot.id.swap(0, Ordering::AcqRel);
     slot.tgid.store(0, Ordering::Relaxed);
     slot.mm_root_phys.store(0, Ordering::Relaxed);
     slot.user_va.store(0, Ordering::Relaxed);
@@ -3028,7 +3049,14 @@ fn clear_uprobe_slot_locked(slot: &UprobeInt3Slot) {
     slot.stepping_threads.store(0, Ordering::Relaxed);
     slot.in_flight.store(0, Ordering::Relaxed);
     slot.pending_disarm.store(false, Ordering::Relaxed);
-    slot.deferred_remove.store(false, Ordering::Release);
+    if old_id != 0 {
+        let _ = slot.deferred_remove_id.compare_exchange(
+            old_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
     slot.hits.store(0, Ordering::Relaxed);
     slot.perf_event_id.store(0, Ordering::Relaxed);
     slot.state.store(SLOT_EMPTY, Ordering::Release);
@@ -3357,64 +3385,123 @@ pub fn remove_int3_uprobe_or_defer(slot_id: u64) {
 }
 
 /// Lock-free, IRQ/softirq-safe fallback that transfers deferred removal
-/// ownership onto the `.bss` probe slot itself so queue saturation can never
-/// lose cleanup ownership of an armed perf kprobe or uprobe.
-pub(crate) fn mark_int3_probe_deferred_remove(is_uprobe: bool, slot_id: u64) {
+/// ownership onto the `.bss` probe slot tagged with the exact monotonic
+/// `slot_id` so queue saturation can never lose cleanup ownership or affect a
+/// reused slot with a different ID.
+///
+/// Returns `true` when cleanup ownership was transferred to the slot (or the
+/// slot is already absent/disarming), or `false` if the slot currently holds a
+/// different pending deferred-remove ID and the caller must retain ownership.
+pub(crate) fn mark_int3_probe_deferred_remove(is_uprobe: bool, slot_id: u64) -> bool {
     if slot_id == 0 {
-        return;
+        return true;
     }
+    let try_mark = |state: &AtomicU8, id: &AtomicU64, deferred: &AtomicU64| -> Option<bool> {
+        if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id {
+            return None;
+        }
+        match deferred.compare_exchange(0, slot_id, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {}
+            Err(existing) if existing == slot_id => {}
+            Err(existing) => {
+                // If `existing` is stale (belongs to an older retired probe no
+                // longer occupying this slot), replace it atomically with `slot_id`.
+                if existing != id.load(Ordering::Acquire) {
+                    if deferred
+                        .compare_exchange(existing, slot_id, Ordering::AcqRel, Ordering::Acquire)
+                        .is_err()
+                    {
+                        return Some(false);
+                    }
+                } else {
+                    return Some(false);
+                }
+            }
+        }
+        // Revalidate slot identity after publishing `deferred_remove_id`; if
+        // the slot was concurrently disarmed/reused, revoke ONLY our `slot_id`.
+        if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id {
+            let _ = deferred.compare_exchange(slot_id, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+        Some(true)
+    };
     if is_uprobe {
         for slot in UPROBE_SLOTS.iter() {
-            if slot.state.load(Ordering::Acquire) == SLOT_ARMED
-                && slot.id.load(Ordering::Acquire) == slot_id
-            {
-                slot.deferred_remove.store(true, Ordering::Release);
-                return;
+            if let Some(ok) = try_mark(&slot.state, &slot.id, &slot.deferred_remove_id) {
+                return ok;
             }
         }
     } else {
         for slot in KPROBE_SLOTS.iter() {
-            if slot.state.load(Ordering::Acquire) == SLOT_ARMED
-                && slot.id.load(Ordering::Acquire) == slot_id
-            {
-                slot.deferred_remove.store(true, Ordering::Release);
-                return;
+            if let Some(ok) = try_mark(&slot.state, &slot.id, &slot.deferred_remove_id) {
+                return ok;
             }
         }
     }
+    // No armed slot holds `slot_id`: already disarmed or retired.
+    true
 }
 
 /// Sleepable process-context reconciliation for any `.bss` kprobe/uprobe slots
-/// marked with `deferred_remove`. Returns `true` when all marked slots have
-/// been disarmed or handed off to uprobe deferred-disarm, or `false` if a
-/// kprobe text-poke restoration transiently failed and requires a retry.
+/// tagged with an identity-verified `deferred_remove_id`. Returns `true` when
+/// all tagged slots have been disarmed or handed off to uprobe deferred-disarm,
+/// or `false` if a kprobe text-poke restoration transiently failed and requires
+/// a retry.
 pub(crate) fn reap_deferred_perf_probes() -> bool {
     let mut all_ok = true;
     for slot in KPROBE_SLOTS.iter() {
-        if slot.deferred_remove.load(Ordering::Acquire) {
-            let slot_id = slot.id.load(Ordering::Acquire);
-            if slot_id == 0 || slot.state.load(Ordering::Acquire) != SLOT_ARMED {
-                slot.deferred_remove.store(false, Ordering::Release);
-                continue;
+        let pending_id = slot.deferred_remove_id.load(Ordering::Acquire);
+        if pending_id == 0 {
+            continue;
+        }
+        if slot.state.load(Ordering::Acquire) != SLOT_ARMED
+            || slot.id.load(Ordering::Acquire) != pending_id
+        {
+            let _ = slot.deferred_remove_id.compare_exchange(
+                pending_id,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            continue;
+        }
+        match remove_int3_kprobe(pending_id) {
+            Ok(()) | Err(SyscallError::ENOENT) => {
+                let _ = slot.deferred_remove_id.compare_exchange(
+                    pending_id,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
             }
-            match remove_int3_kprobe(slot_id) {
-                Ok(()) | Err(SyscallError::ENOENT) => {
-                    slot.deferred_remove.store(false, Ordering::Release);
-                }
-                Err(_) => {
-                    all_ok = false;
-                }
+            Err(_) => {
+                all_ok = false;
             }
         }
     }
     for slot in UPROBE_SLOTS.iter() {
-        if slot.deferred_remove.load(Ordering::Acquire) {
-            let slot_id = slot.id.load(Ordering::Acquire);
-            slot.deferred_remove.store(false, Ordering::Release);
-            if slot_id != 0 && slot.state.load(Ordering::Acquire) == SLOT_ARMED {
-                remove_int3_uprobe_or_defer(slot_id);
-            }
+        let pending_id = slot.deferred_remove_id.load(Ordering::Acquire);
+        if pending_id == 0 {
+            continue;
         }
+        if slot.state.load(Ordering::Acquire) != SLOT_ARMED
+            || slot.id.load(Ordering::Acquire) != pending_id
+        {
+            let _ = slot.deferred_remove_id.compare_exchange(
+                pending_id,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            continue;
+        }
+        remove_int3_uprobe_or_defer(pending_id);
+        let _ = slot.deferred_remove_id.compare_exchange(
+            pending_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
     all_ok
 }

@@ -1165,10 +1165,11 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
     if NESTED_EPOLL_SUBS.load(Ordering::SeqCst) == 0 && !poll_active {
         // Dekker SeqCst check: `bump_wait_key_epoch_irq` above already ran with
         // `SeqCst` after the target state mutation. If zero tasks are armed in
-        // `epoll_wait`, no `notify_seq` wake is needed (EPOLLET edge transitions
-        // are already visible via `WAIT_KEY_EPOCHS`).
+        // `epoll_wait` AND no `io_uring` polls are active (or hook suppressed),
+        // no `notify_seq` / derived-`io_uring` wake is needed.
         if ACTIVE_EPOLL_WAITERS.load(Ordering::SeqCst) == 0
             && !UNSCOPED_EPOLL_SCAN.load(Ordering::Acquire)
+            && !uring_active
         {
             return;
         }
@@ -1219,14 +1220,22 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
                     if sub.exclusive && woke_waiter {
                         exclusive_woken = true;
                     }
-                    let _ = bump_wait_key_epoch_irq(WaitKey::Epoll(sub.epoll_id));
+                    let ep_key = WaitKey::Epoll(sub.epoll_id);
+                    let _ = bump_wait_key_epoch_irq(ep_key);
+                    if invoke_uring_hook {
+                        dispatch_io_uring_wait_key_hook::<false>(ep_key);
+                    }
                 }
             }
             return;
         }
     }
 
-    notify_wait_key_nested_slow::<false, 16>(key);
+    if invoke_uring_hook {
+        notify_wait_key_nested_slow::<false, true, 16>(key, 0);
+    } else {
+        notify_wait_key_nested_slow::<false, false, 16>(key, 0);
+    }
 }
 
 const TRY_FRONTIER_CAP: usize = 32;
@@ -1299,13 +1308,15 @@ fn read_subscribers<const TRY: bool, R>(f: impl FnOnce(&EpollSubTable) -> R) -> 
 }
 
 #[inline(never)]
-fn notify_subscribers<const TRY: bool>(
+fn notify_subscribers<const TRY: bool, const CALL_IO_URING: bool>(
     key: WaitKey,
     track_nested: bool,
+    notif_id: u64,
     mut enqueue: impl FnMut(u64) -> bool,
 ) -> bool {
     let mut exclusive_woken = false;
     let mut after: Option<(u64, bool)> = None;
+    let mark_uring = TRY && CALL_IO_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0;
     loop {
         let mut batch = [(0u64, false, false); SUB_CHUNK];
         let Some((len, more)) = read_subscribers::<TRY, _>(|table| {
@@ -1329,27 +1340,33 @@ fn notify_subscribers<const TRY: bool>(
             if exclusive && exclusive_woken {
                 continue;
             }
-            let woke = if TRY {
-                let Some(woke) = crate::epoll::try_notify_epoll_instance(id, exclusive) else {
+            let (woke, first_delivery) = if TRY {
+                let Some(res) = crate::epoll::try_notify_epoll_instance_dedup(
+                    id, exclusive, notif_id, mark_uring,
+                ) else {
                     return false;
                 };
-                woke
+                res
             } else {
-                crate::epoll::notify_epoll_instance(id, exclusive)
+                (crate::epoll::notify_epoll_instance(id, exclusive), true)
             };
             exclusive_woken |= exclusive && woke;
             let ep_key = WaitKey::Epoll(id);
-            bump_wait_key_epoch_irq(ep_key);
-            #[cfg(test)]
-            TEST_NOTIFY_ORDER.with(|log| {
-                if let Some(ref mut v) = *log.borrow_mut() {
-                    v.push(id);
-                }
-            });
+            if first_delivery {
+                bump_wait_key_epoch_irq(ep_key);
+                #[cfg(test)]
+                TEST_NOTIFY_ORDER.with(|log| {
+                    if let Some(ref mut v) = *log.borrow_mut() {
+                        v.push(id);
+                    }
+                });
+            }
             if !wake_poll_slots_for::<TRY>(ep_key) {
                 return false;
             }
-            dispatch_io_uring_wait_key_hook::<TRY>(ep_key);
+            if CALL_IO_URING && first_delivery {
+                dispatch_io_uring_wait_key_hook::<TRY>(ep_key);
+            }
             if has_parent && !enqueue(id) {
                 return false;
             }
@@ -1376,7 +1393,11 @@ fn notify_subscribers<const TRY: bool>(
 ///    epoch bumps.
 /// 3. Zero heap allocation and O(1) visits per epoll per level.
 #[inline(never)]
-fn notify_marked_nested_levels<const TRY: bool>(start_depth: usize, gen_base: u64) -> bool {
+fn notify_marked_nested_levels<const TRY: bool, const CALL_IO_URING: bool>(
+    start_depth: usize,
+    gen_base: u64,
+    notif_id: u64,
+) -> bool {
     for depth in start_depth..=EPOLL_MAX_WAKE_DEPTH {
         let cur_parity = depth & 1;
         let cur_gen = gen_base + depth as u64;
@@ -1415,19 +1436,24 @@ fn notify_marked_nested_levels<const TRY: bool>(start_depth: usize, gen_base: u6
                 return false;
             };
             if marked {
-                if !notify_subscribers::<TRY>(WaitKey::Epoll(id), track_nested, |parent_id| {
-                    let Some(ok) = crate::epoll::mark_epoll_nested_wake_gen::<TRY>(
-                        parent_id,
-                        next_parity,
-                        next_gen,
-                    ) else {
-                        return false;
-                    };
-                    if ok {
-                        any_next = true;
-                    }
-                    true
-                }) {
+                if !notify_subscribers::<TRY, CALL_IO_URING>(
+                    WaitKey::Epoll(id),
+                    track_nested,
+                    notif_id,
+                    |parent_id| {
+                        let Some(ok) = crate::epoll::mark_epoll_nested_wake_gen::<TRY>(
+                            parent_id,
+                            next_parity,
+                            next_gen,
+                        ) else {
+                            return false;
+                        };
+                        if ok {
+                            any_next = true;
+                        }
+                        true
+                    },
+                ) {
                     return false;
                 }
             }
@@ -1444,7 +1470,10 @@ fn notify_marked_nested_levels<const TRY: bool>(start_depth: usize, gen_base: u6
 }
 
 #[inline(never)]
-fn notify_wait_key_nested_slow<const TRY: bool, const N: usize>(key: WaitKey) -> bool {
+fn notify_wait_key_nested_slow<const TRY: bool, const CALL_IO_URING: bool, const N: usize>(
+    key: WaitKey,
+    notif_id: u64,
+) -> bool {
     let mut frontier = SmallEpollIdSet::<N>::new();
     for depth in 0..=EPOLL_MAX_WAKE_DEPTH {
         let mut next = SmallEpollIdSet::<N>::new();
@@ -1458,7 +1487,7 @@ fn notify_wait_key_nested_slow<const TRY: bool, const N: usize>(key: WaitKey) ->
             .into_iter()
             .chain(frontier.as_slice().iter().copied().map(WaitKey::Epoll));
         for current in keys {
-            if !notify_subscribers::<TRY>(current, track_nested, |id| {
+            if !notify_subscribers::<TRY, CALL_IO_URING>(current, track_nested, notif_id, |id| {
                 if let Some((_, gen_base)) = overflow_guard.as_ref() {
                     return crate::epoll::mark_epoll_nested_wake_gen::<TRY>(
                         id,
@@ -1509,7 +1538,9 @@ fn notify_wait_key_nested_slow<const TRY: bool, const N: usize>(key: WaitKey) ->
         // Finish the entire current level before advancing to `next_depth`.
         // Only lock contention may ask a deferred caller to re-arm.
         if let Some((_guard, gen_base)) = overflow_guard {
-            return notify_marked_nested_levels::<TRY>(next_depth, gen_base);
+            return notify_marked_nested_levels::<TRY, CALL_IO_URING>(
+                next_depth, gen_base, notif_id,
+            );
         }
         if next.as_slice().is_empty() {
             break;
@@ -1583,18 +1614,25 @@ fn wake_poll_slots_for<const TRY: bool>(key: WaitKey) -> bool {
 /// nested epoll layers and `poll(ep)` slots without spinning; returns `false`
 /// if any hub lock was contended so the caller can re-arm its deferred flag.
 pub fn try_notify_wait_key(key: WaitKey) -> bool {
-    try_notify_wait_key_inner::<true>(key)
+    try_notify_wait_key_inner::<true>(key, 0)
 }
 
 /// Non-blocking, IRQ-safe wake delivery for producers that already published
-/// `WAIT_KEY_EPOCHS[key.epoch_slot()]` at readiness-production time (or for
-/// terminal-HUP overflow recovery that must not perturb unrelated hashed
-/// `EPOLLET` watches). Retries remain idempotent with respect to source epochs.
+/// readiness state (or for terminal-HUP overflow recovery). Retries remain
+/// idempotent with respect to source epochs.
 pub fn try_notify_wait_key_no_epoch(key: WaitKey) -> bool {
-    try_notify_wait_key_inner::<false>(key)
+    try_notify_wait_key_inner::<false>(key, 0)
 }
 
-fn try_notify_wait_key_inner<const BUMP_EPOCH: bool>(key: WaitKey) -> bool {
+/// Variant of [`try_notify_wait_key_no_epoch`] carrying a monotonic
+/// notification token (`notif_id != 0`) so partial contention retries never
+/// re-bump derived `WaitKey::Epoll` epochs or re-trigger derived `io_uring`
+/// notifications on already-delivered epoll subscribers.
+pub fn try_notify_wait_key_no_epoch_dedup(key: WaitKey, notif_id: u64) -> bool {
+    try_notify_wait_key_inner::<false>(key, notif_id)
+}
+
+fn try_notify_wait_key_inner<const BUMP_EPOCH: bool>(key: WaitKey, notif_id: u64) -> bool {
     if BUMP_EPOCH {
         let _ = bump_wait_key_epoch_irq(key);
     }
@@ -1606,6 +1644,8 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool>(key: WaitKey) -> bool {
     if ACTIVE_EPOLL_SUBS.load(Ordering::SeqCst) == 0 {
         return true;
     }
+
+    let mark_uring = ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0;
 
     if NESTED_EPOLL_SUBS.load(Ordering::SeqCst) == 0
         && ACTIVE_POLL_WAITERS.load(Ordering::SeqCst) == 0
@@ -1643,22 +1683,25 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool>(key: WaitKey) -> bool {
                 if exclusive && exclusive_woken {
                     continue;
                 }
-                let Some(woke) = crate::epoll::try_notify_epoll_instance(epoll_id, exclusive)
-                else {
+                let Some((woke, first_delivery)) = crate::epoll::try_notify_epoll_instance_dedup(
+                    epoll_id, exclusive, notif_id, mark_uring,
+                ) else {
                     return false;
                 };
                 if exclusive && woke {
                     exclusive_woken = true;
                 }
-                let ep_key = WaitKey::Epoll(epoll_id);
-                let _ = bump_wait_key_epoch_irq(ep_key);
-                dispatch_io_uring_wait_key_hook::<true>(ep_key);
+                if first_delivery {
+                    let ep_key = WaitKey::Epoll(epoll_id);
+                    let _ = bump_wait_key_epoch_irq(ep_key);
+                    dispatch_io_uring_wait_key_hook::<true>(ep_key);
+                }
             }
             return true;
         }
     }
 
-    notify_wait_key_nested_slow::<true, TRY_FRONTIER_CAP>(key)
+    notify_wait_key_nested_slow::<true, true, TRY_FRONTIER_CAP>(key, notif_id)
 }
 
 /// Non-blocking level-triggered `poll`/`select` recovery for

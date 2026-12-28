@@ -1580,9 +1580,10 @@ impl WorkqueueCore {
 
         let mut inner = WorkqueueInner::new();
         if config.flags.contains(WorkqueueFlags::MEM_RECLAIM) {
+            let pre_reserve = 8usize.min(config.max_pending).max(1);
             inner
                 .pending
-                .try_reserve(1)
+                .try_reserve(pre_reserve)
                 .map_err(|_| WorkqueueError::OutOfMemory)?;
         }
 
@@ -1910,6 +1911,54 @@ impl WorkqueueCore {
             let _ = enqueue_worker_respawn(self);
         }
         self.notify_waiters();
+        Ok(id)
+    }
+
+    /// Strict non-sleeping, non-blocking, zero-allocation work submission for
+    /// softirq / IRQ-safe callers.
+    ///
+    /// Never calls `ensure_auto_workers()`, never spawns or waits for worker
+    /// kthreads, never blocks on `self.inner`, never allocates heap storage
+    /// (requires pre-reserved capacity), and never invokes blocking wait-key
+    /// notification. Returns an error if any precondition is not met so the
+    /// caller can retain a deferred retry bit.
+    fn try_queue_work_nosleep(
+        self: &Arc<Self>,
+        func: WorkFn,
+        arg: usize,
+    ) -> Result<WorkId, WorkqueueError> {
+        if !self.workers_started.load(Ordering::Acquire) {
+            return Err(WorkqueueError::NotInitialized);
+        }
+        let id = alloc_work_id()?;
+        {
+            let mut inner = self.inner.try_lock().ok_or(WorkqueueError::QueueFull)?;
+            if inner.draining {
+                return Err(WorkqueueError::Draining);
+            }
+            if inner.live_workers == 0 {
+                return Err(WorkqueueError::NotInitialized);
+            }
+            if inner.pending.len() >= self.config.max_pending
+                || inner.pending.len() >= inner.pending.capacity()
+            {
+                return Err(WorkqueueError::QueueFull);
+            }
+            inner.next_seq = inner.next_seq.saturating_add(1);
+            let seq = inner.next_seq;
+            inner
+                .pending
+                .try_push_back(PendingWork {
+                    id,
+                    seq,
+                    eligible_at_ms: 0,
+                    func,
+                    arg,
+                })
+                .map_err(|_| WorkqueueError::OutOfMemory)?;
+        }
+        self.wait_q.wake_all();
+        let _ = crate::wait_key::try_notify_wait_key(self.wait_key());
         Ok(id)
     }
 
@@ -2404,6 +2453,16 @@ impl Workqueue {
         self.core.queue_work(func, arg)
     }
 
+    /// Strict non-sleeping, non-blocking, zero-allocation work submission safe
+    /// for softirq / bottom-half handlers.
+    pub fn try_queue_work_nosleep(
+        &self,
+        func: WorkFn,
+        arg: usize,
+    ) -> Result<WorkId, WorkqueueError> {
+        self.core.try_queue_work_nosleep(func, arg)
+    }
+
     /// Enqueue a delayed work item to become runnable at `now_ms + delay_ms`.
     pub fn queue_delayed_work_at(
         &self,
@@ -2607,6 +2666,13 @@ pub fn system_unbound_wq() -> Option<&'static Arc<Workqueue>> {
 pub fn schedule_work(func: WorkFn, arg: usize) -> Result<WorkId, WorkqueueError> {
     let wq = system_wq().ok_or(WorkqueueError::NotInitialized)?;
     wq.queue_work(func, arg)
+}
+
+/// Strict non-sleeping, non-blocking, zero-allocation submission onto the
+/// prestarted global [`system_wq`], safe for softirq / bottom-half handlers.
+pub fn try_schedule_work_nosleep(func: WorkFn, arg: usize) -> Result<WorkId, WorkqueueError> {
+    let wq = system_wq().ok_or(WorkqueueError::NotInitialized)?;
+    wq.try_queue_work_nosleep(func, arg)
 }
 
 /// Queue a delayed work item on the default global [`system_wq`].
@@ -3803,5 +3869,40 @@ mod tests {
         assert_eq!(respawn_manager_wait_ns(false), RESPAWN_MANAGER_IDLE_WAIT_NS);
         assert!(RESPAWN_MANAGER_IDLE_WAIT_NS >= 1_000_000_000);
         assert_eq!(respawn_manager_wait_ns(true), RESPAWN_MANAGER_RETRY_WAIT_NS);
+    }
+
+    #[test]
+    fn workqueue_try_queue_nosleep_never_starts_workers_or_blocks() {
+        let wq = Workqueue::try_new(WorkqueueConfig {
+            name: "test_wq_nosleep",
+            flags: WorkqueueFlags::UNBOUND.union(WorkqueueFlags::MEM_RECLAIM),
+            max_workers: 1,
+            max_pending: 8,
+            max_delayed: 4,
+            pinned_cpu: None,
+        })
+        .expect("create");
+        // Before workers are started, `try_queue_work_nosleep` MUST fail closed
+        // without lazily spawning workers or sleeping.
+        assert_eq!(
+            wq.try_queue_work_nosleep(noop_work, 0),
+            Err(WorkqueueError::NotInitialized)
+        );
+        assert!(!wq.workers_started());
+
+        // Once workers are marked live, pre-reserved MEM_RECLAIM capacity allows
+        // non-blocking, zero-allocation enqueue, and rejects cleanly under lock
+        // contention without spinning.
+        wq.core.workers_started.store(true, Ordering::Release);
+        wq.core.inner.lock().live_workers = 1;
+        {
+            let _held = wq.core.inner.lock();
+            assert_eq!(
+                wq.try_queue_work_nosleep(noop_work, 0),
+                Err(WorkqueueError::QueueFull)
+            );
+        }
+        assert!(wq.try_queue_work_nosleep(noop_work, 1).is_ok());
+        assert_eq!(wq.run_pending_inline(8), 1);
     }
 }

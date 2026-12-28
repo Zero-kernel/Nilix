@@ -319,6 +319,11 @@ impl EpollProbeScan {
                 }
             }
         }
+        if let EpollTarget::Dyn { probe, .. } = target {
+            if let Some(gen) = probe.readiness_epoch() {
+                return gen;
+            }
+        }
         wait_key::current_epoch(wait)
     }
 
@@ -612,6 +617,14 @@ pub struct EpollInstance {
     /// frontier overflow so fallback propagation visits strictly reachable
     /// descendants level-by-level in child-before-parent order with zero heap.
     nested_wake_gen: [AtomicU64; 2],
+    /// Highest deduplicated notification token observed during non-blocking
+    /// deferred retries so partial contention retries never double-bump derived
+    /// `WaitKey::Epoll` epochs or re-trigger `io_uring`.
+    last_dedup_notif_id: AtomicU64,
+    /// Per-instance pending latch set when a deferred softirq wake targets this
+    /// epoll while `io_uring` polls are active, isolating `io_uring` derived-
+    /// epoll overflow recovery strictly to notified instances.
+    uring_deferred_pending: core::sync::atomic::AtomicBool,
     wait_q: net::WaitQueue,
     inner: Mutex<EpollInner>,
     _arc_charge: HeapCharge,
@@ -630,6 +643,8 @@ impl EpollInstance {
             waiters_count: AtomicUsize::new(0),
             notify_seq: AtomicU64::new(0),
             nested_wake_gen: [AtomicU64::new(0), AtomicU64::new(0)],
+            last_dedup_notif_id: AtomicU64::new(0),
+            uring_deferred_pending: core::sync::atomic::AtomicBool::new(false),
             wait_q: net::WaitQueue::new(HeapClass::SocketObject),
             inner: Mutex::new(EpollInner::new()),
             _arc_charge: charge,
@@ -1818,16 +1833,59 @@ pub fn notify_epoll_instance(epoll_id: u64, exclusive: bool) -> bool {
 /// Returns `None` when `EPOLL_TABLE` is write-locked so callers can re-arm
 /// their deferred wake flag instead of silently dropping the wakeup.
 pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> Option<bool> {
+    try_notify_epoll_instance_dedup(epoll_id, exclusive, 0, false).map(|(woke, _)| woke)
+}
+
+/// Non-blocking IRQ-safe epoll notification with optional monotonic
+/// per-notification deduplication (`notif_id != 0`) and `io_uring` derived-wake
+/// pending latch.
+///
+/// Returns `None` on `EPOLL_TABLE` contention. Otherwise returns
+/// `Some((woke_waiter, first_delivery))` where `first_delivery` is `true` iff
+/// `notif_id == 0` or `notif_id` is strictly newer than the last deduplicated
+/// notification delivered to this instance.
+pub(crate) fn try_notify_epoll_instance_dedup(
+    epoll_id: u64,
+    exclusive: bool,
+    notif_id: u64,
+    mark_uring_pending: bool,
+) -> Option<(bool, bool)> {
     let table = EPOLL_TABLE.try_read()?;
     let Some(ep) = table
         .instances
         .get(&epoll_id)
         .map(|entry| Arc::clone(&entry.inst))
     else {
-        return Some(false);
+        return Some((false, false));
     };
     drop(table);
-    Some(notify_epoll_instance_ref(&ep, exclusive))
+    let first_delivery =
+        notif_id == 0 || ep.last_dedup_notif_id.fetch_max(notif_id, Ordering::AcqRel) < notif_id;
+    if mark_uring_pending && first_delivery {
+        ep.uring_deferred_pending.store(true, Ordering::Release);
+    }
+    let woke = if first_delivery {
+        notify_epoll_instance_ref(&ep, exclusive)
+    } else {
+        false
+    };
+    Some((woke, first_delivery))
+}
+
+/// Atomically consume the pending deferred `io_uring` derived-wake latch on
+/// `epoll_id`, returning `true` iff this epoll has an unconsumed deferred
+/// readiness notification (prevents unrelated continuously readable epoll
+/// instances from receiving spurious multishot `io_uring` completions on
+/// deferred-queue overflow).
+pub(crate) fn take_epoll_uring_deferred_pending(epoll_id: u64) -> bool {
+    let table = EPOLL_TABLE.read();
+    let Some(entry) = table.instances.get(&epoll_id) else {
+        return false;
+    };
+    entry
+        .inst
+        .uring_deferred_pending
+        .swap(false, Ordering::AcqRel)
 }
 
 /// Mark `epoll_id` as reachable at overflow level parity `parity` for `gen`.
