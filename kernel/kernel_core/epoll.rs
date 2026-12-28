@@ -3079,6 +3079,8 @@ pub(crate) static DEDUP_ADD_SUBTREE_VISITS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 pub(crate) static DEDUP_ADD_SUBTREE_EDGE_LOOKUPS: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
+pub(crate) static DEDUP_ADD_SUBTREE_WATCH_SCANS: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
 pub(crate) static TEST_EPOLL_CTL_ADD_AFTER_INSERT_HOOK: Mutex<Option<fn(u64)>> = Mutex::new(None);
 
 /// Bounded, non-recursive, strictly zero-allocation level-by-level DAG
@@ -3382,9 +3384,14 @@ fn dec_dedup_for_removed_watch_locked(ep: &Arc<EpollInstance>, wait_key: WaitKey
 /// reachable epoll DAG (caller holds `EPOLL_GRAPH_LOCK`; locks at most one
 /// `inner` at a time and never acquires `EPOLL_TABLE` while holding `inner`).
 ///
-/// Exact complexity: `O(V_sub + E_sub * log V + W_perf * log S)` — every
-/// reachable epoll node in `child_ep`'s subtree is visited AT MOST ONCE
-/// regardless of path multiplicity or the number of live perf sources `S`.
+/// Exact complexity:
+/// `O(S log S + V_sub + W_sub + W_perf * log S + E_sub * log V + (E_sub / 32) * log W_max)`
+/// where `S` is `child_sources.len()`, `V_sub` / `E_sub` are unique reachable
+/// epoll vertices and nested edges, `W_sub` is total watches across `V_sub`,
+/// `W_perf` is perf watches across `V_sub`, and `W_max` is max watches on one
+/// epoll instance. Every reachable epoll node is visited AT MOST ONCE and each
+/// watch entry is examined AT MOST ONCE via `partition_point` over the
+/// strictly ascending `watch_id` slice (zero quadratic prefix rescanning).
 fn resolve_subtree_perf_terminal_notifs(
     child_ep: &Arc<EpollInstance>,
     child_sources: &mut [((u8, u64), u32, u64)],
@@ -3432,10 +3439,15 @@ fn resolve_subtree_perf_terminal_notifs(
                     break;
                 }
                 let slice = inner.watches.as_slice();
-                for (idx, w) in slice.iter().enumerate() {
-                    if w.watch_id <= last_watch_id {
-                        continue;
-                    }
+                let start = if last_watch_id == 0 {
+                    0
+                } else {
+                    slice.partition_point(|w| w.watch_id <= last_watch_id)
+                };
+                for (rel_idx, w) in slice[start..].iter().enumerate() {
+                    #[cfg(test)]
+                    // lint-fetch-add: allow (test-only total watch scan counter)
+                    DEDUP_ADD_SUBTREE_WATCH_SCANS.fetch_add(1, Ordering::Relaxed);
                     last_watch_id = w.watch_id;
                     if let WaitKey::PerfEvent(event_id) = w.wait_key {
                         if let Ok(pos) =
@@ -3463,7 +3475,7 @@ fn resolve_subtree_perf_terminal_notifs(
                         child_ids[child_cnt] = cid;
                         child_cnt += 1;
                         if child_cnt == child_ids.len() {
-                            more = idx + 1 < slice.len();
+                            more = start + rel_idx + 1 < slice.len();
                             break;
                         }
                     }

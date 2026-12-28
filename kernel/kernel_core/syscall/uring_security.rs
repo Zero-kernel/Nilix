@@ -1639,6 +1639,17 @@ struct PendingMultishotCqe {
     accept_cap_id: Option<cap::CapId>,
 }
 
+/// Retained 1-slot CQE for a completed poll (`IORING_OP_POLL_ADD`) whose CQ
+/// publication hit a concurrently exhausted CQ + software overflow FIFO
+/// (`IORING_FEAT_NODROP`), preserving the exact observed `revents` even if
+/// another consumer drains the underlying descriptor before CQ space frees up.
+#[derive(Debug, Clone, Copy)]
+struct PendingPollCqe {
+    res: i32,
+    flags: u32,
+    terminal: bool,
+}
+
 enum AsyncReqKind {
     Poll {
         fd: i32,
@@ -1646,9 +1657,22 @@ enum AsyncReqKind {
         watch_mask: i16,
         multishot: bool,
         /// Per-poll notification flag set only when this poll's own `wait_key`
-        /// notifies, preventing unrelated descriptors from triggering spurious
-        /// `IORING_CQE_F_MORE` shots.
+        /// notifies (or post-arm re-probe observes readiness), preventing
+        /// unrelated descriptors or premature `GETEVENTS` scans from triggering
+        /// spurious `IORING_CQE_F_MORE` shots.
         notify_pending: bool,
+        /// Retained CQE when CQ + software overflow were both full at delivery
+        /// time (`IORING_FEAT_NODROP`). Flushed before any new probe.
+        pending_cqe: Option<PendingPollCqe>,
+        /// Set when `POLL_REMOVE` / `ASYNC_CANCEL` targets this poll while
+        /// `pending_cqe.is_some()` so cancellation completes cleanly after the
+        /// already-captured CQE flushes.
+        cancel_pending: bool,
+        /// Last committed exact-monotonic readiness generation (for perf
+        /// events) on multishot polls so an eager probe and a delayed deferred
+        /// wake for the exact same sample generation never emit duplicate
+        /// `IORING_CQE_F_MORE` CQEs.
+        last_delivered_gen: Option<u64>,
         kind: Arc<super::poll::FdKind>,
         /// Pins the open file description for the duration of the armed poll.
         file: Option<FileDescriptor>,
@@ -2457,13 +2481,18 @@ fn io_uring_on_wait_key_notify_filtered(
 /// Process-context recovery for `PERF_RETIRE_URING_WAKE_OVERFLOW` on `io_uring`:
 /// runs strictly in sleepable process/workqueue context (never inside softirq)
 /// using non-blocking Dekker-paired atomic ownership (`ACTIVE` + `AGAIN`) so
-/// ZERO spinlocks are held across `Weak<IoUringState>::upgrade()`, final
-/// `Arc<IoUringState>` drop (`kthread_stop()` / `cancel_work_sync()`),
-/// `queue_work()`, or `check_async_polls()`, while still strictly serializing
-/// two-pass recovery and never losing a concurrent wakeup.
+/// ZERO outer recovery spinlock is held across final `Arc<IoUringState>` drop
+/// (`kthread_stop()` / `cancel_work_sync()`), `queue_work()`, or
+/// `check_async_polls()`, while still strictly serializing three-phase recovery
+/// and never losing a concurrent wakeup. (`IO_URING_RINGS.lock()` is taken
+/// briefly per ring strictly for the `Weak::upgrade()` lookup and released
+/// before inspecting `state.async_reqs`, dropping `state`, queueing work, or
+/// calling `check_async_polls()`.)
 static PERF_RETIRE_URING_OVERFLOW_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PERF_RETIRE_URING_OVERFLOW_AGAIN: AtomicBool = AtomicBool::new(false);
 
+#[cfg(test)]
+static PERF_RETIRE_URING_OVERFLOW_PASSES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static TEST_RETIRE_URING_OVERFLOW_MID_DISCOVERY_HOOK: spin::Mutex<Option<fn(u64, u64)>> =
     spin::Mutex::new(None);
@@ -2475,15 +2504,15 @@ static TEST_RETIRE_URING_OVERFLOW_MID_DISCOVERY_HOOK: spin::Mutex<Option<fn(u64,
 /// while leaving live unmapped (`POLLHUP`), live mapped, normally delivered
 /// retired descriptors, and post-overflow newly armed polls untouched.
 ///
-/// Serialized two-pass per-event recovery (lock-free sleepable ownership):
-/// - Pass 1 discovers a stable `(claimed_probe, claimed_cutoff)` across all
+/// Serialized three-phase per-event recovery (lock-free sleepable ownership):
+/// - Phase 1 discovers a stable `(claimed_probe, claimed_cutoff)` across all
 ///   subscribed rings for `key`.
-/// - Pass 2 ALWAYS restarts from ring 0 and notifies EVERY subscribed ring
+/// - Phase 2 ALWAYS restarts from ring 0 and notifies EVERY subscribed ring
 ///   matching `req.poll_arm_gen < claimed_cutoff`, so an event that publishes
-///   its overflow cutoff midway through Pass 1 (after R1, before R2) still
+///   its overflow cutoff midway through Phase 1 (after R1, before R2) still
 ///   delivers to R1 AND R2.
-/// - Pass 3 conditionally clears `retire_uring_overflow_cutoff` via
-///   `compare_exchange(claimed_cutoff, 0)` only after Pass 2 finishes all rings.
+/// - Phase 3 conditionally clears `retire_uring_overflow_cutoff` via
+///   `compare_exchange(claimed_cutoff, 0)` only after Phase 2 finishes all rings.
 fn notify_retired_io_uring_perf_events_process_ctx() {
     if !crate::wait_key::has_active_io_uring_polls() {
         return;
@@ -2512,6 +2541,9 @@ fn notify_retired_io_uring_perf_events_process_ctx() {
 
     'rerun: loop {
         PERF_RETIRE_URING_OVERFLOW_AGAIN.store(false, Ordering::SeqCst);
+        #[cfg(test)]
+        // lint-fetch-add: allow (test-only recovery pass counter)
+        PERF_RETIRE_URING_OVERFLOW_PASSES.fetch_add(1, Ordering::AcqRel);
         let mut next_id = 0u64;
         loop {
             let mut batch = [0u64; 16];
@@ -4885,13 +4917,107 @@ fn finalize_removed_async_req_inner(
     posted_seq
 }
 
+/// Flush any retained 1-slot `pending_cqe` on `AsyncReqKind::Poll` entries
+/// (whose completion hit a concurrently full CQ + software overflow FIFO)
+/// before issuing any new readiness probe, so previously observed readiness is
+/// never lost even if another consumer drains the underlying descriptor while
+/// CQ capacity was exhausted (`IORING_FEAT_NODROP`).
+fn flush_pending_poll_cqes(state: &IoUringState) -> usize {
+    let mut flushed = 0usize;
+    loop {
+        let mut to_finalize_posted: Option<(AsyncReqEntry, i32)> = None;
+        let mut to_finalize_canceled: Option<AsyncReqEntry> = None;
+        let mut flushed_active = 0usize;
+        {
+            let mut reqs = state.async_reqs.lock();
+            let mut idx = 0usize;
+            while idx < reqs.len() {
+                let mut action: Option<u8> = None;
+                let mut res_out = 0i32;
+                let user_data = reqs.as_slice()[idx].user_data;
+                if let AsyncReqKind::Poll {
+                    ref mut pending_cqe,
+                    cancel_pending,
+                    ref mut notify_pending,
+                    ..
+                } = reqs.as_mut_slice()[idx].kind
+                {
+                    if let Some(pending) = *pending_cqe {
+                        let eff_flags = if cancel_pending {
+                            pending.flags & !IORING_CQE_F_MORE
+                        } else {
+                            pending.flags
+                        };
+                        let terminal = pending.terminal || (eff_flags & IORING_CQE_F_MORE) == 0;
+                        if terminal
+                            && (to_finalize_posted.is_some() || to_finalize_canceled.is_some())
+                        {
+                            break;
+                        }
+                        if write_cqe_slot_inner(state, user_data, pending.res, eff_flags, false)
+                            .is_some()
+                        {
+                            *pending_cqe = None;
+                            res_out = pending.res;
+                            action = Some(if terminal { 2 } else { 1 });
+                        } else {
+                            *notify_pending = true;
+                        }
+                    } else if cancel_pending {
+                        if to_finalize_posted.is_some() || to_finalize_canceled.is_some() {
+                            break;
+                        }
+                        action = Some(3);
+                    }
+                }
+                match action {
+                    Some(1) => {
+                        flushed_active += 1;
+                    }
+                    Some(2) => {
+                        if let Some(entry) = reqs.remove(idx) {
+                            to_finalize_posted = Some((entry, res_out));
+                            break;
+                        }
+                    }
+                    Some(3) => {
+                        if let Some(entry) = reqs.remove(idx) {
+                            to_finalize_canceled = Some(entry);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+                idx += 1;
+            }
+        }
+        if flushed_active > 0 {
+            notify_cqe_published(state, true);
+            complete_count_reached_timeouts(state);
+            flushed += flushed_active;
+        }
+        if let Some((entry, res)) = to_finalize_posted {
+            finalize_removed_async_req_already_posted(state, entry, res);
+            flushed += 1;
+            continue;
+        }
+        if let Some(entry) = to_finalize_canceled {
+            finalize_removed_async_req(state, entry, IORING_ERR_ECANCELED, 0);
+            flushed += 1;
+            continue;
+        }
+        break;
+    }
+    flushed
+}
+
 /// Probe all armed `IORING_OP_POLL_ADD` requests on `state` strictly outside
 /// `state.async_reqs` lock in bounded batches, completing ready oneshot polls
 /// and emitting `IORING_CQE_F_MORE` CQEs for ready multishot polls only on
 /// per-key readiness notifications.
 fn check_async_polls(state: &IoUringState) -> usize {
     resume_ready_iowq_jobs(state);
-    let mut completed = 0usize;
+    let mut completed = flush_pending_poll_cqes(state);
     let mut cursor_req_id: u64 = 0;
     loop {
         let mut snap: [(
@@ -4918,8 +5044,10 @@ fn check_async_polls(state: &IoUringState) -> usize {
                     AsyncReqKind::Poll {
                         multishot,
                         notify_pending,
+                        pending_cqe,
+                        cancel_pending,
                         ..
-                    } => !multishot || notify_pending,
+                    } => pending_cqe.is_none() && !cancel_pending && (!multishot || notify_pending),
                     _ => false,
                 };
                 if !eligible {
@@ -4987,30 +5115,90 @@ fn check_async_polls(state: &IoUringState) -> usize {
                 continue;
             };
             let submitter_pid_gen = item.4;
-            let revents = match super::poll::try_poll_probe_for_caller(&kind, submitter_pid_gen) {
-                Ok(bits) => bits & watch_mask,
-                Err(_) => {
-                    // Snapshot allocation failed under memory pressure (e.g.
-                    // `Epoll` `ENOMEM`): restore `notify_pending` and enqueue
-                    // a bounded deferred retry so the readiness edge is never
-                    // silently consumed.
-                    drop(kind);
+            let (revents, obs_perf_gen) = if multishot {
+                if let super::poll::FdKind::Dyn {
+                    ref probe,
+                    write_end: false,
+                    ..
+                } = *kind
+                {
+                    if let Some((status, obs_gen, _)) =
+                        probe.poll_status_read_with_epoch_and_notif()
                     {
-                        let mut reqs = state.async_reqs.lock();
-                        if let Some(entry) =
-                            reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
-                        {
-                            if let AsyncReqKind::Poll {
-                                ref mut notify_pending,
-                                ..
-                            } = entry.kind
-                            {
-                                *notify_pending = true;
+                        (
+                            crate::poll::status_to_bits(&status) & watch_mask,
+                            Some(obs_gen),
+                        )
+                    } else {
+                        match super::poll::try_poll_probe_for_caller(&kind, submitter_pid_gen) {
+                            Ok(bits) => (bits & watch_mask, None),
+                            Err(_) => {
+                                drop(kind);
+                                {
+                                    let mut reqs = state.async_reqs.lock();
+                                    if let Some(entry) =
+                                        reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
+                                    {
+                                        if let AsyncReqKind::Poll {
+                                            ref mut notify_pending,
+                                            ..
+                                        } = entry.kind
+                                        {
+                                            *notify_pending = true;
+                                        }
+                                    }
+                                }
+                                enqueue_deferred_uring_enomem_retry(state.id);
+                                continue;
                             }
                         }
                     }
-                    enqueue_deferred_uring_enomem_retry(state.id);
-                    continue;
+                } else {
+                    match super::poll::try_poll_probe_for_caller(&kind, submitter_pid_gen) {
+                        Ok(bits) => (bits & watch_mask, None),
+                        Err(_) => {
+                            drop(kind);
+                            {
+                                let mut reqs = state.async_reqs.lock();
+                                if let Some(entry) =
+                                    reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
+                                {
+                                    if let AsyncReqKind::Poll {
+                                        ref mut notify_pending,
+                                        ..
+                                    } = entry.kind
+                                    {
+                                        *notify_pending = true;
+                                    }
+                                }
+                            }
+                            enqueue_deferred_uring_enomem_retry(state.id);
+                            continue;
+                        }
+                    }
+                }
+            } else {
+                match super::poll::try_poll_probe_for_caller(&kind, submitter_pid_gen) {
+                    Ok(bits) => (bits & watch_mask, None),
+                    Err(_) => {
+                        drop(kind);
+                        {
+                            let mut reqs = state.async_reqs.lock();
+                            if let Some(entry) =
+                                reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
+                            {
+                                if let AsyncReqKind::Poll {
+                                    ref mut notify_pending,
+                                    ..
+                                } = entry.kind
+                                {
+                                    *notify_pending = true;
+                                }
+                            }
+                        }
+                        enqueue_deferred_uring_enomem_retry(state.id);
+                        continue;
+                    }
                 }
             };
             drop(kind);
@@ -5026,29 +5214,46 @@ fn check_async_polls(state: &IoUringState) -> usize {
                     // Publish the terminal CQE BEFORE removing the request so
                     // CQ + overflow exhaustion can never drop a terminal
                     // `POLLHUP`/`POLLERR`/`POLLNVAL` completion (IORING_FEAT_NODROP).
+                    // If publication fails, retain the exact `PendingPollCqe`
+                    // so a transient condition (e.g., unmapped perf POLLHUP
+                    // before mmap) is never lost on retry.
                     let removed = {
                         let mut reqs = state.async_reqs.lock();
                         if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) {
-                            let user_data = reqs.as_slice()[pos].user_data;
-                            if write_cqe_slot_inner(
-                                state,
-                                user_data,
-                                (revents as u16) as i32,
-                                0,
-                                false,
-                            )
-                            .is_some()
-                            {
-                                reqs.remove(pos)
-                            } else {
-                                if let AsyncReqKind::Poll {
-                                    ref mut notify_pending,
+                            let already_pending = matches!(
+                                reqs.as_slice()[pos].kind,
+                                AsyncReqKind::Poll {
+                                    pending_cqe: Some(_),
                                     ..
-                                } = reqs.as_mut_slice()[pos].kind
-                                {
-                                    *notify_pending = true;
                                 }
+                            );
+                            if already_pending {
                                 None
+                            } else {
+                                let user_data = reqs.as_slice()[pos].user_data;
+                                let res = (revents as u16) as i32;
+                                if write_cqe_slot_inner(state, user_data, res, 0, false).is_some() {
+                                    reqs.remove(pos)
+                                } else {
+                                    if let AsyncReqKind::Poll {
+                                        ref mut notify_pending,
+                                        ref mut pending_cqe,
+                                        ref mut last_delivered_gen,
+                                        ..
+                                    } = reqs.as_mut_slice()[pos].kind
+                                    {
+                                        *notify_pending = true;
+                                        *pending_cqe = Some(PendingPollCqe {
+                                            res,
+                                            flags: 0,
+                                            terminal: true,
+                                        });
+                                        if obs_perf_gen.is_some() {
+                                            *last_delivered_gen = obs_perf_gen;
+                                        }
+                                    }
+                                    None
+                                }
                             }
                         } else {
                             None
@@ -5066,30 +5271,55 @@ fn check_async_polls(state: &IoUringState) -> usize {
                     // Serialize the non-terminal `IORING_CQE_F_MORE` CQE write
                     // under `state.async_reqs` so a concurrent `POLL_REMOVE`
                     // cannot remove the entry and write its terminal CQE before
-                    // this `MORE` CQE lands in the CQ ring.
+                    // this `MORE` CQE lands in the CQ ring, and suppress
+                    // duplicate delivery of the exact same perf readiness
+                    // generation across eager rechecks and delayed deferred wakes.
                     let posted = {
                         let mut reqs = state.async_reqs.lock();
                         if let Some(entry) =
                             reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
                         {
-                            let ok = write_cqe_slot_inner(
-                                state,
-                                entry.user_data,
-                                (revents as u16) as i32,
-                                IORING_CQE_F_MORE,
-                                false,
-                            )
-                            .is_some();
-                            if !ok {
-                                if let AsyncReqKind::Poll {
-                                    ref mut notify_pending,
-                                    ..
-                                } = entry.kind
+                            let user_data = entry.user_data;
+                            if let AsyncReqKind::Poll {
+                                ref mut notify_pending,
+                                ref mut pending_cqe,
+                                cancel_pending,
+                                ref mut last_delivered_gen,
+                                ..
+                            } = entry.kind
+                            {
+                                if pending_cqe.is_some()
+                                    || cancel_pending
+                                    || (obs_perf_gen.is_some()
+                                        && *last_delivered_gen == obs_perf_gen)
                                 {
-                                    *notify_pending = true;
+                                    false
+                                } else {
+                                    let res = (revents as u16) as i32;
+                                    let ok = write_cqe_slot_inner(
+                                        state,
+                                        user_data,
+                                        res,
+                                        IORING_CQE_F_MORE,
+                                        false,
+                                    )
+                                    .is_some();
+                                    if obs_perf_gen.is_some() {
+                                        *last_delivered_gen = obs_perf_gen;
+                                    }
+                                    if !ok {
+                                        *notify_pending = true;
+                                        *pending_cqe = Some(PendingPollCqe {
+                                            res,
+                                            flags: IORING_CQE_F_MORE,
+                                            terminal: false,
+                                        });
+                                    }
+                                    ok
                                 }
+                            } else {
+                                false
                             }
-                            ok
                         } else {
                             false
                         }
@@ -5102,17 +5332,42 @@ fn check_async_polls(state: &IoUringState) -> usize {
                 }
             } else {
                 // Publish the oneshot CQE BEFORE removing the request so CQ +
-                // overflow exhaustion never drops a terminal `POLLHUP` completion.
+                // overflow exhaustion never drops a completion, retaining the
+                // exact `PendingPollCqe` if CQ + overflow are full so another
+                // consumer draining the fd cannot lose the observed readiness.
                 let removed = {
                     let mut reqs = state.async_reqs.lock();
                     if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) {
-                        let user_data = reqs.as_slice()[pos].user_data;
-                        if write_cqe_slot_inner(state, user_data, (revents as u16) as i32, 0, false)
-                            .is_some()
-                        {
-                            reqs.remove(pos)
-                        } else {
+                        let already_pending = matches!(
+                            reqs.as_slice()[pos].kind,
+                            AsyncReqKind::Poll {
+                                pending_cqe: Some(_),
+                                ..
+                            }
+                        );
+                        if already_pending {
                             None
+                        } else {
+                            let user_data = reqs.as_slice()[pos].user_data;
+                            let res = (revents as u16) as i32;
+                            if write_cqe_slot_inner(state, user_data, res, 0, false).is_some() {
+                                reqs.remove(pos)
+                            } else {
+                                if let AsyncReqKind::Poll {
+                                    ref mut notify_pending,
+                                    ref mut pending_cqe,
+                                    ..
+                                } = reqs.as_mut_slice()[pos].kind
+                                {
+                                    *notify_pending = true;
+                                    *pending_cqe = Some(PendingPollCqe {
+                                        res,
+                                        flags: 0,
+                                        terminal: true,
+                                    });
+                                }
+                                None
+                            }
                         }
                     } else {
                         None
@@ -5382,15 +5637,44 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
         let mut idle_canceled: Option<AsyncReqEntry> = None;
         {
             let mut reqs = state.async_reqs.lock();
-            let mut idx = 0usize;
-            while idx < reqs.len() {
-                if reqs.as_slice()[idx].req_id <= cursor_req_id {
-                    idx += 1;
+            // Pass 1: Select the SMALLEST eligible `req_id > cursor_req_id`
+            // independent of vector insertion order (concurrent submitters can
+            // push `MultishotAccept`/`MultishotRecv` entries out of order).
+            let mut best: Option<(u64, usize)> = None;
+            for (idx, req) in reqs.as_slice().iter().enumerate() {
+                if req.req_id <= cursor_req_id {
                     continue;
                 }
+                let eligible = match req.kind {
+                    AsyncReqKind::MultishotAccept {
+                        shot_in_progress,
+                        pending_cqe,
+                        cancel_pending,
+                        notify_pending,
+                        ref file,
+                        ..
+                    }
+                    | AsyncReqKind::MultishotRecv {
+                        shot_in_progress,
+                        pending_cqe,
+                        cancel_pending,
+                        notify_pending,
+                        ref file,
+                        ..
+                    } => {
+                        !shot_in_progress
+                            && pending_cqe.is_none()
+                            && (cancel_pending || (notify_pending && file.is_some()))
+                    }
+                    _ => false,
+                };
+                if eligible && best.is_none_or(|(best_id, _)| req.req_id < best_id) {
+                    best = Some((req.req_id, idx));
+                }
+            }
+            // Pass 2: Claim or cancel ONLY that smallest eligible `req_id`.
+            if let Some((req_id, idx)) = best {
                 let mut remove_for_cancel = false;
-                let mut snapped = false;
-                let req_id = reqs.as_slice()[idx].req_id;
                 match reqs.as_mut_slice()[idx].kind {
                     AsyncReqKind::MultishotAccept {
                         fd,
@@ -5398,21 +5682,13 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                         ref mut notify_pending,
                         ref mut shot_in_progress,
                         cancel_pending,
-                        pending_cqe,
                         ref cap_entry,
                         ref file,
                         ref owner,
                         ..
                     } => {
-                        if *shot_in_progress || pending_cqe.is_some() {
-                            idx += 1;
-                            continue;
-                        }
                         if cancel_pending {
                             remove_for_cancel = true;
-                        } else if !*notify_pending {
-                            idx += 1;
-                            continue;
                         } else if let Some(ref f) = file {
                             *shot_in_progress = true;
                             *notify_pending = false;
@@ -5426,7 +5702,6 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                                 }),
                                 owner: owner.clone(),
                             });
-                            snapped = true;
                         }
                     }
                     AsyncReqKind::MultishotRecv {
@@ -5437,21 +5712,13 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                         ref mut notify_pending,
                         ref mut shot_in_progress,
                         cancel_pending,
-                        pending_cqe,
                         ref cap_entry,
                         ref file,
                         ref owner,
                         ..
                     } => {
-                        if *shot_in_progress || pending_cqe.is_some() {
-                            idx += 1;
-                            continue;
-                        }
                         if cancel_pending {
                             remove_for_cancel = true;
-                        } else if !*notify_pending {
-                            idx += 1;
-                            continue;
                         } else if let Some(ref f) = file {
                             *shot_in_progress = true;
                             *notify_pending = false;
@@ -5467,7 +5734,6 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                                 }),
                                 owner: owner.clone(),
                             });
-                            snapped = true;
                         }
                     }
                     _ => {}
@@ -5475,13 +5741,8 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                 if remove_for_cancel {
                     if let Some(entry) = reqs.remove(idx) {
                         idle_canceled = Some(entry);
-                        break;
                     }
                 }
-                if snapped {
-                    break;
-                }
-                idx += 1;
             }
         }
         if let Some(entry) = idle_canceled {
@@ -6278,6 +6539,16 @@ fn cancel_async_reqs(state: &IoUringState, sqe: &IoUringSqe) -> SyscallResult {
                         *notify_pending = true;
                         true
                     }
+                    AsyncReqKind::Poll {
+                        pending_cqe,
+                        ref mut cancel_pending,
+                        ref mut notify_pending,
+                        ..
+                    } if pending_cqe.is_some() => {
+                        *cancel_pending = true;
+                        *notify_pending = true;
+                        true
+                    }
                     _ => false,
                 };
                 if busy_multishot
@@ -6765,11 +7036,19 @@ fn uring_poll_reaches(
 
 /// Outcome of attempting to arm `IORING_OP_POLL_ADD`.
 enum PollAddOutcome {
-    /// Already ready synchronously (oneshot, non-`IOSQE_ASYNC`): immediate CQE.
-    Immediate(i32, u32),
-    /// Armed asynchronously in `state.async_reqs` with assigned `req_id`.
+    /// Already ready synchronously (oneshot, non-`IOSQE_ASYNC`) and its CQE
+    /// was ALREADY durably written into CQ / software overflow via
+    /// `write_cqe_slot_inner` (`IORING_FEAT_NODROP` transactional publish).
+    ImmediatePosted(i32, u32),
+    /// Armed asynchronously in `state.async_reqs` with assigned `req_id`
+    /// (either awaiting readiness or holding a retained `PendingPollCqe` when
+    /// both CQ and software overflow were exhausted).
     Armed(u64),
 }
+
+#[cfg(test)]
+static TEST_POLL_ADD_BEFORE_POST_ARM_REPROBE_HOOK: spin::Mutex<Option<fn(u64)>> =
+    spin::Mutex::new(None);
 
 fn arm_async_poll_add(
     state: &IoUringState,
@@ -6827,10 +7106,16 @@ fn arm_async_poll_add(
     //   FIRST, release ALL graph locks (dropping any upgraded ring pins outside
     //   locks), and ONLY THEN probe readiness outside locks so:
     //   1. `EINVAL`/`ELOOP` cycle rejections still precede probing,
-    //   2. Ready targets complete `Immediate` WITHOUT requiring `async_reqs`
-    //      capacity (`IORING_MAX_ASYNC_REQS`), and
+    //   2. Ready targets complete `ImmediatePosted` WITHOUT requiring
+    //      `async_reqs` capacity (`IORING_MAX_ASYNC_REQS`) when CQ/overflow
+    //      has capacity,
     //   3. Target probes (e.g., `poll_evdev_client`) NEVER run under
-    //      `EPOLL_GRAPH_LOCK`.
+    //      `EPOLL_GRAPH_LOCK`, and
+    //   4. If BOTH CQ and software overflow are full (`write_cqe_slot_inner`
+    //      returns `None`), we fall through and arm a durable `PendingPollCqe`
+    //      (preserving `deferred_chain` order and observed `revents`) so
+    //      `IORING_FEAT_NODROP` NEVER drops a completion.
+    let mut initial_pending_cqe: Option<PendingPollCqe> = None;
     if !multishot && !force_async {
         if needs_graph_check {
             let mut pre_pins = MixedGraphRingPins::new();
@@ -6866,8 +7151,19 @@ fn arm_async_poll_add(
         }
         let revents = super::poll::try_poll_probe_for_caller(&kind, submitter_pid_gen)? & watch;
         if revents != 0 {
-            drop(file);
-            return Ok(PollAddOutcome::Immediate((revents as u16) as i32, 0));
+            let res = (revents as u16) as i32;
+            if write_cqe_slot_inner(state, sqe.user_data, res, 0, false).is_some() {
+                drop(file);
+                return Ok(PollAddOutcome::ImmediatePosted(res, 0));
+            }
+            // CQ + overflow exhausted: retain exact `res` in a durable armed
+            // `PendingPollCqe` (with `deferred_chain` attached) so the CQE and
+            // linked chain commit in order as soon as CQ capacity opens.
+            initial_pending_cqe = Some(PendingPollCqe {
+                res,
+                flags: 0,
+                terminal: true,
+            });
         }
     }
 
@@ -6879,10 +7175,25 @@ fn arm_async_poll_add(
     // startup never executes under a spinlock.
     let _ = io_uring_ctrl_wq();
 
+    // If `initial_pending_cqe.is_some()`, the poll already completed before
+    // arming and only needs a durable `AsyncReqEntry` to flush its CQE when CQ
+    // space frees up (no file pin, no wait-key subscription, no graph edge).
+    let effective_wait_key = if initial_pending_cqe.is_some() {
+        None
+    } else {
+        wait_key
+    };
+    let effective_graph_check = needs_graph_check && initial_pending_cqe.is_none();
+
     // Keep `file` and graph-traversal ring pins in outer slots so any early
-    // error, immediate completion, or upgraded `Arc<IoUringState>` drops
-    // strictly OUTSIDE `EPOLL_GRAPH_LOCK` / `IO_URING_RING_POLL_LOCK`.
-    let mut file_slot = Some(file);
+    // error or upgraded `Arc<IoUringState>` drops strictly OUTSIDE
+    // `EPOLL_GRAPH_LOCK` / `IO_URING_RING_POLL_LOCK`.
+    let mut file_slot = if initial_pending_cqe.is_some() {
+        drop(file);
+        None
+    } else {
+        Some(file)
+    };
     let mut ring_pins = MixedGraphRingPins::new();
     let mut rollback_inflight = false;
     let mut rollback_sub = false;
@@ -6893,8 +7204,8 @@ fn arm_async_poll_add(
     // subscriptions cannot race to create an `Arc` cycle or self-sustaining
     // CQE feedback loop.
     let arm_res = {
-        let mut arm_body = || -> Result<PollAddOutcome, SyscallError> {
-            let _ring_poll_guard = if is_ring_target {
+        let mut arm_body = || -> Result<u64, SyscallError> {
+            let _ring_poll_guard = if effective_graph_check && is_ring_target {
                 let g = IO_URING_RING_POLL_LOCK.lock();
                 if let Some(target_ring) = file_slot
                     .as_ref()
@@ -6918,13 +7229,15 @@ fn arm_async_poll_add(
                 // `EPOLL_GRAPH_LOCK`.
                 Some(g)
             } else {
-                if let Some(crate::wait_key::WaitKey::Epoll(ep_id)) = wait_key {
-                    if mixed_graph_reaches(
-                        crate::wait_key::WaitKey::Epoll(ep_id),
-                        crate::wait_key::WaitKey::IoUring(state.id),
-                        &mut ring_pins,
-                    ) {
-                        return Err(SyscallError::ELOOP);
+                if effective_graph_check {
+                    if let Some(crate::wait_key::WaitKey::Epoll(ep_id)) = effective_wait_key {
+                        if mixed_graph_reaches(
+                            crate::wait_key::WaitKey::Epoll(ep_id),
+                            crate::wait_key::WaitKey::IoUring(state.id),
+                            &mut ring_pins,
+                        ) {
+                            return Err(SyscallError::ELOOP);
+                        }
                     }
                 }
                 None
@@ -6938,7 +7251,7 @@ fn arm_async_poll_add(
 
             // Register wait-key subscription BEFORE re-probing (Dekker pairing with `notify_wait_key`).
             crate::wait_key::inc_active_io_uring_polls();
-            let poll_arm_gen = if let Some(wk) = wait_key {
+            let poll_arm_gen = if let Some(wk) = effective_wait_key {
                 let Some(arm_gen) = register_uring_poll_sub(wk, state.id) else {
                     drop(_ring_poll_guard);
                     crate::wait_key::dec_active_io_uring_polls();
@@ -6964,10 +7277,18 @@ fn arm_async_poll_add(
                             fixed,
                             watch_mask: watch,
                             multishot,
-                            notify_pending: true,
+                            // Start multishot polls with `notify_pending = false`
+                            // so an empty ring never lets an unrelated `GETEVENTS`
+                            // scan race ahead of a sample's deferred wake; the
+                            // post-arm re-probe below sets `notify_pending = true`
+                            // iff already ready (or on probe ENOMEM).
+                            notify_pending: initial_pending_cqe.is_some(),
+                            pending_cqe: initial_pending_cqe,
+                            cancel_pending: false,
+                            last_delivered_gen: None,
                             kind: Arc::clone(&kind_arc),
                             file: f,
-                            wait_key,
+                            wait_key: effective_wait_key,
                             submitter_pid_gen,
                         },
                         poll_arm_gen,
@@ -6993,9 +7314,9 @@ fn arm_async_poll_add(
             }
             rollback_inflight = false;
             rollback_sub = false;
-            Ok(PollAddOutcome::Armed(req_id))
+            Ok(req_id)
         };
-        if needs_graph_check {
+        if effective_graph_check {
             crate::epoll::with_epoll_graph_lock(arm_body)
         } else {
             arm_body()
@@ -7004,7 +7325,7 @@ fn arm_async_poll_add(
 
     drop(ring_pins);
     if rollback_sub {
-        if let Some(wk) = wait_key {
+        if let Some(wk) = effective_wait_key {
             unregister_uring_poll_sub(wk, state.id);
         }
     }
@@ -7013,22 +7334,43 @@ fn arm_async_poll_add(
         state.wake_sqpoll();
     }
     drop(file_slot);
-    let outcome = arm_res?;
-    if matches!(outcome, PollAddOutcome::Immediate(..)) {
-        return Ok(outcome);
+    let req_id = arm_res?;
+    if initial_pending_cqe.is_some() {
+        return Ok(PollAddOutcome::Armed(req_id));
+    }
+
+    #[cfg(test)]
+    {
+        let hook = *TEST_POLL_ADD_BEFORE_POST_ARM_REPROBE_HOOK.lock();
+        if let Some(f) = hook {
+            f(req_id);
+        }
     }
 
     // Re-probe fallibly strictly OUTSIDE `EPOLL_GRAPH_LOCK` and
     // `IO_URING_RING_POLL_LOCK` (so any target destructor triggered by a probe
     // never recurses on `EPOLL_GRAPH_LOCK`). NEVER unlink an already-armed
-    // request here to return `PollAddOutcome::Immediate`: route post-arm
-    // completions through `io_uring_poll_recheck_work` / `check_async_polls`
-    // so `write_cqe_slot_inner` ALWAYS commits BEFORE unlinking
-    // (`IORING_FEAT_NODROP` cannot drop CQEs under CQ+overflow exhaustion).
+    // request here to return `ImmediatePosted`: route post-arm completions
+    // through `io_uring_poll_recheck_work` / `check_async_polls` so
+    // `write_cqe_slot_inner` ALWAYS commits (or latches `PendingPollCqe`)
+    // BEFORE unlinking (`IORING_FEAT_NODROP`).
     match super::poll::try_poll_probe_for_caller(&kind_arc, submitter_pid_gen) {
         Ok(bits) => {
             let revents = bits & watch;
             if revents != 0 {
+                if multishot {
+                    let mut reqs = state.async_reqs.lock();
+                    if let Some(entry) = reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
+                    {
+                        if let AsyncReqKind::Poll {
+                            ref mut notify_pending,
+                            ..
+                        } = entry.kind
+                        {
+                            *notify_pending = true;
+                        }
+                    }
+                }
                 if let Some(wq) = io_uring_ctrl_wq() {
                     if state
                         .poll_recheck_queued
@@ -7049,6 +7391,18 @@ fn arm_async_poll_add(
             }
         }
         Err(_) => {
+            if multishot {
+                let mut reqs = state.async_reqs.lock();
+                if let Some(entry) = reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id) {
+                    if let AsyncReqKind::Poll {
+                        ref mut notify_pending,
+                        ..
+                    } = entry.kind
+                    {
+                        *notify_pending = true;
+                    }
+                }
+            }
             enqueue_deferred_uring_enomem_retry(state.id);
         }
     }
@@ -9416,14 +9770,16 @@ fn submit_sqe_batch_inner(
                     idx += 1;
                     continue;
                 }
-                Ok(PollAddOutcome::Immediate(r, cf)) => {
+                Ok(PollAddOutcome::ImmediatePosted(r, _cf)) => {
                     restore_deferred_chain_snapshots(
                         deferred,
                         deferred_tail_start,
                         preimported_iovecs.as_deref_mut(),
                         preimported_meta.as_deref_mut(),
                     );
-                    publish_sqe_cqe(state, sqe, r, cf, from_async_ctx, owner_ctx);
+                    audit_io_uring_sqe_result(sqe.opcode, &sqe_audit_args(sqe), r, owner_ctx);
+                    notify_cqe_published(state, from_async_ctx);
+                    drain_ring_completions(state);
                     if r < 0 && is_link && !is_hardlink {
                         link_broken = true;
                     }
@@ -29484,6 +29840,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN,
                     multishot: false,
                     notify_pending: true,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: Arc::try_new(super::poll::FdKind::EventFd {
                         eventfd_id: 999_999,
                     })
@@ -29566,6 +29925,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN,
                     multishot: false,
                     notify_pending: true,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: Arc::try_new(super::poll::FdKind::EventFd {
                         eventfd_id: 999_998,
                     })
@@ -29625,6 +29987,9 @@ mod uring_wave4_tests {
                         watch_mask: crate::poll::POLLIN,
                         multishot: false,
                         notify_pending: true,
+                        pending_cqe: None,
+                        cancel_pending: false,
+                        last_delivered_gen: None,
                         kind: Arc::try_new(super::poll::FdKind::EventFd {
                             eventfd_id: 999_997,
                         })
@@ -32587,6 +32952,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: kind_arc,
                     file: None,
                     wait_key: Some(key),
@@ -32721,6 +33089,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: live_kind_arc,
                     file: None,
                     wait_key: Some(live_other_key),
@@ -33313,6 +33684,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                     multishot: true,
                     notify_pending: true,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: kind_arc,
                     file: None,
                     wait_key: Some(key),
@@ -33459,6 +33833,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: kind_arc,
                     file: None,
                     wait_key: Some(key),
@@ -34194,6 +34571,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: dummy_kind,
                     file: None,
                     wait_key: Some(ep_key),
@@ -34218,6 +34598,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: unrel_kind,
                     file: None,
                     wait_key: Some(unrel_ep_key),
@@ -34735,6 +35118,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: ep_kind,
                     file: None,
                     wait_key: Some(ep_key),
@@ -34759,6 +35145,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: pidfd_kind,
                     file: None,
                     wait_key: Some(pidfd_key),
@@ -35311,6 +35700,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: ep_kind,
                     file: None,
                     wait_key: Some(crate::wait_key::WaitKey::Epoll(ep.id)),
@@ -35403,6 +35795,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN,
                     multishot: true,
                     notify_pending: true,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: ready_kind,
                     file: None,
                     wait_key: None,
@@ -35510,6 +35905,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: ep_kind,
                     file: None,
                     wait_key: Some(ep_key),
@@ -35705,6 +36103,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                     multishot: true,
                     notify_pending: true,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: ep_kind,
                     file: None,
                     wait_key: Some(crate::wait_key::WaitKey::Epoll(ep.id)),
@@ -35935,6 +36336,9 @@ mod uring_wave4_tests {
                         watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                         multishot: true,
                         notify_pending: false,
+                        pending_cqe: None,
+                        cancel_pending: false,
+                        last_delivered_gen: None,
                         kind,
                         file: None,
                         wait_key: Some(wk),
@@ -36581,6 +36985,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: dummy_kind,
                     file: None,
                     wait_key: Some(key_b),
@@ -36728,6 +37135,9 @@ mod uring_wave4_tests {
                         watch_mask: crate::poll::POLLIN,
                         multishot: true,
                         notify_pending: false,
+                        pending_cqe: None,
+                        cancel_pending: false,
+                        last_delivered_gen: None,
                         kind,
                         file: None,
                         wait_key: Some(wk),
@@ -36881,6 +37291,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                     multishot: false,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind,
                     file: None,
                     wait_key: Some(wk),
@@ -38677,6 +39090,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: Arc::try_new(super::poll::FdKind::EventFd {
                         eventfd_id: 994_001,
                     })
@@ -38808,6 +39224,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: Arc::try_new(super::poll::FdKind::Epoll {
                         epoll_id: p_diam.id,
                     })
@@ -38915,6 +39334,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN,
                     multishot: false,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: src_kind,
                     file: None,
                     wait_key: Some(src_wk),
@@ -38989,6 +39411,9 @@ mod uring_wave4_tests {
                         watch_mask: crate::poll::POLLIN,
                         multishot: true,
                         notify_pending: false,
+                        pending_cqe: None,
+                        cancel_pending: false,
+                        last_delivered_gen: None,
                         kind: Arc::try_new(super::poll::FdKind::EventFd { eventfd_id: req_id })
                             .expect("kind"),
                         file: None,
@@ -39563,6 +39988,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: Arc::try_new(super::poll::FdKind::EventFd { eventfd_id: req_id })
                         .expect("kind"),
                     file: None,
@@ -39646,6 +40074,9 @@ mod uring_wave4_tests {
                                 watch_mask: crate::poll::POLLIN,
                                 multishot: true,
                                 notify_pending: false,
+                                pending_cqe: None,
+                                cancel_pending: false,
+                                last_delivered_gen: None,
                                 kind: Arc::try_new(super::poll::FdKind::EventFd {
                                     eventfd_id: 997_003,
                                 })
@@ -39742,6 +40173,9 @@ mod uring_wave4_tests {
                         watch_mask: crate::poll::POLLIN,
                         multishot: true,
                         notify_pending: false,
+                        pending_cqe: None,
+                        cancel_pending: false,
+                        last_delivered_gen: None,
                         kind: replacement_kind,
                         file: None,
                         wait_key: Some(wk),
@@ -39851,6 +40285,9 @@ mod uring_wave4_tests {
                         watch_mask: crate::poll::POLLIN,
                         multishot: true,
                         notify_pending: false,
+                        pending_cqe: None,
+                        cancel_pending: false,
+                        last_delivered_gen: None,
                         kind: replacement_kind,
                         file: None,
                         wait_key: Some(wk),
@@ -39961,6 +40398,9 @@ mod uring_wave4_tests {
                         watch_mask: crate::poll::POLLIN,
                         multishot: true,
                         notify_pending: false,
+                        pending_cqe: None,
+                        cancel_pending: false,
+                        last_delivered_gen: None,
                         kind: Arc::try_new(super::poll::FdKind::EventFd { eventfd_id: req_id })
                             .expect("kind"),
                         file: None,
@@ -40403,6 +40843,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: Arc::try_new(super::poll::FdKind::Epoll {
                         epoll_id: ep_new.id,
                     })
@@ -40537,6 +40980,9 @@ mod uring_wave4_tests {
                 watch_mask: crate::poll::POLLIN,
                 multishot: true,
                 notify_pending: false,
+                pending_cqe: None,
+                cancel_pending: false,
+                last_delivered_gen: None,
                 kind: Arc::try_new(super::poll::FdKind::EventFd { eventfd_id: req_id })
                     .expect("kind"),
                 file: None,
@@ -40721,6 +41167,9 @@ mod uring_wave4_tests {
                                 watch_mask: crate::poll::POLLIN,
                                 multishot: true,
                                 notify_pending: false,
+                                pending_cqe: None,
+                                cancel_pending: false,
+                                last_delivered_gen: None,
                                 kind: Arc::try_new(super::poll::FdKind::Epoll {
                                     epoll_id: target_ep,
                                 })
@@ -41100,7 +41549,7 @@ mod uring_wave4_tests {
         let outcome = arm_async_poll_add(&ring, &sqe, false, false, None, &mut deferred)
             .expect("arm_async_poll_add must succeed outside EPOLL_GRAPH_LOCK");
         assert!(
-            matches!(outcome, PollAddOutcome::Immediate(bits, 0) if (bits as i16 & crate::poll::POLLIN) != 0),
+            matches!(outcome, PollAddOutcome::ImmediatePosted(bits, 0) if (bits as i16 & crate::poll::POLLIN) != 0),
             "ready non-multishot epoll POLL_ADD must still complete immediately"
         );
         assert_eq!(ring.async_reqs.lock().len(), 0);
@@ -41227,6 +41676,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: Arc::try_new(super::poll::FdKind::Epoll { epoll_id: ep_p.id })
                         .expect("kind"),
                     file: None,
@@ -41517,6 +41969,9 @@ mod uring_wave4_tests {
                 watch_mask: crate::poll::POLLIN,
                 multishot: true,
                 notify_pending: false,
+                pending_cqe: None,
+                cancel_pending: false,
+                last_delivered_gen: None,
                 kind: Arc::try_new(super::poll::FdKind::EventFd { eventfd_id: req_id })
                     .expect("kind"),
                 file: None,
@@ -41816,6 +42271,9 @@ mod uring_wave4_tests {
                         watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                         multishot: true,
                         notify_pending: false,
+                        pending_cqe: None,
+                        cancel_pending: false,
+                        last_delivered_gen: None,
                         kind: Arc::try_new(k).expect("kind"),
                         file: None,
                         wait_key: Some(wk_c),
@@ -42138,6 +42596,9 @@ mod uring_wave4_tests {
                         watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                         multishot: true,
                         notify_pending: false,
+                        pending_cqe: None,
+                        cancel_pending: false,
+                        last_delivered_gen: None,
                         kind: Arc::try_new(k).expect("kind"),
                         file: None,
                         wait_key: Some(wk),
@@ -42152,17 +42613,34 @@ mod uring_wave4_tests {
             crate::wait_key::inc_active_io_uring_polls();
         }
 
-        *R10_SECOND_EV.lock() = Some(Arc::clone(&ev2));
+        *R10_SECOND_EV.lock() = Some(Arc::clone(&ev1));
+        PERF_RETIRE_URING_OVERFLOW_PASSES.store(0, Ordering::Release);
         fn r10_pause_hook(ev_id: u64, rid: u64) {
-            if ev_id == 999_401 && rid == 999_401 && !R10_PAUSED.swap(true, Ordering::AcqRel) {
-                while !R10_RELEASE.load(Ordering::Acquire) {
+            extern crate std;
+            // Pause on the HIGHER event ID (`999_402`) AFTER Pass 1 has
+            // ALREADY scanned and passed `999_401` with cutoff == 0!
+            if ev_id == 999_402 && rid == 999_402 && !R10_PAUSED.swap(true, Ordering::AcqRel) {
+                let worker_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !R10_RELEASE.load(Ordering::Acquire)
+                    && std::time::Instant::now() < worker_deadline
+                {
                     core::hint::spin_loop();
                 }
             }
         }
         *TEST_RETIRE_URING_OVERFLOW_MID_DISCOVERY_HOOK.lock() = Some(r10_pause_hook);
 
+        let concurrent_returned = AtomicBool::new(false);
         std::thread::scope(|s| {
+            // Release-on-drop guard strictly INSIDE the scope BEFORE spawning
+            // `t1` so any panic unwind releases `t1` before scope join.
+            struct ScopeRelease<'a>(&'a AtomicBool);
+            impl Drop for ScopeRelease<'_> {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _scope_release = ScopeRelease(&R10_RELEASE);
             let t1 = s.spawn(|| {
                 notify_retired_io_uring_perf_events_process_ctx();
             });
@@ -42170,28 +42648,33 @@ mod uring_wave4_tests {
             while !R10_PAUSED.load(Ordering::Acquire) {
                 assert!(
                     std::time::Instant::now() < deadline,
-                    "timed out waiting for t1 to enter mid-discovery hook"
+                    "timed out waiting for t1 to enter mid-discovery hook on higher ev_id 999_402"
                 );
                 std::thread::yield_now();
             }
-            // While `t1` owns recovery (with ZERO spinlocks held), publish `ev2`
-            // retirement overflow and invoke a concurrent recovery call from
-            // this thread: it MUST return IMMEDIATELY without spinning/blocking,
-            // latching `AGAIN` so `t1` re-runs and notifies `r2`!
-            if let Some(st2) = R10_SECOND_EV.lock().take() {
-                let c2 = next_perf_notif_id();
-                st2.target_dead.store(true, Ordering::SeqCst);
-                st2.readiness_gen
+            // While `t1` owns recovery (with ZERO outer spinlock held) and is
+            // paused at `999_402`, publish retirement overflow for the LOWER
+            // event `999_401` (already passed in Pass 1!) and invoke a
+            // concurrent recovery call from this thread: it MUST return
+            // immediately BEFORE `R10_RELEASE` is set while latching `AGAIN`
+            // so `t1` MUST execute Pass 2 to discover and notify `r1`!
+            if let Some(st1) = R10_SECOND_EV.lock().take() {
+                let c1 = next_perf_notif_id();
+                st1.target_dead.store(true, Ordering::SeqCst);
+                st1.readiness_gen
                     .fetch_or(PERF_READINESS_DEAD_BIT, Ordering::SeqCst);
-                st2.latest_notif_id.store(c2, Ordering::Release);
-                st2.retire_uring_overflow_cutoff
-                    .fetch_max(c2, Ordering::AcqRel);
+                st1.latest_notif_id.store(c1, Ordering::Release);
+                st1.retire_uring_overflow_cutoff
+                    .fetch_max(c1, Ordering::AcqRel);
             }
-            let t_start = std::time::Instant::now();
             notify_retired_io_uring_perf_events_process_ctx();
+            // Deterministic completion handshake: this store executes strictly
+            // BEFORE `R10_RELEASE`, proving the competing caller did not block
+            // on any spinlock held by paused `t1`.
+            concurrent_returned.store(true, Ordering::Release);
             assert!(
-                t_start.elapsed() < std::time::Duration::from_millis(500),
-                "concurrent recovery caller must return immediately via Dekker AGAIN handoff"
+                !R10_RELEASE.load(Ordering::Acquire),
+                "t1 must still be paused when competing caller returns"
             );
             assert!(
                 PERF_RETIRE_URING_OVERFLOW_AGAIN.load(Ordering::Acquire),
@@ -42202,20 +42685,25 @@ mod uring_wave4_tests {
         });
         *TEST_RETIRE_URING_OVERFLOW_MID_DISCOVERY_HOOK.lock() = None;
 
+        assert!(concurrent_returned.load(Ordering::Acquire));
+        assert!(
+            PERF_RETIRE_URING_OVERFLOW_PASSES.load(Ordering::Acquire) >= 2,
+            "Dekker AGAIN handoff must trigger a second recovery pass"
+        );
         {
-            let AsyncReqKind::Poll { notify_pending, .. } = r2.async_reqs.lock().as_slice()[0].kind
+            let AsyncReqKind::Poll { notify_pending, .. } = r1.async_reqs.lock().as_slice()[0].kind
             else {
                 panic!("expected Poll");
             };
             assert!(
                 notify_pending,
-                "Dekker AGAIN re-run must notify r2 published while t1 owned recovery"
+                "Dekker AGAIN second pass must discover and notify lower ev_id 999_401 (r1)"
             );
         }
         assert_eq!(
-            ev2.retire_uring_overflow_cutoff.load(Ordering::Acquire),
+            ev1.retire_uring_overflow_cutoff.load(Ordering::Acquire),
             0,
-            "ev2 overflow cutoff must be cleared after Dekker re-run"
+            "ev1 overflow cutoff must be cleared after Dekker second pass"
         );
         drop(fi1);
         drop(fi2);
@@ -42293,6 +42781,9 @@ mod uring_wave4_tests {
                         watch_mask: crate::poll::POLLIN,
                         multishot: true,
                         notify_pending: true,
+                        pending_cqe: None,
+                        cancel_pending: false,
+                        last_delivered_gen: None,
                         kind: Arc::clone(&dummy_kind),
                         file: None,
                         wait_key: None,
@@ -42316,6 +42807,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
                     multishot: true,
                     notify_pending: true,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: k_ooo,
                     file: None,
                     wait_key: None,
@@ -42519,6 +43013,71 @@ mod uring_wave4_tests {
             edge_lookups > 0 && edge_lookups <= 24,
             "single-pass visited-dedup BFS must inspect each DAG edge at most once (<= 24), got {edge_lookups}"
         );
+        // Also verify single wide epoll instance with 70 nested child watches
+        // (> 64, crossing 3 batches of 32, using 10 distinct child epolls each
+        // watched via 7 distinct fds) examines each watch AT MOST ONCE via
+        // `partition_point` (zero quadratic prefix rescanning: 70 + 10 + 20 =
+        // 100 watch scans, NOT > 160).
+        let wide_hub = crate::epoll::create_epoll_instance().expect("wide_hub");
+        cleanup.ep_ids.push(wide_hub.id);
+        let mut wide_children = alloc::vec::Vec::new();
+        for c in 0..10u64 {
+            let wc = crate::epoll::create_epoll_instance().expect("wide_child");
+            cleanup.ep_ids.push(wc.id);
+            crate::epoll::epoll_ctl_add(
+                &wc,
+                1,
+                crate::wait_key::WaitKey::Epoll(leaf.id),
+                0,
+                crate::epoll::EpollTarget::Epoll { epoll_id: leaf.id },
+                crate::poll::POLLIN as u32,
+                1,
+            )
+            .expect("wc->leaf");
+            for dup_idx in 0..7u64 {
+                let fd_num = (1 + c * 7 + dup_idx) as i32;
+                crate::epoll::epoll_ctl_add(
+                    &wide_hub,
+                    fd_num,
+                    crate::wait_key::WaitKey::Epoll(wc.id),
+                    0,
+                    crate::epoll::EpollTarget::Epoll { epoll_id: wc.id },
+                    crate::poll::POLLIN as u32,
+                    fd_num as u64,
+                )
+                .expect("wide_hub->wc");
+            }
+            wide_children.push(wc);
+        }
+        let wide_top = crate::epoll::create_epoll_instance().expect("wide_top");
+        cleanup.ep_ids.push(wide_top.id);
+        crate::epoll::DEDUP_ADD_SUBTREE_VISITS.store(0, Ordering::Release);
+        crate::epoll::DEDUP_ADD_SUBTREE_EDGE_LOOKUPS.store(0, Ordering::Release);
+        crate::epoll::DEDUP_ADD_SUBTREE_WATCH_SCANS.store(0, Ordering::Release);
+        crate::epoll::epoll_ctl_add(
+            &wide_top,
+            1,
+            crate::wait_key::WaitKey::Epoll(wide_hub.id),
+            0,
+            crate::epoll::EpollTarget::Epoll {
+                epoll_id: wide_hub.id,
+            },
+            crate::poll::POLLIN as u32,
+            1,
+        )
+        .expect("wide_top->wide_hub");
+        let wide_visits = crate::epoll::DEDUP_ADD_SUBTREE_VISITS.load(Ordering::Acquire);
+        let wide_scans = crate::epoll::DEDUP_ADD_SUBTREE_WATCH_SCANS.load(Ordering::Acquire);
+        assert_eq!(
+            wide_visits, 12,
+            "wide 70-edge subtree must visit exactly 12 unique nodes (hub + 10 children + leaf)"
+        );
+        assert_eq!(
+            wide_scans,
+            70 + 10 + 20,
+            "partition_point cursor must examine each watch entry strictly once (no quadratic prefix rescan)"
+        );
+        drop(wide_children);
         drop(live_owners);
 
         // Part B (A10-m1 / B10-M2 / C-M1): Seqlock-coherent
@@ -42575,11 +43134,16 @@ mod uring_wave4_tests {
             R10_SEQ_STAGE.store(0, Ordering::Release);
             R10_ODD_SEEN.store(false, Ordering::Release);
             fn between_hook() {
+                extern crate std;
                 if R10_SEQ_STAGE
                     .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
-                    while R10_SEQ_STAGE.load(Ordering::Acquire) < 2 {
+                    let worker_deadline =
+                        std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while R10_SEQ_STAGE.load(Ordering::Acquire) < 2
+                        && std::time::Instant::now() < worker_deadline
+                    {
                         core::hint::spin_loop();
                     }
                 }
@@ -42592,6 +43156,16 @@ mod uring_wave4_tests {
 
             let retire_notif_box = AtomicU64::new(0);
             std::thread::scope(|s| {
+                // Release-on-drop guard strictly INSIDE the scope BEFORE
+                // spawning `writer` so any panic unwind unblocks `writer`
+                // before `std::thread::scope` joins scoped threads.
+                struct ScopeStageRelease<'a>(&'a AtomicU64, u64);
+                impl Drop for ScopeStageRelease<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(self.1, Ordering::Release);
+                    }
+                }
+                let _scope_stage = ScopeStageRelease(&R10_SEQ_STAGE, 2);
                 let ev_ref = &ev;
                 let rn_ref = &retire_notif_box;
                 let writer = s.spawn(move || {
@@ -42748,6 +43322,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: Arc::clone(&dummy_evfd),
                     file: None,
                     wait_key: Some(ep_sync_wk),
@@ -42790,6 +43367,9 @@ mod uring_wave4_tests {
                     watch_mask: crate::poll::POLLIN,
                     multishot: true,
                     notify_pending: false,
+                    pending_cqe: None,
+                    cancel_pending: false,
+                    last_delivered_gen: None,
                     kind: Arc::clone(&dummy_evfd),
                     file: None,
                     wait_key: Some(ep_sync_wk),
@@ -42960,15 +43540,17 @@ mod uring_wave4_tests {
         let out_cap = arm_async_poll_add(&r_cap, &sqe_ready, false, false, None, &mut deferred)
             .expect("ready non-multishot epoll POLL_ADD must succeed Immediate even when async_reqs is exhausted");
         assert!(
-            matches!(out_cap, PollAddOutcome::Immediate(bits, 0) if (bits as i16 & crate::poll::POLLIN) != 0),
+            matches!(out_cap, PollAddOutcome::ImmediatePosted(bits, 0) if (bits as i16 & crate::poll::POLLIN) != 0),
             "expected Immediate completion without consuming async_reqs capacity"
         );
         r_cap.async_reqs.lock().clear();
 
-        // D2 (`A10-M2`): Fill CQ + `cq_overflow` completely, then arm via
-        // `force_async = true` (forcing the post-arm re-probe path on a ready
-        // epoll target): must return `Armed` and retain the request in
-        // `async_reqs` until CQ drains!
+        // D2 (`A11-M1 / B11-M1 / C-M1`): End-to-end `submit_sqe_batch` with
+        // `force_async = false`, an ALREADY-READY epoll target + linked
+        // `IORING_OP_NOP` successor, and BOTH CQ + 4,096-entry overflow full:
+        // transactional `ImmediatePosted` falls back to durable `PendingPollCqe`
+        // (preserving linked chain order and saved `revents` even if the epoll
+        // readiness is removed BEFORE CQ frees up!).
         let r_nodrop = make_test_io_uring_state(999_571, 4, 4);
         IO_URING_RINGS
             .lock()
@@ -42985,21 +43567,116 @@ mod uring_wave4_tests {
             write_cqe_slot_inner(&r_nodrop, 0xFFFF, 0, 0, false).is_none(),
             "CQ + overflow must be completely full"
         );
-        let out_nd = arm_async_poll_add(&r_nodrop, &sqe_ready, false, true, None, &mut deferred)
-            .expect("arm_async_poll_add must succeed even when CQ+overflow full");
-        assert!(
-            matches!(out_nd, PollAddOutcome::Armed(_)),
-            "post-arm re-probe must NEVER unlink to return Immediate"
+        let sqe_ready_linked = IoUringSqe {
+            flags: IOSQE_IO_LINK,
+            user_data: 0x11_A1,
+            ..sqe_ready
+        };
+        let sqe_linked_successor = IoUringSqe {
+            opcode: IORING_OP_POLL_REMOVE,
+            addr: 0xDEAD_BEEF,
+            user_data: 0x11_A2,
+            ..IoUringSqe::default()
+        };
+        assert_eq!(
+            submit_sqe_batch(
+                &r_nodrop,
+                &[sqe_ready_linked, sqe_linked_successor],
+                false,
+                None
+            ),
+            2
         );
         assert_eq!(
             r_nodrop.async_reqs.lock().len(),
             1,
-            "IORING_FEAT_NODROP: armed request MUST stay retained while CQ+overflow are full"
+            "IORING_FEAT_NODROP: ready force_async=false POLL_ADD MUST retain durable PendingPollCqe when CQ+overflow are full"
         );
-        // Cleanup `r_nodrop`'s subscription and active poll counter cleanly.
-        r_nodrop.async_reqs.lock().clear();
-        unregister_uring_poll_sub(crate::wait_key::WaitKey::Epoll(ep_ready.id), 999_571);
-        crate::wait_key::dec_active_io_uring_polls();
+        // Drain underlying epoll readiness BEFORE CQ space opens so any re-probe
+        // would return 0: saved `PendingPollCqe` MUST preserve the exact POLLIN!
+        crate::epoll::epoll_ctl_del_for_target(
+            &ep_ready,
+            3,
+            crate::wait_key::WaitKey::Evdev(0),
+            false,
+            Some(evdev_r.client_id()),
+        )
+        .expect("del ready watch");
+        assert_eq!(
+            ep_ready.try_poll_readiness_for_caller(None).expect("empty"),
+            crate::poll::PollStatus::default()
+        );
+        // Free CQ + overflow and run `check_async_polls`: MUST emit POLLIN then linked successor!
+        {
+            let mut ov = r_nodrop.cq_overflow.lock();
+            let _ =
+                core::mem::replace(&mut *ov, mm::AdmittedDeque::new(mm::HeapClass::CoreProcess));
+        }
+        while pop_test_cqe(&r_nodrop).is_some() {}
+        assert_eq!(check_async_polls(&r_nodrop), 1);
+        assert!(r_nodrop.async_reqs.lock().is_empty());
+        let cqe_poll = pop_test_cqe(&r_nodrop).expect("flushed PendingPollCqe");
+        assert_eq!(cqe_poll.0, 0x11_A1);
+        assert_ne!(cqe_poll.1 & (crate::poll::POLLIN as i32), 0);
+        let cqe_succ =
+            pop_test_cqe(&r_nodrop).expect("linked successor CQE after PendingPollCqe flush");
+        assert_eq!(cqe_succ.0, 0x11_A2);
+        assert_eq!(cqe_succ.1, SyscallError::ENOENT as i32);
+
+        // D3 (`C-N1`): Post-arm readiness transition with `force_async = false`!
+        // `ep_ready` is currently EMPTY (pre-arm probe returns 0); hook adds
+        // `evdev_r` back strictly BETWEEN arming and post-arm re-probe while CQ
+        // + overflow are full -> must stay `Armed` with `PendingPollCqe` and
+        // NEVER unlink to return `ImmediatePosted`!
+        static HOOK_EP_READY: spin::Mutex<Option<(Arc<crate::epoll::EpollInstance>, u64)>> =
+            spin::Mutex::new(None);
+        *HOOK_EP_READY.lock() = Some((Arc::clone(&ep_ready), evdev_r.client_id()));
+        fn make_ready_before_reprobe(_req_id: u64) {
+            if let Some((ep, cid)) = HOOK_EP_READY.lock().take() {
+                let _ = crate::epoll::epoll_ctl_add(
+                    &ep,
+                    3,
+                    crate::wait_key::WaitKey::Evdev(0),
+                    0,
+                    crate::epoll::EpollTarget::Evdev { client_id: cid },
+                    (crate::poll::POLLIN | crate::poll::POLLOUT) as u32,
+                    3,
+                );
+            }
+        }
+        for i in 0..(4 + IORING_MAX_CQ_OVERFLOW) {
+            assert!(write_cqe_slot_inner(&r_nodrop, i as u64, 0, 0, false).is_some());
+        }
+        *TEST_POLL_ADD_BEFORE_POST_ARM_REPROBE_HOOK.lock() = Some(make_ready_before_reprobe);
+        let out_post_arm = arm_async_poll_add(
+            &r_nodrop,
+            &IoUringSqe {
+                user_data: 0x11_C1,
+                ..sqe_ready
+            },
+            false,
+            false,
+            None,
+            &mut deferred,
+        )
+        .expect("post-arm force_async=false POLL_ADD must succeed");
+        *TEST_POLL_ADD_BEFORE_POST_ARM_REPROBE_HOOK.lock() = None;
+        *HOOK_EP_READY.lock() = None;
+        assert!(
+            matches!(out_post_arm, PollAddOutcome::Armed(_)),
+            "post-arm re-probe with force_async=false MUST NEVER unlink to return ImmediatePosted"
+        );
+        // Drain CQ + overflow and verify `check_async_polls` delivers `0x11_C1` ONCE!
+        {
+            let mut ov = r_nodrop.cq_overflow.lock();
+            let _ =
+                core::mem::replace(&mut *ov, mm::AdmittedDeque::new(mm::HeapClass::CoreProcess));
+        }
+        while pop_test_cqe(&r_nodrop).is_some() {}
+        assert_eq!(check_async_polls(&r_nodrop), 1);
+        let cqe_post = pop_test_cqe(&r_nodrop).expect("post-arm POLLIN CQE");
+        assert_eq!(cqe_post.0, 0x11_C1);
+        assert_ne!(cqe_post.1 & (crate::poll::POLLIN as i32), 0);
         drop(evdev_r);
 
         // Part E (B10-m1): Failed nested `epoll_ctl_add` on an ancestor holding
@@ -43128,5 +43805,348 @@ mod uring_wave4_tests {
             "failed nested ADD rollback MUST shrink enlarged overflow capacity back to <= {pre_cap}, got {post_cap}"
         );
         drop(rb_owners);
+    }
+
+    #[test]
+    fn round11_pending_poll_cqe_transient_drain_multishot_perf_dedup_and_ooo_multishot_ops() {
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _test_guard = IO_URING_TEST_LOCK.lock();
+        let _wake_guard = PERF_WAKE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let prev_current_pid = crate::process::current_pid();
+        struct Cleanup {
+            ring_ids: alloc::vec::Vec<u64>,
+            pids: alloc::vec::Vec<crate::process::ProcessId>,
+            prev_current_pid: Option<crate::process::ProcessId>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                *TEST_POLL_ADD_BEFORE_POST_ARM_REPROBE_HOOK.lock() = None;
+                for rid in self.ring_ids.drain(..) {
+                    let _ = IO_URING_RINGS.lock().remove(&rid);
+                }
+                for pid in self.pids.drain(..) {
+                    crate::process::replace_test_pcb_slot(pid, None);
+                }
+                crate::process::set_current_pid(self.prev_current_pid);
+                drain_deferred_uring_perf_wakes_process_ctx();
+                drain_deferred_perf_wakes();
+            }
+        }
+        let mut cleanup = Cleanup {
+            ring_ids: alloc::vec::Vec::new(),
+            pids: alloc::vec::Vec::new(),
+            prev_current_pid,
+        };
+
+        // Part A (B11-M2): Armed poll observes `POLLIN` on a mapped perf ring
+        // while CQ + overflow are full -> saves `PendingPollCqe`, then another
+        // reader consumes the ring so re-probe returns 0 BEFORE CQ opens ->
+        // draining CQ + calling `check_async_polls` MUST still deliver the
+        // saved `POLLIN` CQE (never losing observed readiness)!
+        let ev_b2 = make_test_perf_event_full(
+            999_901,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_CPU_CLOCK,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            0,
+        );
+        ev_b2.publish_mapped_ring(PerfRingBacking::try_new_hosted_for_test(1).expect("ring b2"));
+        let ow_b2 = Arc::try_new(PerfEventFdOwner {
+            state: Arc::clone(&ev_b2),
+        })
+        .expect("ow b2");
+        let fi_b2 = PerfEventFile {
+            owner: Arc::clone(&ow_b2),
+        };
+        let proc_arc = crate::process::Process::try_new_pcb(
+            0,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("r11_poll", ""),
+            10,
+        )
+        .expect("proc");
+        let pid = crate::process::insert_test_pcb_slot(Arc::clone(&proc_arc));
+        cleanup.pids.push(pid);
+        crate::process::set_current_pid(Some(pid));
+
+        let perf_fd_b2 = {
+            let desc = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)
+                .expect("prep")
+                .finalize(PerfEventFile {
+                    owner: Arc::clone(&ow_b2),
+                });
+            proc_arc.lock().allocate_fd(desc).expect("alloc fd b2")
+        };
+
+        let r_b2 = make_test_io_uring_state(999_901, 4, 4);
+        IO_URING_RINGS
+            .lock()
+            .try_insert(999_901, Arc::downgrade(&r_b2))
+            .expect("ring b2");
+        cleanup.ring_ids.push(999_901);
+
+        // Arm a oneshot poll on empty perf ring (`force_async = false`).
+        let mut deferred = None;
+        let sqe_b2 = IoUringSqe {
+            opcode: IORING_OP_POLL_ADD,
+            fd: perf_fd_b2,
+            op_flags: crate::poll::POLLIN as u32,
+            user_data: 0xB11_0002,
+            ..IoUringSqe::default()
+        };
+        let out_b2 = arm_async_poll_add(&r_b2, &sqe_b2, false, false, None, &mut deferred)
+            .expect("arm oneshot perf poll");
+        assert!(matches!(out_b2, PollAddOutcome::Armed(_)));
+
+        // Fill CQ + 4,096-entry overflow completely, then write a perf sample.
+        for i in 0..(4 + IORING_MAX_CQ_OVERFLOW) {
+            assert!(write_cqe_slot_inner(&r_b2, i as u64, 0, 0, false).is_some());
+        }
+        let ring_b2 = ev_b2.ring.get().unwrap();
+        let _ = ring_b2
+            .try_write_sample(
+                PERF_SAMPLE_IP,
+                ev_b2.id,
+                0x1111,
+                1,
+                1,
+                1000,
+                0,
+                1,
+                &ev_b2.readiness_seq,
+                &ev_b2.readiness_gen,
+                &ev_b2.latest_notif_id,
+            )
+            .expect("write sample b2");
+
+        // `check_async_polls` observes POLLIN, fails CQ write, and latches `PendingPollCqe`.
+        assert_eq!(check_async_polls(&r_b2), 0);
+        // Another consumer drains the perf ring BEFORE CQ capacity frees up!
+        let cur_head = ring_b2.head.load(Ordering::Acquire);
+        ring_b2
+            .meta_tail_atomic()
+            .store(cur_head, Ordering::Release);
+        assert!(!ev_b2.poll_status().readable, "ring must now be drained");
+
+        // Free CQ + overflow -> `check_async_polls` flushes the SAVED POLLIN CQE!
+        {
+            let mut ov = r_b2.cq_overflow.lock();
+            let _ =
+                core::mem::replace(&mut *ov, mm::AdmittedDeque::new(mm::HeapClass::CoreProcess));
+        }
+        while pop_test_cqe(&r_b2).is_some() {}
+        assert_eq!(check_async_polls(&r_b2), 1);
+        assert!(r_b2.async_reqs.lock().is_empty());
+        let cqe_b2 = pop_test_cqe(&r_b2).expect("saved POLLIN CQE after transient ring drain");
+        assert_eq!(cqe_b2.0, 0xB11_0002);
+        assert_ne!(cqe_b2.1 & (crate::poll::POLLIN as i32), 0);
+        drop(fi_b2);
+        drop(ow_b2);
+
+        // Part B (B11-M3): Production `arm_async_poll_add` multishot poll on an
+        // empty mapped perf ring: Sample S1 arrives, `check_async_polls`
+        // (simulating `GETEVENTS`) runs BEFORE deferred perf wake drains, THEN
+        // deferred wake drains and worker runs `check_async_polls` -> MUST emit
+        // EXACTLY ONE `IORING_CQE_F_MORE` CQE for S1 (zero duplicate!), and a
+        // subsequent Sample S2 MUST emit EXACTLY ONE `MORE` CQE for S2!
+        let ev_b3 = make_test_perf_event_full(
+            999_902,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_CPU_CLOCK,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            0,
+        );
+        ev_b3.publish_mapped_ring(PerfRingBacking::try_new_hosted_for_test(1).expect("ring b3"));
+        let ow_b3 = Arc::try_new(PerfEventFdOwner {
+            state: Arc::clone(&ev_b3),
+        })
+        .expect("ow b3");
+        let perf_fd_b3 = {
+            let desc = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)
+                .expect("prep")
+                .finalize(PerfEventFile {
+                    owner: Arc::clone(&ow_b3),
+                });
+            proc_arc.lock().allocate_fd(desc).expect("alloc fd b3")
+        };
+        let r_b3 = make_test_io_uring_state(999_902, 8, 8);
+        IO_URING_RINGS
+            .lock()
+            .try_insert(999_902, Arc::downgrade(&r_b3))
+            .expect("ring b3");
+        cleanup.ring_ids.push(999_902);
+
+        let sqe_b3 = IoUringSqe {
+            opcode: IORING_OP_POLL_ADD,
+            fd: perf_fd_b3,
+            len: IORING_POLL_ADD_MULTI,
+            op_flags: crate::poll::POLLIN as u32,
+            user_data: 0xB11_0003,
+            ..IoUringSqe::default()
+        };
+        let out_b3 = arm_async_poll_add(&r_b3, &sqe_b3, false, false, None, &mut deferred)
+            .expect("arm multishot perf poll");
+        assert!(matches!(out_b3, PollAddOutcome::Armed(_)));
+
+        // Sample S1 arrives and queues deferred wake (not yet drained).
+        let ring_b3 = ev_b3.ring.get().unwrap();
+        let n1 = ring_b3
+            .try_write_sample(
+                PERF_SAMPLE_IP,
+                ev_b3.id,
+                0x2221,
+                1,
+                1,
+                1000,
+                0,
+                1,
+                &ev_b3.readiness_seq,
+                &ev_b3.readiness_gen,
+                &ev_b3.latest_notif_id,
+            )
+            .expect("sample 1");
+        notify_perf_sampler_wake_irq(0, &ev_b3, n1);
+
+        // Simulate `io_uring_enter(GETEVENTS)` scanning BEFORE deferred wake drains!
+        let early = check_async_polls(&r_b3);
+        // Now drain deferred wake and run worker recheck!
+        drain_deferred_perf_wakes();
+        drain_deferred_uring_perf_wakes_process_ctx();
+        let late = check_async_polls(&r_b3);
+        assert_eq!(
+            early + late,
+            1,
+            "Sample S1 must produce EXACTLY ONE multishot MORE CQE across GETEVENTS + deferred wake (early={early}, late={late})"
+        );
+        let cqe_s1 = pop_test_cqe(&r_b3).expect("S1 MORE CQE");
+        assert_eq!(cqe_s1.0, 0xB11_0003);
+        assert_ne!(cqe_s1.1 & (crate::poll::POLLIN as i32), 0);
+        assert_eq!(cqe_s1.2, IORING_CQE_F_MORE);
+        assert!(pop_test_cqe(&r_b3).is_none(), "no duplicate CQE for S1");
+
+        // Even if a spurious re-notification fires for the SAME unread S1,
+        // `last_delivered_gen` MUST suppress any duplicate MORE CQE!
+        io_uring_on_wait_key_notify(crate::wait_key::WaitKey::PerfEvent(ev_b3.id), 0);
+        assert_eq!(
+            check_async_polls(&r_b3),
+            0,
+            "re-notifying same unread perf readiness_gen MUST NOT emit duplicate MORE CQE"
+        );
+
+        // Sample S2 advances `readiness_gen`: MUST deliver EXACTLY ONE MORE CQE!
+        let n2 = ring_b3
+            .try_write_sample(
+                PERF_SAMPLE_IP,
+                ev_b3.id,
+                0x2222,
+                1,
+                1,
+                2000,
+                0,
+                1,
+                &ev_b3.readiness_seq,
+                &ev_b3.readiness_gen,
+                &ev_b3.latest_notif_id,
+            )
+            .expect("sample 2");
+        notify_perf_sampler_wake_irq(0, &ev_b3, n2);
+        drain_deferred_perf_wakes();
+        drain_deferred_uring_perf_wakes_process_ctx();
+        assert_eq!(
+            check_async_polls(&r_b3),
+            1,
+            "Sample S2 must emit 1 MORE CQE"
+        );
+        let cqe_s2 = pop_test_cqe(&r_b3).expect("S2 MORE CQE");
+        assert_eq!(cqe_s2.0, 0xB11_0003);
+        assert_eq!(cqe_s2.2, IORING_CQE_F_MORE);
+        assert!(pop_test_cqe(&r_b3).is_none());
+        drop(ow_b3);
+
+        // Part C (A11-m2): Out-of-order `MultishotAccept`/`MultishotRecv`
+        // entries (`[req_id = 202, req_id = 201]`) in `state.async_reqs`:
+        // `check_async_multishot_ops` MUST select the smallest eligible
+        // `req_id > cursor_req_id` and process BOTH `201` and `202` in one pass!
+        let r_ms = make_test_io_uring_state(999_903, 8, 8);
+        IO_URING_RINGS
+            .lock()
+            .try_insert(999_903, Arc::downgrade(&r_ms))
+            .expect("ring ms");
+        cleanup.ring_ids.push(999_903);
+        let owner_ctx = IoUringOwnerCtx::capture_current().expect("owner_ctx");
+        let dummy_kind = Arc::try_new(super::poll::FdKind::EventFd {
+            eventfd_id: 999_903,
+        })
+        .expect("dummy_kind");
+        let dummy_file = Arc::try_new(
+            crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)
+                .expect("prep")
+                .finalize(IoUringFile {
+                    state: Arc::clone(&r_ms),
+                }),
+        )
+        .expect("dummy_file");
+        {
+            let mut reqs = r_ms.async_reqs.lock();
+            // Insert HIGHER req_id 202 BEFORE LOWER req_id 201!
+            // Both have `notify_pending = true` with a non-socket file so
+            // `check_async_multishot_ops` runs both shots to completion (error
+            // terminal CQE) and advances `cursor_req_id` after each shot!
+            for (rid, udata) in [(202u64, 0xA11_0202u64), (201u64, 0xA11_0201u64)] {
+                reqs.try_push(AsyncReqEntry {
+                    req_id: rid,
+                    user_data: udata,
+                    kind: AsyncReqKind::MultishotAccept {
+                        fd: 99,
+                        accept_flags: 0,
+                        notify_pending: true,
+                        shot_in_progress: false,
+                        cancel_pending: false,
+                        pending_cqe: None,
+                        cap_entry: None,
+                        kind: Arc::clone(&dummy_kind),
+                        file: Some(Arc::clone(&dummy_file)),
+                        wait_key: None,
+                        owner: owner_ctx.clone(),
+                    },
+                    poll_arm_gen: 0,
+                    linked_timeout_id: None,
+                    work_id: None,
+                    deferred_chain: None,
+                })
+                .expect("push ms accept");
+                crate::wait_key::inc_active_io_uring_polls();
+            }
+        }
+        r_ms.inflight_sqes.store(2, Ordering::Release);
+        let ms_done = check_async_multishot_ops(&r_ms);
+        assert_eq!(
+            ms_done, 2,
+            "check_async_multishot_ops MUST process BOTH out-of-order req_id 201 and 202 in a single pass"
+        );
+        assert!(
+            r_ms.async_reqs.lock().is_empty(),
+            "neither out-of-order multishot op may be skipped"
+        );
+        let c1 = pop_test_cqe(&r_ms).expect("first completed multishot CQE");
+        let c2 = pop_test_cqe(&r_ms).expect("second completed multishot CQE");
+        assert_eq!(
+            (c1.0, c2.0),
+            (0xA11_0201, 0xA11_0202),
+            "smallest req_id (201) must be selected before higher req_id (202)"
+        );
     }
 }
