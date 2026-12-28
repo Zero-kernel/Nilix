@@ -145,7 +145,7 @@ const LIFECYCLE_PHASE_SHIFT: u32 = 62;
 const LIFECYCLE_REBOOT_BIT: u64 = 1u64 << 61;
 const LIFECYCLE_PUBLISHED_BIT: u64 = 1u64 << 60;
 /// Set exclusively on `PENDING -> FINALIZING` claims ([`FsLifecycle::try_claim_pending`])
-/// so [`Vfs::drain_pending_fs_shutdowns`] distinguishes pending-derived finalizers
+/// so [`crate::manager::Vfs::drain_pending_fs_shutdowns`] distinguishes pending-derived finalizers
 /// (which carry a live FIFO `pending_seq`) from direct `ACTIVE -> FINALIZING` batch
 /// claims (ordinary `umount` / idle `MNT_DETACH`).
 const LIFECYCLE_FROM_PENDING_BIT: u64 = 1u64 << 59;
