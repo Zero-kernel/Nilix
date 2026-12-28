@@ -1010,3 +1010,124 @@ fn hosted_shared_file_pages_zero_range_zeroes_frame_and_backing() {
         .find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index)
         .is_none());
 }
+
+#[test]
+fn drm_final_pin_survives_preflight_uffd_eviction_refusal() {
+    let _serial = crate::HEAP_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    init_test_cow_zone();
+    let probe = InvalidationProbeGuard::start();
+    const OWNER: u64 = 56;
+
+    // Construct a live DRM mapping holding the FINAL PRIME pin alongside a
+    // UFFD-registered anonymous range in the same `MmState` (modeling both a
+    // mixed multi-VMA `munmap` and an `MREMAP_FIXED` move onto a DRM
+    // destination). Preflight UFFD preparation must fail closed with EAGAIN /
+    // ENOMEM BEFORE touching the DRM VMA, its final pin, or page-cache pages.
+    let buf = drm::create_dumb_owned_global(OWNER, 64, 16, 32).unwrap();
+    let prime_offset = drm::with_drm_device(|dev| {
+        dev.export_prime_backing_owned(OWNER, buf.handle)
+            .unwrap()
+            .mmap_base_offset()
+    });
+    let page_index = prime_offset / mm::PAGE_SIZE as u64;
+    let pfn = 0x6D00u64;
+    seed_card_pages(page_index, 1, pfn, false, true);
+    write_hosted_frame(pfn, 0, &[0x3Cu8; 64]).expect("initialize hosted DRM frame");
+
+    let client = new_test_client(OWNER, 15);
+    let backing: Arc<dyn MmapFileBacking> =
+        VfsMmapBacking::new_for_test(client.clone(), DevFs::new(), true);
+    let sfp = SharedFilePages::try_new(Arc::clone(&backing), true, page_index, 1).unwrap();
+    let page = sfp.get_or_load_page(page_index).unwrap();
+    pin_slot_for_test(&sfp, 0, page);
+    // Destroy the dumb handle so the mapping (`sfp`) holds the FINAL PRIME pin.
+    assert_eq!(drm::destroy_dumb_owned_global(OWNER, buf.handle), Ok(None));
+    assert!(probe.take().is_empty());
+
+    let mm_arc = Arc::new(kernel_core::process::MmLock::new(
+        kernel_core::process::MmState::new(0x1000_0000),
+    ));
+    let uffd = kernel_core::userfaultfd::UserfaultfdState::try_new(
+        201,
+        1,
+        alloc::sync::Weak::new(),
+        0,
+        true,
+    )
+    .expect("alloc uffd");
+    {
+        let mut mm = mm_arc.lock();
+        mm.uffd_ranges
+            .try_push(kernel_core::userfaultfd::MmUffdRange {
+                start: 0x2000_0000,
+                end: 0x2000_2000,
+                mode: 1,
+                reg_seq: 1,
+                uffd: Arc::clone(&uffd),
+            })
+            .expect("register anon uffd range");
+    }
+
+    // 1. Active `UffdEvictGuard` on `[0x2000_0000, 0x2000_2000)` causes a
+    // competing preflight (DRM `[0x1000_0000, 0x1000_1000)` + UFFD
+    // `[0x2000_0000, 0x2000_2000)`) to fail closed with `EAGAIN` before
+    // dropping `sfp`.
+    let active_guard = {
+        let mut mm = mm_arc.lock();
+        let prep = mm
+            .try_prepare_remove_uffd_ranges(&[], &[(0x2000_0000, 0x2000_2000)])
+            .expect("prepare active eviction")
+            .expect("overlap expected");
+        let (_fr, _fw, _lw, _lr, guard) = mm.commit_prepared_uffd_removal(prep, &mm_arc);
+        guard
+    };
+    {
+        let mut mm = mm_arc.lock();
+        assert_eq!(
+            mm.try_prepare_remove_uffd_ranges(
+                &[],
+                &[(0x1000_0000, 0x1000_1000), (0x2000_0000, 0x2000_2000)]
+            )
+            .err(),
+            Some(kernel_core::syscall::SyscallError::EAGAIN)
+        );
+    }
+    drop(active_guard);
+
+    // 2. Admission refusal (`ENOMEM`) during preflight likewise preserves both
+    // the UFFD registration and the final DRM mapping pin + page-cache entry.
+    let oversized: alloc::vec::Vec<(usize, usize)> = (0..32_768usize)
+        .map(|i| {
+            if i == 0 {
+                (0x1000_0000, 0x1000_1000)
+            } else {
+                (0x2000_0000, 0x2000_1000)
+            }
+        })
+        .collect();
+    {
+        let mut mm = mm_arc.lock();
+        assert_eq!(
+            mm.try_prepare_remove_uffd_ranges(&[], &oversized).err(),
+            Some(kernel_core::syscall::SyscallError::ENOMEM)
+        );
+        assert_eq!(mm.uffd_ranges.len(), 1);
+    }
+
+    // DRM final pin and page-cache residency remain 100% intact after both refusals.
+    assert!(probe.take().is_empty());
+    let cached = mm::PAGE_CACHE
+        .find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index)
+        .expect("DRM page must remain cached while final pin survives");
+    assert_eq!(cached.physical_address(), pfn * mm::PAGE_SIZE as u64);
+    cached.put();
+    drop(cached);
+
+    // Dropping the final DRM mapping now triggers the single final eviction.
+    drop(sfp);
+    assert_eq!(probe.take(), alloc::vec![(prime_offset, buf.size)]);
+    assert!(mm::PAGE_CACHE
+        .find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index)
+        .is_none());
+}

@@ -7465,6 +7465,25 @@ pub(super) fn sys_mmap(
     Ok(base)
 }
 
+/// Preallocated live `userfaultfd` eviction state carried across unlocked
+/// multi-VMA `munmap` sub-calls and `MREMAP_FIXED` destination-eviction +
+/// source-relocation phases under a single `UffdEvictGuard`.
+struct PreallocatedUffdTx {
+    woken: mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
+    retired: mm::AdmittedVec<crate::userfaultfd::MmUffdRange>,
+    _evict_guard: crate::process::UffdEvictGuard,
+}
+
+impl PreallocatedUffdTx {
+    fn wake_and_clear_retaining_capacity(&mut self) {
+        for (uffd, ustart, uend) in self.woken.as_slice() {
+            uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
+        }
+        self.woken.clear_retaining_capacity();
+        self.retired.clear_retaining_capacity();
+    }
+}
+
 /// sys_munmap - 取消内存映射
 ///
 /// 使用当前进程的地址空间进行取消映射，确保进程隔离
@@ -7473,7 +7492,7 @@ pub(super) fn sys_munmap(
     length: usize,
     entry_proc: Option<&ProcessArc>,
 ) -> SyscallResult {
-    sys_munmap_impl(addr, length, entry_proc, true)
+    sys_munmap_impl(addr, length, entry_proc, true, None)
 }
 
 fn sys_munmap_impl(
@@ -7481,6 +7500,7 @@ fn sys_munmap_impl(
     length: usize,
     entry_proc: Option<&ProcessArc>,
     allow_multi: bool,
+    mut preallocated_uffd: Option<&mut PreallocatedUffdTx>,
 ) -> SyscallResult {
     #[cfg(feature = "kcov")]
     {
@@ -7627,6 +7647,49 @@ fn sys_munmap_impl(
                     return Err(SyscallError::EPERM);
                 }
             }
+            // Pre-admit UFFD removal across ALL overlapping sub-VMAs and
+            // preallocate `sub_vmas` BEFORE splitting boundaries or tearing
+            // down any earlier sub-VMA (e.g. a DRM mapping) so admission
+            // refusal or active `uffd_evict_inhibit` fails atomically with
+            // zero partial unmap.
+            let mut clipped_uffd_ranges: mm::AdmittedVec<(usize, usize)> =
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            if !mm.uffd_ranges.is_empty() {
+                clipped_uffd_ranges
+                    .try_reserve_exact(overlapping_count)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                if let Some((pb, plf)) = preceding {
+                    let plen = mmap_region_len(plf);
+                    let pend = pb.saturating_add(plen);
+                    if plen > 0 && pend > addr {
+                        let cs = pb.max(addr);
+                        let ce = pend.min(end);
+                        if cs < ce {
+                            clipped_uffd_ranges
+                                .push_reserved((cs, ce))
+                                .map_err(|_| SyscallError::ENOMEM)?;
+                        }
+                    }
+                }
+                for (&rb, &rlf) in mm.mmap_regions.range(addr..end) {
+                    let rlen = mmap_region_len(rlf);
+                    let cs = rb.max(addr);
+                    let ce = rb.saturating_add(rlen).min(end);
+                    if cs < ce {
+                        clipped_uffd_ranges
+                            .push_reserved((cs, ce))
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                }
+            }
+            let prepared_multi_uffd =
+                mm.try_prepare_remove_uffd_ranges(&[], clipped_uffd_ranges.as_slice())?;
+            drop(clipped_uffd_ranges);
+            let mut sub_vmas: mm::AdmittedVec<(usize, usize)> =
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            sub_vmas
+                .try_reserve_exact(overlapping_count)
+                .map_err(|_| SyscallError::ENOMEM)?;
             split_mmap_boundaries_with_sfps(
                 &mut mm,
                 addr,
@@ -7635,25 +7698,40 @@ fn sys_munmap_impl(
                 Some(&mut prepared_split_sfps),
                 &mut retired_split_sfps,
             )?;
-            let sub_count = mm.mmap_regions.range(addr..end).count();
-            let mut sub_vmas: Vec<(usize, usize)> = Vec::new();
-            sub_vmas
-                .try_reserve_exact(sub_count)
-                .map_err(|_| SyscallError::ENOMEM)?;
             for (&sub_base, &sub_lf) in mm.mmap_regions.range(addr..end) {
                 let sub_len = mmap_region_len(sub_lf);
                 if sub_len > 0 {
-                    // lint-fallible: PREALLOCATED(try_reserve_exact(sub_count))
-                    sub_vmas.push((sub_base, sub_len));
+                    sub_vmas
+                        .push_reserved((sub_base, sub_len))
+                        .map_err(|_| SyscallError::ENOMEM)?;
                 }
             }
+            let mut multi_uffd_tx = match prepared_multi_uffd {
+                Some(prepared) => {
+                    let (_, _, woken, retired, evict_guard) =
+                        mm.commit_prepared_uffd_removal(prepared, &mm_arc);
+                    Some(PreallocatedUffdTx {
+                        woken,
+                        retired,
+                        _evict_guard: evict_guard,
+                    })
+                }
+                None => None,
+            };
             drop(mm);
             drop(proc);
             drop(retired_split_sfps);
             drop(prepared_split_sfps);
-            for (sub_base, sub_len) in sub_vmas {
-                sys_munmap_impl(sub_base, sub_len, Some(&process), false)?;
+            for &(sub_base, sub_len) in sub_vmas.as_slice() {
+                sys_munmap_impl(
+                    sub_base,
+                    sub_len,
+                    Some(&process),
+                    false,
+                    multi_uffd_tx.as_mut(),
+                )?;
             }
+            drop(multi_uffd_tx);
             return Ok(0);
         }
 
@@ -7695,8 +7773,22 @@ fn sys_munmap_impl(
                 & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED | MMAP_REGION_FLAG_FILE))
                 == 0
         {
-            let uffd_removed =
-                mm.try_remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None)?;
+            let standalone_uffd_removed = if let Some(tx) = preallocated_uffd.as_deref_mut() {
+                mm.commit_preallocated_uffd_range_removal(
+                    addr,
+                    addr.saturating_add(recorded_length),
+                    None,
+                    &mut tx.woken,
+                    &mut tx.retired,
+                );
+                None
+            } else {
+                Some(mm.try_remove_uffd_range_collect(
+                    addr,
+                    addr.saturating_add(recorded_length),
+                    None,
+                )?)
+            };
             let was_present = mm.mmap_regions.remove(&addr).is_some();
             if was_present {
                 mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
@@ -7712,12 +7804,19 @@ fn sys_munmap_impl(
             mm.reclaim_empty_shared_fault_pt_capacity();
             drop(mm);
             drop(proc);
-            uffd_removed.wake_and_drop();
+            if let Some(uffd_removed) = standalone_uffd_removed {
+                uffd_removed.wake_and_drop();
+            } else if let Some(tx) = preallocated_uffd.as_deref_mut() {
+                tx.wake_and_clear_retaining_capacity();
+            }
             return Ok(0);
         }
 
-        let prepared_munmap_uffd = mm
-            .try_prepare_remove_uffd_ranges(&[], &[(addr, addr.saturating_add(recorded_length))])?;
+        let prepared_munmap_uffd = if preallocated_uffd.is_some() {
+            None
+        } else {
+            mm.try_prepare_remove_uffd_ranges(&[], &[(addr, addr.saturating_add(recorded_length))])?
+        };
 
         // Mark as pending-unmap in place so concurrent mmap/munmap can't race the PT ops.
         if let Some(slot) = mm.mmap_regions.get_mut(&addr) {
@@ -7891,14 +7990,25 @@ fn sys_munmap_impl(
                     mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
                     mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));
                     mm.clear_mbind_policies_range(addr, addr.saturating_add(recorded_length));
-                    mm.commit_preallocated_uffd_range_removal(
-                        addr,
-                        addr.saturating_add(recorded_length),
-                        None,
-                        &mut munmap_uffd_woken,
-                        &mut munmap_uffd_retired,
-                    );
-                    mm.uffd_ranges.take_empty_capacity()
+                    if let Some(tx) = preallocated_uffd.as_deref_mut() {
+                        mm.commit_preallocated_uffd_range_removal(
+                            addr,
+                            addr.saturating_add(recorded_length),
+                            None,
+                            &mut tx.woken,
+                            &mut tx.retired,
+                        );
+                        None
+                    } else {
+                        mm.commit_preallocated_uffd_range_removal(
+                            addr,
+                            addr.saturating_add(recorded_length),
+                            None,
+                            &mut munmap_uffd_woken,
+                            &mut munmap_uffd_retired,
+                        );
+                        mm.uffd_ranges.take_empty_capacity()
+                    }
                 } else {
                     None
                 };
@@ -7995,8 +8105,12 @@ fn sys_munmap_impl(
             drop(retired_empty_uffd);
             drop(munmap_uffd_retired);
             drop(_munmap_uffd_evict_guard);
-            for (uffd, ustart, uend) in munmap_uffd_woken.as_slice() {
-                uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
+            if let Some(tx) = preallocated_uffd.as_deref_mut() {
+                tx.wake_and_clear_retaining_capacity();
+            } else {
+                for (uffd, ustart, uend) in munmap_uffd_woken.as_slice() {
+                    uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
+                }
             }
             drop(munmap_uffd_woken);
 
@@ -8390,14 +8504,25 @@ fn sys_munmap_impl(
             mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
             mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));
             mm.clear_mbind_policies_range(addr, addr.saturating_add(recorded_length));
-            mm.commit_preallocated_uffd_range_removal(
-                addr,
-                addr.saturating_add(recorded_length),
-                None,
-                &mut munmap_uffd_woken,
-                &mut munmap_uffd_retired,
-            );
-            mm.uffd_ranges.take_empty_capacity()
+            if let Some(tx) = preallocated_uffd.as_deref_mut() {
+                mm.commit_preallocated_uffd_range_removal(
+                    addr,
+                    addr.saturating_add(recorded_length),
+                    None,
+                    &mut tx.woken,
+                    &mut tx.retired,
+                );
+                None
+            } else {
+                mm.commit_preallocated_uffd_range_removal(
+                    addr,
+                    addr.saturating_add(recorded_length),
+                    None,
+                    &mut munmap_uffd_woken,
+                    &mut munmap_uffd_retired,
+                );
+                mm.uffd_ranges.take_empty_capacity()
+            }
         } else {
             None
         };
@@ -8491,8 +8616,12 @@ fn sys_munmap_impl(
     drop(retired_empty_uffd);
     drop(munmap_uffd_retired);
     drop(_munmap_uffd_evict_guard);
-    for (uffd, ustart, uend) in munmap_uffd_woken.as_slice() {
-        uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
+    if let Some(tx) = preallocated_uffd.as_deref_mut() {
+        tx.wake_and_clear_retaining_capacity();
+    } else {
+        for (uffd, ustart, uend) in munmap_uffd_woken.as_slice() {
+            uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
+        }
     }
     drop(munmap_uffd_woken);
 
@@ -12607,6 +12736,7 @@ pub(super) fn sys_mremap(
     // overlapping VMAs at `[fixed_base, fixed_end)`. This guarantees a failing
     // call (bad source, policy denial, RLIMIT_AS, max_map_count, or metadata
     // exhaustion) never destroys the caller's existing mapping at `new_addr`. ----
+    let mut preallocated_fixed_uffd: Option<PreallocatedUffdTx> = None;
     if let Some(target_base) = fixed_new_base {
         let target_end = target_base
             .checked_add(new_len)
@@ -12794,7 +12924,22 @@ pub(super) fn sys_mremap(
             mm.reserve_madv_flags_for_mremap(old_base, old_len)?;
             let _ = mm.prepare_relocate_mbind_policies(old_base, old_len, target_base, new_len)?;
         }
-        evict_map_fixed_overlaps(&process, pid, target_base, new_len)?;
+        // Prepare BOTH destination eviction AND source UFFD removal (when
+        // `!is_dontunmap`) under ONE `UffdEvictGuard` BEFORE splitting or
+        // evicting destination mappings so source UFFD admission refusal or
+        // active `uffd_evict_inhibit` preserves the destination intact.
+        let extra_src_uffd = if !is_dontunmap {
+            Some((old_base, old_end))
+        } else {
+            None
+        };
+        preallocated_fixed_uffd = evict_map_fixed_overlaps_with_uffd(
+            &process,
+            pid,
+            target_base,
+            new_len,
+            extra_src_uffd,
+        )?;
     }
 
     // ---- Phase 1: validate, then claim the source and reserve the
@@ -12840,6 +12985,7 @@ pub(super) fn sys_mremap(
         if entry.is_shared() && entry.is_file() {
             drop(mm);
             drop(proc);
+            drop(preallocated_fixed_uffd);
             return sys_mremap_shared_file(
                 &process,
                 old_base,
@@ -13096,11 +13242,12 @@ pub(super) fn sys_mremap(
                 }
             }
 
-            let prepared_mremap_uffd = if new_base != old_base && !is_dontunmap {
-                mm.try_prepare_remove_uffd_ranges(&[], &[(old_base, old_end)])?
-            } else {
-                None
-            };
+            let prepared_mremap_uffd =
+                if preallocated_fixed_uffd.is_none() && new_base != old_base && !is_dontunmap {
+                    mm.try_prepare_remove_uffd_ranges(&[], &[(old_base, old_end)])?
+                } else {
+                    None
+                };
 
             // Reserve the destination window BEFORE claiming the source, so a
             // concurrent mmap cannot take it during Phase 2.  `reserved_base`
@@ -13203,16 +13350,22 @@ pub(super) fn sys_mremap(
                 prepared_mremap_uffd,
             )
         };
-        let (_, _, mremap_uffd_woken, mremap_uffd_retired, mremap_uffd_evict_guard) =
-            match prepared_mremap_uffd {
-                Some(prepared) => mm.commit_prepared_uffd_removal(prepared, &mm_arc_out),
-                None => (
-                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                    crate::process::UffdEvictGuard::empty(),
-                ),
+        let (mremap_uffd_woken, mremap_uffd_retired, mremap_uffd_evict_guard) =
+            if let Some(pre) = preallocated_fixed_uffd.take() {
+                (pre.woken, pre.retired, pre._evict_guard)
+            } else {
+                match prepared_mremap_uffd {
+                    Some(prepared) => {
+                        let (_, _, woken, retired, guard) =
+                            mm.commit_prepared_uffd_removal(prepared, &mm_arc_out);
+                        (woken, retired, guard)
+                    }
+                    None => (
+                        mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                        mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                        crate::process::UffdEvictGuard::empty(),
+                    ),
+                }
             };
         drop(mm);
         (
@@ -15376,10 +15529,27 @@ fn unmap_vma_pt_range(
 /// window, active `brk`, and untracked ELF image pages.
 fn evict_map_fixed_overlaps(
     process: &ProcessArc,
-    _pid: ProcessId,
+    pid: ProcessId,
     base: usize,
     length_aligned: usize,
 ) -> Result<(), SyscallError> {
+    let _ = evict_map_fixed_overlaps_with_uffd(process, pid, base, length_aligned, None)?;
+    Ok(())
+}
+
+/// Evict any existing `mmap_regions` overlapping `[base, base + length_aligned)`
+/// before a `MAP_FIXED` / `MREMAP_FIXED` mapping is installed. When
+/// `extra_live_uffd` is `Some((src_start, src_end))` (disjoint from
+/// `[base, base + length_aligned)`), UFFD removal for BOTH destination eviction
+/// and the caller's subsequent source relocation is pre-admitted and serialized
+/// under ONE [`crate::process::UffdEvictGuard`] before mutating destination VMAs.
+fn evict_map_fixed_overlaps_with_uffd(
+    process: &ProcessArc,
+    _pid: ProcessId,
+    base: usize,
+    length_aligned: usize,
+    extra_live_uffd: Option<(usize, usize)>,
+) -> Result<Option<PreallocatedUffdTx>, SyscallError> {
     if base & 0xfff != 0 {
         return Err(SyscallError::EINVAL);
     }
@@ -15491,7 +15661,24 @@ fn evict_map_fixed_overlaps(
         }
 
         if overlaps.is_empty() {
-            return Ok(());
+            let extra_tx = if let Some(extra_range) = extra_live_uffd {
+                if let Some(prepared) = mm.try_prepare_remove_uffd_ranges(&[], &[extra_range])? {
+                    let (_, _, woken, retired, evict_guard) =
+                        mm.commit_prepared_uffd_removal(prepared, &mm_arc);
+                    Some(PreallocatedUffdTx {
+                        woken,
+                        retired,
+                        _evict_guard: evict_guard,
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            drop(mm);
+            drop(proc);
+            return Ok(extra_tx);
         }
 
         // Pre-admit and preallocate all retirement vectors (including any
@@ -15527,6 +15714,13 @@ fn evict_map_fixed_overlaps(
                             .map_err(|_| SyscallError::ENOMEM)?;
                     }
                 }
+            }
+        }
+        if let Some((extra_start, extra_end)) = extra_live_uffd {
+            if !mm.uffd_ranges.is_empty() && extra_start < extra_end {
+                live_uffd_clip_ranges
+                    .try_push((extra_start, extra_end))
+                    .map_err(|_| SyscallError::ENOMEM)?;
             }
         }
         let prepared_uffd_removal = mm.try_prepare_remove_uffd_ranges(
@@ -15754,7 +15948,11 @@ fn evict_map_fixed_overlaps(
                     &mut live_uffd_woken,
                     &mut live_uffd_retired,
                 );
-                mm.uffd_ranges.take_empty_capacity()
+                if extra_live_uffd.is_none() {
+                    mm.uffd_ranges.take_empty_capacity()
+                } else {
+                    None
+                }
             } else {
                 None
             };
@@ -15846,9 +16044,16 @@ fn evict_map_fixed_overlaps(
         live_uffd_woken.clear_retaining_capacity();
         live_uffd_retired.clear_retaining_capacity();
     }
-    drop(_live_uffd_evict_guard);
-
-    Ok(())
+    if extra_live_uffd.is_some() {
+        Ok(Some(PreallocatedUffdTx {
+            woken: live_uffd_woken,
+            retired: live_uffd_retired,
+            _evict_guard: _live_uffd_evict_guard,
+        }))
+    } else {
+        drop(_live_uffd_evict_guard);
+        Ok(None)
+    }
 }
 
 /// The mappings outlive a failed mlock. Both callers keep the ledger across

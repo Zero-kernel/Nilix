@@ -4118,8 +4118,12 @@ impl UffdEvictGuard {
 impl Drop for UffdEvictGuard {
     fn drop(&mut self) {
         if let Some(mm_arc) = self.mm_arc.take() {
-            let mut mm = mm_arc.lock();
-            mm.uffd_evict_inhibit = false;
+            let retired_cap = {
+                let mut mm = mm_arc.lock();
+                mm.uffd_evict_inhibit = false;
+                mm.uffd_ranges.take_empty_capacity()
+            };
+            drop(retired_cap);
         }
     }
 }
@@ -5096,6 +5100,7 @@ impl MmState {
                             start: r.start,
                             end: start,
                             mode: r.mode,
+                            reg_seq: r.reg_seq,
                             uffd: Arc::clone(&r.uffd),
                         })
                         .map_err(|_| SyscallError::ENOMEM)?;
@@ -5105,6 +5110,7 @@ impl MmState {
                             start: end,
                             end: r.end,
                             mode: r.mode,
+                            reg_seq: r.reg_seq,
                             uffd: Arc::clone(&r.uffd),
                         })
                         .map_err(|_| SyscallError::ENOMEM)?;
@@ -5239,13 +5245,14 @@ impl MmState {
         let mut i = 0usize;
         let mut orig_len = self.uffd_ranges.len();
         while i < orig_len {
-            let (id_matches, r_start, r_end, r_mode) = {
+            let (id_matches, r_start, r_end, r_mode, r_reg_seq) = {
                 let r = &self.uffd_ranges[i];
                 (
                     uffd_id.map_or(true, |id| r.uffd.id == id),
                     r.start,
                     r.end,
                     r.mode,
+                    r.reg_seq,
                 )
             };
             if !id_matches || r_end <= start || r_start >= end {
@@ -5294,6 +5301,7 @@ impl MmState {
                     start: end,
                     end: r_end,
                     mode: r_mode,
+                    reg_seq: r_reg_seq,
                     uffd,
                 };
                 if self.uffd_ranges.push_reserved(right).is_err() {
@@ -37666,6 +37674,7 @@ mod process_hotpath_tests {
                     start: 0x1000_0000,
                     end: 0x1000_4000,
                     mode: 1,
+                    reg_seq: 1,
                     uffd: Arc::clone(&uffd_a),
                 })
                 .expect("push reg a");
@@ -37674,6 +37683,7 @@ mod process_hotpath_tests {
                     start: 0x2000_0000,
                     end: 0x2000_2000,
                     mode: 1,
+                    reg_seq: 1,
                     uffd: Arc::clone(&uffd_b),
                 })
                 .expect("push reg b");
@@ -37682,6 +37692,7 @@ mod process_hotpath_tests {
                     start: 0x5000_0000,
                     end: 0x5000_1000,
                     mode: 1,
+                    reg_seq: 1,
                     uffd: Arc::clone(&uffd_c),
                 })
                 .expect("push reg c");
@@ -37735,7 +37746,9 @@ mod process_hotpath_tests {
 
         // Mixed fast + live eviction: fast trims left of reg A, live splits
         // middle of reg A AND retires reg B; `UffdEvictGuard` arms
-        // `uffd_evict_inhibit == 1` across the unlocked teardown window.
+        // `uffd_evict_inhibit == true` across the unlocked teardown window.
+        // Return `committed` immediately before releasing `mm` so no assertion
+        // can unwind an armed `UffdEvictGuard` while `mm` is still locked.
         let (fast_retired, fast_woken, mut live_woken, mut live_retired, evict_guard) = {
             let mut mm = mm_arc.lock();
             let prepared = mm
@@ -37745,15 +37758,17 @@ mod process_hotpath_tests {
                 )
                 .expect("prepare mixed fast+live removal")
                 .expect("must detect overlapping uffd registrations");
-            let committed = mm.commit_prepared_uffd_removal(prepared, &mm_arc);
+            mm.commit_prepared_uffd_removal(prepared, &mm_arc)
+        };
+        {
+            let mm = mm_arc.lock();
             assert!(mm.uffd_evict_inhibit);
             assert_eq!(mm.uffd_ranges.len(), 3);
             assert_eq!(
                 (mm.uffd_ranges[0].start, mm.uffd_ranges[0].end),
                 (0x1000_1000, 0x1000_4000)
             );
-            committed
-        };
+        }
         assert_eq!(fast_retired.len(), 3);
         assert_eq!(fast_woken.len(), 1);
         assert!(Arc::ptr_eq(&fast_woken[0].0, &uffd_a));
@@ -37864,6 +37879,46 @@ mod process_hotpath_tests {
         assert!(mm_arc.lock().uffd_ranges.is_empty());
         assert_eq!(mm_arc.lock().uffd_ranges.capacity(), 0);
         final_removed.wake_and_drop();
+
+        // Aborted eviction after final close during inhibition: detaching the
+        // last UFFD entry retains capacity while `UffdEvictGuard` is armed, and
+        // dropping `UffdEvictGuard` on an early teardown error automatically
+        // clears `uffd_evict_inhibit` AND reclaims the empty backing capacity.
+        let abort_guard = {
+            let mut mm = mm_arc.lock();
+            mm.uffd_ranges
+                .try_push(crate::userfaultfd::MmUffdRange {
+                    start: 0x7000_0000,
+                    end: 0x7000_2000,
+                    mode: 1,
+                    reg_seq: 1,
+                    uffd: Arc::clone(&uffd_a),
+                })
+                .expect("push reg for abort test");
+            let prepared = mm
+                .try_prepare_remove_uffd_ranges(&[], &[(0x7000_0000, 0x7000_2000)])
+                .expect("prepare abort test")
+                .expect("overlap expected");
+            let (_fr, _fw, _lw, _lr, guard) = mm.commit_prepared_uffd_removal(prepared, &mm_arc);
+            guard
+        };
+        {
+            let mut mm = mm_arc.lock();
+            let cap_while_inhibited = mm.uffd_ranges.capacity();
+            assert!(cap_while_inhibited > 0);
+            assert!(mm.remove_uffd_by_id(uffd_a.id).is_none());
+            assert!(mm.uffd_ranges.is_empty());
+            assert_eq!(mm.uffd_ranges.capacity(), cap_while_inhibited);
+        }
+        // Simulate early teardown error return (dropping guard without running
+        // Phase-3 commit): guard drop must release both inhibit and capacity.
+        drop(abort_guard);
+        {
+            let mm = mm_arc.lock();
+            assert!(!mm.uffd_evict_inhibit);
+            assert!(mm.uffd_ranges.is_empty());
+            assert_eq!(mm.uffd_ranges.capacity(), 0);
+        }
     }
 
     #[test]
