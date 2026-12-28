@@ -172,6 +172,7 @@ static SOCKET_ARC_CHARGES: Mutex<SocketArcChargeTable> = Mutex::new(SocketArcCha
 static NEXT_SOCKET_ARC_GENERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_SOCKET_OWNER_GENERATION: AtomicU64 = AtomicU64::new(1);
 static NEXT_TCP_EGRESS_TOKEN: AtomicU64 = AtomicU64::new(1);
+static NEXT_TCP_CONN_GENERATION: AtomicU64 = AtomicU64::new(1);
 
 fn next_nonzero_generation(counter: &AtomicU64) -> Result<u64, SocketError> {
     counter
@@ -425,6 +426,34 @@ pub fn register_socket_wait_hooks(hooks: &'static dyn SocketWaitHooks) {
     SOCKET_WAIT_HOOKS.call_once(|| hooks);
 }
 
+#[cfg(not(target_os = "none"))]
+static HOSTED_TEST_SOCKET_WAIT_HOOKS: Mutex<Option<&'static dyn SocketWaitHooks>> =
+    Mutex::new(None);
+
+/// Panic-safe RAII guard that temporarily installs `SocketWaitHooks` for a
+/// single hosted test and restores the prior override on drop, preventing
+/// process-global `spin::Once` hook state from leaking into unrelated tests.
+#[cfg(not(target_os = "none"))]
+pub struct ScopedSocketWaitHooksForTest {
+    prev: Option<&'static dyn SocketWaitHooks>,
+}
+
+#[cfg(not(target_os = "none"))]
+impl Drop for ScopedSocketWaitHooksForTest {
+    fn drop(&mut self) {
+        *HOSTED_TEST_SOCKET_WAIT_HOOKS.lock() = self.prev;
+    }
+}
+
+#[cfg(not(target_os = "none"))]
+pub fn install_socket_wait_hooks_for_test(
+    hooks: &'static dyn SocketWaitHooks,
+) -> ScopedSocketWaitHooksForTest {
+    let mut slot = HOSTED_TEST_SOCKET_WAIT_HOOKS.lock();
+    let prev = slot.replace(hooks);
+    ScopedSocketWaitHooksForTest { prev }
+}
+
 /// Read CPU timestamp counter for low-quality entropy fallback.
 ///
 /// Used when CSPRNG is unavailable to provide unpredictable port selection.
@@ -455,6 +484,10 @@ fn rdtsc() -> u64 {
 /// Get the registered wait hooks, if any.
 #[inline]
 fn socket_wait_hooks() -> Option<&'static dyn SocketWaitHooks> {
+    #[cfg(not(target_os = "none"))]
+    if let Some(hooks) = *HOSTED_TEST_SOCKET_WAIT_HOOKS.lock() {
+        return Some(hooks);
+    }
     SOCKET_WAIT_HOOKS.get().copied()
 }
 
@@ -1234,6 +1267,13 @@ impl WaitQueue {
     /// wakeup counter.
     pub fn wake_all(&self) {
         self.wakeup_count.fetch_add(1, Ordering::SeqCst);
+        #[cfg(test)]
+        {
+            let obs = *TEST_WAITQUEUE_WAKE_OBSERVER.lock();
+            if let Some(cb) = obs {
+                cb(self.socket_id.load(Ordering::Acquire));
+            }
+        }
         if let Some(hooks) = socket_wait_hooks() {
             hooks.wake_all(self);
         }
@@ -1249,6 +1289,9 @@ impl WaitQueue {
         self.closed.load(Ordering::Acquire)
     }
 }
+
+#[cfg(test)]
+static TEST_WAITQUEUE_WAKE_OBSERVER: Mutex<Option<fn(u64)>> = Mutex::new(None);
 
 impl Default for WaitQueue {
     fn default() -> Self {
@@ -1973,6 +2016,9 @@ struct DeferredSimOpenComplete {
 struct TcpSocketState {
     /// TCP control block for this stream socket
     control: TcpControlBlock,
+    /// Unique non-zero generation for this attached TCP connection (used to scope
+    /// `FQ_TX_QDISC` flows, horizon waiters, and terminal-teardown purges).
+    conn_gen: u64,
     /// Waiters interested in TCP state transitions (connect/close)
     state_waiters: WaitQueueArc,
     /// Waiters for data availability (recv)
@@ -2007,6 +2053,7 @@ struct TcpSocketState {
 }
 
 struct PreparedTcpWaiters {
+    conn_gen: u64,
     state_waiters: WaitQueueArc,
     data_waiters: WaitQueueArc,
 }
@@ -2014,6 +2061,7 @@ struct PreparedTcpWaiters {
 impl PreparedTcpWaiters {
     fn try_new() -> Result<Self, SocketError> {
         Ok(Self {
+            conn_gen: next_nonzero_generation(&NEXT_TCP_CONN_GENERATION)?,
             state_waiters: WaitQueue::try_new_arc()?,
             data_waiters: WaitQueue::try_new_arc()?,
         })
@@ -2030,6 +2078,7 @@ impl TcpSocketState {
     fn from_prepared(control: TcpControlBlock, waiters: PreparedTcpWaiters) -> Self {
         TcpSocketState {
             control,
+            conn_gen: waiters.conn_gen,
             state_waiters: waiters.state_waiters,
             data_waiters: waiters.data_waiters,
             owning_listener_id: None,
@@ -3074,6 +3123,10 @@ pub struct SocketState {
     rx_dropped: AtomicU64,
     /// TCP state (only populated for stream sockets)
     tcp: Mutex<Option<TcpSocketState>>,
+    /// Lock-free mirror of the currently attached `TcpSocketState::conn_gen` (`0` when
+    /// no live TCB is attached or after terminal teardown), checked by `drain_paced_tx_queue`
+    /// without acquiring `sock.tcp`.
+    active_tcp_conn_gen: AtomicU64,
     /// Listen state (only for listening TCP sockets)
     listen: Mutex<Option<TcpListenState>>,
     /// Socket option: SO_REUSEADDR
@@ -3285,6 +3338,7 @@ impl SocketState {
             tx_datagrams: AtomicU64::new(0),
             rx_dropped: AtomicU64::new(0),
             tcp: Mutex::new(None),
+            active_tcp_conn_gen: AtomicU64::new(0),
             listen: Mutex::new(None),
             opt_reuseaddr: AtomicBool::new(false),
             opt_reuseport: AtomicBool::new(false),
@@ -4854,13 +4908,18 @@ impl SocketState {
         let mut state = TcpSocketState::try_new(control)?;
         state.state_waiters.bind_socket_id(self.id);
         state.data_waiters.bind_socket_id(self.id);
+        let new_gen = state.conn_gen;
         let mut guard = self.tcp.lock();
+        if let Some(old) = guard.as_ref() {
+            let _ = crate::qdisc::fq_purge_tcp_connection_v4(self.net_ns_id.0, old.conn_gen);
+        }
         // Check timestamp mode under `self.tcp.lock()` so a concurrent
         // `setsockopt(SO_TIMESTAMP*)` cannot finish between mode load and install.
         if self.timestamp_mode() != 0 {
             state.control.enable_rx_ts_tracking();
         }
         *guard = Some(state);
+        self.active_tcp_conn_gen.store(new_gen, Ordering::Release);
         Ok(())
     }
 
@@ -4878,6 +4937,24 @@ impl SocketState {
         if let Some(listen) = self.listen.lock().as_ref() {
             listen.accept_waiters.bind_socket_id(id);
         }
+    }
+
+    /// Publish terminal `TcpState::Closed` on a locked `TcpControlBlock`,
+    /// immediately clearing `active_tcp_conn_gen` so concurrent paced drains
+    /// stop submitting segments even before deferred cleanup purges `sch_fq`.
+    #[inline]
+    fn publish_tcp_control_closed_locked(&self, control: &mut TcpControlBlock) {
+        control.state = TcpState::Closed;
+        self.active_tcp_conn_gen.store(0, Ordering::Release);
+    }
+
+    /// Publish terminal `TcpState::Closed` on a locked `TcpSocketState`,
+    /// immediately invalidating `active_tcp_conn_gen` and returning the retired
+    /// connection generation.
+    #[inline]
+    fn publish_tcp_closed_locked(&self, tcp_state: &mut TcpSocketState) -> u64 {
+        self.publish_tcp_control_closed_locked(&mut tcp_state.control);
+        tcp_state.conn_gen
     }
 
     /// Get the current TCP state (if any).
@@ -4931,6 +5008,43 @@ impl SocketState {
                     }
                 }
 
+                // Resolve off-box pacing route & path MTU BEFORE taking `self.tcp`
+                // so route/config locks never nest under `self.tcp`. Applies to both
+                // `AF_INET` and dual-stack `AF_INET6` sockets connected to IPv4-mapped
+                // (`::ffff:a.b.c.d`) peers that share the IPv4 TCP send path.
+                let paced_probe = {
+                    let meta = self.meta_snapshot();
+                    let is_native_v6 = self.domain == SocketDomain::Inet6
+                        && meta
+                            .remote_ip6
+                            .map(crate::ipv6::Ipv6Addr)
+                            .is_some_and(|a| a.to_ipv4_mapped().is_none() && !a.is_unspecified());
+                    if is_native_v6 {
+                        None
+                    } else {
+                        match (
+                            meta.local_ip.map(Ipv4Addr),
+                            meta.local_port,
+                            meta.remote_ip.map(Ipv4Addr),
+                            meta.remote_port,
+                        ) {
+                            (Some(li), Some(lp), Some(ri), Some(rp))
+                                if !(li.is_loopback() && ri.is_loopback())
+                                    && crate::stack::is_paced_offbox_v4(
+                                        self.net_ns_id.0,
+                                        ri,
+                                        1,
+                                    ) =>
+                            {
+                                let path_mtu =
+                                    crate::stack::ipv4_tcp_path_mtu(self.net_ns_id.0, ri);
+                                Some((li, lp, ri, rp, path_mtu))
+                            }
+                            _ => None,
+                        }
+                    }
+                };
+
                 // (3) Connection TCB (single `tcp` lock).
                 let tg = self.tcp.lock();
                 match tg.as_ref() {
@@ -4973,8 +5087,41 @@ impl SocketState {
                         let writable = if !early_tfo && !state.can_send() {
                             true
                         } else {
-                            cb.send_window_available() > 0
-                                && cb.send_buffer_bytes < TCP_MAX_SEND_BUFFER_BYTES
+                            let buf_ready = cb.send_window_available() > 0
+                                && cb.send_buffer_bytes < TCP_MAX_SEND_BUFFER_BYTES;
+                            if !buf_ready {
+                                false
+                            } else if let Some((li, lp, ri, rp, path_mtu)) = paced_probe {
+                                let pacing_rate = cb.pacing_rate_bps();
+                                if pacing_rate > 0 {
+                                    let (mss, tcp_hdr_len) =
+                                        SocketTable::offbox_tcp_data_mss(cb, path_mtu);
+                                    let wire_len =
+                                        mss.saturating_add(tcp_hdr_len).saturating_add(34);
+                                    let now_ns = crate::socket::socket_wait_hooks_monotonic_ns()
+                                        .unwrap_or_else(|| {
+                                            crate::socket::socket_wait_hooks_get_ticks()
+                                                .unwrap_or(1)
+                                                .saturating_mul(1_000_000)
+                                        });
+                                    crate::qdisc::fq_flow_available_slots_v4_for_socket(
+                                        self.net_ns_id.0,
+                                        li,
+                                        ri,
+                                        lp,
+                                        rp,
+                                        tcp.conn_gen,
+                                        Some(self.id),
+                                        wire_len,
+                                        pacing_rate,
+                                        now_ns,
+                                    ) > 0
+                                } else {
+                                    true
+                                }
+                            } else {
+                                true
+                            }
                         };
                         SockPollReadiness {
                             readable,
@@ -5063,8 +5210,8 @@ impl SocketState {
             .is_some_and(|ts| ts.control.passive_egress_confirmed)
     }
 
-    #[cfg(test)]
-    pub(crate) fn setup_active_tcp_for_test(
+    #[cfg(any(test, not(target_os = "none")))]
+    pub fn setup_active_tcp_for_test(
         &self,
         local_ip: Ipv4Addr,
         local_port: u16,
@@ -5075,6 +5222,17 @@ impl SocketState {
         self.bind_local(local_ip, local_port);
         self.set_remote(remote_ip, remote_port);
         self.attach_tcp(control)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tcp_segment_paced_pending_for_test(&self, seq: u32) -> bool {
+        let g = self.tcp.lock();
+        g.as_ref().is_some_and(|t| {
+            t.control
+                .send_buffer
+                .iter()
+                .any(|s| s.seq == seq && s.is_paced_pending())
+        })
     }
 
     #[cfg(test)]
@@ -5090,11 +5248,44 @@ impl SocketState {
         }
     }
 
-    /// Wake TCP state waiters (called when state transitions occur).
     /// Wake TCP state waiters (called on connect/close/ACK send-window progress).
     pub fn wake_tcp_waiters(&self) {
         if let Some(waiters) = self.tcp_waiters() {
             waiters.wake_all();
+        }
+    }
+
+    /// Return the currently attached live TCP connection generation (`0` if
+    /// unconnected or terminally closed/reset).
+    #[inline]
+    pub fn active_tcp_conn_gen(&self) -> u64 {
+        self.active_tcp_conn_gen.load(Ordering::Acquire)
+    }
+
+    /// Capture the current TCP state waitqueue and wake epoch BEFORE checking
+    /// write admission so blocking writers never miss a concurrent wakeup or
+    /// race TCB replacement.
+    pub fn tcp_writable_wait_snapshot(&self) -> Option<TcpWritableWaiter> {
+        let waiters = self.tcp_waiters()?;
+        let epoch = waiters.wake_epoch();
+        Some(TcpWritableWaiter { waiters, epoch })
+    }
+
+    /// Epoch-aware wait for TCP send window / buffer / TSQ pacing headroom.
+    pub fn wait_tcp_writable_since(
+        &self,
+        snapshot: Option<TcpWritableWaiter>,
+        timeout_ns: Option<u64>,
+    ) -> Result<(), SocketError> {
+        let Some(waiter) = snapshot.or_else(|| self.tcp_writable_wait_snapshot()) else {
+            return Err(SocketError::InvalidState);
+        };
+        match waiter.waiters.wait_since(waiter.epoch, timeout_ns) {
+            WaitOutcome::Woken => Ok(()),
+            WaitOutcome::TimedOut => Err(SocketError::WouldBlock),
+            WaitOutcome::Interrupted => Err(SocketError::Interrupted),
+            WaitOutcome::Closed => Err(SocketError::Closed),
+            WaitOutcome::NoProcess => Err(SocketError::WouldBlock),
         }
     }
 
@@ -5606,8 +5797,11 @@ impl Drop for SocketState {
         // strong_count). Paths that null the TCB first (detach_tcp_uncharged /
         // cleanup_tcp_connection) zero the mirror, so Drop then reads None and
         // uncharges 0 — each residual is uncharged EXACTLY once.
-        if self.net_ns_id != NamespaceId(0) {
-            if let Some(ts) = self.tcp.get_mut().as_mut() {
+        if let Some(ts) = self.tcp.get_mut().as_mut() {
+            let conn_gen = ts.conn_gen;
+            self.active_tcp_conn_gen.store(0, Ordering::Release);
+            let _ = crate::qdisc::fq_purge_tcp_connection_v4(self.net_ns_id.0, conn_gen);
+            if self.net_ns_id != NamespaceId(0) {
                 let charged = ts.control.ns_charged_send_bytes;
                 if charged > 0 {
                     socket_table().uncharge_ns_send_residual(self.net_ns_id, charged);
@@ -5631,6 +5825,29 @@ impl Drop for SocketState {
             }
         }
     }
+}
+
+/// Captured TCP writable waitqueue and wake epoch for lost-wakeup-free blocking sends.
+pub struct TcpWritableWaiter {
+    waiters: WaitQueueArc,
+    epoch: u64,
+}
+
+/// Outcome of [`SocketTable::tcp_send_paced`]: either segments were atomically
+/// enqueued into `FQ_TX_QDISC` under `sock.tcp` (ready for lock-free drain), or
+/// returned for direct unpaced transmission (loopback, virtual interface, or
+/// unpaced rate). Device-preparation errors on active off-box paced routes are
+/// propagated before committing TCP state.
+pub enum TcpSendOutcome {
+    PacedEnqueued {
+        bytes_sent: usize,
+        seg_count: usize,
+        now_ns: u64,
+    },
+    Direct {
+        bytes_sent: usize,
+        segments: mm::AdmittedVec<WirePacket>,
+    },
 }
 
 /// Socket statistics.
@@ -7117,6 +7334,57 @@ impl SocketTable {
     ///
     /// The most recently received OOO range is placed first in the SACK block
     /// list per RFC 2018 Section 3 recommendation.
+    /// Pure serialization of a TCP segment without mutating ACK or advertised
+    /// receive-window bookkeeping on `tcb` so callers can defer bookkeeping
+    /// until admission succeeds.
+    #[allow(clippy::too_many_arguments)]
+    fn try_serialize_tcb_segment(
+        tcb: &TcpControlBlock,
+        src_ip: Ipv4Addr,
+        dst_ip: Ipv4Addr,
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        window: u16,
+        payload: &[u8],
+        now_ms: u64,
+    ) -> Result<WirePacket, crate::tcp::TcpError> {
+        if tcb.ts_enabled && (flags & TCP_FLAG_RST) == 0 {
+            let opts = [
+                TcpOptionKind::Nop,
+                TcpOptionKind::Nop,
+                TcpOptionKind::Timestamps {
+                    ts_val: tcb.current_ts_val(now_ms),
+                    ts_ecr: tcb.ts_recent,
+                },
+            ];
+            try_build_tcp_segment_with_options(
+                src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, &opts, payload,
+            )
+        } else {
+            try_build_tcp_segment_admitted(
+                src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, payload,
+            )
+        }
+    }
+
+    #[inline]
+    fn commit_tcb_segment_ack_bookkeeping(
+        tcb: &mut TcpControlBlock,
+        ack: u32,
+        flags: u8,
+        window: u16,
+    ) {
+        if (flags & TCP_FLAG_ACK) != 0 && ack == tcb.rcv_nxt {
+            tcb.record_ack_sent();
+            if (flags & (TCP_FLAG_SYN | TCP_FLAG_RST)) == 0 {
+                tcb.record_rcv_adv(ack, window);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn try_build_tcb_segment(
         tcb: &mut TcpControlBlock,
@@ -7131,29 +7399,10 @@ impl SocketTable {
         payload: &[u8],
         now_ms: u64,
     ) -> Result<WirePacket, crate::tcp::TcpError> {
-        let pkt = if tcb.ts_enabled && (flags & TCP_FLAG_RST) == 0 {
-            let opts = [
-                TcpOptionKind::Nop,
-                TcpOptionKind::Nop,
-                TcpOptionKind::Timestamps {
-                    ts_val: tcb.current_ts_val(now_ms),
-                    ts_ecr: tcb.ts_recent,
-                },
-            ];
-            try_build_tcp_segment_with_options(
-                src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, &opts, payload,
-            )?
-        } else {
-            try_build_tcp_segment_admitted(
-                src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, payload,
-            )?
-        };
-        if (flags & TCP_FLAG_ACK) != 0 && ack == tcb.rcv_nxt {
-            tcb.record_ack_sent();
-            if (flags & (TCP_FLAG_SYN | TCP_FLAG_RST)) == 0 {
-                tcb.record_rcv_adv(ack, window);
-            }
-        }
+        let pkt = Self::try_serialize_tcb_segment(
+            tcb, src_ip, dst_ip, src_port, dst_port, seq, ack, flags, window, payload, now_ms,
+        )?;
+        Self::commit_tcb_segment_ack_bookkeeping(tcb, ack, flags, window);
         Ok(pkt)
     }
 
@@ -8363,7 +8612,8 @@ impl SocketTable {
     /// even across sibling sockets in the same namespace (no read-then-commit
     /// TOCTOU). On success the per-TCB mirror is advanced by the SAME amount so the
     /// invariant `per_ns_send_bytes[ns] == Σ live tcb.ns_charged_send_bytes` holds.
-    /// Fails closed (`WouldBlock` -> caller retries after ACKs drain) at the cap;
+    /// Fails closed (`Tx(NoBuffers)` -> `ENOBUFS`) at the cap so callers never
+    /// sleep indefinitely waiting on a sibling socket's namespace refund;
     /// the reservation is all-or-nothing (never partially applied on failure).
     /// Root (ns 0) / zero are no-ops. Caller holds `sock.tcp.lock()`; nests
     /// `per_ns_send_bytes` as a pure leaf.
@@ -8380,7 +8630,7 @@ impl SocketTable {
         let current = counts.get(&ns_id).copied().unwrap_or(0);
         let projected = match current.checked_add(additional) {
             Some(p) if p <= Self::MAX_SEND_BYTES_PER_NS => p,
-            _ => return Err(SocketError::WouldBlock),
+            _ => return Err(SocketError::Tx(crate::TxError::NoBuffers)),
         };
         if let Some(e) = counts.get_mut(&ns_id) {
             *e = projected;
@@ -8394,6 +8644,43 @@ impl SocketTable {
         }
         tcb.ns_charged_send_bytes = tcb.ns_charged_send_bytes.saturating_add(additional);
         Ok(())
+    }
+
+    /// Reserve up to `desired` aggregate send bytes from the namespace's
+    /// TX-memory budget atomically under `per_ns_send_bytes.lock()`, permitting
+    /// partial progress whenever positive headroom remains and returning
+    /// non-waitable `Tx(NoBuffers)` (`ENOBUFS`) when the namespace budget is
+    /// completely exhausted (preventing blocking writers from stranding on a
+    /// sibling socket's ACK).
+    fn try_charge_ns_send_up_to(
+        &self,
+        ns_id: NamespaceId,
+        tcb: &mut TcpControlBlock,
+        desired: usize,
+    ) -> Result<usize, SocketError> {
+        if ns_id == NamespaceId(0) || desired == 0 {
+            return Ok(desired);
+        }
+        let mut counts = self.per_ns_send_bytes.lock();
+        let current = counts.get(&ns_id).copied().unwrap_or(0);
+        let headroom = Self::MAX_SEND_BYTES_PER_NS.saturating_sub(current);
+        if headroom == 0 {
+            return Err(SocketError::Tx(crate::TxError::NoBuffers));
+        }
+        let granted = desired.min(headroom);
+        let projected = current.saturating_add(granted);
+        if let Some(e) = counts.get_mut(&ns_id) {
+            *e = projected;
+        } else {
+            counts
+                .ensure_capacity_for(1)
+                .map_err(|_| SocketError::NoMemory)?;
+            counts
+                .insert_unique_reserved(ns_id, projected)
+                .map_err(|_| SocketError::NoMemory)?;
+        }
+        tcb.ns_charged_send_bytes = tcb.ns_charged_send_bytes.saturating_add(granted);
+        Ok(granted)
     }
 
     /// Reconcile the namespace TX-memory counter toward this TCB's LIVE
@@ -8482,8 +8769,10 @@ impl SocketTable {
         mut next: TcpSocketState,
         apply_keepalive: bool,
     ) {
+        let new_gen = next.conn_gen;
         let mut g = sock.tcp.lock();
         if let Some(ts) = g.as_mut() {
+            let _ = crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, ts.conn_gen);
             let charged = ts.control.ns_charged_send_bytes;
             if charged > 0 {
                 self.uncharge_ns_send_residual(sock.net_ns_id, charged);
@@ -8507,11 +8796,13 @@ impl SocketTable {
         }
         let _ = sock.take_pending_error_if(110);
         *g = Some(next);
+        sock.active_tcp_conn_gen.store(new_gen, Ordering::Release);
     }
 
     fn detach_tcp_uncharged(&self, sock: &SocketArc) {
         let mut g = sock.tcp.lock();
         if let Some(ts) = g.as_mut() {
+            let _ = crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, ts.conn_gen);
             let charged = ts.control.ns_charged_send_bytes;
             if charged > 0 {
                 self.uncharge_ns_send_residual(sock.net_ns_id, charged);
@@ -8529,6 +8820,7 @@ impl SocketTable {
             ts.pending_tfo_segments = None;
         }
         *g = None;
+        sock.active_tcp_conn_gen.store(0, Ordering::Release);
     }
 
     /// Reserve and immediately charge `len` bytes against `per_ns_recv_bytes` for a
@@ -12663,6 +12955,116 @@ impl SocketTable {
         cap_id: CapId,
         payload: &[u8],
     ) -> Result<(usize, mm::AdmittedVec<WirePacket>), SocketError> {
+        match self.tcp_send_inner(sock, current, cap_id, payload, None, None, None)? {
+            TcpSendOutcome::Direct {
+                bytes_sent,
+                segments,
+            } => Ok((bytes_sent, segments)),
+            TcpSendOutcome::PacedEnqueued { .. } => {
+                unreachable!("tcp_send without pacing prep never returns PacedEnqueued")
+            }
+        }
+    }
+
+    /// Transactional paced TCPv4 send: prepares off-box route/device pin before
+    /// `sock.tcp`, revalidates the connection generation and 4-tuple under
+    /// `sock.tcp`, then atomically checks TSQ capacity, segments payload,
+    /// enqueues into `FQ_TX_QDISC` (a leaf lock), and commits ONLY the accepted
+    /// prefix to `send_buffer` and `snd_nxt` in strict TCP sequence order.
+    pub fn tcp_send_paced(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        payload: &[u8],
+        ttl: u8,
+    ) -> Result<TcpSendOutcome, SocketError> {
+        self.tcp_send_inner(sock, current, cap_id, payload, Some(ttl), None, None)
+    }
+
+    /// Connection-generation-bound variant of [`Self::tcp_send_paced`] used across
+    /// blocking syscall retries so a concurrent RST + reconnect on the same socket
+    /// can never silently commit old-connection bytes into a replacement TCB.
+    pub fn tcp_send_paced_for_gen(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        payload: &[u8],
+        ttl: u8,
+        expected_conn_gen: u64,
+    ) -> Result<TcpSendOutcome, SocketError> {
+        self.tcp_send_inner(
+            sock,
+            current,
+            cap_id,
+            payload,
+            Some(ttl),
+            Some(expected_conn_gen),
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_established_tcp_for_test(
+        &self,
+        sock: &SocketArc,
+        control: TcpControlBlock,
+    ) {
+        let local_ip = control.key.local_ip;
+        let local_port = control.key.local_port;
+        let remote_ip = control.key.remote_ip;
+        let remote_port = control.key.remote_port;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(control).expect("attach test tcp");
+        self.tcp_conns
+            .lock()
+            .try_insert(
+                (
+                    sock.net_ns_id,
+                    u32::from_be_bytes(local_ip.0),
+                    local_port,
+                    u32::from_be_bytes(remote_ip.0),
+                    remote_port,
+                ),
+                Arc::downgrade(sock),
+            )
+            .expect("insert test tcp conn");
+    }
+
+    #[cfg(test)]
+    fn tcp_send_paced_with_test_prep(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        payload: &[u8],
+        ttl: u8,
+        prep: crate::stack::PacedTxPrep,
+    ) -> Result<TcpSendOutcome, SocketError> {
+        self.tcp_send_inner(
+            sock,
+            current,
+            cap_id,
+            payload,
+            Some(ttl),
+            None,
+            Some(Ok(prep)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tcp_send_inner(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        payload: &[u8],
+        paced_ttl: Option<u8>,
+        caller_expected_gen: Option<u64>,
+        override_prep: Option<Result<crate::stack::PacedTxPrep, crate::TxError>>,
+    ) -> Result<TcpSendOutcome, SocketError> {
         // Validate socket type
         if sock.ty != SocketType::Stream || sock.proto != SocketProtocol::Tcp {
             return Err(SocketError::InvalidType);
@@ -12676,6 +13078,25 @@ impl SocketTable {
         if payload.len() > TCP_MAX_SEND_SIZE {
             return Err(SocketError::MessageTooLarge);
         }
+
+        // Capture connection generation BEFORE reading endpoint metadata and
+        // running route/device preparation so a concurrent RST + reconnect on
+        // this socket cannot commit old-connection bytes into a new TCB.
+        let expected_conn_gen = match caller_expected_gen {
+            Some(g) => {
+                if g == 0 || sock.active_tcp_conn_gen() != g {
+                    return Err(SocketError::InvalidState);
+                }
+                g
+            }
+            None => {
+                let g = sock.active_tcp_conn_gen();
+                if g == 0 {
+                    return Err(SocketError::InvalidState);
+                }
+                g
+            }
+        };
 
         // Get connection endpoints from metadata
         let meta = sock.meta_snapshot();
@@ -12698,13 +13119,47 @@ impl SocketTable {
         ctx.cap = Some(cap_id);
         hook_net_send(current, &ctx, payload.len())?;
 
-        // Query egress link MTU before taking `sock.tcp` so physical/virtual
-        // IPv4 TCP segments respect the namespace's current MTU.
+        // Query egress link MTU, off-box pacing route eligibility, and authorized
+        // TX device pin BEFORE taking `sock.tcp` so route/config/device locks
+        // never nest under `sock.tcp`.
+        let is_loopback = local_ip.is_loopback() && remote_ip.is_loopback();
         let path_mtu = crate::stack::ipv4_tcp_path_mtu(sock.net_ns_id.0, remote_ip);
+        let is_offbox_paced_route =
+            !is_loopback && crate::stack::is_paced_offbox_v4(sock.net_ns_id.0, remote_ip, 1);
+        let paced_prep_res: Option<(u8, Result<crate::stack::PacedTxPrep, crate::TxError>)> =
+            if let Some(ttl) = paced_ttl {
+                if is_offbox_paced_route && !payload.is_empty() {
+                    let res = match override_prep {
+                        Some(r) => r,
+                        None => crate::stack::prepare_paced_tx_v4(
+                            sock.net_ns_id.0,
+                            Some(local_ip),
+                            remote_ip,
+                        ),
+                    };
+                    Some((ttl, res))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
 
         // Build segment under TCP lock
         let mut guard = sock.tcp.lock();
         let tcp_state = guard.as_mut().ok_or(SocketError::InvalidState)?;
+
+        // Revalidate connection generation and 4-tuple under `sock.tcp` so a
+        // concurrent teardown + reconnect cannot accept data prepared for an
+        // earlier connection.
+        if tcp_state.conn_gen != expected_conn_gen
+            || tcp_state.control.key.local_ip != local_ip
+            || tcp_state.control.key.local_port != local_port
+            || tcp_state.control.key.remote_ip != remote_ip
+            || tcp_state.control.key.remote_port != remote_port
+        {
+            return Err(SocketError::InvalidState);
+        }
 
         // Must be in a send-capable state (ESTABLISHED, CLOSE_WAIT, or an
         // early-accepted RFC 7413 TFO passive child in SYN-RECEIVED).
@@ -12722,11 +13177,17 @@ impl SocketTable {
         // and LSM policy are validated, return allocation-free without touching
         // congestion, idle, retransmission, or accounting state.
         if payload.is_empty() {
-            return Ok((0, mm::AdmittedVec::new(HeapClass::SocketObject)));
+            return Ok(TcpSendOutcome::Direct {
+                bytes_sent: 0,
+                segments: mm::AdmittedVec::new(HeapClass::SocketObject),
+            });
         }
 
-        // Get current timestamp for idle validation and retransmission tracking
+        // Get current timestamp for idle validation and retransmission tracking,
+        // and high-resolution monotonic timestamp for FQ EDT pacing domain.
         let now_ms = self.time_wait_now();
+        let now_ns =
+            socket_wait_hooks_monotonic_ns().unwrap_or_else(|| now_ms.saturating_mul(1_000_000));
 
         // RFC 2861 idle cwnd validation - reduce cwnd if connection was idle
         // This prevents bursting with a stale (potentially large) cwnd after idle periods
@@ -12736,7 +13197,6 @@ impl SocketTable {
         // large `lo` MTU) so 4-16 KiB local stream writes transmit as a single
         // segment with a commensurately sized initial congestion window, while
         // external interfaces strictly preserve `TCP_ETHERNET_MSS` (1460 B).
-        let is_loopback = local_ip.is_loopback() && remote_ip.is_loopback();
         if is_loopback && tcp_state.control.snd_mss < TCP_LOOPBACK_MSS {
             tcp_state.control.snd_mss = TCP_LOOPBACK_MSS;
             let lb_iw = initial_cwnd(TCP_LOOPBACK_MSS);
@@ -12745,30 +13205,82 @@ impl SocketTable {
             }
         }
 
-        // POSIX SOCK_STREAM partial-write semantics.
-        // Respect peer-advertised send window, cwnd, and per-socket send buffer
-        // cap: admit up to min(window_avail, buf_avail) bytes and return
-        // WouldBlock (EAGAIN) only when 0 bytes can be admitted — matching
-        // poll_readiness() EPOLLOUT so non-blocking servers (nginx) drain cleanly.
+        // Compute effective segment MSS before admission so TSQ pacing backpressure
+        // bounds admitted bytes to exact available qdisc flow slots and off-box
+        // sends honor peer-negotiated MSS (`effective_wire_data_mss()`), timestamps,
+        // and path MTU identically to `poll_readiness()`.
+        let (mss, tcp_hdr_len) = if is_loopback {
+            let tcp_hdr_len = TCP_HEADER_MIN_LEN
+                + if tcp_state.control.ts_enabled {
+                    crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
+                } else {
+                    0
+                };
+            (
+                tcp_state
+                    .control
+                    .effective_data_mss(TCP_LOOPBACK_MSS as usize),
+                tcp_hdr_len,
+            )
+        } else {
+            Self::offbox_tcp_data_mss(&tcp_state.control, path_mtu)
+        };
+
+        // POSIX SOCK_STREAM partial-write semantics + TSQ pacing backpressure.
+        // Respect peer-advertised send window, cwnd, per-socket send buffer cap,
+        // and the `sch_fq` per-flow pacing queue limit/horizon so off-box bulk
+        // sends never overflow the qdisc into self-inflicted packet drops.
+        let conn_gen = tcp_state.conn_gen;
+        let pacing_rate_bps = tcp_state.control.pacing_rate_bps();
+        // When pacing is active on an off-box route, propagate device preparation
+        // failures BEFORE committing TCP state rather than silently falling back
+        // to direct TX that could overtake queued paced packets.
+        let active_paced = if pacing_rate_bps > 0 {
+            match paced_prep_res {
+                Some((ttl, Ok(prep))) => Some((ttl, prep)),
+                Some((_, Err(err))) => return Err(SocketError::Tx(err)),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let wire_len = mss.saturating_add(tcp_hdr_len).saturating_add(34);
+        let fq_src_ip = active_paced
+            .map(|(_, prep)| prep.effective_src)
+            .unwrap_or(local_ip);
         let window_avail = tcp_state.control.send_window_available() as usize;
         let buf_avail =
             TCP_MAX_SEND_BUFFER_BYTES.saturating_sub(tcp_state.control.send_buffer_bytes);
-        let send_cap = window_avail.min(buf_avail);
+        let tsq_cap = if is_offbox_paced_route && pacing_rate_bps > 0 {
+            let avail_segs = crate::qdisc::fq_flow_available_slots_v4_for_socket(
+                sock.net_ns_id.0,
+                fq_src_ip,
+                remote_ip,
+                local_port,
+                remote_port,
+                conn_gen,
+                Some(sock.id),
+                wire_len,
+                pacing_rate_bps,
+                now_ns,
+            );
+            avail_segs.saturating_mul(mss)
+        } else {
+            usize::MAX
+        };
+        let send_cap = window_avail.min(buf_avail).min(tsq_cap);
         if send_cap == 0 {
             return Err(SocketError::WouldBlock);
         }
         let payload = &payload[..payload.len().min(send_cap)];
 
-        // per-namespace TX-memory budget — reserve the requested
-        // payload.len() before segmentation while TCP lock is held. The reservation
-        // will be reconciled to the actual buffered amount after segmentation,
-        // eliminating the post-buffer fallible charge that caused accounting desync.
-        // Original R184-3 claimed a TOCTOU race between charge and reconcile, but
-        // the TCP lock serializes send and ACK paths — no race exists. However,
-        // charging AFTER buffering with ? operator (R184-3 line 6871) created a
-        // real bug: charge failure left segments in send_buffer without incrementing
-        // send_buffer_bytes, causing permanent desync.
-        self.try_charge_ns_send(sock.net_ns_id, &mut tcp_state.control, payload.len())?;
+        // per-namespace TX-memory budget — reserve up to `payload.len()`
+        // atomically before segmentation while TCP lock is held. Partial
+        // headroom produces a partial send; full exhaustion returns `ENOBUFS`
+        // rather than stranding a blocking writer on a sibling socket's ACK.
+        let ns_granted =
+            self.try_charge_ns_send_up_to(sock.net_ns_id, &mut tcp_state.control, payload.len())?;
+        let payload = &payload[..ns_granted];
 
         // Get current sequence numbers
         let base_seq = tcp_state.control.snd_nxt;
@@ -12776,35 +13288,23 @@ impl SocketTable {
 
         // Advertise our scaled receive window
         let advertised_wnd = Self::current_adv_window(&tcp_state.control);
-
-        // TCP segmentation: split payload into MSS-sized chunks capped by the
-        // egress interface MTU minus IPv4 and TCP headers (including options).
-        let base_mss = if is_loopback {
-            TCP_LOOPBACK_MSS as usize
+        let flow_hash = if active_paced.is_some() {
+            crate::qdisc::fq_flow_hash_v4(
+                sock.net_ns_id.0,
+                fq_src_ip,
+                remote_ip,
+                local_port,
+                remote_port,
+            )
         } else {
-            TCP_ETHERNET_MSS as usize
+            0
         };
-        let mut mss = tcp_state.control.effective_data_mss(base_mss);
-        if let Some(mtu) = path_mtu {
-            let tcp_hdr_len = TCP_HEADER_MIN_LEN
-                + if tcp_state.control.ts_enabled {
-                    crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
-                } else {
-                    0
-                };
-            let mtu_payload_cap = mtu
-                .saturating_sub(crate::ipv4::IPV4_HEADER_MIN_LEN + tcp_hdr_len)
-                .max(1);
-            mss = mss.min(mtu_payload_cap);
-        }
-        // Start with Vec::new() instead of Vec::with_capacity so
-        // the segments list itself has no infallible reservation. Each slot is
-        // reserved fallibly inside the loop via try_reserve(1) before push.
-        // Both each serialized packet and the owner-list backing
-        // participate in aggregate admission for their complete lifetimes.
         let mut segments: mm::AdmittedVec<WirePacket> =
             mm::AdmittedVec::new(HeapClass::SocketObject);
+        let mut enqueued_segs = 0usize;
+        let mut enqueue_err: Option<crate::qdisc::FqEnqueueError> = None;
         let mut offset = 0usize;
+        let mut last_sent_ms = now_ms;
 
         while offset < payload.len() {
             let end = core::cmp::min(offset + mss, payload.len());
@@ -12820,15 +13320,12 @@ impl SocketTable {
                     0
                 };
 
-            // Reserve space in the output segments Vec before
-            // building the segment. If we cannot even reserve the slot, break
-            // now — no data was buffered for retransmission for this chunk.
-            if segments.try_reserve(1).is_err() {
+            if active_paced.is_none() && segments.try_reserve(1).is_err() {
                 break;
             }
 
-            let segment = match Self::try_build_tcb_segment(
-                &mut tcp_state.control,
+            let segment = match Self::try_serialize_tcb_segment(
+                &tcp_state.control,
                 local_ip,
                 remote_ip,
                 local_port,
@@ -12844,11 +13341,8 @@ impl SocketTable {
                 Err(_) => break,
             };
 
-            // Buffer segment for potential retransmission
-            // This enables reliable delivery: segments are kept until ACKed
-            // Fallible allocation for retransmission buffer copy.
-            // Both queue backing and owned retransmit payload are
-            // globally admitted before publication.
+            // Prepare retransmission storage BEFORE FQ enqueue so that once FQ
+            // accepts a segment, recording it in `send_buffer` cannot fail.
             if tcp_state
                 .control
                 .send_buffer
@@ -12862,58 +13356,140 @@ impl SocketTable {
                     Ok(data) => data,
                     Err(_) => break,
                 };
-            if tcp_state
-                .control
-                .send_buffer
-                .push_reserved(TcpSegment::new(seq, retrans_data, now_ms, false))
-                .is_err()
-            {
-                break;
+            if let Some((ttl, prep)) = active_paced {
+                let item = crate::qdisc::FqTxTcpSegment {
+                    sock_id: Some(sock.id),
+                    conn_gen,
+                    src_ip: Some(local_ip),
+                    dst_ip: remote_ip,
+                    net_ns_id: sock.net_ns_id.0,
+                    ttl,
+                    mss: mss.min(u16::MAX as usize) as u16,
+                    tx_device_pin: prep.tx_device_pin,
+                    segment,
+                };
+                let edt_ns =
+                    match crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, pacing_rate_bps, now_ns)
+                    {
+                        Ok(edt_ns) => edt_ns,
+                        Err((err, _rejected)) => {
+                            enqueue_err = Some(err);
+                            break;
+                        }
+                    };
+                // Anchor loss-detection timestamps at the segment's scheduled
+                // paced departure time so RTO/RACK/TLP never retransmit while
+                // the original packet is still waiting in `sch_fq`.
+                let edt_delta_ms = edt_ns.saturating_sub(now_ns).div_ceil(1_000_000);
+                let prev_sent_ms = tcp_state
+                    .control
+                    .send_buffer
+                    .back()
+                    .map_or(now_ms, |seg| seg.sent_at());
+                let seg_sent_ms = now_ms.saturating_add(edt_delta_ms).max(prev_sent_ms);
+                if tcp_state
+                    .control
+                    .send_buffer
+                    .push_reserved(TcpSegment::new_paced(seq, retrans_data, seg_sent_ms))
+                    .is_err()
+                {
+                    break;
+                }
+                Self::commit_tcb_segment_ack_bookkeeping(
+                    &mut tcp_state.control,
+                    ack,
+                    flags,
+                    advertised_wnd,
+                );
+                last_sent_ms = last_sent_ms.max(seg_sent_ms);
+                enqueued_segs = enqueued_segs.saturating_add(1);
+                offset = end;
+            } else {
+                if tcp_state
+                    .control
+                    .send_buffer
+                    .push_reserved(TcpSegment::new(seq, retrans_data, now_ms, false))
+                    .is_err()
+                {
+                    break;
+                }
+                if segments.try_push(segment).is_err() {
+                    break;
+                }
+                Self::commit_tcb_segment_ack_bookkeeping(
+                    &mut tcp_state.control,
+                    ack,
+                    flags,
+                    advertised_wnd,
+                );
+                offset = end;
             }
-
-            if segments.try_push(segment).is_err() {
-                // Capacity was just prepared; treat invariant failure as OOM
-                // and leave sequence/accounting at the last committed chunk.
-                break;
-            }
-            offset = end;
         }
 
-        // Use `offset` (actual bytes buffered) not `payload.len()`.
-        // When try_reserve_exact fails mid-loop, only `offset` bytes have
-        // retransmission buffers. Advancing snd_nxt past unbuffered data
-        // causes irrecoverable sequence number corruption on packet loss.
+        // Use `offset` (actual bytes buffered/enqueued) not `payload.len()`.
         if offset == 0 {
-            // Nothing was buffered — refund the full speculative
-            // reservation before exit. reconcile_ns_send trues the per-ns counter
-            // to match send_buffer_bytes (still zero), releasing the reservation.
             self.reconcile_ns_send(sock.net_ns_id, &mut tcp_state.control);
+            if matches!(
+                enqueue_err,
+                Some(crate::qdisc::FqEnqueueError::HorizonExceeded)
+            ) {
+                let _ = crate::qdisc::fq_flow_available_slots_v4_for_socket(
+                    sock.net_ns_id.0,
+                    fq_src_ip,
+                    remote_ip,
+                    local_port,
+                    remote_port,
+                    conn_gen,
+                    Some(sock.id),
+                    wire_len,
+                    pacing_rate_bps,
+                    now_ns,
+                );
+            }
             drop(guard);
-            return Err(SocketError::NoMemory);
+            return Err(match enqueue_err {
+                Some(
+                    crate::qdisc::FqEnqueueError::FlowLimit
+                    | crate::qdisc::FqEnqueueError::HorizonExceeded,
+                ) => SocketError::WouldBlock,
+                Some(
+                    crate::qdisc::FqEnqueueError::GlobalLimit
+                    | crate::qdisc::FqEnqueueError::FlowTableFull,
+                ) => SocketError::Tx(crate::TxError::NoBuffers),
+                Some(crate::qdisc::FqEnqueueError::DeviceStale) => {
+                    SocketError::Tx(crate::TxError::FirewallDenied)
+                }
+                Some(crate::qdisc::FqEnqueueError::ConnectionPurged) => SocketError::Closed,
+                Some(crate::qdisc::FqEnqueueError::NoMemory) | None => SocketError::NoMemory,
+            });
         }
 
         tcp_state.control.send_buffer_bytes =
             tcp_state.control.send_buffer_bytes.saturating_add(offset);
-
-        // Reconcile the speculative reservation to the actual buffered
-        // amount. send_buffer_bytes now reflects `offset` bytes; reconcile_ns_send
-        // refunds (payload.len() - offset) by trueing the per-ns counter to match
-        // the updated send_buffer_bytes. This eliminates the post-buffer fallible
-        // charge that caused accounting desync when charge failed after buffering.
         self.reconcile_ns_send(sock.net_ns_id, &mut tcp_state.control);
-
         tcp_state.control.snd_nxt = base_seq.wrapping_add(offset as u32);
 
         // Record activity timestamp for idle detection (RFC 2861) and arm RFC 8985 TLP.
         tcp_state.control.last_activity = now_ms;
-        tcp_state.control.arm_tlp_timer(now_ms);
+        tcp_state.control.arm_tlp_timer(last_sent_ms);
 
         drop(guard);
 
         // Update statistics
         sock.tx_bytes.fetch_add(offset as u64, Ordering::Relaxed);
 
-        Ok((offset, segments))
+        if active_paced.is_some() {
+            Ok(TcpSendOutcome::PacedEnqueued {
+                bytes_sent: offset,
+                seg_count: enqueued_segs,
+                now_ns,
+            })
+        } else {
+            Ok(TcpSendOutcome::Direct {
+                bytes_sent: offset,
+                segments,
+            })
+        }
     }
 
     /// Direct zero-segment IPv4 TCP loopback fast path for established streams.
@@ -12938,6 +13514,31 @@ impl SocketTable {
         cap_id: CapId,
         payload: &[u8],
     ) -> Result<Option<usize>, SocketError> {
+        self.tcp_send_loopback_fast_inner(sock, current, cap_id, payload, None)
+    }
+
+    /// Generation-bound variant of `tcp_send_loopback_fast` used by the syscall
+    /// layer so a concurrent teardown + reconnect cannot deliver an earlier
+    /// connection's write directly into a replacement TCB.
+    pub fn tcp_send_loopback_fast_for_gen(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        payload: &[u8],
+        expected_conn_gen: u64,
+    ) -> Result<Option<usize>, SocketError> {
+        self.tcp_send_loopback_fast_inner(sock, current, cap_id, payload, Some(expected_conn_gen))
+    }
+
+    fn tcp_send_loopback_fast_inner(
+        &self,
+        sock: &SocketArc,
+        current: &ProcessCtx,
+        cap_id: CapId,
+        payload: &[u8],
+        caller_expected_gen: Option<u64>,
+    ) -> Result<Option<usize>, SocketError> {
         if sock.ty != SocketType::Stream || sock.proto != SocketProtocol::Tcp {
             return Err(SocketError::InvalidType);
         }
@@ -12950,6 +13551,25 @@ impl SocketTable {
         if payload.is_empty() {
             return Ok(None);
         }
+
+        // Capture/validate live connection generation BEFORE snapshotting
+        // endpoint metadata so a concurrent reconnect cannot pair stale
+        // addresses with a replacement TCB.
+        let expected_conn_gen = match caller_expected_gen {
+            Some(g) => {
+                if g == 0 || sock.active_tcp_conn_gen() != g {
+                    return Err(SocketError::InvalidState);
+                }
+                g
+            }
+            None => {
+                let g = sock.active_tcp_conn_gen();
+                if g == 0 {
+                    return Err(SocketError::InvalidState);
+                }
+                g
+            }
+        };
 
         let meta = sock.meta_snapshot();
         let (local_ip, local_port, remote_ip, remote_port) = match (
@@ -13015,8 +13635,19 @@ impl SocketTable {
         };
 
         let (Some(sender_state), Some(peer_state)) = (sender_opt, peer_opt) else {
+            if caller_expected_gen.is_some() {
+                return Err(SocketError::InvalidState);
+            }
             return Ok(None);
         };
+        if sender_state.conn_gen != expected_conn_gen
+            || sender_state.control.key.local_ip != local_ip
+            || sender_state.control.key.local_port != local_port
+            || sender_state.control.key.remote_ip != remote_ip
+            || sender_state.control.key.remote_port != remote_port
+        {
+            return Err(SocketError::InvalidState);
+        }
         let sender_tcb = &mut sender_state.control;
         let peer_tcb = &mut peer_state.control;
 
@@ -14610,6 +15241,88 @@ impl SocketTable {
     pub fn get(&self, socket_id: u64) -> Option<SocketArc> {
         self.sockets.read().get(&socket_id).cloned()
     }
+
+    /// Compute the effective off-box IPv4 TCP data MSS and TCP header length,
+    /// honoring peer-negotiated `snd_mss`/`wire_snd_mss` (`effective_wire_data_mss()`),
+    /// TCP timestamp options, and `path_mtu`. Shared between `poll_readiness()`
+    /// and `tcp_send_inner()` so TSQ admission and writability agree exactly.
+    #[inline]
+    fn offbox_tcp_data_mss(cb: &TcpControlBlock, path_mtu: Option<usize>) -> (usize, usize) {
+        let tcp_hdr_len = TCP_HEADER_MIN_LEN
+            + if cb.ts_enabled {
+                crate::tcp::TCP_TIMESTAMP_OPT_ALIGNED_LEN
+            } else {
+                0
+            };
+        let mut mss = cb
+            .effective_data_mss(TCP_ETHERNET_MSS as usize)
+            .min(cb.effective_wire_data_mss());
+        if let Some(mtu) = path_mtu {
+            let mtu_payload_cap = mtu
+                .saturating_sub(crate::ipv4::IPV4_HEADER_MIN_LEN + tcp_hdr_len)
+                .max(1);
+            mss = mss.min(mtu_payload_cap);
+        }
+        (mss, tcp_hdr_len)
+    }
+
+    /// Wake blocking TCP writers / pollers after `FQ_TX_QDISC` drains paced packets
+    /// or a horizon admission deadline matures.
+    pub fn wake_tcp_writable_by_id(&self, socket_id: u64) {
+        if let Some(sock) = self.get(socket_id) {
+            sock.wake_tcp_waiters();
+        }
+    }
+
+    /// Mark an initial paced segment (`seq`) as dispatched by `drain_paced_tx_queue`
+    /// (clearing `paced_pending` and anchoring `sent_at` / TLP at actual departure
+    /// time `now_ms`). Called strictly OUTSIDE `FQ_TX_QDISC.lock()`.
+    pub(crate) fn mark_tcp_paced_dispatched_by_id(
+        &self,
+        socket_id: u64,
+        conn_gen: u64,
+        seq: Option<u32>,
+        now_ms: u64,
+    ) {
+        let Some(sock) = self.get(socket_id) else {
+            return;
+        };
+        if conn_gen != 0 && sock.active_tcp_conn_gen.load(Ordering::Acquire) != conn_gen {
+            return;
+        }
+        let mut guard = sock.tcp.lock();
+        if let Some(tcp) = guard.as_mut() {
+            if conn_gen != 0 && tcp.conn_gen != conn_gen {
+                return;
+            }
+            let effective_now_ms = if now_ms > 0 {
+                now_ms
+            } else {
+                self.time_wait_now()
+            };
+            let cleared = match seq {
+                Some(s) => tcp
+                    .control
+                    .send_buffer
+                    .mark_paced_dispatched(s, effective_now_ms),
+                None => false,
+            };
+            if cleared {
+                tcp.control.arm_tlp_timer(effective_now_ms);
+            }
+        }
+    }
+
+    /// Check lock-free (without taking `sock.tcp`) whether `socket_id` still owns
+    /// the live TCP connection generation `conn_gen` (true during active and
+    /// graceful-close states; false after RST/abort/terminal cleanup).
+    pub fn tcp_conn_gen_is_live(&self, socket_id: u64, conn_gen: u64) -> bool {
+        if conn_gen == 0 {
+            return true;
+        }
+        self.get(socket_id)
+            .is_some_and(|sock| sock.active_tcp_conn_gen.load(Ordering::Acquire) == conn_gen)
+    }
 }
 
 /// Linux TCP state numbers (`<netinet/tcp.h>` / `SOCK_DIAG`).
@@ -15735,7 +16448,7 @@ impl SocketTable {
         if let Some(mut guard) = victim.tcp.try_lock() {
             if let Some(tcp_state) = guard.as_mut() {
                 if tcp_state.control.state == TcpState::TimeWait {
-                    tcp_state.control.state = TcpState::Closed;
+                    victim.publish_tcp_closed_locked(tcp_state);
                 }
             }
         }
@@ -16030,8 +16743,13 @@ impl SocketTable {
                     let was_early_tfo = tcp_state.control.tfo_accepted_early;
                     let was_detached_tfo = tcp_state.control.tfo_detached_from_listener;
                     let expected_waiters = tcp_state.state_waiters.clone();
-                    tcp_state.control.state = TcpState::Closed;
+                    let rst_conn_gen = sock.publish_tcp_closed_locked(tcp_state);
                     tcp_state.cleanup_in_progress = true;
+                    // Purge queued FQ segments immediately at the terminal RST
+                    // transition so concurrent paced drains cannot submit them
+                    // before cleanup runs.
+                    let _ =
+                        crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, rst_conn_gen);
 
                     // Record pending async error atomically BEFORE releasing
                     // `sock.tcp` (both `opt_pending_error` and this TCB's own
@@ -18904,7 +19622,11 @@ impl SocketTable {
                 let ack_in_range = seq_ge(header.ack_num, tcp_state.control.snd_una)
                     && seq_ge(tcp_state.control.snd_nxt, header.ack_num);
 
+                let mut wake_senders = false;
                 if ack_in_range {
+                    let prev_window_avail = tcp_state.control.send_window_available();
+                    let prev_send_buf = tcp_state.control.send_buffer_bytes;
+
                     self.handle_ack_reconciled(
                         &sock,
                         &mut tcp_state.control,
@@ -18920,6 +19642,12 @@ impl SocketTable {
                         header.seq_num,
                         header.ack_num,
                     );
+
+                    if tcp_state.control.send_window_available() > prev_window_avail
+                        || tcp_state.control.send_buffer_bytes < prev_send_buf
+                    {
+                        wake_senders = true;
+                    }
                 } else {
                     let dup_ack = self.build_tcb_ack(
                         &mut tcp_state.control,
@@ -18961,9 +19689,16 @@ impl SocketTable {
                     );
 
                     drop(guard);
+                    if wake_senders {
+                        sock.wake_tcp_waiters();
+                    }
                     return Some(ack_seg);
                 }
 
+                drop(guard);
+                if wake_senders {
+                    sock.wake_tcp_waiters();
+                }
                 None
             }
 
@@ -19141,7 +19876,7 @@ impl SocketTable {
                     // FIN ACKed - clear retransmission timer and claim exclusive cleanup.
                     tcp_state.control.fin_sent_time = 0;
                     tcp_state.control.reset_fin_retries();
-                    tcp_state.control.state = TcpState::Closed;
+                    sock.publish_tcp_closed_locked(tcp_state);
                     tcp_state.cleanup_in_progress = true;
                     let expected_waiters = tcp_state.state_waiters.clone();
                     drop(guard);
@@ -19378,7 +20113,7 @@ impl SocketTable {
                         return None;
                     }
                     // Invalid ACK - abort handshake, send RST
-                    tcp_state.control.state = TcpState::Closed;
+                    sock.publish_tcp_closed_locked(tcp_state);
                     tcp_state.cleanup_in_progress = true;
                     let expected_waiters = tcp_state.state_waiters.clone();
                     drop(guard);
@@ -19728,7 +20463,7 @@ impl SocketTable {
                 .ok();
             }
             if !ack_valid {
-                child.control.state = TcpState::Closed;
+                sock.publish_tcp_closed_locked(child);
                 child.control.pending_reply_token = None;
                 let retired = listen_state.take_syn(&syn_key, self);
                 drop(child_guard);
@@ -19758,7 +20493,7 @@ impl SocketTable {
                 .ok();
             }
         } else if !ack_valid || !sequence_valid {
-            child.control.state = TcpState::Closed;
+            sock.publish_tcp_closed_locked(child);
             child.control.pending_reply_token = None;
             let retired = listen_state.take_syn(&syn_key, self);
             drop(child_guard);
@@ -19866,7 +20601,7 @@ impl SocketTable {
                 if !already_accepted {
                     listen_state.cancel_accept_slot();
                 }
-                child.control.state = TcpState::Closed;
+                sock.publish_tcp_closed_locked(child);
                 child.control.pending_reply_token = None;
                 drop(child_guard);
                 drop(listen_guard);
@@ -19921,7 +20656,7 @@ impl SocketTable {
             if !already_accepted {
                 listen_state.cancel_accept_slot();
             }
-            child.control.state = TcpState::Closed;
+            sock.publish_tcp_closed_locked(child);
             child.control.pending_reply_token = None;
             drop(child_guard);
             drop(listen_guard);
@@ -19937,7 +20672,7 @@ impl SocketTable {
             if !already_accepted {
                 listen_state.cancel_accept_slot();
             }
-            child.control.state = TcpState::Closed;
+            sock.publish_tcp_closed_locked(child);
             child.control.pending_reply_token = None;
             drop(child_guard);
             drop(listen_guard);
@@ -19958,7 +20693,7 @@ impl SocketTable {
                 // has already returned the active-connection reservation on this
                 // branch; the SYN reservation was returned by `take_syn` above.
                 self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
-                child.control.state = TcpState::Closed;
+                sock.publish_tcp_closed_locked(child);
                 child.control.pending_reply_token = None;
                 drop(child_guard);
                 drop(listen_guard);
@@ -19989,8 +20724,9 @@ impl SocketTable {
                 listen_state.rollback_accept_published(sock);
                 child.control.recv_buffer.clear();
                 self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
-                child.control.state = TcpState::Closed;
+                let retired_gen = sock.publish_tcp_closed_locked(child);
                 child.control.pending_reply_token = None;
+                let _ = crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, retired_gen);
                 drop(child_guard);
                 drop(listen_guard);
                 drop(retired_syn_ack);
@@ -20115,8 +20851,9 @@ impl SocketTable {
         let ack_valid = seq_ge(header.ack_num, child.control.iss.wrapping_add(1))
             && seq_le(header.ack_num, child.control.snd_nxt);
         if !ack_valid {
-            child.control.state = TcpState::Closed;
+            let retired_gen = sock.publish_tcp_closed_locked(child);
             child.control.pending_reply_token = None;
+            let _ = crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, retired_gen);
             drop(child_guard);
             sock.mark_closed();
             self.cleanup_tcp_connection(sock);
@@ -20271,8 +21008,9 @@ impl SocketTable {
             if !pin.commit() {
                 child.control.recv_buffer.clear();
                 self.reconcile_ns_recv(sock.net_ns_id, &mut child.control);
-                child.control.state = TcpState::Closed;
+                let retired_gen = sock.publish_tcp_closed_locked(child);
                 child.control.pending_reply_token = None;
+                let _ = crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, retired_gen);
                 let completed_tfo_syn = child.detached_tfo_syn.take();
                 drop(child_guard);
                 if let Some(detached) = completed_tfo_syn {
@@ -20681,14 +21419,15 @@ impl SocketTable {
                 let mut marked = 0usize;
                 let seg_count = tcb.send_buffer.len();
                 for idx in 0..seg_count {
-                    let (in_flight, seg_end) = {
+                    let (in_flight, paced_pending, seg_end) = {
                         let seg = &tcb.send_buffer[idx];
                         (
                             seg.retransmit_in_flight,
+                            seg.is_paced_pending(),
                             seg.seq.wrapping_add(seg.data.len() as u32),
                         )
                     };
-                    if in_flight {
+                    if in_flight || paced_pending {
                         continue;
                     }
                     if marked == 0 || seq_ge(win_end, seg_end) {
@@ -20893,6 +21632,7 @@ impl SocketTable {
                 | TxError::Unreachable
                 | TxError::LinkDown
                 | TxError::InvalidBuffer
+                | TxError::MessageTooLarge
                 | TxError::IoError,
             ) => KeepaliveSendOutcome::PermanentFailure,
         }
@@ -22249,7 +22989,7 @@ impl SocketTable {
                 // between the due-state proof and the Closed publication.
                 if should_cleanup {
                     if cleanup_slot_ready {
-                        tcp_state.control.state = TcpState::Closed;
+                        sock.publish_tcp_closed_locked(tcp_state);
                         tcp_state.cleanup_in_progress = true;
                         if matches!(
                             cleanup_kind,
@@ -22746,6 +23486,12 @@ impl SocketTable {
             if pe != 0 {
                 tcp_state.state_waiters.set_terminal_error(pe);
             }
+            // Purge any queued paced packets, pacing debt, and horizon waiters
+            // belonging to this terminally closed / reset connection generation
+            // while holding `sock.tcp` so no concurrent send can enqueue after
+            // teardown and a replacement connection starts clean.
+            sock.active_tcp_conn_gen.store(0, Ordering::Release);
+            let _ = crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, tcp_state.conn_gen);
             detached_tfo_to_release = tcp_state.detached_tfo_syn.take();
             tcp_state.state_waiters.close();
             tcp_state.data_waiters.close();
@@ -22777,7 +23523,7 @@ impl SocketTable {
                 tcp_state.control.ooo_queue.clear();
                 tcp_state.control.ooo_bytes = 0;
                 self.reconcile_ns_recv(sock.net_ns_id, &mut tcp_state.control);
-                tcp_state.control.state = TcpState::Closed;
+                sock.publish_tcp_closed_locked(tcp_state);
                 tcp_state.control.keepalive_enabled = false;
                 tcp_state.control.keepalive_probe_in_flight = false;
                 tcp_state.control.fin_sent = false;
@@ -22871,11 +23617,13 @@ impl SocketTable {
                         // the SAME `sock.tcp` lock hold so a concurrent RX
                         // simultaneous-open ACK cannot transition to Established
                         // across a lock release gap.
-                        tcp.control.state = TcpState::Closed;
+                        let retired_gen = sock.publish_tcp_closed_locked(tcp);
                         tcp.control.active_open_pending = false;
                         tcp.control.pending_handshake = None;
                         tcp.control.pending_reply_token = None;
                         tcp.cleanup_in_progress = true;
+                        let _ =
+                            crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, retired_gen);
                         (ConnectAbortOutcome::Aborted, true)
                     }
                     TcpState::Closed => {
@@ -22912,7 +23660,7 @@ impl SocketTable {
         {
             let mut guard = sock.tcp.lock();
             if let Some(tcp_state) = guard.as_mut() {
-                tcp_state.control.state = TcpState::Closed;
+                sock.publish_tcp_closed_locked(tcp_state);
                 tcp_state.control.active_open_pending = false;
                 tcp_state.control.pending_handshake = None;
                 tcp_state.control.pending_reply_token = None;
@@ -24063,7 +24811,9 @@ impl SocketTable {
                                 SocketError::WouldBlock
                             }
                             crate::TxError::NoMemory => SocketError::NoMemory,
-                            crate::TxError::InvalidBuffer => SocketError::MessageTooLarge,
+                            crate::TxError::InvalidBuffer | crate::TxError::MessageTooLarge => {
+                                SocketError::MessageTooLarge
+                            }
                             _ => SocketError::InvalidState,
                         });
                     }
@@ -24121,7 +24871,9 @@ impl SocketTable {
             .map_err(|e| match e {
                 crate::TxError::NoBuffers | crate::TxError::QueueFull => SocketError::WouldBlock,
                 crate::TxError::NoMemory => SocketError::NoMemory,
-                crate::TxError::InvalidBuffer => SocketError::MessageTooLarge,
+                crate::TxError::InvalidBuffer | crate::TxError::MessageTooLarge => {
+                    SocketError::MessageTooLarge
+                }
                 _ => SocketError::InvalidState,
             })?;
             if sock.ipv6_multicast_loop() {
@@ -24334,7 +25086,14 @@ impl SocketTable {
 
         let ckey = (sock.net_ns_id, src_ip6.0, src_port, dst_ip6.0, dst_port);
         if let Err(err) = self.try_insert_v6_tcp_conn_accounted(ckey, sock, true) {
-            *sock.tcp.lock() = None;
+            {
+                let mut tcp_guard = sock.tcp.lock();
+                if let Some(old) = tcp_guard.take() {
+                    sock.active_tcp_conn_gen.store(0, Ordering::Release);
+                    let _ =
+                        crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, old.conn_gen);
+                }
+            }
             let mut meta = sock.meta.lock();
             meta.local_ip6 = prev_local_ip6;
             meta.remote_ip6 = None;
@@ -24357,7 +25116,16 @@ impl SocketTable {
             Ok(seg) => seg,
             Err(_) => {
                 self.remove_v6_tcp_conn_exact_owner(ckey, sock);
-                *sock.tcp.lock() = None;
+                {
+                    let mut tcp_guard = sock.tcp.lock();
+                    if let Some(old) = tcp_guard.take() {
+                        sock.active_tcp_conn_gen.store(0, Ordering::Release);
+                        let _ = crate::qdisc::fq_purge_tcp_connection_v4(
+                            sock.net_ns_id.0,
+                            old.conn_gen,
+                        );
+                    }
+                }
                 let mut meta = sock.meta.lock();
                 meta.local_ip6 = prev_local_ip6;
                 meta.remote_ip6 = None;
@@ -24404,8 +25172,10 @@ impl SocketTable {
                     } else if ts.cleanup_in_progress {
                         Err(false)
                     } else {
-                        ts.control.state = TcpState::Closed;
+                        let retired_gen = sock.publish_tcp_closed_locked(ts);
                         ts.cleanup_in_progress = true;
+                        let _ =
+                            crate::qdisc::fq_purge_tcp_connection_v4(sock.net_ns_id.0, retired_gen);
                         Err(true)
                     }
                 }
@@ -24424,6 +25194,7 @@ impl SocketTable {
                             .is_some_and(|w| Arc::ptr_eq(&ts.state_waiters, w))
                     }) {
                         *tcp_guard = None;
+                        sock.active_tcp_conn_gen.store(0, Ordering::Release);
                     }
                     drop(tcp_guard);
                     let mut meta = sock.meta.lock();
@@ -24829,7 +25600,7 @@ impl SocketTable {
                                 } else {
                                     104
                                 };
-                                tcb.state = TcpState::Closed;
+                                sock.publish_tcp_control_closed_locked(tcb);
                                 tcp_st.cleanup_in_progress = true;
                                 sock.set_pending_error(rst_errno);
                                 tcp_st.state_waiters.set_terminal_error(rst_errno);
@@ -25126,7 +25897,7 @@ impl SocketTable {
                                 } else if tcb.state == TcpState::LastAck
                                     && tcb.snd_una == tcb.snd_nxt
                                 {
-                                    tcb.state = TcpState::Closed;
+                                    sock.publish_tcp_control_closed_locked(tcb);
                                 }
 
                                 let mut need_ack = false;
@@ -37156,5 +37927,1549 @@ mod tests {
 
         table.close(listener.id);
         let _ = ct.drain_ns(ns.0);
+    }
+
+    #[test]
+    fn net_tcp_stack3_paced_bulk_send_honors_tsq_with_zero_flow_limit_drops() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Isolated namespace with no virtual routes so `remote_ip` is off-box paced.
+        let ns_id = 88_300u64;
+        let ns = NamespaceId(ns_id);
+        let local_ip = Ipv4Addr::new(10, 230, 0, 2);
+        let remote_ip = Ipv4Addr::new(198, 51, 100, 10);
+        let local_port = 41_234u16;
+        let remote_port = 8080u16;
+        assert!(crate::stack::is_paced_offbox_v4(ns_id, remote_ip, 50_000));
+
+        let table = SocketTable::new();
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let sock = SocketState::try_new_arc(
+            1,
+            SocketDomain::Inet4,
+            SocketType::Stream,
+            SocketProtocol::Tcp,
+            SocketLabel {
+                creator: ctx,
+                secmark: 0,
+            },
+            ns,
+        )
+        .expect("create tcp socket");
+        let mut tcb =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 1000, 2000);
+        tcb.state = TcpState::Established;
+        tcb.snd_mss = TCP_ETHERNET_MSS;
+        // Set cwnd and peer window well above 128 segments (> 192 KiB).
+        tcb.cwnd = 256 * 1024;
+        tcb.snd_wnd = 256 * 1024;
+        tcb.snd_wscale = 0;
+        tcb.srtt_us = 200_000; // 200 ms RTT => low pacing rate
+        tcb.snd_nxt = 1001;
+        tcb.snd_una = 1001;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb).expect("attach tcp");
+
+        // Two back-to-back 64 KiB writes (128 KiB total > 64-packet FQ_DEFAULT_FLOW_PLIMIT)
+        // using the transactional `tcp_send_paced` enqueue path.
+        let payload = alloc::vec![0x5Au8; 64 * 1024];
+        let stats_before = crate::qdisc::fq_tx_stats();
+        let mut now_ms = 1_000u64;
+        let mut total_bytes_admitted = 0usize;
+        let mut total_segments_enqueued = 0usize;
+        let mut total_segments_drained = 0usize;
+        let prep = crate::stack::PacedTxPrep {
+            effective_src: local_ip,
+            tx_device_pin: None,
+        };
+
+        for write_idx in 0..2 {
+            let mut written = 0usize;
+            while written < payload.len() {
+                table.time_wait_clock.store(now_ms, Ordering::Relaxed);
+                let pacing_rate_bps = sock.tcp_pacing_rate_bps();
+                assert!(pacing_rate_bps > 0, "pacing rate must be active");
+                match table.tcp_send_paced_with_test_prep(
+                    &sock,
+                    &ctx,
+                    CapId::INVALID,
+                    &payload[written..],
+                    DEFAULT_IP_TTL,
+                    prep,
+                ) {
+                    Ok(TcpSendOutcome::PacedEnqueued {
+                        bytes_sent,
+                        seg_count,
+                        ..
+                    }) => {
+                        assert!(bytes_sent > 0);
+                        written += bytes_sent;
+                        total_bytes_admitted += bytes_sent;
+                        total_segments_enqueued += seg_count;
+                    }
+                    Ok(TcpSendOutcome::Direct { .. }) => {
+                        panic!("off-box paced route must enqueue via PacedEnqueued");
+                    }
+                    Err(SocketError::WouldBlock) => {
+                        assert!(
+                            !sock.poll_readiness().writable,
+                            "poll_readiness must report unwritable while TSQ flow is full"
+                        );
+                        // Advance simulated clock and drain paced queue until headroom opens.
+                        now_ms += 100;
+                        let drained =
+                            crate::qdisc::fq_drain_ready_tcp_v4(now_ms * 1_000_000, 128, |_| {});
+                        total_segments_drained += drained;
+                        assert!(
+                            now_ms < 20_000,
+                            "write {} stalled waiting for paced queue drain",
+                            write_idx
+                        );
+                    }
+                    Err(e) => panic!("unexpected tcp_send error on write {}: {:?}", write_idx, e),
+                }
+            }
+        }
+
+        // Drain any remaining paced packets to completion.
+        while total_segments_drained < total_segments_enqueued {
+            now_ms += 100;
+            total_segments_drained +=
+                crate::qdisc::fq_drain_ready_tcp_v4(now_ms * 1_000_000, 128, |_| {});
+            assert!(now_ms < 30_000, "paced queue failed to drain all segments");
+        }
+
+        let stats_after = crate::qdisc::fq_tx_stats();
+        assert_eq!(total_bytes_admitted, 128 * 1024);
+        assert_eq!(total_segments_drained, total_segments_enqueued);
+        assert!(sock.poll_readiness().writable);
+        assert_eq!(
+            stats_after.drops_flow_limit - stats_before.drops_flow_limit,
+            0,
+            "TSQ backpressure must keep drops_flow_limit == 0"
+        );
+        assert_eq!(
+            stats_after.drops_horizon - stats_before.drops_horizon,
+            0,
+            "TSQ backpressure must keep drops_horizon == 0"
+        );
+        // Zero retransmissions needed: every buffered segment has retransmit_pending == false.
+        {
+            let tcp_guard = sock.tcp.lock();
+            let tcb = &tcp_guard.as_ref().unwrap().control;
+            assert!(
+                tcb.send_buffer.iter().all(|s| !s.is_retransmit_pending()),
+                "no segment should require retransmission under TSQ backpressure"
+            );
+        }
+
+        table.detach_tcp_uncharged(&sock);
+    }
+
+    #[test]
+    fn net_tcp_stack3_paced_concurrent_writers_and_rst_purge_isolation() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns_id = 88_301u64;
+        let ns = NamespaceId(ns_id);
+        let local_ip = Ipv4Addr::new(10, 231, 0, 2);
+        let remote_ip = Ipv4Addr::new(198, 51, 100, 20);
+        let local_port = 42_000u16;
+        let remote_port = 443u16;
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let table = SocketTable::new();
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+
+        let sock = SocketState::try_new_arc(
+            10,
+            SocketDomain::Inet4,
+            SocketType::Stream,
+            SocketProtocol::Tcp,
+            SocketLabel {
+                creator: ctx,
+                secmark: 0,
+            },
+            ns,
+        )
+        .expect("create tcp socket");
+        let mut tcb =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 5000, 6000);
+        tcb.state = TcpState::Established;
+        tcb.snd_mss = TCP_ETHERNET_MSS;
+        tcb.cwnd = 256 * 1024;
+        tcb.snd_wnd = 256 * 1024;
+        tcb.snd_wscale = 0;
+        tcb.srtt_us = 200_000;
+        tcb.snd_nxt = 5001;
+        tcb.snd_una = 5001;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb).expect("attach tcp");
+
+        let stats_before = crate::qdisc::fq_tx_stats();
+        let prep = crate::stack::PacedTxPrep {
+            effective_src: local_ip,
+            tx_device_pin: None,
+        };
+        let buf = alloc::vec![0xABu8; 64 * 1024];
+
+        // Writer 1 enqueues atomically (45 segments); Writer 2 immediately fills only
+        // the remaining 19 slots without overflowing flow_plimit (64); Writer 3 blocks.
+        let r1 = table
+            .tcp_send_paced_with_test_prep(&sock, &ctx, CapId::INVALID, &buf, DEFAULT_IP_TTL, prep)
+            .expect("writer 1");
+        let (b1, s1) = match r1 {
+            TcpSendOutcome::PacedEnqueued {
+                bytes_sent,
+                seg_count,
+                ..
+            } => (bytes_sent, seg_count),
+            _ => panic!("expected PacedEnqueued"),
+        };
+        let r2 = table
+            .tcp_send_paced_with_test_prep(&sock, &ctx, CapId::INVALID, &buf, DEFAULT_IP_TTL, prep)
+            .expect("writer 2");
+        let (b2, s2) = match r2 {
+            TcpSendOutcome::PacedEnqueued {
+                bytes_sent,
+                seg_count,
+                ..
+            } => (bytes_sent, seg_count),
+            _ => panic!("expected PacedEnqueued"),
+        };
+        assert_eq!(s1 + s2, crate::qdisc::FQ_DEFAULT_FLOW_PLIMIT);
+        assert!(b1 > 0 && b2 > 0);
+        assert_eq!(
+            table
+                .tcp_send_paced_with_test_prep(
+                    &sock,
+                    &ctx,
+                    CapId::INVALID,
+                    &buf,
+                    DEFAULT_IP_TTL,
+                    prep
+                )
+                .err(),
+            Some(SocketError::WouldBlock)
+        );
+        let stats_mid = crate::qdisc::fq_tx_stats();
+        assert_eq!(
+            stats_mid.drops_flow_limit - stats_before.drops_flow_limit,
+            0
+        );
+
+        // Terminal teardown (RST/detach) immediately purges all 64 queued packets and
+        // resets pacing debt so a replacement connection on the exact same 4-tuple sends freely.
+        let old_gen = sock.active_tcp_conn_gen.load(Ordering::Acquire);
+        assert_ne!(old_gen, 0);
+        table.detach_tcp_uncharged(&sock);
+        assert_eq!(sock.active_tcp_conn_gen.load(Ordering::Acquire), 0);
+        assert_eq!(crate::qdisc::fq_tx_stats().queued_packets, 0);
+
+        // Replacement TCB on the identical 4-tuple gets a fresh conn_gen and full capacity.
+        let mut tcb2 =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 9000, 1000);
+        tcb2.state = TcpState::Established;
+        tcb2.snd_mss = TCP_ETHERNET_MSS;
+        tcb2.cwnd = 256 * 1024;
+        tcb2.snd_wnd = 256 * 1024;
+        tcb2.snd_wscale = 0;
+        tcb2.srtt_us = 200_000;
+        tcb2.snd_nxt = 9001;
+        tcb2.snd_una = 9001;
+        sock.attach_tcp(tcb2).expect("attach replacement tcp");
+        let new_gen = sock.active_tcp_conn_gen.load(Ordering::Acquire);
+        assert_ne!(new_gen, 0);
+        assert_ne!(new_gen, old_gen);
+
+        let r3 = table
+            .tcp_send_paced_with_test_prep(&sock, &ctx, CapId::INVALID, &buf, DEFAULT_IP_TTL, prep)
+            .expect("replacement connection must not be blocked by retired flow");
+        match r3 {
+            TcpSendOutcome::PacedEnqueued {
+                bytes_sent,
+                seg_count,
+                ..
+            } => {
+                assert_eq!(bytes_sent, buf.len());
+                assert!(seg_count > 0);
+            }
+            _ => panic!("expected PacedEnqueued"),
+        }
+        table.detach_tcp_uncharged(&sock);
+        assert_eq!(crate::qdisc::fq_tx_stats().queued_packets, 0);
+    }
+
+    struct ScopedGlobalSocks(alloc::vec::Vec<SocketArc>);
+    impl Drop for ScopedGlobalSocks {
+        fn drop(&mut self) {
+            let table = socket_table();
+            for sock in self.0.drain(..) {
+                table.detach_tcp_uncharged(&sock);
+                table.close(sock.id);
+            }
+        }
+    }
+
+    #[test]
+    fn net_tcp_stack3_drain_wakes_over_32_distinct_sockets_and_horizon_waiters() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns_id = 88_302u64;
+        let ns = NamespaceId(ns_id);
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let global_table = socket_table();
+        let now_ns = 5_000_000_000u64;
+
+        // Create 40 distinct TCP sockets (> 32 wake array size) in global `socket_table()`
+        // protected by a panic-safe RAII cleanup guard registered immediately on creation.
+        const NUM_SOCKS: usize = 40;
+        let mut socks_guard = ScopedGlobalSocks(alloc::vec::Vec::with_capacity(NUM_SOCKS));
+        let mut initial_epochs = alloc::vec::Vec::with_capacity(NUM_SOCKS);
+        let local_ip = Ipv4Addr::new(10, 232, 0, 2);
+        let remote_ip = Ipv4Addr::new(198, 51, 100, 30);
+
+        for i in 0..NUM_SOCKS {
+            let sock = global_table
+                .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns)
+                .expect("create tcp socket");
+            socks_guard.0.push(sock.clone());
+            let lport = 43_000u16 + i as u16;
+            let mut tcb = TcpControlBlock::new_server(local_ip, lport, remote_ip, 80, 1000, 2000);
+            tcb.state = TcpState::Established;
+            sock.bind_local(local_ip, lport);
+            sock.set_remote(remote_ip, 80);
+            sock.attach_tcp(tcb).expect("attach tcp");
+            let conn_gen = sock.active_tcp_conn_gen.load(Ordering::Acquire);
+            let epoch = sock
+                .tcp_writable_wait_snapshot()
+                .expect("wait snapshot")
+                .epoch;
+            initial_epochs.push(epoch);
+
+            // Enqueue 1 immediately-ready packet for this socket into FQ_TX_QDISC.
+            let seg = WirePacket::try_copy_from_slice(&[0u8; 20]).expect("dummy tcp seg");
+            let flow_hash = crate::qdisc::fq_flow_hash_v4(ns_id, local_ip, remote_ip, lport, 80);
+            let item = crate::qdisc::FqTxTcpSegment {
+                sock_id: Some(sock.id),
+                conn_gen,
+                src_ip: Some(local_ip),
+                dst_ip: remote_ip,
+                net_ns_id: ns_id,
+                ttl: DEFAULT_IP_TTL,
+                mss: 0,
+                tx_device_pin: None,
+                segment: seg,
+            };
+            crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, 1_000_000, now_ns)
+                .map_err(|(e, _)| e)
+                .expect("enqueue ready packet");
+        }
+        let socks = &socks_guard.0;
+
+        // Single drain with budget 64 must wake ALL 40 distinct sockets (no silent drop > 32).
+        let drained = crate::stack::drain_paced_tx_queue(now_ns, 64);
+        assert_eq!(drained, NUM_SOCKS);
+        for (i, sock) in socks.iter().enumerate() {
+            let after_epoch = sock
+                .tcp_writable_wait_snapshot()
+                .expect("wait snapshot after")
+                .epoch;
+            assert!(
+                after_epoch > initial_epochs[i],
+                "socket {} of {} missed drain wakeup",
+                i,
+                NUM_SOCKS
+            );
+        }
+
+        // Now test empty-queue horizon waiter wakeup on socket 0 via drain_paced_tx_queue.
+        // Advance `now_ns` past the previous packet's 54 us spacing so this packet is
+        // immediately eligible to drain while adding 15.14 s of pacing debt (> 10 s horizon).
+        let now2_ns = now_ns + 1_000_000;
+        let s0 = &socks[0];
+        let s0_gen = s0.active_tcp_conn_gen.load(Ordering::Acquire);
+        let lport0 = 43_000u16;
+        let flow_hash0 = crate::qdisc::fq_flow_hash_v4(ns_id, local_ip, remote_ip, lport0, 80);
+        let big_seg = WirePacket::try_copy_from_slice(&[0u8; 1480]).expect("1480B seg");
+        let item0 = crate::qdisc::FqTxTcpSegment {
+            sock_id: Some(s0.id),
+            conn_gen: s0_gen,
+            src_ip: Some(local_ip),
+            dst_ip: remote_ip,
+            net_ns_id: ns_id,
+            ttl: DEFAULT_IP_TTL,
+            mss: 0,
+            tx_device_pin: None,
+            segment: big_seg,
+        };
+        // 1514 B wire at 100 B/s => 15.14 s pacing debt (> 10 s horizon).
+        crate::qdisc::fq_enqueue_tcp_v4(flow_hash0, item0, 100, now2_ns)
+            .map_err(|(e, _)| e)
+            .expect("enqueue slow paced packet");
+        // Commit wire transmission via `fq_drain_ready_tcp_v4` (no mock eth0 exists
+        // in isolated test `ns_id`, whereas `drain_paced_tx_queue` strips pacing debt
+        // on `TxError::LinkDown` drops) so the flow is empty with 15.14 s committed debt.
+        assert_eq!(crate::qdisc::fq_drain_ready_tcp_v4(now2_ns, 16, |_| {}), 1);
+        assert_eq!(crate::qdisc::fq_tx_stats().queued_packets, 0);
+
+        // Querying slots arms horizon waiter at now2_ns + 5.14 s even though queue is empty.
+        assert_eq!(
+            crate::qdisc::fq_flow_available_slots_v4_for_socket(
+                ns_id,
+                local_ip,
+                remote_ip,
+                lport0,
+                80,
+                s0_gen,
+                Some(s0.id),
+                1514,
+                100,
+                now2_ns,
+            ),
+            0
+        );
+        let wake_at = crate::qdisc::fq_tx_next_wakeup_ns().expect("horizon wakeup armed");
+        assert_eq!(wake_at, now2_ns + 5_140_000_000);
+        let epoch_before_horizon = s0.tcp_writable_wait_snapshot().unwrap().epoch;
+        // Drain at maturity wakes socket 0 even though 0 packets were dequeued.
+        assert_eq!(crate::stack::drain_paced_tx_queue(wake_at, 16), 0);
+        let epoch_after_horizon = s0.tcp_writable_wait_snapshot().unwrap().epoch;
+        assert!(
+            epoch_after_horizon > epoch_before_horizon,
+            "empty-queue horizon waiter must wake socket when deadline matures"
+        );
+        drop(socks_guard);
+    }
+
+    #[test]
+    fn net_tcp_stack3_close_wait_ack_wakes_blocked_senders() {
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns = NamespaceId(88_303);
+        let local_ip = Ipv4Addr::new(10, 233, 0, 2);
+        let remote_ip = Ipv4Addr::new(10, 233, 0, 3);
+        let local_port = 44_001u16;
+        let remote_port = 8080u16;
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let table = SocketTable::new();
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+
+        let sock = table
+            .create_tcp_socket_in_domain(
+                SocketDomain::Inet4,
+                SocketLabel {
+                    creator: ctx,
+                    secmark: 0,
+                },
+                ns,
+            )
+            .expect("create tcp socket");
+        let mut tcb =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 1000, 2000);
+        tcb.state = TcpState::CloseWait;
+        tcb.fin_received = true;
+        tcb.snd_mss = TCP_ETHERNET_MSS;
+        tcb.snd_una = 1001;
+        tcb.snd_nxt = 2001;
+        tcb.snd_wnd = 1000; // Full send window: send_window_available() == 0
+        tcb.cwnd = 10_000;
+        let payload = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[0x42u8; 1000])
+            .expect("retrans payload");
+        tcb.send_buffer.ensure_capacity_for(1).expect("cap");
+        tcb.send_buffer
+            .push_reserved(TcpSegment::new(1001, payload, 1_000, false))
+            .expect("push seg");
+        tcb.send_buffer_bytes = 1000;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb).expect("attach tcp");
+        table
+            .tcp_conns
+            .lock()
+            .try_insert(
+                (
+                    ns,
+                    u32::from_be_bytes(local_ip.0),
+                    local_port,
+                    u32::from_be_bytes(remote_ip.0),
+                    remote_port,
+                ),
+                Arc::downgrade(&sock),
+            )
+            .expect("register tcp conn");
+
+        assert!(!sock.poll_readiness().writable);
+        let epoch_before = sock.tcp_writable_wait_snapshot().unwrap().epoch;
+
+        let ack_hdr = TcpHeader {
+            src_port: remote_port,
+            dst_port: local_port,
+            seq_num: 2001,
+            ack_num: 2001,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_ACK,
+            window: 4096,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut reply_binding = None;
+        let mut handshake_committed = false;
+        let mut ingress_closed = None;
+        let _ = table.process_tcp_segment(
+            ns,
+            remote_ip,
+            local_ip,
+            &ack_hdr,
+            &[],
+            &TcpOptions::default(),
+            &mut reply_binding,
+            &mut handshake_committed,
+            &mut ingress_closed,
+        );
+
+        let epoch_after = sock.tcp_writable_wait_snapshot().unwrap().epoch;
+        assert!(
+            epoch_after > epoch_before,
+            "ACK freeing send space in CLOSE_WAIT must wake blocked writers"
+        );
+        assert!(sock.poll_readiness().writable);
+
+        table.detach_tcp_uncharged(&sock);
+        table.close(sock.id);
+    }
+
+    #[test]
+    fn net_tcp_stack3_poll_readiness_matches_offbox_route_eligibility() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns_id = 0u64;
+        let ns = NamespaceId(ns_id);
+        let local_ip = Ipv4Addr::new(10, 234, 0, 2);
+        let remote_ip = Ipv4Addr::new(198, 51, 100, 40);
+        let local_port = 45_001u16;
+        let remote_port = 8080u16;
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let table = SocketTable::new();
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+
+        let sock = SocketState::try_new_arc(
+            99,
+            SocketDomain::Inet4,
+            SocketType::Stream,
+            SocketProtocol::Tcp,
+            SocketLabel {
+                creator: ctx,
+                secmark: 0,
+            },
+            ns,
+        )
+        .expect("create tcp socket");
+        let mut tcb =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 1000, 2000);
+        tcb.state = TcpState::Established;
+        tcb.snd_mss = TCP_ETHERNET_MSS;
+        tcb.cwnd = 256 * 1024;
+        tcb.snd_wnd = 256 * 1024;
+        tcb.snd_wscale = 0;
+        tcb.srtt_us = 200_000;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb).expect("attach tcp");
+        let conn_gen = sock.active_tcp_conn_gen.load(Ordering::Acquire);
+
+        // Saturate the off-box FQ flow for this connection generation.
+        let flow_hash =
+            crate::qdisc::fq_flow_hash_v4(ns_id, local_ip, remote_ip, local_port, remote_port);
+        for _ in 0..crate::qdisc::FQ_DEFAULT_FLOW_PLIMIT {
+            let item = crate::qdisc::FqTxTcpSegment {
+                sock_id: Some(sock.id),
+                conn_gen,
+                src_ip: Some(local_ip),
+                dst_ip: remote_ip,
+                net_ns_id: ns_id,
+                ttl: DEFAULT_IP_TTL,
+                mss: 0,
+                tx_device_pin: None,
+                segment: WirePacket::try_copy_from_slice(&[0u8; 20]).expect("seg"),
+            };
+            crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, 1_000_000, 1_000_000_000)
+                .map_err(|(e, _)| e)
+                .expect("fill flow");
+        }
+        assert!(
+            !sock.poll_readiness().writable,
+            "off-box route with full FQ flow must report not writable"
+        );
+
+        // Route `remote_ip` over a virtual veth interface under a panic-safe RAII
+        // cleanup guard: tcp_send bypasses FQ so poll_readiness must immediately agree.
+        struct ScopedRootVethRoute {
+            ns_id: u64,
+            veth_if: u32,
+            route_dst: Ipv4Addr,
+            route_added: bool,
+        }
+        impl Drop for ScopedRootVethRoute {
+            fn drop(&mut self) {
+                if self.route_added {
+                    let _ = crate::stack::root_del_v4_route(self.route_dst, 24, None);
+                }
+                let _ = crate::veth::delete_veth_link(self.ns_id, self.veth_if);
+            }
+        }
+        let (va, _vb) =
+            crate::veth::create_veth_pair(ns_id, "prva0", 88_305, "prvb0").expect("veth pair");
+        let route_dst = Ipv4Addr::new(198, 51, 100, 0);
+        let mut route_guard = ScopedRootVethRoute {
+            ns_id,
+            veth_if: va,
+            route_dst,
+            route_added: false,
+        };
+        crate::veth::set_veth_flags(ns_id, va, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("veth up");
+        crate::veth::add_veth_ipv4(ns_id, va, Ipv4Addr::new(198, 51, 100, 1), 24)
+            .expect("veth addr");
+        crate::stack::root_add_v4_route(crate::route::Ipv4RouteEntry {
+            dst: route_dst,
+            prefix_len: 24,
+            gateway: None,
+            ifindex: va,
+            metric: 10,
+            flags: crate::route::RTF_UP,
+        })
+        .expect("add veth route");
+        route_guard.route_added = true;
+        assert!(
+            sock.poll_readiness().writable,
+            "virtual route bypasses FQ, so poll_readiness must report writable"
+        );
+
+        drop(route_guard);
+        table.detach_tcp_uncharged(&sock);
+    }
+
+    #[test]
+    fn net_tcp_stack3_paced_send_rejects_reconnect_prep_failure_and_mapped_v6_poll() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns_id = 88_306u64;
+        let ns = NamespaceId(ns_id);
+        let local_ip = Ipv4Addr::new(10, 235, 0, 2);
+        let remote_ip = Ipv4Addr::new(198, 51, 100, 50);
+        let local_port = 46_001u16;
+        let remote_port = 8080u16;
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let table = SocketTable::new();
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+
+        // 1. Reconnect between connection-gen snapshot and admission must fail with
+        //    InvalidState without advancing replacement TCB `snd_nxt` or `send_buffer`.
+        let sock = SocketState::try_new_arc(
+            120,
+            SocketDomain::Inet4,
+            SocketType::Stream,
+            SocketProtocol::Tcp,
+            SocketLabel {
+                creator: ctx,
+                secmark: 0,
+            },
+            ns,
+        )
+        .expect("create tcp socket");
+        let mut tcb_a =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 1000, 2000);
+        tcb_a.state = TcpState::Established;
+        tcb_a.snd_mss = TCP_ETHERNET_MSS;
+        tcb_a.cwnd = 64 * 1024;
+        tcb_a.snd_wnd = 64 * 1024;
+        tcb_a.srtt_us = 200_000;
+        tcb_a.snd_nxt = 1001;
+        tcb_a.snd_una = 1001;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb_a).expect("attach A");
+        let gen_a = sock.active_tcp_conn_gen();
+
+        // Simulate RST + reconnect on same socket to B with fresh generation.
+        let remote_ip_b = Ipv4Addr::new(198, 51, 100, 51);
+        let mut tcb_b =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip_b, remote_port, 9000, 3000);
+        tcb_b.state = TcpState::Established;
+        tcb_b.snd_mss = TCP_ETHERNET_MSS;
+        tcb_b.cwnd = 64 * 1024;
+        tcb_b.snd_wnd = 64 * 1024;
+        tcb_b.srtt_us = 200_000;
+        tcb_b.snd_nxt = 9001;
+        tcb_b.snd_una = 9001;
+        sock.set_remote(remote_ip_b, remote_port);
+        sock.attach_tcp(tcb_b).expect("attach B");
+        let gen_b = sock.active_tcp_conn_gen();
+        assert_ne!(gen_a, gen_b);
+
+        assert_eq!(
+            table
+                .tcp_send_paced_for_gen(
+                    &sock,
+                    &ctx,
+                    CapId::INVALID,
+                    b"stale-A",
+                    DEFAULT_IP_TTL,
+                    gen_a
+                )
+                .err(),
+            Some(SocketError::InvalidState)
+        );
+        assert_eq!(
+            table
+                .tcp_send_loopback_fast_for_gen(&sock, &ctx, CapId::INVALID, b"stale-lo", gen_a)
+                .err(),
+            Some(SocketError::InvalidState)
+        );
+        {
+            let g = sock.tcp.lock();
+            let cb = &g.as_ref().unwrap().control;
+            assert_eq!(cb.snd_nxt, 9001);
+            assert_eq!(cb.send_buffer_bytes, 0);
+        }
+
+        // 2. Device preparation failure on active off-box paced connection must fail
+        //    BEFORE committing TCP state (never silently bypassing pacing).
+        assert_eq!(
+            table
+                .tcp_send_inner(
+                    &sock,
+                    &ctx,
+                    CapId::INVALID,
+                    b"prep-fail",
+                    Some(DEFAULT_IP_TTL),
+                    Some(gen_b),
+                    Some(Err(crate::TxError::FirewallDenied)),
+                )
+                .err(),
+            Some(SocketError::Tx(crate::TxError::FirewallDenied))
+        );
+        {
+            let g = sock.tcp.lock();
+            let cb = &g.as_ref().unwrap().control;
+            assert_eq!(cb.snd_nxt, 9001);
+            assert_eq!(cb.send_buffer_bytes, 0);
+        }
+
+        // 3. Epoch-aware waiter: a wakeup arriving between snapshot and wait_since
+        //    returns Ok(()) immediately without timing out.
+        let snap = sock.tcp_writable_wait_snapshot();
+        sock.wake_tcp_waiters();
+        assert_eq!(sock.wait_tcp_writable_since(snap, Some(1)), Ok(()));
+        table.detach_tcp_uncharged(&sock);
+
+        // 4. Dual-stack AF_INET6 socket connected to an IPv4-mapped destination
+        //    must honor TSQ pacing in poll_readiness() identically to AF_INET.
+        let sock6 = table
+            .create_tcp_socket_in_domain(
+                SocketDomain::Inet6,
+                SocketLabel {
+                    creator: ctx,
+                    secmark: 0,
+                },
+                ns,
+            )
+            .expect("create dual-stack v6 socket");
+        let mut tcb6 =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 1000, 2000);
+        tcb6.state = TcpState::Established;
+        tcb6.snd_mss = TCP_ETHERNET_MSS;
+        tcb6.cwnd = 256 * 1024;
+        tcb6.snd_wnd = 256 * 1024;
+        tcb6.srtt_us = 200_000;
+        sock6.bind_local(local_ip, local_port);
+        sock6.set_remote(remote_ip, remote_port);
+        {
+            let mut m = sock6.meta.lock();
+            m.remote_ip6 = Some(crate::ipv6::Ipv6Addr::from_ipv4_mapped(remote_ip).0);
+        }
+        sock6.attach_tcp(tcb6).expect("attach mapped v6 tcp");
+        let gen6 = sock6.active_tcp_conn_gen();
+        table
+            .tcp_conns
+            .lock()
+            .try_insert(
+                (
+                    ns,
+                    u32::from_be_bytes(local_ip.0),
+                    local_port,
+                    u32::from_be_bytes(remote_ip.0),
+                    remote_port,
+                ),
+                Arc::downgrade(&sock6),
+            )
+            .expect("register mapped v6 conn");
+        let flow_hash =
+            crate::qdisc::fq_flow_hash_v4(ns_id, local_ip, remote_ip, local_port, remote_port);
+        for _ in 0..crate::qdisc::FQ_DEFAULT_FLOW_PLIMIT {
+            let item = crate::qdisc::FqTxTcpSegment {
+                sock_id: Some(sock6.id),
+                conn_gen: gen6,
+                src_ip: Some(local_ip),
+                dst_ip: remote_ip,
+                net_ns_id: ns_id,
+                ttl: DEFAULT_IP_TTL,
+                mss: 0,
+                tx_device_pin: None,
+                segment: WirePacket::try_copy_from_slice(&[0u8; 20]).expect("seg"),
+            };
+            crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, 1_000_000, 1_000_000_000)
+                .map_err(|(e, _)| e)
+                .expect("fill mapped v6 flow");
+        }
+        assert!(
+            !sock6.poll_readiness().writable,
+            "IPv4-mapped AF_INET6 socket with full FQ flow must report POLLOUT=false"
+        );
+
+        // 5. Inbound RST immediately clears active_tcp_conn_gen() and purges queued
+        //    FQ segments for that generation even while the socket remains open.
+        assert!(table.tcp_conn_gen_is_live(sock6.id, gen6));
+        assert_eq!(
+            crate::qdisc::fq_flow_available_slots_v4_for_socket(
+                ns_id,
+                local_ip,
+                remote_ip,
+                local_port,
+                remote_port,
+                gen6,
+                Some(sock6.id),
+                20,
+                1_000_000,
+                1_000_000_000,
+            ),
+            0,
+            "gen6 flow must be full before RST"
+        );
+        let rst_hdr = TcpHeader {
+            src_port: remote_port,
+            dst_port: local_port,
+            seq_num: 2001,
+            ack_num: 1001,
+            data_offset: 5,
+            reserved: 0,
+            flags: TCP_FLAG_RST,
+            window: 0,
+            checksum: 0,
+            urgent_ptr: 0,
+        };
+        let mut reply_binding = None;
+        let mut handshake_committed = false;
+        let mut ingress_closed = None;
+        let _ = table.process_tcp_segment(
+            ns,
+            remote_ip,
+            local_ip,
+            &rst_hdr,
+            &[],
+            &TcpOptions::default(),
+            &mut reply_binding,
+            &mut handshake_committed,
+            &mut ingress_closed,
+        );
+        assert_eq!(
+            sock6.active_tcp_conn_gen(),
+            0,
+            "RST must immediately clear active_tcp_conn_gen"
+        );
+        assert!(
+            !table.tcp_conn_gen_is_live(sock6.id, gen6),
+            "RST must immediately invalidate tcp_conn_gen_is_live for in-flight batches"
+        );
+        assert_eq!(
+            crate::qdisc::fq_flow_available_slots_v4_for_socket(
+                ns_id,
+                local_ip,
+                remote_ip,
+                local_port,
+                remote_port,
+                gen6,
+                Some(sock6.id),
+                20,
+                1_000_000,
+                1_000_000_000,
+            ),
+            crate::qdisc::FQ_DEFAULT_FLOW_PLIMIT,
+            "RST must immediately purge queued FQ segments for the reset generation"
+        );
+        table.detach_tcp_uncharged(&sock6);
+    }
+
+    #[test]
+    fn net_tcp_stack3_multithread_writers_registered_waiter_and_b1_invariants() {
+        let _fq_serial = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ns_id = 88_310u64;
+        let ns = NamespaceId(ns_id);
+        let local_ip = Ipv4Addr::new(10, 236, 0, 2);
+        let remote_ip = Ipv4Addr::new(198, 51, 100, 60);
+        let local_port = 47_001u16;
+        let remote_port = 443u16;
+        let ctx = ProcessCtx::new(1, 1, 0, 0, 0, 0);
+        let label = SocketLabel {
+            creator: ctx,
+            secmark: 0,
+        };
+        let table = SocketTable::new();
+        table.time_wait_clock.store(1_000, Ordering::Relaxed);
+
+        // 1. B2-3: Real multi-threaded synchronized concurrent writers sharing one socket.
+        let sock = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns)
+            .expect("create shared tcp socket");
+        let mut tcb =
+            TcpControlBlock::new_server(local_ip, local_port, remote_ip, remote_port, 5000, 6000);
+        tcb.state = TcpState::Established;
+        tcb.snd_mss = TCP_ETHERNET_MSS;
+        tcb.cwnd = 512 * 1024;
+        tcb.snd_wnd = 512 * 1024;
+        tcb.srtt_us = 200_000;
+        tcb.snd_nxt = 5001;
+        tcb.snd_una = 5001;
+        sock.bind_local(local_ip, local_port);
+        sock.set_remote(remote_ip, remote_port);
+        sock.attach_tcp(tcb).expect("attach shared tcp");
+
+        let stats_before = crate::qdisc::fq_tx_stats();
+        let prep = crate::stack::PacedTxPrep {
+            effective_src: local_ip,
+            tx_device_pin: None,
+        };
+        let total_bytes = core::sync::atomic::AtomicUsize::new(0);
+        let total_segs = core::sync::atomic::AtomicUsize::new(0);
+        let would_block_cnt = core::sync::atomic::AtomicUsize::new(0);
+        let barrier = std::sync::Barrier::new(4);
+        std::thread::scope(|s| {
+            for _ in 0..4 {
+                s.spawn(|| {
+                    let payload = alloc::vec![0x5Au8; 32 * 1024];
+                    barrier.wait();
+                    match table.tcp_send_paced_with_test_prep(
+                        &sock,
+                        &ctx,
+                        CapId::INVALID,
+                        &payload,
+                        DEFAULT_IP_TTL,
+                        prep,
+                    ) {
+                        Ok(TcpSendOutcome::PacedEnqueued {
+                            bytes_sent,
+                            seg_count,
+                            ..
+                        }) => {
+                            total_bytes.fetch_add(bytes_sent, Ordering::Relaxed);
+                            total_segs.fetch_add(seg_count, Ordering::Relaxed);
+                        }
+                        Err(SocketError::WouldBlock) => {
+                            would_block_cnt.fetch_add(1, Ordering::Relaxed);
+                        }
+                        Ok(TcpSendOutcome::Direct { .. }) => {
+                            panic!("expected PacedEnqueued, got Direct");
+                        }
+                        Err(e) => panic!("unexpected concurrent writer error: {e:?}"),
+                    }
+                });
+            }
+        });
+        let sent_b = total_bytes.load(Ordering::Relaxed);
+        let sent_s = total_segs.load(Ordering::Relaxed);
+        assert_eq!(sent_s, crate::qdisc::FQ_DEFAULT_FLOW_PLIMIT);
+        assert!(would_block_cnt.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            crate::qdisc::fq_tx_stats().drops_flow_limit - stats_before.drops_flow_limit,
+            0
+        );
+        {
+            let g = sock.tcp.lock();
+            let cb = &g.as_ref().unwrap().control;
+            assert_eq!(cb.send_buffer_bytes, sent_b);
+            assert_eq!(cb.snd_nxt, 5001u32.wrapping_add(sent_b as u32));
+        }
+
+        // 2. B2-4: Registered waiter observer verifies real WaitQueue::wake_all
+        //    forwarding with bound socket_id == sock.id on drain & POLLOUT edge.
+        static OBSERVED_WAKE_TARGET: AtomicU64 = AtomicU64::new(0);
+        static OBSERVED_WAKE_HITS: AtomicUsize = AtomicUsize::new(0);
+        fn wake_observer(sid: u64) {
+            if sid == OBSERVED_WAKE_TARGET.load(Ordering::Acquire) {
+                OBSERVED_WAKE_HITS.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        struct ScopedWakeObserver;
+        impl Drop for ScopedWakeObserver {
+            fn drop(&mut self) {
+                *TEST_WAITQUEUE_WAKE_OBSERVER.lock() = None;
+            }
+        }
+        let global_table = socket_table();
+        let mut gsock_guard = ScopedGlobalSocks(alloc::vec::Vec::with_capacity(1));
+        let gsock = global_table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns)
+            .expect("global tcp sock");
+        gsock_guard.0.push(gsock.clone());
+        let mut gtcb =
+            TcpControlBlock::new_server(local_ip, 47_002, remote_ip, remote_port, 100, 200);
+        gtcb.state = TcpState::Established;
+        gtcb.snd_mss = TCP_ETHERNET_MSS;
+        gtcb.cwnd = 256 * 1024;
+        gtcb.snd_wnd = 256 * 1024;
+        gtcb.srtt_us = 200_000;
+        gsock.bind_local(local_ip, 47_002);
+        gsock.set_remote(remote_ip, remote_port);
+        gsock.attach_tcp(gtcb).expect("attach global sock");
+        let ggen = gsock.active_tcp_conn_gen();
+        assert_eq!(
+            gsock.tcp_waiters().expect("waiters").socket_id(),
+            gsock.id,
+            "state_waiters must carry bound published socket_id for WaitKey forwarding"
+        );
+        OBSERVED_WAKE_TARGET.store(gsock.id, Ordering::Release);
+        OBSERVED_WAKE_HITS.store(0, Ordering::Release);
+        *TEST_WAITQUEUE_WAKE_OBSERVER.lock() = Some(wake_observer);
+        let _obs_guard = ScopedWakeObserver;
+
+        let fh = crate::qdisc::fq_flow_hash_v4(ns_id, local_ip, remote_ip, 47_002, remote_port);
+        for _ in 0..crate::qdisc::FQ_DEFAULT_FLOW_PLIMIT {
+            let item = crate::qdisc::FqTxTcpSegment {
+                sock_id: Some(gsock.id),
+                conn_gen: ggen,
+                src_ip: Some(local_ip),
+                dst_ip: remote_ip,
+                net_ns_id: ns_id,
+                ttl: DEFAULT_IP_TTL,
+                mss: 0,
+                tx_device_pin: None,
+                segment: WirePacket::try_copy_from_slice(&[0u8; 20]).expect("seg"),
+            };
+            crate::qdisc::fq_enqueue_tcp_v4(fh, item, 1_000_000, 1_000_000_000)
+                .map_err(|(e, _)| e)
+                .expect("saturate gsock");
+        }
+        assert!(!gsock.poll_readiness().writable);
+        let drained = crate::stack::drain_paced_tx_queue(2_000_000_000, 64);
+        assert!(drained >= 1);
+        assert!(
+            OBSERVED_WAKE_HITS.load(Ordering::Acquire) >= 1,
+            "drain must invoke WaitQueue::wake_all with bound socket_id"
+        );
+        assert!(gsock.poll_readiness().writable);
+        drop(_obs_guard);
+        drop(gsock_guard);
+        table.detach_tcp_uncharged(&sock);
+
+        // 3. B1-1: Namespace send-budget partial reservation & non-waitable ENOBUFS at cap.
+        let ns_cap = NamespaceId(88_311);
+        let sock_cap = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns_cap)
+            .expect("ns_cap sock");
+        let mut tcb_cap =
+            TcpControlBlock::new_server(local_ip, 47_003, remote_ip, remote_port, 100, 200);
+        tcb_cap.state = TcpState::Established;
+        tcb_cap.snd_mss = TCP_ETHERNET_MSS;
+        tcb_cap.cwnd = 64 * 1024;
+        tcb_cap.snd_wnd = 64 * 1024;
+        sock_cap.bind_local(local_ip, 47_003);
+        sock_cap.set_remote(remote_ip, remote_port);
+        sock_cap.attach_tcp(tcb_cap).expect("attach cap sock");
+        // Occupy all but 1000 bytes of ns_cap's send budget via a sibling TCB.
+        let mut sibling_tcb =
+            TcpControlBlock::new_client(local_ip, 47_004, remote_ip, remote_port, 10);
+        table
+            .try_charge_ns_send(
+                ns_cap,
+                &mut sibling_tcb,
+                SocketTable::MAX_SEND_BYTES_PER_NS - 1000,
+            )
+            .expect("charge sibling");
+        // Sending 4096 bytes with 1000 bytes headroom makes partial progress (1000 B).
+        let partial = table
+            .tcp_send_paced_with_test_prep(
+                &sock_cap,
+                &ctx,
+                CapId::INVALID,
+                &[0x11u8; 4096],
+                DEFAULT_IP_TTL,
+                prep,
+            )
+            .expect("partial ns headroom send");
+        let partial_bytes = match partial {
+            TcpSendOutcome::Direct { bytes_sent, .. }
+            | TcpSendOutcome::PacedEnqueued { bytes_sent, .. } => bytes_sent,
+        };
+        assert_eq!(partial_bytes, 1000);
+        // Now 0 bytes headroom remains: next send returns non-waitable NoBuffers (never WouldBlock).
+        assert_eq!(
+            table
+                .tcp_send_paced_with_test_prep(
+                    &sock_cap,
+                    &ctx,
+                    CapId::INVALID,
+                    &[0x22u8; 512],
+                    DEFAULT_IP_TTL,
+                    prep,
+                )
+                .err(),
+            Some(SocketError::Tx(crate::TxError::NoBuffers))
+        );
+        table.uncharge_ns_send_residual(ns_cap, sibling_tcb.ns_charged_send_bytes);
+        table.detach_tcp_uncharged(&sock_cap);
+
+        // 4. B1-2 & B1-4: Paced segment loss-detection timestamps anchor at scheduled EDT,
+        //    and zero-progress FQ failure must not commit ACK/rcv_adv bookkeeping.
+        let sock_edt = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns)
+            .expect("edt sock");
+        let mut tcb_edt =
+            TcpControlBlock::new_server(local_ip, 47_005, remote_ip, remote_port, 100, 200);
+        tcb_edt.state = TcpState::Established;
+        tcb_edt.snd_mss = TCP_ETHERNET_MSS;
+        tcb_edt.cwnd = 4 * 1024;
+        tcb_edt.snd_wnd = 256 * 1024;
+        // 4 KiB cwnd over 10s SRTT => ~491 B/s CUBIC pacing rate (~3s spacing per MSS).
+        tcb_edt.srtt_us = 10_000_000;
+        tcb_edt.rcv_nxt = 7777;
+        tcb_edt.last_ack_sent = 5555;
+        tcb_edt.rcv_adv = Some(5555);
+        sock_edt.bind_local(local_ip, 47_005);
+        sock_edt.set_remote(remote_ip, remote_port);
+        sock_edt.attach_tcp(tcb_edt).expect("attach edt sock");
+
+        // Enqueue 2 segments: 2nd segment gets future EDT > now_ns and both are marked
+        // `paced_pending` until actual FQ dispatch/drop clears them.
+        let two_mss = alloc::vec![0x77u8; TCP_ETHERNET_MSS as usize * 2];
+        let _ = table
+            .tcp_send_paced_with_test_prep(
+                &sock_edt,
+                &ctx,
+                CapId::INVALID,
+                &two_mss,
+                DEFAULT_IP_TTL,
+                prep,
+            )
+            .expect("paced 2 segs");
+        let (seg0_seq, seg1_seq, seg1_sent_at, expected_pto) = {
+            let mut g = sock_edt.tcp.lock();
+            let cb = &mut g.as_mut().unwrap().control;
+            let (seg0_seq, seg0_sent_at, seg1_seq, seg1_sent_at) = {
+                let seg0 = cb.send_buffer.front().expect("seg0");
+                let seg1 = cb.send_buffer.back().expect("seg1");
+                assert!(seg0.is_paced_pending(), "seg0 must start paced_pending");
+                assert!(seg1.is_paced_pending(), "seg1 must start paced_pending");
+                assert!(
+                    seg1.sent_at() > seg0.sent_at() + 1000,
+                    "2nd paced segment sent_at ({}) must reflect future EDT beyond seg0 ({})",
+                    seg1.sent_at(),
+                    seg0.sent_at()
+                );
+                (seg0.seq, seg0.sent_at(), seg1.seq, seg1.sent_at())
+            };
+            let _ = seg0_sent_at;
+            let pto = cb.compute_tlp_pto_ms();
+            assert!(
+                cb.tlp_pto_deadline_ms >= seg1_sent_at.saturating_add(pto),
+                "TLP deadline ({}) must be >= seg1.sent_at() ({}) + compute_tlp_pto_ms() ({})",
+                cb.tlp_pto_deadline_ms,
+                seg1_sent_at,
+                pto
+            );
+            // R2-B1-1: Delayed drain past scheduled EDT + RTO must NOT allow retransmission
+            // or TLP while `paced_pending` is still set, even after a zero-window reopen.
+            let far_future = seg1_sent_at.saturating_add(60_000);
+            assert!(
+                !cb.send_buffer.back().unwrap().retry_due(far_future),
+                "still-queued paced segment must never be retry_due before FQ dispatch"
+            );
+            assert!(
+                cb.peek_tlp_due(far_future).is_none(),
+                "TLP must not fire while paced tail segment has not yet departed"
+            );
+            cb.snd_wnd = 0;
+            let snd_una = cb.snd_una;
+            SocketTable::apply_peer_window_update(cb, 256 * 1024, 2001, snd_una);
+            assert_eq!(cb.snd_wnd, 256 * 1024, "peer window must actually reopen");
+            for seg in cb.send_buffer.iter() {
+                assert!(
+                    !seg.is_retransmit_pending(),
+                    "window reopen must not mark any still-queued paced segment for retransmission"
+                );
+                assert!(
+                    !seg.retry_due(far_future),
+                    "window reopen must not bypass paced_pending guard on any segment"
+                );
+            }
+            (seg0_seq, seg1_seq, seg1_sent_at, pto)
+        };
+        // Dispatching seg0 + seg1 clears `paced_pending`, anchors `sent_at` at actual
+        // departure time, and enables TLP right at `dispatch_ms + pto`.
+        let edt_gen = sock_edt.active_tcp_conn_gen();
+        let dispatch_ms = seg1_sent_at.saturating_add(250);
+        table.mark_tcp_paced_dispatched_by_id(sock_edt.id, edt_gen, Some(seg0_seq), dispatch_ms);
+        table.mark_tcp_paced_dispatched_by_id(sock_edt.id, edt_gen, Some(seg1_seq), dispatch_ms);
+        {
+            let g = sock_edt.tcp.lock();
+            let cb = &g.as_ref().unwrap().control;
+            let seg1 = cb.send_buffer.back().expect("seg1 after dispatch");
+            assert!(
+                !seg1.is_paced_pending(),
+                "dispatch must clear paced_pending"
+            );
+            assert_eq!(seg1.sent_at(), dispatch_ms);
+            let deadline = dispatch_ms.saturating_add(expected_pto);
+            assert_eq!(cb.tlp_pto_deadline_ms, deadline);
+            assert!(cb.peek_tlp_due(deadline.saturating_sub(1)).is_none());
+            assert!(cb.peek_tlp_due(deadline).is_some());
+        }
+        // B1-4: Failed paced enqueue (DeviceStale via invalid pin) leaves ACK bookkeeping untouched.
+        {
+            let mut g = sock_edt.tcp.lock();
+            let cb = &mut g.as_mut().unwrap().control;
+            cb.rcv_nxt = 9999;
+            cb.last_ack_sent = 7777;
+            cb.rcv_adv = Some(7777);
+        }
+        let stale_prep = crate::stack::PacedTxPrep {
+            effective_src: local_ip,
+            tx_device_pin: Some((0, u64::MAX)),
+        };
+        assert_eq!(
+            table
+                .tcp_send_paced_with_test_prep(
+                    &sock_edt,
+                    &ctx,
+                    CapId::INVALID,
+                    b"stale-pin-reject",
+                    DEFAULT_IP_TTL,
+                    stale_prep,
+                )
+                .err(),
+            Some(SocketError::Tx(crate::TxError::FirewallDenied))
+        );
+        {
+            let g = sock_edt.tcp.lock();
+            let cb = &g.as_ref().unwrap().control;
+            assert_eq!(
+                cb.last_ack_sent, 7777,
+                "rejected paced send must not commit last_ack_sent"
+            );
+            assert_eq!(
+                cb.rcv_adv,
+                Some(7777),
+                "rejected paced send must not commit rcv_adv"
+            );
+        }
+        table.detach_tcp_uncharged(&sock_edt);
+
+        // 5. R2-B1-2: Negotiated lower MSS + TCP timestamps must constrain BOTH
+        //    `offbox_tcp_data_mss` (used by poll_readiness) and `tcp_send_inner`.
+        let sock_mss = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet4, label, ns)
+            .expect("mss sock");
+        let mut tcb_mss =
+            TcpControlBlock::new_server(local_ip, 47_006, remote_ip, remote_port, 100, 200);
+        tcb_mss.state = TcpState::Established;
+        tcb_mss.snd_mss = 536;
+        tcb_mss.ts_enabled = true;
+        tcb_mss.cwnd = 64 * 1024;
+        tcb_mss.snd_wnd = 64 * 1024;
+        tcb_mss.srtt_us = 200_000;
+        assert_eq!(
+            SocketTable::offbox_tcp_data_mss(&tcb_mss, Some(1500)),
+            (524, 32),
+            "offbox_tcp_data_mss must clamp by negotiated snd_mss minus timestamp option overhead"
+        );
+        sock_mss.bind_local(local_ip, 47_006);
+        sock_mss.set_remote(remote_ip, remote_port);
+        sock_mss.attach_tcp(tcb_mss).expect("attach mss sock");
+        // B2-R3-3: 1049 bytes yields 3 segments at 524B effective MSS (536 - 12B
+        // timestamps), whereas regressing to raw 536B MSS would yield only 2.
+        let mss_out = table
+            .tcp_send_paced_with_test_prep(
+                &sock_mss,
+                &ctx,
+                CapId::INVALID,
+                &[0x33u8; 1049],
+                DEFAULT_IP_TTL,
+                prep,
+            )
+            .expect("paced small-mss send");
+        match mss_out {
+            TcpSendOutcome::PacedEnqueued {
+                bytes_sent,
+                seg_count,
+                ..
+            } => {
+                assert_eq!(bytes_sent, 1049);
+                assert_eq!(
+                    seg_count, 3,
+                    "1049 bytes at 524B effective MSS must emit 3 segments (distinguishing 524 vs 536)"
+                );
+            }
+            TcpSendOutcome::Direct { .. } => panic!("expected PacedEnqueued"),
+        }
+        table.detach_tcp_uncharged(&sock_mss);
+
+        // 5b. R3-B1-1 & R3-B1-3: Partial ACK before dispatch settlement immediately
+        //     clears `paced_pending` on the trimmed remainder so it never strands,
+        //     and sequential `mark_paced_dispatched` across a 64-segment queue is
+        //     O(1) per segment while preserving `xmit_time_monotonic`.
+        let mut tcb_ack =
+            TcpControlBlock::new_server(local_ip, 47_007, remote_ip, remote_port, 1000, 2000);
+        tcb_ack.state = TcpState::Established;
+        tcb_ack.snd_una = 1001;
+        tcb_ack.snd_nxt = 2001;
+        tcb_ack.snd_wnd = 65_535;
+        let partial_payload =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[0x44u8; 1000])
+                .expect("partial payload");
+        tcb_ack.send_buffer.ensure_capacity_for(1).expect("cap");
+        tcb_ack
+            .send_buffer
+            .push_reserved(TcpSegment::new_paced(1001, partial_payload, 5_000))
+            .expect("push partial");
+        tcb_ack.send_buffer_bytes = 1000;
+        let _ = crate::tcp::handle_ack(&mut tcb_ack, 1501, 5_010);
+        let rem = tcb_ack.send_buffer.front().expect("trimmed remainder");
+        assert_eq!(rem.seq, 1501);
+        assert_eq!(rem.data.len(), 500);
+        assert!(
+            !rem.is_paced_pending(),
+            "partial ACK proves initial TX occurred and must clear paced_pending on remainder"
+        );
+        assert!(rem.retry_due(5_010));
+        assert!(
+            !tcb_ack.send_buffer.mark_paced_dispatched(1001, 5_020),
+            "delayed dispatch settlement for already-trimmed seq must be a safe no-op"
+        );
+
+        let mut q_mono = crate::tcp::TcpSendQueue::new(HeapClass::SocketPayload);
+        q_mono.ensure_capacity_for(64).expect("cap 64");
+        for i in 0u32..64 {
+            let p = AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[i as u8; 10])
+                .expect("seg payload");
+            q_mono
+                .push_reserved(TcpSegment::new_paced(
+                    10_000 + i * 10,
+                    p,
+                    1_000 + u64::from(i) * 20,
+                ))
+                .expect("push paced");
+        }
+        assert!(q_mono.xmit_time_monotonic());
+        for i in 0u32..64 {
+            // Normal +5ms dispatch jitter stays strictly ordered with neighbor EDTs (+20ms).
+            assert!(q_mono.mark_paced_dispatched(10_000 + i * 10, 1_005 + u64::from(i) * 20));
+        }
+        assert_eq!(
+            q_mono.take_paced_dispatch_steps_for_test(),
+            64,
+            "sequential dispatch settlement across 64 unacked segments must be O(1) per segment"
+        );
+        assert!(
+            q_mono.xmit_time_monotonic(),
+            "ordered paced dispatch timestamps must preserve xmit_time_monotonic"
+        );
+
+        // R4-B1-2: Delayed batch dispatch (provisional EDTs 1000ms and 1001ms both
+        // actually departing at 1005ms) must preserve `xmit_time_monotonic`, whereas
+        // genuinely reversed actual dispatch times (1005ms then 1004ms) must clear it.
+        let mut q_batch = crate::tcp::TcpSendQueue::new(HeapClass::SocketPayload);
+        q_batch.ensure_capacity_for(2).expect("cap batch");
+        let b0 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1u8; 10]).expect("b0");
+        let b1 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[2u8; 10]).expect("b1");
+        q_batch
+            .push_reserved(TcpSegment::new_paced(20_000, b0, 1_000))
+            .expect("push b0");
+        q_batch
+            .push_reserved(TcpSegment::new_paced(20_010, b1, 1_001))
+            .expect("push b1");
+        assert!(q_batch.mark_paced_dispatched(20_000, 1_005));
+        assert!(
+            q_batch.xmit_time_monotonic(),
+            "provisional EDT on still-pending successor must not break monotonicity"
+        );
+        assert!(q_batch.mark_paced_dispatched(20_010, 1_005));
+        assert!(
+            q_batch.xmit_time_monotonic(),
+            "delayed batch settling both segments at 1005ms must keep xmit_time_monotonic"
+        );
+        let mut q_rev = crate::tcp::TcpSendQueue::new(HeapClass::SocketPayload);
+        q_rev.ensure_capacity_for(2).expect("cap rev");
+        let r0 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1u8; 10]).expect("r0");
+        let r1 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[2u8; 10]).expect("r1");
+        q_rev
+            .push_reserved(TcpSegment::new_paced(21_000, r0, 1_000))
+            .expect("push r0");
+        q_rev
+            .push_reserved(TcpSegment::new_paced(21_010, r1, 1_001))
+            .expect("push r1");
+        assert!(q_rev.mark_paced_dispatched(21_000, 1_005));
+        assert!(q_rev.mark_paced_dispatched(21_010, 1_004));
+        assert!(
+            !q_rev.xmit_time_monotonic(),
+            "genuinely reversed actual dispatch times (1005 then 1004) must clear monotonicity"
+        );
+        // R5-B1-1: Unchanged EDT (`now_ms == old_sent_at` == 1004) after predecessor
+        // settled at 1005 must ALSO validate ordering and clear monotonicity.
+        let mut q_rev_eq = crate::tcp::TcpSendQueue::new(HeapClass::SocketPayload);
+        q_rev_eq.ensure_capacity_for(2).expect("cap rev_eq");
+        let e0 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[1u8; 10]).expect("e0");
+        let e1 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[2u8; 10]).expect("e1");
+        q_rev_eq
+            .push_reserved(TcpSegment::new_paced(22_000, e0, 1_000))
+            .expect("push e0");
+        q_rev_eq
+            .push_reserved(TcpSegment::new_paced(22_010, e1, 1_004))
+            .expect("push e1");
+        assert!(q_rev_eq.mark_paced_dispatched(22_000, 1_005));
+        assert!(q_rev_eq.mark_paced_dispatched(22_010, 1_004));
+        assert!(
+            !q_rev_eq.xmit_time_monotonic(),
+            "unchanged EDT (1004) after predecessor settled at 1005 must clear monotonicity"
+        );
+
+        // R4-B1-1 & R5-B1-2: `push_front_reserved` of a paced segment into both empty
+        // and non-empty queues must reset `paced_dispatch_cursor` so it settles cleanly,
+        // and settling it later than an already-dispatched successor must clear monotonicity.
+        let mut q_front = crate::tcp::TcpSendQueue::new(HeapClass::SocketPayload);
+        q_front.ensure_capacity_for(2).expect("cap front");
+        let f1 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[3u8; 10]).expect("f1");
+        q_front
+            .push_front_reserved(TcpSegment::new_paced(30_010, f1, 2_000))
+            .expect("push front empty");
+        assert!(
+            q_front.mark_paced_dispatched(30_010, 2_005),
+            "paced segment inserted via push_front_reserved into empty queue must settle"
+        );
+        let f0 =
+            AdmittedVec::try_copy_from_slice(HeapClass::SocketPayload, &[4u8; 10]).expect("f0");
+        q_front
+            .push_front_reserved(TcpSegment::new_paced(30_000, f0, 1_990))
+            .expect("push front nonempty");
+        assert!(
+            q_front.mark_paced_dispatched(30_000, 2_006),
+            "paced segment inserted via push_front_reserved into nonempty queue must settle"
+        );
+        assert!(
+            !q_front.xmit_time_monotonic(),
+            "front segment settling at 2006 after settled successor at 2005 must clear monotonicity"
+        );
+
+        // 6. C-R2-M2 & B2-R3-1: IPv6 multicast UDP oversized payload over reduced-MTU
+        //    VLAN must surface `SocketError::MessageTooLarge` (EMSGSIZE) on BOTH
+        //    ordinary and `UDP_SEGMENT` segmented paths, with panic-safe RAII cleanup.
+        struct ScopedVethVlan {
+            ns_id: u64,
+            veth_if: u32,
+            vlan_if: Option<u32>,
+        }
+        impl Drop for ScopedVethVlan {
+            fn drop(&mut self) {
+                if let Some(vlan) = self.vlan_if.take() {
+                    let _ = crate::vlan::delete_vlan(self.ns_id, vlan);
+                }
+                let _ = crate::veth::delete_veth_link(self.ns_id, self.veth_if);
+            }
+        }
+        let ns_v6_id = 88_312u64;
+        let ns_v6 = NamespaceId(ns_v6_id);
+        let (v6a, v6b) =
+            crate::veth::create_veth_pair(ns_v6_id, "m6va0", ns_v6_id, "m6vb0").expect("v6 veth");
+        let mut v6_if_guard = ScopedVethVlan {
+            ns_id: ns_v6_id,
+            veth_if: v6a,
+            vlan_if: None,
+        };
+        crate::veth::set_veth_flags(ns_v6_id, v6a, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("v6a up");
+        crate::veth::set_veth_flags(ns_v6_id, v6b, crate::route::IFF_UP, crate::route::IFF_UP)
+            .expect("v6b up");
+        let v6a_snap = crate::veth::lookup_veth_by_index(ns_v6_id, v6a).expect("v6a snap");
+        let v6_vlan = crate::vlan::create_vlan(ns_v6_id, "m6va0.50", v6a, 50, v6a_snap.mac, 1280)
+            .expect("v6 vlan");
+        v6_if_guard.vlan_if = Some(v6_vlan);
+        crate::vlan::set_vlan_flags(
+            ns_v6_id,
+            v6_vlan,
+            crate::route::IFF_UP,
+            crate::route::IFF_UP,
+        )
+        .expect("v6 vlan up");
+        assert!(
+            crate::stack::resolve_ipv6_link_local_for_if(ns_v6_id, v6_vlan).is_some(),
+            "UP VLAN over UP veth pair must resolve a non-loopback IPv6 link-local source"
+        );
+        let udp6 = table
+            .create_udp_socket_in_domain(SocketDomain::Inet6, label, ns_v6)
+            .expect("create udp6");
+        let dst_mcast = crate::ipv6::Ipv6Addr::from_octets([
+            0xff, 0x02, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1,
+        ]);
+        let mut opts = UdpV6SendOpts::default();
+        opts.out_ifindex = Some(v6_vlan);
+        opts.hop_limit = Some(1);
+        let oversized = alloc::vec![0xABu8; 1300];
+        assert_eq!(
+            table.send_udp_v6_loopback_opts(
+                &udp6,
+                &ctx,
+                CapId::INVALID,
+                dst_mcast,
+                5353,
+                opts,
+                &oversized,
+            ),
+            Err(SocketError::MessageTooLarge),
+            "ordinary IPv6 multicast UDP over 1280-MTU VLAN must return MessageTooLarge"
+        );
+        let mut gso_opts = opts;
+        gso_opts.gso_size = Some(1250); // 40 + 8 + 1250 = 1298 > 1280 VLAN MTU
+        let gso_payload = alloc::vec![0xCDu8; 2500];
+        assert_eq!(
+            table.send_udp_v6_loopback_opts(
+                &udp6,
+                &ctx,
+                CapId::INVALID,
+                dst_mcast,
+                5353,
+                gso_opts,
+                &gso_payload,
+            ),
+            Err(SocketError::MessageTooLarge),
+            "segmented IPv6 multicast UDP over 1280-MTU VLAN must return MessageTooLarge"
+        );
+        table.close(udp6.id);
+        drop(v6_if_guard);
     }
 }

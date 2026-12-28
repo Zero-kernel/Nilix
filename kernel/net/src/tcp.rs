@@ -1531,6 +1531,11 @@ pub struct TcpSegment {
     pub(crate) tx_reject_count: u8,
     /// Monotonic time before which ACK/timer recovery must not select it.
     pub(crate) retry_not_before_ms: u64,
+    /// True while this segment's initial paced transmission is still queued
+    /// inside `sch_fq` (cleared once the paced drainer settles or purges it),
+    /// preventing RTO/RACK/TLP/window-reopen from transmitting a duplicate
+    /// copy before the original paced packet leaves the qdisc.
+    paced_pending: bool,
 }
 
 impl TcpSegment {
@@ -1553,6 +1558,14 @@ impl TcpSegment {
             retransmit_requires_rto: false,
             tx_reject_count: 0,
             retry_not_before_ms: 0,
+            paced_pending: false,
+        }
+    }
+
+    pub(crate) fn new_paced(seq: u32, data: AdmittedVec<u8>, scheduled_sent_at: u64) -> Self {
+        Self {
+            paced_pending: true,
+            ..Self::new(seq, data, scheduled_sent_at, false)
         }
     }
 
@@ -1567,8 +1580,13 @@ impl TcpSegment {
     }
 
     #[inline]
+    pub fn is_paced_pending(&self) -> bool {
+        self.paced_pending
+    }
+
+    #[inline]
     pub(crate) fn retry_due(&self, now_ms: u64) -> bool {
-        now_ms >= self.retry_not_before_ms
+        !self.paced_pending && now_ms >= self.retry_not_before_ms && now_ms >= self.sent_at
     }
 
     pub(crate) fn record_tx_rejection(&mut self, now_ms: u64) {
@@ -1597,11 +1615,16 @@ impl TcpSegment {
 pub(crate) struct TcpSendQueue {
     segments: AdmittedDeque<TcpSegment>,
     retransmit_pending_count: usize,
+    paced_dispatch_cursor: usize,
+    paced_pending_count: usize,
+    has_dispatched_after_paced: bool,
     xmit_time_monotonic: bool,
     max_initial_sent_at: u64,
     last_pushed_end_seq: u32,
     #[cfg(test)]
     fail_next_growth: bool,
+    #[cfg(test)]
+    paced_dispatch_steps: usize,
 }
 
 impl TcpSendQueue {
@@ -1609,11 +1632,16 @@ impl TcpSendQueue {
         Self {
             segments: AdmittedDeque::new(class),
             retransmit_pending_count: 0,
+            paced_dispatch_cursor: 0,
+            paced_pending_count: 0,
+            has_dispatched_after_paced: false,
             xmit_time_monotonic: true,
             max_initial_sent_at: 0,
             last_pushed_end_seq: 0,
             #[cfg(test)]
             fail_next_growth: false,
+            #[cfg(test)]
+            paced_dispatch_steps: 0,
         }
     }
 
@@ -1630,6 +1658,11 @@ impl TcpSendQueue {
     #[inline]
     pub(crate) fn front(&self) -> Option<&TcpSegment> {
         self.segments.front()
+    }
+
+    #[inline]
+    pub(crate) fn back(&self) -> Option<&TcpSegment> {
+        self.segments.back()
     }
 
     #[inline]
@@ -1662,6 +1695,129 @@ impl TcpSendQueue {
         self.xmit_time_monotonic
     }
 
+    #[cfg(test)]
+    pub(crate) fn take_paced_dispatch_steps_for_test(&mut self) -> usize {
+        core::mem::take(&mut self.paced_dispatch_steps)
+    }
+
+    /// Clear `paced_pending` for the buffered segment starting at `seq` once
+    /// `drain_paced_tx_queue` or `fq_purge_stale_device_tx` settles its initial
+    /// transmission at `now_ms`.
+    ///
+    /// Uses `paced_dispatch_cursor` for amortized O(1) in-order settlement and
+    /// O(log N) binary search for out-of-order settlement (e.g. selective device
+    /// purge), while preserving `xmit_time_monotonic` whenever the settled
+    /// timestamp stays ordered with its queue neighbors.
+    pub(crate) fn mark_paced_dispatched(&mut self, seq: u32, now_ms: u64) -> bool {
+        let len = self.segments.len();
+        while self.paced_dispatch_cursor < len
+            && !self.segments[self.paced_dispatch_cursor].paced_pending
+        {
+            self.paced_dispatch_cursor += 1;
+        }
+        if self.paced_dispatch_cursor >= len {
+            return false;
+        }
+        let cursor = self.paced_dispatch_cursor;
+        #[cfg(test)]
+        {
+            self.paced_dispatch_steps = self.paced_dispatch_steps.saturating_add(1);
+        }
+        let head_seq = self.segments[cursor].seq;
+        let idx = if head_seq == seq {
+            cursor
+        } else if seq_lt(seq, head_seq) {
+            return false;
+        } else {
+            // Wraparound-safe binary search over strictly seq-ordered `cursor + 1..len`.
+            let mut lo = cursor + 1;
+            let mut hi = len;
+            let mut found = None;
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                #[cfg(test)]
+                {
+                    self.paced_dispatch_steps = self.paced_dispatch_steps.saturating_add(1);
+                }
+                let mid_seq = self.segments[mid].seq;
+                if mid_seq == seq {
+                    found = Some(mid);
+                    break;
+                } else if seq_lt(mid_seq, seq) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            match found {
+                Some(i) if self.segments[i].paced_pending => i,
+                _ => return false,
+            }
+        };
+        let had_dispatched_after = self.has_dispatched_after_paced;
+        self.segments[idx].paced_pending = false;
+        self.paced_pending_count = self.paced_pending_count.saturating_sub(1);
+        if idx == self.paced_dispatch_cursor {
+            self.paced_dispatch_cursor += 1;
+        } else {
+            self.has_dispatched_after_paced = true;
+        }
+        // Validate actual dispatched transmit-time order unconditionally (even when
+        // `now_ms == old_sent_at`), because a predecessor may already have settled
+        // later than this segment's provisional EDT.
+        let prev_ok = idx == 0
+            || (!self.segments[idx - 1].paced_pending && self.segments[idx - 1].sent_at <= now_ms);
+        let next_ok = if idx + 1 >= len {
+            true
+        } else if !self.segments[idx + 1].paced_pending {
+            now_ms <= self.segments[idx + 1].sent_at
+        } else {
+            // `idx + 1` is still `paced_pending`; skipping it is sound only when
+            // no segment anywhere in `idx + 1..len` was already dispatched.
+            !had_dispatched_after && idx + 1 == self.paced_dispatch_cursor
+        };
+        self.segments[idx].sent_at = now_ms;
+        if now_ms == 0 || !prev_ok || !next_ok {
+            self.segments[idx].sent_at_reordered = true;
+            self.xmit_time_monotonic = false;
+        } else if self.xmit_time_monotonic {
+            self.max_initial_sent_at = self.max_initial_sent_at.max(now_ms);
+        }
+        if self.paced_pending_count == 0 {
+            self.has_dispatched_after_paced = false;
+        }
+        true
+    }
+
+    /// Clear `paced_pending` on the front segment when a partial ACK trims its
+    /// prefix (proving initial wire transmission already occurred).
+    pub(crate) fn clear_front_paced_pending(&mut self) {
+        if let Some(front) = self.segments.get_mut(0) {
+            if front.paced_pending {
+                let had_dispatched_after = self.has_dispatched_after_paced;
+                let front_sent_at = front.sent_at;
+                front.paced_pending = false;
+                self.paced_pending_count = self.paced_pending_count.saturating_sub(1);
+                if self.paced_dispatch_cursor == 0 {
+                    self.paced_dispatch_cursor = 1;
+                }
+                let next_ok = if self.segments.len() <= 1 {
+                    true
+                } else if !self.segments[1].paced_pending {
+                    front_sent_at <= self.segments[1].sent_at
+                } else {
+                    !had_dispatched_after
+                };
+                if front_sent_at == 0 || !next_ok {
+                    self.xmit_time_monotonic = false;
+                }
+                if self.paced_pending_count == 0 {
+                    self.has_dispatched_after_paced = false;
+                }
+            }
+        }
+    }
+
     pub(crate) fn ensure_capacity_for(
         &mut self,
         additional: usize,
@@ -1684,6 +1840,7 @@ impl TcpSendQueue {
     pub(crate) fn push_reserved(&mut self, seg: TcpSegment) -> Result<(), TcpSegment> {
         let was_empty = self.segments.is_empty();
         let seg_pending = seg.retransmit_pending;
+        let seg_paced = seg.paced_pending;
         let seg_sent_at = seg.sent_at;
         let seg_seq = seg.seq;
         let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
@@ -1691,6 +1848,11 @@ impl TcpSendQueue {
         self.segments.push_back_reserved(seg)?;
         if seg_pending {
             self.retransmit_pending_count = self.retransmit_pending_count.saturating_add(1);
+        }
+        if seg_paced {
+            self.paced_pending_count = self.paced_pending_count.saturating_add(1);
+        } else if self.paced_pending_count > 0 {
+            self.has_dispatched_after_paced = true;
         }
         if was_empty {
             self.xmit_time_monotonic = seg_sent_at != 0 && !seg_reordered;
@@ -1713,7 +1875,10 @@ impl TcpSendQueue {
 
     pub(crate) fn push_front_reserved(&mut self, seg: TcpSegment) -> Result<(), TcpSegment> {
         let was_empty = self.segments.is_empty();
+        let prev_len = self.segments.len();
+        let prev_paced = self.paced_pending_count;
         let seg_pending = seg.retransmit_pending;
+        let seg_paced = seg.paced_pending;
         let seg_sent_at = seg.sent_at;
         let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
         let seg_reordered = seg.sent_at_reordered || seg.retrans_count > 0;
@@ -1727,6 +1892,15 @@ impl TcpSendQueue {
         self.segments.push_front_reserved(seg)?;
         if seg_pending {
             self.retransmit_pending_count = self.retransmit_pending_count.saturating_add(1);
+        }
+        if seg_paced {
+            self.paced_pending_count = self.paced_pending_count.saturating_add(1);
+            self.paced_dispatch_cursor = 0;
+            if prev_len > prev_paced {
+                self.has_dispatched_after_paced = true;
+            }
+        } else {
+            self.paced_dispatch_cursor = self.paced_dispatch_cursor.saturating_add(1);
         }
         if was_empty {
             self.xmit_time_monotonic = seg_sent_at != 0 && !seg_reordered;
@@ -1755,8 +1929,18 @@ impl TcpSendQueue {
         if seg.retransmit_pending {
             self.retransmit_pending_count = self.retransmit_pending_count.saturating_sub(1);
         }
+        if seg.paced_pending {
+            self.paced_pending_count = self.paced_pending_count.saturating_sub(1);
+        }
+        self.paced_dispatch_cursor = self.paced_dispatch_cursor.saturating_sub(1);
+        if self.paced_pending_count == 0 {
+            self.has_dispatched_after_paced = false;
+        }
         if self.segments.is_empty() {
             self.retransmit_pending_count = 0;
+            self.paced_dispatch_cursor = 0;
+            self.paced_pending_count = 0;
+            self.has_dispatched_after_paced = false;
             self.xmit_time_monotonic = true;
             self.max_initial_sent_at = 0;
             self.last_pushed_end_seq = 0;
@@ -1768,6 +1952,9 @@ impl TcpSendQueue {
     pub(crate) fn clear(&mut self) {
         self.segments.clear_retaining_capacity();
         self.retransmit_pending_count = 0;
+        self.paced_dispatch_cursor = 0;
+        self.paced_pending_count = 0;
+        self.has_dispatched_after_paced = false;
         self.xmit_time_monotonic = true;
         self.max_initial_sent_at = 0;
         self.last_pushed_end_seq = 0;
@@ -3283,7 +3470,7 @@ impl TcpControlBlock {
         for seg in self.send_buffer.iter_mut() {
             #[cfg(test)]
             RACK_SEGMENTS_VISITED_TEST.with(|c| c.set(c.get().saturating_add(1)));
-            if seg.sent_at == 0 {
+            if seg.sent_at == 0 || seg.paced_pending {
                 continue;
             }
             let seg_end = seg.seq.wrapping_add(seg.data.len() as u32);
@@ -3342,6 +3529,9 @@ impl TcpControlBlock {
     }
 
     /// Arm (or disarm) the RFC 8985 TLP timer at `now_ms`.
+    /// When the tail segment in `send_buffer` has a scheduled paced departure
+    /// timestamp in the future (`sent_at > now_ms`), base the PTO deadline on
+    /// that scheduled departure so TLP never fires before initial transmission.
     pub fn arm_tlp_timer(&mut self, now_ms: u64) {
         if !self.rack_enabled
             || self.state != TcpState::Established
@@ -3352,7 +3542,11 @@ impl TcpControlBlock {
             self.tlp_pto_deadline_ms = 0;
             return;
         }
-        self.tlp_pto_deadline_ms = now_ms.saturating_add(self.compute_tlp_pto_ms());
+        let base_ms = self
+            .send_buffer
+            .back()
+            .map_or(now_ms, |seg| now_ms.max(seg.sent_at));
+        self.tlp_pto_deadline_ms = base_ms.saturating_add(self.compute_tlp_pto_ms());
     }
 
     /// Peek whether a Tail Loss Probe is due at `now_ms` without mutating TCB state.
@@ -3364,6 +3558,7 @@ impl TcpControlBlock {
             || now_ms < self.tlp_pto_deadline_ms
             || self.send_buffer.is_empty()
             || self.congestion_state == TcpCongestionState::FastRecovery
+            || self.send_buffer.back().is_some_and(|seg| seg.paced_pending)
         {
             return None;
         }
@@ -3371,7 +3566,12 @@ impl TcpControlBlock {
             .iter()
             .enumerate()
             .rev()
-            .find(|(_, seg)| !seg.sacked && !seg.retransmit_in_flight && seg.retry_due(now_ms))
+            .find(|(_, seg)| {
+                !seg.sacked
+                    && !seg.retransmit_in_flight
+                    && now_ms >= seg.sent_at
+                    && seg.retry_due(now_ms)
+            })
             .map(|(idx, _)| idx)
     }
 
@@ -3749,6 +3949,7 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
         // prefix in place without allocating so retries never resend acknowledged
         // bytes and forward progress continues.
         let mut mark_front_pending = false;
+        let mut trimmed_front = false;
         if let Some(front) = tcb.send_buffer.get_mut(0) {
             if seq_gt(ack_num, front.seq) {
                 let acked_prefix = (ack_num.wrapping_sub(front.seq) as usize).min(front.data.len());
@@ -3762,8 +3963,12 @@ pub fn handle_ack(tcb: &mut TcpControlBlock, ack_num: u32, now_ms: u64) -> AckUp
                         mark_front_pending = true;
                     }
                     tcb.send_buffer_bytes = tcb.send_buffer_bytes.saturating_sub(acked_prefix);
+                    trimmed_front = true;
                 }
             }
+        }
+        if trimmed_front {
+            tcb.send_buffer.clear_front_paced_pending();
         }
         if mark_front_pending {
             tcb.send_buffer.set_retransmit_pending(0, true);
