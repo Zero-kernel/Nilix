@@ -91,16 +91,29 @@ struct PinnedMountNode {
 /// Pinned mount-tree snapshot owned by a detached `MountTreeFile` descriptor.
 pub(crate) struct PinnedMountTree {
     nodes: Mutex<mm::AdmittedVec<PinnedMountNode>>,
+    /// Precomputed SCC-condensed descendant-before-ancestor node release order
+    /// (grouping all bind-alias nodes sharing a lifecycle together) so `Drop`
+    /// releases logical filesystem owners allocation-free in strict child-
+    /// before-parent order even across multi-depth bind aliases.
+    drop_order: mm::AdmittedVec<usize>,
     _charge: mm::HeapCharge,
 }
 
 impl Drop for PinnedMountTree {
     fn drop(&mut self) {
-        // Release pinned nodes strictly in reverse (child-before-parent)
-        // topological order allocation-free (`pop()` in place) so descendant
-        // `FsOwnerGuard`s always publish `PENDING(0)` with earlier
-        // `pending_seq` than their ancestors.
+        // Release logical filesystem owners strictly in precomputed
+        // SCC-condensed descendant-before-ancestor lifecycle order
+        // (allocation-free) so every descendant lifecycle (including
+        // multi-depth bind aliases) publishes `PENDING(0)` with an earlier
+        // `pending_seq` than its ancestors, then pop remaining node metadata
+        // in reverse order.
         let nodes = self.nodes.get_mut();
+        let slice = nodes.as_slice();
+        for &idx in self.drop_order.as_slice() {
+            if let Some(node) = slice.get(idx) {
+                node.owner.release_now();
+            }
+        }
         while let Some(node) = nodes.pop() {
             drop(node);
         }
@@ -3529,6 +3542,9 @@ impl Vfs {
                             }
                         }
                         path::LifecyclePhaseSnapshot::Pending => {
+                            if entry.lifecycle.has_detach_order_hold() {
+                                continue;
+                            }
                             if reboot_syncing {
                                 let seq = entry.lifecycle.pending_seq();
                                 if seq != 0
@@ -3538,9 +3554,6 @@ impl Vfs {
                                 {
                                     min_finalizing = Some((seq, Arc::clone(&entry.lifecycle)));
                                 }
-                                continue;
-                            }
-                            if entry.lifecycle.has_detach_order_hold() {
                                 continue;
                             }
                             let seq = entry.lifecycle.pending_seq();
@@ -3714,11 +3727,7 @@ impl Vfs {
     /// finalization `shutdown_sync()` calls.
     pub(crate) fn shutdown_sync_all_filesystems(&self) {
         self.drain_pending_fs_shutdowns();
-        if let Ok(mut entries) = self.all_lifecycle_filesystems() {
-            entries.as_mut_slice().sort_unstable_by_key(|(_, lc)| {
-                let seq = lc.pending_seq();
-                (if seq != 0 { 0u8 } else { 1u8 }, seq)
-            });
+        if let Ok(entries) = self.all_lifecycle_filesystems() {
             for (fs, lifecycle) in entries {
                 self.reboot_sync_one_entry(&fs, &lifecycle);
                 drop(fs);
@@ -22672,6 +22681,7 @@ impl Vfs {
                         };
                         let built_tree = match Arc::try_new(PinnedMountTree {
                             nodes: Mutex::new(nodes),
+                            drop_order: mm::AdmittedVec::new(HeapClass::Vfs),
                             _charge: tree_charge,
                         }) {
                             Ok(t) => t,
@@ -28527,6 +28537,7 @@ impl Vfs {
                 }
             }
 
+            let drop_order = Self::compute_pinned_node_drop_order(nodes.as_slice())?;
             let tree_bytes =
                 mm::arc_charge_bytes::<PinnedMountTree>().map_err(|_| FsError::NoMem)?;
             let tree_charge = mm::try_reserve_heap(HeapClass::Vfs, tree_bytes)
@@ -28535,6 +28546,7 @@ impl Vfs {
                 .map_err(|_| FsError::NoMem)?;
             let tree = Arc::try_new(PinnedMountTree {
                 nodes: Mutex::new(nodes),
+                drop_order,
                 _charge: tree_charge,
             })
             .map_err(|_| FsError::NoMem)?;
@@ -28545,6 +28557,220 @@ impl Vfs {
             Ok(tree as Arc<dyn core::any::Any + Send + Sync>)
         })
         .map_err(crate::manager::fs_error_to_syscall)
+    }
+
+    /// Precompute an SCC-condensed descendant-before-ancestor node release
+    /// order for a [`PinnedMountTree`] so [`PinnedMountTree::drop`] releases
+    /// all [`FsOwnerGuard`]s of every descendant lifecycle (including
+    /// multi-depth bind aliases sharing one lifecycle) strictly before any
+    /// ancestor lifecycle, without allocating during `Drop`.
+    fn compute_pinned_node_drop_order(
+        nodes: &[PinnedMountNode],
+    ) -> Result<mm::AdmittedVec<usize>, FsError> {
+        let n = nodes.len();
+        if n <= 1 {
+            return Ok(mm::AdmittedVec::new(HeapClass::Vfs));
+        }
+        let mut depth: mm::AdmittedVec<usize> = mm::AdmittedVec::new(HeapClass::Vfs);
+        depth.try_reserve(n).map_err(|_| FsError::NoMem)?;
+        let mut ptr_entries: mm::AdmittedVec<(usize, usize)> = mm::AdmittedVec::new(HeapClass::Vfs);
+        ptr_entries.try_reserve(n).map_err(|_| FsError::NoMem)?;
+        for (i, node) in nodes.iter().enumerate() {
+            let d = node
+                .parent_idx
+                .and_then(|p| depth.as_slice().get(p).copied())
+                .map_or(0, |pd| pd.saturating_add(1));
+            depth.push_reserved(d).map_err(|_| FsError::NoMem)?;
+            ptr_entries
+                .push_reserved((Arc::as_ptr(node.owner.lifecycle()) as usize, i))
+                .map_err(|_| FsError::NoMem)?;
+        }
+        ptr_entries.as_mut_slice().sort_unstable();
+        let mut node_to_lc: mm::AdmittedVec<usize> = mm::AdmittedVec::new(HeapClass::Vfs);
+        node_to_lc.try_reserve(n).map_err(|_| FsError::NoMem)?;
+        for _ in 0..n {
+            node_to_lc.push_reserved(0).map_err(|_| FsError::NoMem)?;
+        }
+        let mut lc_nodes_start: mm::AdmittedVec<usize> = mm::AdmittedVec::new(HeapClass::Vfs);
+        let mut lc_nodes: mm::AdmittedVec<usize> = mm::AdmittedVec::new(HeapClass::Vfs);
+        lc_nodes.try_reserve(n).map_err(|_| FsError::NoMem)?;
+        let mut max_lc_depth: mm::AdmittedVec<usize> = mm::AdmittedVec::new(HeapClass::Vfs);
+        let mut prev_ptr = 0usize;
+        let mut ulen = 0usize;
+        for &(ptr, orig_idx) in ptr_entries.as_slice() {
+            if ulen == 0 || ptr != prev_ptr {
+                prev_ptr = ptr;
+                lc_nodes_start
+                    .try_push(lc_nodes.len())
+                    .map_err(|_| FsError::NoMem)?;
+                max_lc_depth
+                    .try_push(depth.as_slice()[orig_idx])
+                    .map_err(|_| FsError::NoMem)?;
+                ulen += 1;
+            } else if depth.as_slice()[orig_idx] > max_lc_depth.as_slice()[ulen - 1] {
+                max_lc_depth.as_mut_slice()[ulen - 1] = depth.as_slice()[orig_idx];
+            }
+            node_to_lc.as_mut_slice()[orig_idx] = ulen - 1;
+            lc_nodes
+                .push_reserved(orig_idx)
+                .map_err(|_| FsError::NoMem)?;
+        }
+        lc_nodes_start
+            .try_push(lc_nodes.len())
+            .map_err(|_| FsError::NoMem)?;
+
+        // Directed edges `(parent_lc, child_lc)`: iterative Tarjan emits every
+        // reachable descendant SCC strictly before its ancestor SCC.
+        let mut edges: mm::AdmittedVec<(usize, usize)> = mm::AdmittedVec::new(HeapClass::Vfs);
+        for (i, node) in nodes.iter().enumerate() {
+            let Some(p_idx) = node.parent_idx else {
+                continue;
+            };
+            if p_idx >= n {
+                continue;
+            }
+            let parent_lc = node_to_lc.as_slice()[p_idx];
+            let child_lc = node_to_lc.as_slice()[i];
+            if parent_lc != child_lc {
+                edges
+                    .try_push((parent_lc, child_lc))
+                    .map_err(|_| FsError::NoMem)?;
+            }
+        }
+        edges.as_mut_slice().sort_unstable();
+        let mut last_edge: Option<(usize, usize)> = None;
+        edges.retain_capacity(|&e| {
+            if last_edge == Some(e) {
+                false
+            } else {
+                last_edge = Some(e);
+                true
+            }
+        });
+        let mut adj_start: mm::AdmittedVec<usize> = mm::AdmittedVec::new(HeapClass::Vfs);
+        adj_start
+            .try_reserve(ulen + 1)
+            .map_err(|_| FsError::NoMem)?;
+        let mut e_cursor = 0usize;
+        for u in 0..ulen {
+            adj_start
+                .push_reserved(e_cursor)
+                .map_err(|_| FsError::NoMem)?;
+            while e_cursor < edges.len() && edges.as_slice()[e_cursor].0 == u {
+                e_cursor += 1;
+            }
+        }
+        adj_start
+            .push_reserved(e_cursor)
+            .map_err(|_| FsError::NoMem)?;
+
+        let mut index_of: mm::AdmittedVec<usize> = mm::AdmittedVec::new(HeapClass::Vfs);
+        let mut lowlink: mm::AdmittedVec<usize> = mm::AdmittedVec::new(HeapClass::Vfs);
+        let mut on_stack: mm::AdmittedVec<bool> = mm::AdmittedVec::new(HeapClass::Vfs);
+        let mut tarjan_stack: mm::AdmittedVec<usize> = mm::AdmittedVec::new(HeapClass::Vfs);
+        let mut dfs_stack: mm::AdmittedVec<(usize, usize)> = mm::AdmittedVec::new(HeapClass::Vfs);
+        let mut scc_buf: mm::AdmittedVec<(usize, usize)> = mm::AdmittedVec::new(HeapClass::Vfs);
+        let mut ordered_lcs: mm::AdmittedVec<usize> = mm::AdmittedVec::new(HeapClass::Vfs);
+        index_of.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        lowlink.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        on_stack.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        tarjan_stack.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        dfs_stack.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        scc_buf.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        ordered_lcs.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        for _ in 0..ulen {
+            index_of
+                .push_reserved(usize::MAX)
+                .map_err(|_| FsError::NoMem)?;
+            lowlink.push_reserved(0).map_err(|_| FsError::NoMem)?;
+            on_stack.push_reserved(false).map_err(|_| FsError::NoMem)?;
+            tarjan_stack.push_reserved(0).map_err(|_| FsError::NoMem)?;
+            dfs_stack
+                .push_reserved((0, 0))
+                .map_err(|_| FsError::NoMem)?;
+        }
+        let mut cur_index = 0usize;
+        let mut ts_len = 0usize;
+        let mut dfs_len = 0usize;
+        for start in 0..ulen {
+            if index_of.as_slice()[start] != usize::MAX {
+                continue;
+            }
+            index_of.as_mut_slice()[start] = cur_index;
+            lowlink.as_mut_slice()[start] = cur_index;
+            cur_index += 1;
+            tarjan_stack.as_mut_slice()[ts_len] = start;
+            ts_len += 1;
+            on_stack.as_mut_slice()[start] = true;
+            dfs_stack.as_mut_slice()[dfs_len] = (start, adj_start.as_slice()[start]);
+            dfs_len += 1;
+            while dfs_len > 0 {
+                let (u, next_e) = dfs_stack.as_slice()[dfs_len - 1];
+                let end_e = adj_start.as_slice()[u + 1];
+                if next_e < end_e {
+                    dfs_stack.as_mut_slice()[dfs_len - 1].1 = next_e + 1;
+                    let v = edges.as_slice()[next_e].1;
+                    if index_of.as_slice()[v] == usize::MAX {
+                        index_of.as_mut_slice()[v] = cur_index;
+                        lowlink.as_mut_slice()[v] = cur_index;
+                        cur_index += 1;
+                        tarjan_stack.as_mut_slice()[ts_len] = v;
+                        ts_len += 1;
+                        on_stack.as_mut_slice()[v] = true;
+                        dfs_stack.as_mut_slice()[dfs_len] = (v, adj_start.as_slice()[v]);
+                        dfs_len += 1;
+                    } else if on_stack.as_slice()[v] {
+                        let iv = index_of.as_slice()[v];
+                        if iv < lowlink.as_slice()[u] {
+                            lowlink.as_mut_slice()[u] = iv;
+                        }
+                    }
+                } else {
+                    dfs_len -= 1;
+                    let lu = lowlink.as_slice()[u];
+                    if dfs_len > 0 {
+                        let parent_u = dfs_stack.as_slice()[dfs_len - 1].0;
+                        if lu < lowlink.as_slice()[parent_u] {
+                            lowlink.as_mut_slice()[parent_u] = lu;
+                        }
+                    }
+                    if lu == index_of.as_slice()[u] {
+                        scc_buf.retain_capacity(|_| false);
+                        loop {
+                            ts_len -= 1;
+                            let w = tarjan_stack.as_slice()[ts_len];
+                            on_stack.as_mut_slice()[w] = false;
+                            let _ = scc_buf.push_reserved((max_lc_depth.as_slice()[w], w));
+                            if w == u {
+                                break;
+                            }
+                        }
+                        if scc_buf.len() > 1 {
+                            // Mutual bind cycle: release deeper mounts first.
+                            scc_buf
+                                .as_mut_slice()
+                                .sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        }
+                        for &(_, w) in scc_buf.as_slice() {
+                            ordered_lcs.push_reserved(w).map_err(|_| FsError::NoMem)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut drop_order: mm::AdmittedVec<usize> = mm::AdmittedVec::new(HeapClass::Vfs);
+        drop_order.try_reserve(n).map_err(|_| FsError::NoMem)?;
+        for &lc_id in ordered_lcs.as_slice() {
+            let start = lc_nodes_start.as_slice()[lc_id];
+            let end = lc_nodes_start.as_slice()[lc_id + 1];
+            for &node_idx in &lc_nodes.as_slice()[start..end] {
+                drop_order
+                    .push_reserved(node_idx)
+                    .map_err(|_| FsError::NoMem)?;
+            }
+        }
+        Ok(drop_order)
     }
 
     /// Attach a pinned detached mount tree (from `open_tree(OPEN_TREE_CLONE)`)
@@ -67537,6 +67763,254 @@ mod tests {
             );
             drop(fd_direct);
             drop(fd_via_sym);
+        }
+
+        // 14. Round-5 Angle A BLOCKER: Reentrant `drain_pending_fs_shutdowns()`
+        //     from inside child `C.shutdown_sync()` during `MNT_DETACH` MUST NOT
+        //     deadlock when ancestor `A` is `PENDING | REBOOT_BIT` with an active
+        //     `DetachOrderHoldGuard` and a later pending filesystem `Q` exists.
+        {
+            struct ReentrantChildFs {
+                inner: Arc<RamFs>,
+                vfs: Arc<Vfs>,
+                log: Arc<Mutex<alloc::vec::Vec<&'static str>>>,
+                a_lc: Mutex<Option<Arc<path::FsLifecycle>>>,
+                pin_a: Mutex<Option<Arc<path::Mount>>>,
+                pin_q: Mutex<Option<Arc<path::Mount>>>,
+                a_release: Arc<core::sync::atomic::AtomicBool>,
+            }
+            impl FileSystem for ReentrantChildFs {
+                fn fs_id(&self) -> u64 {
+                    self.inner.fs_id()
+                }
+                fn fs_type(&self) -> &'static str {
+                    "ramfs"
+                }
+                fn root_inode(&self) -> Arc<dyn Inode> {
+                    self.inner.root_inode()
+                }
+                fn lookup(
+                    &self,
+                    parent: &Arc<dyn Inode>,
+                    name: &str,
+                ) -> Result<Arc<dyn Inode>, FsError> {
+                    self.inner.lookup(parent, name)
+                }
+                fn create(
+                    &self,
+                    parent: &Arc<dyn Inode>,
+                    name: &str,
+                    mode: FileMode,
+                    context: &crate::topology::MutationContext<'_>,
+                ) -> Result<Arc<dyn Inode>, FsError> {
+                    self.inner.create(parent, name, mode, context)
+                }
+                fn shutdown_sync(&self) -> Result<(), FsError> {
+                    let a_lc = self.a_lc.lock().clone().expect("a_lc installed");
+                    // Drop `pin_a` first so busy ancestor `A` transitions
+                    // `ACTIVE | REBOOT_BIT -> PENDING | REBOOT_BIT` while
+                    // `MNT_DETACH` holds `DetachOrderHoldGuard` on `A`, then
+                    // drop `pin_q` so `pending_seq(A) < pending_seq(Q)` before
+                    // re-entering `drain_pending_fs_shutdowns()`.
+                    drop(self.pin_a.lock().take());
+                    assert!(
+                        a_lc.is_pending()
+                            && a_lc.is_reboot_syncing()
+                            && a_lc.has_detach_order_hold(),
+                        "precondition: ancestor A must be PENDING | REBOOT_BIT with active detach_order_hold"
+                    );
+                    drop(self.pin_q.lock().take());
+                    self.vfs.drain_pending_fs_shutdowns();
+                    assert!(
+                        self.log.lock().contains(&"Q"),
+                        "reentrant drain must finalize Q without deadlocking on held ancestor A"
+                    );
+                    // lint-fallible: INFALLIBLE-OK(hosted unit test)
+                    self.log.lock().push("C");
+                    self.a_release.store(true, Ordering::Release);
+                    Ok(())
+                }
+            }
+            let log = Arc::try_new(Mutex::new(alloc::vec::Vec::new())).unwrap();
+            let a_entered = Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap();
+            let a_release = Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap();
+            vfs.create_trusted("/reent_hold_a", FileMode::directory(0o755))
+                .unwrap();
+            vfs.create_trusted("/reent_hold_q", FileMode::directory(0o755))
+                .unwrap();
+            let fs_a = OrderedGateFs::try_new(
+                "A",
+                Arc::clone(&log),
+                Some(Arc::clone(&a_entered)),
+                Some(Arc::clone(&a_release)),
+                false,
+            );
+            let fs_a_dyn: Arc<dyn FileSystem> = Arc::clone(&fs_a) as Arc<dyn FileSystem>;
+            let fs_c = Arc::try_new(ReentrantChildFs {
+                inner: RamFs::try_new().unwrap(),
+                vfs: Arc::clone(&vfs),
+                log: Arc::clone(&log),
+                a_lc: Mutex::new(None),
+                pin_a: Mutex::new(None),
+                pin_q: Mutex::new(None),
+                a_release: Arc::clone(&a_release),
+            })
+            .unwrap();
+            let fs_q = OrderedGateFs::try_new("Q", Arc::clone(&log), None, None, false);
+            vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/reent_hold_a", fs_a)
+                .unwrap();
+            vfs.create_trusted("/reent_hold_a/c", FileMode::directory(0o755))
+                .unwrap();
+            vfs.mount_in_namespace(
+                &ROOT_MNT_NAMESPACE,
+                "/reent_hold_a/c",
+                Arc::clone(&fs_c) as Arc<dyn FileSystem>,
+            )
+            .unwrap();
+            vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/reent_hold_q", fs_q)
+                .unwrap();
+            let pin_a = vfs
+                .lookup_using(
+                    "/reent_hold_a",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .unwrap()
+                .mount;
+            let a_lc = Arc::clone(pin_a.lifecycle());
+            let pin_q = vfs
+                .lookup_using(
+                    "/reent_hold_q",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .unwrap()
+                .mount;
+            *fs_c.a_lc.lock() = Some(Arc::clone(&a_lc));
+            *fs_c.pin_a.lock() = Some(pin_a);
+            *fs_c.pin_q.lock() = Some(pin_q);
+            drop(fs_c);
+            // Start reboot sync on ACTIVE ancestor `A`, pausing inside `A.shutdown_sync()`.
+            let vfs_rb = Arc::clone(&vfs);
+            let a_lc_rb = Arc::clone(&a_lc);
+            let t_rb = std::thread::spawn(move || {
+                vfs_rb.reboot_sync_one_entry(&fs_a_dyn, &a_lc_rb);
+            });
+            let dl = std::time::Instant::now() + core::time::Duration::from_secs(2);
+            while !a_entered.load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < dl,
+                    "reboot sync must enter A.shutdown_sync()"
+                );
+                std::thread::yield_now();
+            }
+            // Detach unrelated `Q` while `fs_c.pin_q` holds its last mount ref.
+            vfs.umount2_syscall_with_context(
+                "/reent_hold_q",
+                MNT_DETACH_FLAG,
+                true,
+                Some(root_ctx()),
+            )
+            .unwrap();
+            let done = Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap();
+            let done_flag = Arc::clone(&done);
+            let vfs_det = Arc::clone(&vfs);
+            let t_det = std::thread::spawn(move || {
+                let ctx = vfs_det.trusted_context(&ROOT_MNT_NAMESPACE).unwrap();
+                vfs_det
+                    .umount2_syscall_with_context("/reent_hold_a", MNT_DETACH_FLAG, true, Some(ctx))
+                    .unwrap();
+                done_flag.store(true, Ordering::Release);
+            });
+            let dl2 = std::time::Instant::now() + core::time::Duration::from_secs(3);
+            while !done.load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < dl2,
+                    "reentrant drain inside MNT_DETACH child with PENDING|REBOOT_BIT held ancestor deadlocked"
+                );
+                std::thread::yield_now();
+            }
+            // lint-fallible: INFALLIBLE-OK(hosted unit test thread join)
+            t_det.join().expect("join MNT_DETACH");
+            // lint-fallible: INFALLIBLE-OK(hosted unit test thread join)
+            t_rb.join().expect("join reboot A");
+            vfs.drain_pending_fs_shutdowns();
+            let entries = log.lock();
+            let pos_c = entries.iter().position(|&t| t == "C").expect("C synced");
+            let last_a = entries.iter().rposition(|&t| t == "A").expect("A synced");
+            assert!(
+                pos_c < last_a,
+                "child C must finish before ancestor A terminal shutdown: {:?}",
+                *entries
+            );
+            assert!(entries.contains(&"Q"), "unrelated Q must also finalize");
+        }
+
+        // 15. Round-5 Angle A MAJOR #2: Dropping a recursive `PinnedMountTree`
+        //     with multi-depth bind aliases `[R, C, B, C-alias-under-B]` MUST
+        //     release ALL owners of `C` strictly before `B`, and `B` before `R`.
+        {
+            let log = Arc::try_new(Mutex::new(alloc::vec::Vec::new())).unwrap();
+            vfs.create_trusted("/pmt_alias_r", FileMode::directory(0o755))
+                .unwrap();
+            let fs_r = OrderedGateFs::try_new("R", Arc::clone(&log), None, None, false);
+            let fs_b = OrderedGateFs::try_new("B", Arc::clone(&log), None, None, false);
+            let fs_c = OrderedGateFs::try_new("C", Arc::clone(&log), None, None, false);
+            vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/pmt_alias_r", fs_r)
+                .unwrap();
+            vfs.create_trusted("/pmt_alias_r/c", FileMode::directory(0o755))
+                .unwrap();
+            vfs.create_trusted("/pmt_alias_r/b", FileMode::directory(0o755))
+                .unwrap();
+            // Mount C first (BFS index 1), then B (BFS index 2), then bind-alias
+            // C under B (BFS index 3) -> exact `[R, C, B, C-alias-under-B]` layout!
+            vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/pmt_alias_r/c", fs_c)
+                .unwrap();
+            vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/pmt_alias_r/b", fs_b)
+                .unwrap();
+            vfs.create_trusted("/pmt_alias_r/b/c_alias", FileMode::directory(0o755))
+                .unwrap();
+            vfs.mount_syscall_with_context(
+                Some("/pmt_alias_r/c"),
+                "/pmt_alias_r/b/c_alias",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind C under B");
+            let cloned = vfs
+                .clone_mount_tree_with_context(
+                    &root_ctx(),
+                    AT_FDCWD,
+                    Some("/pmt_alias_r"),
+                    true,
+                    false,
+                    true,
+                )
+                .expect("recursive clone [R, C, B, C-alias-under-B]");
+            vfs.umount2_syscall_with_context("/pmt_alias_r/b/c_alias", 0, true, Some(root_ctx()))
+                .unwrap();
+            vfs.umount2_syscall_with_context("/pmt_alias_r/b", 0, true, Some(root_ctx()))
+                .unwrap();
+            vfs.umount2_syscall_with_context("/pmt_alias_r/c", 0, true, Some(root_ctx()))
+                .unwrap();
+            vfs.umount2_syscall_with_context("/pmt_alias_r", 0, true, Some(root_ctx()))
+                .unwrap();
+            assert!(
+                log.lock().is_empty(),
+                "cloned tree still holds final owners for R, B, and C"
+            );
+            drop(cloned);
+            vfs.drain_pending_fs_shutdowns();
+            assert_eq!(
+                log.lock().as_slice(),
+                &["C", "B", "R"],
+                "SCC-ordered PinnedMountTree::drop must finalize C strictly before B and B before R even with multi-depth bind aliases"
+            );
         }
 
         vfs.drain_pending_fs_shutdowns();

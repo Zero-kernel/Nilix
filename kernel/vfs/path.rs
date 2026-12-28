@@ -1206,10 +1206,13 @@ impl FsOwnerGuard {
         };
         (Arc::clone(&self.lifecycle), sole)
     }
-}
-
-impl Drop for FsOwnerGuard {
-    fn drop(&mut self) {
+    /// Release this armed ownership token immediately (allocation-free), making
+    /// the subsequent `Drop` a no-op. Used by `PinnedMountTree::drop` to
+    /// release logical owners strictly in precomputed SCC-condensed
+    /// descendant-before-ancestor lifecycle order even when bind aliases share
+    /// one lifecycle across multiple depths.
+    #[inline]
+    pub(crate) fn release_now(&self) {
         let prev = self.state.swap(OWNER_GUARD_DISARMED, Ordering::AcqRel);
         if prev == OWNER_GUARD_ATTACHED {
             self.lifecycle
@@ -1219,6 +1222,12 @@ impl Drop for FsOwnerGuard {
         if prev != OWNER_GUARD_DISARMED {
             self.lifecycle.release_owner_on_drop();
         }
+    }
+}
+
+impl Drop for FsOwnerGuard {
+    fn drop(&mut self) {
+        self.release_now();
     }
 }
 
