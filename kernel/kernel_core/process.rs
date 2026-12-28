@@ -9426,17 +9426,12 @@ impl Drop for ExecAcctSlot {
     fn drop(&mut self) {
         let index = self.0 as usize;
         // SAFETY: `self` still exclusively owns `index` until its occupied bit
-        // is cleared below. Scrub to zero before release (balancing the global
-        // pending unresolved-weight counter if this PCB was dropped with pending work).
+        // is cleared below. Delegate to `ExecAcctExt::reset()` so pending-task
+        // count, overflow-pool chain, and PI-fallback handle are all released
+        // atomically without drift (`B23-02 / C23-M1`).
         unsafe {
             let slot = &mut *EXEC_ACCT_SLOTS[index].0.get();
-            if slot.has_unresolved_weight_work() {
-                crate::sched_policy::dec_unresolved_weight_pending();
-            }
-            if slot.exec_pi_fallback_rt_epoch != 0 {
-                crate::sched_policy::release_pi_fallback_handle(slot.exec_pi_fallback_rt_epoch);
-            }
-            *slot = ExecAcctExt::zeroed();
+            slot.reset();
         }
         with_irq_safe_lock(&EXEC_ACCT_BANKS[index / 64], |occupied| {
             *occupied &= !(1u64 << (index % 64));

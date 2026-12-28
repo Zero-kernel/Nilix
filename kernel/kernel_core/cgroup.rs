@@ -1350,6 +1350,9 @@ static ACTIVE_CPU_QUOTA_COUNT: AtomicU32 = AtomicU32::new(0);
 /// that all transitions `<= committed_gen` are visible without partial windows
 /// (A7-MAJOR-01 / B7-01 / C7-M1).
 static CGROUP_WEIGHT_COMMITTED_GEN: AtomicU64 = AtomicU64::new(1);
+/// Generation for which Phase-2 `CgroupNode::last_weight_pub_mono_ns` updates
+/// have completed across the entire affected subtree (`B23-03 / C23-M2`).
+static CGROUP_WEIGHT_PHASE2_DONE_GEN: AtomicU64 = AtomicU64::new(1);
 
 /// In-progress publication generation counter (equals `CGROUP_WEIGHT_COMMITTED_GEN`
 /// when quiescent, or `committed_gen + 1` while `CPU_WEIGHT_PUBLISH_LOCK` is
@@ -1450,8 +1453,9 @@ static WEIGHT_GEN_PUB_MONO: [WeightGenPubMonoSlot; WEIGHT_GEN_PUB_MONO_CAP] =
     [const { WeightGenPubMonoSlot::new() }; WEIGHT_GEN_PUB_MONO_CAP];
 
 /// Undo record for Phase-1 `WEIGHT_HIST_SLOTS` mutations so an aborted/panicking
-/// publication restores overwritten ring entries, cursor, length, and
-/// `evicted_max_gen` bit-for-bit (B10-M02 / C10-m2). Protected exclusively by
+/// publication restores overwritten ring entries, cursor, length,
+/// `evicted_max_gen`, AND prior committed shadow metadata bit-for-bit
+/// (`B10-M02 / C10-m2 / B23-06`). Protected exclusively by
 /// `CPU_WEIGHT_PUBLISH_LOCK`.
 #[derive(Clone, Copy)]
 struct WeightHistUndoEntry {
@@ -1463,6 +1467,10 @@ struct WeightHistUndoEntry {
     prev_scale: u32,
     prev_gen: u64,
     prev_evicted_max_gen: u64,
+    prev_staged_for_gen: u64,
+    prev_staged_evicted_gen: u64,
+    prev_staged_prev_evicted_max: u64,
+    prev_staged_evicted_scale: u32,
 }
 
 impl WeightHistUndoEntry {
@@ -1476,6 +1484,10 @@ impl WeightHistUndoEntry {
             prev_scale: 0,
             prev_gen: 0,
             prev_evicted_max_gen: 0,
+            prev_staged_for_gen: 0,
+            prev_staged_evicted_gen: 0,
+            prev_staged_prev_evicted_max: 0,
+            prev_staged_evicted_scale: 0,
         }
     }
 }
@@ -1593,6 +1605,8 @@ struct WeightCacheSlot {
     gen: AtomicU64,
     /// Packed `(cgroup_id_48 << 16) | (scale_16 & 0xFFFF)`.
     id_and_scale: AtomicU64,
+    /// Per-cgroup max committed weight publication `pub_mono_ns` (`u64::MAX` = unknown).
+    last_pub_mono_ns: AtomicU64,
 }
 
 impl WeightCacheSlot {
@@ -1601,6 +1615,7 @@ impl WeightCacheSlot {
             seq: AtomicU64::new(0),
             gen: AtomicU64::new(0),
             id_and_scale: AtomicU64::new(0),
+            last_pub_mono_ns: AtomicU64::new(u64::MAX),
         }
     }
 }
@@ -1841,8 +1856,9 @@ fn weight_hist_hash(cgroup_id: CgroupId) -> usize {
 }
 
 /// Previous contents of a `WEIGHT_GEN_PUB_MONO` ring slot overwritten during
-/// staging, so aborting a publication `g + 256` restores the earlier committed
-/// entry for `g` bit-for-bit instead of destroying it (B11-05).
+/// staging (including any previously committed shadow entry), so aborting a
+/// publication `g + 256` or `g + 512` restores both primary and shadow entries
+/// bit-for-bit (`B11-05 / B23-06`).
 #[derive(Clone, Copy)]
 struct PrevWeightGenPubMono {
     slot_idx: usize,
@@ -1850,6 +1866,10 @@ struct PrevWeightGenPubMono {
     pub_mono_ns: u64,
     pub_seq: u64,
     committed: u8,
+    shadow_gen: u64,
+    shadow_pub_mono_ns: u64,
+    shadow_pub_seq: u64,
+    shadow_committed: u8,
 }
 
 #[inline]
@@ -1868,6 +1888,10 @@ fn record_weight_gen_pub_mono_locked(
             pub_mono_ns: slot.pub_mono_ns.load(Ordering::Relaxed),
             pub_seq: slot.pub_seq.load(Ordering::Relaxed),
             committed: slot.committed.load(Ordering::Relaxed),
+            shadow_gen: slot.prev_gen.load(Ordering::Relaxed),
+            shadow_pub_mono_ns: slot.prev_pub_mono_ns.load(Ordering::Relaxed),
+            shadow_pub_seq: slot.prev_pub_seq.load(Ordering::Relaxed),
+            shadow_committed: slot.prev_committed.load(Ordering::Relaxed),
         };
         let s = slot.seq.load(Ordering::Acquire);
         slot.seq.store(s.wrapping_add(1), Ordering::Release);
@@ -1907,10 +1931,13 @@ fn restore_weight_gen_pub_mono_locked(gen: u64, pub_seq: u64, prev: PrevWeightGe
             slot.pub_mono_ns.store(prev.pub_mono_ns, Ordering::Relaxed);
             slot.pub_seq.store(prev.pub_seq, Ordering::Relaxed);
             slot.committed.store(prev.committed, Ordering::Relaxed);
-            slot.prev_gen.store(0, Ordering::Relaxed);
-            slot.prev_pub_mono_ns.store(0, Ordering::Relaxed);
-            slot.prev_pub_seq.store(0, Ordering::Relaxed);
-            slot.prev_committed.store(0, Ordering::Relaxed);
+            slot.prev_gen.store(prev.shadow_gen, Ordering::Relaxed);
+            slot.prev_pub_mono_ns
+                .store(prev.shadow_pub_mono_ns, Ordering::Relaxed);
+            slot.prev_pub_seq
+                .store(prev.shadow_pub_seq, Ordering::Relaxed);
+            slot.prev_committed
+                .store(prev.shadow_committed, Ordering::Relaxed);
             slot.seq.store(s.wrapping_add(2), Ordering::Release);
         }
     });
@@ -1962,6 +1989,40 @@ fn read_weight_gen_pub_mono(gen: u64) -> Option<u64> {
     read_weight_gen_pub_info(gen).and_then(|(mono, _, committed)| committed.then_some(mono))
 }
 
+/// Lock-free maximum committed `pub_mono_ns` across `(old_weight_gen..=up_to_gen]`
+/// read strictly from `WEIGHT_GEN_PUB_MONO` (never touches `WEIGHT_HIST_INDEX_SEQ`
+/// or `WEIGHT_HIST_SLOTS`). Returns `None` if `up_to_gen - old_weight_gen > 256`
+/// or any entry in the window is staged/contended (`B23-03 / C23-M2`).
+#[inline]
+pub fn try_max_committed_weight_pub_mono_after(old_weight_gen: u64, up_to_gen: u64) -> Option<u64> {
+    if up_to_gen <= old_weight_gen {
+        return Some(0);
+    }
+    let span = up_to_gen - old_weight_gen;
+    if span > WEIGHT_GEN_PUB_MONO_CAP as u64 {
+        return None;
+    }
+    let mut max_mono = 0u64;
+    let mut g = old_weight_gen + 1;
+    while g <= up_to_gen {
+        match read_weight_gen_pub_info_checked(g) {
+            Ok(Some((mono, _, true))) => {
+                if mono > max_mono {
+                    max_mono = mono;
+                }
+            }
+            // Quiescent generation bump (e.g. `delete_cgroup`) has no
+            // weight-transition timestamp; since `span <= WEIGHT_GEN_PUB_MONO_CAP`
+            // and callers verify `commit_stage == 0`, `g + 256` cannot have
+            // evicted `g`.
+            Ok(None) => {}
+            Ok(Some((_, _, false))) | Err(()) => return None,
+        }
+        g += 1;
+    }
+    Some(max_mono)
+}
+
 /// Lock-free probe of `WEIGHT_HIST_INDEX` returning:
 /// - `Ok(Some(slot_idx))` when `cgroup_id` has an active history slot
 /// - `Ok(None)` when `cgroup_id` has no history slot (`cgroup_id == 0` or not yet allocated)
@@ -2007,29 +2068,31 @@ fn lookup_weight_hist_slot_lockfree(cgroup_id: CgroupId) -> Result<Option<usize>
 /// tombstones after cgroup deletion churn while keeping lock-free readers
 /// seqlock-coherent.
 fn rehash_weight_hist_index_locked() {
-    let s = WEIGHT_HIST_INDEX_SEQ.load(Ordering::Acquire);
-    WEIGHT_HIST_INDEX_SEQ.store(s.wrapping_add(1), Ordering::Release);
-    core::sync::atomic::fence(Ordering::Release);
-    for entry in WEIGHT_HIST_INDEX.iter() {
-        entry.store(WEIGHT_HIST_INDEX_EMPTY, Ordering::Relaxed);
-    }
-    for (slot_idx, slot) in WEIGHT_HIST_SLOTS.iter().enumerate() {
-        let cid = slot.cgroup_id.load(Ordering::Relaxed);
-        if cid == 0 || cid >= CGROUP_WEIGHT_ID48_LIMIT {
-            continue;
+    without_irqs_cgroup(|| {
+        let s = WEIGHT_HIST_INDEX_SEQ.load(Ordering::Acquire);
+        WEIGHT_HIST_INDEX_SEQ.store(s.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+        for entry in WEIGHT_HIST_INDEX.iter() {
+            entry.store(WEIGHT_HIST_INDEX_EMPTY, Ordering::Relaxed);
         }
-        let start = weight_hist_hash(cid);
-        let packed = (cid << 16) | ((slot_idx as u64) + 1);
-        for probe in 0..WEIGHT_HIST_INDEX_CAP {
-            let idx = (start + probe) & WEIGHT_HIST_INDEX_MASK;
-            if WEIGHT_HIST_INDEX[idx].load(Ordering::Relaxed) == WEIGHT_HIST_INDEX_EMPTY {
-                WEIGHT_HIST_INDEX[idx].store(packed, Ordering::Relaxed);
-                break;
+        for (slot_idx, slot) in WEIGHT_HIST_SLOTS.iter().enumerate() {
+            let cid = slot.cgroup_id.load(Ordering::Relaxed);
+            if cid == 0 || cid >= CGROUP_WEIGHT_ID48_LIMIT {
+                continue;
+            }
+            let start = weight_hist_hash(cid);
+            let packed = (cid << 16) | ((slot_idx as u64) + 1);
+            for probe in 0..WEIGHT_HIST_INDEX_CAP {
+                let idx = (start + probe) & WEIGHT_HIST_INDEX_MASK;
+                if WEIGHT_HIST_INDEX[idx].load(Ordering::Relaxed) == WEIGHT_HIST_INDEX_EMPTY {
+                    WEIGHT_HIST_INDEX[idx].store(packed, Ordering::Relaxed);
+                    break;
+                }
             }
         }
-    }
-    WEIGHT_HIST_TOMBSTONES.store(0, Ordering::Relaxed);
-    WEIGHT_HIST_INDEX_SEQ.store(s.wrapping_add(2), Ordering::Release);
+        WEIGHT_HIST_TOMBSTONES.store(0, Ordering::Relaxed);
+        WEIGHT_HIST_INDEX_SEQ.store(s.wrapping_add(2), Ordering::Release);
+    });
 }
 
 /// Find or allocate the dedicated `WEIGHT_HIST_SLOTS` slot for `cgroup_id`
@@ -2188,15 +2251,16 @@ fn record_weight_transition_locked(cgroup_id: CgroupId, gen: u64, new_scale: u64
         return;
     };
     let slot = &WEIGHT_HIST_SLOTS[slot_idx];
-    let s = slot.seq.load(Ordering::Acquire);
-    slot.seq.store(s.wrapping_add(1), Ordering::Release);
-    core::sync::atomic::fence(Ordering::Release);
     let cur_len = slot.len.load(Ordering::Relaxed) as usize;
     let cur_write_idx = slot.write_idx.load(Ordering::Relaxed);
     let pos = (cur_write_idx as usize) & (WEIGHT_HIST_PER_CG_CAP - 1);
     let prev_gen = slot.gens[pos].load(Ordering::Relaxed);
     let prev_scale = slot.scales[pos].load(Ordering::Relaxed);
     let prev_evicted = slot.evicted_max_gen.load(Ordering::Relaxed);
+    let prev_staged_for_gen = slot.staged_for_gen.load(Ordering::Relaxed);
+    let prev_staged_evicted_gen = slot.staged_evicted_gen.load(Ordering::Relaxed);
+    let prev_staged_prev_evicted_max = slot.staged_prev_evicted_max.load(Ordering::Relaxed);
+    let prev_staged_evicted_scale = slot.staged_evicted_scale.load(Ordering::Relaxed);
     {
         let mut undo = WEIGHT_HIST_UNDO.lock();
         if undo.len < MAX_CGROUPS {
@@ -2210,37 +2274,46 @@ fn record_weight_transition_locked(cgroup_id: CgroupId, gen: u64, new_scale: u64
                 prev_scale,
                 prev_gen,
                 prev_evicted_max_gen: prev_evicted,
+                prev_staged_for_gen,
+                prev_staged_evicted_gen,
+                prev_staged_prev_evicted_max,
+                prev_staged_evicted_scale,
             };
             undo.len = idx + 1;
         }
     }
-    if cur_len >= WEIGHT_HIST_PER_CG_CAP {
-        slot.staged_for_gen.store(gen, Ordering::Relaxed);
-        slot.staged_evicted_gen.store(prev_gen, Ordering::Relaxed);
-        slot.staged_prev_evicted_max
-            .store(prev_evicted, Ordering::Relaxed);
-        slot.staged_evicted_scale
-            .store(prev_scale, Ordering::Relaxed);
-        if prev_gen > prev_evicted {
-            slot.evicted_max_gen.store(prev_gen, Ordering::Relaxed);
+    without_irqs_cgroup(|| {
+        let s = slot.seq.load(Ordering::Acquire);
+        slot.seq.store(s.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+        if cur_len >= WEIGHT_HIST_PER_CG_CAP {
+            slot.staged_for_gen.store(gen, Ordering::Relaxed);
+            slot.staged_evicted_gen.store(prev_gen, Ordering::Relaxed);
+            slot.staged_prev_evicted_max
+                .store(prev_evicted, Ordering::Relaxed);
+            slot.staged_evicted_scale
+                .store(prev_scale, Ordering::Relaxed);
+            if prev_gen > prev_evicted {
+                slot.evicted_max_gen.store(prev_gen, Ordering::Relaxed);
+            }
+        } else {
+            slot.staged_for_gen.store(0, Ordering::Relaxed);
+            slot.staged_evicted_gen.store(0, Ordering::Relaxed);
+            slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
+            slot.staged_evicted_scale.store(0, Ordering::Relaxed);
         }
-    } else {
-        slot.staged_for_gen.store(0, Ordering::Relaxed);
-        slot.staged_evicted_gen.store(0, Ordering::Relaxed);
-        slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
-        slot.staged_evicted_scale.store(0, Ordering::Relaxed);
-    }
-    slot.gens[pos].store(gen, Ordering::Relaxed);
-    slot.scales[pos].store(new_scale.min(u32::MAX as u64) as u32, Ordering::Relaxed);
-    slot.write_idx.store(
-        ((pos + 1) & (WEIGHT_HIST_PER_CG_CAP - 1)) as u8,
-        Ordering::Relaxed,
-    );
-    slot.len.store(
-        cur_len.saturating_add(1).min(WEIGHT_HIST_PER_CG_CAP) as u8,
-        Ordering::Relaxed,
-    );
-    slot.seq.store(s.wrapping_add(2), Ordering::Release);
+        slot.gens[pos].store(gen, Ordering::Relaxed);
+        slot.scales[pos].store(new_scale.min(u32::MAX as u64) as u32, Ordering::Relaxed);
+        slot.write_idx.store(
+            ((pos + 1) & (WEIGHT_HIST_PER_CG_CAP - 1)) as u8,
+            Ordering::Relaxed,
+        );
+        slot.len.store(
+            cur_len.saturating_add(1).min(WEIGHT_HIST_PER_CG_CAP) as u8,
+            Ordering::Relaxed,
+        );
+        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+    });
 }
 
 fn clear_weight_hist_undo_locked() {
@@ -2250,29 +2323,36 @@ fn clear_weight_hist_undo_locked() {
     WEIGHT_HIST_UNDO.lock().len = 0;
 }
 
-/// Restore every `WEIGHT_HIST_SLOTS` ring entry mutated during an aborted Phase-1
-/// publication (caller MUST hold `CPU_WEIGHT_PUBLISH_LOCK` — B10-M02 / C10-m2).
+/// Restore every `WEIGHT_HIST_SLOTS` ring entry (including previously committed
+/// shadow fields) mutated during an aborted Phase-1 publication (caller MUST
+/// hold `CPU_WEIGHT_PUBLISH_LOCK` — `B10-M02 / C10-m2 / B23-06`).
 fn rollback_weight_hist_undo_locked() {
     let mut undo = WEIGHT_HIST_UNDO.lock();
     while undo.len > 0 {
         undo.len -= 1;
         let entry = undo.entries[undo.len];
         let slot = &WEIGHT_HIST_SLOTS[entry.slot_idx as usize];
-        let s = slot.seq.load(Ordering::Acquire);
-        slot.seq.store(s.wrapping_add(1), Ordering::Release);
-        core::sync::atomic::fence(Ordering::Release);
-        slot.gens[entry.pos as usize].store(entry.prev_gen, Ordering::Relaxed);
-        slot.scales[entry.pos as usize].store(entry.prev_scale, Ordering::Relaxed);
-        slot.len.store(entry.prev_len, Ordering::Relaxed);
-        slot.write_idx
-            .store(entry.prev_write_idx, Ordering::Relaxed);
-        slot.evicted_max_gen
-            .store(entry.prev_evicted_max_gen, Ordering::Relaxed);
-        slot.staged_for_gen.store(0, Ordering::Relaxed);
-        slot.staged_evicted_gen.store(0, Ordering::Relaxed);
-        slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
-        slot.staged_evicted_scale.store(0, Ordering::Relaxed);
-        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+        without_irqs_cgroup(|| {
+            let s = slot.seq.load(Ordering::Acquire);
+            slot.seq.store(s.wrapping_add(1), Ordering::Release);
+            core::sync::atomic::fence(Ordering::Release);
+            slot.gens[entry.pos as usize].store(entry.prev_gen, Ordering::Relaxed);
+            slot.scales[entry.pos as usize].store(entry.prev_scale, Ordering::Relaxed);
+            slot.len.store(entry.prev_len, Ordering::Relaxed);
+            slot.write_idx
+                .store(entry.prev_write_idx, Ordering::Relaxed);
+            slot.evicted_max_gen
+                .store(entry.prev_evicted_max_gen, Ordering::Relaxed);
+            slot.staged_for_gen
+                .store(entry.prev_staged_for_gen, Ordering::Relaxed);
+            slot.staged_evicted_gen
+                .store(entry.prev_staged_evicted_gen, Ordering::Relaxed);
+            slot.staged_prev_evicted_max
+                .store(entry.prev_staged_prev_evicted_max, Ordering::Relaxed);
+            slot.staged_evicted_scale
+                .store(entry.prev_staged_evicted_scale, Ordering::Relaxed);
+            slot.seq.store(s.wrapping_add(2), Ordering::Release);
+        });
     }
 }
 
@@ -2294,21 +2374,23 @@ fn retire_cgroup_weight_history_locked(cgroup_id: CgroupId) {
             WEIGHT_HIST_INDEX[idx].store(WEIGHT_HIST_INDEX_TOMBSTONE, Ordering::Release);
             if slot_plus_one >= 1 && slot_plus_one <= MAX_CGROUPS {
                 let slot = &WEIGHT_HIST_SLOTS[slot_plus_one - 1];
-                let s = slot.seq.load(Ordering::Acquire);
-                slot.seq.store(s.wrapping_add(1), Ordering::Release);
-                core::sync::atomic::fence(Ordering::Release);
-                slot.cgroup_id.store(0, Ordering::Relaxed);
-                slot.evicted_max_gen.store(0, Ordering::Relaxed);
-                slot.initial_gen.store(0, Ordering::Relaxed);
-                slot.initial_scale.store(0, Ordering::Relaxed);
-                slot.len.store(0, Ordering::Relaxed);
-                slot.write_idx.store(0, Ordering::Relaxed);
-                slot.quota_active.store(0, Ordering::Relaxed);
-                slot.staged_for_gen.store(0, Ordering::Relaxed);
-                slot.staged_evicted_gen.store(0, Ordering::Relaxed);
-                slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
-                slot.staged_evicted_scale.store(0, Ordering::Relaxed);
-                slot.seq.store(s.wrapping_add(2), Ordering::Release);
+                without_irqs_cgroup(|| {
+                    let s = slot.seq.load(Ordering::Acquire);
+                    slot.seq.store(s.wrapping_add(1), Ordering::Release);
+                    core::sync::atomic::fence(Ordering::Release);
+                    slot.cgroup_id.store(0, Ordering::Relaxed);
+                    slot.evicted_max_gen.store(0, Ordering::Relaxed);
+                    slot.initial_gen.store(0, Ordering::Relaxed);
+                    slot.initial_scale.store(0, Ordering::Relaxed);
+                    slot.len.store(0, Ordering::Relaxed);
+                    slot.write_idx.store(0, Ordering::Relaxed);
+                    slot.quota_active.store(0, Ordering::Relaxed);
+                    slot.staged_for_gen.store(0, Ordering::Relaxed);
+                    slot.staged_evicted_gen.store(0, Ordering::Relaxed);
+                    slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
+                    slot.staged_evicted_scale.store(0, Ordering::Relaxed);
+                    slot.seq.store(s.wrapping_add(2), Ordering::Release);
+                });
             }
             let tombs = WEIGHT_HIST_TOMBSTONES
                 .load(Ordering::Relaxed)
@@ -2809,6 +2891,7 @@ fn bump_cpu_weight_generation_quiescent_locked() {
         .max(2);
     CGROUP_WEIGHT_PUBLISHING_GEN.store(next, Ordering::Release);
     CGROUP_WEIGHT_COMMITTED_GEN.store(next, Ordering::Release);
+    CGROUP_WEIGHT_PHASE2_DONE_GEN.store(next, Ordering::Release);
 }
 
 #[cfg(test)]
@@ -4323,6 +4406,10 @@ pub struct CgroupNode {
     memory_oom_group_atomic: AtomicBool,
     /// Lock-free mirror of `limits.cpu_weight` (default 100), updated under `limits.lock()`.
     cpu_weight_atomic: AtomicU32,
+    /// Monotonic max `pub_mono_ns` across all committed weight publications
+    /// affecting this cgroup's hierarchy, updated in Phase 2 before
+    /// `CGROUP_WEIGHT_PHASE2_DONE_GEN` advances (`B23-03 / C23-M2`).
+    last_weight_pub_mono_ns: AtomicU64,
 
     /// Lock-free statistics.
     stats: CgroupStats,
@@ -4415,6 +4502,7 @@ impl CgroupNode {
                 memory_low_atomic: AtomicU64::new(0),
                 memory_oom_group_atomic: AtomicBool::new(false),
                 cpu_weight_atomic: AtomicU32::new(100),
+                last_weight_pub_mono_ns: AtomicU64::new(0),
                 stats: CgroupStats::new(),
                 processes: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
                 membership_frozen: AtomicBool::new(false),
@@ -4876,6 +4964,7 @@ impl CgroupNode {
                 memory_low_atomic: AtomicU64::new(0),
                 memory_oom_group_atomic: AtomicBool::new(false),
                 cpu_weight_atomic: AtomicU32::new(100),
+                last_weight_pub_mono_ns: AtomicU64::new(0),
                 stats: CgroupStats::new(),
                 processes: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
                 membership_frozen: AtomicBool::new(false),
@@ -8415,7 +8504,12 @@ fn compute_effective_cpu_weight_scale_from_registry_override(
 }
 
 #[inline]
-fn populate_weight_scale_cache(cgroup_id: CgroupId, gen_before: u64, scale: u64) {
+fn populate_weight_scale_cache(
+    cgroup_id: CgroupId,
+    gen_before: u64,
+    scale: u64,
+    last_pub_mono_ns: u64,
+) {
     if cgroup_id >= CGROUP_WEIGHT_ID48_LIMIT || gen_before == 0 {
         return;
     }
@@ -8434,9 +8528,78 @@ fn populate_weight_scale_cache(cgroup_id: CgroupId, gen_before: u64, scale: u64)
             slot.gen.store(gen_before, Ordering::Relaxed);
             slot.id_and_scale
                 .store((cgroup_id << 16) | (scale & 0xFFFF), Ordering::Relaxed);
+            slot.last_pub_mono_ns
+                .store(last_pub_mono_ns, Ordering::Relaxed);
             slot.seq.store(s.wrapping_add(2), Ordering::Release);
         }
     }
+}
+
+/// Lock-free / non-blocking hierarchical `cpu.weight` scale + per-cgroup max
+/// committed publication timestamp lookup (`(committed_scale, committed_gen,
+/// max_pub_mono_ns)`) when quiescent (`pub_gen == com_gen`), independent of
+/// `WEIGHT_HIST` and valid across arbitrarily many unrelated cgroup commits
+/// (`B23-03 / C23-M2`).
+pub fn try_effective_committed_cpu_weight_scale_and_mono(
+    cgroup_id: CgroupId,
+) -> Option<(u64, u64, u64)> {
+    if cgroup_id == 0 {
+        return Some((100, CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire), 0));
+    }
+    let cacheable = cgroup_id < CGROUP_WEIGHT_ID48_LIMIT;
+    let cache_idx = (cgroup_id as usize) & (CGROUP_WEIGHT_CACHE_SLOTS - 1);
+    let pub_before = CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire);
+    let com_before = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+    if pub_before == 0 || pub_before != com_before {
+        return None;
+    }
+    if cacheable {
+        let slot = &CGROUP_WEIGHT_SCALE_CACHE[cache_idx];
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if (s1 & 1) == 0 {
+            let slot_gen = slot.gen.load(Ordering::Relaxed);
+            let id_scale = slot.id_and_scale.load(Ordering::Relaxed);
+            let slot_mono = slot.last_pub_mono_ns.load(Ordering::Relaxed);
+            core::sync::atomic::fence(Ordering::Acquire);
+            let s2 = slot.seq.load(Ordering::Relaxed);
+            if s1 == s2
+                && slot_gen == com_before
+                && (id_scale >> 16) == cgroup_id
+                && slot_mono != u64::MAX
+            {
+                return Some(((id_scale & 0xFFFF) as u64, com_before, slot_mono));
+            }
+        }
+    }
+    let registry = CGROUP_REGISTRY.try_read()?;
+    for _ in 0..3 {
+        let com1 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+        let pub1 = CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire);
+        let done1 = CGROUP_WEIGHT_PHASE2_DONE_GEN.load(Ordering::Acquire);
+        if pub1 != com1 {
+            return None;
+        }
+        let origin = registry.get(&cgroup_id)?;
+        let scale = compute_effective_cpu_weight_scale_from_registry(&registry, cgroup_id)?;
+        let node_mono = origin.last_weight_pub_mono_ns.load(Ordering::Acquire);
+        let effective_mono = if done1 >= com1 {
+            node_mono
+        } else if done1.wrapping_add(1) == com1 {
+            let latest_mono = read_weight_gen_pub_mono(com1)?;
+            node_mono.max(latest_mono)
+        } else {
+            return None;
+        };
+        core::sync::atomic::fence(Ordering::Acquire);
+        let com2 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+        let pub2 = CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire);
+        if com1 == com2 && pub1 == pub2 {
+            drop(registry);
+            populate_weight_scale_cache(cgroup_id, com1, scale, effective_mono);
+            return Some((scale, com1, effective_mono));
+        }
+    }
+    None
 }
 
 /// Lock-free / non-blocking hierarchical `cpu.weight` scale lookup returning
@@ -8469,13 +8632,14 @@ pub fn try_effective_committed_cpu_weight_scale(cgroup_id: CgroupId) -> Option<(
     let Some(registry) = CGROUP_REGISTRY.try_read() else {
         let (scale, com_snap) = latest_published_weight_scale_and_gen(cgroup_id)?;
         if pub_before == com_before && com_snap == com_before {
-            populate_weight_scale_cache(cgroup_id, com_before, scale);
+            populate_weight_scale_cache(cgroup_id, com_before, scale, u64::MAX);
         }
         return Some((scale, com_snap));
     };
     for _ in 0..3 {
         let com1 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
         let pub1 = CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire);
+        let done1 = CGROUP_WEIGHT_PHASE2_DONE_GEN.load(Ordering::Acquire);
         let pub_root = PUBLISHING_ROOT_CGROUP_ID.load(Ordering::Acquire);
         let prev_w = PUBLISHING_ROOT_PREV_WEIGHT.load(Ordering::Acquire);
         let override_node = (pub_root != 0 && pub1 != com1).then_some((pub_root, prev_w));
@@ -8484,6 +8648,13 @@ pub fn try_effective_committed_cpu_weight_scale(cgroup_id: CgroupId) -> Option<(
             cgroup_id,
             override_node,
         )?;
+        let cache_mono = if pub1 == com1 && done1 >= com1 {
+            registry.get(&cgroup_id).map_or(u64::MAX, |n| {
+                n.last_weight_pub_mono_ns.load(Ordering::Acquire)
+            })
+        } else {
+            u64::MAX
+        };
         core::sync::atomic::fence(Ordering::Acquire);
         let com2 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
         let pub2 = CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire);
@@ -8491,7 +8662,7 @@ pub fn try_effective_committed_cpu_weight_scale(cgroup_id: CgroupId) -> Option<(
         if com1 == com2 && pub1 == pub2 && pub_root == pub_root2 {
             drop(registry);
             if pub1 == com1 {
-                populate_weight_scale_cache(cgroup_id, com1, scale);
+                populate_weight_scale_cache(cgroup_id, com1, scale, cache_mono);
             }
             return Some((scale, com1));
         }
@@ -8513,11 +8684,19 @@ pub fn effective_cpu_weight_scale_blocking(cgroup_id: CgroupId) -> Option<u64> {
     }
     let pub_before = CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire);
     let com_before = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+    let done_before = CGROUP_WEIGHT_PHASE2_DONE_GEN.load(Ordering::Acquire);
     let registry = CGROUP_REGISTRY.read();
     let scale = compute_effective_cpu_weight_scale_from_registry(&registry, cgroup_id)?;
+    let cache_mono = if pub_before == com_before && done_before >= com_before {
+        registry.get(&cgroup_id).map_or(u64::MAX, |n| {
+            n.last_weight_pub_mono_ns.load(Ordering::Acquire)
+        })
+    } else {
+        u64::MAX
+    };
     drop(registry);
     if pub_before == com_before {
-        populate_weight_scale_cache(cgroup_id, com_before, scale);
+        populate_weight_scale_cache(cgroup_id, com_before, scale, cache_mono);
     }
     Some(scale)
 }
@@ -10966,8 +11145,12 @@ fn reconcile_subtree_after_weight_change_locked(
             let Some(node) = lookup_cgroup(cid) else {
                 continue;
             };
+            let prev_mono = node
+                .last_weight_pub_mono_ns
+                .fetch_max(pub_mono_ns, Ordering::Release);
+            let node_mono = prev_mono.max(pub_mono_ns);
             let new_cg_scale = effective_cpu_weight_scale_blocking(cid).unwrap_or(100);
-            populate_weight_scale_cache(cid, published_gen, new_cg_scale);
+            populate_weight_scale_cache(cid, published_gen, new_cg_scale, node_mono);
             let mut pid_cursor = None;
             let mut pids = [0u64; PID_BATCH];
             loop {
@@ -11021,6 +11204,7 @@ fn reconcile_subtree_after_weight_change_locked(
             break;
         }
     }
+    CGROUP_WEIGHT_PHASE2_DONE_GEN.store(published_gen, Ordering::Release);
     // If any task still holds unresolved commit-stage work (e.g., migrated to a
     // different cgroup before commit), flush all live `PROCESS_TABLE` entries in
     // bounded batches BEFORE releasing `CPU_WEIGHT_PUBLISH_LOCK` so no migrated
