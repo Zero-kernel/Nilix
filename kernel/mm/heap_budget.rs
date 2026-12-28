@@ -131,14 +131,24 @@ pub const PAGE_CACHE_META_HARD_BYTES: usize = 64 * 1024;
 pub const PAGE_CACHE_META_EXTRA_PER_SCALE_BYTES: usize = 768 * 1024;
 const _: () = assert!(PAGE_CACHE_META_EXTRA_PER_SCALE_BYTES <= HEAP_SIZE_BYTES / 2);
 
-/// Audit ring hard floor for the *default* capacity path.
+/// Audit ring hard floor for the 1x baseline (`DEFAULT_CAPACITY = 288` slots).
 ///
-/// Sized as 64 KiB — enough for DEFAULT_CAPACITY (256) events at a conservative
-/// ~256 B/event packing, with slack for the `Option<AuditEvent>` Vec wrapper.
-/// P2-A sets `audit::MAX_CAPACITY = DEFAULT_CAPACITY` so retained ring memory
-/// cannot grow past this hard floor via `audit::init`. Export staging remains
+/// Sized as 64 KiB — enough for 288 `Option<AuditEvent>` slots (216 B each,
+/// 62,208 B logical, 64 KiB page-rounded in slab). Runtime backlog resizing via
+/// `NETLINK_AUDIT` scales with physical RAM via [`audit_ring_bytes_for_scale`]
+/// up to [`AUDIT_RING_MAX_BYTES`] (1,728 KiB = 8,192 slots), with the extra
+/// floor withheld from `runtime_admitted_heap_bytes()`. Export staging remains
 /// separate and fallible (`try_reserve_exact`).
 pub const AUDIT_RING_HARD_BYTES: usize = 64 * 1024;
+
+/// Additional audit-ring floor per extra `2 MiB` RAM-scaled heap step.
+pub const AUDIT_RING_EXTRA_PER_SCALE_BYTES: usize = AUDIT_RING_HARD_BYTES;
+
+/// Maximum runtime audit-ring byte allowance (exact storage for `8,192`
+/// 216-byte `Option<AuditEvent>` slots = 1,769,472 B = 1,728 KiB).
+pub const AUDIT_RING_MAX_BYTES: usize = 1728 * 1024;
+const _: () = assert!(AUDIT_RING_MAX_BYTES >= AUDIT_RING_HARD_BYTES);
+const _: () = assert!(AUDIT_RING_MAX_BYTES % 4096 == 0);
 
 /// Maximum ELF image accepted by exec/spawn. This is one component of the
 /// larger aggregate transaction reservation below.
@@ -419,10 +429,34 @@ pub fn runtime_page_cache_meta_bytes() -> usize {
     page_cache_meta_bytes_for_scale(heap_admission::admission_scale())
 }
 
-/// Runtime sum of registered hard floors (including scaled PageCacheMeta).
+/// Pure scale -> audit ring byte budget formula.
+/// Equals [`AUDIT_RING_HARD_BYTES`] (64 KiB) at `scale == 1` and grows by
+/// [`AUDIT_RING_EXTRA_PER_SCALE_BYTES`] (64 KiB) per additional `2 MiB` heap
+/// step, capped at [`AUDIT_RING_MAX_BYTES`] (1,728 KiB).
+#[inline]
+pub const fn audit_ring_bytes_for_scale(scale: usize) -> usize {
+    let clamped = if scale < 1 { 1 } else { scale };
+    let scaled = AUDIT_RING_HARD_BYTES
+        .saturating_add(AUDIT_RING_EXTRA_PER_SCALE_BYTES.saturating_mul(clamped - 1));
+    if scaled > AUDIT_RING_MAX_BYTES {
+        AUDIT_RING_MAX_BYTES
+    } else {
+        scaled
+    }
+}
+
+/// Runtime RAM-scaled audit ring byte budget.
+#[inline]
+pub fn runtime_audit_ring_bytes() -> usize {
+    audit_ring_bytes_for_scale(heap_admission::admission_scale())
+}
+
+/// Runtime sum of registered hard floors (including scaled PageCacheMeta and AuditRing).
 #[inline]
 pub fn runtime_hard_floors_sum_bytes() -> usize {
-    HARD_FLOORS_SUM_BYTES + (runtime_page_cache_meta_bytes() - PAGE_CACHE_META_HARD_BYTES)
+    HARD_FLOORS_SUM_BYTES
+        + (runtime_page_cache_meta_bytes() - PAGE_CACHE_META_HARD_BYTES)
+        + (runtime_audit_ring_bytes() - AUDIT_RING_HARD_BYTES)
 }
 
 /// Residual for non-registered general use (compile-time 1x baseline).
@@ -672,9 +706,11 @@ mod tests {
             let scale = compute_heap_scale_for_ram(ram);
             assert!((1..=MAX_HEAP_SCALE).contains(&scale));
             let meta = page_cache_meta_bytes_for_scale(scale);
-            let extra = meta - PAGE_CACHE_META_HARD_BYTES;
+            let extra_meta = meta - PAGE_CACHE_META_HARD_BYTES;
+            let audit = audit_ring_bytes_for_scale(scale);
+            let extra_audit = audit - AUDIT_RING_HARD_BYTES;
             let normal = HEAP_SIZE_BYTES * scale - EMERGENCY_HEAP_SIZE_BYTES;
-            let hard = HARD_FLOORS_SUM_BYTES + extra;
+            let hard = HARD_FLOORS_SUM_BYTES + extra_meta + extra_audit;
             assert!(
                 hard + NORMAL_UNADMITTED_RESERVE_BYTES + TRANSIENT_PEAK_BYTES <= normal,
                 "RAM {} MiB (scale {}) over-commits normal heap",
@@ -692,6 +728,30 @@ mod tests {
                 // large shared libraries (e.g. libxul.so) stay resident.
                 assert!(max_pages >= 65_536);
             }
+        }
+    }
+
+    #[test]
+    fn audit_ring_ram_scaling_coexists_with_admitted_heap() {
+        assert_eq!(audit_ring_bytes_for_scale(0), AUDIT_RING_HARD_BYTES);
+        assert_eq!(audit_ring_bytes_for_scale(1), AUDIT_RING_HARD_BYTES);
+        assert_eq!(audit_ring_bytes_for_scale(2), 128 * 1024);
+        assert_eq!(audit_ring_bytes_for_scale(27), AUDIT_RING_MAX_BYTES);
+        assert_eq!(audit_ring_bytes_for_scale(32), AUDIT_RING_MAX_BYTES);
+        assert_eq!(audit_ring_bytes_for_scale(usize::MAX), AUDIT_RING_MAX_BYTES);
+        for scale in 1..=MAX_HEAP_SCALE {
+            let audit = audit_ring_bytes_for_scale(scale);
+            assert!(audit >= AUDIT_RING_HARD_BYTES && audit <= AUDIT_RING_MAX_BYTES);
+            assert_eq!(audit % 4096, 0);
+            let extra_meta = page_cache_meta_bytes_for_scale(scale) - PAGE_CACHE_META_HARD_BYTES;
+            let extra_audit = audit - AUDIT_RING_HARD_BYTES;
+            let normal = HEAP_SIZE_BYTES * scale - EMERGENCY_HEAP_SIZE_BYTES;
+            let hard = HARD_FLOORS_SUM_BYTES + extra_meta + extra_audit;
+            assert!(
+                hard + NORMAL_UNADMITTED_RESERVE_BYTES + TRANSIENT_PEAK_BYTES <= normal,
+                "scale {} audit+pagecache floors over-commit normal heap",
+                scale
+            );
         }
     }
 }

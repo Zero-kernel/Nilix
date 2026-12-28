@@ -881,18 +881,25 @@ fn dispatch_drm_ioctl_inner(
             let desc = crate::devfs::create_dmabuf_file_descriptor(prime, rdwr, cloexec)
                 .map_err(|_| SyscallError::ENOMEM)?;
             let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
-            let new_fd = kernel_core::process::with_process_ref(pid, |p| {
+            let alloc_res = kernel_core::process::with_process_ref(pid, |p| {
                 let mut proc = p.lock();
                 proc.allocate_fd_with_cloexec(desc, cloexec)
-                    .map_err(|_| SyscallError::EMFILE)
             })
-            .ok_or(SyscallError::ESRCH)??;
+            .ok_or(SyscallError::ESRCH)?;
+            let new_fd = match alloc_res {
+                Ok(fd) => fd,
+                Err(rejected_desc) => {
+                    drop(rejected_desc);
+                    return Err(SyscallError::EMFILE);
+                }
+            };
             put_u32(&mut raw, 8, new_fd as u32);
             if copy_to_user_safe(arg as *mut u8, &raw).is_err() {
-                let _ = kernel_core::process::with_process_ref(pid, |p| {
+                let removed = kernel_core::process::with_process_ref(pid, |p| {
                     let mut proc = p.lock();
-                    proc.remove_fd(new_fd);
+                    proc.remove_fd(new_fd)
                 });
+                drop(removed);
                 return Err(SyscallError::EFAULT);
             }
             Ok(0)
