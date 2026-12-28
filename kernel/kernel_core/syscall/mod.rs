@@ -106,6 +106,8 @@ mod pty_ioctl;
 mod sandbox;
 mod signal;
 mod socket;
+#[cfg(test)]
+pub(crate) use socket::probe_legacy_iptables_getsockopt_in_ns;
 pub(crate) use socket::{wake_unix_queue_all_sync, wake_unix_queue_one_sync};
 mod sys;
 mod time;
