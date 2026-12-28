@@ -369,12 +369,37 @@ static FREE_POLL_SLOTS: Mutex<PollMask> = Mutex::new([u64::MAX; POLL_WAIT_POOL_W
 static ACTIVE_POLL_WAITERS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_IO_URING_POLLS: AtomicUsize = AtomicUsize::new(0);
 static IO_URING_WAIT_KEY_HOOK: AtomicUsize = AtomicUsize::new(0);
+static IO_URING_DEFERRED_WAIT_KEY_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Register the global `io_uring` async-poll notification callback invoked by
 /// [`notify_wait_key`] whenever at least one async `IORING_OP_POLL_ADD` is armed.
 #[inline]
 pub fn register_io_uring_wait_key_hook(hook: fn(WaitKey)) {
     IO_URING_WAIT_KEY_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Register the lock-free, softirq-safe `io_uring` deferred notification
+/// callback invoked by [`try_notify_wait_key`] when derived `WaitKey::Epoll(_)`
+/// readiness propagates while at least one async `IORING_OP_POLL_ADD` is armed.
+#[inline]
+pub fn register_io_uring_deferred_wait_key_hook(hook: fn(WaitKey)) {
+    IO_URING_DEFERRED_WAIT_KEY_HOOK.store(hook as usize, Ordering::Release);
+}
+
+#[inline]
+fn dispatch_io_uring_wait_key_hook<const TRY: bool>(key: WaitKey) {
+    if ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) == 0 {
+        return;
+    }
+    let fn_ptr = if TRY {
+        IO_URING_DEFERRED_WAIT_KEY_HOOK.load(Ordering::Acquire)
+    } else {
+        IO_URING_WAIT_KEY_HOOK.load(Ordering::Acquire)
+    };
+    if fn_ptr != 0 {
+        let hook: fn(WaitKey) = unsafe { core::mem::transmute(fn_ptr) };
+        hook(key);
+    }
 }
 
 #[inline]
@@ -1324,6 +1349,7 @@ fn notify_subscribers<const TRY: bool>(
             if !wake_poll_slots_for::<TRY>(ep_key) {
                 return false;
             }
+            dispatch_io_uring_wait_key_hook::<TRY>(ep_key);
             if has_parent && !enqueue(id) {
                 return false;
             }
@@ -1557,7 +1583,21 @@ fn wake_poll_slots_for<const TRY: bool>(key: WaitKey) -> bool {
 /// nested epoll layers and `poll(ep)` slots without spinning; returns `false`
 /// if any hub lock was contended so the caller can re-arm its deferred flag.
 pub fn try_notify_wait_key(key: WaitKey) -> bool {
-    let _ = bump_wait_key_epoch_irq(key);
+    try_notify_wait_key_inner::<true>(key)
+}
+
+/// Non-blocking, IRQ-safe wake delivery for producers that already published
+/// `WAIT_KEY_EPOCHS[key.epoch_slot()]` at readiness-production time (or for
+/// terminal-HUP overflow recovery that must not perturb unrelated hashed
+/// `EPOLLET` watches). Retries remain idempotent with respect to source epochs.
+pub fn try_notify_wait_key_no_epoch(key: WaitKey) -> bool {
+    try_notify_wait_key_inner::<false>(key)
+}
+
+fn try_notify_wait_key_inner<const BUMP_EPOCH: bool>(key: WaitKey) -> bool {
+    if BUMP_EPOCH {
+        let _ = bump_wait_key_epoch_irq(key);
+    }
 
     if !wake_poll_slots_for::<true>(key) {
         return false;
@@ -1610,7 +1650,9 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
                 if exclusive && woke {
                     exclusive_woken = true;
                 }
-                let _ = bump_wait_key_epoch_irq(WaitKey::Epoll(epoll_id));
+                let ep_key = WaitKey::Epoll(epoll_id);
+                let _ = bump_wait_key_epoch_irq(ep_key);
+                dispatch_io_uring_wait_key_hook::<true>(ep_key);
             }
             return true;
         }
@@ -1620,7 +1662,7 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
 }
 
 /// Non-blocking level-triggered `poll`/`select` recovery for
-/// `PERF_RETIRE_WAKE_OVERFLOW`: wakes every active `poll`/`select` waiter
+/// `PERF_RETIRE_POLL_WAKE_OVERFLOW`: wakes every active `poll`/`select` waiter
 /// watching any `WaitKey::PerfEvent(_)` without bumping shared epoch slots
 /// (so unrelated `EPOLLET` watches never observe a spurious edge transition).
 /// Returns `false` if any `POLL_SLOTS_META` slot lock was contended so the

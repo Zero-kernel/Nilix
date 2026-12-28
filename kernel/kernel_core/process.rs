@@ -10703,6 +10703,12 @@ pub struct Process {
     /// / futex / FPU-owner / watchdog), which would strand those charges (BREAK #1).
     pub teardown_done: core::sync::atomic::AtomicBool,
 
+    /// Authoritative exit CPU-time cutoff (in ns) captured atomically under the
+    /// PCB lock when `teardown_claimed` (or terminal `Zombie`/`Terminated` state)
+    /// first makes the task ineligible for `perf_event`s, ensuring lazy and
+    /// eager exit retirement always freeze the exact same `task_clock` cutoff.
+    pub(crate) perf_exit_cpu_ns: Option<u64>,
+
     /// per-PCB socket-wait timeout marker (replaces the global heap
     /// `SocketWaiters.timed_out: BTreeMap` whose `insert` allocated a node in
     /// TIMER-IRQ context — the R151-5 deadlock class). Packed encoding:
@@ -11593,6 +11599,7 @@ impl Process {
                 watchdog_handle: _,
                 teardown_claimed: _,
                 teardown_done: _,
+                perf_exit_cpu_ns: _,
                 socket_timeout_marker: _,
                 wq_timeout_marker: _,
                 active_wait_seq: _,
@@ -11840,6 +11847,7 @@ impl Process {
         // Teardown bookkeeping starts unclaimed / not-done.
         addr_of_mut!((*dst).teardown_claimed).write(core::sync::atomic::AtomicBool::new(false));
         addr_of_mut!((*dst).teardown_done).write(core::sync::atomic::AtomicBool::new(false));
+        addr_of_mut!((*dst).perf_exit_cpu_ns).write(None);
         // KCOV: coverage not initialized at birth
         #[cfg(feature = "kcov")]
         addr_of_mut!((*dst).kcov).write(None);
@@ -15444,6 +15452,7 @@ fn try_pop_recycled_pcb_for_fork(
                 watchdog_handle: _,
                 teardown_claimed: _,
                 teardown_done: _,
+                perf_exit_cpu_ns: _,
                 socket_timeout_marker: _,
                 wq_timeout_marker: _,
                 active_wait_seq: _,
@@ -15615,6 +15624,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.watchdog_handle = None;
         proc.teardown_claimed.store(false, Ordering::Release);
         proc.teardown_done.store(false, Ordering::Release);
+        proc.perf_exit_cpu_ns = None;
         proc.socket_timeout_marker.store(0, Ordering::Release);
         proc.wq_timeout_marker.store(0, Ordering::Release);
         proc.active_wait_seq.store(0, Ordering::Release);
@@ -28363,6 +28373,8 @@ fn claim_exit_locked(proc: &mut Process) -> bool {
         return false;
     }
     proc.pending_kill.store(false, Ordering::Release);
+    proc.perf_exit_cpu_ns
+        .get_or_insert(proc.cpu_time.saturating_mul(1_000_000));
     register_emergency_alloc_pid(proc.pid);
     clear_stopped_locked(proc);
     proc.ptrace_stopped = false;
@@ -28371,6 +28383,8 @@ fn claim_exit_locked(proc: &mut Process) -> bool {
 
 fn publish_zombie_locked(proc: &mut Process, exit_code: i32) {
     debug_assert!(proc.teardown_claimed.load(Ordering::Acquire));
+    proc.perf_exit_cpu_ns
+        .get_or_insert(proc.cpu_time.saturating_mul(1_000_000));
     proc.state = ProcessState::Zombie;
     proc.dl.release_bandwidth();
     proc.exit_code = Some(exit_code);
@@ -28721,7 +28735,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // no concurrent `perf_event_open` can attach to this task after
             // this critical section.
             exit_perf_gen = proc.generation;
-            exit_perf_cpu_ns = proc.cpu_time.saturating_mul(1_000_000);
+            let fallback_perf_cpu_ns = proc.cpu_time.saturating_mul(1_000_000);
+            exit_perf_cpu_ns = *proc.perf_exit_cpu_ns.get_or_insert(fallback_perf_cpu_ns);
         }
         // A perf descriptor can wait for the current thread's own step.
         // Release it first, then run all potentially sleeping destructors

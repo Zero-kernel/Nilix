@@ -6283,23 +6283,24 @@ pub(super) fn sys_mmap(
         };
         if let Some((perf_owner, owner_cgroup)) = perf_extract {
             drop(held_proc);
-            let backing = super::uring_security::init_perf_event_mmap_backing(
+            return super::uring_security::mmap_perf_event_transactional(
                 &perf_owner,
                 owner_cgroup,
                 offset as u64,
                 length_aligned,
                 is_shared,
                 prot,
-            )?;
-            drop(perf_owner);
-            return mmap_attach_shared_backing(
-                addr,
-                length_aligned,
-                prot,
-                shape.fixed || shape.exact,
-                shape.fixed && !shape.exact,
-                backing,
-                None,
+                |backing| {
+                    mmap_attach_shared_backing(
+                        addr,
+                        length_aligned,
+                        prot,
+                        shape.fixed || shape.exact,
+                        shape.fixed && !shape.exact,
+                        backing,
+                        None,
+                    )
+                },
             );
         }
         // Check `BPF_MAP_TYPE_RINGBUF` consumer/producer/data ring mmap outside PCB lock.

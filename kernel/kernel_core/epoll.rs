@@ -2400,9 +2400,11 @@ pub fn detach_watches_for_evdev_client(client_id: u64) {
 ///
 /// MUST be called strictly outside `Process` lock.
 pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, write_end: bool) {
-    // Evdev clients share `WaitKey::Evdev(0)` across independent opens; their
-    // watches detach per open file description in `EvdevClientInner::drop`.
-    if matches!(wait_key, WaitKey::Evdev(_)) || !has_active_watches() {
+    // Evdev clients share `WaitKey::Evdev(0)` across independent opens and
+    // detach in `EvdevClientInner::drop`; perf_event open file descriptions
+    // can outlive one process's local FD across `fork`/`dup`/`CLOEXEC` and
+    // detach globally in `PerfEventFdOwner::drop`.
+    if matches!(wait_key, WaitKey::Evdev(_) | WaitKey::PerfEvent(_)) || !has_active_watches() {
         return;
     }
 
@@ -2440,12 +2442,15 @@ pub fn detach_watches_for_wait_key(wait_key: WaitKey) {
     detach_watches_for_key_matching(wait_key, |w| w.wait_key == wait_key);
 }
 
-/// Non-blocking softirq-safe recovery for `PERF_RETIRE_WAKE_OVERFLOW`:
-/// scans active epoll instances and notifies ONLY `WaitKey::PerfEvent(_)`
-/// watches whose underlying event is already terminal (`hup == true`) and
-/// whose `EPOLLHUP` has not yet been delivered (`(last_ready_bits & EPOLLHUP) == 0`).
-/// Live unrelated perf events with unread samples are never touched, avoiding
-/// spurious `EPOLLET` notifications. Returns `false` if any lock was contended.
+/// Non-blocking softirq-safe recovery for `PERF_RETIRE_POLL_WAKE_OVERFLOW`:
+/// scans active epoll instances (resuming by monotonic `watch_id` across lock
+/// drops so concurrent removals never skip an unvisited watch) and notifies
+/// ONLY `WaitKey::PerfEvent(_)` watches whose underlying event is already
+/// terminal (`hup == true`) and whose `EPOLLHUP` has not yet been delivered
+/// (`(last_ready_bits & EPOLLHUP) == 0`). Uses `try_notify_wait_key_no_epoch`
+/// so unrelated live perf events (even those sharing a hashed epoch slot) never
+/// observe spurious `EPOLLET` transitions. Returns `false` if any lock was
+/// contended.
 pub fn try_notify_retired_perf_watches() -> bool {
     if !has_active_watches() {
         return true;
@@ -2485,19 +2490,24 @@ pub fn try_notify_retired_perf_watches() -> bool {
             let Some(ep) = ep else {
                 continue;
             };
-            let mut start_idx = 0usize;
+            let mut last_watch_id: u64 = 0;
             loop {
                 let mut keys = [WaitKey::ConsoleOut; 16];
                 let mut kn = 0usize;
-                let mut next_idx = start_idx;
                 let mut more = false;
                 {
                     let Some(inner) = ep.inner.try_lock() else {
                         return false;
                     };
                     let slice = inner.watches.as_slice();
-                    for (offset, w) in slice.get(start_idx..).unwrap_or(&[]).iter().enumerate() {
-                        next_idx = start_idx + offset + 1;
+                    // `inner.watches` is maintained in ascending `watch_id` order
+                    // because `watch_id` is monotonically assigned on insertion
+                    // and removals preserve relative order.
+                    for (idx, w) in slice.iter().enumerate() {
+                        if w.watch_id <= last_watch_id {
+                            continue;
+                        }
+                        last_watch_id = w.watch_id;
                         if matches!(w.wait_key, WaitKey::PerfEvent(_))
                             && (w.last_ready_bits & EPOLLHUP) == 0
                         {
@@ -2506,7 +2516,7 @@ pub fn try_notify_retired_perf_watches() -> bool {
                                     keys[kn] = w.wait_key;
                                     kn += 1;
                                     if kn == keys.len() {
-                                        more = next_idx < slice.len();
+                                        more = idx + 1 < slice.len();
                                         break;
                                     }
                                 }
@@ -2515,14 +2525,16 @@ pub fn try_notify_retired_perf_watches() -> bool {
                     }
                 }
                 for &wk in keys.iter().take(kn) {
-                    if !wait_key::try_notify_wait_key(wk) {
+                    // Delivering a newly set `EPOLLHUP` triggers `(live_masked & !last_ready_bits) != 0`
+                    // without bumping `WAIT_KEY_EPOCHS[wk.epoch_slot()]`, avoiding hash-collision
+                    // edges on unrelated live `EPOLLET` watches.
+                    if !wait_key::try_notify_wait_key_no_epoch(wk) {
                         return false;
                     }
                 }
                 if !more {
                     break;
                 }
-                start_idx = next_idx;
             }
         }
         cursor = Some(ids[n - 1]);
