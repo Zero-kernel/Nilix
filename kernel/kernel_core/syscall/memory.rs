@@ -7000,7 +7000,7 @@ pub(super) fn sys_mmap(
         let pop_res: Result<
             (
                 vec::Vec<x86_64::structures::paging::PhysFrame>,
-                Option<Arc<crate::process::SharedFilePages>>,
+                Option<crate::process::SharedFilePagesArc>,
                 Option<Arc<()>>,
             ),
             (
@@ -7542,7 +7542,7 @@ fn sys_munmap_impl(
     } else {
         PreparedSplitSfps::default()
     };
-    let mut retired_split_sfps: [Option<Arc<crate::process::SharedFilePages>>; 2] = [None, None];
+    let mut retired_split_sfps: [Option<crate::process::SharedFilePagesArc>; 2] = [None, None];
     let (recorded_length, committed_flags, mm_arc, has_huge_policy, tgid, mm_root_phys, unmap_sfp) = {
         let mut proc = process.lock();
         let tgid = proc.tgid;
@@ -9063,7 +9063,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     // EBUSY pins). Declared outside all locks so `Arc<SharedFilePages>` drops
     // never execute under `Process` or `MmState` locks.
     struct WritableUpgradeGuard {
-        upgraded: vec::Vec<Arc<crate::process::SharedFilePages>>,
+        upgraded: vec::Vec<crate::process::SharedFilePagesArc>,
         armed: bool,
     }
     impl WritableUpgradeGuard {
@@ -9091,7 +9091,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     };
 
     let mut prepared_split_sfps = prepare_split_pinned_file_sfps(&process, addr, end)?;
-    let mut retired_split_sfps: [Option<Arc<crate::process::SharedFilePages>>; 2] = [None, None];
+    let mut retired_split_sfps: [Option<crate::process::SharedFilePagesArc>; 2] = [None, None];
     // Phase 0: Under process lock, classify each mmap_regions entry in
     // [addr, end) by its current PROT_NONE status.  This determines whether
     // we need frame allocation (PROT_NONE → real) or frame deallocation
@@ -9765,10 +9765,10 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // charged + ledgered at the Step-3 commit, mirroring sys_mmap.
             let mut refreshed_file_eof: Option<u64> = None;
             let mut keep_retained_sfp = false;
-            let mut retained_upgraded_sfp: Option<Arc<crate::process::SharedFilePages>> = None;
+            let mut retained_upgraded_sfp: Option<crate::process::SharedFilePagesArc> = None;
             let (pt_frames, mut shared_file_pages, mut new_peer_lease): (
                 vec::Vec<x86_64::structures::paging::PhysFrame>,
-                Option<Arc<crate::process::SharedFilePages>>,
+                Option<crate::process::SharedFilePagesArc>,
                 Option<Arc<()>>,
             ) = if let Some(ref fr) = region_file {
                 let cur_size = match fr.backing.file_size() {
@@ -10079,7 +10079,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // concurrent munmap that raced before we set the flag — should be
             // impossible with the flag, but defensive), roll back the charge
             // instead of silently re-inserting a ghost entry.
-            let mut replaced_shared_pages: Option<Arc<crate::process::SharedFilePages>> = None;
+            let mut replaced_shared_pages: Option<crate::process::SharedFilePagesArc> = None;
             let mut replaced_peer_lease: Option<Arc<()>> = None;
             let pt_bytes = (pt_frames.len() as u64).saturating_mul(0x1000);
             let commit_result: Result<MmapEntry, ()> = {
@@ -10251,7 +10251,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             enum PathBClaim {
                 SharedAnon,
                 SharedFile {
-                    sfp_info: Option<(Arc<crate::process::SharedFilePages>, u64)>,
+                    sfp_info: Option<(crate::process::SharedFilePagesArc, u64)>,
                     is_mmio: bool,
                 },
                 Private,
@@ -10671,7 +10671,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             let mut detached_ima_pin = None;
             let (transition, detached_sfp, detached_lease): (
                 Option<(u64, u64)>,
-                Option<Arc<crate::process::SharedFilePages>>,
+                Option<crate::process::SharedFilePagesArc>,
                 Option<Arc<()>>,
             ) = {
                 let proc = process.lock();
@@ -10888,7 +10888,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     let mut path_c_leases: vec::Vec<(usize, Arc<()>)> = vec::Vec::new();
     let mut downgraded_shared_files: vec::Vec<(
         usize,
-        Arc<crate::process::SharedFilePages>,
+        crate::process::SharedFilePagesArc,
         u64,
         usize,
     )> = vec::Vec::new();
@@ -12136,7 +12136,7 @@ fn sys_mremap_shared_file(
     let new_fp_start = file_offset / 0x1000;
     let new_fp_end = new_fp_start.saturating_add((new_len / 0x1000) as u64);
     let register_mremap_lease =
-        |sfp: &Arc<crate::process::SharedFilePages>| -> Result<Option<Arc<()>>, SyscallError> {
+        |sfp: &crate::process::SharedFilePagesArc| -> Result<Option<Arc<()>>, SyscallError> {
             if page_flags.contains(PageTableFlags::WRITABLE) && sfp.is_writable() {
                 if let Some(ref peer) = old_peer_state {
                     return peer
@@ -12151,7 +12151,7 @@ fn sys_mremap_shared_file(
         vec::Vec<PhysFrame>,
         vec::Vec<PhysFrame>,
         usize,
-        Arc<crate::process::SharedFilePages>,
+        crate::process::SharedFilePagesArc,
         Option<Arc<()>>,
     ) = match mode {
         SharedFileMremapMode::Relocate => {
@@ -13759,11 +13759,11 @@ pub(super) fn reserve_secretmem_memlock(
 struct PreparedBoundarySfp {
     base: usize,
     len: usize,
-    orig_sfp: Arc<crate::process::SharedFilePages>,
+    orig_sfp: crate::process::SharedFilePagesArc,
     orig_writable: bool,
-    left_sfp: Arc<crate::process::SharedFilePages>,
-    mid_sfp: Arc<crate::process::SharedFilePages>,
-    right_sfp: Option<Arc<crate::process::SharedFilePages>>,
+    left_sfp: crate::process::SharedFilePagesArc,
+    mid_sfp: crate::process::SharedFilePagesArc,
+    right_sfp: Option<crate::process::SharedFilePagesArc>,
 }
 
 #[derive(Default)]
@@ -13893,7 +13893,7 @@ fn split_mmap_boundaries_with_sfps(
     end: usize,
     reject_shared_split: bool,
     mut prepared_sfps: Option<&mut PreparedSplitSfps>,
-    retired_sfps: &mut [Option<Arc<crate::process::SharedFilePages>>; 2],
+    retired_sfps: &mut [Option<crate::process::SharedFilePagesArc>; 2],
 ) -> Result<(), SyscallError> {
     let preceding = mm
         .mmap_regions
@@ -15201,7 +15201,7 @@ fn evict_map_fixed_overlaps(
     }
 
     let mut prepared_split_sfps = prepare_split_pinned_file_sfps(process, base, end)?;
-    let mut retired_split_sfps: [Option<Arc<crate::process::SharedFilePages>>; 2] = [None, None];
+    let mut retired_split_sfps: [Option<crate::process::SharedFilePagesArc>; 2] = [None, None];
     let (
         tgid,
         mm_root_phys,
@@ -15209,6 +15209,7 @@ fn evict_map_fixed_overlaps(
         live_unmap,
         fast_removed_files,
         fast_removed_shared,
+        fast_retired_uffd,
         fast_uffd_removed,
     ) = {
         let proc = process.lock();
@@ -15291,19 +15292,35 @@ fn evict_map_fixed_overlaps(
             return Ok(());
         }
 
-        // Pre-admit and preallocate all retirement vectors from the already-inspected
+        // Pre-admit and preallocate all retirement vectors (including any
+        // replacement `uffd_ranges` + wakeup records) from the already-inspected
         // overlap set BEFORE splitting boundaries or mutating `mm` so cleanup
         // never ignores a fallible reservation or fails mid-eviction.
         let mut file_overlap_cap = 0usize;
         let mut shared_overlap_cap = 0usize;
-        for &(_, re) in overlaps.as_slice() {
+        let mut fast_uffd_clip_ranges: mm::AdmittedVec<(usize, usize)> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        for &(rb, re) in overlaps.as_slice() {
             if re.is_file() {
                 file_overlap_cap += 1;
             }
             if re.is_shared() {
                 shared_overlap_cap += 1;
             }
+            let no_live_ptes = re.is_prot_none() || (re.is_unfaulted() && !re.is_shared());
+            if no_live_ptes && !mm.uffd_ranges.is_empty() {
+                let clip_start = rb.max(base);
+                let clip_end = rb.saturating_add(mmap_region_len(re)).min(end);
+                if clip_start < clip_end {
+                    fast_uffd_clip_ranges
+                        .try_push((clip_start, clip_end))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+            }
         }
+        let prepared_uffd_removal =
+            mm.try_prepare_remove_uffd_ranges(fast_uffd_clip_ranges.as_slice())?;
+        drop(fast_uffd_clip_ranges);
         let mut fast_remove: mm::AdmittedVec<(usize, usize, usize)> =
             mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         fast_remove
@@ -15313,7 +15330,7 @@ fn evict_map_fixed_overlaps(
             usize,
             usize,
             usize,
-            Option<(Arc<crate::process::SharedFilePages>, u64)>,
+            Option<(crate::process::SharedFilePagesArc, u64)>,
         )> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         live_unmap
             .try_reserve_exact(overlaps.len())
@@ -15372,16 +15389,18 @@ fn evict_map_fixed_overlaps(
         }
 
         let cgroup_id = proc.cgroup_id;
-        let mut fast_uffd_removed = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let (fast_retired_uffd, fast_uffd_removed) = match prepared_uffd_removal {
+            Some(prepared) => mm.commit_prepared_uffd_removal(prepared),
+            None => (
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            ),
+        };
         for &(rb, rlen, rflags) in fast_remove.as_slice() {
             if mm.mmap_regions.remove(&rb).is_some() {
                 mm.clear_huge_policy_range(rb, rb.saturating_add(rlen));
                 mm.clear_madv_flags_range(rb, rb.saturating_add(rlen));
                 mm.clear_mbind_policies_range(rb, rb.saturating_add(rlen));
-                let woken = mm.remove_uffd_range_collect(rb, rb.saturating_add(rlen), None);
-                for item in woken.as_slice() {
-                    let _ = fast_uffd_removed.try_push((Arc::clone(&item.0), item.1, item.2));
-                }
                 if (rflags & MMAP_REGION_FLAG_SHARED) != 0 {
                     if let Some(sr) = mm.shared_regions.remove(&rb) {
                         if let Err(sr) = fast_removed_shared.push_reserved(sr) {
@@ -15435,11 +15454,13 @@ fn evict_map_fixed_overlaps(
             live_unmap,
             fast_removed_files,
             fast_removed_shared,
+            fast_retired_uffd,
             fast_uffd_removed,
         )
     };
     drop(retired_split_sfps);
     drop(prepared_split_sfps);
+    drop(fast_retired_uffd);
     for fr in fast_removed_files.iter() {
         fr.stage_dirty_shared_pages();
     }
@@ -16073,7 +16094,7 @@ pub(super) fn sys_madvise_on_cpu(
     } else {
         PreparedSplitSfps::default()
     };
-    let mut retired_split_sfps: [Option<Arc<crate::process::SharedFilePages>>; 2] = [None, None];
+    let mut retired_split_sfps: [Option<crate::process::SharedFilePagesArc>; 2] = [None, None];
 
     let (tgid, mm_root_phys, mm_arc, dontneed_targets) = {
         let proc = process.lock();
@@ -16227,7 +16248,7 @@ pub(super) fn sys_madvise_on_cpu(
                 drop(prepared_split_sfps);
                 split_huge_pages_in_range(&process, &mm_arc, addr, len_aligned)?;
                 let mut prepared_split_sfps2 = prepare_split_pinned_file_sfps(&process, addr, end)?;
-                let mut retired_split_sfps2: [Option<Arc<crate::process::SharedFilePages>>; 2] =
+                let mut retired_split_sfps2: [Option<crate::process::SharedFilePagesArc>; 2] =
                     [None, None];
                 {
                     let _proc2 = process.lock();
@@ -16280,7 +16301,7 @@ pub(super) fn sys_madvise_on_cpu(
                     clip_end: usize,
                 },
                 SharedFile {
-                    pages: Arc<crate::process::SharedFilePages>,
+                    pages: crate::process::SharedFilePagesArc,
                     file_page_start: u64,
                     file_page_end: u64,
                 },
@@ -16856,7 +16877,7 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
     let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
     let _swap_inhibit = SwapOutInhibitGuard::acquire_and_wait(&process);
     let mut prepared_split_sfps = prepare_split_pinned_file_sfps(&process, start, end)?;
-    let mut retired_split_sfps: [Option<Arc<crate::process::SharedFilePages>>; 2] = [None, None];
+    let mut retired_split_sfps: [Option<crate::process::SharedFilePagesArc>; 2] = [None, None];
 
     let (mm_arc, lazy_to_populate, file_to_populate) = {
         let proc = process.lock();
@@ -17334,7 +17355,7 @@ pub(super) fn sys_munlock(addr: usize, len: usize) -> SyscallResult {
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
     let _fork_inhibit = ForkInhibitGuard::acquire_and_wait(&process);
     let mut prepared_split_sfps = prepare_split_pinned_file_sfps(&process, start, end)?;
-    let mut retired_split_sfps: [Option<Arc<crate::process::SharedFilePages>>; 2] = [None, None];
+    let mut retired_split_sfps: [Option<crate::process::SharedFilePagesArc>; 2] = [None, None];
     {
         let proc = process.lock();
         let mm_arc = Arc::clone(&proc.mm);
@@ -18034,7 +18055,7 @@ fn populate_file_shared_pages(
 ) -> Result<
     (
         vec::Vec<x86_64::structures::paging::PhysFrame>,
-        Arc<crate::process::SharedFilePages>,
+        crate::process::SharedFilePagesArc,
     ),
     (
         SyscallError,
@@ -18064,7 +18085,7 @@ fn populate_file_shared_pages_with_seed(
 ) -> Result<
     (
         vec::Vec<x86_64::structures::paging::PhysFrame>,
-        Arc<crate::process::SharedFilePages>,
+        crate::process::SharedFilePagesArc,
     ),
     (
         SyscallError,
@@ -18085,9 +18106,7 @@ fn populate_file_shared_pages_with_seed(
         writable,
         base_file_page,
         total_pages,
-    )
-    .and_then(|sp| Arc::try_new(sp).map_err(|_| SyscallError::ENOMEM))
-    {
+    ) {
         Ok(sp) => sp,
         Err(err) => return Err((err, vec::Vec::new(), 0)),
     };
@@ -18111,7 +18130,7 @@ fn populate_file_shared_pages_with_seed(
 
     let rollback = |mapped_bytes: usize,
                     err: SyscallError,
-                    shared_pages: Arc<crate::process::SharedFilePages>,
+                    shared_pages: crate::process::SharedFilePagesArc,
                     mut recorded: vec::Vec<PhysFrame>,
                     mut extra: vec::Vec<PhysFrame>|
      -> (SyscallError, vec::Vec<PhysFrame>, usize) {
@@ -18524,7 +18543,7 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
     // full contiguous VMA coverage (`ENOMEM` on any unmapped hole) and POSIX
     // `MS_INVALIDATE` vs `mlock` (`EBUSY`).
     struct SyncSlice {
-        shared_pages: Arc<crate::process::SharedFilePages>,
+        shared_pages: crate::process::SharedFilePagesArc,
         peer_state: Option<Arc<crate::process::SharedFilePeerState>>,
         vma_base: usize,
         vma_file_offset: u64,

@@ -1390,17 +1390,19 @@ impl DrmKmsDevice {
         })
     }
 
-    /// Clone all owned dumb-buffer backings whose mmap offset range intersects
-    /// `[start_offset, end_offset)` in a single scan over the handle table.
-    pub fn clone_mmap_primes_in_range_owned(
+    /// Visit and clone all owned dumb-buffer backings whose mmap offset range
+    /// intersects `[start_offset, end_offset)` in a single scan over the handle
+    /// table, letting the caller store cloned handles directly into
+    /// whole-heap-admitted storage without an intermediate un-admitted `Vec`.
+    pub fn try_for_each_mmap_prime_in_range_owned<E>(
         &self,
         owner_id: u64,
         start_offset: u64,
         end_offset: u64,
-    ) -> Result<Vec<DrmPrimeBuffer>, alloc::collections::TryReserveError> {
-        let mut out = Vec::new();
+        mut on_prime: impl FnMut(DrmPrimeBuffer) -> Result<(), E>,
+    ) -> Result<(), E> {
         if start_offset >= end_offset {
-            return Ok(out);
+            return Ok(());
         }
         for slot in &self.buffers {
             if slot.owner_id != owner_id {
@@ -1409,19 +1411,12 @@ impl DrmKmsDevice {
             let base = slot.backing.backing_id.saturating_mul(DRM_DUMB_MMAP_STRIDE);
             let buf_end = base.saturating_add(slot.backing.meta.size);
             if buf_end > start_offset && base < end_offset {
-                if out
-                    .iter()
-                    .any(|p: &DrmPrimeBuffer| p.backing_id() == slot.backing.backing_id)
-                {
-                    continue;
-                }
-                out.try_reserve(1)?;
-                out.push(DrmPrimeBuffer {
+                on_prime(DrmPrimeBuffer {
                     backing: Arc::clone(&slot.backing),
-                });
+                })?;
             }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// Read bytes from a dumb/PRIME buffer (or surviving FB backing) mapped at

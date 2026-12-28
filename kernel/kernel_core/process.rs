@@ -1603,6 +1603,17 @@ struct WritableUpgradeState {
     pending_claims: u32,
 }
 
+/// Strong reference to a whole-heap-admitted [`SharedFilePages`] allocation.
+///
+/// Uses [`mm::AdmittedArcAllocator`] so the outer `ArcInner<SharedFilePages>`
+/// admission charge stays alive across any lingering [`SharedFilePagesWeak`]
+/// references (e.g. in `SharedFilePeerState` or `FAULT_SHARED_MAPPINGS`) and is
+/// released strictly after `Global.deallocate` frees the control block.
+pub type SharedFilePagesArc = Arc<SharedFilePages, mm::AdmittedArcAllocator>;
+
+/// Weak reference paired with [`SharedFilePagesArc`].
+pub type SharedFilePagesWeak = alloc::sync::Weak<SharedFilePages, mm::AdmittedArcAllocator>;
+
 pub struct SharedFilePages {
     pub backing: Arc<dyn MmapFileBacking>,
     pub(crate) pin_set: Option<Arc<dyn SharedFilePinSet>>,
@@ -1613,51 +1624,54 @@ pub struct SharedFilePages {
     pub(crate) fault_on_access: bool,
     pub(crate) registered_cache_id: core::sync::atomic::AtomicU64,
     pub(crate) pages: mm::AdmittedVec<spin::Mutex<Option<Arc<mm::PageCacheEntry>>>>,
-    // Declared last so `pages` and `pin_set` free their allocations strictly
-    // BEFORE releasing this struct's own whole-heap admission charge.
-    _self_charge: mm::HeapCharge,
 }
 
 impl SharedFilePages {
-    pub fn try_new(
+    fn try_new_with_reserved(
         backing: Arc<dyn MmapFileBacking>,
         writable: bool,
         base_file_page: u64,
-        page_count: usize,
-    ) -> Result<Self, SyscallError> {
-        let self_bytes =
-            mm::heap_admission::arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
-        let self_reservation = mm::try_reserve_heap(mm::HeapClass::CoreProcess, self_bytes)
-            .map_err(|_| SyscallError::ENOMEM)?;
+        slot_count: usize,
+        reserved_pages: usize,
+    ) -> Result<SharedFilePagesArc, SyscallError> {
         let mut pages = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         pages
-            .try_reserve_exact(page_count)
+            .try_reserve_exact(slot_count)
             .map_err(|_| SyscallError::ENOMEM)?;
-        for _ in 0..page_count {
+        for _ in 0..slot_count {
             pages
                 .push_reserved(spin::Mutex::new(None))
                 .map_err(|_| SyscallError::ENOMEM)?;
         }
         let pin_set = backing.try_new_shared_pin_set()?;
-        let self_charge = self_reservation
-            .commit()
-            .map_err(|_| SyscallError::ENOMEM)?;
         backing.try_on_shared_mmap_attach(writable)?;
-        Ok(Self {
-            fault_on_access: backing.shared_fault_lock().is_some(),
-            registered_cache_id: core::sync::atomic::AtomicU64::new(0),
-            backing,
-            pin_set,
-            writable: AtomicBool::new(writable),
-            writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
-                committed: writable,
-                pending_claims: 0,
-            }),
-            base_file_page,
-            reserved_pages: page_count,
-            pages,
-            _self_charge: self_charge,
-        })
+        Arc::try_new_in(
+            Self {
+                fault_on_access: backing.shared_fault_lock().is_some(),
+                registered_cache_id: core::sync::atomic::AtomicU64::new(0),
+                backing,
+                pin_set,
+                writable: AtomicBool::new(writable),
+                writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
+                    committed: writable,
+                    pending_claims: 0,
+                }),
+                base_file_page,
+                reserved_pages,
+                pages,
+            },
+            mm::AdmittedArcAllocator::new(mm::HeapClass::CoreProcess),
+        )
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    pub fn try_new(
+        backing: Arc<dyn MmapFileBacking>,
+        writable: bool,
+        base_file_page: u64,
+        page_count: usize,
+    ) -> Result<SharedFilePagesArc, SyscallError> {
+        Self::try_new_with_reserved(backing, writable, base_file_page, page_count, page_count)
     }
 
     /// Create a pin-only `SharedFilePages` reservation (with zero page slots)
@@ -1668,34 +1682,29 @@ impl SharedFilePages {
         backing: Arc<dyn MmapFileBacking>,
         base_file_page: u64,
         page_count: usize,
-    ) -> Result<Option<Arc<Self>>, SyscallError> {
+    ) -> Result<Option<SharedFilePagesArc>, SyscallError> {
         let Some(pin_set) = backing.try_new_shared_pin_set()? else {
             return Ok(None);
         };
-        let self_bytes =
-            mm::heap_admission::arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
-        let self_reservation = mm::try_reserve_heap(mm::HeapClass::CoreProcess, self_bytes)
-            .map_err(|_| SyscallError::ENOMEM)?;
         pin_set.pin_range(base_file_page, page_count)?;
-        let self_charge = self_reservation
-            .commit()
-            .map_err(|_| SyscallError::ENOMEM)?;
         backing.try_on_shared_mmap_attach(false)?;
-        let sfp = Arc::try_new(Self {
-            fault_on_access: backing.shared_fault_lock().is_some(),
-            registered_cache_id: core::sync::atomic::AtomicU64::new(0),
-            backing,
-            pin_set: Some(pin_set),
-            writable: AtomicBool::new(false),
-            writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
-                committed: false,
-                pending_claims: 0,
-            }),
-            base_file_page,
-            reserved_pages: page_count,
-            pages: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-            _self_charge: self_charge,
-        })
+        let sfp = Arc::try_new_in(
+            Self {
+                fault_on_access: backing.shared_fault_lock().is_some(),
+                registered_cache_id: core::sync::atomic::AtomicU64::new(0),
+                backing,
+                pin_set: Some(pin_set),
+                writable: AtomicBool::new(false),
+                writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
+                    committed: false,
+                    pending_claims: 0,
+                }),
+                base_file_page,
+                reserved_pages: page_count,
+                pages: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            },
+            mm::AdmittedArcAllocator::new(mm::HeapClass::CoreProcess),
+        )
         .map_err(|_| SyscallError::ENOMEM)?;
         Ok(Some(sfp))
     }
@@ -2139,7 +2148,7 @@ impl SharedFilePages {
         &self,
         start_file_page: u64,
         page_count: usize,
-    ) -> Result<Arc<Self>, SyscallError> {
+    ) -> Result<SharedFilePagesArc, SyscallError> {
         let pin_only = self.pages.is_empty() && self.pin_set.is_some();
         let logical_len = if pin_only {
             self.reserved_pages
@@ -2162,14 +2171,13 @@ impl SharedFilePages {
             }
             state.committed
         };
-        let mut inner = Self::try_new(
+        let next = Self::try_new_with_reserved(
             Arc::clone(&self.backing),
             writable,
             start_file_page,
             slot_count,
+            logical_count,
         )?;
-        inner.reserved_pages = logical_count;
-        let next = Arc::try_new(inner).map_err(|_| SyscallError::ENOMEM)?;
         let _fault_guard = if self.fault_on_access {
             self.backing.shared_fault_lock().map(|l| l.lock())
         } else {
@@ -2198,7 +2206,10 @@ impl SharedFilePages {
 
     /// Build a new `SharedFilePages` retaining the first `prefix_pages` slots
     /// (acquiring one extra `PAGE_REF_COUNT` owner pin per retained frame).
-    pub fn try_clone_prefix(&self, prefix_pages: usize) -> Result<Arc<Self>, SyscallError> {
+    pub fn try_clone_prefix(
+        &self,
+        prefix_pages: usize,
+    ) -> Result<SharedFilePagesArc, SyscallError> {
         self.try_clone_subrange(self.base_file_page, prefix_pages)
     }
 
@@ -2209,7 +2220,7 @@ impl SharedFilePages {
         start_file_page: u64,
         prefix_pages: usize,
         tail: &Self,
-    ) -> Result<Arc<Self>, SyscallError> {
+    ) -> Result<SharedFilePagesArc, SyscallError> {
         if !Arc::ptr_eq(&self.backing, &tail.backing) {
             return Err(SyscallError::EINVAL);
         }
@@ -2264,14 +2275,13 @@ impl SharedFilePages {
             }
             state.committed
         };
-        let mut inner = Self::try_new(
+        let next = Self::try_new_with_reserved(
             Arc::clone(&self.backing),
             writable,
             start_file_page,
             total_slots,
+            logical_total,
         )?;
-        inner.reserved_pages = logical_total;
-        let next = Arc::try_new(inner).map_err(|_| SyscallError::ENOMEM)?;
         let _fault_guard = if self.fault_on_access {
             self.backing.shared_fault_lock().map(|l| l.lock())
         } else {
@@ -2319,7 +2329,7 @@ impl SharedFilePages {
 
     /// Build a new `SharedFilePages` concatenating `self.pages` followed by
     /// `tail.pages` (acquiring one extra `PAGE_REF_COUNT` owner pin per frame).
-    pub fn try_concat(&self, tail: &Self) -> Result<Arc<Self>, SyscallError> {
+    pub fn try_concat(&self, tail: &Self) -> Result<SharedFilePagesArc, SyscallError> {
         self.try_concat_subrange(self.base_file_page, self.reserved_pages, tail)
     }
 }
@@ -2373,7 +2383,7 @@ pub fn has_active_demand_file() -> bool {
 
 struct LiveWritablePeer {
     mm_id: usize,
-    sfp: alloc::sync::Weak<SharedFilePages>,
+    sfp: SharedFilePagesWeak,
     lease: alloc::sync::Weak<()>,
     fp_start: u64,
     fp_end: u64,
@@ -2386,7 +2396,7 @@ struct SharedFilePeerInner {
     /// false`) during `msync` so harvested dirty pages on a `SharedFilePages`
     /// kept alive by another VMA remain reachable after a writer unmaps or
     /// demotes, without rewriting clean pages.
-    known_sfps: Vec<alloc::sync::Weak<SharedFilePages>>,
+    known_sfps: Vec<SharedFilePagesWeak>,
     /// First unconsumed teardown writeback failure (e.g. ENOMEM/ENOSPC/EIO
     /// during `munmap`/`exit`/`exec` staging) surfaced to the next `msync(MS_SYNC)`
     /// even if the last strong `SharedFilePages` reference has already dropped.
@@ -2430,7 +2440,7 @@ impl SharedFilePeerState {
     pub fn register_writable(
         &self,
         mm_id: usize,
-        sfp: &Arc<SharedFilePages>,
+        sfp: &SharedFilePagesArc,
         fp_start: u64,
         fp_end: u64,
     ) -> Result<Arc<()>, SyscallError> {
@@ -2521,18 +2531,12 @@ impl SharedFilePeerState {
         caller_mm_id: usize,
         fp_start: u64,
         fp_end: u64,
-    ) -> Result<
-        (
-            Vec<(Arc<SharedFilePages>, u64, u64)>,
-            Vec<Arc<SharedFilePages>>,
-        ),
-        SyscallError,
-    > {
+    ) -> Result<(Vec<(SharedFilePagesArc, u64, u64)>, Vec<SharedFilePagesArc>), SyscallError> {
         if fp_start >= fp_end {
             return Ok((Vec::new(), Vec::new()));
         }
-        let mut forced_candidates: Vec<(Arc<SharedFilePages>, u64, u64)> = Vec::new();
-        let mut dirty_candidates: Vec<Arc<SharedFilePages>> = Vec::new();
+        let mut forced_candidates: Vec<(SharedFilePagesArc, u64, u64)> = Vec::new();
+        let mut dirty_candidates: Vec<SharedFilePagesArc> = Vec::new();
         let reserve_err = {
             let mut inner = self.inner.lock();
             inner
@@ -2574,7 +2578,7 @@ impl SharedFilePeerState {
         if reserve_err {
             return Err(SyscallError::ENOMEM);
         }
-        let mut forced_out: Vec<(Arc<SharedFilePages>, u64, u64)> = Vec::new();
+        let mut forced_out: Vec<(SharedFilePagesArc, u64, u64)> = Vec::new();
         if forced_out.try_reserve(forced_candidates.len()).is_err() {
             drop(forced_candidates);
             drop(dirty_candidates);
@@ -2644,7 +2648,7 @@ pub struct FileMmapRegion {
     /// File size snapshot captured when the VMA was mapped/populated.
     pub mapped_eof: u64,
     /// Pinned `PageCacheEntry` backing slots for `MAP_SHARED` file VMAs.
-    pub shared_pages: Option<Arc<SharedFilePages>>,
+    pub shared_pages: Option<SharedFilePagesArc>,
     /// Cross-`fork()` peer tracker for `MAP_SHARED` regular-file reservations.
     pub peer_state: Option<Arc<SharedFilePeerState>>,
     /// RAII lease keeping this VMA's writable `shared_pages` registered in
@@ -2678,7 +2682,7 @@ impl FileMmapRegion {
         len: usize,
         shared: bool,
         mapped_eof: u64,
-        shared_pages: Option<Arc<SharedFilePages>>,
+        shared_pages: Option<SharedFilePagesArc>,
         demand_paged: bool,
     ) -> Self {
         if demand_paged {
@@ -2735,7 +2739,7 @@ impl FileMmapRegion {
     pub fn register_writable_peer(
         &mut self,
         mm_id: usize,
-        sfp: &Arc<SharedFilePages>,
+        sfp: &SharedFilePagesArc,
     ) -> Result<(), SyscallError> {
         if let Some(ref peer) = self.peer_state {
             let (fp_start, fp_end) = self.file_page_range();
@@ -4090,6 +4094,14 @@ impl SavedAuxv {
     }
 }
 
+/// Prepared replacement `uffd_ranges` and wakeup list for a multi-range
+/// removal, preallocated before mutating `MmState` so `MAP_FIXED` teardown
+/// never discards fallible `uffd` insertions or drops unaffected registrations.
+pub struct PreparedUffdRemoval {
+    next_ranges: mm::AdmittedVec<crate::userfaultfd::MmUffdRange>,
+    woken: mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
+}
+
 #[derive(Debug)]
 pub struct MmState {
     /// mmap region tracking (base_addr -> length_with_flags).
@@ -4916,6 +4928,104 @@ impl MmState {
             .as_slice()
             .iter()
             .any(|r| r.start < end && r.end > start && !r.uffd.is_closed())
+    }
+
+    /// Prepare replacement `uffd_ranges` and wakeup records for removing every
+    /// interval in `removed_ranges` (`[start, end)`) without mutating
+    /// `self.uffd_ranges`. Returns `Err(ENOMEM)` on admission/allocation failure
+    /// while leaving existing registrations completely intact.
+    pub fn try_prepare_remove_uffd_ranges(
+        &self,
+        removed_ranges: &[(usize, usize)],
+    ) -> Result<Option<PreparedUffdRemoval>, SyscallError> {
+        if self.uffd_ranges.is_empty() || removed_ranges.is_empty() {
+            return Ok(None);
+        }
+        // Pre-count exact wakeup entries so oversized preparation fails
+        // atomically before retaining partial intermediate state.
+        let mut woken_cap = 0usize;
+        for &(start, end) in removed_ranges {
+            if start >= end {
+                continue;
+            }
+            for r in self.uffd_ranges.as_slice() {
+                if r.end > start && r.start < end {
+                    woken_cap = woken_cap.checked_add(1).ok_or(SyscallError::ENOMEM)?;
+                }
+            }
+        }
+        if woken_cap == 0 {
+            return Ok(None);
+        }
+        let mut woken = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        woken
+            .try_reserve_exact(woken_cap)
+            .map_err(|_| SyscallError::ENOMEM)?;
+
+        let mut current = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        current
+            .try_reserve_exact(self.uffd_ranges.len())
+            .map_err(|_| SyscallError::ENOMEM)?;
+        for r in self.uffd_ranges.as_slice() {
+            current
+                .push_reserved(r.clone())
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+
+        for &(start, end) in removed_ranges {
+            if start >= end || current.is_empty() {
+                continue;
+            }
+            let mut next = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            for r in current.as_slice() {
+                if r.end <= start || r.start >= end {
+                    next.try_push(r.clone()).map_err(|_| SyscallError::ENOMEM)?;
+                    continue;
+                }
+                let ov_start = r.start.max(start);
+                let ov_end = r.end.min(end);
+                woken
+                    .try_push((Arc::clone(&r.uffd), ov_start, ov_end))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                if r.start < start {
+                    next.try_push(crate::userfaultfd::MmUffdRange {
+                        start: r.start,
+                        end: start,
+                        mode: r.mode,
+                        uffd: Arc::clone(&r.uffd),
+                    })
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                }
+                if r.end > end {
+                    next.try_push(crate::userfaultfd::MmUffdRange {
+                        start: end,
+                        end: r.end,
+                        mode: r.mode,
+                        uffd: Arc::clone(&r.uffd),
+                    })
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                }
+            }
+            current = next;
+        }
+        Ok(Some(PreparedUffdRemoval {
+            next_ranges: current,
+            woken,
+        }))
+    }
+
+    /// Commit a previously prepared `uffd_ranges` removal without allocating,
+    /// returning the obsolete registration vector (to drop outside locks) and
+    /// the wakeup records.
+    pub fn commit_prepared_uffd_removal(
+        &mut self,
+        prepared: PreparedUffdRemoval,
+    ) -> (
+        mm::AdmittedVec<crate::userfaultfd::MmUffdRange>,
+        mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
+    ) {
+        let old = core::mem::replace(&mut self.uffd_ranges, prepared.next_ranges);
+        (old, prepared.woken)
     }
 
     /// Split/trim any `userfaultfd` registrations overlapping `[start, end)`
@@ -36608,7 +36718,7 @@ mod process_hotpath_tests {
             }
         }
         let backing: Arc<dyn MmapFileBacking> = Arc::new(Sparse(spin::Mutex::new(())));
-        let pages = Arc::new(SharedFilePages::try_new(Arc::clone(&backing), false, 0, 2).unwrap());
+        let pages = SharedFilePages::try_new(Arc::clone(&backing), false, 0, 2).unwrap();
         let fr = FileMmapRegion::new(backing, 0, 8192, true, 8192, Some(Arc::clone(&pages)), true);
         assert!(fr.can_fault_file(false));
         assert!(!fr.can_fault_file(true));
@@ -36815,9 +36925,8 @@ mod process_hotpath_tests {
             let child_id = child_mm.peer_mm_id();
             assert_ne!(parent_id, child_id);
 
-            let sfp_parent = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 2).expect("parent sfp"),
-            );
+            let sfp_parent =
+                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 2).expect("parent sfp");
             let mut parent_fr = FileMmapRegion::new(
                 Arc::clone(&backing),
                 0,
@@ -36848,12 +36957,10 @@ mod process_hotpath_tests {
             let mut child_fr1 = parent_fr.clone_for_fork();
             child_fr1.file_offset = 4096;
             child_fr1.len = 4096;
-            let sfp_child0 = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 1).expect("child sfp0"),
-            );
-            let sfp_child1 = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), true, 1, 1).expect("child sfp1"),
-            );
+            let sfp_child0 =
+                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 1).expect("child sfp0");
+            let sfp_child1 =
+                SharedFilePages::try_new(Arc::clone(&backing), true, 1, 1).expect("child sfp1");
             child_fr0.shared_pages = Some(Arc::clone(&sfp_child0));
             child_fr0
                 .register_writable_peer(child_id, &sfp_child0)
@@ -36886,9 +36993,8 @@ mod process_hotpath_tests {
             // retiring page 0 leaves ONLY [1, 2) in forced_peers, so parent
             // querying [0, 1) gets ZERO forced peers (clean RamFS no-op), while
             // querying [0, 2) clips forced writeback strictly to [1, 2).
-            let sfp_child_both = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 2).expect("child both"),
-            );
+            let sfp_child_both =
+                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 2).expect("child both");
             let lease_both_p0 = peer_state
                 .register_writable(child_id, &sfp_child_both, 0, 1)
                 .expect("lease both p0");
@@ -36931,9 +37037,8 @@ mod process_hotpath_tests {
             //   other rolls back, `writable` stays true and the pin is kept.
             // - If all provisional callers roll back without committing,
             //   `writable` clears back to false.
-            let sfp_ro_commit = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), false, 0, 1).expect("ro sfp"),
-            );
+            let sfp_ro_commit =
+                SharedFilePages::try_new(Arc::clone(&backing), false, 0, 1).expect("ro sfp");
             assert!(!sfp_ro_commit.is_writable());
             assert_eq!(sfp_ro_commit.try_mark_writable(), Ok(true));
             assert!(sfp_ro_commit.is_writable());
@@ -36950,9 +37055,8 @@ mod process_hotpath_tests {
                 "already-committed SharedFilePages needs no new provisional claim"
             );
 
-            let sfp_ro_abort = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), false, 0, 1).expect("ro abort sfp"),
-            );
+            let sfp_ro_abort =
+                SharedFilePages::try_new(Arc::clone(&backing), false, 0, 1).expect("ro abort sfp");
             assert_eq!(sfp_ro_abort.try_mark_writable(), Ok(true));
             assert_eq!(sfp_ro_abort.try_mark_writable(), Ok(true));
             sfp_ro_abort.rollback_writable();
@@ -36971,10 +37075,10 @@ mod process_hotpath_tests {
             let bound_peer = SharedFilePeerState::try_new().expect("bound peer");
             let mut nine_sfps = Vec::new();
             for page in 0..9u64 {
-                nine_sfps.push(Arc::new(
+                nine_sfps.push(
                     SharedFilePages::try_new(Arc::clone(&backing), true, page, 1)
                         .expect("page sfp"),
-                ));
+                );
             }
             for fork_round in 0..20usize {
                 let mut round_leases = Vec::new();
@@ -37092,6 +37196,88 @@ mod process_hotpath_tests {
             core::mem::size_of::<MmState>() <= 888,
             "MmState size must stay within the 888-byte 1x boot CoreProcess budget"
         );
+    }
+
+    #[test]
+    fn prepared_uffd_removal_preserves_registrations_on_oom_and_commits_cleanly() {
+        mm::publish_heap_budgets();
+        let mut mm = MmState::new(0x1000_0000);
+        let uffd_a = crate::userfaultfd::UserfaultfdState::try_new(
+            101,
+            1,
+            alloc::sync::Weak::new(),
+            0,
+            true,
+        )
+        .expect("alloc uffd_a");
+        let uffd_b = crate::userfaultfd::UserfaultfdState::try_new(
+            102,
+            1,
+            alloc::sync::Weak::new(),
+            0,
+            true,
+        )
+        .expect("alloc uffd_b");
+        mm.uffd_ranges
+            .try_push(crate::userfaultfd::MmUffdRange {
+                start: 0x1000_0000,
+                end: 0x1000_4000,
+                mode: 1,
+                uffd: Arc::clone(&uffd_a),
+            })
+            .expect("push reg a");
+        mm.uffd_ranges
+            .try_push(crate::userfaultfd::MmUffdRange {
+                start: 0x2000_0000,
+                end: 0x2000_2000,
+                mode: 1,
+                uffd: Arc::clone(&uffd_b),
+            })
+            .expect("push reg b");
+
+        // Trigger a real CoreProcess admission refusal during preparation via an
+        // oversized overlap list (> 512 KiB woken reservation) without consuming
+        // global CoreProcess budget: existing registrations must remain intact.
+        let oversized: Vec<(usize, usize)> = (0..32_768usize)
+            .map(|_| (0x1000_1000, 0x1000_2000))
+            .collect();
+        assert_eq!(
+            mm.try_prepare_remove_uffd_ranges(&oversized).err(),
+            Some(SyscallError::ENOMEM)
+        );
+        assert_eq!(mm.uffd_ranges.len(), 2);
+        assert_eq!(mm.uffd_ranges[0].start, 0x1000_0000);
+        assert_eq!(mm.uffd_ranges[0].end, 0x1000_4000);
+        assert_eq!(mm.uffd_ranges[1].start, 0x2000_0000);
+        assert_eq!(mm.uffd_ranges[1].end, 0x2000_2000);
+
+        // Prepare and commit a valid middle hole `[0x1000_1000, 0x1000_3000)`:
+        // reg A splits into left/right remainders, reg B is untouched, and the
+        // exact overlap is returned in `woken`.
+        let prepared = mm
+            .try_prepare_remove_uffd_ranges(&[(0x1000_1000, 0x1000_3000)])
+            .expect("prepare valid removal")
+            .expect("must detect overlapping uffd registration");
+        let (retired, woken) = mm.commit_prepared_uffd_removal(prepared);
+        assert_eq!(retired.len(), 2);
+        assert_eq!(woken.len(), 1);
+        assert!(Arc::ptr_eq(&woken[0].0, &uffd_a));
+        assert_eq!((woken[0].1, woken[0].2), (0x1000_1000, 0x1000_3000));
+        assert_eq!(mm.uffd_ranges.len(), 3);
+        assert_eq!(
+            (mm.uffd_ranges[0].start, mm.uffd_ranges[0].end),
+            (0x1000_0000, 0x1000_1000)
+        );
+        assert_eq!(
+            (mm.uffd_ranges[1].start, mm.uffd_ranges[1].end),
+            (0x1000_3000, 0x1000_4000)
+        );
+        assert_eq!(
+            (mm.uffd_ranges[2].start, mm.uffd_ranges[2].end),
+            (0x2000_0000, 0x2000_2000)
+        );
+        drop(retired);
+        drop(woken);
     }
 
     #[test]

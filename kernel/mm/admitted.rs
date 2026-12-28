@@ -24,6 +24,124 @@ use crate::heap_admission::{
     try_reserve, vec_charge_bytes, HeapAdmissionError, HeapCharge, HeapClass, HeapReservation,
 };
 
+/// Whole-heap-admitted `Allocator` for `Arc<T, AdmittedArcAllocator>` and
+/// `Weak<T, AdmittedArcAllocator>`.
+///
+/// Storing a `HeapCharge` inside `T` releases the outer `ArcInner<T>` charge
+/// when the final strong reference drops even if `Weak` handles still keep the
+/// control block allocated. This allocator instead appends the `HeapCharge`
+/// inline right after `layout` inside the single `Global` allocation, reserving
+/// whole-heap admission for the complete extended layout BEFORE allocating.
+/// `Arc`/`Weak` invoke `deallocate` only after BOTH strong and weak counts
+/// reach zero; `deallocate` reads out the `HeapCharge`, frees the allocation
+/// via `Global.deallocate` FIRST, and drops the `HeapCharge` SECOND.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct AdmittedArcAllocator {
+    class: HeapClass,
+}
+
+impl AdmittedArcAllocator {
+    #[inline]
+    pub const fn new(class: HeapClass) -> Self {
+        Self { class }
+    }
+
+    #[inline]
+    fn extended_layout(layout: core::alloc::Layout) -> Result<(core::alloc::Layout, usize), ()> {
+        let (extended, offset) = layout
+            .extend(core::alloc::Layout::new::<HeapCharge>())
+            .map_err(|_| ())?;
+        Ok((extended.pad_to_align(), offset))
+    }
+}
+
+// SAFETY: Every `allocate` reserves whole-heap admission for `extended_layout`,
+// allocates that exact layout from `Global`, writes the committed `HeapCharge`
+// at `offset` (aligned to `align_of::<HeapCharge>()`), and returns a prefix
+// slice whose base pointer satisfies `layout.align()` (`extended.align() >= layout.align()`)
+// and whose length is `layout.size()`. Every matching `deallocate` receives the
+// exact same `(ptr, layout)` from `Arc`/`Weak`, reconstructs the identical
+// `(extended, offset)`, reads the `HeapCharge`, frees `extended` to `Global`
+// first, and drops the `HeapCharge` second. `grow`/`shrink` are never used by
+// `Arc`/`Weak` and fail closed with `Err(AllocError)`.
+unsafe impl core::alloc::Allocator for AdmittedArcAllocator {
+    fn allocate(
+        &self,
+        layout: core::alloc::Layout,
+    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
+        use core::alloc::AllocError;
+        let (full_layout, charge_offset) = Self::extended_layout(layout).map_err(|_| AllocError)?;
+        let charge_bytes =
+            crate::heap_admission::allocation_charge_bytes(full_layout.size(), full_layout.align())
+                .map_err(|_| AllocError)?;
+        let reservation = try_reserve(self.class, charge_bytes).map_err(|_| AllocError)?;
+        let raw = alloc::alloc::Global.allocate(full_layout)?;
+        let charge = match reservation.commit() {
+            Ok(charge) => charge,
+            Err(_) => {
+                // SAFETY: `raw` was just allocated from `Global` with `full_layout`.
+                unsafe { alloc::alloc::Global.deallocate(raw.cast(), full_layout) };
+                return Err(AllocError);
+            }
+        };
+        // SAFETY: `raw` has size `full_layout.size() >= charge_offset + size_of::<HeapCharge>()`
+        // and alignment `>= align_of::<HeapCharge>()`; `charge_offset` is aligned
+        // by `Layout::extend`.
+        unsafe {
+            raw.as_ptr()
+                .cast::<u8>()
+                .add(charge_offset)
+                .cast::<HeapCharge>()
+                .write(charge);
+        }
+        Ok(core::ptr::NonNull::slice_from_raw_parts(
+            raw.cast(),
+            layout.size(),
+        ))
+    }
+
+    unsafe fn deallocate(&self, ptr: core::ptr::NonNull<u8>, layout: core::alloc::Layout) {
+        let Ok((full_layout, charge_offset)) = Self::extended_layout(layout) else {
+            debug_assert!(false, "AdmittedArcAllocator::deallocate layout overflow");
+            return;
+        };
+        // SAFETY: `ptr` was allocated by `Self::allocate` with the exact same
+        // `layout`, so `ptr.add(charge_offset)` holds the initialized `HeapCharge`.
+        let charge = unsafe { ptr.as_ptr().add(charge_offset).cast::<HeapCharge>().read() };
+        // Memory first, admission second: release the physical block to `Global`
+        // strictly BEFORE returning its whole-heap admission charge.
+        unsafe { alloc::alloc::Global.deallocate(ptr, full_layout) };
+        drop(charge);
+    }
+
+    unsafe fn grow(
+        &self,
+        _ptr: core::ptr::NonNull<u8>,
+        _old_layout: core::alloc::Layout,
+        _new_layout: core::alloc::Layout,
+    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
+        Err(core::alloc::AllocError)
+    }
+
+    unsafe fn grow_zeroed(
+        &self,
+        _ptr: core::ptr::NonNull<u8>,
+        _old_layout: core::alloc::Layout,
+        _new_layout: core::alloc::Layout,
+    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
+        Err(core::alloc::AllocError)
+    }
+
+    unsafe fn shrink(
+        &self,
+        _ptr: core::ptr::NonNull<u8>,
+        _old_layout: core::alloc::Layout,
+        _new_layout: core::alloc::Layout,
+    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
+        Err(core::alloc::AllocError)
+    }
+}
+
 /// Failure returned by an admitted collection operation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AdmittedAllocError {

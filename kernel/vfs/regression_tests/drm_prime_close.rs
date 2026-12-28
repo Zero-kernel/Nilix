@@ -828,6 +828,12 @@ fn drm_mapping_metadata_heap_admission_returns_to_baseline() {
     let dev_before = mm::heap_admission::class_snapshot(mm::HeapClass::Device);
     let core_before = mm::heap_admission::class_snapshot(mm::HeapClass::CoreProcess);
 
+    // Retain a Weak handle across final strong drop to verify that:
+    // 1. Slot-vector (`pages`) and DRM `Device` pin charges drop immediately on final strong drop,
+    // 2. The outer `ArcInner<SharedFilePages>` `CoreProcess` charge stays live while `Weak` lives,
+    // 3. Dropping the final `Weak` returns `CoreProcess` committed/reserved bytes to exact baseline.
+    let weak_a;
+    let core_with_slots;
     {
         let sfp_a = SharedFilePages::try_new(Arc::clone(&backing), true, page_a, 1).unwrap();
         let pa = sfp_a.get_or_load_page(page_a).unwrap();
@@ -866,8 +872,32 @@ fn drm_mapping_metadata_heap_admission_returns_to_baseline() {
         drop(concat);
         drop(cloned);
         drop(sfp_b);
+
+        // Snapshot `CoreProcess` while only `sfp_a` (with its slot vector) is live,
+        // downgrade to `weak_a`, then drop the final strong `sfp_a`.
+        core_with_slots = mm::heap_admission::class_snapshot(mm::HeapClass::CoreProcess);
+        weak_a = Arc::downgrade(&sfp_a);
         drop(sfp_a);
     }
+
+    let dev_after_strong = mm::heap_admission::class_snapshot(mm::HeapClass::Device);
+    let core_with_weak_only = mm::heap_admission::class_snapshot(mm::HeapClass::CoreProcess);
+    assert_eq!(dev_after_strong.committed_bytes, dev_before.committed_bytes);
+    assert_eq!(dev_after_strong.reserved_bytes, dev_before.reserved_bytes);
+    assert!(
+        core_with_weak_only.committed_bytes < core_with_slots.committed_bytes,
+        "slot-vector CoreProcess charge must be released immediately on final strong drop"
+    );
+    assert!(
+        core_with_weak_only.committed_bytes > core_before.committed_bytes,
+        "outer ArcInner<SharedFilePages> CoreProcess charge must remain live while Weak exists"
+    );
+    assert_eq!(
+        core_with_weak_only.reserved_bytes,
+        core_before.reserved_bytes
+    );
+
+    drop(weak_a);
 
     let dev_after = mm::heap_admission::class_snapshot(mm::HeapClass::Device);
     let core_after = mm::heap_admission::class_snapshot(mm::HeapClass::CoreProcess);

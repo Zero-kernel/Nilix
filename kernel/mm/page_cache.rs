@@ -6860,11 +6860,10 @@ impl GlobalPageCache {
                     .unwrap_or(false);
                 if !still_indexed {
                     drop(bucket);
-                    in_flight.release(1);
                     to_recycle_stale[to_recycle_stale_len] = detached_idx;
-                    // Retain `page` until Phase 3 recycles `detached_idx` onto
-                    // `lru.free_head` so any deferred slot release in `Drop`
-                    // never precedes LRU node recycling.
+                    // Retain `page` and keep `isolated_in_flight` armed until
+                    // Phase 3 recycles `detached_idx` onto `lru.free_head` AND
+                    // drops `page` (completing any deferred slot release).
                     to_recycle_stale_pages[to_recycle_stale_len] = Some(page);
                     to_recycle_stale_len += 1;
                     continue;
@@ -6992,9 +6991,14 @@ impl GlobalPageCache {
             }
 
             // Drop any stale detached Arcs strictly AFTER Phase 3 returned
-            // their LRU nodes to `free_head` and released `lru.lock()`.
-            for stale_page in to_recycle_stale_pages.iter_mut().take(to_recycle_stale_len) {
-                drop(stale_page.take());
+            // their LRU nodes to `free_head` and released `lru.lock()`, and
+            // signal `in_flight` completion only after deferred slot release
+            // has completed.
+            if to_recycle_stale_len > 0 {
+                for stale_page in to_recycle_stale_pages.iter_mut().take(to_recycle_stale_len) {
+                    drop(stale_page.take());
+                }
+                in_flight.release(to_recycle_stale_len);
             }
 
             // Phase 4: Release slot reservations and update statistics after

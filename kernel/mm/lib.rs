@@ -51,8 +51,8 @@ pub mod thp;
 pub mod tlb_shootdown;
 
 pub use admitted::{
-    AdmittedAllocError, AdmittedDeque, AdmittedMap, AdmittedMapBuildError, AdmittedSet,
-    AdmittedString, AdmittedVec, AdmittedVecIntoIter, PreparedAdmittedDequeCapacity,
+    AdmittedAllocError, AdmittedArcAllocator, AdmittedDeque, AdmittedMap, AdmittedMapBuildError,
+    AdmittedSet, AdmittedString, AdmittedVec, AdmittedVecIntoIter, PreparedAdmittedDequeCapacity,
     PreparedAdmittedMapCapacity, PreparedAdmittedSetCapacity, PreparedAdmittedVecCapacity,
     RetiredAdmittedDequeCapacity, RetiredAdmittedMapCapacity, RetiredAdmittedSetCapacity,
     RetiredAdmittedVecCapacity,

@@ -2632,22 +2632,28 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
             .checked_mul(mm::PAGE_SIZE as u64)
             .ok_or(kernel_core::SyscallError::EINVAL)?;
         let end_off = start_off.saturating_add(byte_len);
-        let raw_primes = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-            drm.clone_mmap_primes_in_range_owned(self.owner_id, start_off, end_off)
-        })
-        .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
-        if raw_primes.is_empty() {
-            return Ok(());
-        }
         let mut staged: mm::AdmittedVec<CachedPrime> = mm::AdmittedVec::new(mm::HeapClass::Device);
-        if staged.try_reserve_exact(raw_primes.len()).is_err() {
-            for raw in raw_primes {
-                drop(CachedPrime::new(raw));
-            }
-            return Err(kernel_core::SyscallError::ENOMEM);
+        let collect_res = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.try_for_each_mmap_prime_in_range_owned(self.owner_id, start_off, end_off, |raw| {
+                if staged.iter().any(|p| p.backing_id() == raw.backing_id()) {
+                    // `drm.buffers` still owns a strong reference to `slot.backing`,
+                    // so dropping this duplicate handle cannot run final teardown.
+                    return Ok(());
+                }
+                staged
+                    .try_reserve(1)
+                    .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
+                let _ = staged.push_reserved(CachedPrime::new(raw));
+                Ok(())
+            })
+        });
+        if let Err(err) = collect_res {
+            // Drop any staged `CachedPrime` handles strictly outside `GLOBAL_DRM_DEVICE`.
+            drop(staged);
+            return Err(err);
         }
-        for raw in raw_primes {
-            let _ = staged.push_reserved(CachedPrime::new(raw));
+        if staged.is_empty() {
+            return Ok(());
         }
         let mut redundant: mm::AdmittedVec<CachedPrime> =
             mm::AdmittedVec::new(mm::HeapClass::Device);
@@ -2835,9 +2841,11 @@ pub(crate) fn flush_drm_dumb_pages(owner_id: u64, offset: u64, size: u64) {
     }
 }
 
-/// Drop cached pages covering a destroyed DRM dumb buffer so reused handles start clean.
-/// Mirrors `PageCache::retire_inode`: clears obsolete dirty state under the page I/O lock
-/// and drops our cloned `Arc` BEFORE `remove_from_cache` so the strong refcount reaches 2.
+/// Retire cached pages covering a destroyed DRM dumb buffer so reused handles
+/// never observe stale frames. Clears obsolete dirty state under `page.lock_io()`,
+/// drops our temporary `Arc`, and calls `retire_page_from_cache` to unindex each
+/// page immediately while deferring metadata-slot release to `PageCacheEntry::drop`
+/// whenever a transient external `Arc` is still alive.
 pub(crate) fn invalidate_drm_dumb_pages(offset: u64, size: u64) {
     #[cfg(all(test, feature = "host_harness"))]
     prime_close_tests::record_invalidation(offset, size);
