@@ -55325,6 +55325,7 @@ mod uring_wave4_tests {
     #[test]
     fn round19_io_uring_multishot_credits_and_oom_invariants_regression() {
         mm::publish_heap_budgets();
+        let _wait_lock = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _guard = IO_URING_TEST_LOCK.lock();
         let _wake_guard = PERF_WAKE_TEST_LOCK.lock();
