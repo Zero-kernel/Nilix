@@ -120,30 +120,33 @@ pub enum WaitKey {
 }
 
 impl WaitKey {
-    /// Fast deterministic hash into the 256-slot epoch table.
+    /// Lossless bijective encoding into `(non_zero_tag, id)` for lock-free
+    /// purely-atomic subscription tracking (zero `UnsafeCell`, zero Rust data races).
     #[inline]
-    fn epoch_slot(self) -> usize {
-        let (tag, id): (u64, u64) = match self {
+    pub const fn encode_tag_id(self) -> (u8, u64) {
+        match self {
             Self::Pipe(id) => (1, id),
-            Self::Fifo(id) => (7, id),
             Self::InetSocket(id) => (2, id),
             Self::UnixSocket(id) => (3, id),
-            Self::NetlinkSocket(id) => (16, id),
-            Self::PacketSocket(id) => (19, id),
-            Self::TunTap(id) => (20, id),
             Self::Epoll(id) => (4, id),
+            Self::ConsoleStdin => (5, 0),
+            Self::ConsoleOut => (6, 0),
+            Self::Fifo(id) => (7, id),
             Self::EventFd(id) => (8, id),
             Self::TimerFd(id) => (9, id),
             Self::SignalFd(id) => (10, id),
-            Self::PidFd(id) => (12, id),
             Self::Flock(id) => (11, id),
-            Self::PosixLock(id) => (21, id),
+            Self::PidFd(id) => (12, id),
             Self::Inotify(id) => (13, id),
-            Self::IoUring(id) => (22, id),
             Self::Fanotify(id) => (14, id),
             Self::PosixMq(id) => (15, id),
+            Self::NetlinkSocket(id) => (16, id),
             Self::PtyMaster(id) => (17, id),
             Self::PtySlave(id) => (18, id),
+            Self::PacketSocket(id) => (19, id),
+            Self::TunTap(id) => (20, id),
+            Self::PosixLock(id) => (21, id),
+            Self::IoUring(id) => (22, id),
             Self::FuseDev(id) => (23, id),
             Self::FuseReply(id) => (24, id),
             Self::Evdev(id) => (25, id),
@@ -159,9 +162,59 @@ impl WaitKey {
             Self::FilePos(id) => (35, id),
             Self::DiskMeta(id) => (36, id),
             Self::PerfEvent(id) => (37, id),
-            Self::ConsoleStdin => (5, 0),
-            Self::ConsoleOut => (6, 0),
-        };
+        }
+    }
+
+    /// Reconstruct a [`WaitKey`] from `(tag, id)` produced by [`Self::encode_tag_id`].
+    #[inline]
+    pub const fn decode_tag_id(tag: u8, id: u64) -> Option<Self> {
+        match tag {
+            1 => Some(Self::Pipe(id)),
+            2 => Some(Self::InetSocket(id)),
+            3 => Some(Self::UnixSocket(id)),
+            4 => Some(Self::Epoll(id)),
+            5 => Some(Self::ConsoleStdin),
+            6 => Some(Self::ConsoleOut),
+            7 => Some(Self::Fifo(id)),
+            8 => Some(Self::EventFd(id)),
+            9 => Some(Self::TimerFd(id)),
+            10 => Some(Self::SignalFd(id)),
+            11 => Some(Self::Flock(id)),
+            12 => Some(Self::PidFd(id)),
+            13 => Some(Self::Inotify(id)),
+            14 => Some(Self::Fanotify(id)),
+            15 => Some(Self::PosixMq(id)),
+            16 => Some(Self::NetlinkSocket(id)),
+            17 => Some(Self::PtyMaster(id)),
+            18 => Some(Self::PtySlave(id)),
+            19 => Some(Self::PacketSocket(id)),
+            20 => Some(Self::TunTap(id)),
+            21 => Some(Self::PosixLock(id)),
+            22 => Some(Self::IoUring(id)),
+            23 => Some(Self::FuseDev(id)),
+            24 => Some(Self::FuseReply(id)),
+            25 => Some(Self::Evdev(id)),
+            26 => Some(Self::Userfaultfd(id)),
+            27 => Some(Self::UserfaultPage(id)),
+            28 => Some(Self::Vsock(id)),
+            29 => Some(Self::SeccompNotif(id)),
+            30 => Some(Self::SeccompNotifReply(id)),
+            31 => Some(Self::SeccompNotifAddfd(id)),
+            32 => Some(Self::Kthread(id)),
+            33 => Some(Self::Workqueue(id)),
+            34 => Some(Self::DrmClient(id)),
+            35 => Some(Self::FilePos(id)),
+            36 => Some(Self::DiskMeta(id)),
+            37 => Some(Self::PerfEvent(id)),
+            _ => None,
+        }
+    }
+
+    /// Fast deterministic hash into the 256-slot epoch table.
+    #[inline]
+    fn epoch_slot(self) -> usize {
+        let (tag_u8, id) = self.encode_tag_id();
+        let tag = tag_u8 as u64;
         let mixed = (id.wrapping_mul(0x9e37_79b9_7f4a_7c15)) ^ (tag.wrapping_mul(0x517c_c1b7));
         ((mixed ^ (mixed >> 32)) as usize) & (EPOCH_SLOTS - 1)
     }
@@ -1193,21 +1246,42 @@ pub fn has_active_waiters() -> bool {
 }
 
 pub fn notify_wait_key(key: WaitKey) {
-    notify_wait_key_inner(key, true);
+    notify_wait_key_inner(key, true, true, 0);
+}
+
+/// Blocking notification variant carrying a monotonic `notif_id` so eager
+/// nested `EPOLLET` parent scans that already observed `notif_id` via
+/// `OwnedPollProbe::latest_notif_id()` never receive a duplicate `watch_epoch`
+/// advance when process-context retirement notification completes.
+pub(crate) fn notify_wait_key_dedup(key: WaitKey, notif_id: u64) {
+    notify_wait_key_inner(key, true, true, notif_id);
+}
+
+/// Blocking notification variant for callers (such as `epoll_ctl(ADD/MOD)`)
+/// that ALREADY published `key`'s readiness epoch via `notify_epoll_instance_ref`
+/// so nested `EPOLLET` observers never see a synthetic second epoch increment,
+/// while preserving full poll, nested epoll, and `io_uring` propagation.
+pub(crate) fn notify_wait_key_no_epoch(key: WaitKey) {
+    notify_wait_key_inner(key, true, false, 0);
 }
 
 /// Variant of [`notify_wait_key`] that skips invoking `IO_URING_WAIT_KEY_HOOK`
 /// (used by internal `io_uring` fallback wake paths to prevent hook recursion).
 pub fn notify_wait_key_direct(key: WaitKey) {
-    notify_wait_key_inner(key, false);
+    notify_wait_key_inner(key, false, true, 0);
 }
 
-fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
-    // Advance the lock-free epoch FIRST with a SeqCst RMW so:
+fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool, bump_epoch: bool, notif_id: u64) {
+    // Advance the lock-free epoch FIRST with a SeqCst RMW (or establish an
+    // equivalent SeqCst fence when the caller already advanced the exact epoch)
+    // so:
     // 1. EPOLLET / poll scans always observe a monotonic edge transition, and
-    // 2. The SeqCst RMW establishes a full Dekker barrier between the producer's
-    //    prior state publication and the `ACTIVE_*` waiter-count loads below.
-    let _ = bump_wait_key_epoch_blocking(key);
+    // 2. The SeqCst barrier pairs with the `ACTIVE_*` waiter-count loads below.
+    if bump_epoch {
+        let _ = bump_wait_key_epoch_blocking(key);
+    } else {
+        core::sync::atomic::fence(Ordering::SeqCst);
+    }
 
     let poll_active = ACTIVE_POLL_WAITERS.load(Ordering::SeqCst) != 0;
     let epoll_active = ACTIVE_EPOLL_SUBS.load(Ordering::SeqCst) != 0;
@@ -1285,10 +1359,19 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
                         continue;
                     }
                     let (woke_waiter, pinned_ep) = if let Some(ep) = sub.ep {
-                        let w = crate::epoll::notify_epoll_instance_ref(&ep, sub.exclusive);
+                        let (w, _) = crate::epoll::notify_epoll_instance_ref_dedup(
+                            &ep,
+                            sub.exclusive,
+                            notif_id,
+                        );
                         (w, Some(ep))
                     } else if !sub.has_weak {
-                        crate::epoll::notify_epoll_instance_with_ref(sub.epoll_id, sub.exclusive)
+                        let (ep_opt, w, _) = crate::epoll::notify_epoll_instance_dedup_with_ref(
+                            sub.epoll_id,
+                            sub.exclusive,
+                            notif_id,
+                        );
+                        (w, ep_opt)
                     } else {
                         (false, None)
                     };
@@ -1311,9 +1394,9 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
     }
 
     if invoke_uring_hook {
-        notify_wait_key_nested_slow::<false, true, 16>(key, 0);
+        notify_wait_key_nested_slow::<false, true, 16>(key, notif_id);
     } else {
-        notify_wait_key_nested_slow::<false, false, 16>(key, 0);
+        notify_wait_key_nested_slow::<false, false, 16>(key, notif_id);
     }
 }
 
@@ -1426,8 +1509,7 @@ fn notify_subscribers<const TRY: bool, const CALL_IO_URING: bool>(
                 };
                 res
             } else {
-                let (woke, ep_opt) = crate::epoll::notify_epoll_instance_with_ref(id, exclusive);
-                (ep_opt, woke, true)
+                crate::epoll::notify_epoll_instance_dedup_with_ref(id, exclusive, notif_id)
             };
             exclusive_woken |= exclusive && woke;
             let ep_key = WaitKey::Epoll(id);
@@ -1920,6 +2002,9 @@ mod tests {
         notify_wait_key(WaitKey::ConsoleOut);
         assert!(queue.try_consume_wakeup());
         guard.update_keys(&[collision]);
+        // Drain any unrelated concurrent wakeups that landed while `watch_all`
+        // was temporarily enabled before testing the narrowed key filter.
+        guard.prepare_scan();
         notify_wait_key(key);
         assert!(!queue.try_consume_wakeup());
         notify_wait_key(collision);

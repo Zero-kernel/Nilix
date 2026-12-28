@@ -3384,6 +3384,18 @@ pub fn remove_int3_uprobe_or_defer(slot_id: u64) {
     }
 }
 
+#[cfg(test)]
+pub(crate) static FORCE_PROBE_MARKER_CONTENTION: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+static TEST_PROBE_MARK_AFTER_VALIDATE_HOOK: spin::Mutex<Option<fn(u64)>> = spin::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_probe_mark_after_validate_hook(hook: Option<fn(u64)>) {
+    *TEST_PROBE_MARK_AFTER_VALIDATE_HOOK.lock() = hook;
+}
+
 /// Lock-free, IRQ/softirq-safe fallback that transfers deferred removal
 /// ownership onto the `.bss` probe slot tagged with the exact monotonic
 /// `slot_id` so queue saturation can never lose cleanup ownership or affect a
@@ -3407,11 +3419,17 @@ pub(crate) fn mark_int3_probe_deferred_remove(is_uprobe: bool, slot_id: u64) -> 
     if slot_id == 0 {
         return true;
     }
-    const MAX_CAS_ATTEMPTS: usize = 8;
+    const MAX_CAS_ATTEMPTS: usize = 16;
     let try_mark = |state: &AtomicU8, id: &AtomicU64, deferred: &AtomicU64| -> Option<bool> {
         if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id {
             return None;
         }
+        #[cfg(test)]
+        if FORCE_PROBE_MARKER_CONTENTION.load(Ordering::Acquire) {
+            return Some(false);
+        }
+        #[cfg(test)]
+        let mut hook_fired = false;
         let mut published = false;
         for _ in 0..MAX_CAS_ATTEMPTS {
             // Load the existing marker BEFORE validating occupant identity so
@@ -3432,6 +3450,14 @@ pub(crate) fn mark_int3_probe_deferred_remove(is_uprobe: bool, slot_id: u64) -> 
             {
                 // Concurrently disarmed or reused while we prepared to tag it.
                 return Some(true);
+            }
+            #[cfg(test)]
+            if !hook_fired {
+                hook_fired = true;
+                let hook = *TEST_PROBE_MARK_AFTER_VALIDATE_HOOK.lock();
+                if let Some(f) = hook {
+                    f(slot_id);
+                }
             }
             if deferred
                 .compare_exchange(existing, slot_id, Ordering::AcqRel, Ordering::Acquire)
@@ -3470,6 +3496,46 @@ pub(crate) fn mark_int3_probe_deferred_remove(is_uprobe: bool, slot_id: u64) -> 
     }
     // No armed slot holds `slot_id`: already disarmed or retired.
     true
+}
+
+/// Sleepable process-context infallible variant of
+/// [`mark_int3_probe_deferred_remove`]: serializes with `KPROBE_ADMIN_LOCK` or
+/// `UPROBE_ADMIN` so slot reuse/disarm cannot race, guaranteeing durable
+/// deferred-removal publication onto any still-live occupant (used as the
+/// zero-allocation final fallback in `drain_deferred_perf_probe_removals` and
+/// `PerfOpenRollback::drop`).
+pub(crate) fn mark_int3_probe_deferred_remove_process_ctx(is_uprobe: bool, slot_id: u64) {
+    if slot_id == 0 {
+        return;
+    }
+    let publish_locked = |state: &AtomicU8, id: &AtomicU64, deferred: &AtomicU64| -> bool {
+        if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id {
+            return false;
+        }
+        let _ = deferred.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            if cur >= slot_id {
+                None
+            } else {
+                Some(slot_id)
+            }
+        });
+        true
+    };
+    if is_uprobe {
+        let _admin = UPROBE_ADMIN.acquire();
+        for slot in UPROBE_SLOTS.iter() {
+            if publish_locked(&slot.state, &slot.id, &slot.deferred_remove_id) {
+                return;
+            }
+        }
+    } else {
+        let _admin = KPROBE_ADMIN_LOCK.lock();
+        for slot in KPROBE_SLOTS.iter() {
+            if publish_locked(&slot.state, &slot.id, &slot.deferred_remove_id) {
+                return;
+            }
+        }
+    }
 }
 
 /// Sleepable process-context reconciliation for any `.bss` kprobe/uprobe slots
