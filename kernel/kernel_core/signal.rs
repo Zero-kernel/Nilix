@@ -480,85 +480,18 @@ impl SigInfo {
 const RT_SIGQUEUE_OVERFLOW_CAP: usize = MAX_QUEUED_RT_SIGNALS - 1;
 
 // ============================================================================
-// Per-host-UID `RLIMIT_SIGPENDING` lock-free accounting
+// Per-host-UID `RLIMIT_SIGPENDING` lock-free accounting (S7 StaticAtomicLedger)
 // ============================================================================
 
 /// Sentinel `charge_slot` marking an uncharged `QueuedSigEntry` / `InlineSigSlot`.
-pub(crate) const SIGPENDING_UNCHARGED: u16 = u16::MAX;
+pub(crate) const SIGPENDING_UNCHARGED: u16 = mm::resource_ledger::STATIC_SLOT_UNCHARGED;
 const SIGPENDING_MAX_UID_SLOTS: usize = 1024;
-const SIGPENDING_UNUSED_UID: u32 = u32::MAX;
 
-struct SigPendingUidSlot {
-    uid: core::sync::atomic::AtomicU32,
-    count: core::sync::atomic::AtomicU32,
-}
+static SIGPENDING_LEDGER: mm::resource_ledger::StaticAtomicLedger<SIGPENDING_MAX_UID_SLOTS> =
+    mm::resource_ledger::StaticAtomicLedger::new(mm::resource_ledger::ResourceClass::SignalPending);
 
-impl SigPendingUidSlot {
-    const fn empty() -> Self {
-        Self {
-            uid: core::sync::atomic::AtomicU32::new(SIGPENDING_UNUSED_UID),
-            count: core::sync::atomic::AtomicU32::new(0),
-        }
-    }
-}
-
-static SIGPENDING_ALLOC_LOCK: Mutex<()> = Mutex::new(());
-static SIGPENDING_SLOT_COUNT: core::sync::atomic::AtomicUsize =
-    core::sync::atomic::AtomicUsize::new(0);
-static SIGPENDING_SLOTS: [SigPendingUidSlot; SIGPENDING_MAX_UID_SLOTS] =
-    [const { SigPendingUidSlot::empty() }; SIGPENDING_MAX_UID_SLOTS];
-
-#[inline]
-fn with_sigpending_alloc_lock<R>(f: impl FnOnce() -> R) -> R {
-    #[cfg(target_os = "none")]
-    {
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            let _guard = SIGPENDING_ALLOC_LOCK.lock();
-            f()
-        })
-    }
-    #[cfg(not(target_os = "none"))]
-    {
-        let _guard = SIGPENDING_ALLOC_LOCK.lock();
-        f()
-    }
-}
-
-/// Locate or lazily register the per-host-UID slot for `host_uid`.
-/// Fast path is completely lock-free (Acquire scan up to high-water mark).
-fn find_or_register_sigpending_slot(host_uid: u32) -> Option<u16> {
-    let uid = if host_uid == SIGPENDING_UNUSED_UID {
-        65534
-    } else {
-        host_uid
-    };
-    let len = SIGPENDING_SLOT_COUNT
-        .load(Ordering::Acquire)
-        .min(SIGPENDING_MAX_UID_SLOTS);
-    for (idx, slot) in SIGPENDING_SLOTS.iter().enumerate().take(len) {
-        if slot.uid.load(Ordering::Acquire) == uid {
-            return Some(idx as u16);
-        }
-    }
-    with_sigpending_alloc_lock(|| {
-        let cur_len = SIGPENDING_SLOT_COUNT
-            .load(Ordering::Acquire)
-            .min(SIGPENDING_MAX_UID_SLOTS);
-        for (idx, slot) in SIGPENDING_SLOTS.iter().enumerate().take(cur_len) {
-            if slot.uid.load(Ordering::Acquire) == uid {
-                return Some(idx as u16);
-            }
-        }
-        if cur_len >= SIGPENDING_MAX_UID_SLOTS {
-            return None;
-        }
-        SIGPENDING_SLOTS[cur_len].uid.store(uid, Ordering::Release);
-        SIGPENDING_SLOT_COUNT.store(cur_len + 1, Ordering::Release);
-        Some(cur_len as u16)
-    })
-}
-
-/// Charge one queued signal slot against `host_uid`'s `RLIMIT_SIGPENDING` budget.
+/// Charge one queued signal slot against `host_uid`'s `RLIMIT_SIGPENDING` budget
+/// (keyed by `OwnerKey::RealHostUid(host_uid)` under S7).
 ///
 /// When `override_rlimit` is `false`, fails closed with `SignalError::QueueFull`
 /// if `current_count >= rlim_cur` (including `rlim_cur == 0`) or if the UID
@@ -571,66 +504,21 @@ pub(crate) fn try_charge_sigpending(
     rlim_cur: u64,
     override_rlimit: bool,
 ) -> Result<u16, SignalError> {
-    let Some(slot_idx) = find_or_register_sigpending_slot(host_uid) else {
-        return if override_rlimit {
-            Ok(SIGPENDING_UNCHARGED)
-        } else {
-            Err(SignalError::QueueFull)
-        };
-    };
-    let counter = &SIGPENDING_SLOTS[slot_idx as usize].count;
-    let res = counter.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-        if !override_rlimit && (cur as u64) >= rlim_cur {
-            None
-        } else {
-            cur.checked_add(1)
-        }
-    });
-    match res {
-        Ok(_) => Ok(slot_idx),
-        Err(_) if override_rlimit => Ok(SIGPENDING_UNCHARGED),
-        Err(_) => Err(SignalError::QueueFull),
-    }
+    SIGPENDING_LEDGER
+        .try_reserve_raw_slot(host_uid, rlim_cur, override_rlimit)
+        .map_err(|_| SignalError::QueueFull)
 }
 
 /// Release one previously charged `RLIMIT_SIGPENDING` slot (lock-free, IRQ-safe).
 #[inline]
 pub(crate) fn uncharge_sigpending(slot: u16) {
-    if slot == SIGPENDING_UNCHARGED {
-        return;
-    }
-    let idx = slot as usize;
-    if idx < SIGPENDING_MAX_UID_SLOTS {
-        let prev = SIGPENDING_SLOTS[idx]
-            .count
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                Some(cur.saturating_sub(1))
-            })
-            .unwrap_or(0);
-        debug_assert!(
-            prev > 0,
-            "RLIMIT_SIGPENDING counter underflow on slot {idx}"
-        );
-    }
+    SIGPENDING_LEDGER.release_raw_slot(slot);
 }
 
 /// Hosted test helper returning the current queued-signal charge for `host_uid`.
 #[cfg(test)]
 pub(crate) fn uid_sigpending_count(host_uid: u32) -> u32 {
-    let uid = if host_uid == SIGPENDING_UNUSED_UID {
-        65534
-    } else {
-        host_uid
-    };
-    let len = SIGPENDING_SLOT_COUNT
-        .load(Ordering::Acquire)
-        .min(SIGPENDING_MAX_UID_SLOTS);
-    for slot in SIGPENDING_SLOTS.iter().take(len) {
-        if slot.uid.load(Ordering::Acquire) == uid {
-            return slot.count.load(Ordering::Acquire);
-        }
-    }
-    0
+    SIGPENDING_LEDGER.uid_count(host_uid)
 }
 
 /// RAII-owned queued signal entry tying a [`SigInfo`] payload to its optional
@@ -2513,6 +2401,40 @@ pub fn send_signal_tgsigqueueinfo(
     )
 }
 
+/// Publish a deferred fatal `SIGKILL` under an already-held PCB lock.
+///
+/// Caller MUST drop the PCB lock (and any cgroup/table locks) before passing
+/// the returned [`process::FatalExitPost`] to [`finish_deferred_sigkill`].
+pub(crate) fn post_deferred_sigkill_locked(proc: &mut process::Process) -> process::FatalExitPost {
+    if proc.is_kthread || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+        return process::FatalExitPost::None;
+    }
+    let code = signal_exit_code(Signal::SIGKILL);
+    let post = process::request_process_exit_locked(proc, code, crate::get_ticks());
+    if post != process::FatalExitPost::None {
+        proc.group_fatal = true;
+        if proc.term_sig == 0 {
+            proc.term_sig = Signal::SIGKILL.as_u8();
+        }
+        proc.thread_group
+            .record_term_sig_if_unset(Signal::SIGKILL.as_u8() as u32);
+    }
+    post
+}
+
+/// Complete scheduler wakeup and signalfd notifications for a deferred fatal
+/// `SIGKILL` published by [`post_deferred_sigkill_locked`]. Must be called with
+/// no PCB, `PROCESS_TABLE`, or cgroup locks held.
+pub(crate) fn finish_deferred_sigkill(post: process::FatalExitPost) -> bool {
+    if post == process::FatalExitPost::None {
+        return false;
+    }
+    if crate::event_fd::has_active_signalfds() {
+        crate::event_fd::notify_signalfds_for_signal(Signal::SIGKILL);
+    }
+    process::finish_process_exit_request(post)
+}
+
 /// Post a deferred fatal `SIGKILL` to `pid` without ever diverging inline.
 ///
 /// Unlike `send_signal(..., Signal::SIGKILL)`, this helper NEVER calls
@@ -2530,29 +2452,9 @@ pub(crate) fn post_deferred_sigkill(pid: ProcessId) -> bool {
     };
     let post = {
         let mut proc = proc_arc.lock();
-        if proc.is_kthread || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-        {
-            return false;
-        }
-        let code = signal_exit_code(Signal::SIGKILL);
-        let post = process::request_process_exit_locked(&mut proc, code, crate::get_ticks());
-        if post != process::FatalExitPost::None {
-            proc.group_fatal = true;
-            if proc.term_sig == 0 {
-                proc.term_sig = Signal::SIGKILL.as_u8();
-            }
-            proc.thread_group
-                .record_term_sig_if_unset(Signal::SIGKILL.as_u8() as u32);
-        }
-        post
+        post_deferred_sigkill_locked(&mut proc)
     };
-    if post == process::FatalExitPost::None {
-        return false;
-    }
-    if crate::event_fd::has_active_signalfds() {
-        crate::event_fd::notify_signalfds_for_signal(Signal::SIGKILL);
-    }
-    process::finish_process_exit_request(post)
+    finish_deferred_sigkill(post)
 }
 
 /// Kernel-authoritative signal delivery — bypasses POSIX permission checks.

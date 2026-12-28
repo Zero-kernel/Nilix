@@ -163,7 +163,7 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
             // low-level transaction has already published the runnable child;
             // deliver any parent-side `PTRACE_EVENT_FORK` stop outside all locks.
             if let Some(parent_pid) = current_pid() {
-                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan.clone());
             }
             Ok(parent_view_pid)
         }
@@ -171,8 +171,10 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
             // Map ForkError to appropriate syscall error
             use crate::fork::ForkError;
             match e {
+                ForkError::ParentKilled => Err(SyscallError::EINTR),
                 ForkError::CgroupPidsLimitExceeded
                 | ForkError::CgroupFilesLimitExceeded
+                | ForkError::CgroupKilled
                 | ForkError::MmapTransientState
                 | ForkError::CredentialBusy
                 | ForkError::SchedulerAdmissionFailed => Err(SyscallError::EAGAIN),
@@ -1466,14 +1468,16 @@ fn sys_clone_with_extra(
             };
             match crate::fork::sys_fork_with_parent_and_tid_ex(parent_arc, tid_config, flags) {
                 Ok((_child_pid, parent_view_pid, ptrace_plan)) => {
-                    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+                    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan.clone());
                     return Ok(parent_view_pid);
                 }
                 Err(e) => {
                     use crate::fork::ForkError;
                     return Err(match e {
+                        ForkError::ParentKilled => SyscallError::EINTR,
                         ForkError::CgroupPidsLimitExceeded
                         | ForkError::CgroupFilesLimitExceeded
+                        | ForkError::CgroupKilled
                         | ForkError::MmapTransientState
                         | ForkError::CredentialBusy
                         | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
@@ -1521,14 +1525,27 @@ fn sys_clone_with_extra(
             )
         };
 
-        let new_user_ns = if flags & CLONE_NEWUSER != 0 {
+        let (creator_host_uid, owner_parent_ids) = {
             let creds_arc = parent_arc.lock().shared_credentials();
-            let (owner_euid, owner_egid) = {
-                let auth = creds_arc.begin_authorization();
-                let c = auth.read();
-                c.namespace_owner(&p_user_ns_for_children)
-                    .ok_or(SyscallError::EPERM)?
-            };
+            let auth = creds_arc.begin_authorization();
+            let c = auth.read();
+            if flags & CLONE_NEWUSER != 0 {
+                let owner = c
+                    .namespace_owner(&p_user_ns_for_children)
+                    .ok_or(SyscallError::EPERM)?;
+                let host_uid = p_user_ns_for_children
+                    .map_uid_from_ns(owner.0)
+                    .ok_or(SyscallError::EPERM)?;
+                (host_uid, Some(owner))
+            } else {
+                let host_uid = c
+                    .host_effective_ids(&p_user_ns_for_children)
+                    .0
+                    .unwrap_or(u32::MAX);
+                (host_uid, None)
+            }
+        };
+        let new_user_ns = if let Some((owner_euid, owner_egid)) = owner_parent_ids {
             Some(
                 crate::user_namespace::clone_user_namespace_with_owner(
                     p_user_ns_for_children.clone(),
@@ -1553,9 +1570,10 @@ fn sys_clone_with_extra(
                     .as_ref()
                     .unwrap_or(&p_user_ns_for_children)
                     .clone();
-                let ns = crate::mount_namespace::clone_namespace_with_owner(
+                let ns = crate::mount_namespace::clone_namespace_with_owner_and_creator(
                     p_mount_ns.clone(),
                     owner_user_ns,
+                    creator_host_uid,
                 )
                 .map_err(|e| match e {
                     crate::mount_namespace::MountNsError::MaxDepthExceeded
@@ -1589,18 +1607,21 @@ fn sys_clone_with_extra(
                 (None, None, None, None)
             };
 
+        let effective_owner_user_ns = new_user_ns.as_ref().unwrap_or(&p_user_ns_for_children);
+
         let new_ipc_ns = if flags & CLONE_NEWIPC != 0 {
             Some(
-                crate::ipc_namespace::clone_ipc_namespace(p_ipc_ns_for_children.clone()).map_err(
-                    |e| match e {
-                        crate::ipc_namespace::IpcNsError::MaxDepthExceeded
-                        | crate::ipc_namespace::IpcNsError::MaxNamespaces
-                        | crate::ipc_namespace::IpcNsError::NamespaceIdOverflow => {
-                            SyscallError::ENOSPC
-                        }
-                        _ => SyscallError::ENOMEM,
-                    },
-                )?,
+                crate::ipc_namespace::clone_ipc_namespace_in_user_ns(
+                    p_ipc_ns_for_children.clone(),
+                    effective_owner_user_ns,
+                    creator_host_uid,
+                )
+                .map_err(|e| match e {
+                    crate::ipc_namespace::IpcNsError::MaxDepthExceeded
+                    | crate::ipc_namespace::IpcNsError::MaxNamespaces
+                    | crate::ipc_namespace::IpcNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
+                    _ => SyscallError::ENOMEM,
+                })?,
             )
         } else {
             None
@@ -1608,16 +1629,17 @@ fn sys_clone_with_extra(
 
         let new_uts_ns = if flags & CLONE_NEWUTS != 0 {
             Some(
-                crate::uts_namespace::clone_uts_namespace(p_uts_ns.clone()).map_err(
-                    |e| match e {
-                        crate::uts_namespace::UtsNsError::MaxDepthExceeded
-                        | crate::uts_namespace::UtsNsError::MaxNamespaces
-                        | crate::uts_namespace::UtsNsError::NamespaceIdOverflow => {
-                            SyscallError::ENOSPC
-                        }
-                        _ => SyscallError::ENOMEM,
-                    },
-                )?,
+                crate::uts_namespace::clone_uts_namespace_in_user_ns(
+                    p_uts_ns.clone(),
+                    effective_owner_user_ns,
+                    creator_host_uid,
+                )
+                .map_err(|e| match e {
+                    crate::uts_namespace::UtsNsError::MaxDepthExceeded
+                    | crate::uts_namespace::UtsNsError::MaxNamespaces
+                    | crate::uts_namespace::UtsNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
+                    _ => SyscallError::ENOMEM,
+                })?,
             )
         } else {
             None
@@ -1626,9 +1648,11 @@ fn sys_clone_with_extra(
         let new_cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
             let cgroup_ns_root = resolved_into_cgroup_id.unwrap_or(p_cgroup_id);
             Some(
-                crate::cgroup_namespace::clone_cgroup_namespace(
+                crate::cgroup_namespace::clone_cgroup_namespace_in_user_ns(
                     p_cgroup_ns.clone(),
                     cgroup_ns_root,
+                    effective_owner_user_ns,
+                    creator_host_uid,
                 )
                 .map_err(|e| match e {
                     crate::cgroup_namespace::CgroupNsError::MaxDepthExceeded
@@ -1644,14 +1668,12 @@ fn sys_clone_with_extra(
         };
 
         let new_net_ns = if flags & CLONE_NEWNET != 0 {
-            let owner_user_ns = new_user_ns
-                .as_ref()
-                .unwrap_or(&p_user_ns_for_children)
-                .clone();
+            let owner_user_ns = effective_owner_user_ns.clone();
             Some(
-                crate::net_namespace::clone_net_namespace_in_user_ns(
+                crate::net_namespace::clone_net_namespace_in_user_ns_with_creator(
                     p_net_ns_for_children.clone(),
                     owner_user_ns,
+                    creator_host_uid,
                 )
                 .map_err(|e| match e {
                     crate::net_namespace::NetNsError::MaxDepthExceeded
@@ -1666,8 +1688,12 @@ fn sys_clone_with_extra(
 
         let new_pid_ns = if flags & CLONE_NEWPID != 0 {
             Some(
-                crate::pid_namespace::PidNamespace::new_child(Arc::clone(&p_pid_ns_for_children))
-                    .map_err(|e| match e {
+                crate::pid_namespace::PidNamespace::new_child_in_user_ns(
+                    Arc::clone(&p_pid_ns_for_children),
+                    effective_owner_user_ns,
+                    creator_host_uid,
+                )
+                .map_err(|e| match e {
                     crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
                     | crate::pid_namespace::PidNamespaceError::MaxNamespaces
                     | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
@@ -1727,14 +1753,16 @@ fn sys_clone_with_extra(
                     guard.commit();
                 }
                 drop(new_mount_fs_permit);
-                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan.clone());
                 return Ok(parent_view_pid);
             }
             Err(e) => {
                 use crate::fork::ForkError;
                 return Err(match e {
+                    ForkError::ParentKilled => SyscallError::EINTR,
                     ForkError::CgroupPidsLimitExceeded
                     | ForkError::CgroupFilesLimitExceeded
+                    | ForkError::CgroupKilled
                     | ForkError::MmapTransientState
                     | ForkError::CredentialBusy
                     | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
@@ -1794,9 +1822,10 @@ fn sys_clone_with_extra(
         parent_fd_table_snapshot,     // fd_table snapshot under parent lock
         parent_cloexec_snapshot,      // cloexec_fds snapshot under parent lock
         parent_cap_table_clone,       // cap_table clone under parent lock
-        parent_files_table,           // Shared under CLONE_FILES
-        parent_environ_snapshot,      // /proc/<pid>/environ snapshot under parent lock
-        parent_cmdline_snapshot,      // /proc/<pid>/cmdline snapshot under parent lock
+        mut thread_clone_cap_refs, // RAII rollback guard for CLONE_THREAD && !CLONE_FILES cap bumps
+        parent_files_table,        // Shared under CLONE_FILES
+        parent_environ_snapshot,   // /proc/<pid>/environ snapshot under parent lock
+        parent_cmdline_snapshot,   // /proc/<pid>/cmdline snapshot under parent lock
     ) = {
         let mut parent = parent_arc.lock();
         if creating_user_ns && parent.fs.is_chrooted() {
@@ -1830,19 +1859,70 @@ fn sys_clone_with_extra(
             parent.fs_base = current_fs_base;
         }
 
-        // Snapshot fd_table and cap_table under the parent lock
-        // to avoid child→parent lock order inversion later. Previously,
-        // the child lock block re-acquired parent.lock() for CLONE_FILES
-        // and cap_table cloning, violating the parent→child lock order
-        // used in enforce_lsm_task_fork().
-        // Fallible fd_table snapshot (bounded by MAX_FD).
-        // Both snapshots come from one fd-table critical section.
-        let (fd_snapshot, cloexec_snapshot): (
+        // Snapshot fd_table and clone/share cap_table under the parent lock.
+        // For non-`CLONE_THREAD` clones (such as `vfork` / `posix_spawn`), hold
+        // `parent.files.lock()` across `clone_capability_table_for_non_thread_clone`
+        // (`FilesTable -> CapTable` lock order) and reconcile shared capability
+        // refcounts to the exact child FD histogram so concurrent sibling
+        // `dup`/`close` cannot leave undercounted or leaked slots (#434 cap-2).
+        /// RAII guard for shared capability refcounts acquired under
+        /// `parent.files.lock()` for `CLONE_THREAD && !CLONE_FILES`. Rolls back
+        /// all acquired refcounts on any early error before `child.files` and
+        /// `child.cap_table` take ownership.
+        struct ThreadCloneCapRefs {
+            table: Option<Arc<cap::CapTable>>,
+            caps: Vec<cap::CapId>,
+        }
+        impl ThreadCloneCapRefs {
+            fn empty() -> Self {
+                Self {
+                    table: None,
+                    caps: Vec::new(),
+                }
+            }
+            fn disarm(&mut self) {
+                self.caps.clear();
+                self.table = None;
+            }
+        }
+        impl Drop for ThreadCloneCapRefs {
+            fn drop(&mut self) {
+                if let Some(ref table) = self.table {
+                    for cid in self.caps.drain(..) {
+                        let _ = table.decrement_refcount_or_revoke(cid);
+                    }
+                }
+            }
+        }
+
+        let is_thread = (flags & CLONE_THREAD) != 0;
+        let (fd_snapshot, cloexec_snapshot, cap_clone, thread_cap_refs): (
             Vec<(i32, crate::process::FileDescriptor, bool)>,
             Vec<i32>,
+            crate::process::CapabilityTableInheritance,
+            ThreadCloneCapRefs,
         ) = if share_files {
-            // A shared table needs neither lock nor copy.
-            (Vec::new(), Vec::new())
+            let cap_clone = if is_thread {
+                parent.share_capability_table()
+            } else {
+                let parent_files = parent.files.lock();
+                let res =
+                    parent.clone_capability_table_for_non_thread_clone(&[], true, &parent_files);
+                drop(parent_files);
+                match res {
+                    Ok(cloned) => cloned,
+                    Err(_) => {
+                        drop(parent);
+                        return Err(SyscallError::ENOMEM);
+                    }
+                }
+            };
+            (
+                Vec::new(),
+                Vec::new(),
+                cap_clone,
+                ThreadCloneCapRefs::empty(),
+            )
         } else {
             let parent_files = parent.files.lock();
             let fd_snapshot = {
@@ -1887,25 +1967,72 @@ fn sys_clone_with_extra(
                 snap.extend(parent_files.cloexec_fds.iter().take(source_len));
                 snap
             };
-            drop(parent_files);
-            (fd_snapshot, cloexec_snapshot)
-        };
-
-        let cap_clone = if flags & CLONE_THREAD != 0 {
-            // Thread: share parent's cap_table (via Arc)
-            parent.share_capability_table()
-        } else {
-            // Non-thread cases must inherit and filter CLOFORK entries
-            // Fallible clone + Arc wrapping, sealed in Process.
-            match parent.try_clone_capability_table_for_fork(None) {
-                Ok(cloned) => cloned,
-                Err(_) => {
+            let (cap_res, thread_cap_refs) = if is_thread {
+                // For `CLONE_THREAD` without `CLONE_FILES`, acquire every
+                // copied FD's shared capability refcount while STILL holding
+                // `parent_files` (`FilesTable -> CapTable` lock order) so a
+                // concurrent sibling `close()` cannot revoke a snapshotted
+                // capability before the child publishes its FD table.
+                let shared = parent.share_capability_table();
+                let mut refs = ThreadCloneCapRefs {
+                    table: Some(shared.clone_table()),
+                    caps: Vec::new(),
+                };
+                if refs.caps.try_reserve_exact(fd_snapshot.len()).is_err() {
+                    drop(parent_files);
                     drop(parent);
+                    drop(refs);
                     drop(fd_snapshot);
                     drop(cloexec_snapshot);
                     return Err(SyscallError::ENOMEM);
                 }
-            }
+                let mut bump_err: Option<SyscallError> = None;
+                for (_, desc, _) in &fd_snapshot {
+                    if let Some(cid) = desc.cap_id() {
+                        match parent.capability_increment_refcount(cid) {
+                            Ok(()) => refs.caps.push(cid),
+                            Err(cap::CapError::OutOfMemory) => {
+                                bump_err = Some(SyscallError::EMFILE);
+                                break;
+                            }
+                            Err(_) => {
+                                bump_err = Some(SyscallError::EBADF);
+                                break;
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = bump_err {
+                    drop(parent_files);
+                    drop(parent);
+                    drop(refs);
+                    drop(fd_snapshot);
+                    drop(cloexec_snapshot);
+                    return Err(err);
+                }
+                (Ok(shared), refs)
+            } else {
+                (
+                    parent.clone_capability_table_for_non_thread_clone(
+                        &fd_snapshot,
+                        false,
+                        &parent_files,
+                    ),
+                    ThreadCloneCapRefs::empty(),
+                )
+            };
+            drop(parent_files);
+            let cap_clone = match cap_res {
+                Ok(cloned) => cloned,
+                Err(_) => {
+                    drop(parent);
+                    drop(thread_cap_refs);
+                    drop(fd_snapshot);
+                    drop(cloexec_snapshot);
+                    return Err(SyscallError::ENOMEM);
+                }
+            };
+            (fd_snapshot, cloexec_snapshot, cap_clone, thread_cap_refs)
         };
 
         // Do NOT Arc::clone(parent.mm) here for later
@@ -1991,6 +2118,7 @@ fn sys_clone_with_extra(
             fd_snapshot,                          // fd_table snapshot
             cloexec_snapshot,                     // cloexec_fds snapshot
             cap_clone,                            // cap_table clone
+            thread_cap_refs,                      // CLONE_THREAD && !CLONE_FILES cap ref guard
             Arc::clone(&parent.files),            // fd table handle
             environ_snapshot,                     // /proc/<pid>/environ snapshot
             cmdline_snapshot,                     // /proc/<pid>/cmdline snapshot
@@ -2041,8 +2169,10 @@ fn sys_clone_with_extra(
                 // to keep behavior consistent with the sys_fork() path.
                 use crate::fork::ForkError;
                 return Err(match e {
+                    ForkError::ParentKilled => SyscallError::EINTR,
                     ForkError::CgroupPidsLimitExceeded
                     | ForkError::CgroupFilesLimitExceeded
+                    | ForkError::CgroupKilled
                     | ForkError::MmapTransientState
                     | ForkError::CredentialBusy
                     | ForkError::SchedulerAdmissionFailed => SyscallError::EAGAIN,
@@ -2064,15 +2194,29 @@ fn sys_clone_with_extra(
     // allocation happens only inside the admitted PCB constructor.
     let child_name = parent_name;
 
-    // Handle CLONE_NEWUSER first so any accompanying CLONE_NEWNS records the
-    // newly created user namespace as its owner (matching Linux clone semantics).
-    let new_user_ns = if flags & CLONE_NEWUSER != 0 {
-        let (owner_euid, owner_egid) = {
-            let auth = parent_credentials_arc.begin_authorization();
-            let c = auth.read();
-            c.namespace_owner(&parent_user_ns_for_children)
-                .ok_or(SyscallError::EPERM)?
-        };
+    // Snapshot the caller's effective host UID ONCE before creating any
+    // namespaces so a multi-flag `clone` charges every namespace kind against
+    // the exact same creator UID.
+    let (clone_creator_host_uid, clone_owner_parent_ids) = {
+        let auth = parent_credentials_arc.begin_authorization();
+        let c = auth.read();
+        if flags & CLONE_NEWUSER != 0 {
+            let owner = c
+                .namespace_owner(&parent_user_ns_for_children)
+                .ok_or(SyscallError::EPERM)?;
+            let host_uid = parent_user_ns_for_children
+                .map_uid_from_ns(owner.0)
+                .ok_or(SyscallError::EPERM)?;
+            (host_uid, Some(owner))
+        } else {
+            let host_uid = c
+                .host_effective_ids(&parent_user_ns_for_children)
+                .0
+                .unwrap_or(u32::MAX);
+            (host_uid, None)
+        }
+    };
+    let new_user_ns = if let Some((owner_euid, owner_egid)) = clone_owner_parent_ids {
         match crate::user_namespace::clone_user_namespace_with_owner(
             parent_user_ns_for_children.clone(),
             Some((owner_euid, owner_egid)),
@@ -2092,7 +2236,7 @@ fn sys_clone_with_extra(
                 Some(ns)
             }
             Err(crate::user_namespace::UserNsError::MaxDepthExceeded) => {
-                klog!(
+                klog_ratelimited!(
                     Error,
                     "[sys_clone] Failed to create user namespace: max depth exceeded"
                 );
@@ -2102,7 +2246,7 @@ fn sys_clone_with_extra(
                 crate::user_namespace::UserNsError::MaxNamespaces
                 | crate::user_namespace::UserNsError::NamespaceIdOverflow,
             ) => {
-                klog!(
+                klog_ratelimited!(
                     Error,
                     "[sys_clone] Failed to create user namespace: max namespaces exceeded"
                 );
@@ -2128,9 +2272,10 @@ fn sys_clone_with_extra(
                 .as_ref()
                 .unwrap_or(&parent_user_ns_for_children)
                 .clone();
-            match crate::mount_namespace::clone_namespace_with_owner(
+            match crate::mount_namespace::clone_namespace_with_owner_and_creator(
                 parent_mount_ns.clone(),
                 owner_user_ns,
+                clone_creator_host_uid,
             ) {
                 Ok(ns) => {
                     // Eagerly materialize mount namespace tables.
@@ -2196,9 +2341,15 @@ fn sys_clone_with_extra(
             (None, None, None, None)
         };
 
+    let effective_owner_user_ns = new_user_ns.as_ref().unwrap_or(&parent_user_ns_for_children);
+
     // Handle CLONE_NEWIPC - create new IPC namespace
     let new_ipc_ns = if flags & CLONE_NEWIPC != 0 {
-        match crate::ipc_namespace::clone_ipc_namespace(parent_ipc_ns_for_children.clone()) {
+        match crate::ipc_namespace::clone_ipc_namespace_in_user_ns(
+            parent_ipc_ns_for_children.clone(),
+            effective_owner_user_ns,
+            clone_creator_host_uid,
+        ) {
             Ok(ns) => {
                 // Audit emission moved to post-commit (after scheduler_permit.commit()).
                 // Namespace creation succeeds here, but the audit SUCCESS record must reflect
@@ -2241,7 +2392,11 @@ fn sys_clone_with_extra(
 
     // Handle CLONE_NEWUTS - create new UTS namespace
     let new_uts_ns = if flags & CLONE_NEWUTS != 0 {
-        match crate::uts_namespace::clone_uts_namespace(parent_uts_ns.clone()) {
+        match crate::uts_namespace::clone_uts_namespace_in_user_ns(
+            parent_uts_ns.clone(),
+            effective_owner_user_ns,
+            clone_creator_host_uid,
+        ) {
             Ok(ns) => Some(ns),
             Err(
                 crate::uts_namespace::UtsNsError::MaxDepthExceeded
@@ -2257,9 +2412,11 @@ fn sys_clone_with_extra(
     // Handle CLONE_NEWCGROUP - create new cgroup namespace rooted at target/caller's cgroup
     let new_cgroup_ns = if flags & CLONE_NEWCGROUP != 0 {
         let cgroup_ns_root = resolved_into_cgroup_id.unwrap_or(parent_cgroup_id);
-        match crate::cgroup_namespace::clone_cgroup_namespace(
+        match crate::cgroup_namespace::clone_cgroup_namespace_in_user_ns(
             parent_cgroup_ns.clone(),
             cgroup_ns_root,
+            effective_owner_user_ns,
+            clone_creator_host_uid,
         ) {
             Ok(ns) => Some(ns),
             Err(
@@ -2275,13 +2432,11 @@ fn sys_clone_with_extra(
 
     // Handle CLONE_NEWNET - create new network namespace
     let new_net_ns = if flags & CLONE_NEWNET != 0 {
-        let owner_user_ns = new_user_ns
-            .as_ref()
-            .unwrap_or(&parent_user_ns_for_children)
-            .clone();
-        match crate::net_namespace::clone_net_namespace_in_user_ns(
+        let owner_user_ns = effective_owner_user_ns.clone();
+        match crate::net_namespace::clone_net_namespace_in_user_ns_with_creator(
             parent_net_ns_for_children.clone(),
             owner_user_ns,
+            clone_creator_host_uid,
         ) {
             Ok(ns) => {
                 // Audit emission moved to post-commit (after scheduler_permit.commit()).
@@ -2336,23 +2491,26 @@ fn sys_clone_with_extra(
     let mut parent_cap_table_clone = Some(parent_cap_table_clone);
     let (child_pid, child_arc, new_pid_ns) = if flags & CLONE_NEWPID != 0 {
         // Create a new child PID namespace
-        let new_ns =
-            crate::pid_namespace::PidNamespace::new_child(Arc::clone(&parent_pid_ns_for_children))
-                .map_err(|e| {
-                    // Gate diagnostic println behind debug_assertions.
-                    kprintln!("[sys_clone] Failed to create PID namespace: {:?}", e);
-                    match e {
-                        crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
-                        | crate::pid_namespace::PidNamespaceError::MaxNamespaces
-                        | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
-                            SyscallError::ENOSPC
-                        }
-                        crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown => {
-                            SyscallError::EAGAIN
-                        }
-                        _ => SyscallError::ENOMEM,
-                    }
-                })?;
+        let new_ns = crate::pid_namespace::PidNamespace::new_child_in_user_ns(
+            Arc::clone(&parent_pid_ns_for_children),
+            effective_owner_user_ns,
+            clone_creator_host_uid,
+        )
+        .map_err(|e| {
+            // Gate diagnostic println behind debug_assertions.
+            kprintln!("[sys_clone] Failed to create PID namespace: {:?}", e);
+            match e {
+                crate::pid_namespace::PidNamespaceError::MaxDepthExceeded
+                | crate::pid_namespace::PidNamespaceError::MaxNamespaces
+                | crate::pid_namespace::PidNamespaceError::NamespaceIdOverflow => {
+                    SyscallError::ENOSPC
+                }
+                crate::pid_namespace::PidNamespaceError::NamespaceShuttingDown => {
+                    SyscallError::EAGAIN
+                }
+                _ => SyscallError::ENOMEM,
+            }
+        })?;
         // Gate diagnostic println behind debug_assertions.
         kprintln!(
             "[sys_clone] Created new PID namespace: id={}, level={}",
@@ -2455,11 +2613,8 @@ fn sys_clone_with_extra(
     if (is_shared_space && (parent_seccomp_installing || live_seccomp_installing))
         || ((flags & CLONE_THREAD) != 0 && (parent_seccomp_installing || live_seccomp_installing))
     {
-        // Never scheduled — drop Arc then cleanup (no child lock held).
+        // Never scheduled — drop Arc then cleanup (unlinks + wakes parent).
         drop(child_arc);
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
         cleanup_unscheduled_process(child_pid);
         kprintln!(
             "sys_clone: rejecting CLONE_VM/CLONE_THREAD during seccomp installation (pid={})",
@@ -2469,9 +2624,6 @@ fn sys_clone_with_extra(
     }
     if (flags & CLONE_THREAD) != 0 && live_group_exiting {
         drop(child_arc);
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
         cleanup_unscheduled_process(child_pid);
         return Err(SyscallError::EINTR);
     }
@@ -2915,7 +3067,13 @@ fn sys_clone_with_extra(
                 .load(core::sync::atomic::Ordering::Relaxed),
             core::sync::atomic::Ordering::Relaxed,
         );
-        child.session_keyring = parent.session_keyring;
+        child.session_keyring = if new_user_ns.is_some()
+            || !Arc::ptr_eq(&parent.user_ns, &parent_user_ns_for_children)
+        {
+            0
+        } else {
+            parent.session_keyring
+        };
         child.spec_ctrl_flags.store(
             parent
                 .spec_ctrl_flags
@@ -3030,28 +3188,12 @@ fn sys_clone_with_extra(
             child.install_capability_table(cap_inheritance);
         }
 
-        // U.S3-A3 FIX: pay the per-fd cap refcounts for the CLONE_THREAD case.
-        // A thread SHARES the parent's cap_table (Arc), while its fd_table is a
-        // DEEP COPY (snapshot loop above) — so every cap-bearing fd installed
-        // in the child adds one real reference to a SHARED CapEntry and must
-        // bump it (+1 each), exactly like dup. The non-thread CLONE_FILES case
-        // must NOT bump: try_clone_for_fork gave the child its OWN table with
-        // refcounts VERBATIM-copied (U.S3-A1), already equal to the child's
-        // 1:1 fd copy count. Failure (InvalidCapId) = a sibling revoked the
-        // cap between snapshot and install; the child fd is then a documented
-        // dead handle (its close decrement is a no-op) — accepted race class.
-        // Balanced at thread exit by free_process_resources' per-fd decrement
-        // (U.S3-B), and on clone-abort by cleanup_unscheduled_process → the
-        // same teardown path.
-        // A shared table installs no copies, so it adds no references.
-        if flags & CLONE_THREAD != 0 && !share_files {
-            let child_files = Arc::clone(&child.files);
-            for desc in child_files.lock().fd_table.values() {
-                if let Some(cid) = desc.cap_id() {
-                    child.capability_increment_refcount(cid);
-                }
-            }
-        }
+        // Ownership of any `CLONE_THREAD && !CLONE_FILES` capability refcounts
+        // pre-acquired under `parent.files.lock()` now transfers to `child`
+        // (both `child.files` and `child.cap_table` are installed; subsequent
+        // abort or exit cleans them up via `cleanup_unscheduled_process` /
+        // `free_process_resources`).
+        thread_clone_cap_refs.disarm();
 
         // Mount Namespace: Assign mount namespace to child
         if let Some(ref ns) = new_mount_ns {
@@ -3229,9 +3371,6 @@ fn sys_clone_with_extra(
         let live_cg = parent_arc.lock().cgroup_id;
         if let Some(target_cg) = resolved_into_cgroup_id {
             if target_cg != live_cg {
-                if let Some(parent) = get_process(parent_pid) {
-                    parent.lock().remove_child(child_pid);
-                }
                 cleanup_unscheduled_process(child_pid);
                 return Err(SyscallError::EINVAL);
             }
@@ -3241,9 +3380,6 @@ fn sys_clone_with_extra(
         resolved_into_cgroup_id.unwrap_or(parent_cgroup_id)
     };
     if !crate::cgroup::check_fork_allowed(live_parent_cgroup_id) {
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
         cleanup_unscheduled_process(child_pid);
         return Err(SyscallError::EAGAIN);
     }
@@ -3253,19 +3389,53 @@ fn sys_clone_with_extra(
     }
     let parent_cgroup_id = live_parent_cgroup_id;
 
-    let cg_attach_res = if resolved_into_cgroup_id.is_some() {
-        crate::cgroup::attach_task_strict(parent_cgroup_id, child_pid as u64)
-    } else {
-        crate::cgroup::attach_task_by_id(parent_cgroup_id, child_pid as u64)
-    };
-    if let Err(cg_err) = cg_attach_res {
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
-        cleanup_unscheduled_process(child_pid);
-        return Err(match cg_err {
-            crate::cgroup::CgroupError::NotFound => SyscallError::ENOENT,
-            _ => SyscallError::EAGAIN,
+    // Centralized post-publication rollback helper: never frees parent child-list
+    // backing under the parent PCB lock and ALWAYS wakes parent + tracer-group
+    // waiters so no concurrent `wait*` caller can sleep indefinitely.
+    let cleanup_clone_child_and_wake =
+        |detach_cgroup: bool,
+         leave_cpuset: bool,
+         rolled_back_tracer_group: Option<Arc<crate::process::ThreadGroup>>| {
+            if detach_cgroup {
+                if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
+                    let _ = cg.detach_task(child_pid as u64);
+                }
+            }
+            if leave_cpuset {
+                crate::process::notify_cpuset_task_left(parent_cpuset_id);
+            }
+            let retired_parent_children = get_process(parent_pid)
+                .and_then(|p| p.lock().remove_child_defer_reclaim(child_pid));
+            drop(retired_parent_children);
+            cleanup_unscheduled_process(child_pid);
+            crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+            if let Some(ref tracer_group) = rolled_back_tracer_group {
+                crate::process::wake_thread_group_for_restored_wait_event(tracer_group, child_pid);
+            }
+        };
+
+    // Attach child to target cgroup serialized against any concurrent
+    // `cgroup.kill` covering the target subtree (#440 kc-cgroup-ns-3).
+    // Once this succeeds, `child_pid` is in `target_node.processes` ahead of
+    // every overlapping/future kill snapshot so any subsequent `kill_subtree()`
+    // delivers `SIGKILL` to `child_pid` exactly once.
+    if let Err(attach_err) = crate::cgroup::attach_task_serialized_against_kill(
+        parent_cgroup_id,
+        child_pid as u64,
+        resolved_into_cgroup_id.is_some(),
+        || {
+            parent_arc
+                .lock()
+                .pending_kill
+                .load(core::sync::atomic::Ordering::Acquire)
+        },
+    ) {
+        cleanup_clone_child_and_wake(false, false, None);
+        return Err(match attach_err {
+            crate::cgroup::KillSafeAttachError::ParentKilled => SyscallError::EINTR,
+            crate::cgroup::KillSafeAttachError::CgroupNotFound => SyscallError::ENOENT,
+            crate::cgroup::KillSafeAttachError::PidsLimitExceeded
+            | crate::cgroup::KillSafeAttachError::KillActive => SyscallError::EAGAIN,
         });
     }
 
@@ -3278,13 +3448,7 @@ fn sys_clone_with_extra(
     ) {
         Ok(permit) => permit,
         Err(_) => {
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
+            cleanup_clone_child_and_wake(true, false, None);
             return Err(SyscallError::EAGAIN);
         }
     };
@@ -3295,83 +3459,10 @@ fn sys_clone_with_extra(
     // Cpuset: update task count after successful cgroup attach.
     crate::process::notify_cpuset_task_joined(parent_cpuset_id);
 
-    // FD charge moved AFTER all error paths (see line 4644+ below).
-    // This prevents double-uncharge when copy_to_user fails.
-
-    // 写入 parent_tid (F.1: use parent's view of child's PID)
-    if flags & CLONE_PARENT_SETTID != 0 {
-        if let Err(e) = store_user_tid(parent_tid, parent_view_pid) {
-            drop(scheduler_permit);
-            // Clean up child process on copy_to_user failure to prevent
-            // PID / kernel-stack / address-space leak.
-            // Child is now attached to cgroup + cpuset; roll back
-            // those subsystems before cleanup_unscheduled_process().
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            crate::process::notify_cpuset_task_left(parent_cpuset_id);
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
-            return Err(e);
-        }
-    }
-
-    // 写入 child_tid（在共享地址空间中，子进程会看到此值）
-    // use child's own namespace-local PID (not parent's view)
-    //
-    // With CLONE_NEWPID, parent sees child as e.g. PID 5, but child sees itself as PID 1.
-    // The child uses this value for futex operations, robust_list, etc., so it must match
-    // what gettid() returns to the child.
-    if flags & CLONE_CHILD_SETTID != 0 {
-        if let Err(e) = store_user_tid(child_tid, child_view_pid) {
-            drop(scheduler_permit);
-            // Clean up child process on copy_to_user failure.
-            // Child is now attached to cgroup + cpuset; roll back
-            // those subsystems before cleanup_unscheduled_process().
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            crate::process::notify_cpuset_task_left(parent_cpuset_id);
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
-            return Err(e);
-        }
-    }
-
-    // Charge FDs AFTER all error paths (moved from line 4577-4600).
-    //
-    // RATIONALE: The FD charge is the LAST resource acquisition that can fail.
-    // All prior error paths (LSM denial, cgroup attach failure, copy_to_user
-    // failure) must NOT see a charged fds_charged_count, otherwise
-    // cleanup_unscheduled_process double-uncharges:
-    //   1. cleanup calls free_process_resources (process.rs:5119-5121)
-    //   2. free_process_resources uncharges fds_charged_count
-    //   3. BUT the parent still holds the FD references (child fd_table was
-    //      deep-copied at line 4390-4400, parent never lost those FDs)
-    //   4. When parent exits, it uncharges the SAME FDs again → double-uncharge
-    //      → fds_current underflow → delete-gate bypass
-    //
-    // By charging HERE (after copy_to_user), we guarantee:
-    // 1. All error paths before this point uncharge 0 FDs (idempotent)
-    // 2. After this point, only ONE error path remains (FD charge failure itself)
-    // 3. The charge/uncharge lifecycle is symmetric
-    //
-    // INVARIANT (FD-CHARGE-LAST):
-    //   fds_charged_count is set ONLY after all error paths that call
-    //   cleanup_unscheduled_process(). This ensures error-path uncharge is
-    //   idempotent (uncharges 0 when nothing was charged).
-    //
-    // per-cgroup FD budget — batch-charge the child's copied fds. Only
-    // CLONE_FILES populates the child fd_table (deep copy); otherwise it is empty
-    // (count 0, a no-op). Charge to the child's now-attached cgroup.
-    // A shared table is already charged to its owner cgroup.
-    // CLONE_PIDFD: stage parent O_CLOEXEC FD slot + capability + PidFdInstance
-    // and copy the FD number to userspace BEFORE charging child FDs and committing
-    // scheduler runnability, so any failure rolls back cleanly without leaks.
+    // Stage ALL non-usercopy fallible resources (pidfd reservations, ptrace
+    // auto-attach, and cgroup FD budget charge via RAII guard) BEFORE any
+    // user-visible TID/pidfd copyout so no resource/kill abort ever leaves
+    // stale TIDs or uninstalled FD numbers in user memory.
     let pidfd_cap_authority = if extra.pidfd_ptr != 0 {
         Some(parent_arc.lock().capability_table_authority())
     } else {
@@ -3391,25 +3482,13 @@ fn sys_clone_with_extra(
                 prepare_cap_allocation_authorized(&p, pidfd_cap_authority.as_ref().unwrap(), auth)?
             };
             let pfd = crate::event_fd::create_pidfd(child_pid, child_gen, false)?;
-            let fd_num = fd_res.fd();
-            if copy_to_user(extra.pidfd_ptr as *mut u8, &fd_num.to_ne_bytes()).is_err() {
-                crate::event_fd::close_pidfd(pfd.id);
-                return Err(SyscallError::EFAULT);
-            }
             Ok((descriptor, fd_res, cap_res, pfd))
         })();
         match stage_res {
             Ok(staged) => Some(staged),
             Err(e) => {
                 drop(scheduler_permit);
-                if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                    let _ = cg.detach_task(child_pid as u64);
-                }
-                crate::process::notify_cpuset_task_left(parent_cpuset_id);
-                if let Some(parent) = get_process(parent_pid) {
-                    parent.lock().remove_child(child_pid);
-                }
-                cleanup_unscheduled_process(child_pid);
+                cleanup_clone_child_and_wake(true, true, None);
                 return Err(e);
             }
         }
@@ -3429,18 +3508,31 @@ fn sys_clone_with_extra(
                 crate::event_fd::close_pidfd(pfd.id);
             }
             drop(scheduler_permit);
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            crate::process::notify_cpuset_task_left(parent_cpuset_id);
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
+            cleanup_clone_child_and_wake(true, true, None);
             return Err(e);
         }
     };
 
+    // RAII guard for per-cgroup FD budget: charges before user-visible copyouts
+    // while keeping `fds_charged_count == 0` until the final infallible commit
+    // (preserving FD-CHARGE-LAST so `cleanup_unscheduled_process` never double-uncharges).
+    struct CloneFdChargeGuard {
+        cgroup_id: u64,
+        fd_count: u64,
+        committed: bool,
+    }
+    impl CloneFdChargeGuard {
+        fn commit(&mut self) {
+            self.committed = true;
+        }
+    }
+    impl Drop for CloneFdChargeGuard {
+        fn drop(&mut self) {
+            if !self.committed && self.fd_count > 0 {
+                crate::cgroup::uncharge_fds(self.cgroup_id, self.fd_count);
+            }
+        }
+    }
     let child_fd_count = if share_files {
         0
     } else {
@@ -3448,29 +3540,97 @@ fn sys_clone_with_extra(
         let count = child.files.lock().fd_table.len() as u64;
         count
     };
+    let mut fd_charge_guard = CloneFdChargeGuard {
+        cgroup_id: parent_cgroup_id,
+        fd_count: 0,
+        committed: false,
+    };
     if child_fd_count > 0 {
-        // NOTE: This is the ONLY remaining error path after copy_to_user.
-        // On failure, we must manually rollback cgroup/cpuset/pidfd/ptrace/cleanup.
         if crate::cgroup::try_charge_fds(parent_cgroup_id, child_fd_count).is_err() {
-            super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+            let rolled_back_tracer_group =
+                super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
             if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
                 crate::event_fd::close_pidfd(pfd.id);
             }
             drop(scheduler_permit);
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            crate::process::notify_cpuset_task_left(parent_cpuset_id);
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
+            cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
             return Err(SyscallError::EAGAIN);
         }
-        child_arc.lock().files.lock().fds_charged_count = child_fd_count;
+        fd_charge_guard.fd_count = child_fd_count;
     }
 
-    // All fallible operations have succeeded; publish staged CLONE_PIDFD into parent.
+    // Mid-clone fatal-signal check BEFORE any user-visible TID/pidfd copyout:
+    // if the parent received a fatal kill while constructing the child, roll
+    // back cleanly and return `EINTR`. Any `cgroup.kill` starting after our
+    // serialized cgroup attachment above already snapshots `child_pid` directly
+    // and delivers `SIGKILL` exactly once.
+    if parent_arc
+        .lock()
+        .pending_kill
+        .load(core::sync::atomic::Ordering::Acquire)
+    {
+        let rolled_back_tracer_group =
+            super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+        if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+            crate::event_fd::close_pidfd(pfd.id);
+        }
+        drop(fd_charge_guard);
+        drop(scheduler_permit);
+        cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
+        return Err(SyscallError::EINTR);
+    }
+
+    // 写入 parent_tid (F.1: use parent's view of child's PID)
+    if flags & CLONE_PARENT_SETTID != 0 {
+        if let Err(e) = store_user_tid(parent_tid, parent_view_pid) {
+            let rolled_back_tracer_group =
+                super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                crate::event_fd::close_pidfd(pfd.id);
+            }
+            drop(fd_charge_guard);
+            drop(scheduler_permit);
+            cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
+            return Err(e);
+        }
+    }
+
+    // 写入 child_tid（在共享地址空间中，子进程会看到此值）
+    if flags & CLONE_CHILD_SETTID != 0 {
+        if let Err(e) = store_user_tid(child_tid, child_view_pid) {
+            let rolled_back_tracer_group =
+                super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                crate::event_fd::close_pidfd(pfd.id);
+            }
+            drop(fd_charge_guard);
+            drop(scheduler_permit);
+            cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
+            return Err(e);
+        }
+    }
+
+    if let Some((_, ref fd_res, _, _)) = pidfd_staged {
+        let fd_num = fd_res.fd();
+        if copy_to_user(extra.pidfd_ptr as *mut u8, &fd_num.to_ne_bytes()).is_err() {
+            let rolled_back_tracer_group =
+                super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                crate::event_fd::close_pidfd(pfd.id);
+            }
+            drop(fd_charge_guard);
+            drop(scheduler_permit);
+            cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
+            return Err(SyscallError::EFAULT);
+        }
+    }
+
+    // All fallible operations have succeeded; commit FD charge and publish
+    // staged CLONE_PIDFD into parent.
+    fd_charge_guard.commit();
+    if child_fd_count > 0 {
+        child_arc.lock().files.lock().fds_charged_count = child_fd_count;
+    }
     if let Some((descriptor, fd_res, cap_res, pfd)) = pidfd_staged {
         let cap_id = cap_res.cap_id();
         let cap_entry = cap::CapEntry::with_flags(
@@ -3674,7 +3834,7 @@ fn sys_clone_with_extra(
 
     // Deliver parent-side `PTRACE_EVENT_{VFORK,CLONE,FORK}` stop after the child
     // is runnable and BEFORE the `CLONE_VFORK` wait loop (matching Linux).
-    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan.clone());
 
     // N4: For CLONE_VFORK, suspend the calling parent thread until the child
     // detaches via execve() or completes exit teardown (Linux TASK_KILLABLE).
@@ -5084,7 +5244,7 @@ where
         if opts.exited && has_ptrace_reports {
             let cached_match = {
                 let mut proc = parent.lock();
-                proc.ptrace_exit_reports.iter_mut().find_map(|rep| {
+                let found = proc.ptrace_exit_reports.iter_mut().find_map(|rep| {
                     if rep.claimed {
                         return None;
                     }
@@ -5105,7 +5265,15 @@ where
                     } else {
                         None
                     }
-                })
+                });
+                if found.is_some() {
+                    // Restore Ready and clear waiting_child strictly BEFORE
+                    // `publish(&outcome)` copies to user memory (which can fault
+                    // and reschedule under memory pressure or CoW/demand-ELF).
+                    proc.waiting_child = None;
+                    proc.enter_ready_at(crate::get_ticks());
+                }
+                found
             };
             if let Some(rep) = cached_match {
                 let event = if rep.term_sig != 0 {
@@ -5128,8 +5296,8 @@ where
                     },
                 };
                 if let Err(e) = publish(&outcome) {
-                    let mut proc = parent.lock();
                     if !nowait {
+                        let mut proc = parent.lock();
                         if let Some(slot) = proc.ptrace_exit_reports.iter_mut().find(|r| {
                             r.claimed
                                 && r.global_pid == rep.global_pid
@@ -5138,30 +5306,24 @@ where
                             slot.claimed = false;
                         }
                     }
-                    proc.enter_ready_at(crate::get_ticks());
-                    proc.waiting_child = None;
                     return Err(e);
                 }
                 let mut released = false;
-                {
+                if !nowait {
                     let mut proc = parent.lock();
-                    if !nowait {
-                        if let Some(pos) = proc.ptrace_exit_reports.iter().position(|r| {
-                            r.claimed
-                                && r.global_pid == rep.global_pid
-                                && r.tracee_generation == rep.tracee_generation
-                        }) {
-                            if proc.ptrace_attached_count > 0 {
-                                proc.ptrace_exit_reports.remove_retaining_capacity(pos);
-                            } else {
-                                proc.ptrace_exit_reports.remove(pos);
-                            }
-                            crate::process::dec_active_ptrace_count();
-                            released = true;
+                    if let Some(pos) = proc.ptrace_exit_reports.iter().position(|r| {
+                        r.claimed
+                            && r.global_pid == rep.global_pid
+                            && r.tracee_generation == rep.tracee_generation
+                    }) {
+                        if proc.ptrace_attached_count > 0 {
+                            proc.ptrace_exit_reports.remove_retaining_capacity(pos);
+                        } else {
+                            proc.ptrace_exit_reports.remove(pos);
                         }
+                        crate::process::dec_active_ptrace_count();
+                        released = true;
                     }
-                    proc.waiting_child = None;
-                    proc.enter_ready_at(crate::get_ticks());
                 }
                 if released {
                     crate::process::release_ptrace_exit_reservation(
@@ -5489,6 +5651,15 @@ where
             rusage,
         )) = reported_child
         {
+            // Restore Ready and clear waiting_child strictly BEFORE calling
+            // `publish(&outcome)` (which runs `copy_to_user` and may fault and
+            // reschedule under memory pressure or demand-paged buffers).
+            {
+                let mut proc = parent.lock();
+                proc.waiting_child = None;
+                proc.enter_ready_at(crate::get_ticks());
+            }
+
             let rusage = if matches!(
                 event,
                 WaitEventKind::Stopped(_)
@@ -5537,14 +5708,8 @@ where
                                 }
                             }
                         }
-                        let mut proc = parent.lock();
-                        proc.enter_ready_at(crate::get_ticks());
-                        proc.waiting_child = None;
                         return Err(e);
                     }
-                    let mut proc = parent.lock();
-                    proc.waiting_child = None;
-                    proc.enter_ready_at(crate::get_ticks());
                     return Ok(Some(outcome));
                 }
                 WaitEventKind::PtraceEvent {
@@ -5569,14 +5734,8 @@ where
                                 }
                             }
                         }
-                        let mut proc = parent.lock();
-                        proc.enter_ready_at(crate::get_ticks());
-                        proc.waiting_child = None;
                         return Err(e);
                     }
-                    let mut proc = parent.lock();
-                    proc.waiting_child = None;
-                    proc.enter_ready_at(crate::get_ticks());
                     return Ok(Some(outcome));
                 }
                 WaitEventKind::Continued => {
@@ -5596,14 +5755,8 @@ where
                                 }
                             }
                         }
-                        let mut proc = parent.lock();
-                        proc.enter_ready_at(crate::get_ticks());
-                        proc.waiting_child = None;
                         return Err(e);
                     }
-                    let mut proc = parent.lock();
-                    proc.waiting_child = None;
-                    proc.enter_ready_at(crate::get_ticks());
                     return Ok(Some(outcome));
                 }
                 WaitEventKind::Exited(_) | WaitEventKind::Signaled { .. } => {
@@ -5616,34 +5769,23 @@ where
                     // waiter claims the zombie. A loser rescans once the winner's reap
                     // has removed the child.
                     if !nowait && !crate::process::claim_wait_reap(child_pid) {
-                        {
-                            let mut proc = parent.lock();
-                            proc.enter_ready_at(crate::get_ticks());
-                            proc.waiting_child = None;
-                        }
                         crate::force_reschedule();
                         continue;
                     }
 
-                    // Report to the caller before committing the reap. A failure here
-                    // must restore Ready and leave the zombie reapable, matching Linux
-                    // EFAULT semantics for a bad status/siginfo pointer.
+                    // Report to the caller before committing the reap. Parent is
+                    // already Ready with `waiting_child == None`; a failure here
+                    // leaves the zombie reapable, matching Linux EFAULT semantics.
                     if let Err(e) = publish(&outcome) {
                         if !nowait {
                             crate::process::release_wait_reap(child_pid);
                         }
-                        let mut proc = parent.lock();
-                        proc.enter_ready_at(crate::get_ticks());
-                        proc.waiting_child = None;
                         return Err(e);
                     }
 
                     if nowait {
                         // WNOWAIT: leave the child linked and un-cleaned so a later
-                        // wait can reap it. Only the parent's own wait state is undone.
-                        let mut proc = parent.lock();
-                        proc.waiting_child = None;
-                        proc.enter_ready_at(crate::get_ticks());
+                        // wait can reap it.
                         return Ok(Some(outcome));
                     }
 
@@ -5655,8 +5797,6 @@ where
                             outcome.rusage.maxrss_kb,
                         );
                         proc.remove_child(child_pid);
-                        proc.waiting_child = None;
-                        proc.enter_ready_at(crate::get_ticks());
                     }
 
                     // 清理僵尸进程资源
@@ -8905,6 +9045,8 @@ mod waitid_oracle_tests {
 
     #[test]
     fn setpgid_posix_rules() {
+        // The OOM test must not see the dying process of this test.
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         // Self creating its own PGID succeeds when not a session leader.
         assert!(validate_setpgid_rules(10, 1, 10, 1, 1, false, 10, true).is_ok());
         // Session leader cannot change its own PGID -> EPERM.
@@ -9093,14 +9235,8 @@ mod waitid_oracle_tests {
         // Regression 1: Ctrl-C latched before TIOCSPGRP must be delivered to
         // the outgoing foreground job rather than dropped or misdirected to
         // the new foreground job.
-        let [pid_old, pid_new, pid_parent, pid_leader, pid_worker] = {
-            let mut table = crate::process::PROCESS_TABLE.write();
-            let base = table.len().max(2);
-            while table.len() < base + 5 {
-                table.try_push(None).expect("grow PROCESS_TABLE");
-            }
-            [base, base + 1, base + 2, base + 3, base + 4]
-        };
+        let [pid_old, pid_new, pid_parent, pid_leader, pid_worker] =
+            crate::process::reserve_test_pids();
         let make_pcb =
             |pid: usize, ppid: usize, tgid: usize, tg: Arc<crate::process::ThreadGroup>| {
                 let pcb = crate::process::Process::try_new_pcb(
@@ -9720,5 +9856,309 @@ mod waitid_oracle_tests {
         assert_eq!((ru.ru_utime_sec, ru.ru_utime_usec), (3, 0));
         assert_eq!((ru.ru_stime_sec, ru.ru_stime_usec), (0, 500_000));
         assert_eq!(ru.ru_maxrss, 8192);
+    }
+
+    #[test]
+    fn wait_reap_core_restores_ready_before_publish_for_all_events() {
+        mm::publish_heap_budgets();
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+
+        let (parent_pid, child_pid, parent, child) = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            let base = (4096..6144)
+                .step_by(2)
+                .find(|base| (*base..*base + 2).all(|p| table.get(p).is_none_or(Option::is_none)))
+                .expect("unused wait-publish fixture slots");
+            let parent = crate::process::Process::try_new_pcb(
+                base,
+                0,
+                crate::process::ProcessNameSnapshot::from_parts("wait-pub-p", ""),
+                120,
+            )
+            .expect("parent pcb");
+            let child = crate::process::Process::try_new_pcb(
+                base + 1,
+                base,
+                crate::process::ProcessNameSnapshot::from_parts("wait-pub-c", ""),
+                120,
+            )
+            .expect("child pcb");
+            {
+                let root_ns = crate::pid_namespace::ROOT_PID_NAMESPACE.clone();
+                let mut p = parent.lock();
+                p.pid_ns_chain.try_reserve(1).unwrap();
+                p.pid_ns_chain
+                    .push_reserved(crate::pid_namespace::PidNamespaceMembership {
+                        ns: root_ns.clone(),
+                        pid: base,
+                    })
+                    .unwrap();
+                p.children.try_reserve_exact(1).unwrap();
+                p.children.push_reserved(base + 1).unwrap();
+                p.enter_running_at(0);
+                drop(p);
+                let mut c = child.lock();
+                c.pid_ns_chain.try_reserve(1).unwrap();
+                c.pid_ns_chain
+                    .push_reserved(crate::pid_namespace::PidNamespaceMembership {
+                        ns: root_ns,
+                        pid: base + 1,
+                    })
+                    .unwrap();
+            }
+            if table.len() < base + 2 {
+                let missing = base + 2 - table.len();
+                table.try_reserve_exact(missing).unwrap();
+                while table.len() < base + 2 {
+                    table.push_reserved(None).unwrap();
+                }
+            }
+            table[base] = Some(parent.clone());
+            table[base + 1] = Some(child.clone());
+            (base, base + 1, parent, child)
+        };
+
+        struct Cleanup {
+            prev_pid: Option<ProcessId>,
+            parent_pid: ProcessId,
+            child_pid: ProcessId,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev_pid);
+                let mut table = crate::process::PROCESS_TABLE.lock();
+                if let Some(slot) = table.get_mut(self.parent_pid) {
+                    *slot = None;
+                }
+                if let Some(slot) = table.get_mut(self.child_pid) {
+                    *slot = None;
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            prev_pid: current_pid(),
+            parent_pid,
+            child_pid,
+        };
+        crate::process::set_current_pid(Some(parent_pid));
+
+        let assert_not_blocked_in_publish = |parent_arc: &ProcessArc| {
+            let p = parent_arc.lock();
+            assert_ne!(
+                p.state,
+                ProcessState::Blocked,
+                "parent must not be Blocked while publish() copies to userspace"
+            );
+            assert_eq!(
+                p.waiting_child, None,
+                "waiting_child must be cleared before publish() runs"
+            );
+        };
+
+        // 1. Exit event (WaitEventKind::Exited)
+        {
+            let mut c = child.lock();
+            c.state = ProcessState::Zombie;
+            c.exit_code = Some(42);
+            c.teardown_done
+                .store(true, core::sync::atomic::Ordering::Release);
+        }
+        let mut saw_exit = false;
+        let out = wait_reap_core_opts(
+            WaitTarget::Any,
+            WaitOptions {
+                exited: true,
+                stopped: false,
+                continued: false,
+                nohang: false,
+                nowait: true,
+                clone_filter: WaitCloneFilter::All,
+                no_thread: false,
+            },
+            |outcome| {
+                assert_not_blocked_in_publish(&parent);
+                assert_eq!(outcome.event, WaitEventKind::Exited(42));
+                saw_exit = true;
+                Ok(())
+            },
+            Some(parent.clone()),
+        )
+        .expect("exit wait")
+        .expect("exit outcome");
+        assert!(saw_exit);
+        assert_eq!(out.global_pid, child_pid);
+
+        // EFAULT from publish() must also leave parent Ready with waiting_child == None.
+        let err = wait_reap_core_opts(
+            WaitTarget::Any,
+            WaitOptions {
+                exited: true,
+                stopped: false,
+                continued: false,
+                nohang: false,
+                nowait: true,
+                clone_filter: WaitCloneFilter::All,
+                no_thread: false,
+            },
+            |_outcome| {
+                assert_not_blocked_in_publish(&parent);
+                Err(SyscallError::EFAULT)
+            },
+            Some(parent.clone()),
+        );
+        assert_eq!(err.err(), Some(SyscallError::EFAULT));
+        assert_not_blocked_in_publish(&parent);
+
+        // 2. Stopped event (WaitEventKind::Stopped)
+        {
+            let mut c = child.lock();
+            c.state = ProcessState::Stopped;
+            c.exit_code = None;
+            c.thread_group
+                .record_stop_event(crate::signal::Signal::SIGSTOP.as_u8());
+        }
+        let mut saw_stop = false;
+        let _ = wait_reap_core_opts(
+            WaitTarget::Any,
+            WaitOptions {
+                exited: false,
+                stopped: true,
+                continued: false,
+                nohang: false,
+                nowait: true,
+                clone_filter: WaitCloneFilter::All,
+                no_thread: false,
+            },
+            |outcome| {
+                assert_not_blocked_in_publish(&parent);
+                assert_eq!(
+                    outcome.event,
+                    WaitEventKind::Stopped(crate::signal::Signal::SIGSTOP.as_u8())
+                );
+                saw_stop = true;
+                Ok(())
+            },
+            Some(parent.clone()),
+        )
+        .expect("stop wait")
+        .expect("stop outcome");
+        assert!(saw_stop);
+
+        // 3. Continued event (WaitEventKind::Continued)
+        {
+            let mut c = child.lock();
+            c.state = ProcessState::Ready;
+            c.thread_group.record_continue_event();
+        }
+        let mut saw_cont = false;
+        let _ = wait_reap_core_opts(
+            WaitTarget::Any,
+            WaitOptions {
+                exited: false,
+                stopped: false,
+                continued: true,
+                nohang: false,
+                nowait: true,
+                clone_filter: WaitCloneFilter::All,
+                no_thread: false,
+            },
+            |outcome| {
+                assert_not_blocked_in_publish(&parent);
+                assert_eq!(outcome.event, WaitEventKind::Continued);
+                saw_cont = true;
+                Ok(())
+            },
+            Some(parent.clone()),
+        )
+        .expect("continue wait")
+        .expect("continue outcome");
+        assert!(saw_cont);
+
+        // 4. PtraceEvent (WaitEventKind::PtraceEvent)
+        let parent_gen = parent.lock().generation;
+        {
+            let mut c = child.lock();
+            c.state = ProcessState::Stopped;
+            c.tracer_pid = Some(parent_pid);
+            c.tracer_generation = parent_gen;
+            c.ptrace_stopped = true;
+            c.ptrace_stop_pending = true;
+            c.ptrace_stop_sig = crate::signal::Signal::SIGTRAP.as_u8();
+            c.ptrace_stop_event_code = 1;
+        }
+        let mut saw_ptrace_ev = false;
+        let _ = wait_reap_core_opts(
+            WaitTarget::Any,
+            WaitOptions {
+                exited: false,
+                stopped: true,
+                continued: false,
+                nohang: false,
+                nowait: true,
+                clone_filter: WaitCloneFilter::All,
+                no_thread: false,
+            },
+            |outcome| {
+                assert_not_blocked_in_publish(&parent);
+                assert_eq!(
+                    outcome.event,
+                    WaitEventKind::PtraceEvent {
+                        sig: crate::signal::Signal::SIGTRAP.as_u8(),
+                        event: 1,
+                    }
+                );
+                saw_ptrace_ev = true;
+                Ok(())
+            },
+            Some(parent.clone()),
+        )
+        .expect("ptrace event wait")
+        .expect("ptrace event outcome");
+        assert!(saw_ptrace_ev);
+
+        // 5. Cached ptrace exit report
+        {
+            let mut p = parent.lock();
+            p.ptrace_exit_reports.try_reserve(1).unwrap();
+            p.ptrace_exit_reports
+                .try_push(crate::process::PtraceExitReport {
+                    global_pid: child_pid,
+                    tracee_generation: child.lock().generation,
+                    view_pid: child_pid,
+                    pgid: parent_pid,
+                    exit_code: 7,
+                    term_sig: 0,
+                    core_dumped: false,
+                    host_uid: Some(0),
+                    user_ticks: 1,
+                    sys_ticks: 0,
+                    maxrss_kb: 0,
+                    claimed: false,
+                })
+                .unwrap();
+        }
+        let mut saw_cached = false;
+        let _ = wait_reap_core_opts(
+            WaitTarget::Any,
+            WaitOptions {
+                exited: true,
+                stopped: false,
+                continued: false,
+                nohang: false,
+                nowait: true,
+                clone_filter: WaitCloneFilter::All,
+                no_thread: false,
+            },
+            |outcome| {
+                assert_not_blocked_in_publish(&parent);
+                assert_eq!(outcome.event, WaitEventKind::Exited(7));
+                saw_cached = true;
+                Ok(())
+            },
+            Some(parent.clone()),
+        )
+        .expect("cached ptrace exit wait")
+        .expect("cached ptrace exit outcome");
+        assert!(saw_cached);
     }
 }

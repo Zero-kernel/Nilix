@@ -149,6 +149,7 @@ static PACKET_SOCK_TABLE: RwLock<AdmittedMap<u64, Arc<PacketSocketState>>> =
 pub fn map_packet_sock_err(err: net::packet_sock::PacketSockError) -> SyscallError {
     match err {
         net::packet_sock::PacketSockError::NotFound => SyscallError::EBADF,
+        net::packet_sock::PacketSockError::NoDevice => SyscallError::ENODEV,
         net::packet_sock::PacketSockError::InvalidArg => SyscallError::EINVAL,
         net::packet_sock::PacketSockError::WouldBlock => SyscallError::EAGAIN,
         net::packet_sock::PacketSockError::TableFull

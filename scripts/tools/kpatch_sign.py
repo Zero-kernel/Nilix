@@ -289,6 +289,9 @@ def build_patch_image(
             raise ValueError("--advance-epoch requires --format zlp3")
         if any(build_id):
             raise ValueError("--build-id requires --format zlp3")
+    elif fmt == "zlp3":
+        if not any(build_id):
+            raise ValueError("ZLP3 requires a non-zero 32-byte --build-id")
 
     flags = 0
     patch_data = bytearray()
@@ -460,14 +463,16 @@ def verify_patch_image(
             "inline handler requires non-empty handler bytes after any dependency table"
         )
 
+    if is_v3 and not any(build_id):
+        raise ValueError("ZLP3 image has all-zero kernel_build_id")
+
     if expected_build_id is not None:
         if len(expected_build_id) != 32:
             raise ValueError("expected_build_id must be 32 bytes (64 hex chars)")
-        if any(expected_build_id):
-            if not is_v3 or build_id != expected_build_id:
-                raise ValueError("kernel_build_id mismatch")
-        elif is_v3 and any(build_id):
-            raise ValueError("kernel_build_id mismatch: image is bound to a non-zero build ID")
+        if not any(expected_build_id):
+            raise ValueError("expected_build_id must be non-zero")
+        if not is_v3 or build_id != expected_build_id:
+            raise ValueError("kernel_build_id mismatch")
     if epoch < min_epoch:
         raise ValueError(f"patch epoch {epoch} < min_epoch {min_epoch}")
 
@@ -611,7 +616,14 @@ def cmd_pack_sign(args: argparse.Namespace) -> int:
     else:
         handler_val = int(args.handler_offset if rel_handler else args.handler_addr, 0)
 
-    build_id = parse_build_id_hex(args.build_id) if args.build_id is not None else b"\x00" * 32
+    if args.format == "zlp3":
+        if args.build_id is None:
+            raise ValueError("--build-id is required for ZLP3 images and must be non-zero")
+        build_id = parse_build_id_hex(args.build_id)
+        if not any(build_id):
+            raise ValueError("--build-id must be non-zero for ZLP3 images")
+    else:
+        build_id = parse_build_id_hex(args.build_id) if args.build_id is not None else b"\x00" * 32
     deps = [bytes.fromhex(d) for d in (args.dep or [])]
 
     img = build_patch_image(
@@ -773,8 +785,8 @@ def run_self_test() -> int:
         except ValueError:
             pass
 
-        # Explicit all-zero build_id must reject a ZLP3 image bound to a non-zero build_id,
-        # and malformed build_id lengths must fail closed.
+        # Explicit all-zero build_id and malformed build_id lengths must fail closed,
+        # and signing or verifying a ZLP3 image with an all-zero build_id must fail.
         try:
             verify_patch_image(img, pems, expected_build_id=b"\x00" * 32, min_epoch=7)
             raise AssertionError("all-zero expected_build_id skipped comparison")
@@ -785,20 +797,74 @@ def run_self_test() -> int:
             raise AssertionError("short expected_build_id unexpectedly accepted")
         except ValueError:
             pass
-        zero_bid_img = build_patch_image(
-            fmt="zlp3",
-            target_val=0x120,
-            rel_target=True,
-            handler_val=0,
-            rel_handler=False,
-            handler_bytes=b"\x90\xc3",
-            deps=[],
-            build_id=b"\x00" * 32,
-            epoch=0,
-            advance_epoch=False,
-            priv_pem_path=priv2,
+        try:
+            build_patch_image(
+                fmt="zlp3",
+                target_val=0x120,
+                rel_target=True,
+                handler_val=0,
+                rel_handler=False,
+                handler_bytes=b"\x90\xc3",
+                deps=[],
+                build_id=b"\x00" * 32,
+                epoch=0,
+                advance_epoch=False,
+                priv_pem_path=priv2,
+            )
+            raise AssertionError("zlp3 unexpectedly signed an all-zero build_id")
+        except ValueError:
+            pass
+        # Manually craft a validly signed ZLP3 image with an all-zero build_id and
+        # confirm verify_patch_image rejects it even when expected_build_id is omitted.
+        raw_zero_payload = b"\x90\xc3"
+        raw_zero_hdr = (
+            struct.pack(
+                "<4sHHIIQQII",
+                PATCH_MAGIC_V3,
+                PATCH_VERSION,
+                PATCH_HEADER_LEN_V3,
+                PATCH_FLAG_REL_TARGET,
+                0,
+                0x120,
+                0,
+                len(raw_zero_payload),
+                0,
+            )
+            + hashlib.sha256(raw_zero_payload).digest()
+            + (b"\x00" * 32)
+            + struct.pack("<QQ", 0, 0)
         )
-        verify_patch_image(zero_bid_img, pems, expected_build_id=b"\x00" * 32, min_epoch=0)
+        raw_zero_img = raw_zero_hdr + sign_digest_low_s(priv2, raw_zero_hdr + raw_zero_payload) + raw_zero_payload
+        try:
+            verify_patch_image(raw_zero_img, pems)
+            raise AssertionError("verify_patch_image accepted a ZLP3 image with all-zero build_id")
+        except ValueError:
+            pass
+
+        # CLI pack-sign must refuse omitting --build-id or passing all-zero --build-id for ZLP3.
+        handler_file_bid = root / "handler_bid.bin"
+        handler_file_bid.write_bytes(b"\x90\xc3")
+        for bad_bid in (None, "00" * 32):
+            try:
+                cmd_pack_sign(
+                    argparse.Namespace(
+                        priv=str(priv1),
+                        out=str(root / "no_bid.zlp"),
+                        format="zlp3",
+                        target_addr=None,
+                        target_offset="0x120",
+                        handler_addr=None,
+                        handler_offset=None,
+                        handler_bin=str(handler_file_bid),
+                        build_id=bad_bid,
+                        epoch=0,
+                        advance_epoch=False,
+                        dep=None,
+                    )
+                )
+                raise AssertionError(f"pack-sign unexpectedly accepted build_id={bad_bid!r}")
+            except ValueError:
+                pass
 
         # ZLP2 must reject non-zero epoch and non-zero build_id before signing.
         try:

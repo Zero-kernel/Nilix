@@ -220,10 +220,18 @@ impl VsockConnection {
     }
 
     /// Update peer credit accounting from an incoming header without changing
-    /// connection state (used for directional `VIRTIO_VSOCK_OP_SHUTDOWN`).
+    /// connection state (used for directional `VIRTIO_VSOCK_OP_SHUTDOWN` and
+    /// credit/data updates). Ignores stale out-of-order headers whose `fwd_cnt`
+    /// precedes `self.peer_fwd_cnt` so an older `buf_alloc` can never pair with
+    /// a newer `fwd_cnt` and inflate peer send credit.
     pub fn update_peer_credit(&mut self, hdr: &VirtioVsockHdr) {
-        self.peer_buf_alloc = hdr.buf_alloc;
-        self.peer_fwd_cnt = hdr.fwd_cnt;
+        if hdr.fwd_cnt.wrapping_sub(self.peer_fwd_cnt) <= (u32::MAX / 2) {
+            self.peer_fwd_cnt = hdr.fwd_cnt;
+            // Clamp peer window to `u32::MAX / 2` so legitimate in-flight
+            // credit replenishments never reach or exceed the half-range
+            // wraparound threshold.
+            self.peer_buf_alloc = hdr.buf_alloc.min(u32::MAX / 2);
+        }
     }
 
     /// Process an incoming packet from the peer with fallible RX queue reservation.
@@ -257,7 +265,7 @@ impl VsockConnection {
                 if self.state != VsockConnState::Connecting {
                     return Err(VsockRxError::InvalidState);
                 }
-                self.peer_buf_alloc = hdr.buf_alloc;
+                self.peer_buf_alloc = hdr.buf_alloc.min(u32::MAX / 2);
                 self.peer_fwd_cnt = hdr.fwd_cnt;
                 self.state = VsockConnState::Connected;
                 Ok(())
@@ -278,18 +286,15 @@ impl VsockConnection {
                     }
                 }
                 self.rx_queue.extend(payload.iter().copied());
-                self.peer_buf_alloc = hdr.buf_alloc;
-                self.peer_fwd_cnt = hdr.fwd_cnt;
+                self.update_peer_credit(hdr);
                 Ok(())
             }
             VIRTIO_VSOCK_OP_CREDIT_UPDATE | VIRTIO_VSOCK_OP_CREDIT_REQUEST => {
-                self.peer_buf_alloc = hdr.buf_alloc;
-                self.peer_fwd_cnt = hdr.fwd_cnt;
+                self.update_peer_credit(hdr);
                 Ok(())
             }
             VIRTIO_VSOCK_OP_RST | VIRTIO_VSOCK_OP_SHUTDOWN => {
-                self.peer_buf_alloc = hdr.buf_alloc;
-                self.peer_fwd_cnt = hdr.fwd_cnt;
+                self.update_peer_credit(hdr);
                 self.state = VsockConnState::Closed;
                 Ok(())
             }
@@ -433,6 +438,20 @@ pub trait VsockHostTransport: Send + Sync {
         self.send_packet(hdr, payload).map(|_| true)
     }
 
+    /// Same as [`try_send_packet`], returning the transport's current RX batch
+    /// epoch sampled atomically under the hardware lock on acceptance (`Ok(Some(epoch))`),
+    /// `Ok(None)` when transiently full, or `Err(())` on a permanent error.
+    fn try_send_packet_with_rx_epoch(
+        &self,
+        hdr: &VirtioVsockHdr,
+        payload: &[u8],
+    ) -> Result<Option<u64>, ()> {
+        match self.try_send_packet(hdr, payload)? {
+            true => Ok(Some(0)),
+            false => Ok(None),
+        }
+    }
+
     /// Optionally drain pending completed RX packets in safe process context.
     fn poll_rx(&self) {}
 }
@@ -442,6 +461,13 @@ static VSOCK_HOST_TRANSPORT: Mutex<Option<Arc<dyn VsockHostTransport>>> = Mutex:
 /// Register a live VirtIO-vsock host transport.
 pub fn register_host_transport(transport: Arc<dyn VsockHostTransport>) {
     *VSOCK_HOST_TRANSPORT.lock() = Some(transport);
+}
+
+/// Swap the registered host transport, returning the previous one.
+pub fn swap_host_transport(
+    transport: Option<Arc<dyn VsockHostTransport>>,
+) -> Option<Arc<dyn VsockHostTransport>> {
+    core::mem::replace(&mut *VSOCK_HOST_TRANSPORT.lock(), transport)
 }
 
 /// Return whether a live VirtIO-vsock host transport is active.
@@ -595,6 +621,32 @@ mod tests {
             Err(VsockRxError::InvalidState)
         );
         assert_eq!(client.peer_buf_alloc, 64);
+
+        // Stale out-of-order credit updates whose fwd_cnt precedes peer_fwd_cnt
+        // must not overwrite peer_buf_alloc with an older advertisement.
+        let newer_credit = VirtioVsockHdr {
+            op: VIRTIO_VSOCK_OP_CREDIT_UPDATE,
+            len: 0,
+            buf_alloc: 32,
+            fwd_cnt: 100,
+            ..resp
+        };
+        client.on_rx_packet(&newer_credit, &[]).unwrap();
+        assert_eq!(client.peer_fwd_cnt, 100);
+        assert_eq!(client.peer_buf_alloc, 32);
+        let stale_credit = VirtioVsockHdr {
+            op: VIRTIO_VSOCK_OP_CREDIT_UPDATE,
+            len: 0,
+            buf_alloc: 4096,
+            fwd_cnt: 50,
+            ..resp
+        };
+        client.on_rx_packet(&stale_credit, &[]).unwrap();
+        assert_eq!(client.peer_fwd_cnt, 100);
+        assert_eq!(
+            client.peer_buf_alloc, 32,
+            "stale credit update must not overwrite peer_buf_alloc"
+        );
 
         // Close via RST; subsequent OP_RESPONSE must NOT resurrect the socket.
         let rst = VirtioVsockHdr {

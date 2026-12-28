@@ -258,12 +258,14 @@ pub const DEFERRED_BIT_BALANCE_DUE: u32 = 1 << 10;
 pub const DEFERRED_BIT_SOFTIRQ: u32 = 1 << 11;
 pub(crate) const DEFERRED_BIT_IPC_RETIREMENT: u32 = 1 << 12;
 const DEFERRED_BIT_ORPHAN_DISPATCH: u32 = 1 << 13;
+const DEFERRED_BIT_LOOP_AUTOCLEAR: u32 = 1 << 14;
 pub(crate) const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
 const DEFERRED_WORK_CLEAR_MASK: u32 = !DEFERRED_BIT_NOT_READY;
 
 // A first workqueue submission can start or wait for an executor. Dispatch
 // only from a full process-context boundary, never from IRQ/soft progress.
 static ORPHAN_DISPATCH: Once<fn()> = Once::new();
+static LOOP_AUTOCLEAR_DISPATCH: Once<fn()> = Once::new();
 
 pub fn register_orphan_dispatch(dispatch: fn()) {
     ORPHAN_DISPATCH.call_once(|| dispatch);
@@ -271,6 +273,18 @@ pub fn register_orphan_dispatch(dispatch: fn()) {
 
 pub fn request_orphan_dispatch() {
     notify_deferred_work(DEFERRED_BIT_ORPHAN_DISPATCH);
+}
+
+/// Register the process-context deferred loop autoclear recovery callback.
+/// Runs strictly from full process-context boundaries (never IRQ/softirq/soft-progress)
+/// so workqueue re-enqueue and backing-filesystem teardown obey kernel context rules.
+pub fn register_loop_autoclear_dispatch(dispatch: fn()) {
+    LOOP_AUTOCLEAR_DISPATCH.call_once(|| dispatch);
+}
+
+/// Request process-context deferred loop autoclear recovery (lock-free, IRQ-safe).
+pub fn request_loop_autoclear_dispatch() {
+    notify_deferred_work(DEFERRED_BIT_LOOP_AUTOCLEAR);
 }
 
 /// Mark one or more coalesced deferred-work bits pending (`SeqCst`).
@@ -318,6 +332,20 @@ pub fn register_soft_progress_callback(
     cb: SoftProgressCallback,
 ) -> Result<(), CallbackRegistrationError> {
     x86_64::instructions::interrupts::without_interrupts(|| SOFT_PROGRESS_CBS.lock().register(cb))
+}
+
+/// Hosted test helper: register a soft-progress callback without executing
+/// privileged `cli`/`sti`, and allow restoring `PROCESS_DEFERRED_WORK_READY`.
+#[cfg(test)]
+pub(crate) fn register_soft_progress_callback_for_test(
+    cb: SoftProgressCallback,
+) -> Result<(), CallbackRegistrationError> {
+    SOFT_PROGRESS_CBS.lock().register(cb)
+}
+
+#[cfg(test)]
+pub(crate) fn set_process_deferred_work_ready_for_test(ready: bool) {
+    PROCESS_DEFERRED_WORK_READY.store(ready, Ordering::Release);
 }
 
 /// Request process-safe deferred work from IRQ context.
@@ -690,6 +718,11 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
             dispatch();
         }
     }
+    if claimed_bits & (DEFERRED_BIT_LOOP_AUTOCLEAR | DEFERRED_BIT_PERIODIC_TICK) != 0 {
+        if let Some(dispatch) = LOOP_AUTOCLEAR_DISPATCH.get() {
+            dispatch();
+        }
+    }
     let run_all = post_drain.is_some();
 
     if run_all {
@@ -876,6 +909,22 @@ pub fn cond_resched() -> bool {
         return false;
     }
     let cpu = current_cpu();
+    let interrupts_enabled = {
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::are_enabled()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            true
+        }
+    };
+    if interrupts_enabled && cpu.preemptible() && !cpu.in_irq() && !crate::softirq::in_softirq() {
+        trace::watchdog::cpu_heartbeat(
+            cpu_local::current_cpu_id(),
+            crate::time::monotonic_ns() / 1_000_000,
+        );
+    }
     let need = cpu.need_resched.load(Ordering::Relaxed);
     let lazy = !need && cpu.need_resched_lazy();
     let irq_pending = !need && !lazy && irq_resched_pending_slot().load(Ordering::Relaxed);
@@ -926,6 +975,33 @@ pub fn cond_resched_softirq() -> bool {
         let _ = crate::softirq::do_softirq_inline();
     }
     cond_resched()
+}
+
+/// Fail-closed voluntary reschedule for wait loops (e.g. Device Mapper table
+/// drain and live-reload admission) when no spinlocks are held. Returns `true`
+/// if process-context deferred work was drained and the scheduler was invoked,
+/// or `false` if yielding is unsafe in the current execution context.
+#[inline]
+pub fn try_yield_if_preemptible() -> bool {
+    if !process_deferred_work_ready() {
+        return false;
+    }
+    let interrupts_enabled = {
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::are_enabled()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            true
+        }
+    };
+    let cpu = current_cpu();
+    if !interrupts_enabled || !cpu.preemptible() || cpu.in_irq() || crate::softirq::in_softirq() {
+        return false;
+    }
+    drain_and_force_reschedule();
+    true
 }
 
 /// Total count of voluntary [`cond_resched`] preemption points taken.

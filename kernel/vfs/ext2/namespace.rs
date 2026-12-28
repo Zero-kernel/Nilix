@@ -2866,6 +2866,7 @@ impl Ext2Fs {
         *child_raw = next_child;
         if use_unlink_free {
             child.unlinked.store(true, Ordering::Release);
+            self.invalidate_exported_inode_handle(child.ino);
             child.size.store(0, Ordering::Release);
             plan.publish_counts(self)?;
             self.unregister_dirty_inode(child.cache_id);
@@ -2874,6 +2875,9 @@ impl Ext2Fs {
         } else {
             let became_orphan = next_child.links_count == 0;
             child.unlinked.store(became_orphan, Ordering::Release);
+            if became_orphan {
+                self.invalidate_exported_inode_handle(child.ino);
+            }
             self.superblock.write().last_orphan = plan.new_head();
             if let Some(orphan_reservation) = orphan_reservation {
                 orphans.push_head(orphan_reservation);
@@ -3125,6 +3129,9 @@ impl Ext2Fs {
         *dest_raw = next_dest;
         let became_orphan = next_dest.links_count == 0;
         dest_inode.unlinked.store(became_orphan, Ordering::Release);
+        if became_orphan {
+            self.invalidate_exported_inode_handle(dest_inode.ino);
+        }
         self.superblock.write().last_orphan = plan.new_head();
         if let Some(orphan_reservation) = orphan_reservation {
             orphans.push_head(orphan_reservation);
@@ -3808,6 +3815,7 @@ impl Ext2Fs {
         new_p_raw.ctime = now;
         *dest_raw = next_dest;
         dest_inode.unlinked.store(true, Ordering::Release);
+        self.invalidate_exported_inode_handle(dest_inode.ino);
         self.superblock.write().last_orphan = plan.new_head();
         orphans.push_head(orphan_reservation);
         self.unregister_dirty_inode(dest_inode.cache_id);
@@ -4323,6 +4331,7 @@ impl Ext2Fs {
                 orphans.remove(child.ino);
             }
             *raw = Ext2InodeRaw::default();
+            self.invalidate_exported_inode_handle(child.ino);
             child.size.store(0, Ordering::Release);
             self.inode_cache.entries.write().remove(&child.ino);
             if let Err(failure) = result {
@@ -4769,6 +4778,7 @@ impl Ext2Fs {
         *parent_raw = next_parent;
         *child_raw = next_child;
         child.unlinked.store(false, Ordering::Release);
+        self.invalidate_exported_inode_handle(child.ino);
         orphans.remove(child.ino);
         if let Some(retired) = retired_orphan_capacity.take() {
             orphans.restore_retired(retired);

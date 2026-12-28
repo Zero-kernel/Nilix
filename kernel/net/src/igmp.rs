@@ -333,6 +333,17 @@ pub fn joined_groups_for_ns(net_ns_id: u64, out: &mut [Ipv4Addr]) -> usize {
     count
 }
 
+/// Remove all IPv4 multicast memberships bound to `(net_ns_id, ifindex)` when
+/// that interface is deleted or leaves `net_ns_id`.
+pub fn purge_ifindex(net_ns_id: u64, ifindex: u32) {
+    if ifindex == 0 {
+        return;
+    }
+    let mut tbl = MULTICAST_TABLE.lock();
+    tbl.entries
+        .retain(|k, _| !(k.0 == net_ns_id && k.2 == ifindex));
+}
+
 /// Remove all multicast memberships owned by `net_ns_id` during namespace teardown.
 pub fn cleanup_namespace(net_ns_id: u64) {
     let mut tbl = MULTICAST_TABLE.lock();
