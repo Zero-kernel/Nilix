@@ -471,6 +471,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         cgroup: Option<Arc<crate::cgroup_namespace::CgroupNamespace>>,
         user: Option<Arc<crate::user_namespace::UserNamespace>>,
         user_children: Option<Arc<crate::user_namespace::UserNamespace>>,
+        session_keyring: i32,
         time_children: Option<Arc<crate::time_namespace::TimeNamespace>>,
         fs: Option<Arc<crate::fs_context::FsContextHandle>>,
     }
@@ -569,6 +570,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             cgroup: None,
             user: None,
             user_children: None,
+            session_keyring: 0,
             time_children: None,
             fs: None,
         };
@@ -620,6 +622,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 &mut proc.user_ns_for_children,
                 Arc::clone(new_ns),
             ));
+            displaced.session_keyring = core::mem::replace(&mut proc.session_keyring, 0);
             crate::process::bump_fs_ctx_mutation_seq();
         }
         if let Some(ref new_ns) = prepared_time_ns {
@@ -647,7 +650,18 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         guard.commit();
     }
     drop(binding_permit);
+    let displaced_user_ns_id = displaced.user.as_ref().map(|ns| ns.id().raw());
+    let displaced_session_keyring = displaced.session_keyring;
     drop(displaced);
+    if let Some(old_user_ns_id) = displaced_user_ns_id {
+        crate::syscall::cleanup_process_keyrings(
+            pid,
+            tgid,
+            true,
+            old_user_ns_id,
+            displaced_session_keyring,
+        );
+    }
 
     let emit_ns_audit = |ns_id: u64, ns_type: u64, parent_id: u64| {
         let _ = audit::emit(
@@ -974,6 +988,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
     }
 
     let mut old_ns_id = 0u64;
+    let mut displaced_session_keyring = 0i32;
 
     let displaced = if requires_unshared_fs {
         const TXN_MAX_RETRIES: usize = 64;
@@ -1047,6 +1062,8 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
                             .take()
                             .expect("prepared translated credentials");
                         old_ns_id = proc.user_ns.id().raw();
+                        displaced_session_keyring =
+                            core::mem::replace(&mut proc.session_keyring, 0);
                         let displaced_self =
                             core::mem::replace(&mut proc.user_ns, Arc::clone(target_ns));
                         let displaced_children = core::mem::replace(
@@ -1145,6 +1162,15 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
     };
     drop(binding_permit);
     drop(displaced);
+    if matches!(target, SetnsTarget::User(_)) {
+        crate::syscall::cleanup_process_keyrings(
+            pid,
+            tgid,
+            true,
+            old_ns_id,
+            displaced_session_keyring,
+        );
+    }
 
     // Audit: Emit namespace switch event.
     let _ = audit::emit(
