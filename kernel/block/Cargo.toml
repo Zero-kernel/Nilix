@@ -9,7 +9,7 @@ license = "Apache-2.0"
 probe = []
 
 [dependencies]
-spin = "0.9"
+spin = { version = "0.9", features = ["ticket_mutex"] }
 lazy_static = { version = "1.4", features = ["spin_no_std"] }
 drivers = { path = "../drivers" }
 mm = { path = "../mm" }

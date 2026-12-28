@@ -135,6 +135,8 @@ pub enum BlockError {
     MediaError,
     /// Permission denied (LSM policy).
     PermissionDenied,
+    /// Device is temporarily suspended (request not submitted to backing media).
+    Suspended,
 }
 
 impl BlockError {
@@ -152,6 +154,7 @@ impl BlockError {
             BlockError::ReadOnly => 9,
             BlockError::MediaError => 10,
             BlockError::PermissionDenied => 11,
+            BlockError::Suspended => 12,
         }
     }
 
@@ -169,6 +172,7 @@ impl BlockError {
             9 => Some(BlockError::ReadOnly),
             10 => Some(BlockError::MediaError),
             11 => Some(BlockError::PermissionDenied),
+            12 => Some(BlockError::Suspended),
             _ => None,
         }
     }
@@ -188,6 +192,7 @@ impl fmt::Display for BlockError {
             BlockError::ReadOnly => write!(f, "read-only device"),
             BlockError::MediaError => write!(f, "media error"),
             BlockError::PermissionDenied => write!(f, "permission denied"),
+            BlockError::Suspended => write!(f, "device suspended"),
         }
     }
 }
@@ -331,6 +336,10 @@ pub struct Bio {
     vecs: AdmittedVec<BioVec>,
     /// Completion callback (called when I/O finishes).
     completion: Option<BioComplete>,
+    /// Optional in-flight partition admission guard pinned until `Bio::complete()`
+    /// runs (or the BIO drops), ensuring asynchronous drivers cannot allow
+    /// partition retirement before I/O completes (zero heap allocation).
+    pub(crate) part_io_guard: Option<crate::partition::PartitionIoGuard>,
     /// Security context for LSM.
     pub sec_tag: Option<SecurityTag>,
     /// Device-private data (e.g., virtio descriptor index).
@@ -359,6 +368,7 @@ impl Bio {
             num_sectors: 0,
             vecs: AdmittedVec::new(HeapClass::Device),
             completion: None,
+            part_io_guard: None,
             sec_tag: None,
             private: 0,
             timestamp: 0, // Will be set by request queue
@@ -378,6 +388,7 @@ impl Bio {
             num_sectors,
             vecs: AdmittedVec::new(HeapClass::Device),
             completion: None,
+            part_io_guard: None,
             sec_tag: None,
             private: 0,
             timestamp: 0,
@@ -487,6 +498,7 @@ impl Bio {
     /// Transfer this completed request to its callback after driver locks drop.
     /// Unsubmitted BIO drop does not invoke completion.
     pub fn complete(mut self, result: BioResult) {
+        drop(self.part_io_guard.take());
         if let Some(cb) = self.completion.take() {
             cb(result, self);
         }
@@ -575,6 +587,7 @@ fn with_completion_ring_irq_saved<R>(f: impl FnOnce(&mut AsyncBioCompletionRing)
 }
 static ASYNC_BIO_PENDING: AtomicUsize = AtomicUsize::new(0);
 static BLOCK_SOFTIRQ_RAISER: AtomicUsize = AtomicUsize::new(0);
+static DM_WAIT_YIELD: AtomicUsize = AtomicUsize::new(0);
 static ASYNC_BIO_SUBMITTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static ASYNC_BIO_COMPLETED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static ASYNC_BIO_DEFERRED_ENQUEUED: AtomicU64 = AtomicU64::new(0);
@@ -606,6 +619,38 @@ pub fn async_bio_stats() -> BlockAsyncStats {
 /// completion is deferred via [`complete_bio_async`].
 pub fn register_block_softirq_raiser(raiser: fn()) {
     BLOCK_SOFTIRQ_RAISER.store(raiser as usize, Ordering::Release);
+}
+
+/// Register the scheduler-aware yield callback invoked by Device Mapper drain
+/// and live-reload admission loops so non-preemptible kernel CPUs never
+/// livelock when a yielding backing filesystem shares the same CPU.
+pub fn register_dm_wait_yield(yield_fn: fn()) {
+    DM_WAIT_YIELD.store(yield_fn as usize, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn swap_dm_wait_yield_for_test(raw_fn: usize) -> usize {
+    DM_WAIT_YIELD.swap(raw_fn, Ordering::AcqRel)
+}
+
+#[inline]
+pub(crate) fn dm_wait_yield() {
+    let raw = DM_WAIT_YIELD.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: Registered exclusively via `register_dm_wait_yield(fn())` (or restored by tests).
+        let yield_fn: fn() = unsafe { core::mem::transmute(raw) };
+        yield_fn();
+    } else {
+        #[cfg(test)]
+        {
+            extern crate std;
+            std::thread::yield_now();
+        }
+        #[cfg(not(test))]
+        {
+            core::hint::spin_loop();
+        }
+    }
 }
 
 #[inline]
@@ -664,7 +709,14 @@ pub fn complete_bio_async(bio: Bio, result: BioResult) {
                     Err(item) => Some(item),
                 }
             };
-            if let Some(item) = spilled {
+            if let Some(mut item) = spilled {
+                // Release any partition in-flight admission via the IRQ-safe,
+                // allocation-free helper BEFORE forgetting the BIO so total
+                // hard-IRQ ring saturation can never permanently pin partition
+                // retirement or strand deferred loop autoclear.
+                if let Some(guard) = item.0.part_io_guard.as_mut() {
+                    guard.release_without_drop();
+                }
                 // Both 256-slot rings are completely saturated in hard-IRQ context;
                 // never invoke the global heap allocator (`Drop for Bio`) with IF=0.
                 core::mem::forget(item);
@@ -1019,6 +1071,16 @@ pub trait BlockDevice: Send + Sync {
     fn as_partition_device(&self) -> Option<&crate::partition::PartitionBlockDevice> {
         None
     }
+
+    /// Acquire a binding-lifetime lease while a Device Mapper table references
+    /// this backing device. Default no-op; implemented by loop devices so direct
+    /// Rust DM publication cannot race whole-loop detachment or rebinding.
+    fn try_acquire_dm_backing_lease(&self) -> Result<(), BlockError> {
+        Ok(())
+    }
+
+    /// Release a binding-lifetime lease acquired via [`Self::try_acquire_dm_backing_lease`].
+    fn release_dm_backing_lease(&self) {}
 
     /// Parent whole-disk name if this device is a partition (e.g. `"vda"` for `"vda1"`).
     fn parent_name(&self) -> Option<&str> {
@@ -2409,7 +2471,7 @@ mod tests {
     use super::*;
     use core::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
-    static BIO_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(crate) static BIO_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
     fn block_mmio_preflight_rejects_page_above_architectural_width() {
