@@ -4391,15 +4391,31 @@ mod tests {
                 let (act1, inact1) = crate::reclaim::lru_anon_pages_in_range(HEAD, 512);
                 assert_eq!(act1 + inact1, 512);
 
-                // Tear down all 512 split leaves of B: surviving anon 2M alias A
-                // must keep head + interior anonymous residency and LRU intact.
+                // Tear down all 512 split leaves of B: every split leaf's `anon_4k`
+                // count must drain to 0 while surviving anon 2M alias A keeps head +
+                // interior anonymous residency, fork fallback, and LRU intact.
                 let mut phys_batch = alloc::vec::Vec::with_capacity(512);
                 let mut va_batch = alloc::vec::Vec::with_capacity(512);
                 for i in 0..512usize {
                     phys_batch.push(HEAD + (i as u64) * 4096);
                     va_batch.push(0x4200_0000 + i * 4096);
                 }
-                let _ = rmap_remove_pte_batch_4k(603, &phys_batch, &va_batch);
+                let expected_tracked = (1..512usize)
+                    .filter(|&i| RmapTable::shard_idx(HEAD + (i as u64) * 4096) != head_shard)
+                    .count();
+                assert_eq!(
+                    rmap_remove_pte_batch_4k(603, &phys_batch, &va_batch),
+                    expected_tracked,
+                    "tracked split leaves outside saturated head_shard must be removed"
+                );
+                for i in 0..512u64 {
+                    let s = crate::memory::anon_mapcount_slot_for_phys(HEAD + i * 4096).unwrap();
+                    assert_eq!(
+                        meta_anon_4k_count(s),
+                        0,
+                        "all 512 split-leaf 4K counts must drain to 0 before fork fallback"
+                    );
+                }
                 assert_eq!(meta_anon_2m_count(head_slot), 1);
                 assert!(rmap_frame_has_anon_mapping(HEAD));
                 assert!(rmap_frame_has_anon_mapping(INTERIOR));
@@ -4464,20 +4480,97 @@ mod tests {
                 for i in 0..512usize {
                     va_batch2.push(0x5200_0000 + i * 4096);
                 }
-                let _ = rmap_remove_pte_batch_4k(612, &phys_batch, &va_batch2);
+                assert_eq!(
+                    rmap_remove_pte_batch_4k(612, &phys_batch, &va_batch2),
+                    expected_tracked
+                );
+                for i in 0..512u64 {
+                    let s = crate::memory::anon_mapcount_slot_for_phys(HEAD + i * 4096).unwrap();
+                    assert_eq!(
+                        meta_anon_4k_count(s),
+                        0,
+                        "all 512 split-leaf 4K counts must drain to 0 in Scenario 2"
+                    );
+                }
                 assert_eq!(meta_anon_2m_count(head_slot), 1);
                 assert!(rmap_frame_has_anon_mapping(HEAD));
                 assert!(rmap_frame_has_anon_mapping(INTERIOR));
                 let (act2, inact2) = crate::reclaim::lru_anon_pages_in_range(HEAD, 512);
                 assert_eq!(act2 + inact2, 512);
 
-                // Authoritative physical release cleans up all 512 frames and LRU.
+                // Authoritative physical release cleans up Scenario 2 cleanly.
                 rmap_reconcile_frame_on_free(HEAD, 512);
                 for i in 0..512u64 {
                     let s = crate::memory::anon_mapcount_slot_for_phys(HEAD + i * 4096).unwrap();
                     assert_eq!(s.load(Ordering::Acquire), 0);
                 }
                 assert_eq!(crate::reclaim::lru_anon_pages_in_range(HEAD, 512), (0, 0));
+
+                // Scenario 3: anonymous-only uncached 2 MiB split with BOTH main shard
+                // and `overflow_cache` exhausted exercises the successful
+                // `inferred_split_old_2m == 1` branch: splitting transitions `anon_2m`
+                // 1 -> 0, sets all 512 `anon_4k` counts to 1, and tearing down the 512
+                // leaves drains all counts and `GLOBAL_LRU` to `(0, 0)` BEFORE any
+                // physical-release reconciliation!
+                assert!(!rmap_add(
+                    HEAD,
+                    621,
+                    0x6000_0000,
+                    RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M
+                ));
+                assert!(meta_has_untracked_anon(head_slot));
+                assert!(!meta_has_untracked_file_2m(head_slot));
+                assert_eq!(meta_anon_2m_count(head_slot), 1);
+                assert_eq!(rmap_lookup_flags(HEAD, 621, 0x6000_0000), None);
+                assert_eq!(crate::reclaim::lru_anon_pages_in_range(HEAD, 512), (0, 512));
+
+                let sub_flags3 = rmap_lookup_flags(HEAD, 621, 0x6000_0000)
+                    .unwrap_or(RMAP_FLAG_ANON)
+                    & !RMAP_FLAG_HUGE_2M;
+                rmap_split_huge_2m(HEAD, 621, 0x6000_0000, sub_flags3);
+                assert_eq!(
+                    meta_anon_2m_count(head_slot),
+                    0,
+                    "anonymous-only uncached 2M split must transition anon_2m 1 -> 0"
+                );
+                for i in 0..512u64 {
+                    let s = crate::memory::anon_mapcount_slot_for_phys(HEAD + i * 4096).unwrap();
+                    assert_eq!(
+                        meta_anon_4k_count(s),
+                        1,
+                        "each split leaf must carry exact anon_4k == 1"
+                    );
+                }
+                let (act3, inact3) = crate::reclaim::lru_anon_pages_in_range(HEAD, 512);
+                assert_eq!(act3 + inact3, 512);
+
+                let mut va_batch3 = alloc::vec::Vec::with_capacity(512);
+                for i in 0..512usize {
+                    va_batch3.push(0x6000_0000 + i * 4096);
+                }
+                assert_eq!(
+                    rmap_remove_pte_batch_4k(621, &phys_batch, &va_batch3),
+                    expected_tracked
+                );
+                for i in 0..512u64 {
+                    let s = crate::memory::anon_mapcount_slot_for_phys(HEAD + i * 4096).unwrap();
+                    assert_eq!(meta_anon_4k_count(s), 0);
+                }
+                assert_eq!(meta_anon_2m_count(head_slot), 0);
+                assert!(!rmap_frame_has_anon_mapping(HEAD));
+                assert!(!rmap_frame_has_anon_mapping(INTERIOR));
+                assert_eq!(
+                    crate::reclaim::lru_anon_pages_in_range(HEAD, 512),
+                    (0, 0),
+                    "anonymous-only uncached split teardown must drain GLOBAL_LRU before frame free"
+                );
+
+                // Final physical-release reconciliation clears sticky overflow bits.
+                rmap_reconcile_frame_on_free(HEAD, 512);
+                for i in 0..512u64 {
+                    let s = crate::memory::anon_mapcount_slot_for_phys(HEAD + i * 4096).unwrap();
+                    assert_eq!(s.load(Ordering::Acquire), 0);
+                }
 
                 // Clean up all shard fillers.
                 for (p, va) in ovf_fillers {
