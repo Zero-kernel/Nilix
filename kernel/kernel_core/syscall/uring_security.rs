@@ -2165,6 +2165,11 @@ enum DeferredSubmitMeta {
         err: Option<SyscallError>,
     },
     Xattr(Arc<DeferredXattrMeta>),
+    /// Captured submission-time `READV`/`WRITEV` iovec import failure (e.g.
+    /// `EINVAL` / `EFAULT`) so deferred execution honors
+    /// `IORING_FEAT_SUBMIT_STABLE` and NEVER re-reads the user iovec array
+    /// (`B21-M1 / C21-M1`).
+    IovecImportErr(SyscallError),
 }
 
 /// RAII slot-counter token referencing `IoUringState::deferred_chain_slots` so
@@ -4993,6 +4998,8 @@ static TEST_FAIL_SQE_BATCH_PUSH_AT: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 static TEST_FAIL_DEFERRED_CHAIN_SLOT_RESERVE: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
+static TEST_FORCE_IOVEC_IMPORT_OOM: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
 static TEST_REARM_RETAINED_BEFORE_LINKED_CANCEL_HOOK: spin::Mutex<Option<fn(u64, u64)>> =
     spin::Mutex::new(None);
 #[cfg(test)]
@@ -5350,6 +5357,7 @@ fn flush_pending_nodrop_cqes_inner(state: &IoUringState, drain_after: bool) -> u
     flushed
 }
 
+#[cfg(test)]
 fn flush_pending_nodrop_cqes(state: &IoUringState) -> usize {
     flush_pending_nodrop_cqes_inner(state, true)
 }
@@ -12023,6 +12031,10 @@ fn import_sqe_iovecs(
     let mut vecs: mm::AdmittedVec<(usize, usize)> =
         mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
     if iov_cnt > 0 {
+        #[cfg(test)]
+        if TEST_FORCE_IOVEC_IMPORT_OOM.load(Ordering::Acquire) {
+            return Err(SyscallError::ENOMEM);
+        }
         vecs.try_reserve(iov_cnt)
             .map_err(|_| SyscallError::ENOMEM)?;
     }
@@ -12074,6 +12086,7 @@ fn try_dispatch_iowq_sqe(
     owner_ctx: Option<&IoUringOwnerCtx>,
     deferred_chain: &mut Option<DeferredLinkChain>,
     preimported_iovecs: Option<mm::AdmittedVec<(usize, usize)>>,
+    preimported_iov_err: Option<SyscallError>,
 ) -> Result<Option<u64>, SyscallError> {
     if !iowq_dispatch_eligible(sqe.opcode) {
         return Ok(None);
@@ -12125,9 +12138,15 @@ fn try_dispatch_iowq_sqe(
         None
     };
 
-    // Use pre-imported iovecs if this SQE came from a deferred link chain, or
-    // snapshot them right now to satisfy `IORING_FEAT_SUBMIT_STABLE`.
-    let iovecs = if let Some(v) = preimported_iovecs {
+    // Use pre-imported iovecs (or captured submission-time import error) if
+    // this SQE came from a deferred link chain, or snapshot them right now to
+    // satisfy `IORING_FEAT_SUBMIT_STABLE` (`B21-M1 / C21-M1`).
+    let iovecs = if let Some(err) = preimported_iov_err {
+        if let Some((bgid, buf)) = picked_buf {
+            restore_provided_or_pbuf_ring(state, bgid, buf);
+        }
+        return Err(err);
+    } else if let Some(v) = preimported_iovecs {
         Some(v)
     } else {
         match import_sqe_iovecs(sqe, owner_ctx) {
@@ -13970,36 +13989,53 @@ fn build_deferred_chain(
             .lock()
             .try_reserve_chain_slot(&state.deferred_chain_slots)?,
     );
-    // Pass 1 (fallible): snapshot any missing metadata WITHOUT moving anything
-    // out of `preimported` or `preimported_meta`.
+    // Pass 1 (fallible): snapshot any missing metadata AND missing
+    // `READV`/`WRITEV` iovecs WITHOUT moving anything out of `preimported` or
+    // `preimported_meta`. Allocation failures (`ENOMEM`) propagate immediately
+    // with all existing snapshots preserved; submission-time address/count
+    // errors (`EFAULT`/`EINVAL`) are latched in
+    // `DeferredSubmitMeta::IovecImportErr` so deferred execution NEVER
+    // re-reads the user iovec array (`IORING_FEAT_SUBMIT_STABLE`,
+    // `B21-M1 / C21-M1`).
     for (rel, sqe) in batch[start_idx..].iter().enumerate() {
-        let already_captured = preimported_meta
+        let already_captured_meta = preimported_meta
             .as_deref()
             .and_then(|s| s.get(start_idx + rel))
             .is_some_and(Option::is_some);
-        let fresh_meta = if already_captured {
+        let already_captured_iov = preimported
+            .as_deref()
+            .and_then(|s| s.get(start_idx + rel))
+            .is_some_and(Option::is_some);
+        let mut fresh_meta = if already_captured_meta {
             None
         } else {
             snapshot_deferred_submit_meta(sqe, owner)?
         };
+        let fresh_iov = if already_captured_iov || already_captured_meta {
+            None
+        } else {
+            match import_sqe_iovecs(sqe, owner) {
+                Ok(v) => v,
+                Err(SyscallError::ENOMEM) => return Err(SyscallError::ENOMEM),
+                Err(e) => {
+                    fresh_meta = Some(DeferredSubmitMeta::IovecImportErr(e));
+                    None
+                }
+            }
+        };
         let _ = meta.push_reserved(fresh_meta);
+        let _ = iovecs.push_reserved(fresh_iov);
     }
     // Pass 2 (infallible): all capacities and fallible snapshots are secured,
     // so moving existing snapshots cannot fail or lose submission stability.
     for (rel, sqe) in batch[start_idx..].iter().enumerate() {
-        let imported = if let Some(prev) = preimported
+        if let Some(prev) = preimported
             .as_deref_mut()
             .and_then(|s| s.get_mut(start_idx + rel))
             .and_then(|slot| slot.take())
         {
-            Some(prev)
-        } else {
-            // Best-effort snapshot for deferred `READV`/`WRITEV` so userspace
-            // can safely reuse its iovec array after `io_uring_enter` returns;
-            // invalid iovec arrays are left `None` so the successor itself
-            // reports the exact error when its turn arrives.
-            import_sqe_iovecs(sqe, owner).ok().flatten()
-        };
+            iovecs.as_mut_slice()[rel] = Some(prev);
+        }
         if let Some(prev_meta) = preimported_meta
             .as_deref_mut()
             .and_then(|s| s.get_mut(start_idx + rel))
@@ -14008,7 +14044,6 @@ fn build_deferred_chain(
             meta.as_mut_slice()[rel] = Some(prev_meta);
         }
         let _ = sqes.push_reserved(*sqe);
-        let _ = iovecs.push_reserved(imported);
     }
     Ok(Some(DeferredLinkChain {
         sqes,
@@ -14868,6 +14903,13 @@ fn submit_sqe_batch_inner<'a>(
                 .as_deref_mut()
                 .and_then(|s| s.get_mut(idx))
                 .and_then(|slot| slot.take());
+            let preimported_iov_err = preimported_meta
+                .as_deref()
+                .and_then(|s| s.get(idx))
+                .and_then(|slot| match slot {
+                    Some(DeferredSubmitMeta::IovecImportErr(err)) => Some(*err),
+                    _ => None,
+                });
             match try_dispatch_iowq_sqe(
                 state,
                 sqe,
@@ -14875,8 +14917,16 @@ fn submit_sqe_batch_inner<'a>(
                 owner_ctx,
                 &mut deferred,
                 preimported_cur,
+                preimported_iov_err,
             ) {
                 Ok(Some(req_id)) => {
+                    if preimported_iov_err.is_some() {
+                        if let Some(slot) =
+                            preimported_meta.as_deref_mut().and_then(|s| s.get_mut(idx))
+                        {
+                            *slot = None;
+                        }
+                    }
                     if has_immediate_link_timeout {
                         last_async_req_id = Some(req_id);
                         in_link_chain = true;
@@ -14901,6 +14951,13 @@ fn submit_sqe_batch_inner<'a>(
                     );
                 }
                 Err(e) => {
+                    if preimported_iov_err.is_some() {
+                        if let Some(slot) =
+                            preimported_meta.as_deref_mut().and_then(|s| s.get_mut(idx))
+                        {
+                            *slot = None;
+                        }
+                    }
                     restore_deferred_chain_snapshots(
                         deferred,
                         deferred_tail_start,
@@ -15047,6 +15104,12 @@ fn submit_sqe_batch_inner<'a>(
                 }
                 _ => (SyscallError::EOPNOTSUPP as i32, 0),
             }
+        } else if let Some(DeferredSubmitMeta::IovecImportErr(err)) = preimported_meta
+            .as_deref_mut()
+            .and_then(|s| s.get_mut(idx))
+            .and_then(|slot| slot.take())
+        {
+            (err as i32, 0)
         } else {
             execute_io_uring_sqe(state, sqe, owner_ctx, caller_has_credit)
         };
@@ -35153,7 +35216,7 @@ mod uring_wave4_tests {
             ..IoUringSqe::default()
         };
         let dispatch = |sqe: &IoUringSqe| {
-            try_dispatch_iowq_sqe(&state, sqe, false, Some(&owner), &mut None, None)
+            try_dispatch_iowq_sqe(&state, sqe, false, Some(&owner), &mut None, None, None)
                 .expect("submit")
                 .expect("queued")
         };
@@ -53727,7 +53790,7 @@ mod uring_wave4_tests {
             user_data: 0x16_A199,
             ..IoUringSqe::default()
         };
-        let a1_res = try_dispatch_iowq_sqe(&r_a1, &a1_sqe, false, None, &mut a1_def, None);
+        let a1_res = try_dispatch_iowq_sqe(&r_a1, &a1_sqe, false, None, &mut a1_def, None, None);
         *TEST_IOWQ_AFTER_INSERT_HOOK.lock() = None;
         *A1_RING.lock() = None;
         TEST_FORCE_CQ_OVERFLOW_OOM.store(false, Ordering::Release);
@@ -55276,6 +55339,7 @@ mod uring_wave4_tests {
                 TEST_FORCE_CQ_OVERFLOW_OOM.store(false, Ordering::Release);
                 TEST_FAIL_SQE_BATCH_PUSH_AT.store(0, Ordering::Release);
                 TEST_FAIL_DEFERRED_CHAIN_SLOT_RESERVE.store(false, Ordering::Release);
+                TEST_FORCE_IOVEC_IMPORT_OOM.store(false, Ordering::Release);
                 *TEST_TIMEOUT_REARM_BEFORE_ROLLBACK_HOOK.lock() = None;
                 *TEST_REARM_RETAINED_BEFORE_LINKED_CANCEL_HOOK.lock() = None;
                 *TEST_IOWQ_AFTER_INSERT_HOOK.lock() = None;
@@ -55291,6 +55355,18 @@ mod uring_wave4_tests {
                     crate::process::replace_test_pcb_slot(pid, None);
                 }
                 drain_deferred_uring_perf_wakes_process_ctx();
+            }
+        }
+        struct ClearRingSlot(&'static spin::Mutex<Option<Arc<IoUringState>>>);
+        impl Drop for ClearRingSlot {
+            fn drop(&mut self) {
+                *self.0.lock() = None;
+            }
+        }
+        struct CloseEpollGuard(u64);
+        impl Drop for CloseEpollGuard {
+            fn drop(&mut self) {
+                crate::epoll::close_epoll_instance(self.0);
             }
         }
         let prev_pid = crate::process::current_pid();
@@ -55711,6 +55787,7 @@ mod uring_wave4_tests {
                 }
             }
         }
+        let _clear_c19 = ClearRingSlot(&C19_RING);
         *C19_RING.lock() = Some(Arc::clone(&r_c));
         *TEST_TIMEOUT_REARM_BEFORE_ROLLBACK_HOOK.lock() = Some(c19_force_rearm_fail);
         *TEST_REARM_RETAINED_BEFORE_LINKED_CANCEL_HOOK.lock() =
@@ -55837,6 +55914,7 @@ mod uring_wave4_tests {
                         );
                     }
                 }
+                let _clear_d19 = ClearRingSlot(&D19_RING);
                 if test_retained_poll {
                     crate::wait_key::inc_active_io_uring_polls();
                     r_d.async_reqs
@@ -56112,14 +56190,22 @@ mod uring_wave4_tests {
                         user_data: 0x19_7222,
                         ..IoUringSqe::default()
                     };
-                    let res =
-                        try_dispatch_iowq_sqe(&st, &waiter_sqe, true, None, &mut no_def, None);
+                    let res = try_dispatch_iowq_sqe(
+                        &st,
+                        &waiter_sqe,
+                        true,
+                        None,
+                        &mut no_def,
+                        None,
+                        None,
+                    );
                     assert!(matches!(res, Ok(Some(_))));
                     // Must have queued in `pending_iowq` because max_workers == 1 is occupied!
                     assert_eq!(st.pending_iowq.lock().len(), 1);
                 }
             }
         }
+        let _clear_g19 = ClearRingSlot(&G19_RING);
         *G19_RING.lock() = Some(Arc::clone(&r_g));
         *TEST_IOWQ_AFTER_INSERT_HOOK.lock() = Some(g19_enqueue_waiter_while_slot_held);
         let mut g_def = None;
@@ -56128,7 +56214,7 @@ mod uring_wave4_tests {
             user_data: 0x19_7111,
             ..IoUringSqe::default()
         };
-        let g_res = try_dispatch_iowq_sqe(&r_g, &g_sqe, true, None, &mut g_def, None);
+        let g_res = try_dispatch_iowq_sqe(&r_g, &g_sqe, true, None, &mut g_def, None, None);
         *TEST_IOWQ_AFTER_INSERT_HOOK.lock() = None;
         *G19_RING.lock() = None;
         assert_eq!(g_res, Err(SyscallError::EAGAIN));
@@ -56292,13 +56378,59 @@ mod uring_wave4_tests {
         assert!(sqp_cqes.contains(&(0x19_9102, 0, 0)));
         drop(r_i_sqp);
 
-        // Part J (`B20-M1 / C19-M1`):
-        // Deferred-chain slot reservation failure (`try_reserve_chain_slot`
-        // returning `ENOMEM`) MUST NOT consume or drop pre-imported `WRITEV`
-        // iovecs or `EPOLL_CTL` metadata snapshots on a nested deferred
-        // hardlink (`IORING_FEAT_SUBMIT_STABLE`)!
+        // Part J (`B20-M1 / C19-M1 / B21-M1 / C21-M1 / B21-m1 / C21-N1`):
+        // 1. Deferred-chain slot reservation failure (`try_reserve_chain_slot`
+        //    returning `ENOMEM`) MUST NOT consume or drop pre-imported `WRITEV`
+        //    iovecs or `EPOLL_CTL` metadata snapshots on a nested deferred
+        //    hardlink, verified end-to-end with REAL valid descriptors (`ep_fd`
+        //    and `target_fd`) and NULL user pointers (`addr = 0`), where lost
+        //    snapshots would return `-EFAULT` instead of `0` / `-EOPNOTSUPP`.
+        // 2. Fresh `READV`/`WRITEV` iovec import in `build_deferred_chain` runs
+        //    in Pass 1: allocation OOM (`TEST_FORCE_IOVEC_IMPORT_OOM`)
+        //    propagates `ENOMEM` without consuming existing snapshots, and
+        //    non-OOM submission-time errors (`EINVAL`) are latched into
+        //    `DeferredSubmitMeta::IovecImportErr` so deferred execution NEVER
+        //    re-reads user iovecs (`IORING_FEAT_SUBMIT_STABLE`).
         let r_j = make_non_sqpoll_ring(999_988, 8, 8);
         cleanup.ring_ids.push(999_988);
+        let j_ep = crate::epoll::create_epoll_instance().expect("create j epoll");
+        let _close_j_ep = CloseEpollGuard(j_ep.id);
+        let j_ep_cap_id = {
+            let (cap_auth, creds) = {
+                let proc = proc_arc.lock();
+                (proc.capability_table_authority(), proc.shared_credentials())
+            };
+            let auth = creds.begin_authorization();
+            let ep_cap = {
+                let proc = proc_arc.lock();
+                prepare_cap_allocation_authorized(&proc, &cap_auth, auth).expect("j ep cap")
+            };
+            let cid = ep_cap.cap_id();
+            let grant = ep_cap.install(cap::CapEntry::with_flags(
+                cap::CapObject::Epoll(j_ep.id),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+                cap::CapFlags::empty(),
+            ));
+            let _ = grant.audit();
+            cid
+        };
+        let j_ep_desc = crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+            .expect("prep j ep fd")
+            .finalize(super::abi::EpollFile::new_with_cached(
+                j_ep_cap_id,
+                j_ep.id,
+                Some(Arc::clone(&j_ep)),
+            ));
+        let j_ep_fd = proc_arc.lock().allocate_fd(j_ep_desc).expect("alloc j ep");
+        let j_target_desc = crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+            .expect("prep j target fd")
+            .finalize(IoUringFile {
+                state: Arc::clone(&r_j),
+            });
+        let j_target_fd = proc_arc
+            .lock()
+            .allocate_fd(j_target_desc)
+            .expect("alloc j target");
         let mut j_iov = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         j_iov.try_push((0x7000_1000usize, 16usize)).expect("iov");
         let mut j_pre_iovs: [Option<mm::AdmittedVec<(usize, usize)>>; 3] =
@@ -56323,18 +56455,18 @@ mod uring_wave4_tests {
             IoUringSqe {
                 opcode: IORING_OP_EPOLL_CTL,
                 flags: IOSQE_IO_HARDLINK,
-                fd: -1,
-                off: -1i64 as u64,
-                len: 1,  // EPOLL_CTL_ADD
-                addr: 0, // NULL user pointer -> would return EFAULT if snapshot were lost!
+                fd: j_ep_fd,
+                off: j_target_fd as u64,
+                len: crate::epoll::EPOLL_CTL_ADD as u32,
+                addr: 0, // NULL user pointer -> valid FDs would return -EFAULT if snapshot were lost!
                 user_data: 0x19_A002,
                 ..IoUringSqe::default()
             },
             IoUringSqe {
                 opcode: IORING_OP_WRITEV,
-                fd: -1,
+                fd: j_target_fd,
                 len: 1,
-                addr: 0, // NULL user pointer -> would return EFAULT if iovecs were lost!
+                addr: 0, // NULL user pointer -> valid FD would return -EFAULT if iovecs were lost!
                 user_data: 0x19_A003,
                 ..IoUringSqe::default()
             },
@@ -56361,8 +56493,10 @@ mod uring_wave4_tests {
         assert_eq!(r_j.deferred_chain_slots.load(Ordering::Acquire), 0);
         // Now exercise full hardlinked execution under `TEST_FAIL_DEFERRED_CHAIN_SLOT_RESERVE`:
         // SQE 0 (`TIMEOUT`) fails `build_deferred_chain` with `-ENOMEM`, hardlink
-        // continues to SQE 1 (`EPOLL_CTL`, fd=-1 -> `-EBADF`, NEVER `-EFAULT`) and
-        // SQE 2 (`WRITEV`, fd=-1 -> `-EBADF`, NEVER `-EFAULT`).
+        // continues to SQE 1 (`EPOLL_CTL` on valid `j_ep_fd` + `j_target_fd`,
+        // `addr = 0` -> `0`, NEVER `-EFAULT`!) and SQE 2 (`WRITEV` on valid
+        // `j_target_fd`, `addr = 0, len = 1` -> dispatches to io-wq using
+        // preserved `j_iov` and completes with `-EOPNOTSUPP`, NEVER `-EFAULT`!).
         let _ = submit_sqe_batch_inner(
             &r_j,
             &j_batch,
@@ -56374,20 +56508,104 @@ mod uring_wave4_tests {
             None,
         );
         TEST_FAIL_DEFERRED_CHAIN_SLOT_RESERVE.store(false, Ordering::Release);
+        if let Some(wq) = io_uring_wq() {
+            wq.run_pending_inline(8);
+        }
         assert_eq!(
             pop_test_cqe(&r_j),
             Some((0x19_A001, SyscallError::ENOMEM as i32, 0))
         );
         assert_eq!(
             pop_test_cqe(&r_j),
-            Some((0x19_A002, SyscallError::EBADF as i32, 0)),
-            "EPOLL_CTL must use preserved EpollEvent snapshot (EBADF on fd=-1), NOT EFAULT on addr=0"
+            Some((0x19_A002, 0, 0)),
+            "EPOLL_CTL on valid FDs must succeed (0) using preserved EpollEvent snapshot, NOT EFAULT on addr=0"
         );
         assert_eq!(
             pop_test_cqe(&r_j),
-            Some((0x19_A003, SyscallError::EBADF as i32, 0)),
-            "WRITEV must use preserved iovec snapshot (EBADF on fd=-1), NOT EFAULT on addr=0"
+            Some((0x19_A003, SyscallError::EOPNOTSUPP as i32, 0)),
+            "WRITEV on valid FD must dispatch via io-wq using preserved iovec snapshot (EOPNOTSUPP), NOT EFAULT on addr=0"
         );
+
+        // Sub-test J2 (`B21-M1 / C21-M1`):
+        // (a) Fresh `WRITEV` iovec import allocation failure (`ENOMEM`) in Pass 1
+        //     must fail `build_deferred_chain` with `ENOMEM`, release
+        //     `deferred_chain_slots`, and leave existing sibling snapshots intact.
+        let mut j2_pre_meta: [Option<DeferredSubmitMeta>; 3] = [
+            None,
+            Some(DeferredSubmitMeta::EpollEvent(Ok((
+                crate::poll::POLLIN as u32,
+                0x19_0000_BEEF,
+            )))),
+            None,
+        ];
+        TEST_FORCE_IOVEC_IMPORT_OOM.store(true, Ordering::Release);
+        let j2_oom_res = build_deferred_chain(
+            &r_j,
+            &j_batch,
+            None,
+            Some(&mut j2_pre_meta),
+            1,
+            true,
+            Some(&owner),
+        );
+        TEST_FORCE_IOVEC_IMPORT_OOM.store(false, Ordering::Release);
+        assert_eq!(
+            j2_oom_res.err(),
+            Some(SyscallError::ENOMEM),
+            "B21-M1/C21-M1: fresh WRITEV iovec import OOM must propagate ENOMEM, not drop snapshot"
+        );
+        assert!(
+            j2_pre_meta[1].is_some(),
+            "B21-M1/C21-M1: Pass 1 iovec import OOM must preserve sibling pre-imported metadata"
+        );
+        assert_eq!(r_j.deferred_chain_slots.load(Ordering::Acquire), 0);
+
+        // (b) Fresh `WRITEV` submission-time error (`len = 1025 > 1024 -> EINVAL`)
+        //     must be latched into `DeferredSubmitMeta::IovecImportErr(EINVAL)`.
+        //     Mutating `sqes[0].len = 0` afterward (which would succeed with `0`
+        //     if re-imported!) must STILL complete with `-EINVAL`, proving zero
+        //     re-import at deferred execution time (`IORING_FEAT_SUBMIT_STABLE`).
+        let j2_bad_batch = [
+            IoUringSqe {
+                opcode: IORING_OP_TIMEOUT,
+                flags: IOSQE_IO_HARDLINK,
+                len: 1,
+                addr: 0x19_D888,
+                user_data: 0x19_A010,
+                ..IoUringSqe::default()
+            },
+            IoUringSqe {
+                opcode: IORING_OP_WRITEV,
+                fd: j_target_fd,
+                len: 1025, // > 1024 -> submission-time EINVAL
+                addr: 0,
+                user_data: 0x19_A011,
+                ..IoUringSqe::default()
+            },
+        ];
+        let mut j2_chain =
+            build_deferred_chain(&r_j, &j2_bad_batch, None, None, 1, true, Some(&owner))
+                .expect("build bad iov chain")
+                .expect("some bad iov chain");
+        assert!(matches!(
+            j2_chain.meta.as_slice()[0],
+            Some(DeferredSubmitMeta::IovecImportErr(SyscallError::EINVAL))
+        ));
+        assert!(j2_chain.iovecs.as_slice()[0].is_none());
+        // Mutate SQE len to 0 so a buggy re-import would succeed with `0`!
+        j2_chain.sqes.as_mut_slice()[0].len = 0;
+        let _ = execute_deferred_chain(&r_j, j2_chain, 0);
+        if let Some(wq) = io_uring_wq() {
+            wq.run_pending_inline(8);
+        }
+        assert_eq!(
+            pop_test_cqe(&r_j),
+            Some((0x19_A011, SyscallError::EINVAL as i32, 0)),
+            "B21-M1/C21-M1: deferred WRITEV must complete with captured submission-time EINVAL without re-importing"
+        );
+        assert_eq!(r_j.deferred_chain_slots.load(Ordering::Acquire), 0);
+        let _ = proc_arc.lock().remove_fd(j_target_fd);
+        let _ = proc_arc.lock().remove_fd(j_ep_fd);
         drop(r_j);
 
         // Part K (`B20-M2`):
@@ -56427,7 +56645,7 @@ mod uring_wave4_tests {
                         user_data: 0x19_B111,
                         ..IoUringSqe::default()
                     };
-                    let res = try_dispatch_iowq_sqe(&st, &sqe, true, None, &mut no_def, None);
+                    let res = try_dispatch_iowq_sqe(&st, &sqe, true, None, &mut no_def, None, None);
                     assert!(matches!(res, Ok(Some(_))));
                     // Must still be queued because the original pump holds slot 1!
                     assert_eq!(st.pending_iowq.lock().len(), 1);
@@ -56436,6 +56654,8 @@ mod uring_wave4_tests {
                 }
             }
         }
+        let _clear_k19_cancel = ClearRingSlot(&K19_RING_CANCEL);
+        let _clear_k19_submit = ClearRingSlot(&K19_RING_SUBMIT);
         *K19_RING_CANCEL.lock() = Some(Arc::clone(&r_k));
         *K19_RING_SUBMIT.lock() = Some(Arc::clone(&r_k));
         *TEST_IOWQ_PUMP_AFTER_SLOT_ACQUIRE_HOOK.lock() = Some(k19_cancel_before_pop);
