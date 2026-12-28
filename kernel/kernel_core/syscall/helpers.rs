@@ -3665,8 +3665,10 @@ pub(super) fn enforce_lsm_task_fork_arcs(
     };
 
     if result.is_err() {
-        parent_arc.lock().remove_child(child_pid);
         let _ = parent_pid;
+        // `cleanup_unscheduled_process` atomically unlinks `child_pid` from its
+        // final parent (deferring backing reclamation outside locks) and wakes
+        // any concurrent parent/sibling `wait*` caller.
         cleanup_unscheduled_process(child_pid);
     }
     result
