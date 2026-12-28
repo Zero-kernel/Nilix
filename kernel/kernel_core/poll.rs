@@ -98,6 +98,9 @@ pub struct OwnedPollProbe {
     readiness_epoch: Option<unsafe fn(*const ()) -> u64>,
     readiness_snapshot: Option<unsafe fn(*const ()) -> (PollStatus, u64)>,
     terminal_retire_gen: Option<unsafe fn(*const ()) -> Option<u64>>,
+    retire_poll_overflow_gen: Option<unsafe fn(*const ()) -> Option<u64>>,
+    retire_uring_overflow_pending: Option<unsafe fn(*const ()) -> bool>,
+    clear_retire_uring_overflow: Option<unsafe fn(*const ())>,
     lockfree: bool,
 }
 
@@ -132,6 +135,9 @@ impl OwnedPollProbe {
             readiness_epoch: None,
             readiness_snapshot: None,
             terminal_retire_gen: None,
+            retire_poll_overflow_gen: None,
+            retire_uring_overflow_pending: None,
+            clear_retire_uring_overflow: None,
             lockfree: false,
         }
     }
@@ -163,6 +169,9 @@ impl OwnedPollProbe {
             readiness_epoch: None,
             readiness_snapshot: None,
             terminal_retire_gen: None,
+            retire_poll_overflow_gen: None,
+            retire_uring_overflow_pending: None,
+            clear_retire_uring_overflow: None,
             lockfree: true,
         }
     }
@@ -219,6 +228,27 @@ impl OwnedPollProbe {
         self
     }
 
+    /// Attach callbacks identifying retirement notifications that actually
+    /// overflowed their fast queues so unrelated overflow recovery never
+    /// replays normally delivered retirements or live unmapped descriptors.
+    ///
+    /// # Safety
+    ///
+    /// Callbacks must operate solely on the same live allocation as `ptr` and
+    /// perform only lock-free atomic operations.
+    #[inline]
+    pub unsafe fn with_retire_overflow_hooks(
+        mut self,
+        retire_poll_overflow_gen: unsafe fn(*const ()) -> Option<u64>,
+        retire_uring_overflow_pending: unsafe fn(*const ()) -> bool,
+        clear_retire_uring_overflow: unsafe fn(*const ()),
+    ) -> Self {
+        self.retire_poll_overflow_gen = Some(retire_poll_overflow_gen);
+        self.retire_uring_overflow_pending = Some(retire_uring_overflow_pending);
+        self.clear_retire_uring_overflow = Some(clear_retire_uring_overflow);
+        self
+    }
+
     #[inline]
     pub fn readiness_epoch(&self) -> Option<u64> {
         self.readiness_epoch.map(|f| unsafe { f(self.ptr) })
@@ -238,6 +268,25 @@ impl OwnedPollProbe {
     pub fn terminal_retire_gen(&self) -> Option<u64> {
         self.terminal_retire_gen
             .and_then(|f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn retire_poll_overflow_gen(&self) -> Option<u64> {
+        self.retire_poll_overflow_gen
+            .and_then(|f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn retire_uring_overflow_pending(&self) -> bool {
+        self.retire_uring_overflow_pending
+            .is_some_and(|f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn clear_retire_uring_overflow(&self) {
+        if let Some(f) = self.clear_retire_uring_overflow {
+            unsafe { f(self.ptr) };
+        }
     }
 
     #[inline]
@@ -269,6 +318,9 @@ impl Clone for OwnedPollProbe {
             readiness_epoch: self.readiness_epoch,
             readiness_snapshot: self.readiness_snapshot,
             terminal_retire_gen: self.terminal_retire_gen,
+            retire_poll_overflow_gen: self.retire_poll_overflow_gen,
+            retire_uring_overflow_pending: self.retire_uring_overflow_pending,
+            clear_retire_uring_overflow: self.clear_retire_uring_overflow,
             lockfree: self.lockfree,
         }
     }

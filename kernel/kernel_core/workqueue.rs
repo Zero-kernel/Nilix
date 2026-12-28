@@ -1970,11 +1970,13 @@ impl WorkqueueCore {
                 })
                 .map_err(|_| WorkqueueError::OutOfMemory)?;
         }
-        // Strictly lock-free wake epoch bump + non-blocking wait-key notify +
-        // deferred process-context `wait_q.wake_all()` handoff (never touches
-        // blocking `SOCKET_WAITERS`, `PROCESS_TABLE`, or `Process` locks).
+        // Strictly lock-free wake epoch bump + deferred process-context wake
+        // handoff. NEVER calls `wait_q.wake_all()` or `try_notify_wait_key()`
+        // here because matching `watch_all` poll slots invoke
+        // `POLL_WAIT_QUEUES[...].wake_all()`, which acquires blocking
+        // `SOCKET_WAITERS`, `PROCESS_TABLE`, and PCB locks.
         self.wait_q.bump_wake_epoch();
-        let _ = crate::wait_key::try_notify_wait_key(self.wait_key());
+        let _ = crate::wait_key::bump_wait_key_epoch_irq(self.wait_key());
         self.deferred_wake_pending.store(true, Ordering::Release);
         WORKQUEUE_DEFERRED_WAKES_PENDING.store(true, Ordering::Release);
         crate::scheduler_hook::notify_deferred_work(
@@ -2791,6 +2793,7 @@ pub(crate) fn drain_deferred_workqueue_wakes() {
     }
     for entry in to_wake.iter().take(count).flatten() {
         entry.wait_q.wake_all();
+        crate::wait_key::notify_wait_key(entry.wait_key());
     }
 }
 
@@ -3959,14 +3962,30 @@ mod tests {
                 Err(WorkqueueError::QueueFull)
             );
         }
+        let _wait_key_lock = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let watch_all_keys: [crate::wait_key::WaitKey; 17] =
+            core::array::from_fn(|i| crate::wait_key::WaitKey::PerfEvent(77001 + i as u64));
+        let poll_guard = crate::wait_key::PollWaitGuard::try_acquire(&watch_all_keys)
+            .expect("acquire watch_all poll slot");
+        poll_guard.prepare_scan();
+        let poll_epoch_before = poll_guard.wake_epoch();
         let epoch_before = wq.core.wait_q.wake_epoch();
+        crate::wait_key::reset_poll_lock_attempts_for_test();
         {
-            // Hold `PROCESS_TABLE` write lock across `try_queue_work_nosleep`:
-            // if the wake path entered blocking `wait_q.wake_all()` ->
-            // `PROCESS_TABLE.read()`, this would deadlock immediately.
+            // Hold `PROCESS_TABLE` write lock across `try_queue_work_nosleep`
+            // with an active `watch_all` poll waiter installed: if the submit
+            // path entered `wait_q.wake_all()` OR `try_notify_wait_key()` ->
+            // `wake_poll_slots_for::<true>()` -> `POLL_WAIT_QUEUES[...].wake_all()`,
+            // it would hit thread-local `POLL_LOCK_ATTEMPTS` and reach blocking
+            // `SOCKET_WAITERS` / `PROCESS_TABLE` locks.
             let _pt_guard = crate::process::PROCESS_TABLE.lock();
             assert!(wq.try_queue_work_nosleep(noop_work, 1).is_ok());
         }
+        assert_eq!(
+            crate::wait_key::poll_lock_attempts_for_test(),
+            0,
+            "try_queue_work_nosleep must NOT enter poll-slot wake machinery"
+        );
         assert!(
             wq.core.wait_q.wake_epoch() > epoch_before,
             "try_queue_work_nosleep must advance lock-free wait_q epoch immediately"
@@ -3977,6 +3996,14 @@ mod tests {
         );
         drain_deferred_workqueue_wakes();
         assert!(!wq.core.deferred_wake_pending.load(Ordering::Acquire));
+        assert!(
+            crate::wait_key::poll_lock_attempts_for_test() > 0,
+            "process-context deferred wake drain must deliver wait-key wake to watch_all pollers"
+        );
+        assert!(
+            poll_guard.wake_epoch() > poll_epoch_before,
+            "process-context deferred wake drain must advance watch_all poll wait-queue epoch"
+        );
         assert_eq!(wq.run_pending_inline(8), 1);
     }
 }

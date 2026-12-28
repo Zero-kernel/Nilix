@@ -3389,42 +3389,67 @@ pub fn remove_int3_uprobe_or_defer(slot_id: u64) {
 /// `slot_id` so queue saturation can never lose cleanup ownership or affect a
 /// reused slot with a different ID.
 ///
-/// Infallible for any live matching slot: while `slot.id == slot_id` and
-/// `slot.state == SLOT_ARMED`, any other value in `deferred_remove_id` is
-/// either `0` or a stale marker from a retired earlier occupant of that slot,
-/// so a bounded CAS loop always publishes `slot_id` (or observes concurrent
-/// slot disarm/reuse and exits cleanly).
+/// Monotonicity invariant: `next_probe_slot_id()` assigns strictly increasing
+/// non-zero 64-bit IDs (never wrapping). Therefore, a stale publisher for
+/// `old_id` can NEVER overwrite a newer occupant's `new_id > old_id` marker:
+/// - If `existing > slot_id`, a strictly newer occupant already owns or marked
+///   this slot, so `slot_id` is already disarmed/replaced and we return `true`
+///   without touching `deferred_remove_id`.
+/// - Only `existing == 0 || existing < slot_id` may be replaced via bounded CAS
+///   after loading `existing` and validating `slot.state == SLOT_ARMED &&
+///   slot.id == slot_id`.
+/// - Post-CAS revalidation revokes ONLY `slot_id` (`CAS(slot_id -> 0)`), so a
+///   newer occupant that concurrently replaced `slot_id` with `new_id > slot_id`
+///   is never disturbed.
+/// - If bounded atomic retries are exhausted while `slot_id` is still live,
+///   returns `false` so the caller preserves retry ownership.
 pub(crate) fn mark_int3_probe_deferred_remove(is_uprobe: bool, slot_id: u64) -> bool {
     if slot_id == 0 {
         return true;
     }
+    const MAX_CAS_ATTEMPTS: usize = 8;
     let try_mark = |state: &AtomicU8, id: &AtomicU64, deferred: &AtomicU64| -> Option<bool> {
         if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id {
             return None;
         }
-        loop {
-            if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id
-            {
-                // Concurrently disarmed or reused while we attempted to tag it.
-                return Some(true);
-            }
+        let mut published = false;
+        for _ in 0..MAX_CAS_ATTEMPTS {
+            // Load the existing marker BEFORE validating occupant identity so
+            // any concurrent reuse after this load either publishes a strictly
+            // larger `new_id > slot_id` (rejected by the check or CAS) or leaves
+            // a value `< slot_id` that only a strictly newer occupant can replace.
             let existing = deferred.load(Ordering::Acquire);
             if existing == slot_id {
+                published = true;
                 break;
             }
-            // While `state == SLOT_ARMED && id == slot_id`, the live occupant
-            // of this slot is strictly `slot_id`, so any other value (`0` or an
-            // earlier retired occupant's stale ID) can be replaced atomically.
+            if existing > slot_id {
+                // Strictly newer occupant already marked this physical slot;
+                // never clobber its removal marker.
+                return Some(true);
+            }
+            if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id
+            {
+                // Concurrently disarmed or reused while we prepared to tag it.
+                return Some(true);
+            }
             if deferred
-                .compare_exchange_weak(existing, slot_id, Ordering::AcqRel, Ordering::Acquire)
+                .compare_exchange(existing, slot_id, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                published = true;
                 break;
             }
             core::hint::spin_loop();
         }
+        if !published {
+            let still_live = state.load(Ordering::Acquire) == SLOT_ARMED
+                && id.load(Ordering::Acquire) == slot_id;
+            return Some(!still_live);
+        }
         // Revalidate slot identity after publishing `deferred_remove_id`; if
-        // the slot was concurrently disarmed/reused, revoke ONLY our `slot_id`.
+        // the slot was concurrently disarmed/reused, revoke ONLY our `slot_id`
+        // (leaving any newer `new_id > slot_id` untouched).
         if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id {
             let _ = deferred.compare_exchange(slot_id, 0, Ordering::AcqRel, Ordering::Acquire);
         }

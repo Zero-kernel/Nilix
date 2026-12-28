@@ -6288,7 +6288,7 @@ pub(super) fn sys_mmap(
         }
         // Extract `PerfEventFdOwner` + `owner_cgroup` under PCB lock, then release
         // `held_proc` BEFORE allocating frames/cgroup memory or registering the sampler.
-        // Holding `perf_owner` alive across `init_perf_event_mmap_backing` guarantees a
+        // Holding `perf_owner` alive across `mmap_perf_event_transactional` guarantees a
         // concurrent `close(perf_fd)` cannot run `PerfEventFdOwner::drop` before registration.
         let perf_extract = {
             let proc = held_proc.as_ref().expect("held_proc initialized");
