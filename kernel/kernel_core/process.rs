@@ -9233,6 +9233,15 @@ pub struct ExecAcctExt {
     /// Captured hierarchical cgroup scale for `pending_commit_cgid` at
     /// `pending_commit_gen` (so replay never depends on surviving source history).
     pub pending_commit_post_scale: u64,
+    /// Staged publication monotonic boundary (`pub_mono_ns`) for
+    /// `pending_commit_gen` (A11-1 / B11-02).
+    pub pending_commit_pub_mono_ns: u64,
+    /// Maximum monotonic endpoint (`end_ns`) observed across all intervals
+    /// folded into `pending_commit_gen`; replay only advances `weight_gen` to
+    /// `pending_commit_gen` once `pending_commit_max_end_ns >= pending_commit_pub_mono_ns`
+    /// so residual pre-boundary execution is never prematurely upgraded
+    /// (A11-1 / B11-02).
+    pub pending_commit_max_end_ns: u64,
     /// Exact placed Fair/Idle virtual-runtime total if `pending_commit_gen` commits.
     pub pending_placed_commit_vdelta_ns: u64,
     /// Exact placed Fair/Idle virtual-runtime total if `pending_commit_gen` aborts.
@@ -9273,6 +9282,8 @@ impl ExecAcctExt {
             pending_commit_seq: 0,
             pending_commit_cgid: 0,
             pending_commit_post_scale: 0,
+            pending_commit_pub_mono_ns: 0,
+            pending_commit_max_end_ns: 0,
             pending_placed_commit_vdelta_ns: 0,
             pending_placed_abort_vdelta_ns: 0,
             pending_unplaced_phys_ns: 0,

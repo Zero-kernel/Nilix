@@ -168,8 +168,71 @@ pub const DEFAULT_RT_RUNTIME_US: i64 = 950_000;
 /// Maximum configurable RT period (10 seconds).
 pub const MAX_RT_PERIOD_US: u64 = 10_000_000;
 
-static SYSCTL_RT_PERIOD_US: AtomicU64 = AtomicU64::new(DEFAULT_RT_PERIOD_US);
-static SYSCTL_RT_RUNTIME_US: AtomicI64 = AtomicI64::new(DEFAULT_RT_RUNTIME_US);
+/// Seqlock-protected RT bandwidth configuration `(period_us, runtime_us, cfg_epoch)`
+/// so `rt_bandwidth_account` and `rt_bandwidth_poll_replenish` ALWAYS observe a
+/// coherent `(runtime_us, period_us, cfg_epoch)` snapshot — never a torn pair
+/// across concurrent period/runtime updates (A11-4 / A11-5 / B11-03).
+struct RtBandwidthConfig {
+    seq: AtomicU64,
+    period_us: AtomicU64,
+    runtime_us: AtomicI64,
+    cfg_epoch: AtomicU64,
+}
+
+impl RtBandwidthConfig {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            period_us: AtomicU64::new(DEFAULT_RT_PERIOD_US),
+            runtime_us: AtomicI64::new(DEFAULT_RT_RUNTIME_US),
+            cfg_epoch: AtomicU64::new(0),
+        }
+    }
+}
+
+static RT_BW_CFG: RtBandwidthConfig = RtBandwidthConfig::new();
+
+#[inline]
+fn read_rt_cfg_snapshot() -> (u64, i64, u64) {
+    loop {
+        let s1 = RT_BW_CFG.seq.load(AtomicOrdering::Acquire);
+        if (s1 & 1) != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let period_us = RT_BW_CFG.period_us.load(AtomicOrdering::Relaxed);
+        let runtime_us = RT_BW_CFG.runtime_us.load(AtomicOrdering::Relaxed);
+        let cfg_epoch = RT_BW_CFG.cfg_epoch.load(AtomicOrdering::Relaxed);
+        core::sync::atomic::fence(AtomicOrdering::Acquire);
+        let s2 = RT_BW_CFG.seq.load(AtomicOrdering::Acquire);
+        if s1 == s2 {
+            return (period_us, runtime_us, cfg_epoch);
+        }
+        core::hint::spin_loop();
+    }
+}
+
+#[inline]
+fn write_rt_cfg_locked(period_us: u64, runtime_us: i64, cfg_epoch: u64) {
+    let s = RT_BW_CFG.seq.load(AtomicOrdering::Acquire);
+    RT_BW_CFG
+        .seq
+        .store(s.wrapping_add(1), AtomicOrdering::Release);
+    core::sync::atomic::fence(AtomicOrdering::Release);
+    RT_BW_CFG
+        .period_us
+        .store(period_us, AtomicOrdering::Relaxed);
+    RT_BW_CFG
+        .runtime_us
+        .store(runtime_us, AtomicOrdering::Relaxed);
+    RT_BW_CFG
+        .cfg_epoch
+        .store(cfg_epoch, AtomicOrdering::Relaxed);
+    RT_BW_CFG
+        .seq
+        .store(s.wrapping_add(2), AtomicOrdering::Release);
+}
+
 /// Per-CPU RT bandwidth window state protected by a strict leaf IRQ-masked
 /// spinlock (`inner`), with lock-free atomic mirrors (`published_throttled_until_ns`,
 /// `reset_pending`) so selection, steal, replenishment-due probes, and NO_HZ
@@ -179,6 +242,11 @@ struct RtBandwidthInner {
     period_end_ns: u64,
     consumed_ns: u64,
     throttled_until_ns: u64,
+    /// Last `RT_BW_CFG.cfg_epoch` applied to this CPU window so each
+    /// configuration reset happens strictly once before accepting new-epoch
+    /// charges and a delayed configuration loop never erases charges/throttles
+    /// already established under the new epoch (A11-4 / B11-03).
+    cfg_epoch: u64,
 }
 
 impl RtBandwidthInner {
@@ -188,7 +256,16 @@ impl RtBandwidthInner {
             period_end_ns: 0,
             consumed_ns: 0,
             throttled_until_ns: 0,
+            cfg_epoch: 0,
         }
+    }
+
+    fn clear_for_epoch(&mut self, epoch: u64) {
+        self.period_start_ns = 0;
+        self.period_end_ns = 0;
+        self.consumed_ns = 0;
+        self.throttled_until_ns = 0;
+        self.cfg_epoch = epoch;
     }
 
     fn start_period(&mut self, start_ns: u64, end_ns: u64) {
@@ -263,12 +340,12 @@ pub const fn rt_clock_now_ns(now_mono_ns: u64, fallback_budget_ns: u64) -> u64 {
 
 #[inline]
 pub fn get_rt_period_us() -> u64 {
-    SYSCTL_RT_PERIOD_US.load(AtomicOrdering::Acquire)
+    read_rt_cfg_snapshot().0
 }
 
 #[inline]
 pub fn get_rt_runtime_us() -> i64 {
-    SYSCTL_RT_RUNTIME_US.load(AtomicOrdering::Acquire)
+    read_rt_cfg_snapshot().1
 }
 
 pub fn set_rt_period_us(period_us: u64) -> Result<(), ()> {
@@ -276,62 +353,94 @@ pub fn set_rt_period_us(period_us: u64) -> Result<(), ()> {
         return Err(());
     }
     let _cfg_guard = SYSCTL_RT_CFG_LOCK.lock();
-    let runtime = get_rt_runtime_us();
+    let (_, runtime, cfg_epoch) = read_rt_cfg_snapshot();
     if runtime >= 0 && (runtime as u64) > period_us {
         return Err(());
     }
-    SYSCTL_RT_PERIOD_US.store(period_us, AtomicOrdering::Release);
+    write_rt_cfg_locked(period_us, runtime, cfg_epoch);
     Ok(())
 }
 
 pub fn set_rt_runtime_us(runtime_us: i64) -> Result<(), ()> {
+    set_rt_runtime_us_inner(runtime_us, || {})
+}
+
+#[cfg(test)]
+pub fn set_rt_runtime_us_with_hook(
+    runtime_us: i64,
+    on_after_cfg_publish_before_windows: impl FnOnce(),
+) -> Result<(), ()> {
+    set_rt_runtime_us_inner(runtime_us, on_after_cfg_publish_before_windows)
+}
+
+fn set_rt_runtime_us_inner(
+    runtime_us: i64,
+    on_after_cfg_publish_before_windows: impl FnOnce(),
+) -> Result<(), ()> {
     let kick_mask = {
         let _cfg_guard = SYSCTL_RT_CFG_LOCK.lock();
-        let period_us = get_rt_period_us();
+        let (period_us, old_runtime_us, old_epoch) = read_rt_cfg_snapshot();
         if runtime_us < -1 || (runtime_us >= 0 && (runtime_us as u64) > period_us) {
             return Err(());
         }
-        let old_runtime_us = get_rt_runtime_us();
-        SYSCTL_RT_RUNTIME_US.store(runtime_us, AtomicOrdering::Release);
+        let resets_windows = runtime_us <= 0 || old_runtime_us == 0;
+        let new_epoch = if resets_windows {
+            old_epoch.wrapping_add(1).max(1)
+        } else {
+            old_epoch
+        };
+        write_rt_cfg_locked(period_us, runtime_us, new_epoch);
+        on_after_cfg_publish_before_windows();
         let restores_eligibility = runtime_us < 0
             || (old_runtime_us == 0 && runtime_us > 0)
             || (old_runtime_us > 0 && runtime_us > old_runtime_us);
         let mut mask = 0u64;
-        if runtime_us <= 0 || restores_eligibility {
+        if resets_windows || restores_eligibility {
             for (cpu, window) in RT_BW_WINDOWS.iter().enumerate() {
                 let notify = without_irqs(|| {
                     let mut inner = window.inner.lock();
                     let was_throttled = inner.throttled_until_ns != 0 || old_runtime_us == 0;
-                    if runtime_us <= 0 {
-                        inner.throttled_until_ns = 0;
-                        window
-                            .published_throttled_until_ns
-                            .store(0, AtomicOrdering::Release);
-                        window.reset_pending.store(true, AtomicOrdering::Release);
-                        if runtime_us < 0 && was_throttled {
+                    if runtime_us < 0 {
+                        if inner.cfg_epoch < new_epoch {
+                            inner.clear_for_epoch(new_epoch);
+                            window
+                                .published_throttled_until_ns
+                                .store(0, AtomicOrdering::Release);
+                            window.reset_pending.store(true, AtomicOrdering::Release);
+                        }
+                        // Preserve any previously armed `unthrottle_notify_pending`
+                        // across repeated `-1` writes (A11-7)!
+                        if was_throttled {
                             window
                                 .unthrottle_notify_pending
                                 .store(true, AtomicOrdering::Release);
                             true
                         } else {
-                            window
-                                .unthrottle_notify_pending
-                                .store(false, AtomicOrdering::Release);
                             false
                         }
-                    } else if old_runtime_us == 0 {
-                        // Transitioning from zero-runtime (`0`) back to positive
-                        // runtime restores RT eligibility across all CPUs: start
-                        // a fresh window and arm explicit reschedule notification
-                        // (A10-MAJOR-05).
-                        inner.period_start_ns = 0;
-                        inner.period_end_ns = 0;
-                        inner.consumed_ns = 0;
-                        inner.throttled_until_ns = 0;
+                    } else if runtime_us == 0 {
+                        if inner.cfg_epoch < new_epoch {
+                            inner.clear_for_epoch(new_epoch);
+                            window
+                                .published_throttled_until_ns
+                                .store(0, AtomicOrdering::Release);
+                            window.reset_pending.store(true, AtomicOrdering::Release);
+                        }
                         window
-                            .published_throttled_until_ns
-                            .store(0, AtomicOrdering::Release);
-                        window.reset_pending.store(true, AtomicOrdering::Release);
+                            .unthrottle_notify_pending
+                            .store(false, AtomicOrdering::Release);
+                        false
+                    } else if old_runtime_us == 0 {
+                        // Transitioning `0 -> positive`: reset window ONLY if a
+                        // concurrent `rt_bandwidth_account` has NOT already
+                        // initialized `new_epoch` and charged execution (A11-4 / B11-03).
+                        if inner.cfg_epoch < new_epoch {
+                            inner.clear_for_epoch(new_epoch);
+                            window
+                                .published_throttled_until_ns
+                                .store(0, AtomicOrdering::Release);
+                            window.reset_pending.store(true, AtomicOrdering::Release);
+                        }
                         window
                             .unthrottle_notify_pending
                             .store(true, AtomicOrdering::Release);
@@ -381,15 +490,13 @@ fn without_irqs<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(any(test, feature = "host_harness"))]
 pub fn reset_rt_bandwidth_for_test() {
     let _cfg_guard = SYSCTL_RT_CFG_LOCK.lock();
-    SYSCTL_RT_PERIOD_US.store(DEFAULT_RT_PERIOD_US, AtomicOrdering::Release);
-    SYSCTL_RT_RUNTIME_US.store(DEFAULT_RT_RUNTIME_US, AtomicOrdering::Release);
+    let (_, _, old_epoch) = read_rt_cfg_snapshot();
+    let new_epoch = old_epoch.wrapping_add(1).max(1);
+    write_rt_cfg_locked(DEFAULT_RT_PERIOD_US, DEFAULT_RT_RUNTIME_US, new_epoch);
     for window in &RT_BW_WINDOWS {
         without_irqs(|| {
             let mut inner = window.inner.lock();
-            inner.period_start_ns = 0;
-            inner.period_end_ns = 0;
-            inner.consumed_ns = 0;
-            inner.throttled_until_ns = 0;
+            inner.clear_for_epoch(new_epoch);
             window
                 .published_throttled_until_ns
                 .store(0, AtomicOrdering::Release);
@@ -547,7 +654,14 @@ fn rt_bandwidth_account_inner(
     let window = &RT_BW_WINDOWS[cpu];
     without_irqs(|| {
         let mut inner = window.inner.lock();
-        let runtime_us = get_rt_runtime_us();
+        let (period_us, runtime_us, cfg_epoch) = read_rt_cfg_snapshot();
+        if inner.cfg_epoch < cfg_epoch {
+            inner.clear_for_epoch(cfg_epoch);
+            window
+                .published_throttled_until_ns
+                .store(0, AtomicOrdering::Release);
+            window.reset_pending.store(false, AtomicOrdering::Release);
+        }
         if runtime_us < 0 {
             return false;
         }
@@ -558,7 +672,7 @@ fn rt_bandwidth_account_inner(
                 .store(0, AtomicOrdering::Release);
             return true;
         }
-        let period_ns = get_rt_period_us().saturating_mul(1_000).max(1_000);
+        let period_ns = period_us.saturating_mul(1_000).max(1_000);
         let runtime_ns = (runtime_us as u64).saturating_mul(1_000);
         let reset = window.reset_pending.swap(false, AtomicOrdering::AcqRel);
         let charge_ns = if reset || inner.period_end_ns == 0 {
@@ -616,10 +730,18 @@ pub fn rt_bandwidth_poll_replenish(cpu: usize, now_ns: u64) -> bool {
     }
     without_irqs(|| {
         let mut inner = window.inner.lock();
-        if get_rt_runtime_us() == 0 {
+        let (period_us, runtime_us, cfg_epoch) = read_rt_cfg_snapshot();
+        if runtime_us == 0 {
             return false;
         }
-        let period_ns = get_rt_period_us().saturating_mul(1_000).max(1_000);
+        if inner.cfg_epoch < cfg_epoch {
+            inner.clear_for_epoch(cfg_epoch);
+            window
+                .published_throttled_until_ns
+                .store(0, AtomicOrdering::Release);
+            window.reset_pending.store(false, AtomicOrdering::Release);
+        }
+        let period_ns = period_us.saturating_mul(1_000).max(1_000);
         let notify_unthrottle = window
             .unthrottle_notify_pending
             .swap(false, AtomicOrdering::AcqRel);
@@ -1495,7 +1617,8 @@ impl EevdfEntity {
     }
 
     /// Account `delta_ns` of fair execution and return `true` if the current
-    /// EEVDF slice expired (triggering deadline renewal and a reschedule check).
+    /// EEVDF slice expired (strictly physical exhaustion with associative
+    /// overshoot carry — A10-MINOR-01 / A11-6 / B10-M04 / B11-06).
     #[inline]
     pub fn account_fair_exec(&mut self, delta_ns: u64) -> bool {
         if delta_ns == 0 {
@@ -1504,18 +1627,8 @@ impl EevdfEntity {
         let delta_v = calc_delta_fair(delta_ns, self.weight).min((i64::MAX / 4) as u64) as i64;
         self.vruntime = self.vruntime.wrapping_add(delta_v);
         let phys_expired = self.consume_physical_slice_carrying_overshoot(delta_ns, self.slice_ns);
-        if phys_expired {
-            self.recompute_vdeadline_for_remaining();
-            true
-        } else if vruntime_before_or_eq(self.vdeadline, self.vruntime) {
-            self.short_burst = false;
-            self.burst_slice_expired = true;
-            self.slice_remaining_ns = self.slice_ns;
-            self.vdeadline = calc_vdeadline(self.vruntime, self.slice_ns, self.weight);
-            true
-        } else {
-            false
-        }
+        self.recompute_vdeadline_for_remaining();
+        phys_expired
     }
 
     /// Apply previously settled unplaced Fair execution whose virtual-runtime
@@ -2027,8 +2140,9 @@ fn consume_fair_physical_slice_with_overshoot(
     expired
 }
 
-/// Charge `delta_ns` of placed Fair/Idle execution with associative overshoot
-/// carry and uclamp slice graduation (A10-MINOR-01 / B10-M04).
+/// Charge `delta_ns` of placed Fair/Idle execution with strict physical
+/// associative overshoot carry and uclamp slice graduation
+/// (A10-MINOR-01 / A11-6 / B10-M04 / B11-06).
 #[inline]
 fn account_fair_exec_with_graduation(proc: &mut crate::process::Process, delta_ns: u64) -> bool {
     if delta_ns == 0 {
@@ -2038,14 +2152,10 @@ fn account_fair_exec_with_graduation(proc: &mut crate::process::Process, delta_n
         calc_delta_fair(delta_ns, proc.eevdf.weight.max(1)).min((i64::MAX / 4) as u64) as i64;
     proc.eevdf.vruntime = proc.eevdf.vruntime.wrapping_add(delta_v);
     let phys_expired = consume_fair_physical_slice_with_overshoot(proc, delta_ns);
-    if phys_expired {
-        true
-    } else if vruntime_before_or_eq(proc.eevdf.vdeadline, proc.eevdf.vruntime) {
-        renew_expired_fair_slice(proc);
-        true
-    } else {
-        false
+    if !phys_expired {
+        proc.eevdf.recompute_vdeadline_for_remaining();
     }
+    phys_expired
 }
 
 /// Apply replayed Fair/Idle virtual runtime (either already physically charged
@@ -2142,7 +2252,7 @@ fn compute_staged_commit_and_abort_vdeltas(
             &mut transitions,
         );
         if n > 0 {
-            let split_end = end_ns.min(pub_mono_ns);
+            let split_end = pub_mono_ns.clamp(start_ns, end_ns);
             let mut cur_w = base_w;
             let mut cursor = start_ns;
             let mut v_commit = 0u64;
@@ -2214,6 +2324,8 @@ fn fold_into_pending_commit_totals(
     pub_seq: u64,
     cgroup_id: u64,
     post_scale: u64,
+    pub_mono_ns: u64,
+    end_ns: u64,
     placed: bool,
     phys_ns: u64,
     v_commit: u64,
@@ -2226,8 +2338,18 @@ fn fold_into_pending_commit_totals(
         ext.pending_commit_seq = pub_seq;
         ext.pending_commit_cgid = cgroup_id;
         ext.pending_commit_post_scale = post_scale;
-    } else if ext.pending_commit_cgid == cgroup_id && post_scale != 0 {
-        ext.pending_commit_post_scale = post_scale;
+        ext.pending_commit_pub_mono_ns = pub_mono_ns;
+        ext.pending_commit_max_end_ns = end_ns;
+    } else {
+        if ext.pending_commit_cgid == cgroup_id && post_scale != 0 {
+            ext.pending_commit_post_scale = post_scale;
+        }
+        if ext.pending_commit_pub_mono_ns == 0 {
+            ext.pending_commit_pub_mono_ns = pub_mono_ns;
+        }
+        if end_ns > ext.pending_commit_max_end_ns {
+            ext.pending_commit_max_end_ns = end_ns;
+        }
     }
     if placed {
         ext.pending_placed_commit_vdelta_ns =
@@ -2326,6 +2448,8 @@ fn buffer_unresolved_fair_weight_exec(
             pub_seq,
             cgid,
             post_scale,
+            pub_mono_ns,
+            now_mono_ns,
             placed,
             delta_ns,
             v_commit,
@@ -2443,6 +2567,8 @@ fn buffer_unresolved_fair_weight_exec(
                     staged_seq,
                     seg.cgroup_id,
                     seg.post_scale,
+                    pub_mono_ns,
+                    seg.end_ns,
                     seg.placed,
                     phys,
                     v_c,
@@ -2479,7 +2605,7 @@ fn replay_unresolved_weight_seg(
         staged_info,
         Some((_, seq, true)) if seg.pub_seq == 0 || seq == seg.pub_seq
     );
-    let vdelta = if committed_match {
+    let (vdelta, reached_boundary) = if committed_match {
         let (pub_mono_ns, _, _) = staged_info.unwrap();
         let (com_gen, _) = crate::cgroup::weight_pub_snapshot();
         let (v_commit, _) = compute_staged_commit_and_abort_vdeltas(
@@ -2494,18 +2620,21 @@ fn replay_unresolved_weight_seg(
             seg.policy,
             seg.nice,
         );
-        v_commit
+        (v_commit, seg.end_ns >= pub_mono_ns)
     } else {
-        calc_delta_fair(phys_ns, seg.pre_weight.max(1))
+        (calc_delta_fair(phys_ns, seg.pre_weight.max(1)), false)
     };
 
-    let slice_expired =
-        apply_replayed_fair_vdelta(proc, seg.slice_applied, phys_ns, vdelta, tick_ns);
-
-    if committed_match && seg.cgroup_id == proc.cgroup_id && seg.post_scale != 0 {
+    // Install committed weight BEFORE adjusting `vlag` (A11-3) and ONLY when
+    // replayed execution has reached `pub_mono_ns` (A11-1 / B11-02) so pre-
+    // boundary residual execution is never prematurely upgraded and wakeup-lag
+    // clamping uses the post-reweight bound.
+    if committed_match && reached_boundary && seg.cgroup_id == proc.cgroup_id && seg.post_scale != 0
+    {
         proc.apply_eevdf_weight_scale_if_newer(seg.post_scale, seg.target_gen);
     }
-    slice_expired
+
+    apply_replayed_fair_vdelta(proc, seg.slice_applied, phys_ns, vdelta, tick_ns)
 }
 
 /// Replay any Fair/Idle execution buffered or accumulated during a
@@ -2593,6 +2722,8 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
                             staged_seq,
                             seg.cgroup_id,
                             seg.post_scale,
+                            pub_mono_ns,
+                            seg.end_ns,
                             seg.placed,
                             phys,
                             v_c,
@@ -2616,11 +2747,13 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
         if !still_in_flight {
             let committed =
                 crate::cgroup::weight_gen_committed_seq(pending_gen) == Some(pending_seq);
-            let (cgid, post_scale, placed_v, unplaced_phys, unplaced_v) = {
+            let (cgid, post_scale, pub_mono_ns, max_end_ns, placed_v, unplaced_phys, unplaced_v) = {
                 let ext = proc.exec_ext_mut();
                 let was_pending = ext.has_unresolved_weight_work();
                 let cgid = ext.pending_commit_cgid;
                 let post_scale = ext.pending_commit_post_scale;
+                let pub_mono_ns = ext.pending_commit_pub_mono_ns;
+                let max_end_ns = ext.pending_commit_max_end_ns;
                 let placed_v = if committed {
                     ext.pending_placed_commit_vdelta_ns
                 } else {
@@ -2636,6 +2769,8 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
                 ext.pending_commit_seq = 0;
                 ext.pending_commit_cgid = 0;
                 ext.pending_commit_post_scale = 0;
+                ext.pending_commit_pub_mono_ns = 0;
+                ext.pending_commit_max_end_ns = 0;
                 ext.pending_placed_commit_vdelta_ns = 0;
                 ext.pending_placed_abort_vdelta_ns = 0;
                 ext.pending_unplaced_phys_ns = 0;
@@ -2644,17 +2779,29 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
                 if was_pending && !ext.has_unresolved_weight_work() {
                     dec_unresolved_weight_pending();
                 }
-                (cgid, post_scale, placed_v, unplaced_phys, unplaced_v)
+                (
+                    cgid,
+                    post_scale,
+                    pub_mono_ns,
+                    max_end_ns,
+                    placed_v,
+                    unplaced_phys,
+                    unplaced_v,
+                )
             };
+            // Advance live `eevdf.weight` / `weight_gen` BEFORE `apply_replayed_fair_vdelta`
+            // (so `clamp_wakeup_lag` uses the post-reweight bound — A11-3) AND ONLY when
+            // replayed execution has reached `pub_mono_ns` (so residual pre-boundary
+            // execution is never prematurely upgraded — A11-1 / B11-02).
+            if committed && cgid == proc.cgroup_id && post_scale != 0 && max_end_ns >= pub_mono_ns {
+                proc.apply_eevdf_weight_scale_if_newer(post_scale, pending_gen);
+            }
             if placed_v > 0 {
                 let _ = apply_replayed_fair_vdelta(proc, true, 0, placed_v, tick_ns);
             }
             if unplaced_phys > 0 || unplaced_v > 0 {
                 slice_expired |=
                     apply_replayed_fair_vdelta(proc, false, unplaced_phys, unplaced_v, tick_ns);
-            }
-            if committed && cgid == proc.cgroup_id && post_scale != 0 {
-                proc.apply_eevdf_weight_scale_if_newer(post_scale, pending_gen);
             }
         }
     }
@@ -11118,13 +11265,43 @@ mod tests {
             );
         }
 
-        // C9-m3 / B10-M02 / C10-m1 / C10-m2: Full-ring (8+ prior transitions) unwind
-        // rollback MUST restore overwritten history bit-for-bit, restore `limits.cpu_weight`,
-        // leave `weight_pub_quiescent_state_for_test()` clean, AND replay staged work as
-        // ABORTED (`v_abort`) even after a later publication reuses the same generation!
+        // C9-m3 / B10-M02 / C10-m1 / C10-m2 / C11-m1 / C11-m2:
+        // (a) Panic inside `on_before_commit` on a fresh cgroup (initial `limits.cpu_weight == None`)
+        //     restores `limits().cpu_weight == None` and quiescent state cleanly (C11-m1);
+        // (b) Full-ring (8+ prior transitions) unwind rollback inside `on_after_sample_before_commit`
+        //     restores overwritten history bit-for-bit, restores `limits().cpu_weight == Some(190)`,
+        //     AND replays staged work as ABORTED (`v_abort`) even after deterministic same-generation
+        //     reuse (`gen_reused == aborted_gen && committed_seq != aborted_seq`, C11-m2)!
         {
             let cg_unwind = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("cg unwind");
             cleanup.cgs.push(cg_unwind.id());
+            assert_eq!(cg_unwind.limits().cpu_weight, None);
+            let r1 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = cg_unwind.set_limit_with_clock_and_hooks(
+                    CgroupLimits {
+                        cpu_weight: Some(250),
+                        ..Default::default()
+                    },
+                    || (79_000_000, 79_000_000),
+                    || panic!("simulated before_commit failure"),
+                    || {},
+                );
+            }));
+            assert!(r1.is_err());
+            let (q1_com, q1_pub, q1_stage, q1_root) = cgroup::weight_pub_quiescent_state_for_test();
+            assert_eq!(q1_stage, 0);
+            assert_eq!(q1_root, 0);
+            assert_eq!(q1_pub, q1_com);
+            assert_eq!(
+                cg_unwind.limits().cpu_weight,
+                None,
+                "on_before_commit unwind must restore original Option<u32> None limit (C11-m1)"
+            );
+            assert_eq!(
+                cgroup::effective_cpu_weight_scale_blocking(cg_unwind.id()),
+                Some(100)
+            );
+
             let mut gen_before_ring = cgroup::cpu_weight_generation();
             for i in 1..=9u32 {
                 let w = 100 + i * 10;
@@ -11164,72 +11341,330 @@ mod tests {
                 let mut p = pcb_abort.lock();
                 p.cgroup_id = cg_unwind.id();
                 p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
                 p.apply_eevdf_weight_scale(190, com_before_abort);
                 p.eevdf.place(90_000_000, false);
             }
             let pre_w_abort = pcb_abort.lock().eevdf.weight;
 
-            let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = cg_unwind.set_limit_with_clock_and_hooks(
+            // Deterministically verify same-generation reuse after abort (C11-m2):
+            // retry if an unrelated parallel `delete_cgroup` happened to advance
+            // the global generation between rollback and the follow-up commit.
+            let mut reused_same_gen = false;
+            for attempt in 0..8u64 {
+                let cur_com = cgroup::cpu_weight_generation();
+                {
+                    let mut p = pcb_abort.lock();
+                    p.apply_eevdf_weight_scale(190, cur_com);
+                    p.eevdf.place(90_000_000, false);
+                }
+                let captured_aborted = core::cell::Cell::new((0u64, 0u64));
+                let r2 = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = cg_unwind.set_limit_with_clock_and_hooks(
+                        CgroupLimits {
+                            cpu_weight: Some(400),
+                            ..Default::default()
+                        },
+                        || (90_400_000, 90_000_000),
+                        || {},
+                        || {
+                            let mut p = pcb_abort.lock();
+                            let _ =
+                                account_fair_slice_update_at(&mut p, 600_000, 90_600_000, TICK_NS);
+                            captured_aborted.set((
+                                p.exec_ext().pending_commit_gen,
+                                p.exec_ext().pending_commit_seq,
+                            ));
+                            panic!("simulated full-ring after_sample failure");
+                        },
+                    );
+                }));
+                assert!(r2.is_err());
+                let (aborted_gen, aborted_seq) = captured_aborted.get();
+                assert_ne!(aborted_gen, 0);
+                assert_ne!(aborted_seq, 0);
+                // C10-m1: Atomic quiescent-state snapshot under `CPU_WEIGHT_PUBLISH_LOCK`!
+                let (q_com, q_pub, q_stage, q_root) = cgroup::weight_pub_quiescent_state_for_test();
+                assert_eq!(q_stage, 0);
+                assert_eq!(q_root, 0);
+                assert_eq!(q_pub, q_com);
+                assert_eq!(
+                    cg_unwind.limits().cpu_weight,
+                    Some(190),
+                    "full-ring unwind must restore limits().cpu_weight == Some(190) (C11-m1)"
+                );
+                assert_eq!(
+                    cgroup::effective_cpu_weight_scale_blocking(cg_unwind.id()),
+                    Some(190)
+                );
+                if attempt == 0 {
+                    // B10-M02 / C10-m2: Full 8-entry ring history must be IDENTICAL bit-for-bit!
+                    let mut hist_after = [cgroup::WeightTransition::default(); 16];
+                    let (n_after, comp_after) = cgroup::collect_weight_transitions_after(
+                        cg_unwind.id(),
+                        gen_before_ring,
+                        com_before_abort,
+                        &mut hist_after,
+                    );
+                    assert_eq!(n_after, n_before);
+                    assert_eq!(comp_after, comp_before);
+                    assert_eq!(
+                        &hist_after[..n_after],
+                        &hist_before[..n_before],
+                        "full-ring unwind rollback must restore overwritten history bit-for-bit (B10-M02 / C10-m2)"
+                    );
+                }
+
+                // Commit weight 500 reusing `aborted_gen` BEFORE flushing `pcb_abort`!
+                cg_unwind
+                    .set_limit_with_clock(
+                        CgroupLimits {
+                            cpu_weight: Some(500),
+                            ..Default::default()
+                        },
+                        || (92_000_000 + attempt * 100_000, 92_000_000),
+                    )
+                    .expect("post-unwind weight 500");
+                let committed_seq_at_aborted = cgroup::weight_gen_committed_seq(aborted_gen);
+                {
+                    let mut p = pcb_abort.lock();
+                    let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                    assert!(!p.exec_ext().has_unresolved_weight_work());
+                    assert_eq!(
+                        p.eevdf.vruntime,
+                        90_000_000 + calc_delta_fair(600_000, pre_w_abort) as i64,
+                        "aborted publication staged exec must replay at v_abort even after gen reuse (A10-MAJOR-02 / C10-m2 / C11-m2)"
+                    );
+                }
+                if let Some(new_seq) = committed_seq_at_aborted {
+                    assert_ne!(
+                        new_seq, aborted_seq,
+                        "reused generation must carry a distinct committed pub_seq (C11-m2)"
+                    );
+                    reused_same_gen = true;
+                    break;
+                }
+                cg_unwind
+                    .set_limit_with_clock(
+                        CgroupLimits {
+                            cpu_weight: Some(190),
+                            ..Default::default()
+                        },
+                        || (92_050_000 + attempt * 100_000, 92_000_000),
+                    )
+                    .expect("restore 190 for reuse retry");
+            }
+            assert!(
+                reused_same_gen,
+                "must deterministically exercise same-generation reuse with distinct pub_seq (C11-m2)"
+            );
+        }
+
+        // Round 12 regressions covering A11-1..A11-7 & B11-02..B11-06:
+        {
+            // (a) A11-1 / B11-02: Pre-boundary staged sample [10.0, 10.2] with pub at 10.4
+            // MUST NOT advance weight_gen on replay, so [10.2, 10.6] splits at 10.4 ->
+            // total 200us@1024 + 200us@1024 + 200us@2048 = 500_000 ns (NOT 400_000)!
+            let cg_pre = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("cg pre");
+            cleanup.cgs.push(cg_pre.id());
+            let g0 = cgroup::cpu_weight_generation();
+            let pcb_pre = Process::try_new_pcb(
+                910_612,
+                0,
+                ProcessNameSnapshot::from_parts("r12_pre", ""),
+                120,
+            )
+            .expect("pre pcb");
+            {
+                let mut p = pcb_pre.lock();
+                p.cgroup_id = cg_pre.id();
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.apply_eevdf_weight_scale(100, g0);
+                p.eevdf.place(10_000_000, false);
+            }
+            cg_pre
+                .set_limit_with_clock_and_hooks(
                     CgroupLimits {
-                        cpu_weight: Some(400),
+                        cpu_weight: Some(200),
                         ..Default::default()
                     },
-                    || (90_400_000, 90_000_000),
+                    || (10_400_000, 10_000_000),
                     || {},
                     || {
-                        let mut p = pcb_abort.lock();
-                        let _ = account_fair_slice_update_at(&mut p, 600_000, 90_600_000, TICK_NS);
-                        panic!("simulated full-ring after_sample failure");
+                        let mut p = pcb_pre.lock();
+                        assert!(!account_fair_slice_update_at(
+                            &mut p, 200_000, 10_200_000, TICK_NS
+                        ));
                     },
+                )
+                .expect("publish cg_pre 200");
+            {
+                let mut p = pcb_pre.lock();
+                let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                assert_eq!(p.eevdf.vruntime, 10_200_000);
+                assert_eq!(
+                    p.eevdf.weight, 1024,
+                    "pre-boundary replay must NOT prematurely upgrade live weight before 10.4 ms (A11-1 / B11-02)"
                 );
-            }));
-            assert!(r2.is_err());
-            // C10-m1: Atomic quiescent-state snapshot under `CPU_WEIGHT_PUBLISH_LOCK`!
-            let (q_com, q_pub, q_stage, q_root) = cgroup::weight_pub_quiescent_state_for_test();
-            assert_eq!(q_stage, 0);
-            assert_eq!(q_root, 0);
-            assert_eq!(q_pub, q_com);
-            assert_eq!(
-                cgroup::effective_cpu_weight_scale_blocking(cg_unwind.id()),
-                Some(190)
-            );
-            // B10-M02 / C10-m2: Full 8-entry ring history must be IDENTICAL bit-for-bit!
-            let mut hist_after = [cgroup::WeightTransition::default(); 16];
-            let (n_after, comp_after) = cgroup::collect_weight_transitions_after(
-                cg_unwind.id(),
-                gen_before_ring,
-                com_before_abort,
-                &mut hist_after,
-            );
-            assert_eq!(n_after, n_before);
-            assert_eq!(comp_after, comp_before);
-            assert_eq!(
-                &hist_after[..n_after],
-                &hist_before[..n_before],
-                "full-ring unwind rollback must restore overwritten history bit-for-bit (B10-M02 / C10-m2)"
-            );
+                let _ = account_fair_slice_update_at(&mut p, 400_000, 10_600_000, TICK_NS);
+                assert_eq!(
+                    p.eevdf.vruntime, 10_500_000,
+                    "residual [10.2, 10.6] must split at 10.4 ms yielding exact 500_000 ns total (A11-1 / B11-02)"
+                );
+                assert_eq!(p.eevdf.weight, 2048);
+            }
 
-            // Now commit a new publication reusing the same generation number BEFORE flushing
-            // `pcb_abort`: `pub_seq` mismatch MUST still detect the earlier abort and replay `v_abort`!
-            cg_unwind
-                .set_limit_with_clock(
+            // (b) A11-2 / B11-04: Prior committed transition + staged interval [10.5, 10.6]
+            // strictly after pub_mono_ns = 10.4 MUST charge 100 us (NOT 200 us)!
+            let (vc, va) = compute_staged_commit_and_abort_vdeltas(
+                cg_pre.id(),
+                g0,
+                cgroup::cpu_weight_generation(),
+                10_500_000,
+                10_600_000,
+                10_400_000,
+                1024,
+                4096,
+                SCHED_OTHER,
+                0,
+            );
+            assert_eq!(
+                vc,
+                calc_delta_fair(100_000, 4096),
+                "post-pub interval with prior committed transition must clamp split_end to [start, end] (A11-2 / B11-04)"
+            );
+            assert_eq!(va, calc_delta_fair(100_000, 2048));
+
+            // (c) A11-3: Reweight 1024 -> 512 with 4 ms slice, 0 saved lag, and 3 ms
+            // post-boundary exec -> must preserve full -6_000_000 vlag (NOT truncate to -4_000_000)!
+            let cg_down = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("cg down");
+            cleanup.cgs.push(cg_down.id());
+            let gd0 = cgroup::cpu_weight_generation();
+            let pcb_down = Process::try_new_pcb(
+                910_613,
+                0,
+                ProcessNameSnapshot::from_parts("r12_dwn", ""),
+                120,
+            )
+            .expect("down pcb");
+            {
+                let mut p = pcb_down.lock();
+                p.cgroup_id = cg_down.id();
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.apply_eevdf_weight_scale(100, gd0);
+                p.eevdf.place(10_000_000, false);
+            }
+            cg_down
+                .set_limit_with_clock_and_hooks(
                     CgroupLimits {
-                        cpu_weight: Some(500),
+                        cpu_weight: Some(50),
                         ..Default::default()
                     },
-                    || (92_000_000, 92_000_000),
+                    || (10_000_000, 10_000_000),
+                    || {},
+                    || {
+                        let mut p = pcb_down.lock();
+                        assert!(!account_fair_slice_update_at(
+                            &mut p, 3_000_000, 13_000_000, TICK_NS
+                        ));
+                        p.eevdf
+                            .save_lag_for_reason(10_000_000, DequeueReason::Migration);
+                    },
                 )
-                .expect("post-unwind weight 500");
+                .expect("publish cg_down 50");
             {
-                let mut p = pcb_abort.lock();
+                let mut p = pcb_down.lock();
                 let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
-                assert!(!p.exec_ext().has_unresolved_weight_work());
+                assert_eq!(p.eevdf.weight, 512);
                 assert_eq!(
-                    p.eevdf.vruntime,
-                    90_000_000 + calc_delta_fair(600_000, pre_w_abort) as i64,
-                    "aborted publication staged exec must replay at v_abort even after gen reuse (A10-MAJOR-02 / C10-m2)"
+                    p.eevdf.vlag, -6_000_000,
+                    "replay must install committed lower weight BEFORE clamping adjusted vlag (A11-3)"
                 );
+                assert!(!place_eevdf_and_apply_unplaced(
+                    &mut p, 20_000_000, false, TICK_NS
+                ));
+                assert_eq!(p.eevdf.vruntime, 26_000_000);
+            }
+
+            // (d) A11-6 / B11-06: Strict physical-slice associativity at virtual rounding
+            // boundaries (weight 3072: 3_999_999 + 2 vs 4_000_001; weight 2048: 400_000 on 400_001)!
+            {
+                let mut e1 = EevdfEntity::new_initial(3072);
+                e1.short_burst = false;
+                e1.slice_ns = DEFAULT_SLICE_NS;
+                e1.place(0, false);
+                assert!(!e1.account_fair_exec(3_999_999));
+                assert!(e1.account_fair_exec(2));
+                let mut e2 = EevdfEntity::new_initial(3072);
+                e2.short_burst = false;
+                e2.slice_ns = DEFAULT_SLICE_NS;
+                e2.place(0, false);
+                assert!(e2.account_fair_exec(4_000_001));
+                assert_eq!(
+                    e1.slice_remaining_ns, e2.slice_remaining_ns,
+                    "split vs unsplit physical-slice carry must match at weight 3072 rounding boundary (A11-6)"
+                );
+                assert_eq!(e1.slice_remaining_ns, 3_999_999);
+
+                let mut e3 = EevdfEntity::new_initial(2048);
+                e3.short_burst = false;
+                e3.slice_ns = DEFAULT_SLICE_NS;
+                e3.place(0, false);
+                e3.slice_remaining_ns = 400_001;
+                e3.recompute_vdeadline_for_remaining();
+                assert!(
+                    !e3.account_fair_exec(400_000),
+                    "1 ns physical residual must not expire early due to integer vruntime rounding (B11-06)"
+                );
+                assert_eq!(e3.slice_remaining_ns, 1);
+            }
+
+            // (e) A11-4 / B11-03 & A11-7: Reverse 0->positive race (accounter throttles BEFORE
+            // setter locks CPU 0 -> setter MUST NOT clear the fresh throttle!) AND repeated `-1`
+            // writes MUST preserve `unthrottle_notify_pending`!
+            {
+                reset_rt_bandwidth_for_test();
+                set_rt_runtime_us(0).expect("set rt_runtime=0 for reverse race");
+                let b_enter = std::sync::Arc::new(std::sync::Barrier::new(2));
+                let b_release = std::sync::Arc::new(std::sync::Barrier::new(2));
+                let be = std::sync::Arc::clone(&b_enter);
+                let br = std::sync::Arc::clone(&b_release);
+                let t_set = std::thread::spawn(move || {
+                    set_rt_runtime_us_with_hook(50_000, || {
+                        be.wait();
+                        br.wait();
+                    })
+                    .expect("hooked 0->50000");
+                });
+                b_enter.wait();
+                // Config published `50_000` with new epoch BEFORE setter locked CPU 0!
+                // Charge 60 ms on CPU 0 now to establish a fresh finite throttle!
+                assert!(rt_bandwidth_account(
+                    0,
+                    4_050_000_000,
+                    SchedClass::RealTime,
+                    60_000_000
+                ));
+                let fresh_until =
+                    rt_bandwidth_throttled_until_ns(0).expect("fresh throttle under new epoch");
+                b_release.wait();
+                t_set.join().expect("join setter");
+                assert_eq!(
+                    rt_bandwidth_throttled_until_ns(0),
+                    Some(fresh_until),
+                    "0->positive config loop must NEVER erase charges/throttle already recorded under the new epoch (A11-4 / B11-03)"
+                );
+
+                // A11-7: Repeated `-1` writes MUST preserve pending unthrottle notification!
+                set_rt_runtime_us(-1).expect("first -1");
+                set_rt_runtime_us(-1).expect("second -1");
+                assert!(
+                    rt_bandwidth_replenish_due(0, 4_060_000_000),
+                    "repeated -1 write must preserve unthrottle_notify_pending (A11-7)"
+                );
+                assert!(rt_bandwidth_poll_replenish(0, 4_060_000_000));
             }
         }
 

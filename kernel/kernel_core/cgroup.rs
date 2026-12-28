@@ -1736,9 +1736,34 @@ fn weight_hist_hash(cgroup_id: CgroupId) -> usize {
     ((cgroup_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 51) as usize & WEIGHT_HIST_INDEX_MASK
 }
 
+/// Previous contents of a `WEIGHT_GEN_PUB_MONO` ring slot overwritten during
+/// staging, so aborting a publication `g + 256` restores the earlier committed
+/// entry for `g` bit-for-bit instead of destroying it (B11-05).
+#[derive(Clone, Copy)]
+struct PrevWeightGenPubMono {
+    slot_idx: usize,
+    gen: u64,
+    pub_mono_ns: u64,
+    pub_seq: u64,
+    committed: u8,
+}
+
 #[inline]
-fn record_weight_gen_pub_mono_locked(gen: u64, pub_mono_ns: u64, pub_seq: u64, committed: bool) {
-    let slot = &WEIGHT_GEN_PUB_MONO[(gen as usize) & (WEIGHT_GEN_PUB_MONO_CAP - 1)];
+fn record_weight_gen_pub_mono_locked(
+    gen: u64,
+    pub_mono_ns: u64,
+    pub_seq: u64,
+    committed: bool,
+) -> PrevWeightGenPubMono {
+    let slot_idx = (gen as usize) & (WEIGHT_GEN_PUB_MONO_CAP - 1);
+    let slot = &WEIGHT_GEN_PUB_MONO[slot_idx];
+    let prev = PrevWeightGenPubMono {
+        slot_idx,
+        gen: slot.gen.load(Ordering::Relaxed),
+        pub_mono_ns: slot.pub_mono_ns.load(Ordering::Relaxed),
+        pub_seq: slot.pub_seq.load(Ordering::Relaxed),
+        committed: slot.committed.load(Ordering::Relaxed),
+    };
     let s = slot.seq.load(Ordering::Acquire);
     slot.seq.store(s.wrapping_add(1), Ordering::Release);
     core::sync::atomic::fence(Ordering::Release);
@@ -1747,19 +1772,20 @@ fn record_weight_gen_pub_mono_locked(gen: u64, pub_mono_ns: u64, pub_seq: u64, c
     slot.pub_seq.store(pub_seq, Ordering::Relaxed);
     slot.committed.store(u8::from(committed), Ordering::Relaxed);
     slot.seq.store(s.wrapping_add(2), Ordering::Release);
+    prev
 }
 
 #[inline]
-fn clear_weight_gen_pub_mono_locked(gen: u64, pub_seq: u64) {
-    let slot = &WEIGHT_GEN_PUB_MONO[(gen as usize) & (WEIGHT_GEN_PUB_MONO_CAP - 1)];
+fn restore_weight_gen_pub_mono_locked(gen: u64, pub_seq: u64, prev: PrevWeightGenPubMono) {
+    let slot = &WEIGHT_GEN_PUB_MONO[prev.slot_idx];
     if slot.gen.load(Ordering::Relaxed) == gen && slot.pub_seq.load(Ordering::Relaxed) == pub_seq {
         let s = slot.seq.load(Ordering::Acquire);
         slot.seq.store(s.wrapping_add(1), Ordering::Release);
         core::sync::atomic::fence(Ordering::Release);
-        slot.gen.store(0, Ordering::Relaxed);
-        slot.pub_mono_ns.store(0, Ordering::Relaxed);
-        slot.pub_seq.store(0, Ordering::Relaxed);
-        slot.committed.store(0, Ordering::Relaxed);
+        slot.gen.store(prev.gen, Ordering::Relaxed);
+        slot.pub_mono_ns.store(prev.pub_mono_ns, Ordering::Relaxed);
+        slot.pub_seq.store(prev.pub_seq, Ordering::Relaxed);
+        slot.committed.store(prev.committed, Ordering::Relaxed);
         slot.seq.store(s.wrapping_add(2), Ordering::Release);
     }
 }
@@ -2279,8 +2305,12 @@ pub fn has_weight_transition_at_gen(cgroup_id: CgroupId, target_gen: u64) -> Res
 
 /// Lock-free check whether `cgroup_id` or any ancestor currently has an active
 /// finite `cpu.max` quota or freeze (`Ok(false)` proves the hierarchy is
-/// strictly unlimited and unfrozen — B8-04).
+/// strictly unlimited and unfrozen — B8-04). Fails closed (`Err(())`) for any
+/// unrepresentable ID `>= 2^48` even when root quota is active (B10-M03 / B11-07).
 pub fn cgroup_has_active_quota_or_frozen_lockfree(cgroup_id: CgroupId) -> Result<bool, ()> {
+    if cgroup_id >= CGROUP_WEIGHT_ID48_LIMIT {
+        return Err(());
+    }
     if ROOT_CGROUP.cpu_quota.has_finite_limit() || ROOT_QUOTA_ACTIVATING.load(Ordering::Acquire) {
         return Ok(true);
     }
@@ -2402,7 +2432,8 @@ fn refresh_subtree_quota_active_locked(root_cgroup_id: CgroupId, force_active: b
     let mut cg_cursor = None;
     let mut cg_ids = [0u64; CG_BATCH];
     loop {
-        let n_cgs = collect_subtree_ids_batch(root_cgroup_id, &mut cg_cursor, &mut cg_ids);
+        let n_cgs =
+            collect_registered_subtree_ids_batch(root_cgroup_id, &mut cg_cursor, &mut cg_ids);
         if n_cgs == 0 {
             break;
         }
@@ -2418,6 +2449,13 @@ fn refresh_subtree_quota_active_locked(root_cgroup_id: CgroupId, force_active: b
             break;
         }
     }
+}
+
+/// Reconcile a node's subtree `quota_active` mirrors after a tentative
+/// `delete_cgroup` rolls back `node.deleted = false` (B11-01).
+fn reconcile_after_failed_delete(cgroup_id: CgroupId) {
+    let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
+    refresh_subtree_quota_active_locked(cgroup_id, false);
 }
 
 /// Lock-free lookup of the most recently committed `(scale, committed_gen)`
@@ -5368,6 +5406,7 @@ impl CgroupNode {
             prev_com_gen: u64,
             aborted_gen: u64,
             aborted_pub_seq: u64,
+            prev_pub_mono: Option<PrevWeightGenPubMono>,
             active: bool,
         }
         impl Drop for WeightPubRollbackGuard<'_> {
@@ -5386,10 +5425,15 @@ impl CgroupNode {
                     }
                     // Bit-for-bit restore of every overwritten `WEIGHT_HIST_SLOTS`
                     // ring entry, `write_idx`, `len`, and `evicted_max_gen` plus
-                    // staged `WEIGHT_GEN_PUB_MONO` scrub (B10-M02 / C10-m2).
+                    // previous `WEIGHT_GEN_PUB_MONO` ring slot contents (B10-M02 /
+                    // B11-05 / C10-m2).
                     rollback_weight_hist_undo_locked();
-                    if self.aborted_gen != 0 && self.aborted_pub_seq != 0 {
-                        clear_weight_gen_pub_mono_locked(self.aborted_gen, self.aborted_pub_seq);
+                    if let Some(prev) = self.prev_pub_mono {
+                        restore_weight_gen_pub_mono_locked(
+                            self.aborted_gen,
+                            self.aborted_pub_seq,
+                            prev,
+                        );
                     }
                     CGROUP_WEIGHT_COMMIT_STAGE.store(0, Ordering::Release);
                     CGROUP_WEIGHT_ACTIVE_PUB_SEQ.store(0, Ordering::Release);
@@ -5430,6 +5474,7 @@ impl CgroupNode {
                 prev_com_gen: 1,
                 aborted_gen: 0,
                 aborted_pub_seq: 0,
+                prev_pub_mono: None,
                 active: false,
             };
             {
@@ -5521,6 +5566,7 @@ impl CgroupNode {
                     pub_seq,
                     &mut sample_clock,
                     on_after_sample_before_commit,
+                    &mut pub_rollback.prev_pub_mono,
                     &mut pub_rollback.active,
                 );
             }
@@ -5672,7 +5718,11 @@ impl CgroupNode {
         // B9-02 / C9-M4).
         let changed = {
             let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
-            if freeze && !self.deleted.load(Ordering::Acquire) {
+            if freeze {
+                // Always arm subtree `quota_active` mirrors BEFORE checking
+                // `self.deleted` under `self.freeze_lock` so a tentative
+                // `delete_cgroup` that later rolls back can never cause
+                // `set_frozen(true)` to skip mirror activation (B11-01).
                 refresh_subtree_quota_active_locked(self.id, true);
             }
             on_after_mirror_before_flag();
@@ -6923,6 +6973,7 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
         node.deleted.store(false, Ordering::Release);
         drop(registry);
         drop(node);
+        reconcile_after_failed_delete(id);
         return Err(CgroupError::NotEmpty);
     }
     if !node.processes.lock().is_empty() {
@@ -6930,6 +6981,7 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
         node.deleted.store(false, Ordering::Release);
         drop(registry);
         drop(node);
+        reconcile_after_failed_delete(id);
         return Err(CgroupError::NotEmpty);
     }
 
@@ -7018,6 +7070,7 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
         node.deleted.store(false, Ordering::Release);
         drop(registry);
         drop(node);
+        reconcile_after_failed_delete(id);
         return Err(CgroupError::NotEmpty);
     }
     // MEMORY leg samples the origin-keyed pinned witness (`mem_pinned`), not
@@ -7057,6 +7110,7 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
             node.deleted.store(false, Ordering::Release);
             drop(registry);
             drop(node);
+            reconcile_after_failed_delete(id);
             return Err(CgroupError::NotEmpty);
         }
     }
@@ -10519,17 +10573,21 @@ fn reconcile_subtree_after_weight_change_locked(
     pub_seq: u64,
     sample_clock: &mut impl FnMut() -> (u64, u64),
     on_after_sample_before_commit: impl FnOnce(),
+    prev_pub_mono_out: &mut Option<PrevWeightGenPubMono>,
     rollback_active: &mut bool,
 ) -> u64 {
     const CG_BATCH: usize = 32;
     const PID_BATCH: usize = 64;
     // Phase 1: publish per-cgroup transition records into dedicated slots
-    // BEFORE advancing `CGROUP_WEIGHT_COMMITTED_GEN`.
+    // BEFORE advancing `CGROUP_WEIGHT_COMMITTED_GEN`. Uses
+    // `collect_registered_subtree_ids_batch` so tentatively-deleted nodes whose
+    // deletion may roll back still receive Phase-1 records (B11-01).
     {
         let mut cg_cursor = None;
         let mut cg_ids = [0u64; CG_BATCH];
         loop {
-            let n_cgs = collect_subtree_ids_batch(root_cgroup_id, &mut cg_cursor, &mut cg_ids);
+            let n_cgs =
+                collect_registered_subtree_ids_batch(root_cgroup_id, &mut cg_cursor, &mut cg_ids);
             if n_cgs == 0 {
                 break;
             }
@@ -10546,19 +10604,19 @@ fn reconcile_subtree_after_weight_change_locked(
 
     // Commit point: enter commit-stage, sample `(pub_mono_ns, pub_budget_ns)`,
     // and publish the staged (uncommitted) timestamp in one short IRQ-disabled
-    // critical section with zero nested locks so concurrent CPUs observe the
-    // exact boundary immediately for O(1) commit/abort scalar accumulation
-    // without unbounded segment buffering (A8-MAJOR-01 / A10-MAJOR-02..03 /
-    // B10-04..05 / C10-M2..M3).
-    let (pub_mono_ns, pub_budget_ns) = without_irqs_cgroup(|| {
+    // critical section with zero nested locks, saving the prior ring slot so
+    // an abort restores any collided `g - 256` committed entry bit-for-bit
+    // (A8-MAJOR-01 / A10-MAJOR-02..03 / B10-04..05 / B11-05 / C10-M2..M3).
+    let ((pub_mono_ns, pub_budget_ns), prev_slot) = without_irqs_cgroup(|| {
         CGROUP_WEIGHT_ACTIVE_PUB_SEQ.store(pub_seq, Ordering::Release);
         CGROUP_WEIGHT_COMMIT_STAGE.store(published_gen, Ordering::Release);
         let sampled = sample_clock();
-        record_weight_gen_pub_mono_locked(published_gen, sampled.0, pub_seq, false);
-        sampled
+        let prev = record_weight_gen_pub_mono_locked(published_gen, sampled.0, pub_seq, false);
+        (sampled, prev)
     });
+    *prev_pub_mono_out = Some(prev_slot);
     on_after_sample_before_commit();
-    record_weight_gen_pub_mono_locked(published_gen, pub_mono_ns, pub_seq, true);
+    let _ = record_weight_gen_pub_mono_locked(published_gen, pub_mono_ns, pub_seq, true);
     CGROUP_WEIGHT_COMMITTED_GEN.store(published_gen, Ordering::Release);
     PUBLISHING_ROOT_CGROUP_ID.store(0, Ordering::Release);
     CGROUP_WEIGHT_COMMIT_STAGE.store(0, Ordering::Release);
@@ -10573,7 +10631,8 @@ fn reconcile_subtree_after_weight_change_locked(
     let mut cg_ids = [0u64; CG_BATCH];
     let mut kick_mask = 0u64;
     loop {
-        let n_cgs = collect_subtree_ids_batch(root_cgroup_id, &mut cg_cursor, &mut cg_ids);
+        let n_cgs =
+            collect_registered_subtree_ids_batch(root_cgroup_id, &mut cg_cursor, &mut cg_ids);
         if n_cgs == 0 {
             break;
         }
@@ -10976,6 +11035,40 @@ fn is_in_cgroup_subtree(node: &CgroupArc, ancestor_id: CgroupId) -> bool {
         cursor = cur.parent();
     }
     false
+}
+
+/// Collect the next batch of registry-resident subtree IDs (including nodes
+/// with tentative `deleted == true` whose deletion has not yet unlinked from
+/// `CGROUP_REGISTRY`, so quota/freeze/weight mirror updates are never missed
+/// when a tentative deletion rolls back — B11-01).
+fn collect_registered_subtree_ids_batch(
+    root_cgroup_id: CgroupId,
+    after_id: &mut Option<CgroupId>,
+    out: &mut [CgroupId],
+) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let registry = CGROUP_REGISTRY.read();
+    let range = match *after_id {
+        Some(prev) => (
+            core::ops::Bound::Excluded(prev),
+            core::ops::Bound::Unbounded,
+        ),
+        None => (core::ops::Bound::Unbounded, core::ops::Bound::Unbounded),
+    };
+    for (&id, node) in registry.range(range) {
+        if is_in_cgroup_subtree(node, root_cgroup_id) {
+            out[count] = id;
+            count += 1;
+            *after_id = Some(id);
+            if count >= out.len() {
+                break;
+            }
+        }
+    }
+    count
 }
 
 /// Collect the next batch (up to `out.len()`) of live cgroup IDs in
@@ -14711,12 +14804,18 @@ mod cgroup_limit_tests {
             // levels so naive u128 multiplication (100^32 = 1e64) would overflow,
             // while balanced pairs must evaluate back to 1.0x. The leaf's 3 leaves
             // a scale of 300, which differs from the default of 100.
+            // Publish via `set_limit()` so registry, generation, and history stay
+            // coherent under parallel contention (C11-M1).
             let w = match level {
                 _ if level % 2 == 0 => 10_000,
                 _ if level == MAX_CGROUP_DEPTH - 1 => 3,
                 _ => 1,
             };
-            node.cpu_weight_atomic.store(w, Ordering::Release);
+            node.set_limit(CgroupLimits {
+                cpu_weight: Some(w),
+                ..Default::default()
+            })
+            .expect("set deep level weight");
             parent = node.id();
             chain.push(node);
         }
@@ -14730,16 +14829,22 @@ mod cgroup_limit_tests {
 
         // Set all 32 levels to max weight (10_000): must saturate cleanly to 10_000.
         for node in &chain {
-            node.cpu_weight_atomic.store(10_000, Ordering::Release);
+            node.set_limit(CgroupLimits {
+                cpu_weight: Some(10_000),
+                ..Default::default()
+            })
+            .expect("set deep max weight");
         }
-        bump_cpu_weight_generation();
         assert_eq!(weight_scale_with_retry(leaf_id), 10_000);
 
         // Set all 32 levels to min weight (1): must saturate cleanly to 1.
         for node in &chain {
-            node.cpu_weight_atomic.store(1, Ordering::Release);
+            node.set_limit(CgroupLimits {
+                cpu_weight: Some(1),
+                ..Default::default()
+            })
+            .expect("set deep min weight");
         }
-        bump_cpu_weight_generation();
         assert_eq!(weight_scale_with_retry(leaf_id), 1);
 
         while let Some(node) = chain.pop() {
@@ -15932,16 +16037,20 @@ mod cgroup_kill_race_tests {
         reset_throttle_trackers_for_test();
         let _cleanup = Cleanup(cg_parent.id(), cg_leaf.id());
 
-        // C10-m3 / A9-MAJOR-08 / B9-02 / C9-M4: Deterministic forced-ordering
-        // checks for finite-vs-unlimited `cpu.max` AND freeze-vs-thaw `set_frozen`,
-        // validating mirror consistency AND `ContentionDeferred` immediately on
-        // the raced state BEFORE any corrective write!
+        // C10-m3 / C11-M2 / A9-MAJOR-08 / B9-02 / C9-M4: Deterministic two-phase
+        // forced overlap (entry barrier + competing writer launch & yield +
+        // release barrier) for BOTH finite-vs-unlimited `cpu.max` AND
+        // freeze-vs-thaw `set_frozen`, verifying exact intended winner and
+        // immediate `ContentionDeferred` BEFORE any corrective write, PLUS
+        // 64-iteration concurrent writer stress!
         {
-            // (a) Finite writer pauses right after setting mirror=true (still holding
-            // `CPU_WEIGHT_PUBLISH_LOCK`), while concurrent unlimited writer queues
-            // behind it; after both finish, unlimited wins cleanly (`Ok(false)`).
-            let b_mid = StdArc::new(Barrier::new(2));
-            let b_mid_w = StdArc::clone(&b_mid);
+            // (a) Finite writer pauses mid-lock; competing unlimited writer enters
+            // and contends on `CPU_WEIGHT_PUBLISH_LOCK` before finite releases ->
+            // unlimited MUST win (`Ok(false)`).
+            let b_enter = StdArc::new(Barrier::new(2));
+            let b_release = StdArc::new(Barrier::new(2));
+            let be = StdArc::clone(&b_enter);
+            let br = StdArc::clone(&b_release);
             let p_fin = cg_parent.clone();
             let t_fin = std::thread::spawn(move || {
                 p_fin
@@ -15951,48 +16060,52 @@ mod cgroup_kill_race_tests {
                             ..Default::default()
                         },
                         || {
-                            b_mid_w.wait();
+                            be.wait();
+                            br.wait();
                         },
                     )
                     .expect("hooked finite");
             });
-            b_mid.wait();
+            b_enter.wait();
+            let t2_ready = StdArc::new(AtomicBool::new(false));
+            let t2_ready_w = StdArc::clone(&t2_ready);
             let p_unl = cg_parent.clone();
             let t_unl = std::thread::spawn(move || {
+                t2_ready_w.store(true, Ordering::Release);
                 p_unl
                     .set_limit(CgroupLimits {
                         cpu_max: Some((u64::MAX, 100_000)),
                         ..Default::default()
                     })
-                    .expect("queued unlimited");
+                    .expect("contending unlimited");
             });
+            while !t2_ready.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::yield_now();
+            b_release.wait();
             t_fin.join().expect("join fin");
             t_unl.join().expect("join unl");
-            let is_finite = cg_parent.cpu_quota.has_finite_limit();
+            assert!(!cg_parent.cpu_quota.has_finite_limit());
             assert_eq!(
                 cgroup_has_active_quota_or_frozen_lockfree(cg_leaf.id()),
-                Ok(is_finite),
-                "forced finite-vs-unlimited ordering must leave mirror consistent (C10-m3)"
+                Ok(false),
+                "finite->unlimited forced overlap must leave unlimited winner with mirror false (C11-M2)"
             );
-            if is_finite {
-                let _reg_w = CGROUP_REGISTRY.write();
-                assert!(matches!(
-                    charge_cgroup_exec_split(cg_leaf.id(), 400_000, 100_000, 10_000_000),
-                    CpuQuotaStatus::ContentionDeferred(_)
-                ));
-            }
 
-            // (b) Reverse forced ordering: unlimited pauses mid-lock while finite
-            // queues behind it -> finite MUST win with mirror `Ok(true)` and
-            // immediate `ContentionDeferred` BEFORE any corrective write!
+            // (b) Reverse forced overlap: unlimited pauses mid-lock while finite
+            // contends on `CPU_WEIGHT_PUBLISH_LOCK` -> finite MUST win with mirror
+            // `Ok(true)` and immediate `ContentionDeferred` BEFORE any corrective write!
             cg_parent
                 .set_limit(CgroupLimits {
                     cpu_max: Some((500, 100_000)),
                     ..Default::default()
                 })
                 .expect("arm finite");
-            let b_mid2 = StdArc::new(Barrier::new(2));
-            let b_mid2_w = StdArc::clone(&b_mid2);
+            let b_enter2 = StdArc::new(Barrier::new(2));
+            let b_release2 = StdArc::new(Barrier::new(2));
+            let be2 = StdArc::clone(&b_enter2);
+            let br2 = StdArc::clone(&b_release2);
             let p_unl2 = cg_parent.clone();
             let t_unl2 = std::thread::spawn(move || {
                 p_unl2
@@ -16002,21 +16115,30 @@ mod cgroup_kill_race_tests {
                             ..Default::default()
                         },
                         || {
-                            b_mid2_w.wait();
+                            be2.wait();
+                            br2.wait();
                         },
                     )
                     .expect("hooked unlim");
             });
-            b_mid2.wait();
+            b_enter2.wait();
+            let t2_ready2 = StdArc::new(AtomicBool::new(false));
+            let t2_ready2_w = StdArc::clone(&t2_ready2);
             let p_fin2 = cg_parent.clone();
             let t_fin2 = std::thread::spawn(move || {
+                t2_ready2_w.store(true, Ordering::Release);
                 p_fin2
                     .set_limit(CgroupLimits {
                         cpu_max: Some((500, 100_000)),
                         ..Default::default()
                     })
-                    .expect("queued finite");
+                    .expect("contending finite");
             });
+            while !t2_ready2.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::yield_now();
+            b_release2.wait();
             t_unl2.join().expect("join unl2");
             t_fin2.join().expect("join fin2");
             assert!(cg_parent.cpu_quota.has_finite_limit());
@@ -16031,7 +16153,7 @@ mod cgroup_kill_race_tests {
                         charge_cgroup_exec_split(cg_leaf.id(), 400_000, 100_000, 10_000_000),
                         CpuQuotaStatus::ContentionDeferred(_)
                     ),
-                    "raced finite state must immediately return ContentionDeferred without corrective write (C10-m3)"
+                    "raced finite winner must immediately return ContentionDeferred without corrective write (C11-M2)"
                 );
             }
             cg_parent
@@ -16041,33 +16163,127 @@ mod cgroup_kill_race_tests {
                 })
                 .expect("clear finite before freeze test");
 
-            // (c) Concurrent freeze vs thaw forced ordering (C10-m3):
-            let b_frz = StdArc::new(Barrier::new(2));
-            let b_frz_w = StdArc::clone(&b_frz);
+            // (c) Concurrent freeze->thaw AND thaw->freeze forced overlaps (C11-M2):
+            let b_frz_in = StdArc::new(Barrier::new(2));
+            let b_frz_rel = StdArc::new(Barrier::new(2));
+            let bfi = StdArc::clone(&b_frz_in);
+            let bfr = StdArc::clone(&b_frz_rel);
             let p_frz = cg_parent.clone();
             let t_frz = std::thread::spawn(move || {
                 p_frz
                     .set_frozen_with_hook(true, || {
-                        b_frz_w.wait();
+                        bfi.wait();
+                        bfr.wait();
                     })
                     .expect("hooked freeze");
             });
-            b_frz.wait();
+            b_frz_in.wait();
+            let thw_ready = StdArc::new(AtomicBool::new(false));
+            let thw_ready_w = StdArc::clone(&thw_ready);
             let p_thw = cg_parent.clone();
             let t_thw = std::thread::spawn(move || {
-                p_thw.set_frozen(false).expect("queued thaw");
+                thw_ready_w.store(true, Ordering::Release);
+                p_thw.set_frozen(false).expect("contending thaw");
             });
+            while !thw_ready.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            std::thread::yield_now();
+            b_frz_rel.wait();
             t_frz.join().expect("join frz");
             t_thw.join().expect("join thw");
-            let is_frozen = cg_parent.is_self_frozen();
+            assert!(!cg_parent.is_self_frozen());
             assert_eq!(
                 cgroup_has_active_quota_or_frozen_lockfree(cg_leaf.id()),
-                Ok(is_frozen),
-                "forced freeze-vs-thaw ordering must leave mirror consistent (C10-m3)"
+                Ok(false),
+                "freeze->thaw forced overlap must leave thawed winner with mirror false (C11-M2)"
             );
-            if is_frozen {
-                cg_parent.set_frozen(false).expect("thaw cleanup");
+
+            // Reverse: thaw pauses while freeze contends -> freeze MUST win (`Ok(true)`) + ContentionDeferred!
+            cg_parent.set_frozen(true).expect("arm frozen");
+            let b_thw_in = StdArc::new(Barrier::new(2));
+            let b_thw_rel = StdArc::new(Barrier::new(2));
+            let bti = StdArc::clone(&b_thw_in);
+            let btr = StdArc::clone(&b_thw_rel);
+            let p_thw2 = cg_parent.clone();
+            let t_thw2 = std::thread::spawn(move || {
+                p_thw2
+                    .set_frozen_with_hook(false, || {
+                        bti.wait();
+                        btr.wait();
+                    })
+                    .expect("hooked thaw");
+            });
+            b_thw_in.wait();
+            let frz_ready = StdArc::new(AtomicBool::new(false));
+            let frz_ready_w = StdArc::clone(&frz_ready);
+            let p_frz2 = cg_parent.clone();
+            let t_frz2 = std::thread::spawn(move || {
+                frz_ready_w.store(true, Ordering::Release);
+                p_frz2.set_frozen(true).expect("contending freeze");
+            });
+            while !frz_ready.load(Ordering::Acquire) {
+                std::thread::yield_now();
             }
+            std::thread::yield_now();
+            b_thw_rel.wait();
+            t_thw2.join().expect("join thw2");
+            t_frz2.join().expect("join frz2");
+            assert!(cg_parent.is_self_frozen());
+            assert_eq!(
+                cgroup_has_active_quota_or_frozen_lockfree(cg_leaf.id()),
+                Ok(true)
+            );
+            {
+                let _reg_w = CGROUP_REGISTRY.write();
+                assert!(
+                    matches!(
+                        charge_cgroup_exec_split(cg_leaf.id(), 400_000, 100_000, 10_000_000),
+                        CpuQuotaStatus::ContentionDeferred(_)
+                    ),
+                    "raced frozen winner must immediately return ContentionDeferred (C11-M2)"
+                );
+            }
+            cg_parent.set_frozen(false).expect("thaw cleanup");
+
+            // (d) Repeated 64-iteration concurrent finite vs unlimited stress!
+            let sb = StdArc::new(Barrier::new(2));
+            let sb1 = StdArc::clone(&sb);
+            let sp1 = cg_parent.clone();
+            let st1 = std::thread::spawn(move || {
+                sb1.wait();
+                for _ in 0..64 {
+                    sp1.set_limit(CgroupLimits {
+                        cpu_max: Some((500, 100_000)),
+                        ..Default::default()
+                    })
+                    .expect("stress finite");
+                }
+            });
+            let sb2 = StdArc::clone(&sb);
+            let sp2 = cg_parent.clone();
+            let st2 = std::thread::spawn(move || {
+                sb2.wait();
+                for _ in 0..64 {
+                    sp2.set_limit(CgroupLimits {
+                        cpu_max: Some((u64::MAX, 100_000)),
+                        ..Default::default()
+                    })
+                    .expect("stress unlim");
+                }
+            });
+            st1.join().expect("join st1");
+            st2.join().expect("join st2");
+            assert_eq!(
+                cgroup_has_active_quota_or_frozen_lockfree(cg_leaf.id()),
+                Ok(cg_parent.cpu_quota.has_finite_limit())
+            );
+            cg_parent
+                .set_limit(CgroupLimits {
+                    cpu_max: Some((u64::MAX, 100_000)),
+                    ..Default::default()
+                })
+                .expect("reset after stress");
         }
 
         // B10-01 / B10-02 / B10-06 / B10-M03: Untouched child created beneath a
@@ -16113,6 +16329,27 @@ mod cgroup_kill_race_tests {
                 Err(()),
                 "IDs >= 2^48 must fail closed rather than Ok(false) (B10-M03)"
             );
+            // B11-07: Oversized ID >= 2^48 MUST still return `Err(())` even while
+            // `ROOT_CGROUP` has an active finite quota!
+            ROOT_CGROUP
+                .set_limit(CgroupLimits {
+                    cpu_max: Some((800, 100_000)),
+                    ..Default::default()
+                })
+                .expect("arm root quota for B11-07");
+            let oversized_under_root =
+                cgroup_has_active_quota_or_frozen_lockfree(CGROUP_WEIGHT_ID48_LIMIT);
+            ROOT_CGROUP
+                .set_limit(CgroupLimits {
+                    cpu_max: Some((u64::MAX, 100_000)),
+                    ..Default::default()
+                })
+                .expect("clear root quota after B11-07");
+            assert_eq!(
+                oversized_under_root,
+                Err(()),
+                "IDs >= 2^48 must return Err(()) unconditionally even under active root quota (B11-07)"
+            );
             let _ = delete_cgroup(untouched_id);
             cg_parent
                 .set_limit_with_clock(
@@ -16150,6 +16387,39 @@ mod cgroup_kill_race_tests {
             "C10-M6: cache miss must enter contended history fallback"
         );
         assert_eq!(contended_pair.map(|(s, _)| s), Some(250));
+
+        // C11-m3: Isolate `com1 == com2` validation independently of slot `seq`
+        // by interleaving a publication on an UNRELATED cgroup (`cg_other`) so
+        // `cg_leaf`'s slot `seq` stays untouched while `CGROUP_WEIGHT_COMMITTED_GEN`
+        // advances — `latest_published_weight_scale_and_gen` MUST still retry!
+        {
+            let cg_other = create_cgroup(0, CgroupControllers::CPU).expect("cg other for C11-m3");
+            let mut unrel_hits = 0usize;
+            let mut gen_after_other = 0u64;
+            let unrel_pair = latest_published_weight_scale_and_gen_with_hook(cg_leaf.id(), || {
+                unrel_hits += 1;
+                if unrel_hits == 1 {
+                    cg_other
+                        .set_limit_with_clock(
+                            CgroupLimits {
+                                cpu_weight: Some(180),
+                                ..Default::default()
+                            },
+                            || (20_500_000, 20_500_000),
+                        )
+                        .expect("unrelated weight pub");
+                    gen_after_other = cpu_weight_generation();
+                }
+            });
+            let _ = delete_cgroup(cg_other.id());
+            assert!(
+                unrel_hits >= 2,
+                "unrelated publication advancing com_gen must force retry even with unchanged slot seq (C11-m3)"
+            );
+            let (u_scale, u_gen) = unrel_pair.expect("unrelated-retry fallback must return Some");
+            assert_eq!(u_scale, 250);
+            assert!(u_gen >= gen_after_other);
+        }
 
         let mut hook_hits = 0usize;
         let mut gen_at_500 = 0u64;
