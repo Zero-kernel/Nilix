@@ -9110,8 +9110,8 @@ mod ptrace_tests {
         use mm::heap_admission::{set_current_owner, HeapOwner};
         use mm::HeapClass;
 
-        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _epoll_lock = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         struct OwnerGuard;
