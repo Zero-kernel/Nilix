@@ -1031,6 +1031,23 @@ pub trait Inode: Send + Sync {
         self.write_at(offset, data)
     }
 
+    /// Non-blocking POSIX `write` path for non-seekable character devices opened
+    /// with `O_NONBLOCK` (such as `/dev/console` and `/dev/tty`). Defaults to
+    /// `write_at`.
+    fn write_at_nonblock(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        self.write_at(offset, data)
+    }
+
+    /// Returns `true` if this inode routes output/input to the kernel serial/VGA
+    /// console (`/dev/console`, console-backed `/dev/tty`, or ramfs `(5, 0)/(5, 1)`
+    /// character device nodes). Used so `poll_arm()`, `try_poll_ready_fast()`, and
+    /// `try_write_fast()` never treat console nodes as always-ready leaf-safe files
+    /// or sleep while holding `FilesTable` locks.
+    #[inline]
+    fn is_console_device(&self) -> bool {
+        false
+    }
+
     /// Required alignment (in bytes) for `O_DIRECT` I/O on this inode, or
     /// `None` if this filesystem does not support direct block-layer bypass.
     fn direct_io_align(&self) -> Option<usize> {
@@ -2497,6 +2514,37 @@ fn release_shared_offset_weak(ptr: NonNull<SharedFileOffsetInner>) {
     try_push_recycled_shared_offset(ptr);
 }
 
+/// Binding resolved during `Vfs::open` for external `/dev/ptmx` (5:2) nodes,
+/// directing PTY allocation to the sibling `pts` `devpts` mount in the caller's
+/// mount namespace (Linux 4.7+ `devpts_mntget()` semantics).
+pub(crate) enum DevPtsOpenBinding {
+    /// Not opened via `Vfs::open` (e.g., direct unit-test `Inode::open` call);
+    /// fails closed with `ENODEV` for external `ptmx` nodes.
+    Unbound,
+    /// Sibling `pts` resolved to this specific `DevPtsFs` instance from `(parent_mount, parent_inode)`.
+    Instance {
+        fs: Arc<crate::devpts::DevPtsFs>,
+        parent_mount: crate::path::MountIdentityRef,
+        parent_inode: Arc<dyn Inode>,
+        ptmx_inode: Option<Arc<dyn Inode>>,
+        ptmx_track: Option<crate::devpts::ExternalPtmxLeafTrack>,
+        bind_mount: Option<(crate::path::MountIdentityRef, u64)>,
+    },
+    /// Single-file bind mount of `<devpts>/ptmx`: allocation still uses the bound
+    /// `DevPtsFs` instance itself (Linux `devpts_acquire()`), while `TIOCGPTPEER`
+    /// revalidates sibling `"pts"` under `(parent_mount, parent_inode)` against it.
+    SingleFileParent {
+        parent_mount: crate::path::MountIdentityRef,
+        parent_inode: Arc<dyn Inode>,
+        bind_mount: crate::path::MountIdentityRef,
+        covered_ino: u64,
+        covered_track: crate::devpts::ExternalPtmxLeafTrack,
+    },
+    /// Opened via `Vfs::open`, but sibling `pts` lookup/validation failed with this error
+    /// (`ENOENT` when missing, `ENODEV` when unsuitable/swapped/unbound).
+    Error(FsError),
+}
+
 /// Fully allocated open-file-description storage.
 ///
 /// Construct this before path lookup/create. `finalize` performs no allocation,
@@ -2509,6 +2557,7 @@ pub struct PreparedFileHandle {
     extra: Option<OwnedSharedFileExtra>,
     writer_guard: Option<crate::path::MountWriterGuard>,
     inode_write_guard: Option<InodeWriteGuard>,
+    devpts_binding: DevPtsOpenBinding,
     landlock_allow_truncate: bool,
 }
 
@@ -2545,6 +2594,7 @@ impl PreparedFileHandle {
             extra: None,
             writer_guard: None,
             inode_write_guard: None,
+            devpts_binding: DevPtsOpenBinding::Unbound,
             landlock_allow_truncate: true,
         })
     }
@@ -2607,6 +2657,22 @@ impl PreparedFileHandle {
     ) -> Self {
         self.inode_write_guard = inode_write_guard;
         self
+    }
+
+    pub(crate) fn with_devpts_binding(mut self, binding: DevPtsOpenBinding) -> Self {
+        self.devpts_binding = binding;
+        self
+    }
+
+    pub(crate) fn take_devpts_binding(&mut self) -> DevPtsOpenBinding {
+        core::mem::replace(&mut self.devpts_binding, DevPtsOpenBinding::Unbound)
+    }
+
+    pub(crate) fn bound_mount(&self) -> Option<Arc<crate::path::Mount>> {
+        match self.owner.as_ref() {
+            Some(FileLifetime::Mount(mount)) => Some(Arc::clone(mount)),
+            _ => None,
+        }
     }
 
     pub fn bind_filesystem(mut self, filesystem: Arc<dyn FileSystem>) -> Self {
@@ -3647,6 +3713,8 @@ impl FileHandle {
                 return Err(FsError::Invalid);
             }
             self.inode.write_direct_at(write_pos, data, sync)?
+        } else if !self.seekable && flags.is_nonblock() {
+            self.inode.write_at_nonblock(write_pos, data)?
         } else if sync {
             self.inode.write_at(write_pos, data)?
         } else {
@@ -4081,6 +4149,11 @@ fn trigger_adaptive_readahead(
 }
 
 impl kernel_core::poll::DirectRwInline for FileDirectRw {
+    #[inline]
+    fn is_console_device(&self) -> bool {
+        self.inode.is_console_device()
+    }
+
     fn direct_io_align(&self) -> Option<usize> {
         let status = self.offset.status().load(Ordering::Relaxed);
         let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
@@ -4408,6 +4481,8 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 return Err(SyscallError::EINVAL);
             }
             self.inode.write_direct_at(write_pos, buf, sync)
+        } else if !self.seekable && cur_flags.is_nonblock() {
+            self.inode.write_at_nonblock(write_pos, buf)
         } else if sync {
             self.inode.write_at(write_pos, buf)
         } else {
@@ -4747,9 +4822,7 @@ impl FileOps for FileHandle {
         if let Some(drm_arm) = crate::devfs::drm_client_poll_arm(self.inode.as_ref()) {
             return drm_arm;
         }
-        if self.inode.as_any().is::<crate::devfs::ConsoleDevInode>()
-            || self.inode.as_any().is::<crate::devfs::TtyDevInode>()
-        {
+        if self.inode.is_console_device() {
             let flags = self.flags();
             kernel_core::poll::PollArm::Console {
                 readable: flags.is_readable(),
@@ -5164,6 +5237,7 @@ impl FileOps for FileHandle {
     ) -> Option<Result<(usize, u64), SyscallError>> {
         if !self.is_leaf_safe_cached()
             || self.flags.is_path()
+            || self.inode.is_console_device()
             || self.offset.fifo_end().is_some()
             || self.offset.pty_end().is_some()
             || self.offset.tuntap_end().is_some()
@@ -5407,6 +5481,7 @@ impl FileOps for FileHandle {
     fn is_leaf_safe_direct_rw(&self) -> bool {
         self.is_leaf_safe_cached()
             && !self.flags.is_path()
+            && !self.inode.is_console_device()
             && self.offset.fifo_end().is_none()
             && self.offset.pty_end().is_none()
             && self.offset.tuntap_end().is_none()
@@ -5623,8 +5698,7 @@ impl FileOps for FileHandle {
             || self.offset.tuntap_end().is_some()
             || self.offset.fuse_end().is_some()
             || self.offset.evdev_end().is_some()
-            || self.inode.as_any().is::<crate::devfs::ConsoleDevInode>()
-            || self.inode.as_any().is::<crate::devfs::TtyDevInode>()
+            || self.inode.is_console_device()
             || crate::devfs::is_drm_card_inode(self.inode.as_ref())
         {
             return None;
@@ -5637,6 +5711,7 @@ impl FileOps for FileHandle {
         if !self.is_leaf_safe_cached()
             || kernel_core::fs_notify::has_active_watches()
             || self.flags.is_path()
+            || self.inode.is_console_device()
             || self.offset.fifo_end().is_some()
             || self.offset.pty_end().is_some()
             || self.offset.tuntap_end().is_some()

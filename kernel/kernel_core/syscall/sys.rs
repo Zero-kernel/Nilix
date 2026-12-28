@@ -3368,9 +3368,9 @@ pub(super) static AUDIT_EXPORT_LIMITER: spin::Mutex<AuditExportTokenBucket> =
 /// # ABI
 ///
 /// The buffer is filled with:
-/// - [`audit::AuditExportHeader`] (96 bytes): magic `"ZAUD"`, version 3, record_count, next cursor,
+/// - [`audit::AuditExportHeader`] (96 bytes): magic `"ZAUD"`, version 4, record_count, next cursor,
 ///   tail_hash, dropped_since_cursor, ring_usage, backpressure_high_water_bps, batch_first_prev_hash
-/// - [`audit::AuditExportRecord`] array (128 bytes each): fixed-size per-event records
+/// - [`audit::AuditExportRecord`] array (136 bytes each): fixed-size per-event records (includes `user_ns_id`)
 ///
 /// The header's `cursor` field is the next cursor to use (`last_id + 1`).
 ///
@@ -3381,7 +3381,9 @@ pub(super) static AUDIT_EXPORT_LIMITER: spin::Mutex<AuditExportTokenBucket> =
 ///   - EFAULT: Invalid pointer
 ///   - ENOSPC: Buffer too small for header + ≥1 record
 ///   - EINVAL: `max_events == 0`
-///   - EAGAIN: Rate limited
+///   - EAGAIN: Rate limited or concurrent audit contention
+///   - ENOMEM: Out of memory reserving capture storage
+///   - ENOSYS: Audit subsystem not initialized
 pub(super) fn sys_audit_export(
     buf: *mut u8,
     buf_len: usize,
@@ -3451,6 +3453,10 @@ pub(super) fn sys_audit_export(
         Err(audit::AuditError::Uninitialized) => {
             AUDIT_EXPORT_LIMITER.lock().refund(reserved);
             return Err(SyscallError::ENOSYS);
+        }
+        Err(audit::AuditError::OutOfMemory | audit::AuditError::NoMemory) => {
+            AUDIT_EXPORT_LIMITER.lock().refund(reserved);
+            return Err(SyscallError::ENOMEM);
         }
         Err(_) => {
             AUDIT_EXPORT_LIMITER.lock().refund(reserved);

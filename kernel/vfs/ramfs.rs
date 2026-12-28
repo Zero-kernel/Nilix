@@ -4379,22 +4379,7 @@ impl RamFsInode {
                 (1, 3) | (1, 5) | (1, 8) | (1, 9) => Ok((data_in.len(), 0)),
                 (1, 7) => Err(FsError::NoSpace),
                 (5, 0) | (5, 1) => {
-                    if kernel_core::tty::has_tostop() {
-                        kernel_core::pty::check_console_write_job_control()
-                            .map_err(crate::devpts::syscall_to_fs_error)?;
-                    }
-                    let mut session = drivers::vga_buffer::ConsoleWrite::begin(
-                        kernel_core::current_pid().unwrap_or(0),
-                    );
-                    if let Ok(s) = core::str::from_utf8(data_in) {
-                        session.write_str(s);
-                    } else {
-                        let mut utf8 = [0u8; 4];
-                        for &b in data_in {
-                            session.write_str((b as char).encode_utf8(&mut utf8));
-                        }
-                    }
-                    Ok((data_in.len(), 0))
+                    crate::devfs::write_console_inode_bytes(data_in, false).map(|n| (n, 0))
                 }
                 _ => Err(FsError::NoDevice),
             },
@@ -4550,7 +4535,7 @@ impl Inode for RamFsInode {
 
     #[inline]
     fn stat_is_leaf_safe(&self) -> bool {
-        true
+        !self.is_console_device()
     }
 
     #[inline]
@@ -4652,12 +4637,44 @@ impl Inode for RamFsInode {
                 }
                 // /dev/ptmx (5, 2): allocate a new PTY master endpoint.
                 (5, 2) => {
+                    let mut prepared = prepared;
+                    let binding = prepared.take_devpts_binding();
+                    let (fs, parent_mount, parent_inode, ptmx_inode, ptmx_track, bind_mount) =
+                        match binding {
+                            crate::traits::DevPtsOpenBinding::Instance {
+                                fs,
+                                parent_mount,
+                                parent_inode,
+                                ptmx_inode,
+                                ptmx_track,
+                                bind_mount,
+                            } => (
+                                fs,
+                                parent_mount,
+                                parent_inode,
+                                ptmx_inode,
+                                ptmx_track,
+                                bind_mount,
+                            ),
+                            crate::traits::DevPtsOpenBinding::Error(err) => return Err(err),
+                            crate::traits::DevPtsOpenBinding::SingleFileParent { .. }
+                            | crate::traits::DevPtsOpenBinding::Unbound => {
+                                return Err(FsError::NoSuchDevice)
+                            }
+                        };
                     let prepared = prepared.try_reserve_extra()?;
                     let (uid, gid) = crate::context::ptmx_owner(
                         kernel_core::current_pid().ok_or(FsError::PermDenied)?,
                     )?;
-                    let endpoint = kernel_core::pty::allocate_pty(uid, gid)
-                        .map_err(crate::devpts::syscall_to_fs_error)?;
+                    let endpoint = fs.allocate_master_external(
+                        uid,
+                        gid,
+                        parent_mount,
+                        parent_inode,
+                        ptmx_inode,
+                        ptmx_track,
+                        bind_mount,
+                    )?;
                     let inode: Arc<dyn Inode> = self;
                     prepared.finalize_pty(inode, flags, endpoint)
                 }
@@ -5249,7 +5266,7 @@ impl Inode for RamFsInode {
             }
             NodeKind::Dir { .. } => Err(FsError::IsDir),
             NodeKind::CharDevice { rdev, .. } => match crate::devfs::decode_linux_dev(*rdev) {
-                (1, 3) | (5, 1) => Ok(0),
+                (1, 3) => Ok(0),
                 (1, 5) | (1, 7) => {
                     buf.fill(0);
                     Ok(buf.len())
@@ -5270,7 +5287,7 @@ impl Inode for RamFsInode {
                     }
                     Ok(buf.len())
                 }
-                (5, 0) => {
+                (5, 0) | (5, 1) => {
                     kernel_core::pty::check_console_job_control(true)
                         .map_err(crate::devpts::syscall_to_fs_error)?;
                     if !kernel_core::process::console_input_allowed() {
@@ -5291,6 +5308,18 @@ impl Inode for RamFsInode {
         buf: &mut [u8],
         commit: &mut dyn FnMut(&[u8]) -> Result<(), FsError>,
     ) -> Result<usize, FsError> {
+        if let NodeKind::CharDevice { rdev, .. } = &self.kind {
+            if matches!(crate::devfs::decode_linux_dev(*rdev), (5, 0) | (5, 1)) {
+                kernel_core::pty::check_console_job_control(true)
+                    .map_err(crate::devpts::syscall_to_fs_error)?;
+                if !kernel_core::process::console_input_allowed() {
+                    return Err(FsError::NotPermitted);
+                }
+                return drivers::keyboard::try_begin_read(None)
+                    .ok_or(FsError::Again)?
+                    .read_buf_with_commit(buf, commit);
+            }
+        }
         let count = RamFsInode::read_at(self, offset, buf)?;
         if count > 0 {
             commit(&buf[..count])?;
@@ -5380,7 +5409,7 @@ impl Inode for RamFsInode {
             }
             NodeKind::Dir { .. } => Err(FsError::IsDir),
             NodeKind::CharDevice { rdev, .. } => match crate::devfs::decode_linux_dev(*rdev) {
-                (1, 3) | (5, 1) => Ok(0),
+                (1, 3) => Ok(0),
                 (1, 5) | (1, 7) => {
                     unsafe {
                         core::ptr::write_bytes(dst.as_mut_ptr().cast::<u8>(), 0, dst.len());
@@ -5415,7 +5444,7 @@ impl Inode for RamFsInode {
                     }
                     Ok(dst.len())
                 }
-                (5, 0) => {
+                (5, 0) | (5, 1) => {
                     kernel_core::pty::check_console_job_control(true)
                         .map_err(crate::devpts::syscall_to_fs_error)?;
                     if !kernel_core::process::console_input_allowed() {
@@ -5537,28 +5566,29 @@ impl Inode for RamFsInode {
             NodeKind::CharDevice { rdev, .. } => match crate::devfs::decode_linux_dev(*rdev) {
                 (1, 3) | (1, 5) | (1, 8) | (1, 9) => Ok(data_in.len()),
                 (1, 7) => Err(FsError::NoSpace),
-                (5, 0) | (5, 1) => {
-                    if kernel_core::tty::has_tostop() {
-                        kernel_core::pty::check_console_write_job_control()
-                            .map_err(crate::devpts::syscall_to_fs_error)?;
-                    }
-                    let mut session = drivers::vga_buffer::ConsoleWrite::begin(
-                        kernel_core::current_pid().unwrap_or(0),
-                    );
-                    if let Ok(s) = core::str::from_utf8(data_in) {
-                        session.write_str(s);
-                    } else {
-                        let mut utf8 = [0u8; 4];
-                        for &b in data_in {
-                            session.write_str((b as char).encode_utf8(&mut utf8));
-                        }
-                    }
-                    Ok(data_in.len())
-                }
+                (5, 0) | (5, 1) => crate::devfs::write_console_inode_bytes(data_in, false),
                 _ => Err(FsError::NoDevice),
             },
             NodeKind::Fifo { .. } | NodeKind::Socket { .. } => Err(FsError::Seek),
         }
+    }
+
+    fn write_at_nonblock(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        if let NodeKind::CharDevice { rdev, .. } = &self.kind {
+            if matches!(crate::devfs::decode_linux_dev(*rdev), (5, 0) | (5, 1)) {
+                return crate::devfs::write_console_inode_bytes(data, true);
+            }
+        }
+        self.write_at(offset, data)
+    }
+
+    #[inline]
+    fn is_console_device(&self) -> bool {
+        matches!(
+            &self.kind,
+            NodeKind::CharDevice { rdev, .. }
+                if matches!(crate::devfs::decode_linux_dev(*rdev), (5, 0) | (5, 1))
+        )
     }
 
     // Atomic append write with inode-level serialization
@@ -7033,6 +7063,8 @@ impl FileSystem for RamFs {
         };
         let mut parent_state = entries.write();
         let removed = commit_directory_remove(&mut parent_state, name, prepared);
+        let removed_ino = removed.ino();
+        crate::devpts::notify_external_ptmx_unlink(self.fs_id, parent.ino(), name, removed_ino);
         drop(parent_state);
 
         // The raw-map remove bypassed remove_child (which updates the parent dir timestamps);
@@ -7175,7 +7207,7 @@ impl FileSystem for RamFs {
             }
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut state));
             let source = commit_directory_remove(&mut state, old_name, old_compact);
-            if is_move {
+            let victim = if is_move {
                 commit_directory_insert(
                     dir_next_cookie,
                     &mut state,
@@ -7194,7 +7226,17 @@ impl FileSystem for RamFs {
                         .child,
                     source,
                 ))
-            }
+            };
+            crate::devpts::notify_external_ptmx_rename(
+                self.fs_id,
+                old_parent.ino(),
+                old_name,
+                new_parent.ino(),
+                new_name,
+                inode.ino(),
+                dest.as_ref().map(|d| d.ino()),
+            );
+            victim
         } else {
             let new_next_cookie = new_parent.dir_next_cookie().ok_or(FsError::NotDir)?;
             let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
@@ -7211,7 +7253,7 @@ impl FileSystem for RamFs {
             }
             let new_backing = growth.and_then(|plan| plan.commit(new_parent, &mut new_state));
             let source = commit_directory_remove(&mut old_state, old_name, old_compact);
-            if is_move {
+            let victim = if is_move {
                 commit_directory_insert(
                     new_next_cookie,
                     &mut new_state,
@@ -7230,7 +7272,17 @@ impl FileSystem for RamFs {
                         .child,
                     source,
                 ))
-            }
+            };
+            crate::devpts::notify_external_ptmx_rename(
+                self.fs_id,
+                old_parent.ino(),
+                old_name,
+                new_parent.ino(),
+                new_name,
+                inode.ino(),
+                dest.as_ref().map(|d| d.ino()),
+            );
+            victim
         };
         if inode_is_dir {
             *inode.parent.write() = parent_record;
@@ -7316,6 +7368,15 @@ impl FileSystem for RamFs {
                 .expect("validated RAMFS exchange entry B disappeared")
                 .child
                 .replace_target(prev_a);
+            crate::devpts::notify_external_ptmx_rename_exchange(
+                self.fs_id,
+                old_parent.ino(),
+                old_name,
+                inode_a.ino(),
+                new_parent.ino(),
+                new_name,
+                inode_b.ino(),
+            );
         } else {
             let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
                 let old = old_entries.write();
@@ -7335,6 +7396,15 @@ impl FileSystem for RamFs {
                 .get_mut(new_name)
                 .expect("validated RAMFS exchange entry B disappeared");
             core::mem::swap(&mut slot_a.child, &mut slot_b.child);
+            crate::devpts::notify_external_ptmx_rename_exchange(
+                self.fs_id,
+                old_parent.ino(),
+                old_name,
+                inode_a.ino(),
+                new_parent.ino(),
+                new_name,
+                inode_b.ino(),
+            );
         }
         if a_is_dir {
             *inode_a.parent.write() = parent_record_a;
@@ -7486,7 +7556,7 @@ impl FileSystem for RamFs {
                     .child,
                 whiteout_edge,
             );
-            if is_move {
+            let victim = if is_move {
                 commit_directory_insert(
                     dir_next_cookie,
                     &mut state,
@@ -7505,7 +7575,17 @@ impl FileSystem for RamFs {
                         .child,
                     source,
                 ))
-            }
+            };
+            crate::devpts::notify_external_ptmx_rename(
+                self.fs_id,
+                old_parent.ino(),
+                old_name,
+                new_parent.ino(),
+                new_name,
+                inode.ino(),
+                dest.as_ref().map(|d| d.ino()),
+            );
+            victim
         } else {
             let new_next_cookie = new_parent.dir_next_cookie().ok_or(FsError::NotDir)?;
             let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
@@ -7529,7 +7609,7 @@ impl FileSystem for RamFs {
                     .child,
                 whiteout_edge,
             );
-            if is_move {
+            let victim = if is_move {
                 commit_directory_insert(
                     new_next_cookie,
                     &mut new_state,
@@ -7548,7 +7628,17 @@ impl FileSystem for RamFs {
                         .child,
                     source,
                 ))
-            }
+            };
+            crate::devpts::notify_external_ptmx_rename(
+                self.fs_id,
+                old_parent.ino(),
+                old_name,
+                new_parent.ino(),
+                new_name,
+                inode.ino(),
+                dest.as_ref().map(|d| d.ino()),
+            );
+            victim
         };
         if inode_is_dir {
             *inode.parent.write() = parent_record;

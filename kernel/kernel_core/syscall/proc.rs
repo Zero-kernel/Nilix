@@ -3065,7 +3065,13 @@ fn sys_clone_with_extra(
                 .load(core::sync::atomic::Ordering::Relaxed),
             core::sync::atomic::Ordering::Relaxed,
         );
-        child.session_keyring = parent.session_keyring;
+        child.session_keyring = if new_user_ns.is_some()
+            || !Arc::ptr_eq(&parent.user_ns, &parent_user_ns_for_children)
+        {
+            0
+        } else {
+            parent.session_keyring
+        };
         child.spec_ctrl_flags.store(
             parent
                 .spec_ctrl_flags

@@ -1937,36 +1937,57 @@ pub fn detach_pid_chain(chain: &[PidNamespaceMembership], global_pid: ProcessId)
     if chain.is_empty() {
         return;
     }
+    let mut cascade_namespaces: [Option<PidNamespaceArc>; PID_PATH_SLOTS] =
+        core::array::from_fn(|_| None);
+    let mut cascade_count = 0usize;
+    // Both paths hold PID_MAPPING_TRANSACTION across removal and cursor
+    // repair, so a concurrent fork cannot allocate against a missing init.
+    let mut detach = |membership: &PidNamespaceMembership| {
+        let ns = &membership.ns;
+        // Real init death latches shutdown in handle_namespace_init_death
+        // before detach. A failed first fork skips that step.
+        let is_child_init = membership.pid == 1 && !ns.is_root() && ns.is_init(global_pid);
+        if is_child_init && !ns.is_shutting_down() {
+            if ns.member_count() == 1 {
+                // Removing the sole member will leave the namespace empty.
+                *ns.next_pid.lock() = 1;
+            } else if ns.mark_shutting_down() {
+                // Block publication of other mapped children before clearing init,
+                // and run the init-death victim cascade once PID_MAPPING_TRANSACTION
+                // is released so already-published siblings and descendants cannot
+                // survive without a namespace init.
+                if cascade_count < cascade_namespaces.len() {
+                    cascade_namespaces[cascade_count] = Some(Arc::clone(ns));
+                    cascade_count += 1;
+                }
+            }
+        }
+        // Clear before removal so a recycled global PID cannot become a stale reaper.
+        ns.clear_init(global_pid);
+        ns.remove_pid_and_take_empty_reserved(global_pid)
+    };
     if chain.len() == 1 {
-        let membership = &chain[0];
         let retired = {
             let _transaction = PID_MAPPING_TRANSACTION.lock();
-            membership.ns.clear_init(global_pid);
-            membership.ns.remove_pid_and_take_empty_reserved(global_pid)
+            detach(&chain[0])
         };
         drop(retired);
-        return;
-    }
-    let transaction = PID_MAPPING_TRANSACTION.lock();
-    let mut retired: [Option<RetiredPidMappingCapacity>; PID_PATH_SLOTS] =
-        core::array::from_fn(|_| None);
-    for (index, membership) in chain.iter().enumerate() {
-        // Clear this namespace's init mapping if it
-        // named the departing PID, BEFORE removing the PID. ORDERING DEPENDENCY:
-        // `terminate_process` runs `handle_namespace_init_death` (whose init-filter
-        // reads `init_global_pid`) STRICTLY BEFORE calling `detach_pid_chain`, so
-        // clearing here never blinds the cascade. Clearing closes the stale-init
-        // ABA window so a recycled PID can never be mis-resolved as this (now-dead)
-        // namespace's reaper by `reparent_orphans`. (No-op for the root namespace,
-        // whose init mapping is never set.)
-        membership.ns.clear_init(global_pid);
-        let removed_backing = membership.ns.remove_pid_and_take_empty_reserved(global_pid);
-        if index < retired.len() {
-            retired[index] = Some(removed_backing);
+    } else {
+        let transaction = PID_MAPPING_TRANSACTION.lock();
+        let mut retired: [Option<RetiredPidMappingCapacity>; PID_PATH_SLOTS] =
+            core::array::from_fn(|_| None);
+        for (index, membership) in chain.iter().enumerate() {
+            let removed_backing = detach(membership);
+            if index < retired.len() {
+                retired[index] = Some(removed_backing);
+            }
         }
+        drop(transaction);
+        drop(retired);
     }
-    drop(transaction);
-    drop(retired);
+    for ns in cascade_namespaces[..cascade_count].iter().flatten() {
+        crate::process::cascade_namespace_shutdown(global_pid, ns);
+    }
 }
 
 /// Translate a namespace-local PID to global PID.
@@ -2410,6 +2431,10 @@ impl crate::FileOps for PidNamespaceFd {
     }
 }
 
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/pidns_init_rollback.rs"]
+mod init_detach_tests;
+
 #[cfg(test)]
 mod root_fast_path_tests {
     use super::*;
@@ -2472,6 +2497,9 @@ mod root_fast_path_tests {
         .unwrap();
         let code = crate::signal::signal_exit_code(crate::signal::Signal::SIGKILL);
         // Exhaust just the thread-local owner, leaving unrelated tests alone.
+        // Serialize with hosted CPU-context / owner-exhaustion tests so CPU 0
+        // stays in ordinary task context and global filler demand stays bounded.
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let owner = HeapOwner::try_new().unwrap();
         heap_admission::set_current_owner(Some(owner));
         let remaining = heap_admission::current_owner_non_exec_remaining().unwrap();

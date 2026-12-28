@@ -110,6 +110,11 @@ run_suite drivers \
     --features cpu_local/host_harness \
     --lib --locked
 
+run_suite klog \
+    --manifest-path kernel/klog/Cargo.toml \
+    --target x86_64-unknown-linux-gnu \
+    --lib --locked
+
 # The syscall_test-only guest-oracle policy and missing-subject probe.
 run_suite lsm-syscall-test \
     --manifest-path kernel/lsm/Cargo.toml \
@@ -218,6 +223,13 @@ run_suite kernel-core \
     --features host_harness \
     --lib --locked
 
+# Owns the global audit ring and UID admission buckets so it must run in a separate integration binary.
+run_suite kernel-core-audit-dispatch \
+    --manifest-path kernel/kernel_core/Cargo.toml \
+    --target x86_64-unknown-linux-gnu \
+    --features host_harness \
+    --test audit_dispatch_boundary --locked
+
 # Includes SMP AP trampoline GDT/CR4/CR3/page-separation invariants, x2APIC helpers, syscall frame layout, hardirq stack layout, and CMOS RTC tests.
 run_suite arch \
     --manifest-path kernel/arch/Cargo.toml \
@@ -264,7 +276,7 @@ run_suite security-hardening \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
-    --lib --locked -- kptr::tests rng::tests
+    --lib --locked -- kptr::tests rng::tests memory_hardening::tests
 
 run_suite mitigation-mappings \
     --manifest-path kernel/kernel_core/Cargo.toml \

@@ -139,7 +139,13 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
     let snap = crate::process::try_with_current_task_proc_locked_on_cpu(cpu, pid, |proc| {
         if !proc.signal_frames.is_empty() {
             let user_rsp = unsafe { (*(entry_fp as *const SyscallFrame)).rsp };
-            proc.signal_frames.retire_unwound(user_rsp);
+            if proc.signal_frames.retire_unwound(user_rsp) > 0 {
+                crate::probes::sync_uprobe_steps_sig_depth(
+                    proc.pid,
+                    proc.signal_frames.depth(),
+                    None,
+                );
+            }
         }
         if proc.pending_kill.load(AtomicOrdering::Acquire)
             || proc.exec_handoff.is_some()
@@ -183,8 +189,8 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         };
         let creds = proc.try_credentials_read()?;
         let uid = creds.uid;
-        let euid = creds.euid;
-        let egid = creds.egid;
+        let (audit_uid, audit_gid, audit_user_ns_id) =
+            crate::process::host_audit_ids_from_creds(&creds, &proc.user_ns);
         drop(creds);
         proc.saved_frame_ptr = entry_fp;
         proc.saved_frame_owner = entry_owner;
@@ -204,8 +210,9 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
             sa_mask,
             restorer,
             uid,
-            euid,
-            egid,
+            audit_uid,
+            audit_gid,
+            audit_user_ns_id,
             proc.tgid,
             visible_pid,
             proc.sigaltstack,
@@ -222,8 +229,9 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         sa_mask,
         restorer,
         uid,
-        euid,
-        egid,
+        audit_uid,
+        audit_gid,
+        audit_user_ns_id,
         tgid,
         visible_pid,
         altstack,
@@ -365,7 +373,8 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
         if let Some(boxed) = staged_frame_state.take() {
             unused_frame_state = proc.signal_frames.install_heap_state(boxed);
         }
-        proc.signal_frames.push(ctx.rsp, frame_rec);
+        let (sig_depth_before, sig_depth_after) = proc.signal_frames.push(ctx.rsp, frame_rec);
+        crate::probes::on_signal_frame_push(proc.pid, sig_depth_before, sig_depth_after);
         crate::process::bump_syscall_slow_event_seq();
         true
     })?;
@@ -376,15 +385,16 @@ pub(super) fn try_dispatch_kill_self_handler_fast(
     }
 
     let clean_args = super::mask_audited_syscall_args(62, *args);
-    let _ = audit::emit_syscall_fast(
+    let _ = audit::emit_syscall_fast_in_user_ns(
         62,
         &clean_args,
         false,
         AuditOutcome::Success,
         0,
         tgid as u32,
-        euid,
-        egid,
+        audit_uid,
+        audit_gid,
+        audit_user_ns_id,
         crate::time::get_ticks(),
     );
     if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {
@@ -415,7 +425,13 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
     let ok = crate::process::try_with_current_task_proc_locked_on_cpu(cpu, pid, |proc| {
         if !proc.signal_frames.is_empty() {
             let user_rsp = unsafe { (*(entry_fp as *const SyscallFrame)).rsp };
-            proc.signal_frames.retire_unwound(user_rsp);
+            if proc.signal_frames.retire_unwound(user_rsp) > 0 {
+                crate::probes::sync_uprobe_steps_sig_depth(
+                    proc.pid,
+                    proc.signal_frames.depth(),
+                    None,
+                );
+            }
         }
         if proc.signal_frames.is_empty()
             || proc.pending_kill.load(AtomicOrdering::Acquire)
@@ -565,6 +581,11 @@ pub(super) fn try_dispatch_rt_sigreturn_fast(
         proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
         restore_uc_stack_locked(&mut proc.sigaltstack, restored.rsp, restored_uc_stack);
         let _ = proc.signal_frames.pop_on_sigreturn();
+        crate::probes::sync_uprobe_steps_sig_depth(
+            proc.pid,
+            proc.signal_frames.depth(),
+            Some(restored.rip),
+        );
         crate::process::bump_syscall_slow_event_seq();
         let is_clean = !divergent_rcx_r11
             && proc.pending_bits() == 0
@@ -2584,7 +2605,9 @@ pub(super) fn sys_rt_sigreturn(
             terminate_bad_signal_frame(pid);
         }
         let user_rsp = unsafe { (*(proc.saved_frame_ptr as *const SyscallFrame)).rsp };
-        proc.signal_frames.retire_unwound(user_rsp);
+        if proc.signal_frames.retire_unwound(user_rsp) > 0 {
+            crate::probes::sync_uprobe_steps_sig_depth(proc.pid, proc.signal_frames.depth(), None);
+        }
         if proc.signal_frames.is_empty() {
             drop(proc);
             drop(proc_arc);
@@ -2740,6 +2763,11 @@ pub(super) fn sys_rt_sigreturn(
         proc.blocked = restored_sigmask & !crate::signal::uncatchable_mask();
         restore_uc_stack_locked(&mut proc.sigaltstack, restored.rsp, restored_uc_stack);
         let _ = proc.signal_frames.pop_on_sigreturn();
+        crate::probes::sync_uprobe_steps_sig_depth(
+            proc.pid,
+            proc.signal_frames.depth(),
+            Some(restored.rip),
+        );
         crate::process::bump_syscall_slow_event_seq();
         let is_clean = !divergent_rcx_r11
             && proc.pending_bits() == 0
@@ -3741,7 +3769,8 @@ fn finish_signal_handler(
             // blocking/rescheduling operation is added between Phase 2 start and this
             // commit, the IRQ hook would need an additional interlock (e.g. an atomic
             // flag) to prevent double-delivery.
-            proc.signal_frames.push(ctx.rsp, frame_rec);
+            let (sig_depth_before, sig_depth_after) = proc.signal_frames.push(ctx.rsp, frame_rec);
+            crate::probes::on_signal_frame_push(proc.pid, sig_depth_before, sig_depth_after);
             // SA_RESETHAND (Codex review): a one-shot handler resets to SIG_DFL after
             // this single delivery; the next occurrence takes the default action.
             // Reset only the disposition this delivery used; a sibling's
@@ -4435,7 +4464,8 @@ fn try_deliver_signal_on_irq_return_inner(
         true,
     );
     let promote_frame = (!proc.signal_frames.has_heap_state()).then_some(frame_rec);
-    proc.signal_frames.push(interrupted_rsp, frame_rec);
+    let (sig_depth_before, sig_depth_after) = proc.signal_frames.push(interrupted_rsp, frame_rec);
+    crate::probes::on_signal_frame_push(proc.pid, sig_depth_before, sig_depth_after);
     let retarget_shared = proc.thread_group.members() > 1;
     drop(proc);
     // The PCB still owns a reference, so this is never the final drop.
@@ -4947,7 +4977,9 @@ fn deliver_exception_signal_on_return_inner(
                 let unused_frame_state = staged_frame_state
                     .take()
                     .and_then(|s| proc.signal_frames.install_heap_state(s));
-                proc.signal_frames.push(interrupted_rsp, frame_rec);
+                let (sig_depth_before, sig_depth_after) =
+                    proc.signal_frames.push(interrupted_rsp, frame_rec);
+                crate::probes::on_signal_frame_push(proc.pid, sig_depth_before, sig_depth_after);
                 let released = proc.recalc_shared_signals_mask(false);
                 let retarget = (released != 0).then(|| (Arc::clone(&proc.thread_group), released));
                 drop(proc);

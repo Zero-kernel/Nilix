@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::fs_notify::{
-    self, FAN_ALL_CLASS_BITS, FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_MARK_DONT_FOLLOW, FAN_MARK_FLUSH,
-    FAN_MARK_ONLYDIR, FAN_REPORT_FID_BIT, FAN_VALID_INIT_FLAGS, FAN_VALID_MARK_FLAGS, IN_CLOEXEC,
-    IN_DONT_FOLLOW, IN_ONLYDIR, IN_VALID_INIT_FLAGS,
+    self, FAN_CLOEXEC, FAN_MARK_DONT_FOLLOW, FAN_MARK_FLUSH, FAN_MARK_ONLYDIR,
+    FAN_VALID_INIT_FLAGS, FAN_VALID_MARK_FLAGS, IN_CLOEXEC, IN_DONT_FOLLOW, IN_ONLYDIR,
+    IN_VALID_INIT_FLAGS,
 };
 
 const CAP_SYS_ADMIN_NOTIFY: u32 = 21;
@@ -143,15 +143,18 @@ pub(super) fn sys_fanotify_init(flags: u32, event_f_flags: u32) -> SyscallResult
     let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
     // Linux 5.13+: FAN_CLASS_NOTIF | FAN_REPORT_FID may be created unprivileged;
     // all other fanotify modes require CAP_SYS_ADMIN in root user_ns.
-    let is_privileged = {
+    let (is_privileged, has_audit_write) = {
         let proc = proc_arc.lock();
         let creds_arc = proc.shared_credentials();
         let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-        proc.user_ns.is_root() && creds.has_cap(CAP_SYS_ADMIN_NOTIFY)
+        let root_ns = proc.user_ns.is_root();
+        (
+            root_ns && creds.has_cap(CAP_SYS_ADMIN_NOTIFY),
+            root_ns && creds.has_cap(crate::process::CAP_AUDIT_WRITE),
+        )
     };
-    let unprivileged_ok =
-        (flags & FAN_ALL_CLASS_BITS) == FAN_CLASS_NOTIF && (flags & FAN_REPORT_FID_BIT) != 0;
-    if !is_privileged && !unprivileged_ok {
+    fs_notify::validate_fanotify_init_flags(flags, event_f_flags, !is_privileged)?;
+    if (flags & fs_notify::FAN_ENABLE_AUDIT) != 0 && !has_audit_write {
         return Err(SyscallError::EPERM);
     }
 

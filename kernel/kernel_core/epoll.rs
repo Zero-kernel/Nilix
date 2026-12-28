@@ -191,7 +191,9 @@ pub enum EpollTarget {
 }
 
 impl EpollTarget {
-    /// True iff this target is the write-end of a split-end pipe/FIFO.
+    /// True iff this target is the write-end of a split-end pipe/FIFO, or an
+    /// `O_RDWR` console descriptor (distinguished from `O_RDONLY` console
+    /// descriptors that share `WaitKey::ConsoleStdin`).
     #[inline]
     pub const fn is_write_end(&self) -> bool {
         matches!(
@@ -199,6 +201,9 @@ impl EpollTarget {
             Self::Dyn {
                 write_end: true,
                 ..
+            } | Self::Console {
+                readable: true,
+                writable: true,
             }
         )
     }
@@ -208,6 +213,21 @@ impl EpollTarget {
     pub const fn evdev_client_id(&self) -> Option<u64> {
         match self {
             Self::Evdev { client_id } => Some(*client_id),
+            _ => None,
+        }
+    }
+
+    /// Secondary wait key for bidirectional targets whose input and output
+    /// readiness notifications arrive on distinct keys (`O_RDWR` consoles use
+    /// `ConsoleStdin` for RX and `ConsoleOut` for TX drains when `EPOLLOUT` /
+    /// `EPOLLWRNORM` is in the watch interest mask).
+    #[inline]
+    pub const fn secondary_wait_key(&self, events: u32) -> Option<WaitKey> {
+        match self {
+            Self::Console {
+                readable: true,
+                writable: true,
+            } if (events & (EPOLLOUT | EPOLLWRNORM)) != 0 => Some(WaitKey::ConsoleOut),
             _ => None,
         }
     }
@@ -302,6 +322,37 @@ impl EpollProbeScan {
         wait_key::current_epoch(wait)
     }
 
+    fn watch_epoch_for_events(
+        &self,
+        target: &EpollTarget,
+        depth: usize,
+        wait: WaitKey,
+        events: u32,
+    ) -> u64 {
+        if matches!(
+            target,
+            EpollTarget::Console {
+                readable: true,
+                writable: true
+            }
+        ) {
+            let want_in = (events & (EPOLLIN | EPOLLRDNORM)) != 0;
+            let want_out = (events & (EPOLLOUT | EPOLLWRNORM)) != 0;
+            let in_ep = if want_in {
+                wait_key::current_epoch(WaitKey::ConsoleStdin)
+            } else {
+                0
+            };
+            let out_ep = if want_out {
+                wait_key::current_epoch(WaitKey::ConsoleOut)
+            } else {
+                0
+            };
+            return in_ep.wrapping_add(out_ep);
+        }
+        self.watch_epoch(target, depth, wait)
+    }
+
     fn ready(&mut self, ep: &EpollInstance, depth: usize, epoch: u64) -> bool {
         let key = (ep.id, depth);
         if let Some((_, ready)) = self.observation(key) {
@@ -358,7 +409,7 @@ fn probe_epoll_target_visited(
     match target {
         EpollTarget::Console { readable, writable } => {
             let mut bits = 0u32;
-            if *writable {
+            if *writable && drivers::vga_buffer::serial_tx_user_space_available() {
                 bits |= EPOLLOUT | EPOLLWRNORM;
             }
             if *readable {
@@ -656,7 +707,12 @@ impl EpollInstance {
             if item.oneshot_disabled {
                 continue;
             }
-            let cur_epoch = scan.watch_epoch(&item.target, depth_remaining, item.wait_key);
+            let cur_epoch = scan.watch_epoch_for_events(
+                &item.target,
+                depth_remaining,
+                item.wait_key,
+                item.events,
+            );
             let computed =
                 probe_epoll_target_visited(&item.target, depth_remaining, Some((scan, cur_epoch)));
             let masked = mask_epoll_events(item.events, computed);
@@ -837,6 +893,7 @@ impl EpollInstance {
     {
         struct SnapItem {
             watch_id: u64,
+            mod_gen: u64,
             wait_key: WaitKey,
             target: EpollTarget,
             events: u32,
@@ -851,7 +908,10 @@ impl EpollInstance {
         struct ProbeResult {
             idx: usize,
             watch_id: u64,
+            mod_gen: u64,
             pre_epoch: u64,
+            console_in_epoch: u64,
+            console_out_epoch: u64,
             masked: u32,
         }
 
@@ -928,6 +988,7 @@ impl EpollInstance {
                 for (i, w) in inner.watches.as_slice().iter().enumerate() {
                     items[i] = Some(SnapItem {
                         watch_id: w.watch_id,
+                        mod_gen: w.mod_gen,
                         wait_key: w.wait_key,
                         target: w.target.clone(),
                         events: w.events,
@@ -948,6 +1009,7 @@ impl EpollInstance {
                     snaps
                         .try_push(SnapItem {
                             watch_id: w.watch_id,
+                            mod_gen: w.mod_gen,
                             wait_key: w.wait_key,
                             target: w.target.clone(),
                             events: w.events,
@@ -995,7 +1057,10 @@ impl EpollInstance {
         let zero_probe = ProbeResult {
             idx: 0,
             watch_id: 0,
+            mod_gen: 0,
             pre_epoch: 0,
+            console_in_epoch: 0,
+            console_out_epoch: 0,
             masked: 0,
         };
         let mut stack_probed = [zero_probe; EPOLL_STACK_WATCHES];
@@ -1019,8 +1084,37 @@ impl EpollInstance {
 
             // Sample epoch STRICTLY BEFORE probing target (Dekker-ordered
             // against notify_wait_key's epoch bump so concurrent events are
-            // never masked as stale).
-            let pre_epoch = scan.watch_epoch(&s.target, EPOLL_MAX_DEPTH, s.wait_key);
+            // never masked as stale). For `O_RDWR` consoles, sample both
+            // directional epochs before probing so a concurrent `MOD` that
+            // changes interest bits still commits the exact pre-probe epoch for
+            // the live mask without discarding ready probes.
+            let (pre_epoch, console_in_epoch, console_out_epoch) = if matches!(
+                s.target,
+                EpollTarget::Console {
+                    readable: true,
+                    writable: true
+                }
+            ) {
+                let in_ep = wait_key::current_epoch(WaitKey::ConsoleStdin);
+                let out_ep = wait_key::current_epoch(WaitKey::ConsoleOut);
+                let combined = (if (s.events & (EPOLLIN | EPOLLRDNORM)) != 0 {
+                    in_ep
+                } else {
+                    0
+                })
+                .wrapping_add(if (s.events & (EPOLLOUT | EPOLLWRNORM)) != 0 {
+                    out_ep
+                } else {
+                    0
+                });
+                (combined, in_ep, out_ep)
+            } else {
+                (
+                    scan.watch_epoch(&s.target, EPOLL_MAX_DEPTH, s.wait_key),
+                    0,
+                    0,
+                )
+            };
             let computed = scan.probe(&s.target, pre_epoch)?;
             let masked = mask_epoll_events(s.events, computed);
 
@@ -1029,7 +1123,10 @@ impl EpollInstance {
                     let res = ProbeResult {
                         idx,
                         watch_id: s.watch_id,
+                        mod_gen: s.mod_gen,
                         pre_epoch,
+                        console_in_epoch,
+                        console_out_epoch,
                         masked: 0,
                     };
                     if let Some(ref mut v) = heap_probed {
@@ -1055,7 +1152,10 @@ impl EpollInstance {
             let res = ProbeResult {
                 idx,
                 watch_id: s.watch_id,
+                mod_gen: s.mod_gen,
                 pre_epoch,
+                console_in_epoch,
+                console_out_epoch,
                 masked,
             };
             if let Some(ref mut v) = heap_probed {
@@ -1137,11 +1237,45 @@ impl EpollInstance {
                 if live_masked == 0 {
                     continue;
                 }
+                let is_console_rdwr = matches!(
+                    w.target,
+                    EpollTarget::Console {
+                        readable: true,
+                        writable: true
+                    }
+                );
+                let commit_epoch = if is_console_rdwr {
+                    (if (w.events & (EPOLLIN | EPOLLRDNORM)) != 0 {
+                        p.console_in_epoch
+                    } else {
+                        0
+                    })
+                    .wrapping_add(
+                        if (w.events & (EPOLLOUT | EPOLLWRNORM)) != 0 {
+                            p.console_out_epoch
+                        } else {
+                            0
+                        },
+                    )
+                } else {
+                    p.pre_epoch
+                };
                 let is_et = (w.events & EPOLLET) != 0;
                 if is_et {
-                    let edge_ready = w.et_armed
-                        || p.pre_epoch != w.et_delivered_epoch
-                        || (live_masked & !w.last_ready_bits) != 0;
+                    if is_console_rdwr && w.mod_gen != p.mod_gen && !w.et_armed {
+                        // Another waiter already claimed the concurrent `MOD`
+                        // re-arm; reject this stale-generation probe completely
+                        // so it cannot commit stale ready bits or regress the
+                        // committed epoch.
+                        continue;
+                    }
+                    let epoch_newer = if is_console_rdwr {
+                        (commit_epoch.wrapping_sub(w.et_delivered_epoch) as i64) > 0
+                    } else {
+                        commit_epoch != w.et_delivered_epoch
+                    };
+                    let edge_ready =
+                        w.et_armed || epoch_newer || (live_masked & !w.last_ready_bits) != 0;
                     if !edge_ready {
                         continue;
                     }
@@ -1167,8 +1301,14 @@ impl EpollInstance {
                     w.oneshot_disabled = true;
                 }
                 if is_et {
+                    let was_armed = w.et_armed;
                     w.et_armed = false;
-                    w.et_delivered_epoch = p.pre_epoch;
+                    if !is_console_rdwr
+                        || was_armed
+                        || (commit_epoch.wrapping_sub(w.et_delivered_epoch) as i64) > 0
+                    {
+                        w.et_delivered_epoch = commit_epoch;
+                    }
                 }
                 w.last_ready_bits = live_masked;
 
@@ -1617,6 +1757,9 @@ pub fn close_epoll_instance(id: u64) {
     for w in drained_watches.as_slice() {
         let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
         wait_key::unsubscribe_epoll(w.wait_key, id, exclusive);
+        if let Some(extra_key) = w.target.secondary_wait_key(w.events) {
+            wait_key::unsubscribe_epoll(extra_key, id, exclusive);
+        }
     }
     drop(drained_watches);
 
@@ -1895,7 +2038,16 @@ pub fn epoll_ctl_add(
 
     // Subscribe in WAIT_KEY_HUB before pushing into ep.watches so no event can
     // slip between add and wait. Roll back subscription if insertion fails.
+    let extra_key = target.secondary_wait_key(raw_events | EPOLL_ALWAYS_BITS);
     wait_key::subscribe_epoll_with_weak(wait_key, ep.id, exclusive, Arc::downgrade(ep), true)?;
+    if let Some(sec_key) = extra_key {
+        if let Err(e) =
+            wait_key::subscribe_epoll_with_weak(sec_key, ep.id, exclusive, Arc::downgrade(ep), true)
+        {
+            wait_key::unsubscribe_epoll(wait_key, ep.id, exclusive);
+            return Err(e);
+        }
+    }
 
     let mut dropped_watch: Option<EpollWatch> = None;
     let insert_res = {
@@ -1945,6 +2097,9 @@ pub fn epoll_ctl_add(
 
     if let Err(e) = insert_res {
         wait_key::unsubscribe_epoll(wait_key, ep.id, exclusive);
+        if let Some(sec_key) = extra_key {
+            wait_key::unsubscribe_epoll(sec_key, ep.id, exclusive);
+        }
         return Err(e);
     }
 
@@ -1985,29 +2140,75 @@ pub fn epoll_ctl_mod_for_target(
     if (raw_events & EPOLLEXCLUSIVE) != 0 {
         return Err(SyscallError::EINVAL);
     }
-    {
-        let mut inner = ep.inner.lock();
-        if inner.closed {
-            return Err(SyscallError::EBADF);
-        }
-        let Some(watch) = inner.watches.as_mut_slice().iter_mut().find(|w| {
-            w.fd == fd
-                && w.wait_key == wait_key
-                && w.target.is_write_end() == write_end
-                && w.target.evdev_client_id() == evdev_client_id
-        }) else {
-            return Err(SyscallError::ENOENT);
+    let new_events = raw_events | EPOLL_ALWAYS_BITS;
+
+    // Determine whether modifying this watch adds or removes a secondary wait-key
+    // subscription (e.g. `O_RDWR` console toggling `EPOLLOUT | EPOLLWRNORM`).
+    // All `WAIT_KEY_HUB` subscribe/unsubscribe calls run strictly outside `ep.inner`.
+    let mut pre_subscribed: Option<WaitKey> = None;
+    let mut post_unsubscribe: Option<WaitKey> = None;
+    loop {
+        let need_sub = {
+            let mut inner = ep.inner.lock();
+            if inner.closed {
+                if let Some(sec_key) = pre_subscribed {
+                    drop(inner);
+                    wait_key::unsubscribe_epoll(sec_key, ep.id, false);
+                }
+                return Err(SyscallError::EBADF);
+            }
+            let Some(watch) = inner.watches.as_mut_slice().iter_mut().find(|w| {
+                w.fd == fd
+                    && w.wait_key == wait_key
+                    && w.target.is_write_end() == write_end
+                    && w.target.evdev_client_id() == evdev_client_id
+            }) else {
+                if let Some(sec_key) = pre_subscribed {
+                    drop(inner);
+                    wait_key::unsubscribe_epoll(sec_key, ep.id, false);
+                }
+                return Err(SyscallError::ENOENT);
+            };
+            if (watch.events & EPOLLEXCLUSIVE) != 0 {
+                if let Some(sec_key) = pre_subscribed {
+                    drop(inner);
+                    wait_key::unsubscribe_epoll(sec_key, ep.id, false);
+                }
+                return Err(SyscallError::EINVAL);
+            }
+            let old_sec = watch.target.secondary_wait_key(watch.events);
+            let new_sec = watch.target.secondary_wait_key(new_events);
+            if old_sec.is_none() && new_sec.is_some() && pre_subscribed != new_sec {
+                new_sec
+            } else {
+                if let Some(sec_key) = pre_subscribed {
+                    if old_sec == Some(sec_key) || new_sec != Some(sec_key) {
+                        // Another thread already subscribed or mask no longer needs it.
+                        post_unsubscribe = Some(sec_key);
+                    }
+                }
+                if old_sec.is_some() && new_sec.is_none() {
+                    post_unsubscribe = old_sec;
+                }
+                watch.mod_gen = watch.mod_gen.wrapping_add(1);
+                watch.events = new_events;
+                watch.data = data;
+                // Re-arm EPOLLONESHOT and EPOLLET per Linux epoll_ctl(MOD) semantics.
+                watch.oneshot_disabled = false;
+                watch.et_armed = true;
+                watch.last_ready_bits = 0;
+                None
+            }
         };
-        if (watch.events & EPOLLEXCLUSIVE) != 0 {
-            return Err(SyscallError::EINVAL);
+        if let Some(sec_key) = need_sub {
+            wait_key::subscribe_epoll_with_weak(sec_key, ep.id, false, Arc::downgrade(ep), true)?;
+            pre_subscribed = Some(sec_key);
+            continue;
         }
-        watch.mod_gen = watch.mod_gen.wrapping_add(1);
-        watch.events = raw_events | EPOLL_ALWAYS_BITS;
-        watch.data = data;
-        // Re-arm EPOLLONESHOT and EPOLLET per Linux epoll_ctl(MOD) semantics.
-        watch.oneshot_disabled = false;
-        watch.et_armed = true;
-        watch.last_ready_bits = 0;
+        break;
+    }
+    if let Some(sec_key) = post_unsubscribe {
+        wait_key::unsubscribe_epoll(sec_key, ep.id, false);
     }
 
     let _ = notify_epoll_instance_ref(ep, false);
@@ -2053,6 +2254,9 @@ pub fn epoll_ctl_del_for_target(
     TOTAL_EPOLL_WATCHES.fetch_sub(1, Ordering::AcqRel);
     let exclusive = (removed.events & EPOLLEXCLUSIVE) != 0;
     wait_key::unsubscribe_epoll(wait_key, ep.id, exclusive);
+    if let Some(sec_key) = removed.target.secondary_wait_key(removed.events) {
+        wait_key::unsubscribe_epoll(sec_key, ep.id, exclusive);
+    }
     drop(removed);
     Ok(())
 }
@@ -2104,6 +2308,9 @@ fn detach_matching_watches_in_instance(
             if let Some(w) = slot.take() {
                 let exclusive = (w.events & EPOLLEXCLUSIVE) != 0;
                 wait_key::unsubscribe_epoll(w.wait_key, ep.id, exclusive);
+                if let Some(sec_key) = w.target.secondary_wait_key(w.events) {
+                    wait_key::unsubscribe_epoll(sec_key, ep.id, exclusive);
+                }
                 drop(w);
             }
         }
@@ -2203,15 +2410,7 @@ mod tests {
     };
 
     fn test_ctx(pid: usize) -> lsm::ProcessCtx {
-        lsm::ProcessCtx {
-            pid,
-            tgid: pid,
-            uid: 1000,
-            gid: 1000,
-            euid: 1000,
-            egid: 1000,
-            cap: None,
-        }
+        lsm::ProcessCtx::new(pid, pid, 1000, 1000, 1000, 1000)
     }
 
     fn test_cred(pid: usize) -> UnixPeerCred {
