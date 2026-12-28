@@ -1828,12 +1828,43 @@ fn wake_poll_slots_for<const TRY: bool>(key: WaitKey) -> bool {
 }
 
 /// Non-blocking, IRQ-safe best-effort variant of [`notify_wait_key`] for
-/// deferred wake drains (e.g., `drain_deferred_stdin_wakes` called from
-/// `reschedule_if_needed`). Propagates wakes up to `EPOLL_MAX_WAKE_DEPTH`
-/// nested epoll layers and `poll(ep)` slots without spinning; returns `false`
-/// if any hub lock was contended so the caller can re-arm its deferred flag.
+/// deferred wake drains. Propagates wakes up to `EPOLL_MAX_WAKE_DEPTH` nested
+/// epoll layers and `poll(ep)` slots without spinning; returns `false` if any
+/// hub lock was contended so the caller can re-arm its deferred flag. Direct
+/// root `io_uring` dispatch runs strictly AFTER fallible poll/epoll delivery
+/// succeeds so a contended retry never duplicates a root `io_uring` wake.
 pub fn try_notify_wait_key(key: WaitKey) -> bool {
     try_notify_wait_key_inner::<true, true>(key, 0)
+}
+
+/// Non-blocking, IRQ-safe epoll + `poll(2)` wake delivery for callers (such as
+/// `evdev` and console `stdin` softirq drains) that already bumped the source
+/// epoch in IRQ context and dispatched direct root `io_uring` notifications
+/// under an independent completion bit so epoll contention retries never replay
+/// root `io_uring` wakes.
+pub fn try_notify_wait_key_epoll_only(key: WaitKey) -> bool {
+    try_notify_wait_key_inner::<false, false>(key, 0)
+}
+
+/// Lock-free, non-blocking direct root `io_uring` notification for deferred
+/// softirq callers tracking root `io_uring` completion independently of
+/// fallible epoll and legacy wait-queue locks.
+#[inline]
+pub(crate) fn dispatch_io_uring_root_irq(key: WaitKey) {
+    if ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
+        dispatch_io_uring_wait_key_hook::<true>(key);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn active_epoll_subs_for_test() -> usize {
+    ACTIVE_EPOLL_SUBS.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) fn with_epoll_subscribers_write_locked_for_test<R>(f: impl FnOnce() -> R) -> R {
+    let _g = EPOLL_SUBSCRIBERS.write();
+    f()
 }
 
 /// Non-blocking, IRQ-safe wake delivery for producers that already published
@@ -1857,15 +1888,10 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool, const DISPATCH_ROOT_URING: 
         return false;
     }
 
-    // Dispatch direct softirq `io_uring` `POLL_ADD` subscriptions (e.g. evdev,
-    // console stdin) via the lock-free deferred hook even when zero epoll
-    // subscribers exist, while keeping perf's dedicated `io_uring` track
-    // separate (`DISPATCH_ROOT_URING = false`).
-    if DISPATCH_ROOT_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
-        dispatch_io_uring_wait_key_hook::<true>(key);
-    }
-
     if ACTIVE_EPOLL_SUBS.load(Ordering::SeqCst) == 0 {
+        if DISPATCH_ROOT_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
+            dispatch_io_uring_wait_key_hook::<true>(key);
+        }
         return true;
     }
 
@@ -1936,11 +1962,18 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool, const DISPATCH_ROOT_URING: 
                     }
                 }
             }
+            if DISPATCH_ROOT_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
+                dispatch_io_uring_wait_key_hook::<true>(key);
+            }
             return true;
         }
     }
 
-    notify_wait_key_nested_slow::<true, true, TRY_FRONTIER_CAP>(key, source_id, notif_id)
+    let ok = notify_wait_key_nested_slow::<true, true, TRY_FRONTIER_CAP>(key, source_id, notif_id);
+    if ok && DISPATCH_ROOT_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
+        dispatch_io_uring_wait_key_hook::<true>(key);
+    }
+    ok
 }
 
 /// Non-blocking level-triggered `poll`/`select` recovery for

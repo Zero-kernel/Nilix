@@ -236,8 +236,15 @@ static EVDEV_GRAB_LOCK: Mutex<()> = Mutex::new(());
 /// Blocking reads do not depend on availability in the shared poll slot pool.
 static EVDEV_READERS: WaitQueue = WaitQueue::new_const();
 
-/// Deferred wakeup flag set in IRQ context and drained in process context.
-static EVDEV_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+/// Deferred wakeup bitmask set in IRQ context and drained in process context.
+/// Splits direct `io_uring` delivery from fallible `epoll`/`poll` delivery so
+/// contention on epoll hub locks never replays a completed root `io_uring` wake.
+const EVDEV_WAKE_READERS_BIT: u8 = 1 << 0;
+const EVDEV_WAKE_URING_BIT: u8 = 1 << 1;
+const EVDEV_WAKE_EPOLL_BIT: u8 = 1 << 2;
+const EVDEV_WAKE_ALL_BITS: u8 =
+    EVDEV_WAKE_READERS_BIT | EVDEV_WAKE_URING_BIT | EVDEV_WAKE_EPOLL_BIT;
+static EVDEV_WAKE_PENDING_BITS: AtomicU8 = AtomicU8::new(0);
 
 /// PS/2 Set 1 extended scancode prefix state (`0xE0` = 1, `0xE1` skip count = 2..3).
 static PS2_EXTENDED_STATE: AtomicU32 = AtomicU32::new(0);
@@ -760,9 +767,14 @@ fn push_event_pair_raw(first: InputEvent, second: InputEvent) {
 #[inline]
 fn schedule_evdev_wake_irq() {
     wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
-    EVDEV_WAKE_PENDING.store(true, Ordering::Release);
+    EVDEV_WAKE_PENDING_BITS.fetch_or(EVDEV_WAKE_ALL_BITS, Ordering::Release);
     crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
     crate::request_resched_from_irq();
+}
+
+#[cfg(test)]
+pub(crate) fn schedule_evdev_wake_irq_for_test() {
+    schedule_evdev_wake_irq();
 }
 
 /// Notify all `evdev` waiters directly in safe process context.
@@ -867,14 +879,23 @@ pub fn push_ps2_scancode_irq(scancode: u8) {
 
 /// Drain deferred `evdev` IRQ wakes in safe process context (called from `scheduler_hook`).
 pub fn drain_deferred_evdev_wakes() {
-    if !EVDEV_WAKE_PENDING.load(Ordering::Acquire)
-        || !EVDEV_WAKE_PENDING.swap(false, Ordering::AcqRel)
-    {
+    if EVDEV_WAKE_PENDING_BITS.load(Ordering::Acquire) == 0 {
         return;
     }
-    EVDEV_READERS.wake_all();
-    if !wait_key::try_notify_wait_key(WaitKey::Evdev(0)) {
-        EVDEV_WAKE_PENDING.store(true, Ordering::Release);
+    let bits = EVDEV_WAKE_PENDING_BITS.swap(0, Ordering::AcqRel);
+    if bits == 0 {
+        return;
+    }
+    if (bits & EVDEV_WAKE_READERS_BIT) != 0 {
+        EVDEV_READERS.wake_all();
+    }
+    if (bits & EVDEV_WAKE_URING_BIT) != 0 {
+        wait_key::dispatch_io_uring_root_irq(WaitKey::Evdev(0));
+    }
+    if (bits & EVDEV_WAKE_EPOLL_BIT) != 0
+        && !wait_key::try_notify_wait_key_epoll_only(WaitKey::Evdev(0))
+    {
+        EVDEV_WAKE_PENDING_BITS.fetch_or(EVDEV_WAKE_EPOLL_BIT, Ordering::Release);
         crate::scheduler_hook::notify_deferred_work(
             crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
         );

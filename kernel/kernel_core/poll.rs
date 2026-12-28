@@ -99,8 +99,10 @@ pub struct OwnedPollProbe {
     readiness_snapshot: Option<unsafe fn(*const ()) -> (PollStatus, u64)>,
     readiness_snapshot_with_notif: Option<unsafe fn(*const ()) -> (PollStatus, u64, u64)>,
     latest_notif_id: Option<unsafe fn(*const ()) -> u64>,
-    retire_poll_overflow_gen: Option<unsafe fn(*const ()) -> Option<u64>>,
-    clear_retire_poll_overflow: Option<unsafe fn(*const ())>,
+    terminal_retire_gen: Option<unsafe fn(*const ()) -> Option<u64>>,
+    arm_retire_poll_overflow_pass: Option<unsafe fn(*const (), u64) -> bool>,
+    retire_poll_overflow_matches_pass: Option<unsafe fn(*const (), u64) -> Option<u64>>,
+    clear_retire_poll_overflow_pass: Option<unsafe fn(*const (), u64)>,
     retire_uring_overflow_pending: Option<unsafe fn(*const ()) -> bool>,
     clear_retire_uring_overflow: Option<unsafe fn(*const ())>,
     lockfree: bool,
@@ -138,8 +140,10 @@ impl OwnedPollProbe {
             readiness_snapshot: None,
             readiness_snapshot_with_notif: None,
             latest_notif_id: None,
-            retire_poll_overflow_gen: None,
-            clear_retire_poll_overflow: None,
+            terminal_retire_gen: None,
+            arm_retire_poll_overflow_pass: None,
+            retire_poll_overflow_matches_pass: None,
+            clear_retire_poll_overflow_pass: None,
             retire_uring_overflow_pending: None,
             clear_retire_uring_overflow: None,
             lockfree: false,
@@ -174,8 +178,10 @@ impl OwnedPollProbe {
             readiness_snapshot: None,
             readiness_snapshot_with_notif: None,
             latest_notif_id: None,
-            retire_poll_overflow_gen: None,
-            clear_retire_poll_overflow: None,
+            terminal_retire_gen: None,
+            arm_retire_poll_overflow_pass: None,
+            retire_poll_overflow_matches_pass: None,
+            clear_retire_poll_overflow_pass: None,
             retire_uring_overflow_pending: None,
             clear_retire_uring_overflow: None,
             lockfree: true,
@@ -252,10 +258,12 @@ impl OwnedPollProbe {
         self
     }
 
-    /// Attach callbacks identifying retirement notifications that actually
-    /// overflowed their fast queues so unrelated overflow recovery never
-    /// replays normally delivered retirements or live unmapped descriptors,
-    /// and clearing event-level overflow markers once recovery completes.
+    /// Attach callbacks for pass-versioned retirement poll overflow recovery
+    /// (`terminal_retire_gen`, `arm_retire_poll_overflow_pass`,
+    /// `retire_poll_overflow_matches_pass`, `clear_retire_poll_overflow_pass`)
+    /// and `io_uring` retirement overflow hooks so concurrent overflows
+    /// published between recovery phases are never cleared before delivery and
+    /// watches admitted after retirement never replay stale overflow markers.
     ///
     /// # Safety
     ///
@@ -264,13 +272,17 @@ impl OwnedPollProbe {
     #[inline]
     pub unsafe fn with_retire_overflow_hooks(
         mut self,
-        retire_poll_overflow_gen: unsafe fn(*const ()) -> Option<u64>,
-        clear_retire_poll_overflow: unsafe fn(*const ()),
+        terminal_retire_gen: unsafe fn(*const ()) -> Option<u64>,
+        arm_retire_poll_overflow_pass: unsafe fn(*const (), u64) -> bool,
+        retire_poll_overflow_matches_pass: unsafe fn(*const (), u64) -> Option<u64>,
+        clear_retire_poll_overflow_pass: unsafe fn(*const (), u64),
         retire_uring_overflow_pending: unsafe fn(*const ()) -> bool,
         clear_retire_uring_overflow: unsafe fn(*const ()),
     ) -> Self {
-        self.retire_poll_overflow_gen = Some(retire_poll_overflow_gen);
-        self.clear_retire_poll_overflow = Some(clear_retire_poll_overflow);
+        self.terminal_retire_gen = Some(terminal_retire_gen);
+        self.arm_retire_poll_overflow_pass = Some(arm_retire_poll_overflow_pass);
+        self.retire_poll_overflow_matches_pass = Some(retire_poll_overflow_matches_pass);
+        self.clear_retire_poll_overflow_pass = Some(clear_retire_poll_overflow_pass);
         self.retire_uring_overflow_pending = Some(retire_uring_overflow_pending);
         self.clear_retire_uring_overflow = Some(clear_retire_uring_overflow);
         self
@@ -314,15 +326,27 @@ impl OwnedPollProbe {
     }
 
     #[inline]
-    pub fn retire_poll_overflow_gen(&self) -> Option<u64> {
-        self.retire_poll_overflow_gen
+    pub fn terminal_retire_gen(&self) -> Option<u64> {
+        self.terminal_retire_gen
             .and_then(|f| unsafe { f(self.ptr) })
     }
 
     #[inline]
-    pub fn clear_retire_poll_overflow(&self) {
-        if let Some(f) = self.clear_retire_poll_overflow {
-            unsafe { f(self.ptr) };
+    pub fn arm_retire_poll_overflow_pass(&self, pass_id: u64) -> bool {
+        self.arm_retire_poll_overflow_pass
+            .is_some_and(|f| unsafe { f(self.ptr, pass_id) })
+    }
+
+    #[inline]
+    pub fn retire_poll_overflow_matches_pass(&self, pass_id: u64) -> Option<u64> {
+        self.retire_poll_overflow_matches_pass
+            .and_then(|f| unsafe { f(self.ptr, pass_id) })
+    }
+
+    #[inline]
+    pub fn clear_retire_poll_overflow_pass(&self, pass_id: u64) {
+        if let Some(f) = self.clear_retire_poll_overflow_pass {
+            unsafe { f(self.ptr, pass_id) };
         }
     }
 
@@ -369,8 +393,10 @@ impl Clone for OwnedPollProbe {
             readiness_snapshot: self.readiness_snapshot,
             readiness_snapshot_with_notif: self.readiness_snapshot_with_notif,
             latest_notif_id: self.latest_notif_id,
-            retire_poll_overflow_gen: self.retire_poll_overflow_gen,
-            clear_retire_poll_overflow: self.clear_retire_poll_overflow,
+            terminal_retire_gen: self.terminal_retire_gen,
+            arm_retire_poll_overflow_pass: self.arm_retire_poll_overflow_pass,
+            retire_poll_overflow_matches_pass: self.retire_poll_overflow_matches_pass,
+            clear_retire_poll_overflow_pass: self.clear_retire_poll_overflow_pass,
             retire_uring_overflow_pending: self.retire_uring_overflow_pending,
             clear_retire_uring_overflow: self.clear_retire_uring_overflow,
             lockfree: self.lockfree,
