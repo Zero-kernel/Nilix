@@ -59368,8 +59368,6 @@ mod uring_wave4_tests {
         drop(r_k);
     }
 
-    #[cfg(feature = "host_harness")]
-    #[cfg(feature = "host_harness")]
     struct ClearIrqPollGuard;
     impl Drop for ClearIrqPollGuard {
         fn drop(&mut self) {
@@ -59377,10 +59375,12 @@ mod uring_wave4_tests {
         }
     }
 
+    #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_iowq_throttled_parking_does_not_starve_other_rings() {
         use core::sync::atomic::AtomicUsize;
 
+        let _wk_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _clear_irq_poll = ClearIrqPollGuard;
         let _test_guard = IO_URING_TEST_LOCK.lock();
@@ -59642,6 +59642,7 @@ mod uring_wave4_tests {
     fn io_uring_iowq_throttle_cancel_timeout_migration_exit_and_exec() {
         use core::sync::atomic::AtomicUsize;
 
+        let _wk_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _clear_irq_poll = ClearIrqPollGuard;
         let _test_guard = IO_URING_TEST_LOCK.lock();
@@ -59957,6 +59958,7 @@ mod uring_wave4_tests {
     fn io_uring_iowq_growth_timer_failure_stale_cookie_timeout_and_eof_preflight() {
         use core::sync::atomic::AtomicUsize;
 
+        let _wk_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _clear_irq_poll = ClearIrqPollGuard;
         let _test_guard = IO_URING_TEST_LOCK.lock();
@@ -60525,6 +60527,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_parked_psi_settlement_on_cancel_timeout_exit_and_vector_iops_parity() {
+        let _wk_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _clear_irq_poll = ClearIrqPollGuard;
         let _serial = IO_URING_TEST_LOCK.lock();
@@ -61178,6 +61181,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_round2_direct_append_prefix_shared_offset_atomicity_and_retarget() {
+        let _wk_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _clear_irq_poll = ClearIrqPollGuard;
         let _serial = IO_URING_TEST_LOCK.lock();
@@ -61470,6 +61474,7 @@ mod uring_wave4_tests {
     #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_round3_positioned_writev_split_iovec_and_shared_readv_partial_prefix() {
+        let _wk_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _clear_irq_poll = ClearIrqPollGuard;
         let _serial = IO_URING_TEST_LOCK.lock();
