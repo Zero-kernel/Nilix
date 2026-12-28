@@ -494,8 +494,10 @@ impl FsLifecycle {
 
     /// Revert a failed ordinary unmount from `FINALIZING` to `PENDING(0)` when
     /// every namespace owning a victim mount was destroyed during unlocked
-    /// `shutdown_sync()`. Increments `pending_counter` so deferred drain retries
-    /// shutdown cleanly with zero phantom `ACTIVE` owner.
+    /// `shutdown_sync()`. Mirrors [`Self::release_owner_on_drop`]: increments
+    /// `pending_counter` BEFORE publishing `PENDING(0)`, undoes the increment
+    /// on CAS failure, and signals `bdi_flush::note_pending_fs_shutdown()` on
+    /// success so deferred drain runs with zero phantom `ACTIVE` owner.
     pub(crate) fn abort_finalizing_to_pending(&self) -> bool {
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
@@ -505,17 +507,34 @@ impl FsLifecycle {
             }
             let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
             let published_bit = cur & LIFECYCLE_PUBLISHED_BIT;
-            let next = LIFECYCLE_PHASE_PENDING | reboot_bit | published_bit;
+            if published_bit != 0 {
+                if let Some(ref counter) = self.pending_counter {
+                    counter.inc();
+                    let next = LIFECYCLE_PHASE_PENDING | LIFECYCLE_PUBLISHED_BIT | reboot_bit;
+                    match self.state.compare_exchange_weak(
+                        cur,
+                        next,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => {
+                            kernel_core::bdi_flush::note_pending_fs_shutdown();
+                            return true;
+                        }
+                        Err(actual) => {
+                            counter.dec();
+                            cur = actual;
+                        }
+                    }
+                    continue;
+                }
+            }
+            let next = LIFECYCLE_PHASE_FINALIZED | reboot_bit;
             match self
                 .state
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => {
-                    if let Some(ref counter) = self.pending_counter {
-                        counter.inc();
-                    }
-                    return true;
-                }
+                Ok(_) => return false,
                 Err(actual) => cur = actual,
             }
         }
@@ -1995,6 +2014,10 @@ pub(crate) struct NamespaceMountTable {
     /// Guard flag ensuring each namespace table is enqueued for deferred
     /// retirement at most once (prevents intrusive-list cycles on double calls).
     pub(crate) retire_queued: AtomicBool,
+    /// Set to `true` under `topology::write()` ONLY after this namespace table
+    /// has been unlinked from `mount_tables` AND its vacated peer groups have
+    /// been retired by `retire_removed_ns_batch_under_write()`.
+    pub(crate) retire_drained: AtomicBool,
     /// Intrusive link for allocation-free deferred namespace retirement when
     /// `remove_namespace_id()` runs while `topology` is contended/re-entered.
     /// Guarded by `Vfs::pending_retired_ns_head`.
@@ -2184,6 +2207,7 @@ impl NamespaceMountTable {
             rcu_has_transitions: AtomicBool::new(init_has_transitions),
             unmounting_count: AtomicUsize::new(0),
             retire_queued: AtomicBool::new(false),
+            retire_drained: AtomicBool::new(false),
             next_pending_retire: spin::Mutex::new(None),
             _charge: charge_arc::<Self>()?,
         })

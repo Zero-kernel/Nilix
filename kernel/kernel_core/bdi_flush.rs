@@ -119,6 +119,12 @@ pub fn swap_vfs_pending_shutdown_drain_callback_for_test(cb: Option<fn()>) -> Op
     core::mem::replace(&mut *VFS_PENDING_SHUTDOWN_DRAIN_CALLBACK.lock(), cb)
 }
 
+/// Hosted test helper: atomically take and clear `PENDING_FS_SHUTDOWN_HINT`.
+#[cfg(any(test, feature = "host_harness"))]
+pub fn take_pending_fs_shutdown_hint_for_test() -> bool {
+    PENDING_FS_SHUTDOWN_HINT.swap(false, Ordering::AcqRel)
+}
+
 /// Lock-free, allocation-free signal safe from arbitrary `Drop` contexts
 /// indicating that at least one filesystem entered `PENDING(0)` and requires
 /// process-context `shutdown_sync()`.

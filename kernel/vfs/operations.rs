@@ -1325,19 +1325,22 @@ impl Vfs {
             self.retire_removed_ns_batch_under_write(&batch_head);
             let mut cur = Some(batch_head);
             while let Some(tbl) = cur {
+                // Mark retirement completed ONLY after unlinking from
+                // `mount_tables` AND retiring this batch's peer groups so
+                // Phase-2 rollback never strips a mount whose namespace was
+                // merely queued after Phase 2's drain.
+                tbl.retire_drained.store(true, Ordering::Release);
                 Self::invalidate_ns_table_caches(&tbl);
                 // Immediately release every non-reserved `Arc<Mount>` owned by
-                // the destroyed namespace table so transient
-                // `Arc<NamespaceMountTable>` snapshots (e.g.
-                // `all_mounted_filesystems()` / `try_all_mounted_filesystems()`)
-                // never pin lifecycle owners and suppress final-unmount
-                // `shutdown_sync()` errors, while preserving any reserved
-                // `m.is_unmounting()` victim mount until Phase 2 of its
-                // in-flight ordinary unmount finishes (either disarming on
-                // commit or reconciling `abort_finalizing` owner count on EIO).
-                let mut cleared_mounts: mm::AdmittedVec<Arc<Mount>> =
-                    mm::AdmittedVec::new(HeapClass::Vfs);
-                let drained_map = {
+                // the destroyed namespace table completely allocation-free and
+                // strictly OUTSIDE `tbl.write_view()`:
+                // - Fast path (no reserved unmount victim): swap out the whole
+                //   map in O(1) and drop it outside `tbl.write_view()`.
+                // - Reserved-victim path: extract non-reserved mounts from the
+                //   back (descending cursor via `range(..=scan_max_id).rev()`)
+                //   into a fixed-size stack batch (`[Option<Arc<Mount>>; 32]`),
+                //   releasing `tbl.write_view()` before dropping each batch.
+                let fast_drained = {
                     let mut v = tbl.write_view();
                     v.root = None;
                     v.transitions.clear();
@@ -1348,24 +1351,48 @@ impl Vfs {
                         v.recompute_covered_bloom();
                         Some(drained)
                     } else {
-                        loop {
-                            let next_non_reserved = v
-                                .mounts
-                                .iter()
-                                .find_map(|(&id, m)| (!m.is_unmounting()).then_some(id));
-                            let Some(mid) = next_non_reserved else {
-                                break;
-                            };
-                            if let Some(m) = v.mounts.remove(&mid) {
-                                let _ = cleared_mounts.try_push(m);
-                            }
-                        }
-                        v.recompute_covered_bloom();
                         None
                     }
                 };
-                drop(drained_map);
-                drop(cleared_mounts);
+                if let Some(drained) = fast_drained {
+                    drop(drained);
+                } else {
+                    let mut scan_max_id = u64::MAX;
+                    let mut exhausted = false;
+                    while !exhausted {
+                        let mut batch: [Option<Arc<Mount>>; 32] = [const { None }; 32];
+                        let mut batch_len = 0usize;
+                        {
+                            let mut v = tbl.write_view();
+                            while batch_len < batch.len() {
+                                let found = v
+                                    .mounts
+                                    .range(..=scan_max_id)
+                                    .rev()
+                                    .find_map(|(&id, m)| (!m.is_unmounting()).then_some(id));
+                                let Some(mid) = found else {
+                                    exhausted = true;
+                                    break;
+                                };
+                                if let Some(m) = v.mounts.remove(&mid) {
+                                    batch[batch_len] = Some(m);
+                                    batch_len += 1;
+                                }
+                                if mid == 0 {
+                                    exhausted = true;
+                                    break;
+                                }
+                                scan_max_id = mid - 1;
+                            }
+                            if exhausted {
+                                v.recompute_covered_bloom();
+                            }
+                        }
+                        // Drop extracted mounts strictly outside `tbl.write_view()`
+                        // with zero heap allocation.
+                        drop(batch);
+                    }
+                }
                 cur = tbl.next_pending_retire.lock().take();
                 drop(tbl);
             }
@@ -4588,32 +4615,52 @@ impl Vfs {
             };
             // Step 4b: Collect every surviving mount in this namespace needing
             // rebuild (all splice roots + all surviving non-plan descendants
-            // transitively beneath them) in O(N log N) using a single sorted
-            // `(parent_id, child_id)` edge index + BFS worklist (excluding all
-            // mounts in `plan`).
+            // transitively beneath them) in strict O(N log N) using pre-sorted
+            // mount-ID indices, a dense visited bitmap, and a single sorted
+            // `(parent_id, child_id)` edge table + BFS worklist (no sorted-vec
+            // map insertions, strictly excluding mounts in `plan`).
+            let mount_count = v.mounts.len();
+            let mut all_ids: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            all_ids
+                .try_reserve(mount_count)
+                .map_err(|_| FsError::NoMem)?;
             let mut surv_edges: mm::AdmittedVec<(u64, u64)> =
                 mm::AdmittedVec::new(mm::HeapClass::Vfs);
             surv_edges
-                .try_reserve(v.mounts.len())
+                .try_reserve(mount_count)
                 .map_err(|_| FsError::NoMem)?;
-            for m in v.mounts.values() {
-                if !in_plan_ns(m.id) && m.parent_id != m.id {
+            for (&mid, m) in v.mounts.iter() {
+                all_ids.push_reserved(mid).map_err(|_| FsError::NoMem)?;
+                if !in_plan_ns(mid) && m.parent_id != mid {
                     surv_edges
-                        .push_reserved((m.parent_id, m.id))
+                        .push_reserved((m.parent_id, mid))
                         .map_err(|_| FsError::NoMem)?;
                 }
             }
+            all_ids.as_mut_slice().sort_unstable();
             surv_edges.as_mut_slice().sort_unstable();
+            let id_index =
+                |mid: u64| -> Option<usize> { all_ids.as_slice().binary_search(&mid).ok() };
+            let mut in_need_rebuild: mm::AdmittedVec<bool> =
+                mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            in_need_rebuild
+                .try_reserve(mount_count)
+                .map_err(|_| FsError::NoMem)?;
+            for _ in 0..mount_count {
+                in_need_rebuild
+                    .push_reserved(false)
+                    .map_err(|_| FsError::NoMem)?;
+            }
             let mut need_rebuild: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-            let mut need_rebuild_set: mm::AdmittedMap<u64, ()> =
-                mm::AdmittedMap::new(mm::HeapClass::Vfs);
+            need_rebuild
+                .try_reserve(mount_count)
+                .map_err(|_| FsError::NoMem)?;
             for sr in splice_roots.as_slice() {
-                if !need_rebuild_set.contains_key(&sr.mount_id) {
-                    need_rebuild_set
-                        .try_insert(sr.mount_id, ())
-                        .map_err(|_| FsError::NoMem)?;
+                let idx = id_index(sr.mount_id).ok_or(FsError::Invalid)?;
+                if !in_need_rebuild.as_slice()[idx] {
+                    in_need_rebuild.as_mut_slice()[idx] = true;
                     need_rebuild
-                        .try_push(sr.mount_id)
+                        .push_reserved(sr.mount_id)
                         .map_err(|_| FsError::NoMem)?;
                 }
             }
@@ -4627,12 +4674,11 @@ impl Vfs {
                     if p != cur_id {
                         break;
                     }
-                    if !need_rebuild_set.contains_key(&child_id) {
-                        need_rebuild_set
-                            .try_insert(child_id, ())
-                            .map_err(|_| FsError::NoMem)?;
+                    let idx = id_index(child_id).ok_or(FsError::Invalid)?;
+                    if !in_need_rebuild.as_slice()[idx] {
+                        in_need_rebuild.as_mut_slice()[idx] = true;
                         need_rebuild
-                            .try_push(child_id)
+                            .push_reserved(child_id)
                             .map_err(|_| FsError::NoMem)?;
                     }
                 }
@@ -4645,9 +4691,9 @@ impl Vfs {
                 }
             }
             // Step 4c: Order `need_rebuild` in strict parent-first topological
-            // order over post-splice `eff_parent_id` edges in O(N log N), then
-            // build replacements in a single pass resolving each parent against
-            // `rebuilt_ns` (O(log N)) before falling back to stationary `v.mounts`.
+            // order over post-splice `eff_parent_id` edges in strict O(N log N),
+            // then build replacements in a single pass storing/resolving parents
+            // via dense preallocated `rebuilt_slots` (O(log N) lookup, O(1) write).
             let mut eff_children: mm::AdmittedVec<(u64, u64)> =
                 mm::AdmittedVec::new(mm::HeapClass::Vfs);
             eff_children
@@ -4662,7 +4708,9 @@ impl Vfs {
                 let eff_parent_id = find_splice_root(mid)
                     .map(|s| s.surv_parent_id)
                     .unwrap_or(old_m.parent_id);
-                if need_rebuild_set.contains_key(&eff_parent_id) {
+                let parent_rebuilt =
+                    id_index(eff_parent_id).is_some_and(|pidx| in_need_rebuild.as_slice()[pidx]);
+                if parent_rebuilt {
                     eff_children
                         .push_reserved((eff_parent_id, mid))
                         .map_err(|_| FsError::NoMem)?;
@@ -4692,13 +4740,23 @@ impl Vfs {
             if topo_order.len() != need_rebuild.len() {
                 return Err(FsError::Invalid);
             }
-            let mut rebuilt_ns: mm::AdmittedMap<u64, Arc<Mount>> =
-                mm::AdmittedMap::new(mm::HeapClass::Vfs);
+            let mut rebuilt_slots: mm::AdmittedVec<Option<Arc<Mount>>> =
+                mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            rebuilt_slots
+                .try_reserve(mount_count)
+                .map_err(|_| FsError::NoMem)?;
+            for _ in 0..mount_count {
+                rebuilt_slots
+                    .push_reserved(None)
+                    .map_err(|_| FsError::NoMem)?;
+            }
             for &mid in topo_order.as_slice() {
                 let old_m = v.mounts.get(&mid).ok_or(FsError::Invalid)?;
                 let sr_opt = find_splice_root(mid);
                 let eff_parent_id = sr_opt.map(|s| s.surv_parent_id).unwrap_or(old_m.parent_id);
-                let parent_mount = if let Some(new_p) = rebuilt_ns.get(&eff_parent_id) {
+                let parent_mount = if let Some(new_p) =
+                    id_index(eff_parent_id).and_then(|pidx| rebuilt_slots.as_slice()[pidx].as_ref())
+                {
                     Arc::clone(new_p)
                 } else {
                     Arc::clone(v.mounts.get(&eff_parent_id).ok_or(FsError::Invalid)?)
@@ -4753,9 +4811,8 @@ impl Vfs {
                     (rep, None)
                 };
                 replacement.bind_owner_table(v.ns_id, ns_table);
-                rebuilt_ns
-                    .try_insert(mid, Arc::clone(&replacement))
-                    .map_err(|_| FsError::NoMem)?;
+                let slot_idx = id_index(mid).ok_or(FsError::Invalid)?;
+                rebuilt_slots.as_mut_slice()[slot_idx] = Some(Arc::clone(&replacement));
                 overmount_splices
                     .try_push(PreparedOvermountSplice {
                         table: Arc::clone(ns_table),
@@ -4987,7 +5044,7 @@ impl Vfs {
                 }
                 Err(error) => {
                     let mut retired_removed = None;
-                    if table.retire_queued.load(Ordering::Acquire) {
+                    if table.retire_drained.load(Ordering::Acquire) {
                         let removed = view.mounts.remove(&target_mount_id);
                         if let Some(ref m) = removed {
                             m.set_unmounting(false);
@@ -8118,46 +8175,71 @@ impl Vfs {
                 detached
                     .try_reserve(detach_plan.len())
                     .map_err(|_| SyscallError::ENOMEM)?;
+                let mut distinct_detach_tables: mm::AdmittedVec<Arc<NamespaceMountTable>> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                for entry in detach_plan.as_slice() {
+                    if !distinct_detach_tables
+                        .as_slice()
+                        .iter()
+                        .any(|t| Arc::ptr_eq(t, &entry.table))
+                    {
+                        distinct_detach_tables
+                            .try_push(Arc::clone(&entry.table))
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                }
                 // Commit any prepared root-overmount splices allocation-free
                 // before removing the underlying propagated mounts so surviving
                 // overmounts stay atomically attached to their surviving parent.
-                // Keep replaced representations separate from detached lifecycle
-                // owners so releasing them never triggers or waits on
-                // `FINALIZING` filesystem shutdown.
-                for splice in overmount_splices.as_slice() {
-                    let mut vview = splice.table.write_view();
-                    if let Some(slot) = vview.mounts.get_mut(&splice.mount_id) {
-                        let prev = core::mem::replace(slot, Arc::clone(&splice.replacement));
-                        if let Some(next_mg) = splice.next_move_gen {
-                            prev.state.move_generation.store(next_mg, Ordering::Release);
+                // Group consecutive splices per namespace so each namespace's
+                // covered-inode bloom is recomputed ONCE instead of per mount.
+                let mut splice_idx = 0usize;
+                while splice_idx < overmount_splices.len() {
+                    let cur_table = &overmount_splices.as_slice()[splice_idx].table;
+                    let mut vview = cur_table.write_view();
+                    while splice_idx < overmount_splices.len()
+                        && Arc::ptr_eq(&overmount_splices.as_slice()[splice_idx].table, cur_table)
+                    {
+                        let splice = &overmount_splices.as_slice()[splice_idx];
+                        if let Some(slot) = vview.mounts.get_mut(&splice.mount_id) {
+                            let prev = core::mem::replace(slot, Arc::clone(&splice.replacement));
+                            if let Some(next_mg) = splice.next_move_gen {
+                                prev.state.move_generation.store(next_mg, Ordering::Release);
+                            }
+                            let _ = replaced.push_reserved(prev);
                         }
-                        vview.recompute_covered_bloom();
-                        let _ = replaced.push_reserved(prev);
+                        splice_idx += 1;
                     }
+                    vview.recompute_covered_bloom();
                 }
-                for (entry, &mark_root_detached) in detach_plan
-                    .as_slice()
-                    .iter()
-                    .zip(detached_roots.as_slice().iter())
-                {
-                    let mut vview = entry.table.write_view();
-                    if let Some(m) = vview.mounts.remove(&entry.mount_id) {
-                        // Mark every mount permanently removed from its owning
-                        // namespace table as unlinked (persisting even if the
-                        // owning namespace is later destroyed), while setting
-                        // `detached` only on each detached subtree root (whose
-                        // parent is not in `detach_plan`) so internal `..`
-                        // traversal within every detached subtree stays intact.
-                        m.mark_unlinked_from_ns();
-                        if mark_root_detached {
-                            // Disconnect the detached subtree root from its former
-                            // parent edge so `..` from retained descriptors stays at
-                            // the detached root instead of escaping above the mount.
-                            m.mark_detached();
+                for dtbl in distinct_detach_tables.as_slice() {
+                    let mut vview = dtbl.write_view();
+                    for (entry, &mark_root_detached) in detach_plan
+                        .as_slice()
+                        .iter()
+                        .zip(detached_roots.as_slice().iter())
+                    {
+                        if !Arc::ptr_eq(&entry.table, dtbl) {
+                            continue;
                         }
-                        vview.recompute_covered_bloom();
-                        let _ = detached.push_reserved(m);
+                        if let Some(m) = vview.mounts.remove(&entry.mount_id) {
+                            // Mark every mount permanently removed from its owning
+                            // namespace table as unlinked (persisting even if the
+                            // owning namespace is later destroyed), while setting
+                            // `detached` only on each detached subtree root (whose
+                            // parent is not in `detach_plan`) so internal `..`
+                            // traversal within every detached subtree stays intact.
+                            m.mark_unlinked_from_ns();
+                            if mark_root_detached {
+                                // Disconnect the detached subtree root from its former
+                                // parent edge so `..` from retained descriptors stays at
+                                // the detached root instead of escaping above the mount.
+                                m.mark_detached();
+                            }
+                            let _ = detached.push_reserved(m);
+                        }
                     }
+                    vview.recompute_covered_bloom();
                 }
                 self.retire_removed_peer_groups_under_write(detached.as_slice());
                 (detached, replaced)
@@ -8498,12 +8580,12 @@ impl Vfs {
                 Err(err) => {
                     let mut restored_owners = 0u64;
                     for (vtable, mid) in victims.as_slice() {
-                        if vtable.retire_queued.load(Ordering::Acquire) {
-                            // Victim's namespace was destroyed while
-                            // `shutdown_sync()` ran unlocked: unlink its
-                            // reserved mount now, disarm its owner, and omit it
-                            // from `abort_finalizing` so no phantom owner
-                            // remains.
+                        if vtable.retire_drained.load(Ordering::Acquire) {
+                            // Victim's namespace was ALREADY unlinked and its
+                            // peer groups retired during unlocked
+                            // `shutdown_sync()`: unlink its reserved mount now,
+                            // disarm its owner, and omit it from
+                            // `abort_finalizing` so no phantom owner remains.
                             let mut vview = vtable.write_view();
                             if let Some(m) = vview.mounts.remove(mid) {
                                 m.set_unmounting(false);
@@ -17213,6 +17295,7 @@ impl Vfs {
         {
             return Ok(());
         }
+        drop(view);
         if self.covered_in_any_namespace(&current_victim) {
             return Err(FsError::Busy);
         }
@@ -43299,29 +43382,30 @@ mod tests {
             }
 
             // Round 16/17/18 regressions:
-            // (1) B-R16-1 & C-R17-MINOR-1: Reentrant `MNT_DETACH` on global `VFS`
-            //     whose `OperationContext` holds the final `Arc<MountNamespace>`
-            //     reference must trigger the real `MountNamespace::drop`
-            //     callback (`VFS.remove_namespace_id`) without deadlocking on
-            //     `table.view`, cleanly remove the namespace, and leave global
-            //     `VFS` clean via checked scoped cleanup.
-            {
-                struct GlobalDirCleanup {
-                    created: mm::AdmittedVec<&'static str>,
+            // Shared allocation-free global fixture cleanup helper (C-R19-MINOR-2):
+            // fixed-size slot array cannot fail after `create_trusted()`.
+            struct GlobalDirCleanup {
+                created: [Option<&'static str>; 4],
+                len: usize,
+            }
+            impl GlobalDirCleanup {
+                fn new() -> Self {
+                    Self {
+                        created: [None; 4],
+                        len: 0,
+                    }
                 }
-                impl GlobalDirCleanup {
-                    fn new() -> Self {
-                        Self {
-                            created: mm::AdmittedVec::new(HeapClass::Vfs),
-                        }
-                    }
-                    fn create_dir(&mut self, path: &'static str) {
-                        VFS.create_trusted(path, FileMode::directory(0o755))
-                            .expect("mkdir global fixture");
-                        self.created.try_push(path).expect("track global fixture");
-                    }
-                    fn finish_checked(mut self) {
-                        while let Some(p) = self.created.pop() {
+                fn create_dir(&mut self, path: &'static str) {
+                    assert!(self.len < self.created.len(), "GlobalDirCleanup capacity");
+                    VFS.create_trusted(path, FileMode::directory(0o755))
+                        .expect("mkdir global fixture");
+                    self.created[self.len] = Some(path);
+                    self.len += 1;
+                }
+                fn finish_checked(mut self) {
+                    while self.len > 0 {
+                        self.len -= 1;
+                        if let Some(p) = self.created[self.len].take() {
                             VFS.unlink_trusted(p, Some(true))
                                 .expect("unlink global fixture");
                             assert_eq!(
@@ -43330,17 +43414,29 @@ mod tests {
                                 "global fixture {p} must return NotFound after cleanup"
                             );
                         }
-                        VFS.drain_pending_fs_shutdowns();
                     }
+                    VFS.drain_pending_fs_shutdowns();
                 }
-                impl Drop for GlobalDirCleanup {
-                    fn drop(&mut self) {
-                        while let Some(p) = self.created.pop() {
+            }
+            impl Drop for GlobalDirCleanup {
+                fn drop(&mut self) {
+                    while self.len > 0 {
+                        self.len -= 1;
+                        if let Some(p) = self.created[self.len].take() {
                             let _ = VFS.unlink_trusted(p, Some(true));
                         }
-                        VFS.drain_pending_fs_shutdowns();
                     }
+                    VFS.drain_pending_fs_shutdowns();
                 }
+            }
+
+            // (1) B-R16-1 & C-R17-MINOR-1: Reentrant `MNT_DETACH` on global `VFS`
+            //     whose `OperationContext` holds the final `Arc<MountNamespace>`
+            //     reference must trigger the real `MountNamespace::drop`
+            //     callback (`VFS.remove_namespace_id`) without deadlocking on
+            //     `table.view`, cleanly remove the namespace, and leave global
+            //     `VFS` clean via checked scoped cleanup.
+            {
                 global_namespace_fixture();
                 let mut clean_reent = GlobalDirCleanup::new();
                 clean_reent.create_dir("/g_r16_reent");
@@ -43604,43 +43700,8 @@ mod tests {
             //     including when 6 consecutive retirements are injected between
             //     the latch clear and raw-lock release (no 4-iteration cap!).
             {
-                struct GlobalDirCleanup3 {
-                    created: mm::AdmittedVec<&'static str>,
-                }
-                impl GlobalDirCleanup3 {
-                    fn new() -> Self {
-                        Self {
-                            created: mm::AdmittedVec::new(HeapClass::Vfs),
-                        }
-                    }
-                    fn create_dir(&mut self, path: &'static str) {
-                        VFS.create_trusted(path, FileMode::directory(0o755))
-                            .expect("mkdir global r16 dir");
-                        self.created.try_push(path).expect("track global r16 dir");
-                    }
-                    fn finish_checked(mut self) {
-                        while let Some(p) = self.created.pop() {
-                            VFS.unlink_trusted(p, Some(true))
-                                .expect("unlink global r16 dir");
-                            assert_eq!(
-                                VFS.stat_trusted(p).err(),
-                                Some(FsError::NotFound),
-                                "global fixture {p} must return NotFound after cleanup"
-                            );
-                        }
-                        VFS.drain_pending_fs_shutdowns();
-                    }
-                }
-                impl Drop for GlobalDirCleanup3 {
-                    fn drop(&mut self) {
-                        while let Some(p) = self.created.pop() {
-                            let _ = VFS.unlink_trusted(p, Some(true));
-                        }
-                        VFS.drain_pending_fs_shutdowns();
-                    }
-                }
                 global_namespace_fixture();
-                let mut clean_g3 = GlobalDirCleanup3::new();
+                let mut clean_g3 = GlobalDirCleanup::new();
                 for &target in &["/g_r16_a", "/g_r16_b", "/g_r16_c"] {
                     clean_g3.create_dir(target);
                 }
@@ -45274,6 +45335,300 @@ mod tests {
                         "reverse-ID overmount child must point pointer-equally to its rebuilt parent"
                     );
                 }
+            }
+
+            // (13) C-R19-MAJOR-1 / A-R19-MAJOR-2 / B-R19-1: Reserved-victim
+            //      namespace retirement with >32 mounts (multi-batch descending
+            //      cursor with a reserved victim mid-range) must clear all
+            //      non-reserved mounts with ZERO heap allocations outside
+            //      `tbl.write_view()` while preserving the reserved
+            //      `is_unmounting()` victim intact.
+            {
+                vfs.create_trusted("/r19_oom_res", FileMode::directory(0o755))
+                    .expect("mkdir /r19_oom_res");
+                let oom_ns = MountNamespace::new_child(Arc::clone(&ns)).expect("oom ns");
+                let oom_ns_id = oom_ns.id();
+                vfs.materialize_namespace(&oom_ns)
+                    .expect("materialize oom ns");
+                let oom_tbl = vfs.ensure_namespace_table(&oom_ns).expect("oom tbl");
+                let oom_ctx = || vfs.trusted_context(&oom_ns).expect("oom ctx");
+                let mut reserved_mid = 0u64;
+                for i in 0..36usize {
+                    vfs.mount_syscall_with_context(
+                        Some("ramfs"),
+                        "/r19_oom_res",
+                        Some("ramfs"),
+                        0,
+                        None,
+                        true,
+                        Some(oom_ctx()),
+                    )
+                    .expect("mount /r19_oom_res stack");
+                    if i == 18 {
+                        reserved_mid = vfs
+                            .lookup_using(
+                                "/r19_oom_res",
+                                ResolveFlags::empty(),
+                                FinalLink::Follow,
+                                &oom_ctx(),
+                            )
+                            .expect("lookup /r19_oom_res mid-stack")
+                            .mount
+                            .id;
+                    }
+                }
+                assert_ne!(reserved_mid, 0);
+                let non_reserved_count = oom_tbl.view.read().mounts.len() - 1;
+                assert!(
+                    non_reserved_count > 32,
+                    "must exercise multi-batch (>32) descending clearing"
+                );
+                {
+                    let v = oom_tbl.view.read();
+                    v.mounts
+                        .get(&reserved_mid)
+                        .expect("reserved mount")
+                        .set_unmounting(true);
+                }
+                oom_tbl.inc_unmounting();
+                // Fail every heap allocation on this thread while retiring `oom_ns`
+                // to prove the reserved-victim slow path is strictly allocation-free!
+                #[cfg(feature = "host_harness")]
+                {
+                    crate::allocation_probe::begin_counting();
+                    crate::allocation_probe::fail_allocations_from(0);
+                }
+                vfs.remove_namespace_id(oom_ns_id);
+                #[cfg(feature = "host_harness")]
+                {
+                    let failed = crate::allocation_probe::finish_failure();
+                    let allocs = crate::allocation_probe::end_counting();
+                    assert!(
+                        !failed && allocs == 0,
+                        "reserved-victim retirement must perform zero heap allocations (allocs={allocs}, failed={failed})"
+                    );
+                }
+                drop(oom_ns);
+                assert!(
+                    oom_tbl.retire_drained.load(Ordering::Acquire),
+                    "reserved-victim retirement must complete under zero-allocation budget"
+                );
+                {
+                    let v = oom_tbl.view.read();
+                    assert_eq!(
+                        v.mounts.len(),
+                        1,
+                        "all non-reserved mounts must clear allocation-free while keeping the reserved mount"
+                    );
+                    assert!(v.mounts.contains_key(&reserved_mid));
+                }
+                {
+                    let mut v = oom_tbl.write_view();
+                    if let Some(m) = v.mounts.remove(&reserved_mid) {
+                        m.set_unmounting(false);
+                        drop(v);
+                        drop(m);
+                    }
+                }
+                oom_tbl.dec_unmounting();
+                vfs.drain_pending_fs_shutdowns();
+            }
+
+            // (14) B-R19-3 / C-R19-MAJOR-2 / A-R19-MINOR-1: All-victims-retired
+            //      zero-owner `EIO` rollback (`abort_finalizing_to_pending()`)
+            //      must pre-increment `pending_counter`, publish `PENDING(0)`,
+            //      signal `note_pending_fs_shutdown()`, drain cleanly via
+            //      `drain_pending_fs_shutdowns()`, finalize, and restore
+            //      `pending_counter` to its exact pre-test value.
+            {
+                struct AllRetiredEioFs {
+                    inner: Arc<RamFs>,
+                    vfs: Arc<Vfs>,
+                    ns_id: kernel_core::NamespaceId,
+                    calls: core::sync::atomic::AtomicUsize,
+                }
+                impl FileSystem for AllRetiredEioFs {
+                    fn fs_id(&self) -> u64 {
+                        self.inner.fs_id()
+                    }
+                    fn fs_type(&self) -> &'static str {
+                        "ramfs"
+                    }
+                    fn root_inode(&self) -> Arc<dyn Inode> {
+                        self.inner.root_inode()
+                    }
+                    fn lookup(
+                        &self,
+                        parent: &Arc<dyn Inode>,
+                        name: &str,
+                    ) -> Result<Arc<dyn Inode>, FsError> {
+                        self.inner.lookup(parent, name)
+                    }
+                    fn create(
+                        &self,
+                        parent: &Arc<dyn Inode>,
+                        name: &str,
+                        mode: FileMode,
+                        context: &crate::topology::MutationContext<'_>,
+                    ) -> Result<Arc<dyn Inode>, FsError> {
+                        self.inner.create(parent, name, mode, context)
+                    }
+                    fn shutdown_sync(&self) -> Result<(), FsError> {
+                        // lint-fetch-add: allow
+                        let n = self.calls.fetch_add(1, Ordering::AcqRel);
+                        if n == 0 {
+                            self.vfs.remove_namespace_id(self.ns_id);
+                            Err(FsError::Io)
+                        } else {
+                            Ok(())
+                        }
+                    }
+                }
+                let solo_ns = MountNamespace::new_child(Arc::clone(&ns)).expect("solo ns");
+                let solo_ns_id = solo_ns.id();
+                vfs.materialize_namespace(&solo_ns)
+                    .expect("materialize solo ns");
+                vfs.create_trusted("/r19_zero_rb", FileMode::directory(0o755))
+                    .expect("mkdir /r19_zero_rb");
+                let zero_fs = Arc::try_new(AllRetiredEioFs {
+                    inner: RamFs::try_new().expect("zero ramfs"),
+                    vfs: Arc::clone(&vfs),
+                    ns_id: solo_ns_id,
+                    calls: core::sync::atomic::AtomicUsize::new(0),
+                })
+                .expect("alloc zero_fs");
+                let zero_fs_key = Arc::as_ptr(&(Arc::clone(&zero_fs) as Arc<dyn FileSystem>))
+                    as *const () as usize;
+                vfs.mount_in_namespace(
+                    &solo_ns,
+                    "/r19_zero_rb",
+                    Arc::clone(&zero_fs) as Arc<dyn FileSystem>,
+                )
+                .expect("mount zero_fs in solo_ns");
+                let zero_lc = Arc::clone(
+                    vfs.lookup_using(
+                        "/r19_zero_rb",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &vfs.trusted_context(&solo_ns).expect("solo ctx"),
+                    )
+                    .expect("lookup /r19_zero_rb")
+                    .mount
+                    .lifecycle(),
+                );
+                let pending_count = || {
+                    vfs.pending_shutdown_count
+                        .read()
+                        .as_ref()
+                        .map_or(0, |c| c.load(Ordering::Acquire))
+                };
+                let pending_before = pending_count();
+                let _ = kernel_core::bdi_flush::take_pending_fs_shutdown_hint_for_test();
+                assert_eq!(
+                    vfs.umount2_syscall_with_context(
+                        "/r19_zero_rb",
+                        0,
+                        true,
+                        Some(vfs.trusted_context(&solo_ns).expect("solo umount ctx")),
+                    )
+                    .err(),
+                    Some(kernel_core::SyscallError::EIO),
+                    "ordinary umount2 when sole owning ns retires mid-shutdown must return EIO"
+                );
+                drop(solo_ns);
+                assert!(
+                    zero_lc.is_pending(),
+                    "zero-owner rollback must transition lifecycle to PENDING(0)"
+                );
+                assert_eq!(
+                    pending_count(),
+                    pending_before + 1,
+                    "abort_finalizing_to_pending must increment pending_shutdown_count"
+                );
+                assert!(
+                    kernel_core::bdi_flush::take_pending_fs_shutdown_hint_for_test(),
+                    "abort_finalizing_to_pending must signal note_pending_fs_shutdown()"
+                );
+                vfs.drain_pending_fs_shutdowns();
+                assert_eq!(
+                    zero_fs.calls.load(Ordering::Acquire),
+                    2,
+                    "deferred drain must invoke shutdown_sync() and finalize"
+                );
+                assert!(zero_lc.is_finalized());
+                assert!(!vfs.fs_registry.read().contains_key(&zero_fs_key));
+                assert_eq!(
+                    pending_count(),
+                    pending_before,
+                    "deferred drain must restore pending_shutdown_count to exact baseline"
+                );
+            }
+
+            // (15) C-R19-MINOR-3 / A-R19-MINOR-3: Active `Retirement<Mount>`
+            //      deferred hold during ordinary-unmount Phase 1 must cause
+            //      umount2 to drop `TOPOLOGY` and wait unlocked (allowing
+            //      another thread to acquire `topology::write()`), then
+            //      revalidate and finalize cleanly once the hold releases.
+            {
+                extern crate std;
+                vfs.create_trusted("/r19_ret_wait", FileMode::directory(0o755))
+                    .expect("mkdir /r19_ret_wait");
+                vfs.mount_syscall_with_context(
+                    Some("ramfs"),
+                    "/r19_ret_wait",
+                    Some("ramfs"),
+                    0,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("mount /r19_ret_wait");
+                let rw_lc = Arc::clone(
+                    vfs.lookup_using(
+                        "/r19_ret_wait",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("lookup /r19_ret_wait")
+                    .mount
+                    .lifecycle(),
+                );
+                let ret = vfs.retirement().expect("vfs retirement");
+                ret.test_hold();
+                let worker_done = Arc::try_new(core::sync::atomic::AtomicBool::new(false))
+                    .expect("alloc worker_done");
+                let worker_done_t = Arc::clone(&worker_done);
+                let vfs_t = Arc::clone(&vfs);
+                let ctx_t = root_ctx();
+                let handle = std::thread::spawn(move || {
+                    let res =
+                        vfs_t.umount2_syscall_with_context("/r19_ret_wait", 0, true, Some(ctx_t));
+                    worker_done_t.store(true, Ordering::Release);
+                    res
+                });
+                // Give the worker a moment to enter `wait_until_drained()`
+                // while we prove `TOPOLOGY` is NOT held by the waiting worker!
+                for _ in 0..32 {
+                    std::thread::yield_now();
+                }
+                assert!(
+                    !worker_done.load(Ordering::Acquire),
+                    "ordinary unmount must wait while Retirement<Mount> hold is active"
+                );
+                {
+                    let _w = topology::write();
+                }
+                ret.test_release();
+                // lint-fallible: INFALLIBLE-OK(std::thread::JoinHandle::join in host test)
+                handle
+                    .join()
+                    .expect("join retirement-wait worker")
+                    .expect("ordinary unmount must succeed after Retirement<Mount> hold releases");
+                assert!(
+                    rw_lc.is_finalized(),
+                    "mount must finalize cleanly after unlocked retirement wait and revalidation"
+                );
             }
         }
 

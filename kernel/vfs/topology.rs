@@ -580,6 +580,16 @@ impl<T: ?Sized> Retirement<T> {
         .map_err(|_| FsError::NoMem)
     }
 
+    #[inline]
+    fn wait_key(&self) -> kernel_core::wait_key::WaitKey {
+        kernel_core::wait_key::WaitKey::FsShutdown((self as *const Self as *const ()) as u64)
+    }
+
+    #[inline]
+    fn notify_idle(&self) {
+        kernel_core::wait_key::notify_wait_key_direct(self.wait_key());
+    }
+
     /// Return `true` iff zero deferred holds are active, no drain is running,
     /// and no retired edges remain queued.
     #[inline]
@@ -588,12 +598,47 @@ impl<T: ?Sized> Retirement<T> {
         state.holds == 0 && !state.draining && state.head.is_none()
     }
 
-    /// Spin outside all topology and mount-view locks until every active
-    /// deferred hold and pending retired edge has finished draining.
+    #[cfg(test)]
+    pub(crate) fn test_hold(&self)
+    where
+        T: Send + Sync + 'static,
+    {
+        DeferredDrain::hold(self);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_release(&self)
+    where
+        T: Send + Sync + 'static,
+    {
+        DeferredDrain::release(self);
+    }
+
+    /// Sleepably wait (outside all topology and mount-view spinlocks) until
+    /// every active deferred hold and pending retired edge has finished
+    /// draining, mirroring [`crate::path::FsLifecycle::wait_while`].
     /// Caller MUST NOT hold `TOPOLOGY` or any `MountView` lock.
     pub(crate) fn wait_until_drained(&self) {
-        while !self.is_idle() {
-            core::hint::spin_loop();
+        if self.is_idle() {
+            return;
+        }
+        let key = self.wait_key();
+        let guard = kernel_core::wait_key::PollWaitGuard::try_acquire(&[key]);
+        loop {
+            if let Some(ref g) = guard {
+                g.prepare_scan();
+            }
+            if self.is_idle() {
+                return;
+            }
+            if let Some(ref g) = guard {
+                g.wait_or_yield();
+            } else {
+                #[cfg(target_os = "none")]
+                kernel_core::scheduler_hook::drain_and_force_reschedule();
+                #[cfg(not(target_os = "none"))]
+                core::hint::spin_loop();
+            }
         }
     }
 
@@ -613,6 +658,7 @@ impl<T: ?Sized> Retirement<T> {
     fn drain(&self) {
         // This strong borrow keeps the coordinator alive through every nested
         // node Drop. A nested retirement only enqueues into this drainer.
+        let mut became_idle = false;
         loop {
             let mut link = {
                 let mut state = self.state.lock();
@@ -627,6 +673,7 @@ impl<T: ?Sized> Retirement<T> {
                     }
                     None => {
                         state.draining = false;
+                        became_idle = true;
                         break;
                     }
                 }
@@ -644,6 +691,9 @@ impl<T: ?Sized> Retirement<T> {
             drop(target);
             drop(charge);
         }
+        if became_idle {
+            self.notify_idle();
+        }
     }
 }
 
@@ -657,18 +707,26 @@ impl<T: ?Sized + Send + Sync + 'static> DeferredDrain for Retirement<T> {
     }
 
     fn release(&self) {
-        {
+        let (should_drain, became_idle) = {
             let mut state = self.state.lock();
             state.holds = state
                 .holds
                 .checked_sub(1)
                 .expect("VFS retirement hold underflow");
-            if state.holds != 0 || state.draining || state.head.is_none() {
-                return;
+            if state.holds != 0 || state.draining {
+                (false, false)
+            } else if state.head.is_none() {
+                (false, true)
+            } else {
+                state.draining = true;
+                (true, false)
             }
-            state.draining = true;
+        };
+        if should_drain {
+            self.drain();
+        } else if became_idle {
+            self.notify_idle();
         }
-        self.drain();
     }
 }
 
