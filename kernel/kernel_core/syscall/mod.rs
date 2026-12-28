@@ -71,7 +71,7 @@ pub(super) fn runtime_max_arg_count() -> usize {
 mod abi;
 mod aio_legacy_compat;
 mod cgroups;
-pub(crate) use compat_keyring_numa::cleanup_process_keyrings;
+pub(crate) use compat_keyring_numa::{cleanup_process_keyrings, retire_user_ns_keyrings};
 mod compat_keyring_numa;
 mod epoll;
 mod event_fd;
@@ -522,6 +522,7 @@ pub enum SyscallError {
     ENOMSG = -42, // 无所需类型的消息
     EIDRM = -43,  // IPC 标识符已删除
     // Keyring service (Linux ENOKEY = 126, EKEYEXPIRED = 127, EKEYREVOKED = 128)
+    EDQUOT = -122,      // Key quota exceeded
     ENOKEY = -126,      // 所需密钥不可用
     EKEYEXPIRED = -127, // 密钥已过期
     EKEYREVOKED = -128, // 密钥已被撤销
