@@ -751,13 +751,15 @@ mod tests {
             assert_eq!(map.try_insert(i, i * 10).expect("insert"), None);
         }
         let cap_before = map.capacity();
+        let ptr_before = map.entries.as_ptr();
 
-        // Remove none: order, length, and capacity unchanged.
+        // Remove none: order, length, capacity, and backing pointer unchanged.
         let mut extracted: Vec<(usize, usize)> = Vec::new();
         map.extract_where(|_, _| false, |k, v| extracted.push((k, v)));
         assert!(extracted.is_empty());
         assert_eq!(map.len(), 12);
         assert_eq!(map.capacity(), cap_before);
+        assert_eq!(map.entries.as_ptr(), ptr_before);
 
         // Alternating removals (even keys): every even key extracted once (order
         // unspecified by contract), odd keys retained in strict ascending order.
@@ -780,8 +782,9 @@ mod tests {
             }
         }
         assert_eq!(map.capacity(), cap_before);
+        assert_eq!(map.entries.as_ptr(), ptr_before);
 
-        // Remove all remaining: map empty, every key extracted once, capacity unchanged.
+        // Remove all remaining: map empty, every key extracted once, capacity & backing unchanged.
         extracted.clear();
         map.extract_where(|_, _| true, |k, v| extracted.push((k, v)));
         extracted.sort_unstable();
@@ -791,5 +794,6 @@ mod tests {
         );
         assert!(map.is_empty());
         assert_eq!(map.capacity(), cap_before);
+        assert_eq!(map.entries.as_ptr(), ptr_before);
     }
 }

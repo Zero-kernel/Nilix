@@ -64856,7 +64856,7 @@ mod tests {
 
         struct OrderedGateFs {
             inner: Arc<RamFs>,
-            tag: &'static str,
+            tag: Mutex<&'static str>,
             log: Arc<Mutex<alloc::vec::Vec<&'static str>>>,
             entered: Option<Arc<core::sync::atomic::AtomicBool>>,
             release: Option<Arc<core::sync::atomic::AtomicBool>>,
@@ -64872,13 +64872,16 @@ mod tests {
             ) -> Arc<Self> {
                 Arc::try_new(Self {
                     inner: RamFs::try_new().expect("ramfs"),
-                    tag,
+                    tag: Mutex::new(tag),
                     log,
                     entered,
                     release,
                     fail_first_eio: core::sync::atomic::AtomicBool::new(fail_first_eio),
                 })
                 .expect("alloc OrderedGateFs")
+            }
+            fn set_tag(&self, tag: &'static str) {
+                *self.tag.lock() = tag;
             }
         }
         impl FileSystem for OrderedGateFs {
@@ -64926,7 +64929,7 @@ mod tests {
                         assert!(
                             std::time::Instant::now() < deadline,
                             "OrderedGateFs({}) release gate timed out",
-                            self.tag
+                            *self.tag.lock()
                         );
                         std::thread::yield_now();
                     }
@@ -64936,8 +64939,9 @@ mod tests {
                     self.log.lock().push("EIO");
                     return Err(FsError::Io);
                 }
+                let tag = *self.tag.lock();
                 // lint-fallible: INFALLIBLE-OK(hosted unit test)
-                self.log.lock().push(self.tag);
+                self.log.lock().push(tag);
                 Ok(())
             }
         }
@@ -66913,36 +66917,16 @@ mod tests {
             for &force_oom in &[false, true] {
                 // lint-fallible: INFALLIBLE-OK(hosted unit test)
                 let log = Arc::try_new(Mutex::new(alloc::vec::Vec::with_capacity(8))).unwrap();
-                // Allocate pairs until `fs_identity(&fs_p) < fs_identity(&fs_c)` so
-                // `P` strictly precedes `C` in `fs_registry` BTreeMap order.
-                let mut stash: alloc::vec::Vec<Arc<OrderedGateFs>> = alloc::vec::Vec::new();
-                let mut pair: Option<(Arc<OrderedGateFs>, Arc<OrderedGateFs>)> = None;
-                for _ in 0..64 {
-                    let a = OrderedGateFs::try_new("A", Arc::clone(&log), None, None, false);
-                    let b = OrderedGateFs::try_new("B", Arc::clone(&log), None, None, false);
-                    let ka = path::fs_identity(&(Arc::clone(&a) as Arc<dyn FileSystem>));
-                    let kb = path::fs_identity(&(Arc::clone(&b) as Arc<dyn FileSystem>));
-                    if ka < kb {
-                        let p = OrderedGateFs::try_new("P", Arc::clone(&log), None, None, false);
-                        let c = OrderedGateFs::try_new("C", Arc::clone(&log), None, None, false);
-                        let kp = path::fs_identity(&(Arc::clone(&p) as Arc<dyn FileSystem>));
-                        let kc = path::fs_identity(&(Arc::clone(&c) as Arc<dyn FileSystem>));
-                        if kp < kc {
-                            pair = Some((p, c));
-                            break;
-                        }
-                        // lint-fallible: INFALLIBLE-OK(hosted unit test)
-                        stash.push(p);
-                        // lint-fallible: INFALLIBLE-OK(hosted unit test)
-                        stash.push(c);
-                    }
-                    // lint-fallible: INFALLIBLE-OK(hosted unit test)
-                    stash.push(a);
-                    // lint-fallible: INFALLIBLE-OK(hosted unit test)
-                    stash.push(b);
-                }
-                drop(stash);
-                let (fs_p, fs_c) = pair.expect("must obtain fs_identity(P) < fs_identity(C)");
+                // Deterministically assign parent `P` to the lower `fs_identity`
+                // and child `C` to the higher `fs_identity` so `P` always precedes
+                // `C` in `fs_registry` regardless of allocator address order.
+                let a = OrderedGateFs::try_new("A", Arc::clone(&log), None, None, false);
+                let b = OrderedGateFs::try_new("B", Arc::clone(&log), None, None, false);
+                let ka = path::fs_identity(&(Arc::clone(&a) as Arc<dyn FileSystem>));
+                let kb = path::fs_identity(&(Arc::clone(&b) as Arc<dyn FileSystem>));
+                let (fs_p, fs_c) = if ka < kb { (a, b) } else { (b, a) };
+                fs_p.set_tag("P");
+                fs_c.set_tag("C");
                 assert!(
                     path::fs_identity(&(Arc::clone(&fs_p) as Arc<dyn FileSystem>))
                         < path::fs_identity(&(Arc::clone(&fs_c) as Arc<dyn FileSystem>))
@@ -67489,17 +67473,28 @@ mod tests {
                 .unwrap()
                 .inode
                 .ino();
-            // Warm dcache then open via O_PATH (RCU fast path) AND via symlink (slow path).
+            // Warm the actual file dcache entry, then open via `O_PATH` +
+            // `RESOLVE_CACHED` (proving the lockless RCU fast path is taken)
+            // AND via symlink (slow path).
+            let _warm = vfs
+                .lookup_using(
+                    "/opath_sym_dir/real",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .unwrap();
+            drop(_warm);
             let fd_direct = vfs
                 .open_with_resolve_using(
                     "/opath_sym_dir/real",
                     OpenFlags::new(OpenFlags::O_PATH),
                     0,
-                    ResolveFlags::empty(),
+                    ResolveFlags::from_bits(ResolveFlags::RESOLVE_CACHED),
                     PreparedFileHandle::try_new,
                     root_ctx(),
                 )
-                .unwrap();
+                .expect("warm O_PATH + RESOLVE_CACHED must succeed on RCU fast path");
             let fd_via_sym = vfs
                 .open_with_resolve_using(
                     "/opath_sym_dir/link",
