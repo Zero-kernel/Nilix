@@ -145,6 +145,7 @@ pub fn can_fast_voluntary_yield_noop(cpu: usize) -> bool {
 pub fn syscall_return_is_idle() -> bool {
     let per_cpu = current_cpu();
     cpu_local::deferred_work_bits_raw() == 0
+        && !per_cpu.has_periodic_tick_pending()
         && !per_cpu.need_resched.load(Ordering::Acquire)
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
@@ -158,6 +159,7 @@ pub fn syscall_return_is_idle_gs_fast() -> bool {
         return false;
     };
     cpu_local::deferred_work_bits_raw() == 0
+        && !per_cpu.has_periodic_tick_pending()
         && !per_cpu.need_resched.load(Ordering::Acquire)
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
@@ -241,9 +243,12 @@ static PROCESS_DEFERRED_WORK_READY: AtomicBool = AtomicBool::new(false);
 /// Coalesced global bitmask of pending process-context deferred work.
 ///
 /// Bit 31 (`DEFERRED_BIT_NOT_READY`) starts set and is cleared once by
-/// `mark_process_deferred_work_ready()`. When `DEFERRED_WORK_BITS == 0`,
-/// `reschedule_if_needed_syscall_return()` proves in a single L1 load that
-/// deferred-work readiness is published and no deferred subsystem has pending work.
+/// `mark_process_deferred_work_ready()`. Periodic 1 kHz timer ticks are tracked
+/// per CPU in `PerCpuData::periodic_tick_pending` rather than bouncing this
+/// global cache line; when `GLOBAL_SYSCALL_BLOCKERS == 0` AND
+/// `!current_cpu().has_periodic_tick_pending()`, `reschedule_if_needed_syscall_return()`
+/// proves in local L1 loads that deferred-work readiness is published and no
+/// global or local periodic deferred subsystem has pending work.
 pub const DEFERRED_BIT_SOFT_PROGRESS: u32 = 1 << 0;
 pub const DEFERRED_BIT_TCP_TIMERS: u32 = 1 << 1;
 pub const DEFERRED_BIT_PROCESS_TIMERS: u32 = 1 << 2;
@@ -553,7 +558,9 @@ pub fn on_scheduler_tick() {
     // This not only marks quiescent state but also tries to advance
     // COMPLETED_EPOCH, enabling callback progress on idle CPUs.
     crate::rcu::rcu_timer_tick();
-    notify_deferred_work(DEFERRED_BIT_PERIODIC_TICK);
+    // Arm THIS CPU's local periodic-tick flag rather than bouncing global
+    // `GLOBAL_SYSCALL_BLOCKERS` across all CPUs at 1 kHz per core.
+    current_cpu().set_periodic_tick_pending();
 }
 
 /// Fast syscall-return deferred-work and reschedule check.
@@ -567,6 +574,7 @@ pub fn on_scheduler_tick() {
 pub fn reschedule_if_needed_syscall_return() {
     let per_cpu = current_cpu();
     if cpu_local::deferred_work_bits_raw() == 0
+        && !per_cpu.has_periodic_tick_pending()
         && !per_cpu.need_resched.load(Ordering::Acquire)
         && per_cpu.sched_pending_flags.load(Ordering::Acquire) == 0
         && !net::has_pending_port_uncharges_fast()
@@ -682,6 +690,23 @@ pub(crate) fn should_raise_net_tx_on_resched(
     periodic || port_uncharges || fq_resched_pending
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DeferredPeriodicPlan {
+    run_orphan_dispatch: bool,
+    run_loop_autoclear: bool,
+    periodic: bool,
+}
+
+#[inline]
+fn resolve_deferred_periodic_plan(local_periodic: bool, claimed_bits: u32) -> DeferredPeriodicPlan {
+    let periodic = local_periodic || (claimed_bits & DEFERRED_BIT_PERIODIC_TICK) != 0;
+    DeferredPeriodicPlan {
+        run_orphan_dispatch: periodic || (claimed_bits & DEFERRED_BIT_ORPHAN_DISPATCH) != 0,
+        run_loop_autoclear: periodic || (claimed_bits & DEFERRED_BIT_LOOP_AUTOCLEAR) != 0,
+        periodic,
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<ReschedOrigin>) {
@@ -717,18 +742,20 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     // producer that publishes after this `fetch_and` re-arms its bit for the
     // next pass. `post_drain.is_some()` (RF180-54 AP boot barrier) always runs
     // every softirq vector synchronously inline before `post_drain()`.
+    let local_periodic = current_cpu().take_periodic_tick_pending();
     let claimed_bits = cpu_local::claim_deferred_work_bits(DEFERRED_WORK_CLEAR_MASK);
+    let plan = resolve_deferred_periodic_plan(local_periodic, claimed_bits);
     // Service the claimed batch with IRQs enabled before inline softirq:
     // job control may park the claimant there for an arbitrary duration.
     if claimed_bits & DEFERRED_BIT_IPC_RETIREMENT != 0 {
         crate::ipc_namespace::drain_ipc_retirements();
     }
-    if claimed_bits & (DEFERRED_BIT_ORPHAN_DISPATCH | DEFERRED_BIT_PERIODIC_TICK) != 0 {
+    if plan.run_orphan_dispatch {
         if let Some(dispatch) = ORPHAN_DISPATCH.get() {
             dispatch();
         }
     }
-    if claimed_bits & (DEFERRED_BIT_LOOP_AUTOCLEAR | DEFERRED_BIT_PERIODIC_TICK) != 0 {
+    if plan.run_loop_autoclear {
         if let Some(dispatch) = LOOP_AUTOCLEAR_DISPATCH.get() {
             dispatch();
         }
@@ -740,7 +767,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         let _ = crate::softirq::do_softirq_sync_all_for_boot_barrier();
     } else {
         use crate::softirq::SoftirqVec;
-        let periodic = (claimed_bits & DEFERRED_BIT_PERIODIC_TICK) != 0;
+        let periodic = plan.periodic;
         let mut softirq_mask = 0u32;
         if periodic || (claimed_bits & DEFERRED_BIT_SOFT_PROGRESS) != 0 {
             softirq_mask |= SoftirqVec::Hi.bit();
@@ -1193,5 +1220,28 @@ mod tests {
         assert!(should_raise_net_tx_on_resched(false, false, true));
         assert!(should_raise_net_tx_on_resched(false, true, false));
         assert!(should_raise_net_tx_on_resched(true, false, false));
+    }
+
+    #[test]
+    fn local_periodic_tick_triggers_orphan_loop_autoclear_and_softirq_plan() {
+        let local_only = resolve_deferred_periodic_plan(true, 0);
+        assert!(local_only.periodic);
+        assert!(local_only.run_orphan_dispatch);
+        assert!(local_only.run_loop_autoclear);
+
+        let global_only = resolve_deferred_periodic_plan(false, DEFERRED_BIT_PERIODIC_TICK);
+        assert!(global_only.periodic);
+        assert!(global_only.run_orphan_dispatch);
+        assert!(global_only.run_loop_autoclear);
+
+        let loop_only = resolve_deferred_periodic_plan(false, DEFERRED_BIT_LOOP_AUTOCLEAR);
+        assert!(!loop_only.periodic);
+        assert!(!loop_only.run_orphan_dispatch);
+        assert!(loop_only.run_loop_autoclear);
+
+        let idle = resolve_deferred_periodic_plan(false, 0);
+        assert!(!idle.periodic);
+        assert!(!idle.run_orphan_dispatch);
+        assert!(!idle.run_loop_autoclear);
     }
 }

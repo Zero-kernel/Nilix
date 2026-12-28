@@ -1069,11 +1069,11 @@ impl PendingSignals {
         Self { bits: 0 }
     }
 
-    /// Set a signal as pending
+    /// Set a signal as pending (callers with a `Process` must bump its
+    /// thread-group slow-event sequence via `Process::bump_task_slow_event_seq`).
     #[inline]
     pub fn set(&mut self, signal: Signal) {
         self.bits |= signal.bit();
-        crate::process::bump_syscall_slow_event_seq();
     }
 
     /// Clear a pending signal
@@ -1117,13 +1117,11 @@ impl PendingSignals {
     }
 
     /// exec step 2: take over another task's set (`bits` comes from
-    /// that task's own `PendingSignals`).
+    /// that task's own `PendingSignals`). Callers with a `Process` bump its
+    /// thread-group slow-event sequence via `Process::bump_task_slow_event_seq`.
     #[inline]
     pub(crate) fn replace_bits(&mut self, bits: u64) {
         self.bits = bits;
-        if bits != 0 {
-            crate::process::bump_syscall_slow_event_seq();
-        }
     }
 }
 
@@ -3424,6 +3422,7 @@ fn send_signal_inner_with_arc(
                     }
                 }
                 proc.pending_signals.set(signal);
+                proc.bump_task_slow_event_seq();
                 // A thread-directed (or immediate self-delivered) instance is
                 // this task's own, not a claimed group signal to hand back.
                 proc.group_claimed &= !signal.bit();

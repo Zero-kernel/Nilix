@@ -195,7 +195,7 @@ pub(super) fn sys_prlimit64(
         let stored = validate_rlimit_change(old, nv, can_raise_max)?;
         if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
             proc.rlimits[idx] = stored;
-            crate::process::bump_syscall_slow_event_seq();
+            proc.bump_task_slow_event_seq();
         }
         old
     };
@@ -462,7 +462,7 @@ pub(super) fn sys_sched_setaffinity(pid: i32, cpusetsize: usize, mask: *const u8
         // and may now have to steal it. Publish under the PCB lock, after
         // the mask is written.
         crate::process::note_publication(target_pid);
-        crate::process::bump_syscall_slow_event_seq();
+        proc.bump_task_slow_event_seq();
     }
     let is_on_cpu = proc.on_cpu.load(core::sync::atomic::Ordering::Acquire);
     drop(proc);
@@ -505,6 +505,7 @@ pub(super) fn sys_sched_getaffinity_self_fast(
     cpusetsize: usize,
     mask: *mut u8,
     allowed_cpus: u64,
+    cgroup_id: u64,
 ) -> SyscallResult {
     use core::mem::size_of;
     if mask.is_null() {
@@ -520,8 +521,7 @@ pub(super) fn sys_sched_getaffinity_self_fast(
         allowed_cpus & usable
     };
     if crate::cgroup::has_active_cpuset_overrides() {
-        let cg_cpus =
-            crate::cgroup::effective_cpuset_cpus(crate::process::current_cgroup_id_fast(), usable);
+        let cg_cpus = crate::cgroup::effective_cpuset_cpus(cgroup_id, usable);
         if cg_cpus != 0 {
             let eff = affinity & cg_cpus;
             affinity = if eff != 0 { eff } else { cg_cpus };
@@ -1861,7 +1861,7 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
                     p.base_dynamic_priority = sched_prio;
                     p.recompute_effective_priority();
                     p.refresh_eevdf_weight();
-                    crate::process::bump_syscall_slow_event_seq();
+                    p.bump_task_slow_event_seq();
                     changed = true;
                 }
                 Ok(changed)
@@ -2324,10 +2324,12 @@ pub(super) fn sys_sched_setparam(pid: i32, param: *const i32) -> SyscallResult {
         if changed && sched_policy_is_rt(t.sched_policy) {
             t.eevdf.rt_enqueue_seq = 0;
         }
+        if changed {
+            t.bump_task_slow_event_seq();
+        }
         changed
     };
     if changed {
-        crate::process::bump_syscall_slow_event_seq();
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
     Ok(0)
@@ -2407,10 +2409,12 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
                 t.eevdf.needs_vruntime_place = true;
             }
         }
+        if changed {
+            t.bump_task_slow_event_seq();
+        }
         changed
     };
     if changed {
-        crate::process::bump_syscall_slow_event_seq();
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
     Ok(0)
@@ -2752,7 +2756,7 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
     match nice_changed {
         Ok((nice_delta, sched_delta)) => {
             if nice_delta || sched_delta {
-                crate::process::bump_syscall_slow_event_seq();
+                crate::process::bump_current_task_slow_event_seq();
             }
             if sched_delta {
                 crate::scheduler_hook::notify_sched_param_changed(pid);
@@ -3031,11 +3035,12 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
                 t.eevdf.needs_vruntime_place = true;
             }
         }
-        (old_nice != new_nice, policy_or_prio_changed)
+        let nice_changed = (old_nice != new_nice, policy_or_prio_changed);
+        if nice_changed.0 || nice_changed.1 {
+            t.bump_task_slow_event_seq();
+        }
+        nice_changed
     };
-    if nice_changed.0 || nice_changed.1 {
-        crate::process::bump_syscall_slow_event_seq();
-    }
     if nice_changed.1 {
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
     }
