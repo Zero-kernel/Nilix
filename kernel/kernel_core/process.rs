@@ -1998,6 +1998,11 @@ impl SharedFilePages {
                 }
             }
             if !any_pinned {
+                #[cfg(test)]
+                if clear_dirty && TEST_HARVEST_FAKE_DIRTY_ROOT.load(Ordering::Acquire) == root_phys
+                {
+                    flushed_any = true;
+                }
                 va = chunk_end;
                 continue;
             }
@@ -36504,6 +36509,8 @@ fn perform_exit_clear_child_tid(
 
 #[cfg(test)]
 static TEST_HARVEST_TLB_FLUSH_HOOK: Mutex<Option<fn(u64, usize, usize)>> = Mutex::new(None);
+#[cfg(test)]
+static TEST_HARVEST_FAKE_DIRTY_ROOT: AtomicU64 = AtomicU64::new(0);
 
 /// Flush TLB translations for `[start, start + len)` strictly in address space
 /// `root_phys` after clearing hardware `DIRTY` PTE bits. Targets `root_phys`
@@ -41896,12 +41903,14 @@ mod cap_clone_reconcile_tests {
         );
         assert_eq!(coord_group_first.try_claim_marker(), None);
 
-        // A-R20-MAJOR-2: When a self-exiting non-leader PID 1 thread executes
-        // `clear_child_tid` (switching the local CPU off `PROC_ROOT` to
-        // `BOOT_ROOT` before waking joiners) while a sibling remains live on
-        // `PROC_ROOT`, dirty-PTE harvest MUST flush `PROC_ROOT` via explicit
-        // `flush_address_space_range(PROC_ROOT, ...)` rather than the local
-        // CPU's current boot CR3.
+        // A-R20-MAJOR-2 / A-R21-MINOR-1 / C-R21-MINOR-2: Exercise the REAL
+        // production `harvest_and_stage_dirty_shared_mappings_for_exit()` ->
+        // `SharedFilePages::harvest_dirty_ptes_for_root()` path after a
+        // self-exiting non-leader PID 1 thread executes `clear_child_tid`
+        // (switching the local CPU off `PROC_ROOT` to `BOOT_ROOT`) while a
+        // sibling remains live on `PROC_ROOT`. Verifies the production harvest
+        // call site dispatches explicit `root_phys` (`PROC_ROOT`) shootdown
+        // rather than `flush_current_as_range()` (`BOOT_ROOT`).
         {
             let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
             const PROC_ROOT: u64 = 0x2000_0000;
@@ -41911,12 +41920,14 @@ mod cap_clone_reconcile_tests {
             struct RestoreCr3(u64);
             impl Drop for RestoreCr3 {
                 fn drop(&mut self) {
+                    TEST_HARVEST_FAKE_DIRTY_ROOT.store(0, Ordering::Release);
                     *TEST_HARVEST_TLB_FLUSH_HOOK.lock() = None;
                     mm::tlb_shootdown::track_cr3_switch(self.0);
                 }
             }
             let _restore = RestoreCr3(prev_cr3);
             mm::tlb_shootdown::track_cr3_switch(PROC_ROOT);
+            TEST_HARVEST_FAKE_DIRTY_ROOT.store(PROC_ROOT, Ordering::Release);
 
             static OBSERVED_FLUSH: spin::Mutex<Option<(u64, u64, usize, usize)>> =
                 spin::Mutex::new(None);
@@ -41926,6 +41937,30 @@ mod cap_clone_reconcile_tests {
                 *OBSERVED_FLUSH.lock() = Some((root_phys, cur_cr3, start, len));
             }
             *TEST_HARVEST_TLB_FLUSH_HOOK.lock() = Some(record_flush);
+
+            struct DummySharedBacking;
+            impl MmapFileBacking for DummySharedBacking {
+                fn dev_ino(&self) -> (u64, u64) {
+                    (0xfe01, 0x0001)
+                }
+                fn file_size(&self) -> Result<u64, crate::syscall::SyscallError> {
+                    Ok(4096)
+                }
+                fn read_at(
+                    &self,
+                    _offset: u64,
+                    _dst: &mut [u8],
+                ) -> Result<usize, crate::syscall::SyscallError> {
+                    Ok(0)
+                }
+                fn is_writable(&self) -> bool {
+                    true
+                }
+            }
+            let backing: Arc<dyn MmapFileBacking> = Arc::new(DummySharedBacking);
+            let sfp = SharedFilePages::try_new(Arc::clone(&backing), true, 0, 1)
+                .expect("alloc worker sfp");
+            let fr = FileMmapRegion::new(backing, 0, 4096, true, 4096, Some(sfp), true);
 
             let worker = Process::try_new_pcb(
                 2,
@@ -41943,6 +41978,10 @@ mod cap_clone_reconcile_tests {
                 p.clear_child_tid = 0x7000_1000;
                 p.group_live = true;
                 p.thread_group.live.store(2, Ordering::Release);
+                p.mm.lock()
+                    .file_regions
+                    .try_insert(VMA_BASE, fr)
+                    .expect("insert worker fr");
             }
             let outcome_worker = run_pid1_pre_zombie_flush_with(
                 &worker,
@@ -41959,14 +41998,12 @@ mod cap_clone_reconcile_tests {
                     mm::tlb_shootdown::track_cr3_switch(BOOT_ROOT);
                 },
                 |proc_arc| {
-                    let root = proc_arc.lock().memory_space as u64;
-                    assert_eq!(root, PROC_ROOT);
                     assert_eq!(
                         mm::tlb_shootdown::current_cpu_cr3(),
                         BOOT_ROOT,
                         "local CPU must already be on boot CR3 during non-leader harvest"
                     );
-                    flush_harvested_dirty_range(root, VMA_BASE, 4096);
+                    harvest_and_stage_dirty_shared_mappings_for_exit(proc_arc);
                 },
                 |_| {},
                 || {},
@@ -41975,8 +42012,80 @@ mod cap_clone_reconcile_tests {
             assert_eq!(
                 *OBSERVED_FLUSH.lock(),
                 Some((PROC_ROOT, BOOT_ROOT, VMA_BASE, 4096)),
-                "harvest TLB flush must target PROC_ROOT explicitly even after local CPU switched to BOOT_ROOT"
+                "production harvest_dirty_ptes_for_root must target PROC_ROOT explicitly even after local CPU switched to BOOT_ROOT"
             );
+        }
+
+        // B-R21-4: Early PID 1 last-live claim (`try_leave_if_last_live`) must
+        // freeze the task's NPROC charge once under the PCB lock when clearing
+        // `group_live`, transitioning from live-group to frozen without
+        // double-decrementing in `terminate_process`'s later departure check.
+        {
+            const PID1_NPROC_UID: u32 = 454_991;
+            let iso_ns = crate::user_namespace::UserNamespace::new_child(Arc::clone(
+                &crate::user_namespace::ROOT_USER_NAMESPACE,
+            ))
+            .expect("iso user ns for pid1 nproc test");
+            let ns_id = iso_ns.id().raw();
+            let pid1_nproc = Process::try_new_pcb(
+                1,
+                0,
+                ProcessNameSnapshot::from_parts("init-nproc-freeze", ""),
+                120,
+            )
+            .expect("alloc init-nproc test pcb");
+            let res = NprocReservation::try_acquire_standalone(
+                NprocIdentity::new(Arc::clone(&iso_ns), PID1_NPROC_UID),
+                16,
+                false,
+            )
+            .expect("acquire nproc reservation");
+            {
+                let mut p = pid1_nproc.lock();
+                p.user_ns = Arc::clone(&iso_ns);
+                p.state = ProcessState::Running;
+                p.teardown_claimed.store(true, Ordering::Release);
+                p.group_live = true;
+                p.thread_group.live.store(1, Ordering::Release);
+                let disarmed = res.attach_to_pcb_locked(&mut p, 0);
+                drop(disarmed);
+                p.commit_pending_nproc_locked();
+                assert!(
+                    p.nproc_is_live_group(),
+                    "committed PID 1 must begin with live-group NPROC charge"
+                );
+            }
+            assert_eq!(nproc_count_for((ns_id, PID1_NPROC_UID)), 1);
+            let out_nproc = run_pid1_pre_zombie_flush_with(
+                &pid1_nproc,
+                1,
+                1,
+                0,
+                || false,
+                |_, _, _, _| {},
+                |_, _, _, _, _| {},
+                |_| {},
+                |_| {},
+                || {},
+            );
+            assert!(out_nproc.claimed_last_live);
+            {
+                let p = pid1_nproc.lock();
+                assert!(!p.group_live);
+                assert!(
+                    !p.nproc_is_live_group(),
+                    "early last-live claim must freeze PID 1's NPROC charge"
+                );
+                assert_eq!(
+                    p.thread_group.nproc().lock().live_tasks,
+                    0,
+                    "live_tasks must drop to 0 on early last-live freeze"
+                );
+            }
+            // Charge stays counted as frozen zombie until logical reap.
+            assert_eq!(nproc_count_for((ns_id, PID1_NPROC_UID)), 1);
+            drop(pid1_nproc);
+            assert_eq!(nproc_count_for((ns_id, PID1_NPROC_UID)), 0);
         }
     }
 

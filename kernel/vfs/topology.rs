@@ -620,22 +620,6 @@ impl<T: ?Sized> Retirement<T> {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn test_hold(&self)
-    where
-        T: Send + Sync + 'static,
-    {
-        DeferredDrain::hold(self);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_release(&self)
-    where
-        T: Send + Sync + 'static,
-    {
-        DeferredDrain::release(self);
-    }
-
     /// Sleepably wait (outside all topology and mount-view spinlocks) until
     /// every active deferred hold and pending retired edge has finished
     /// draining, mirroring [`crate::path::FsLifecycle::wait_while`].

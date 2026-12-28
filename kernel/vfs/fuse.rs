@@ -336,6 +336,11 @@ impl FuseFs {
             _ => FsError::Invalid,
         })?;
 
+        // Increment `ACTIVE_FUSE_MOUNTS` BEFORE constructing `Self` inside
+        // fallible `Arc::try_new`: if allocation fails, Rust drops `Self` and
+        // `FuseFs::drop` balances the counter back to its exact prior value.
+        let _ = ACTIVE_FUSE_MOUNTS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
         let fs = Arc::try_new(Self {
             fs_id,
             channel,
@@ -347,8 +352,6 @@ impl FuseFs {
             channel_bound: core::sync::atomic::AtomicBool::new(false),
         })
         .map_err(|_| FsError::NoMem)?;
-        let _ = ACTIVE_FUSE_MOUNTS
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1));
 
         let root = Arc::try_new(FuseInode {
             fs: Arc::downgrade(&fs),
