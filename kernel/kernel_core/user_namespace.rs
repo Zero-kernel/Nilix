@@ -51,7 +51,7 @@ use core::any::Any;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use mm::{arc_charge_bytes, try_reserve_heap, HeapCharge, HeapClass};
-use spin::{Lazy, RwLock};
+use spin::{Lazy, Mutex, RwLock};
 
 use crate::mount_namespace::namespace_accounting::{
     NamespaceChargeSet, NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError,
@@ -374,6 +374,47 @@ impl MountIdmap {
 // User Namespace
 // ============================================================================
 
+/// Separately admitted, strong-reference-only liveness token shared between a
+/// non-initial `UserNamespace` and its keys.
+///
+/// Neither `UserNamespace` nor `UserNsKeyringLiveness` ever creates `Weak`
+/// handles, so `UserNamespace`'s `ArcInner` and `_arc_heap_charge` drop
+/// together immediately when its last strong reference disappears, while
+/// `UserNsKeyringLiveness`'s own `_arc_heap_charge` remains committed for the
+/// entire lifetime of its allocation until the last key reference drops.
+pub(crate) struct UserNsKeyringLiveness {
+    destroyed: AtomicBool,
+    _arc_heap_charge: Option<HeapCharge>,
+}
+
+impl UserNsKeyringLiveness {
+    fn try_new() -> Result<Arc<Self>, UserNsError> {
+        let arc_bytes = arc_charge_bytes::<Self>().map_err(|_| UserNsError::OutOfMemory)?;
+        let reservation = try_reserve_heap(HeapClass::CoreProcess, arc_bytes)
+            .map_err(|_| UserNsError::OutOfMemory)?;
+        let mut token = Arc::try_new(Self {
+            destroyed: AtomicBool::new(false),
+            _arc_heap_charge: None,
+        })
+        .map_err(|_| UserNsError::OutOfMemory)?;
+        let charge = reservation.commit().map_err(|_| UserNsError::OutOfMemory)?;
+        Arc::get_mut(&mut token)
+            .expect("fresh UserNsKeyringLiveness Arc must be unique")
+            ._arc_heap_charge = Some(charge);
+        Ok(token)
+    }
+
+    #[inline]
+    pub(crate) fn is_destroyed(&self) -> bool {
+        self.destroyed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    fn mark_destroyed(&self) {
+        self.destroyed.store(true, Ordering::Release);
+    }
+}
+
 /// A user namespace providing UID/GID isolation with mapping tables.
 ///
 /// User namespaces allow processes to have different privilege levels
@@ -418,6 +459,11 @@ pub struct UserNamespace {
     owner_parent_uid: Option<u32>,
     owner_parent_gid: Option<u32>,
 
+    /// Lazily initialized, separately admitted liveness token shared with keys
+    /// created in this non-initial namespace so deferred namespace retirement
+    /// never keeps `UserNamespace` or any uncharged `ArcInner` alive.
+    keyring_liveness: Mutex<Option<Arc<UserNsKeyringLiveness>>>,
+
     _count_permit: Option<NamespaceCountPermit>,
 
     /// Exact heap charge for the namespace Arc allocation.
@@ -455,6 +501,7 @@ impl UserNamespace {
             setgroups_denied: AtomicBool::new(false),
             owner_parent_uid: None,
             owner_parent_gid: None,
+            keyring_liveness: Mutex::new(None),
             _count_permit: None,
             _arc_heap_charge: None,
         }
@@ -561,6 +608,7 @@ impl UserNamespace {
                 setgroups_denied: AtomicBool::new(parent.is_setgroups_denied()),
                 owner_parent_uid: owner_parent_ids.map(|(uid, _)| uid),
                 owner_parent_gid: owner_parent_ids.map(|(_, gid)| gid),
+                keyring_liveness: Mutex::new(None),
                 _count_permit: Some(count_permit),
                 _arc_heap_charge: None,
             })
@@ -585,6 +633,42 @@ impl UserNamespace {
             ROOT_USER_NAMESPACE.clone(),
             &context.with_id_source(&NEXT_USER_NS_ID),
         )
+    }
+
+    /// Fast non-allocating fetch of the keyring liveness token for a
+    /// non-initial user namespace (returns `None` for root or if not yet
+    /// initialized).
+    #[inline]
+    pub(crate) fn try_keyring_liveness(&self) -> Option<Arc<UserNsKeyringLiveness>> {
+        if self.is_root() {
+            return None;
+        }
+        self.keyring_liveness.lock().as_ref().map(Arc::clone)
+    }
+
+    /// Fetch or lazily allocate the separately admitted keyring liveness token
+    /// for a non-initial user namespace. Allocates outside any internal lock.
+    pub(crate) fn get_or_init_keyring_liveness(
+        &self,
+    ) -> Result<Option<Arc<UserNsKeyringLiveness>>, UserNsError> {
+        if self.is_root() {
+            return Ok(None);
+        }
+        if let Some(existing) = self.keyring_liveness.lock().as_ref().map(Arc::clone) {
+            return Ok(Some(existing));
+        }
+        let fresh = UserNsKeyringLiveness::try_new()?;
+        let mut guard = self.keyring_liveness.lock();
+        let chosen = if let Some(existing) = guard.as_ref() {
+            Arc::clone(existing)
+        } else {
+            *guard = Some(Arc::clone(&fresh));
+            Arc::clone(&fresh)
+        };
+        drop(guard);
+        // Drop any redundant candidate AFTER releasing the spinlock.
+        drop(fresh);
+        Ok(Some(chosen))
     }
 
     /// Get namespace identifier.
@@ -1391,6 +1475,17 @@ impl UserNamespaceFd {
     /// Access the underlying namespace.
     pub fn namespace(&self) -> Arc<UserNamespace> {
         self.ns.clone()
+    }
+}
+
+impl Drop for UserNamespace {
+    fn drop(&mut self) {
+        if !self.is_root() {
+            if let Some(liveness) = self.keyring_liveness.get_mut().as_ref() {
+                liveness.mark_destroyed();
+            }
+            crate::syscall::retire_user_ns_keyrings(self.id.raw());
+        }
     }
 }
 
