@@ -9,21 +9,17 @@
 //!
 //! - **Zero boot-time heap**:
 //!   - `WAIT_KEY_EPOCHS` is a fixed `.bss` array of 256 `AtomicU64` slots.
-//!   - `POLL_WAIT_SLOTS` is a fixed `.bss` pool of 64 `PollWaitSlot`s, each
+//!   - `POLL_WAIT_QUEUES` is a fixed `.bss` pool of 256 `PollWaitSlot`s, each
 //!     owning its own `const`-initialized `net::WaitQueue` (reusing Nilix's
 //!     proven `KernelSocketWaitHooks` blocking, timeout, `EINTR`, and SMP wake
 //!     kick machinery with zero dangling stack pointers).
 //!   - `EPOLL_SUBSCRIBERS` is a `const`-initialized `AdmittedMap` (zero heap
 //!     until the first `epoll_ctl(ADD)`).
-//! - **Zero hot-path overhead when unused**: `notify_wait_key` performs one
-//!   lock-free `fetch_add` on the hashed epoch slot plus two `Acquire` loads
-//!   (`ACTIVE_POLL_WAITERS`, `ACTIVE_EPOLL_SUBS`). When no task is currently
-//!   blocked in `poll`/`select` or watching via `epoll`, no spinlock is taken.
-//! - **Strict lock discipline**:
-//!   - `POLL_SLOTS_META` and `EPOLL_SUBSCRIBERS` are NEVER held while invoking
-//!     `net::WaitQueue::wake_*` or locking any `EpollInstance` / `Process`.
-//!   - All wake targets are collected into bounded stack arrays under the hub
-//!     lock, the hub lock is dropped, and wakes execute strictly outside locks.
+//! - **Empty poll buckets**: a lock-free waiter count lets notifications
+//!   skip all poll locks when no slot watches the key's bucket.
+//! - **Strict lock discipline**: collect bounded snapshots with IRQs disabled.
+//!   Release all poll and subscriber locks before waking queues or locking
+//!   any `EpollInstance` / `Process`.
 //! - **IRQ safety**: interrupt handlers (e.g., keyboard/serial `wake_stdin_waiters`)
 //!   call [`bump_wait_key_epoch_irq`] (100% lock-free) and defer subscriber
 //!   wakes to process context (`drain_deferred_stdin_wakes`).
@@ -266,53 +262,106 @@ pub const POLL_WAIT_POOL_SIZE: usize = 256;
 /// heap allocation.
 pub const POLL_SLOT_MAX_KEYS: usize = 16;
 
-#[derive(Clone, Copy)]
+const POLL_WAIT_POOL_WORDS: usize = POLL_WAIT_POOL_SIZE / 64;
+const _: () = assert!(POLL_WAIT_POOL_SIZE % 64 == 0 && POLL_WAIT_POOL_WORDS > 0);
+type PollMask = [u64; POLL_WAIT_POOL_WORDS];
+
+// One bit per bucket in each slot. Even a watch-all registration has a
+// fixed cost and every notification needs to consult just one bucket.
+const POLL_BUCKETS: usize = u64::BITS as usize;
+
+fn poll_bucket(key: WaitKey) -> usize {
+    key.epoch_slot() % POLL_BUCKETS
+}
+
+struct PollBucket {
+    waiters: AtomicUsize,
+    slots: Mutex<PollMask>,
+}
+
+static POLL_INDEX: [PollBucket; POLL_BUCKETS] = [const {
+    PollBucket {
+        waiters: AtomicUsize::new(0),
+        slots: Mutex::new([0; POLL_WAIT_POOL_WORDS]),
+    }
+}; POLL_BUCKETS];
+
 struct PollSlotMeta {
-    occupied: bool,
+    buckets: u64,
     watch_all: bool,
-    key_count: u8,
+    key_count: usize,
     keys: [WaitKey; POLL_SLOT_MAX_KEYS],
 }
 
 impl PollSlotMeta {
     const fn empty() -> Self {
         Self {
-            occupied: false,
+            buckets: 0,
             watch_all: false,
             key_count: 0,
             keys: [WaitKey::ConsoleOut; POLL_SLOT_MAX_KEYS],
         }
     }
 
-    #[inline]
-    fn matches(&self, key: WaitKey) -> bool {
-        if !self.occupied {
-            return false;
-        }
-        if self.watch_all {
-            return true;
-        }
-        let n = self.key_count as usize;
-        for &k in &self.keys[..n] {
-            if k == key {
-                return true;
+    fn from_keys(keys: &[WaitKey]) -> Self {
+        let mut entry = Self::empty();
+        for &key in keys {
+            if entry.keys[..entry.key_count].contains(&key) {
+                continue;
             }
+            if entry.key_count == POLL_SLOT_MAX_KEYS {
+                entry.watch_all = true;
+                entry.buckets = u64::MAX;
+                break;
+            }
+            entry.keys[entry.key_count] = key;
+            entry.key_count += 1;
+            entry.buckets |= 1 << poll_bucket(key);
         }
-        false
+        entry
+    }
+
+    fn matches(&self, key: WaitKey) -> bool {
+        self.watch_all || self.keys[..self.key_count].contains(&key)
+    }
+
+    // Writers hold the slot lock and at most one bucket lock. Readers
+    // snapshot the bucket and release it BEFORE locking any candidate slot.
+    // A shared bucket stays published across updates, even on collisions.
+    fn install(self, slot: usize) {
+        with_irq_disabled(|| {
+            let mut entry = POLL_SLOTS_META[slot].lock();
+            let mut changed = entry.buckets ^ self.buckets;
+            let bit = 1u64 << (slot % 64);
+            while changed != 0 {
+                let idx = changed.trailing_zeros() as usize;
+                changed &= changed - 1;
+                let bucket = &POLL_INDEX[idx];
+                let mut slots = bucket.slots.lock();
+                if self.buckets & (1 << idx) != 0 {
+                    slots[slot / 64] |= bit;
+                    // At most one membership per pool slot. lint-fetch-add: allow
+                    bucket.waiters.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    slots[slot / 64] &= !bit;
+                    let prev = bucket.waiters.fetch_sub(1, Ordering::SeqCst);
+                    debug_assert!(prev > 0);
+                }
+            }
+            *entry = self;
+        });
     }
 }
 
 #[allow(clippy::declare_interior_mutable_const)]
 const EMPTY_WAIT_QUEUE: net::WaitQueue = net::WaitQueue::new_const();
 
-/// Static `'static` pool of `net::WaitQueue`s — one per `PollWaitSlot`.
-/// Because these queues live in `.bss`, waking slot `idx` outside
-/// `POLL_SLOTS_META` lock can never dangle.
+// Queue addresses remain valid after dropping the locks, even on slot reuse.
 static POLL_WAIT_QUEUES: [net::WaitQueue; POLL_WAIT_POOL_SIZE] =
     [EMPTY_WAIT_QUEUE; POLL_WAIT_POOL_SIZE];
-
-static POLL_SLOTS_META: Mutex<[PollSlotMeta; POLL_WAIT_POOL_SIZE]> =
-    Mutex::new([PollSlotMeta::empty(); POLL_WAIT_POOL_SIZE]);
+static POLL_SLOTS_META: [Mutex<PollSlotMeta>; POLL_WAIT_POOL_SIZE] =
+    [const { Mutex::new(PollSlotMeta::empty()) }; POLL_WAIT_POOL_SIZE];
+static FREE_POLL_SLOTS: Mutex<PollMask> = Mutex::new([u64::MAX; POLL_WAIT_POOL_WORDS]);
 
 static ACTIVE_POLL_WAITERS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_IO_URING_POLLS: AtomicUsize = AtomicUsize::new(0);
@@ -346,70 +395,26 @@ pub struct PollWaitGuard {
 
 impl PollWaitGuard {
     /// Try to acquire a `PollWaitSlot` watching `keys`. Returns `None` only if
-    /// all 64 slots are simultaneously occupied (caller falls back to tick wait).
+    /// all slots are simultaneously occupied (caller falls back to tick wait).
     pub fn try_acquire(keys: &[WaitKey]) -> Option<Self> {
-        let mut dedup = [WaitKey::ConsoleOut; POLL_SLOT_MAX_KEYS];
-        let mut count = 0usize;
-        let mut watch_all = false;
-
-        for &k in keys {
-            if dedup[..count].contains(&k) {
-                continue;
-            }
-            if count >= POLL_SLOT_MAX_KEYS {
-                watch_all = true;
-                break;
-            }
-            dedup[count] = k;
-            count += 1;
-        }
-
         let slot = with_irq_disabled(|| {
-            let mut meta = POLL_SLOTS_META.lock();
-            for (idx, entry) in meta.iter_mut().enumerate() {
-                if !entry.occupied {
-                    entry.occupied = true;
-                    entry.watch_all = watch_all;
-                    entry.key_count = count as u8;
-                    entry.keys[..count].copy_from_slice(&dedup[..count]);
-                    let _ =
-                        ACTIVE_POLL_WAITERS
-                            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |c| c.checked_add(1));
-                    return Some(idx);
-                }
-            }
-            None
+            let mut free = FREE_POLL_SLOTS.lock();
+            let word = free.iter().position(|&bits| bits != 0)?;
+            let bit = free[word].trailing_zeros() as usize;
+            free[word] &= free[word] - 1;
+            Some(word * 64 + bit)
         })?;
 
+        PollSlotMeta::from_keys(keys).install(slot);
+        // Publish after indexing, paired with has_active_watchers. lint-fetch-add: allow
+        ACTIVE_POLL_WAITERS.fetch_add(1, Ordering::SeqCst);
         Some(Self { slot })
     }
 
     /// Update the set of watched `WaitKey`s in-place (for re-scans when a
     /// sibling thread replaces an FD during a long `poll`/`select`).
     pub fn update_keys(&self, keys: &[WaitKey]) {
-        let mut dedup = [WaitKey::ConsoleOut; POLL_SLOT_MAX_KEYS];
-        let mut count = 0usize;
-        let mut watch_all = false;
-        for &k in keys {
-            if dedup[..count].contains(&k) {
-                continue;
-            }
-            if count >= POLL_SLOT_MAX_KEYS {
-                watch_all = true;
-                break;
-            }
-            dedup[count] = k;
-            count += 1;
-        }
-        with_irq_disabled(|| {
-            let mut meta = POLL_SLOTS_META.lock();
-            let entry = &mut meta[self.slot];
-            if entry.occupied {
-                entry.watch_all = watch_all;
-                entry.key_count = count as u8;
-                entry.keys[..count].copy_from_slice(&dedup[..count]);
-            }
-        });
+        PollSlotMeta::from_keys(keys).install(self.slot);
     }
 
     /// Clear any stale wakeup tokens BEFORE starting a fresh `poll_scan`.
@@ -446,15 +451,14 @@ impl PollWaitGuard {
 
 impl Drop for PollWaitGuard {
     fn drop(&mut self) {
-        with_irq_disabled(|| {
-            let mut meta = POLL_SLOTS_META.lock();
-            if meta[self.slot].occupied {
-                meta[self.slot] = PollSlotMeta::empty();
-                let prev = ACTIVE_POLL_WAITERS.fetch_sub(1, Ordering::AcqRel);
-                debug_assert!(prev > 0, "ACTIVE_POLL_WAITERS underflow");
-            }
-        });
+        PollSlotMeta::empty().install(self.slot);
+        let prev = ACTIVE_POLL_WAITERS.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "ACTIVE_POLL_WAITERS underflow");
+        // Drain before releasing ownership so we cannot consume a new owner's wake.
         POLL_WAIT_QUEUES[self.slot].drain_wakeups();
+        with_irq_disabled(|| {
+            FREE_POLL_SLOTS.lock()[self.slot / 64] |= 1 << (self.slot % 64);
+        });
     }
 }
 
@@ -528,8 +532,41 @@ static ACTIVE_EPOLL_SUBS: AtomicUsize = AtomicUsize::new(0);
 /// depth-1 propagation and avoids multi-KiB stack frontier arrays completely.
 static NESTED_EPOLL_SUBS: AtomicUsize = AtomicUsize::new(0);
 
+/// Serializes rare nested-epoll frontier overflow fallback traversals so each
+/// overflow pass owns a unique per-depth generation stride without heap allocation.
+static NESTED_OVERFLOW_LOCK: Mutex<()> = Mutex::new(());
+static NESTED_OVERFLOW_GEN: AtomicU64 = AtomicU64::new(0);
+
 /// Maximum nested epoll wake propagation depth (matches Linux `EP_MAX_NESTS`).
 pub const EPOLL_MAX_WAKE_DEPTH: usize = 5;
+
+const OVERFLOW_GEN_STRIDE: u64 = 8;
+const _: () = assert!(OVERFLOW_GEN_STRIDE as usize > EPOLL_MAX_WAKE_DEPTH + 1);
+
+#[inline]
+fn alloc_overflow_gen_base() -> u64 {
+    loop {
+        let prev = NESTED_OVERFLOW_GEN.fetch_add(OVERFLOW_GEN_STRIDE, Ordering::Relaxed);
+        let base = prev.wrapping_add(1);
+        if base != 0 && base <= u64::MAX - OVERFLOW_GEN_STRIDE {
+            return base;
+        }
+    }
+}
+
+/// Maintain ascending `(epoll_id, exclusive)` order on `overflow` subscriber
+/// vectors in-place (zero allocation) so chunked notification can advance by
+/// stable identity cursor rather than a mutable slice index.
+#[inline]
+fn sort_last_sub(slice: &mut [EpollSub]) {
+    let mut i = slice.len().saturating_sub(1);
+    while i > 0
+        && (slice[i].epoll_id, slice[i].exclusive) < (slice[i - 1].epoll_id, slice[i - 1].exclusive)
+    {
+        slice.swap(i, i - 1);
+        i -= 1;
+    }
+}
 
 /// Subscribe `epoll_id` to notifications on `key` (ID-only compatibility entry).
 pub fn subscribe_epoll(key: WaitKey, epoll_id: u64, exclusive: bool) -> Result<(), SyscallError> {
@@ -598,6 +635,7 @@ pub fn subscribe_epoll_with_weak(
             }
             if vec.len() < vec.capacity() {
                 vec.try_push(new_sub).map_err(|_| SyscallError::ENOMEM)?;
+                sort_last_sub(vec.as_mut_slice());
             } else {
                 let min_vec_cap = vec.len().saturating_add(1);
                 return Ok(FastPathOutcome::NeedOverflow {
@@ -696,6 +734,7 @@ pub fn subscribe_epoll_with_weak(
                     unused_vec = Some(vec);
                     Err(SyscallError::ENOMEM)
                 } else {
+                    sort_last_sub(vec.as_mut_slice());
                     match table.overflow.insert_unique_reserved(key, vec) {
                         Ok(()) => {
                             table.fast[idx] = None;
@@ -742,7 +781,12 @@ pub fn subscribe_epoll_with_weak(
                 Ok(())
             } else {
                 let pushed = if vec.len() < vec.capacity() {
-                    vec.try_push(new_sub).is_ok()
+                    if vec.try_push(new_sub).is_ok() {
+                        sort_last_sub(vec.as_mut_slice());
+                        true
+                    } else {
+                        false
+                    }
                 } else if unused_vec
                     .as_ref()
                     .is_some_and(|pv| pv.capacity() > vec.len())
@@ -759,6 +803,7 @@ pub fn subscribe_epoll_with_weak(
                         }
                     }
                     if copy_ok && replacement.try_push(new_sub).is_ok() {
+                        sort_last_sub(replacement.as_mut_slice());
                         core::mem::swap(vec, &mut replacement);
                         unused_vec = Some(replacement);
                         true
@@ -766,8 +811,11 @@ pub fn subscribe_epoll_with_weak(
                         unused_vec = Some(replacement);
                         false
                     }
+                } else if vec.try_push(new_sub).is_ok() {
+                    sort_last_sub(vec.as_mut_slice());
+                    true
                 } else {
-                    vec.try_push(new_sub).is_ok()
+                    false
                 };
                 if pushed {
                     let _ =
@@ -1060,7 +1108,7 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
 
     // 1. Wake any matching event-driven poll/select slots (outside lock!).
     if poll_active {
-        wake_poll_slots_for(key);
+        wake_poll_slots_for::<false>(key);
     }
 
     // 1b. Dispatch async io_uring POLL_ADD readiness recheck (strictly outside
@@ -1145,27 +1193,27 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
         }
     }
 
-    notify_wait_key_nested_slow(key);
+    notify_wait_key_nested_slow::<false, 16>(key);
 }
 
-/// Compact stack-backed ID set that spills to `AdmittedVec` only when nested
-/// epoll fan-out exceeds 16 instances, keeping `notify_wait_key_nested_slow`'s
-/// stack frame under ~600 bytes (down from 3.3 KiB).
-enum SmallEpollIdSet {
-    Stack { ids: [u64; 16], len: usize },
+const TRY_FRONTIER_CAP: usize = 32;
+const SUB_CHUNK: usize = 16;
+
+/// Blocking notifications may spill to admitted storage. Deferred wakes
+/// never allocate, even on overflow.
+enum SmallEpollIdSet<const N: usize> {
+    Stack { ids: [u64; N], len: usize },
     Heap(AdmittedVec<u64>),
 }
 
-impl SmallEpollIdSet {
-    #[inline]
+impl<const N: usize> SmallEpollIdSet<N> {
     fn new() -> Self {
         Self::Stack {
-            ids: [0u64; 16],
+            ids: [0; N],
             len: 0,
         }
     }
 
-    #[inline]
     fn as_slice(&self) -> &[u64] {
         match self {
             Self::Stack { ids, len } => &ids[..*len],
@@ -1173,178 +1221,323 @@ impl SmallEpollIdSet {
         }
     }
 
-    #[inline]
-    fn is_empty(&self) -> bool {
-        self.as_slice().is_empty()
-    }
-
-    #[inline]
-    fn len(&self) -> usize {
-        self.as_slice().len()
-    }
-
-    fn push_unique(&mut self, id: u64) {
+    fn push_unique<const TRY: bool>(&mut self, id: u64) -> Result<(), ()> {
         if self.as_slice().contains(&id) {
-            return;
+            return Ok(());
         }
         match self {
-            Self::Stack { ids, len } => {
-                if *len < ids.len() {
-                    ids[*len] = id;
-                    *len += 1;
-                    return;
-                }
+            Self::Stack { ids, len } if *len < N => {
+                ids[*len] = id;
+                *len += 1;
+                Ok(())
+            }
+            Self::Stack { .. } if TRY => Err(()),
+            Self::Stack { ids, .. } => {
                 let mut heap = AdmittedVec::new(HeapClass::BlockingIo);
-                if heap.try_reserve(ids.len() * 2).is_err() {
-                    return;
-                }
-                for &existing in ids.iter() {
-                    if heap.try_push(existing).is_err() {
-                        return;
-                    }
-                }
-                if heap.try_push(id).is_err() {
-                    return;
-                }
+                let capacity = N * 2;
+                #[cfg(test)]
+                let capacity = if FAIL_FRONTIER_RESERVE.replace(false) {
+                    // Force admission to reject the byte size before allocation.
+                    usize::MAX
+                } else {
+                    capacity
+                };
+                heap.try_reserve(capacity).map_err(|_| ())?;
+                heap.try_extend_from_slice(ids).map_err(|_| ())?;
+                heap.try_push(id).map_err(|_| ())?;
                 *self = Self::Heap(heap);
+                Ok(())
             }
-            Self::Heap(v) => {
-                let _ = v.try_push(id);
-            }
+            Self::Heap(v) => v.try_push(id).map_err(|_| ()),
         }
     }
+}
+
+#[inline]
+fn read_subscribers<const TRY: bool, R>(f: impl FnOnce(&EpollSubTable) -> R) -> Option<R> {
+    with_irq_disabled(|| {
+        let table = if TRY {
+            EPOLL_SUBSCRIBERS.try_read()?
+        } else {
+            EPOLL_SUBSCRIBERS.read()
+        };
+        Some(f(&table))
+    })
 }
 
 #[inline(never)]
-fn notify_wait_key_nested_slow(key: WaitKey) {
-    const SUB_CHUNK: usize = 16;
-    let mut frontier = SmallEpollIdSet::new();
-
-    for depth in 0..=EPOLL_MAX_WAKE_DEPTH {
-        let count = if depth == 0 { 1 } else { frontier.len() };
-        if count == 0 {
-            break;
-        }
-        let mut next = SmallEpollIdSet::new();
-
-        for idx in 0..count {
-            let cur_key = if depth == 0 {
-                key
-            } else {
-                WaitKey::Epoll(frontier.as_slice()[idx])
+fn notify_subscribers<const TRY: bool>(
+    key: WaitKey,
+    track_nested: bool,
+    mut enqueue: impl FnMut(u64) -> bool,
+) -> bool {
+    let mut exclusive_woken = false;
+    let mut after: Option<(u64, bool)> = None;
+    loop {
+        let mut batch = [(0u64, false, false); SUB_CHUNK];
+        let Some((len, more)) = read_subscribers::<TRY, _>(|table| {
+            let subs = table.get_slice(&key).unwrap_or_default();
+            let start = match after {
+                None => 0,
+                Some(cursor) => subs.partition_point(|s| (s.epoll_id, s.exclusive) <= cursor),
             };
-            let mut exclusive_woken = false;
-            let mut offset = 0usize;
-            loop {
-                let mut sub_ids = [0u64; SUB_CHUNK];
-                let mut sub_excl = [false; SUB_CHUNK];
-                let mut sub_len = 0usize;
-                let mut more = false;
-
-                with_irq_disabled(|| {
-                    let table = EPOLL_SUBSCRIBERS.read();
-                    if let Some(slice) = table.get_slice(&cur_key) {
-                        if offset < slice.len() {
-                            for s in &slice[offset..] {
-                                if sub_len < SUB_CHUNK {
-                                    sub_ids[sub_len] = s.epoll_id;
-                                    sub_excl[sub_len] = s.exclusive;
-                                    sub_len += 1;
-                                } else {
-                                    more = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                });
-
-                for i in 0..sub_len {
-                    let epoll_id = sub_ids[i];
-                    let exclusive = sub_excl[i];
-                    if exclusive && exclusive_woken {
-                        // EPOLLEXCLUSIVE: once one exclusive epoll with a blocked
-                        // waiter has been woken, do not wake additional exclusive
-                        // epolls for the same event (still mark non-exclusive ones).
-                        continue;
-                    }
-                    let woke_waiter = crate::epoll::notify_epoll_instance(epoll_id, exclusive);
-                    if exclusive && woke_waiter {
-                        exclusive_woken = true;
-                    }
-                    // Propagate readiness up to poll/select or outer epoll watching
-                    // this inner epoll fd!
-                    let ep_key = WaitKey::Epoll(epoll_id);
-                    let _ = bump_wait_key_epoch_irq(ep_key);
-                    wake_poll_slots_for(ep_key);
-                    next.push_unique(epoll_id);
-                }
-
-                if !more {
-                    break;
-                }
-                offset += sub_len;
+            let remaining = &subs[start..];
+            for (dest, sub) in batch.iter_mut().zip(remaining) {
+                let has_parent =
+                    track_nested && table.get_slice(&WaitKey::Epoll(sub.epoll_id)).is_some();
+                *dest = (sub.epoll_id, sub.exclusive, has_parent);
             }
-        }
-
-        frontier = next;
-        if frontier.is_empty() {
-            break;
-        }
-    }
-}
-
-const POLL_WAIT_POOL_WORDS: usize = POLL_WAIT_POOL_SIZE / 64;
-const _: () = assert!(POLL_WAIT_POOL_SIZE % 64 == 0 && POLL_WAIT_POOL_WORDS > 0);
-
-#[inline]
-fn wake_poll_slots_for(key: WaitKey) {
-    if ACTIVE_POLL_WAITERS.load(Ordering::SeqCst) == 0 {
-        return;
-    }
-    let mut masks = [0u64; POLL_WAIT_POOL_WORDS];
-    with_irq_disabled(|| {
-        let meta = POLL_SLOTS_META.lock();
-        for (idx, entry) in meta.iter().enumerate() {
-            if entry.matches(key) {
-                masks[idx / 64] |= 1u64 << (idx % 64);
-            }
-        }
-    });
-    for (word_idx, mut mask) in masks.into_iter().enumerate() {
-        while mask != 0 {
-            let bit = mask.trailing_zeros() as usize;
-            mask &= mask - 1;
-            POLL_WAIT_QUEUES[word_idx * 64 + bit].wake_all();
-        }
-    }
-}
-
-#[inline]
-fn try_wake_poll_slots_for(key: WaitKey) -> bool {
-    if ACTIVE_POLL_WAITERS.load(Ordering::SeqCst) == 0 {
-        return true;
-    }
-    let mut masks = [0u64; POLL_WAIT_POOL_WORDS];
-    let ok = with_irq_disabled(|| {
-        let Some(meta) = POLL_SLOTS_META.try_lock() else {
+            (remaining.len().min(SUB_CHUNK), remaining.len() > SUB_CHUNK)
+        }) else {
             return false;
         };
-        for (idx, entry) in meta.iter().enumerate() {
-            if entry.matches(key) {
-                masks[idx / 64] |= 1u64 << (idx % 64);
+
+        for &(id, exclusive, has_parent) in &batch[..len] {
+            if exclusive && exclusive_woken {
+                continue;
+            }
+            let woke = if TRY {
+                let Some(woke) = crate::epoll::try_notify_epoll_instance(id, exclusive) else {
+                    return false;
+                };
+                woke
+            } else {
+                crate::epoll::notify_epoll_instance(id, exclusive)
+            };
+            exclusive_woken |= exclusive && woke;
+            let ep_key = WaitKey::Epoll(id);
+            bump_wait_key_epoch_irq(ep_key);
+            #[cfg(test)]
+            TEST_NOTIFY_ORDER.with(|log| {
+                if let Some(ref mut v) = *log.borrow_mut() {
+                    v.push(id);
+                }
+            });
+            if !wake_poll_slots_for::<TRY>(ep_key) {
+                return false;
+            }
+            if has_parent && !enqueue(id) {
+                return false;
             }
         }
-        true
-    });
-    if !ok {
-        return false;
+        if !more || len == 0 {
+            return true;
+        }
+        let last = batch[len - 1];
+        after = Some((last.0, last.1));
     }
-    for (word_idx, mut mask) in masks.into_iter().enumerate() {
+}
+
+/// Propagate overflowed nested epoll wakes strictly level-by-level (matching
+/// normal BFS frontier order), visiting ONLY reachable descendants marked with
+/// `gen_base + depth` on their `EpollInstance::nested_wake_gen[depth & 1]`.
+///
+/// This guarantees:
+/// 1. For every edge `(child -> parent)`, `child`'s epoch advances at depth `d`
+///    strictly before `parent` is woken for that edge at depth `d + 1`, even
+///    when parent IDs are numerically smaller than child IDs (and in unequal-
+///    path-length diamonds, `parent` is woken again after deeper children
+///    advance so no `EPOLLET` edge can be missed).
+/// 2. Disconnected epoll graphs are never notified and never receive artificial
+///    epoch bumps.
+/// 3. Zero heap allocation and O(1) visits per epoll per level.
+#[inline(never)]
+fn notify_marked_nested_levels<const TRY: bool>(start_depth: usize, gen_base: u64) -> bool {
+    for depth in start_depth..=EPOLL_MAX_WAKE_DEPTH {
+        let cur_parity = depth & 1;
+        let cur_gen = gen_base + depth as u64;
+        let next_depth = depth + 1;
+        let next_parity = next_depth & 1;
+        let next_gen = gen_base + next_depth as u64;
+        let track_nested =
+            depth < EPOLL_MAX_WAKE_DEPTH && NESTED_EPOLL_SUBS.load(Ordering::SeqCst) > 0;
+        let mut any_next = false;
+        let mut start = 0u64;
+        loop {
+            let Some(next_key) = read_subscribers::<TRY, _>(|table| {
+                let lower = WaitKey::Epoll(start);
+                let upper = WaitKey::Epoll(u64::MAX);
+                let inline = table
+                    .fast
+                    .iter()
+                    .flatten()
+                    .map(|(key, _)| *key)
+                    .filter(|key| (lower..=upper).contains(key));
+                let overflow = table
+                    .overflow
+                    .range(lower..=upper)
+                    .next()
+                    .map(|(key, _)| *key);
+                inline.chain(overflow).min()
+            }) else {
+                return false;
+            };
+            let Some(WaitKey::Epoll(id)) = next_key else {
+                break;
+            };
+            let Some(marked) =
+                crate::epoll::epoll_has_nested_wake_gen::<TRY>(id, cur_parity, cur_gen)
+            else {
+                return false;
+            };
+            if marked {
+                if !notify_subscribers::<TRY>(WaitKey::Epoll(id), track_nested, |parent_id| {
+                    let Some(ok) = crate::epoll::mark_epoll_nested_wake_gen::<TRY>(
+                        parent_id,
+                        next_parity,
+                        next_gen,
+                    ) else {
+                        return false;
+                    };
+                    if ok {
+                        any_next = true;
+                    }
+                    true
+                }) {
+                    return false;
+                }
+            }
+            let Some(next_start) = id.checked_add(1) else {
+                break;
+            };
+            start = next_start;
+        }
+        if !any_next {
+            break;
+        }
+    }
+    true
+}
+
+#[inline(never)]
+fn notify_wait_key_nested_slow<const TRY: bool, const N: usize>(key: WaitKey) -> bool {
+    let mut frontier = SmallEpollIdSet::<N>::new();
+    for depth in 0..=EPOLL_MAX_WAKE_DEPTH {
+        let mut next = SmallEpollIdSet::<N>::new();
+        let mut overflow_guard: Option<(spin::MutexGuard<'_, ()>, u64)> = None;
+        let track_nested =
+            depth < EPOLL_MAX_WAKE_DEPTH && NESTED_EPOLL_SUBS.load(Ordering::SeqCst) > 0;
+        let next_depth = depth + 1;
+        let next_parity = next_depth & 1;
+        let keys = (depth == 0)
+            .then_some(key)
+            .into_iter()
+            .chain(frontier.as_slice().iter().copied().map(WaitKey::Epoll));
+        for current in keys {
+            if !notify_subscribers::<TRY>(current, track_nested, |id| {
+                if let Some((_, gen_base)) = overflow_guard.as_ref() {
+                    return crate::epoll::mark_epoll_nested_wake_gen::<TRY>(
+                        id,
+                        next_parity,
+                        *gen_base + next_depth as u64,
+                    )
+                    .is_some();
+                }
+                if next.push_unique::<TRY>(id).is_ok() {
+                    return true;
+                }
+                // Frontier overflow or OOM: acquire the overflow lock outside
+                // subscriber/epoll locks, reserve a unique per-depth generation
+                // stride, mark every already-queued ID plus `id`, and finish
+                // the current level before walking marked levels in strict order.
+                let guard = if TRY {
+                    let Some(g) = NESTED_OVERFLOW_LOCK.try_lock() else {
+                        return false;
+                    };
+                    g
+                } else {
+                    NESTED_OVERFLOW_LOCK.lock()
+                };
+                let gen_base = alloc_overflow_gen_base();
+                let next_gen = gen_base + next_depth as u64;
+                for &prev_id in next.as_slice() {
+                    if crate::epoll::mark_epoll_nested_wake_gen::<TRY>(
+                        prev_id,
+                        next_parity,
+                        next_gen,
+                    )
+                    .is_none()
+                    {
+                        return false;
+                    }
+                }
+                if crate::epoll::mark_epoll_nested_wake_gen::<TRY>(id, next_parity, next_gen)
+                    .is_none()
+                {
+                    return false;
+                }
+                overflow_guard = Some((guard, gen_base));
+                true
+            }) {
+                return false;
+            }
+        }
+        // Finish the entire current level before advancing to `next_depth`.
+        // Only lock contention may ask a deferred caller to re-arm.
+        if let Some((_guard, gen_base)) = overflow_guard {
+            return notify_marked_nested_levels::<TRY>(next_depth, gen_base);
+        }
+        if next.as_slice().is_empty() {
+            break;
+        }
+        frontier = next;
+    }
+    true
+}
+
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+std::thread_local! {
+    static POLL_LOCK_ATTEMPTS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+    static FAIL_FRONTIER_RESERVE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+    static TEST_NOTIFY_ORDER: core::cell::RefCell<Option<alloc::vec::Vec<u64>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+#[inline]
+fn poll_notify_lock<T, const TRY: bool>(lock: &Mutex<T>) -> Option<spin::MutexGuard<'_, T>> {
+    #[cfg(test)]
+    POLL_LOCK_ATTEMPTS.set(POLL_LOCK_ATTEMPTS.get() + 1);
+    if TRY {
+        lock.try_lock()
+    } else {
+        Some(lock.lock())
+    }
+}
+
+#[inline]
+fn wake_poll_slots_for<const TRY: bool>(key: WaitKey) -> bool {
+    let bucket = &POLL_INDEX[poll_bucket(key)];
+    if bucket.waiters.load(Ordering::SeqCst) == 0 {
+        return true;
+    }
+
+    let matches = with_irq_disabled(|| {
+        let mut masks = *poll_notify_lock::<_, TRY>(&bucket.slots)?;
+        // The bucket guard is gone. Filter hash collisions under individual
+        // slot locks, without touching any slot outside the snapshot.
+        for (word, mask) in masks.iter_mut().enumerate() {
+            let mut candidates = *mask;
+            while candidates != 0 {
+                let bit = candidates.trailing_zeros() as usize;
+                candidates &= candidates - 1;
+                let entry = poll_notify_lock::<_, TRY>(&POLL_SLOTS_META[word * 64 + bit])?;
+                if !entry.matches(key) {
+                    *mask &= !(1 << bit);
+                }
+            }
+        }
+        Some(masks)
+    });
+    let Some(masks) = matches else {
+        return false;
+    };
+    for (word, mut mask) in masks.into_iter().enumerate() {
         while mask != 0 {
             let bit = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            POLL_WAIT_QUEUES[word_idx * 64 + bit].wake_all();
+            POLL_WAIT_QUEUES[word * 64 + bit].wake_all();
         }
     }
     true
@@ -1358,7 +1551,7 @@ fn try_wake_poll_slots_for(key: WaitKey) -> bool {
 pub fn try_notify_wait_key(key: WaitKey) -> bool {
     let _ = bump_wait_key_epoch_irq(key);
 
-    if !try_wake_poll_slots_for(key) {
+    if !wake_poll_slots_for::<true>(key) {
         return false;
     }
 
@@ -1415,105 +1608,7 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
         }
     }
 
-    try_notify_wait_key_nested_slow(key)
-}
-
-#[inline(never)]
-fn try_notify_wait_key_nested_slow(key: WaitKey) -> bool {
-    const SUB_CHUNK: usize = 16;
-    const TRY_FRONTIER_CAP: usize = 32;
-    let mut frontier_ids = [0u64; TRY_FRONTIER_CAP];
-    let mut frontier_len = 0usize;
-
-    for depth in 0..=EPOLL_MAX_WAKE_DEPTH {
-        let count = if depth == 0 { 1 } else { frontier_len };
-        if count == 0 {
-            break;
-        }
-        let mut next_ids = [0u64; TRY_FRONTIER_CAP];
-        let mut next_len = 0usize;
-        let track_nested =
-            depth < EPOLL_MAX_WAKE_DEPTH && NESTED_EPOLL_SUBS.load(Ordering::SeqCst) > 0;
-
-        for idx in 0..count {
-            let cur_key = if depth == 0 {
-                key
-            } else {
-                WaitKey::Epoll(frontier_ids[idx])
-            };
-            let mut exclusive_woken = false;
-            let mut offset = 0usize;
-            loop {
-                let mut sub_ids = [0u64; SUB_CHUNK];
-                let mut sub_excl = [false; SUB_CHUNK];
-                let mut sub_has_parent = [false; SUB_CHUNK];
-                let mut sub_len = 0usize;
-                let mut more = false;
-
-                let ok = with_irq_disabled(|| {
-                    let Some(table) = EPOLL_SUBSCRIBERS.try_read() else {
-                        return false;
-                    };
-                    if let Some(slice) = table.get_slice(&cur_key) {
-                        if offset < slice.len() {
-                            for s in &slice[offset..] {
-                                if sub_len < SUB_CHUNK {
-                                    sub_ids[sub_len] = s.epoll_id;
-                                    sub_excl[sub_len] = s.exclusive;
-                                    sub_has_parent[sub_len] = track_nested
-                                        && table.get_slice(&WaitKey::Epoll(s.epoll_id)).is_some();
-                                    sub_len += 1;
-                                } else {
-                                    more = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    true
-                });
-                if !ok {
-                    return false;
-                }
-
-                for i in 0..sub_len {
-                    let epoll_id = sub_ids[i];
-                    let exclusive = sub_excl[i];
-                    if exclusive && exclusive_woken {
-                        continue;
-                    }
-                    let Some(woke) = crate::epoll::try_notify_epoll_instance(epoll_id, exclusive)
-                    else {
-                        return false;
-                    };
-                    if exclusive && woke {
-                        exclusive_woken = true;
-                    }
-                    let ep_key = WaitKey::Epoll(epoll_id);
-                    let _ = bump_wait_key_epoch_irq(ep_key);
-                    if !try_wake_poll_slots_for(ep_key) {
-                        return false;
-                    }
-                    if sub_has_parent[i]
-                        && next_len < TRY_FRONTIER_CAP
-                        && !next_ids[..next_len].contains(&epoll_id)
-                    {
-                        next_ids[next_len] = epoll_id;
-                        next_len += 1;
-                    }
-                }
-
-                if !more {
-                    break;
-                }
-                offset += sub_len;
-            }
-        }
-
-        frontier_ids[..next_len].copy_from_slice(&next_ids[..next_len]);
-        frontier_len = next_len;
-    }
-    true
+    notify_wait_key_nested_slow::<true, TRY_FRONTIER_CAP>(key)
 }
 
 // ============================================================================
@@ -1544,6 +1639,118 @@ mod tests {
             net::WaitOutcome::Woken
         );
         drop(guard);
+    }
+
+    #[test]
+    fn empty_poll_bucket_takes_no_poll_locks() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let key = WaitKey::Pipe(0x8830_0000);
+        let guard = PollWaitGuard::try_acquire(&[key]).unwrap();
+        let other = (1..1024)
+            .map(WaitKey::Pipe)
+            .find(|&k| POLL_INDEX[poll_bucket(k)].waiters.load(Ordering::SeqCst) == 0)
+            .unwrap();
+        guard.prepare_scan();
+        POLL_LOCK_ATTEMPTS.set(0);
+        notify_wait_key(other);
+        assert!(try_notify_wait_key(other));
+        assert_eq!(POLL_LOCK_ATTEMPTS.get(), 0);
+        assert!(!POLL_WAIT_QUEUES[guard.slot].try_consume_wakeup());
+
+        // Positive control for the counter and real contention.
+        let held = POLL_INDEX[poll_bucket(key)].slots.lock();
+        assert!(!try_notify_wait_key(key));
+        drop(held);
+        notify_wait_key(key);
+        assert!(POLL_LOCK_ATTEMPTS.get() > 0);
+        assert!(POLL_WAIT_QUEUES[guard.slot].try_consume_wakeup());
+    }
+
+    #[test]
+    fn poll_bucket_collisions_and_watch_all_updates() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let key = WaitKey::Pipe(0x8840_0000);
+        let collision = (1..1024)
+            .map(WaitKey::Pipe)
+            .find(|&k| poll_bucket(k) == poll_bucket(key))
+            .unwrap();
+        let guard = PollWaitGuard::try_acquire(&[key, key]).unwrap();
+        let queue = &POLL_WAIT_QUEUES[guard.slot];
+        guard.prepare_scan();
+        notify_wait_key(collision);
+        assert!(!queue.try_consume_wakeup());
+        guard.update_keys(&[key, collision]);
+        assert!(try_notify_wait_key(collision));
+        assert!(queue.try_consume_wakeup());
+        let many: [WaitKey; POLL_SLOT_MAX_KEYS + 1] =
+            core::array::from_fn(|i| WaitKey::Fifo(i as u64));
+        guard.update_keys(&many);
+        notify_wait_key(WaitKey::ConsoleOut);
+        assert!(queue.try_consume_wakeup());
+        guard.update_keys(&[collision]);
+        notify_wait_key(key);
+        assert!(!queue.try_consume_wakeup());
+        notify_wait_key(collision);
+        assert!(queue.try_consume_wakeup());
+        // Keep ownership while checking removal so another test cannot reuse the slot.
+        guard.update_keys(&[]);
+        let slot = guard.slot;
+        for bucket in &POLL_INDEX {
+            assert_eq!(bucket.slots.lock()[slot / 64] & (1 << (slot % 64)), 0);
+        }
+    }
+
+    fn check_nested_frontier_overflow(deferred: bool) {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let key = WaitKey::Pipe(0x8850_0000);
+        let mut pairs = alloc::vec::Vec::new();
+        for _ in 0..40 {
+            let inner = crate::epoll::create_epoll_instance().unwrap();
+            let outer = crate::epoll::create_epoll_instance().unwrap();
+            subscribe_epoll(key, inner.id, false).unwrap();
+            subscribe_epoll(WaitKey::Epoll(inner.id), outer.id, false).unwrap();
+            let before = (inner.begin_scan(), outer.begin_scan());
+            pairs.push((inner, outer, before));
+        }
+
+        let last = WaitKey::Epoll(pairs.last().unwrap().1.id);
+        let guard = PollWaitGuard::try_acquire(&[last]).unwrap();
+        guard.prepare_scan();
+        if deferred {
+            assert!(try_notify_wait_key(key));
+        } else {
+            FAIL_FRONTIER_RESERVE.set(true);
+            notify_wait_key(key);
+            assert!(
+                !FAIL_FRONTIER_RESERVE.get(),
+                "did not exercise failed reserve"
+            );
+        }
+        assert!(POLL_WAIT_QUEUES[guard.slot].try_consume_wakeup());
+        drop(guard);
+        for (inner, outer, (inner_seq, outer_seq)) in &pairs {
+            assert!(inner.begin_scan() > *inner_seq, "missed inner {}", inner.id);
+            assert!(outer.begin_scan() > *outer_seq, "missed outer {}", outer.id);
+        }
+        for (inner, outer, _) in pairs {
+            unsubscribe_epoll(WaitKey::Epoll(inner.id), outer.id, false);
+            unsubscribe_epoll(key, inner.id, false);
+            crate::epoll::close_epoll_instance(outer.id);
+            crate::epoll::close_epoll_instance(inner.id);
+        }
+    }
+
+    #[test]
+    fn try_notify_wakes_all_40_nested_epolls_without_retry() {
+        check_nested_frontier_overflow(true);
+    }
+
+    #[test]
+    fn notify_wakes_all_40_nested_epolls_on_frontier_reserve_failure() {
+        check_nested_frontier_overflow(false);
     }
 
     #[test]
@@ -1657,3 +1864,7 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/wait_key_nested_epoll.rs"]
+mod nested_epoll_regression_tests;
