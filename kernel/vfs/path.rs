@@ -211,6 +211,23 @@ pub(crate) enum BatchClaim {
     WaitReboot,
 }
 
+/// Result of an atomic lazy-detach (`MNT_DETACH`) ownership claim on [`FsLifecycle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DetachBatchClaim {
+    /// Other logical owners remain; `idle_owners` were atomically released.
+    NonFinal,
+    /// This `MNT_DETACH` batch owned the sole remaining logical owners (with no
+    /// active reboot sweep) and transitioned the lifecycle directly to
+    /// `FINALIZING(0)` so neither background `drain_pending_fs_shutdowns()` nor
+    /// a concurrent reboot sweep can claim and finalize this ancestor out of
+    /// topological order before its detached descendants finish (A-R23-MAJOR-1).
+    ClaimedFinalizer,
+    /// A reboot sweep is already in flight (`REBOOT_BIT` set) on this sole-owner
+    /// lifecycle; leave detached mounts' `FsOwnerGuard`s armed so dropping them
+    /// transitions cleanly into `PENDING(0) | REBOOT_BIT`.
+    DeferToDrop,
+}
+
 /// Result of attempting to claim a `PENDING` lifecycle for deferred finalization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PendingClaim {
@@ -542,6 +559,55 @@ impl FsLifecycle {
             {
                 Ok(_) => return false,
                 Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Atomically claim exclusive `FINALIZING(0)` ownership for a lazy-detach
+    /// (`MNT_DETACH`) batch when `idle_owners` accounts for all remaining
+    /// logical owners and no reboot sweep is currently active, or release
+    /// `idle_owners` in place when other owners survive (`NonFinal`).
+    ///
+    /// Prevents a concurrent `drain_pending_fs_shutdowns()` or reboot sweep
+    /// from claiming a detached parent filesystem before its detached children
+    /// have completed `shutdown_sync()` (A-R23-MAJOR-1 / B-R23-1).
+    pub(crate) fn try_claim_or_release_detach_batch(&self, idle_owners: u64) -> DetachBatchClaim {
+        debug_assert!(idle_owners > 0);
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let phase = cur & LIFECYCLE_PHASE_MASK;
+            let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
+            let published_bit = cur & LIFECYCLE_PUBLISHED_BIT;
+            let owners = cur & LIFECYCLE_OWNER_MASK;
+            if phase != LIFECYCLE_PHASE_ACTIVE || owners < idle_owners {
+                return DetachBatchClaim::DeferToDrop;
+            }
+            if owners > idle_owners {
+                let next = phase | reboot_bit | published_bit | (owners - idle_owners);
+                match self.state.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return DetachBatchClaim::NonFinal,
+                    Err(actual) => cur = actual,
+                }
+            } else {
+                // Sole remaining logical owners belong to this idle detach batch.
+                if reboot_bit != 0 {
+                    return DetachBatchClaim::DeferToDrop;
+                }
+                let next = LIFECYCLE_PHASE_FINALIZING | published_bit;
+                match self.state.compare_exchange_weak(
+                    cur,
+                    next,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return DetachBatchClaim::ClaimedFinalizer,
+                    Err(actual) => cur = actual,
+                }
             }
         }
     }

@@ -394,16 +394,16 @@ type SchedulerCleanupCallback = fn(ProcessId, u64);
 type IpcCleanupCallback = fn(ProcessId, ProcessId, cap::NamespaceId, u64); // (pid, tgid, ipc_ns_id, generation)
 
 /// Exit-time robust-futex callback. Normally invoked immediately after
-/// publishing `Zombie`; invoked earlier—strictly after `claim_exit_locked()`
-/// publishes `teardown_claimed` and while the dying task's address space is
-/// still retained—on both PID 1's pre-Zombie durability flush (before dirty
-/// `MAP_SHARED` harvest and `invoke_vfs_shutdown_sync()`) and any last-live
-/// task emitting process accounting before `Zombie` publication (so an exiting
-/// task cannot hold a robust or PI futex while blocked on a userspace FUSE
-/// accounting daemon). The callback receives the generation-bound identity plus
-/// the TID as observed in the task's owning PID namespace (captured before
-/// teardown detaches that namespace chain), so the userspace owner word can be
-/// matched without leaking or guessing a global PID.
+/// publishing `Zombie` (before asynchronous `kacctd` accounting enqueue);
+/// invoked earlier—strictly after `claim_exit_locked()` publishes
+/// `teardown_claimed` and while the dying task's address space is still
+/// retained—on PID 1's pre-Zombie durability flush (before dirty `MAP_SHARED`
+/// harvest and `invoke_vfs_shutdown_sync()`, so PID 1 never holds a robust or
+/// PI futex across blocking shutdown-sync I/O). The callback receives the
+/// generation-bound identity plus the TID as observed in the task's owning PID
+/// namespace (captured before teardown detaches that namespace chain), so the
+/// userspace owner word can be matched without leaking or guessing a global
+/// PID.
 pub type RobustFutexCleanupCallback = fn(ProcessId, ProcessId, u64, ProcessId); // (pid, tgid, generation, owner_tid)
 
 /// identity-bound token for a pre-staged scheduler admission.
@@ -11849,9 +11849,10 @@ pub struct Process {
     /// cleanup (`notify_robust_futex_cleanup` -> `walk_dying_robust_list` +
     /// `release_pi_states_of`) has COMPLETED for this task. Allows a
     /// `FUTEX_LOCK_PI` waiter spinning in `wait_for_pi_owner_exit()` (such as a
-    /// userspace FUSE accounting daemon) to observe `PiOwnerLiveness::Dead` and
-    /// retry immediately once futex ownership is released, without waiting for
-    /// `teardown_done` across blocking accounting or shutdown-sync I/O.
+    /// userspace FUSE daemon servicing PID 1's `invoke_vfs_shutdown_sync()`) to
+    /// observe `PiOwnerLiveness::Dead` and retry immediately once futex
+    /// ownership is released, without waiting for `teardown_done` across
+    /// blocking shutdown-sync I/O.
     pub futex_cleanup_done: core::sync::atomic::AtomicBool,
 
     /// Published (Release) when heavy teardown has COMPLETED. A
@@ -29092,13 +29093,12 @@ fn notify_ipc_process_cleanup(
 }
 
 /// Invoke the robust-futex walker and PI-owner release during exit teardown
-/// (immediately after publishing `Zombie` for normal non-accounting tasks, or
-/// after `claim_exit_locked()` and before blocking I/O on both PID 1's
-/// pre-Zombie durability flush and last-live pre-Zombie process accounting). No
-/// PCB lock is held here; the callback may snapshot user-memory metadata and
-/// temporarily switch to the target address space. A missing callback is a safe
-/// no-op during early boot, before the IPC subsystem has registered its
-/// implementation.
+/// (immediately after publishing `Zombie` for ordinary tasks, or after
+/// `claim_exit_locked()` and before blocking shutdown-sync I/O on PID 1's
+/// pre-Zombie durability flush). No PCB lock is held here; the callback may
+/// snapshot user-memory metadata and temporarily switch to the target address
+/// space. A missing callback is a safe no-op during early boot, before the IPC
+/// subsystem has registered its implementation.
 fn notify_robust_futex_cleanup(
     pid: ProcessId,
     tgid: ProcessId,
@@ -37068,10 +37068,9 @@ fn run_post_zombie_futex_cleanup_if_needed(
 }
 
 /// Clear `clear_child_tid` in `process`'s address space and wake one futex
-/// waiter on success. Used on the normal post-Zombie exit path as well as both
-/// pre-Zombie paths (PID 1's durability flush strictly before dirty `MAP_SHARED`
-/// harvest and `invoke_vfs_shutdown_sync()`, and last-live pre-Zombie process
-/// accounting strictly before `record_process_exit()`).
+/// waiter on success. Used on the normal post-Zombie exit path as well as
+/// PID 1's pre-Zombie durability flush (strictly before dirty `MAP_SHARED`
+/// harvest and `invoke_vfs_shutdown_sync()`).
 fn perform_exit_clear_child_tid(
     process: &ProcessArc,
     pid: ProcessId,

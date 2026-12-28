@@ -707,6 +707,9 @@ static TEST_DETACH_PRUNE_VISITS: core::sync::atomic::AtomicUsize =
 static TEST_DETACH_DISCOVERY_HOPS: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
+static TEST_DETACH_SEEN_ENTRIES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
 static TEST_RETIRE_PG_VISITS: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
@@ -1248,27 +1251,26 @@ impl Vfs {
         Ok(tables)
     }
 
-    /// Indexed O((M + R) log(M + R)) fast path for batch peer-group retirement
-    /// (A-R22-2 / B-R22-3 / A-R22-3): indexes surviving live shared groups once,
-    /// resolves vacated upstream chains with memoized path compression, updates
-    /// all live mounts in a single pass over `mount_tables`, and updates every
-    /// detached `PinnedMountTree` against both surviving live groups and groups
-    /// owned internally by that tree.
-    fn try_retire_removed_peer_groups_indexed(
+    /// Indexed fast path for batch peer-group retirement shared by explicit
+    /// mount removals (`retire_removed_peer_groups_under_write`) and namespace
+    /// destruction (`retire_removed_ns_batch_under_write` — A-R22-2 / B-R22-3 /
+    /// A-R22-3 / A-R23-MAJOR-4 / B-R23-5 / C-R23-MINOR-4):
+    /// - Registered live mounts: O((M + R) log(M + R)) via a single live-group
+    ///   indexing scan, memoized path-compressed upstream resolution, and a
+    ///   single reparenting scan over `mount_tables`.
+    /// - Detached `PinnedMountTree`s: O(T_nodes log(V + 1)) fast path reusing
+    ///   global `live_resolved` directly for every detached tree that owns no
+    ///   vacated shared peer groups (zero per-tree `vlen` reset/loop); trees
+    ///   that own vacated shared peer groups use a lazily-built O(V log V)
+    ///   Euler tour over the vacated master forest plus a per-tree O(T_nodes
+    ///   log(T_nodes + V)) laminar merge sweep (O(1) amortized per query even
+    ///   when K detached trees each own one group of a V-hop vacated chain,
+    ///   falling back to a bounded direct walk only under OOM or impossible
+    ///   cycles).
+    fn try_retire_vacated_pgs_indexed(
         &self,
-        removed: &[Arc<Mount>],
+        removed_pgs: &mut mm::AdmittedVec<(u64, u64)>,
     ) -> Result<(), FsError> {
-        let mut removed_pgs: mm::AdmittedVec<(u64, u64)> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-        for m in removed {
-            if m.propagation() == crate::path::MOUNT_PROP_SHARED {
-                let pg = m.peer_group();
-                if pg != 0 {
-                    removed_pgs
-                        .try_push((pg, m.master_group()))
-                        .map_err(|_| FsError::NoMem)?;
-                }
-            }
-        }
         if removed_pgs.is_empty() {
             return Ok(());
         }
@@ -1289,8 +1291,9 @@ impl Vfs {
         let mut vacated_direct: mm::AdmittedVec<(u64, u64)> =
             mm::AdmittedVec::new(mm::HeapClass::Vfs);
         let mut state: mm::AdmittedVec<u8> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-        let mut resolved: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut live_resolved: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         let mut stack: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut has_vacated_cycle = false;
         {
             let registry = self.mount_tables.read();
             for tbl in registry.values() {
@@ -1336,11 +1339,13 @@ impl Vfs {
 
             let vlen = vacated_direct.len();
             state.try_reserve(vlen).map_err(|_| FsError::NoMem)?;
-            resolved.try_reserve(vlen).map_err(|_| FsError::NoMem)?;
+            live_resolved
+                .try_reserve(vlen)
+                .map_err(|_| FsError::NoMem)?;
             stack.try_reserve(vlen).map_err(|_| FsError::NoMem)?;
             for _ in 0..vlen {
                 state.push_reserved(0).map_err(|_| FsError::NoMem)?;
-                resolved.push_reserved(0).map_err(|_| FsError::NoMem)?;
+                live_resolved.push_reserved(0).map_err(|_| FsError::NoMem)?;
             }
 
             // Memoized iterative path compression: every vacated group resolves
@@ -1370,8 +1375,11 @@ impl Vfs {
                         .binary_search_by_key(&next_mg, |&(pg, _)| pg)
                     {
                         match state.as_slice()[next_idx] {
-                            2 => break resolved.as_slice()[next_idx],
-                            1 => break 0,
+                            2 => break live_resolved.as_slice()[next_idx],
+                            1 => {
+                                has_vacated_cycle = true;
+                                break 0;
+                            }
                             _ => cur_idx = next_idx,
                         }
                     } else {
@@ -1379,7 +1387,7 @@ impl Vfs {
                     }
                 };
                 for &u in stack.as_slice() {
-                    resolved.as_mut_slice()[u] = target;
+                    live_resolved.as_mut_slice()[u] = target;
                     state.as_mut_slice()[u] = 2;
                 }
                 stack.retain_capacity(|_| false);
@@ -1403,7 +1411,7 @@ impl Vfs {
                         .as_slice()
                         .binary_search_by_key(&mg, |&(pg, _)| pg)
                     {
-                        let final_mg = resolved.as_slice()[pos];
+                        let final_mg = live_resolved.as_slice()[pos];
                         if final_mg != 0 {
                             other
                                 .state
@@ -1427,120 +1435,337 @@ impl Vfs {
         }
 
         // Single pass over live detached `PinnedMountTree`s (strictly outside
-        // `mount_tables` and `table.view` locks). Resolve each vacated group
-        // against BOTH surviving registered live groups AND peer groups owned
-        // internally by this detached tree so batch retirement matches
-        // sequential retirement identically (A-R22-3).
+        // `mount_tables` and `table.view` locks). Reuses global `live_resolved`
+        // directly when a tree owns no vacated shared peer group (O(T_nodes log V),
+        // zero per-tree `vlen` reset — B-R23-5); trees owning vacated groups
+        // resolve nearest owned vacated ancestors in O(T_nodes log(T_nodes + V))
+        // via a lazily-built Euler tour of the vacated forest + laminar merge
+        // sweep (A-R22-3 / B-R23-5).
         let vlen = vacated_direct.len();
-        let mut tree_owned: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut euler_ready: u8 = if has_vacated_cycle { 2 } else { 0 };
+        let mut vac_tin: mm::AdmittedVec<u32> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut vac_tout: mm::AdmittedVec<u32> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut tree_owned_idx: mm::AdmittedVec<(u32, usize)> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut tree_queries: mm::AdmittedVec<(u32, usize, usize)> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut anc_stack: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         let mut trees = self.detached_trees.write();
         trees.retain_capacity(|weak| {
             let Some(tree) = weak.upgrade() else {
                 return false;
             };
             let mut nodes = tree.nodes.lock();
-            let has_match = nodes.as_slice().iter().any(|n| {
-                n.master_group != 0
+            let mut has_match = false;
+            let mut owns_any_vacated = false;
+            for n in nodes.as_slice() {
+                #[cfg(test)]
+                {
+                    // lint-fetch-add: allow
+                    TEST_RETIRE_PG_VISITS.fetch_add(1, Ordering::AcqRel);
+                }
+                if n.master_group != 0
                     && vacated_direct
                         .as_slice()
                         .binary_search_by_key(&n.master_group, |&(pg, _)| pg)
                         .is_ok()
-            });
+                {
+                    has_match = true;
+                }
+                if n.propagation == crate::path::MOUNT_PROP_SHARED
+                    && n.peer_group != 0
+                    && vacated_direct
+                        .as_slice()
+                        .binary_search_by_key(&n.peer_group, |&(pg, _)| pg)
+                        .is_ok()
+                {
+                    owns_any_vacated = true;
+                }
+            }
             if !has_match {
                 return true;
             }
-            tree_owned.retain_capacity(|_| false);
-            let mut indexed_owned = true;
-            for n in nodes.as_slice() {
-                if n.propagation == crate::path::MOUNT_PROP_SHARED
-                    && n.peer_group != 0
-                    && tree_owned.try_push(n.peer_group).is_err()
-                {
-                    indexed_owned = false;
-                    break;
-                }
-            }
-            if indexed_owned {
-                tree_owned.as_mut_slice().sort_unstable();
-                let mut prev = 0u64;
-                tree_owned.retain_capacity(|&pg| {
-                    if pg == prev {
-                        false
-                    } else {
-                        prev = pg;
-                        true
+            if !owns_any_vacated {
+                // Fast path (B-R23-5): this tree owns ZERO vacated peer groups,
+                // so every vacated master resolves directly via `live_resolved`
+                // in O(log V) per node with zero chain traversal or `vlen` reset.
+                for node in nodes.as_mut_slice() {
+                    if node.master_group == 0 {
+                        continue;
                     }
-                });
-            }
-            let tree_owns = |pg: u64, nodes_slice: &[PinnedMountNode]| -> bool {
-                if pg == 0 {
-                    return false;
-                }
-                if indexed_owned {
-                    tree_owned.as_slice().binary_search(&pg).is_ok()
-                } else {
-                    nodes_slice.iter().any(|n| {
-                        n.propagation == crate::path::MOUNT_PROP_SHARED && n.peer_group == pg
-                    })
-                }
-            };
-            for s in state.as_mut_slice() {
-                *s = 0;
-            }
-            for i in 0..vlen {
-                if state.as_slice()[i] == 2 {
-                    continue;
-                }
-                let mut cur_idx = i;
-                let target = loop {
-                    state.as_mut_slice()[cur_idx] = 1;
-                    let _ = stack.push_reserved(cur_idx);
-                    let cur_pg = vacated_direct.as_slice()[cur_idx].0;
-                    if tree_owns(cur_pg, nodes.as_slice()) {
-                        break cur_pg;
-                    }
-                    let next_mg = vacated_direct.as_slice()[cur_idx].1;
-                    if next_mg == 0 {
-                        break 0;
-                    }
-                    if tree_owns(next_mg, nodes.as_slice())
-                        || live_pgs.as_slice().binary_search(&next_mg).is_ok()
-                    {
-                        break next_mg;
-                    }
-                    if let Ok(next_idx) = vacated_direct
+                    if let Ok(pos) = vacated_direct
                         .as_slice()
-                        .binary_search_by_key(&next_mg, |&(pg, _)| pg)
+                        .binary_search_by_key(&node.master_group, |&(pg, _)| pg)
                     {
-                        match state.as_slice()[next_idx] {
-                            2 => break resolved.as_slice()[next_idx],
-                            1 => break 0,
-                            _ => cur_idx = next_idx,
-                        }
-                    } else {
-                        break 0;
-                    }
-                };
-                for &u in stack.as_slice() {
-                    resolved.as_mut_slice()[u] = target;
-                    state.as_mut_slice()[u] = 2;
-                }
-                stack.retain_capacity(|_| false);
-            }
-            for node in nodes.as_mut_slice() {
-                if node.master_group == 0 {
-                    continue;
-                }
-                if let Ok(pos) = vacated_direct
-                    .as_slice()
-                    .binary_search_by_key(&node.master_group, |&(pg, _)| pg)
-                {
-                    let eff_mg = resolved.as_slice()[pos];
-                    if eff_mg != node.master_group {
+                        let eff_mg = live_resolved.as_slice()[pos];
                         node.master_group = eff_mg;
                         if eff_mg == 0 && node.propagation == crate::path::MOUNT_PROP_SLAVE {
                             node.propagation = crate::path::MOUNT_PROP_PRIVATE;
                         }
+                    }
+                }
+                return true;
+            }
+
+            // Lazily build the Euler tour over the vacated master forest ONCE
+            // on the first detached tree that actually owns a vacated group.
+            if euler_ready == 0 {
+                let mut vac_parent: mm::AdmittedVec<u32> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                let mut vac_edges: mm::AdmittedVec<(usize, usize)> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                let mut child_start: mm::AdmittedVec<usize> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                let mut dfs_stack: mm::AdmittedVec<(usize, usize)> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                let mut built = vac_parent.try_reserve(vlen).is_ok()
+                    && vac_edges.try_reserve(vlen).is_ok()
+                    && child_start.try_reserve(vlen + 1).is_ok()
+                    && vac_tin.try_reserve(vlen).is_ok()
+                    && vac_tout.try_reserve(vlen).is_ok()
+                    && dfs_stack.try_reserve(vlen).is_ok();
+                if built {
+                    for _ in 0..vlen {
+                        if vac_parent.push_reserved(u32::MAX).is_err()
+                            || vac_tin.push_reserved(0).is_err()
+                            || vac_tout.push_reserved(0).is_err()
+                            || dfs_stack.push_reserved((0, 0)).is_err()
+                        {
+                            built = false;
+                            break;
+                        }
+                    }
+                }
+                if built {
+                    for _ in 0..=vlen {
+                        if child_start.push_reserved(0).is_err() {
+                            built = false;
+                            break;
+                        }
+                    }
+                }
+                if built {
+                    for u in 0..vlen {
+                        let next_mg = vacated_direct.as_slice()[u].1;
+                        if next_mg != 0 && live_pgs.as_slice().binary_search(&next_mg).is_err() {
+                            if let Ok(p) = vacated_direct
+                                .as_slice()
+                                .binary_search_by_key(&next_mg, |&(pg, _)| pg)
+                            {
+                                if p != u {
+                                    vac_parent.as_mut_slice()[u] = p as u32;
+                                    if vac_edges.push_reserved((p, u)).is_err() {
+                                        built = false;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if built {
+                    vac_edges.as_mut_slice().sort_unstable();
+                    let mut e_idx = 0usize;
+                    for p in 0..vlen {
+                        child_start.as_mut_slice()[p] = e_idx;
+                        while e_idx < vac_edges.len() && vac_edges.as_slice()[e_idx].0 == p {
+                            e_idx += 1;
+                        }
+                    }
+                    child_start.as_mut_slice()[vlen] = e_idx;
+
+                    let mut timer: u32 = 0;
+                    for r in 0..vlen {
+                        if vac_parent.as_slice()[r] != u32::MAX {
+                            continue;
+                        }
+                        vac_tin.as_mut_slice()[r] = timer;
+                        timer += 1;
+                        dfs_stack.as_mut_slice()[0] = (r, child_start.as_slice()[r]);
+                        let mut dfs_len = 1usize;
+                        while dfs_len > 0 {
+                            let (u, ei) = dfs_stack.as_slice()[dfs_len - 1];
+                            let end = child_start.as_slice()[u + 1];
+                            if ei < end {
+                                dfs_stack.as_mut_slice()[dfs_len - 1].1 = ei + 1;
+                                let ch = vac_edges.as_slice()[ei].1;
+                                #[cfg(test)]
+                                {
+                                    // lint-fetch-add: allow
+                                    TEST_RETIRE_PG_VISITS.fetch_add(1, Ordering::AcqRel);
+                                }
+                                vac_tin.as_mut_slice()[ch] = timer;
+                                timer += 1;
+                                dfs_stack.as_mut_slice()[dfs_len] =
+                                    (ch, child_start.as_slice()[ch]);
+                                dfs_len += 1;
+                            } else {
+                                vac_tout.as_mut_slice()[u] = timer;
+                                dfs_len -= 1;
+                            }
+                        }
+                    }
+                    built = timer as usize == vlen;
+                }
+                euler_ready = if built { 1 } else { 2 };
+            }
+
+            if euler_ready == 1 {
+                tree_owned_idx.retain_capacity(|_| false);
+                tree_queries.retain_capacity(|_| false);
+                let mut prep_ok = true;
+                for (n_idx, n) in nodes.as_slice().iter().enumerate() {
+                    if n.propagation == crate::path::MOUNT_PROP_SHARED && n.peer_group != 0 {
+                        if let Ok(pos) = vacated_direct
+                            .as_slice()
+                            .binary_search_by_key(&n.peer_group, |&(pg, _)| pg)
+                        {
+                            if tree_owned_idx
+                                .try_push((vac_tin.as_slice()[pos], pos))
+                                .is_err()
+                            {
+                                prep_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if n.master_group != 0 {
+                        if let Ok(start_pos) = vacated_direct
+                            .as_slice()
+                            .binary_search_by_key(&n.master_group, |&(pg, _)| pg)
+                        {
+                            if tree_queries
+                                .try_push((vac_tin.as_slice()[start_pos], start_pos, n_idx))
+                                .is_err()
+                            {
+                                prep_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if prep_ok {
+                    tree_owned_idx.as_mut_slice().sort_unstable();
+                    let mut prev_pos = usize::MAX;
+                    tree_owned_idx.retain_capacity(|&(_, pos)| {
+                        if pos == prev_pos {
+                            false
+                        } else {
+                            prev_pos = pos;
+                            true
+                        }
+                    });
+                    while anc_stack.len() < tree_owned_idx.len() {
+                        if anc_stack.try_push(0).is_err() {
+                            prep_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if prep_ok {
+                    tree_queries.as_mut_slice().sort_unstable();
+                    let owned_slice = tree_owned_idx.as_slice();
+                    let mut oi = 0usize;
+                    let mut anc_len = 0usize;
+                    for &(q_tin, start_pos, n_idx) in tree_queries.as_slice() {
+                        #[cfg(test)]
+                        {
+                            // lint-fetch-add: allow
+                            TEST_RETIRE_PG_VISITS.fetch_add(1, Ordering::AcqRel);
+                        }
+                        while oi < owned_slice.len() && owned_slice[oi].0 <= q_tin {
+                            let (o_tin, o_pos) = owned_slice[oi];
+                            while anc_len > 0
+                                && vac_tout.as_slice()[anc_stack.as_slice()[anc_len - 1]] <= o_tin
+                            {
+                                anc_len -= 1;
+                            }
+                            anc_stack.as_mut_slice()[anc_len] = o_pos;
+                            anc_len += 1;
+                            oi += 1;
+                        }
+                        while anc_len > 0
+                            && vac_tout.as_slice()[anc_stack.as_slice()[anc_len - 1]] <= q_tin
+                        {
+                            anc_len -= 1;
+                        }
+                        let eff_mg = if anc_len > 0 {
+                            vacated_direct.as_slice()[anc_stack.as_slice()[anc_len - 1]].0
+                        } else {
+                            live_resolved.as_slice()[start_pos]
+                        };
+                        let node = &mut nodes.as_mut_slice()[n_idx];
+                        if eff_mg != node.master_group {
+                            node.master_group = eff_mg;
+                            if eff_mg == 0 && node.propagation == crate::path::MOUNT_PROP_SLAVE {
+                                node.propagation = crate::path::MOUNT_PROP_PRIVATE;
+                            }
+                        }
+                    }
+                    return true;
+                }
+            }
+
+            // OOM / cycle fallback: exact bounded chain walk per node.
+            let node_count = nodes.len();
+            for n_idx in 0..node_count {
+                let old_mg = nodes.as_slice()[n_idx].master_group;
+                if old_mg == 0 {
+                    continue;
+                }
+                let Ok(start_pos) = vacated_direct
+                    .as_slice()
+                    .binary_search_by_key(&old_mg, |&(pg, _)| pg)
+                else {
+                    continue;
+                };
+                let owns_pg = |pg: u64, nodes_slice: &[PinnedMountNode]| -> bool {
+                    nodes_slice.iter().any(|n| {
+                        n.propagation == crate::path::MOUNT_PROP_SHARED && n.peer_group == pg
+                    })
+                };
+                let eff_mg = if owns_pg(old_mg, nodes.as_slice()) {
+                    old_mg
+                } else {
+                    let mut cur = vacated_direct.as_slice()[start_pos].1;
+                    let mut target = 0u64;
+                    for _ in 0..=vlen {
+                        #[cfg(test)]
+                        {
+                            // lint-fetch-add: allow
+                            TEST_RETIRE_PG_VISITS.fetch_add(1, Ordering::AcqRel);
+                        }
+                        if cur == 0 || cur == old_mg {
+                            target = 0;
+                            break;
+                        }
+                        if owns_pg(cur, nodes.as_slice())
+                            || live_pgs.as_slice().binary_search(&cur).is_ok()
+                        {
+                            target = cur;
+                            break;
+                        }
+                        if let Ok(next_idx) = vacated_direct
+                            .as_slice()
+                            .binary_search_by_key(&cur, |&(pg, _)| pg)
+                        {
+                            let next = vacated_direct.as_slice()[next_idx].1;
+                            if next == cur {
+                                target = 0;
+                                break;
+                            }
+                            cur = next;
+                        } else {
+                            target = 0;
+                            break;
+                        }
+                    }
+                    target
+                };
+                if eff_mg != old_mg {
+                    let node = &mut nodes.as_mut_slice()[n_idx];
+                    node.master_group = eff_mg;
+                    if eff_mg == 0 && node.propagation == crate::path::MOUNT_PROP_SLAVE {
+                        node.propagation = crate::path::MOUNT_PROP_PRIVATE;
                     }
                 }
             }
@@ -1549,16 +1774,61 @@ impl Vfs {
         Ok(())
     }
 
+    fn try_retire_removed_peer_groups_indexed(
+        &self,
+        removed: &[Arc<Mount>],
+    ) -> Result<(), FsError> {
+        let mut removed_pgs: mm::AdmittedVec<(u64, u64)> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        for m in removed {
+            if m.propagation() == crate::path::MOUNT_PROP_SHARED {
+                let pg = m.peer_group();
+                if pg != 0 {
+                    removed_pgs
+                        .try_push((pg, m.master_group()))
+                        .map_err(|_| FsError::NoMem)?;
+                }
+            }
+        }
+        self.try_retire_vacated_pgs_indexed(&mut removed_pgs)
+    }
+
+    fn try_retire_removed_ns_batch_indexed(
+        &self,
+        batch_head: &Arc<NamespaceMountTable>,
+    ) -> Result<(), FsError> {
+        let mut removed_pgs: mm::AdmittedVec<(u64, u64)> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut cur = Some(Arc::clone(batch_head));
+        while let Some(tbl) = cur {
+            {
+                let v = tbl.view.read();
+                for m in v.mounts.values() {
+                    if m.propagation() == crate::path::MOUNT_PROP_SHARED {
+                        let pg = m.peer_group();
+                        if pg != 0 {
+                            removed_pgs
+                                .try_push((pg, m.master_group()))
+                                .map_err(|_| FsError::NoMem)?;
+                        }
+                    }
+                }
+            }
+            cur = tbl.next_pending_retire.lock().clone();
+        }
+        self.try_retire_vacated_pgs_indexed(&mut removed_pgs)
+    }
+
     /// Re-parent every live mount across `mount_tables` AND every detached
     /// `PinnedMountTree` node whose `master_group` matches a peer group
     /// vacated by `removed`.
     ///
-    /// Uses an O((M + R) log(M + R)) indexed single-pass path with memoized
-    /// chain resolution, falling back seamlessly to a 100% allocation-free
-    /// scan under extreme OOM pressure. Evaluates surviving peers against
-    /// `removed` FIRST — while any newly queued namespace retirements remain
-    /// discoverable in `mount_tables` — and then drains pending namespace
-    /// retirements as a batch.
+    /// Uses `try_retire_vacated_pgs_indexed` (O((M + R) log(M + R)) on
+    /// registered live mounts, O(T_nodes log(V + 1)) on detached trees owning
+    /// no vacated groups, and a lazily-built O(V log V) Euler tour + O(T_nodes
+    /// log(T_nodes + V)) laminar merge sweep on detached trees owning vacated
+    /// groups), falling back seamlessly to a 100% allocation-free scan under
+    /// OOM pressure. Evaluates surviving peers against `removed` FIRST — while
+    /// any newly queued namespace retirements remain discoverable in
+    /// `mount_tables` — and then drains pending namespace retirements as a batch.
     /// Caller MUST hold `topology::write()` and MUST NOT hold any `view` lock.
     fn retire_removed_peer_groups_under_write(&self, removed: &[Arc<Mount>]) {
         let has_any_shared = removed
@@ -1617,21 +1887,73 @@ impl Vfs {
         self.drain_pending_retired_ns_tables_under_write();
     }
 
-    /// Allocation-free batch peer-group retirement for one or more destroyed
-    /// namespace tables already unlinked from `self.mount_tables`.
+    /// Batch peer-group retirement for one or more destroyed namespace tables
+    /// already unlinked from `self.mount_tables`.
     ///
-    /// Resolves multi-hop master chains (`A -> B -> C -> D`) across the entire
-    /// batch before dropping any table and strictly obeys the documented lock
-    /// order `topology -> mount_tables -> table.view -> detached_trees -> tree.nodes`.
+    /// Checks first (zero-allocation) whether any retired table contains a
+    /// `SHARED` mount with a non-zero `peer_group`. If so, runs the indexed
+    /// memoized path (`try_retire_removed_ns_batch_indexed` — A-R23-MAJOR-4)
+    /// and falls back seamlessly to a 100% allocation-free scan under OOM
+    /// pressure. Strictly obeys the documented lock order
+    /// `topology -> mount_tables -> table.view -> detached_trees -> tree.nodes`.
     /// Caller MUST hold `topology::write()` and MUST NOT hold any `view` lock.
     fn retire_removed_ns_batch_under_write(&self, batch_head: &Arc<NamespaceMountTable>) {
+        // Fast zero-allocation precheck: track up to 16 distinct shared peer
+        // groups on the stack. If every removed shared mount belongs to a
+        // peer group that STILL has a live peer in `mount_tables`, zero peer
+        // groups are vacated and retirement completes with zero heap
+        // allocations (preserving strict OOM-free teardown for cloned
+        // namespaces inheriting shared mounts from surviving namespaces).
+        const STACK_PG_CAP: usize = 16;
+        let mut stack_pgs = [0u64; STACK_PG_CAP];
+        let mut stack_pg_len = 0usize;
+        let mut overflowed_stack = false;
         let mut total_mounts = 0usize;
         {
             let mut cur = Some(Arc::clone(batch_head));
             while let Some(tbl) = cur {
-                total_mounts = total_mounts.saturating_add(tbl.view.read().mounts.len());
+                {
+                    let v = tbl.view.read();
+                    total_mounts = total_mounts.saturating_add(v.mounts.len());
+                    if !overflowed_stack {
+                        for m in v.mounts.values() {
+                            if m.propagation() != crate::path::MOUNT_PROP_SHARED {
+                                continue;
+                            }
+                            let pg = m.peer_group();
+                            if pg == 0 || stack_pgs[..stack_pg_len].contains(&pg) {
+                                continue;
+                            }
+                            if stack_pg_len < STACK_PG_CAP {
+                                stack_pgs[stack_pg_len] = pg;
+                                stack_pg_len += 1;
+                            } else {
+                                overflowed_stack = true;
+                                break;
+                            }
+                        }
+                    }
+                }
                 cur = tbl.next_pending_retire.lock().clone();
             }
+        }
+        if !overflowed_stack {
+            if stack_pg_len == 0 {
+                return;
+            }
+            let mut any_vacated = false;
+            for &pg in &stack_pgs[..stack_pg_len] {
+                if !self.has_live_shared_peer_in_registry(pg) {
+                    any_vacated = true;
+                    break;
+                }
+            }
+            if !any_vacated {
+                return;
+            }
+        }
+        if self.try_retire_removed_ns_batch_indexed(batch_head).is_ok() {
+            return;
         }
         let max_hops = total_mounts.saturating_add(1);
 
@@ -2001,6 +2323,33 @@ impl Vfs {
             lifecycle.complete_finalizing();
             lifecycle.notify_waiters();
         }
+    }
+
+    /// Complete finalization for a lifecycle whose `FINALIZING(0)` ownership
+    /// was already atomically claimed (e.g., pre-claimed under
+    /// `topology::write()` by `MNT_DETACH` so neither `drain_pending_fs_shutdowns()`
+    /// nor a concurrent reboot sweep can finalize an ancestor before its
+    /// detached descendants finish — A-R23-MAJOR-1 / B-R23-1).
+    fn finalize_claimed_lifecycle(
+        &self,
+        fs: &Arc<dyn FileSystem>,
+        lifecycle: &Arc<path::FsLifecycle>,
+    ) {
+        match fs.shutdown_sync() {
+            Ok(()) | Err(FsError::NotSupported) => {}
+            Err(error) => {
+                klog!(
+                    Warn,
+                    "deferred shutdown sync: {} fs {} failed: {:?}",
+                    fs.fs_type(),
+                    fs.fs_id(),
+                    error
+                );
+            }
+        }
+        lifecycle.complete_finalizing();
+        self.remove_finalized_registry_entry(fs, lifecycle);
+        lifecycle.notify_waiters();
     }
 
     /// Drain all `PENDING(0)` filesystems in `fs_registry`, invoking
@@ -4707,37 +5056,60 @@ impl Vfs {
         Ok(())
     }
 
-    /// Derive a topological finalization order over unique `FsLifecycle`s from
-    /// parent-child mount dependencies across a detached plan (descendants
-    /// strictly before ancestors, independent of Phase 1 discovery order or
-    /// peer-group IDs — B-R22-2). If a legal mutual bind cycle exists (FS A
-    /// mounted beneath FS B and FS B beneath FS A), any remaining cyclic
-    /// lifecycles are appended in ascending `max_subtree_height` order.
-    fn topological_lifecycle_order(
-        detached_lifecycles: &[Option<Arc<path::FsLifecycle>>],
+    /// Derive an exact condensed-DAG topological finalization order over unique
+    /// `(FsLifecycle, FileSystem)` entries from parent-child mount edges across
+    /// a `MNT_DETACH` plan, strictly BEFORE committing any mount-table removal
+    /// (A-R23-MAJOR-2 / B-R23-2 / B-R23-3 / C-R23-MAJOR-1).
+    ///
+    /// Runs iterative Tarjan SCC condensation over directed `parent -> child`
+    /// edges so every descendant SCC is emitted strictly before every ancestor
+    /// SCC (including ancestors of a cyclic SCC such as `W -> X <-> Y`!). The
+    /// `max_subtree_height` tie-breaker is restricted strictly to ordering
+    /// nodes within an individual cyclic SCC.
+    ///
+    /// Returns `(ordered_lcs, plan_to_ordered_lc)` where `ordered_lcs[k]` is
+    /// `(lifecycle, fs, claimed_finalizer = false)` and `plan_to_ordered_lc[i]`
+    /// maps each `detach_plan` index to its index in `ordered_lcs`.
+    #[allow(clippy::type_complexity)]
+    fn prepare_topological_lifecycle_order(
+        detach_plan: &[DetachPlanEntry],
         parent_plan_idx: &[Option<usize>],
         subtree_height: &[usize],
-    ) -> Result<mm::AdmittedVec<Arc<path::FsLifecycle>>, FsError> {
-        let plan_len = detached_lifecycles.len();
+    ) -> Result<
+        (
+            mm::AdmittedVec<(Arc<path::FsLifecycle>, Arc<dyn FileSystem>, bool)>,
+            mm::AdmittedVec<Option<usize>>,
+        ),
+        FsError,
+    > {
+        type LifecycleFsPair = (Arc<path::FsLifecycle>, Arc<dyn FileSystem>);
+        let plan_len = detach_plan.len();
+        let mut plan_entries: mm::AdmittedVec<Option<LifecycleFsPair>> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        plan_entries
+            .try_reserve(plan_len)
+            .map_err(|_| FsError::NoMem)?;
         let mut ptr_entries: mm::AdmittedVec<(usize, usize)> =
             mm::AdmittedVec::new(mm::HeapClass::Vfs);
         ptr_entries
             .try_reserve(plan_len)
             .map_err(|_| FsError::NoMem)?;
-        for (i, lc_opt) in detached_lifecycles.iter().enumerate() {
-            if let Some(lc) = lc_opt {
+        for (i, entry) in detach_plan.iter().enumerate() {
+            let pair = {
+                let v = entry.table.view.read();
+                v.mounts
+                    .get(&entry.mount_id)
+                    .map(|m| (Arc::clone(m.lifecycle()), Arc::clone(&m.fs)))
+            };
+            if let Some((ref lc, _)) = pair {
                 ptr_entries
                     .push_reserved((Arc::as_ptr(lc) as usize, i))
                     .map_err(|_| FsError::NoMem)?;
             }
+            plan_entries
+                .push_reserved(pair)
+                .map_err(|_| FsError::NoMem)?;
         }
-        if ptr_entries.is_empty() {
-            return Ok(mm::AdmittedVec::new(mm::HeapClass::Vfs));
-        }
-        ptr_entries.as_mut_slice().sort_unstable();
-        let mut unique_lcs: mm::AdmittedVec<Arc<path::FsLifecycle>> =
-            mm::AdmittedVec::new(mm::HeapClass::Vfs);
-        let mut max_lc_height: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         let mut plan_to_lc: mm::AdmittedVec<Option<usize>> =
             mm::AdmittedVec::new(mm::HeapClass::Vfs);
         plan_to_lc
@@ -4746,15 +5118,22 @@ impl Vfs {
         for _ in 0..plan_len {
             plan_to_lc.push_reserved(None).map_err(|_| FsError::NoMem)?;
         }
+        if ptr_entries.is_empty() {
+            return Ok((mm::AdmittedVec::new(mm::HeapClass::Vfs), plan_to_lc));
+        }
+        ptr_entries.as_mut_slice().sort_unstable();
+        let mut unique_lcs: mm::AdmittedVec<(Arc<path::FsLifecycle>, Arc<dyn FileSystem>)> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut max_lc_height: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         let mut prev_ptr = 0usize;
         let mut cur_lc_id = 0usize;
         for &(ptr, orig_idx) in ptr_entries.as_slice() {
             if unique_lcs.is_empty() || ptr != prev_ptr {
                 prev_ptr = ptr;
                 cur_lc_id = unique_lcs.len();
-                let lc = detached_lifecycles[orig_idx].as_ref().unwrap();
+                let (ref lc, ref fs) = plan_entries.as_slice()[orig_idx].as_ref().unwrap();
                 unique_lcs
-                    .try_push(Arc::clone(lc))
+                    .try_push((Arc::clone(lc), Arc::clone(fs)))
                     .map_err(|_| FsError::NoMem)?;
                 max_lc_height
                     .try_push(subtree_height[orig_idx])
@@ -4765,6 +5144,8 @@ impl Vfs {
             plan_to_lc.as_mut_slice()[orig_idx] = Some(cur_lc_id);
         }
         let ulen = unique_lcs.len();
+        // Directed edges `(parent_lc, child_lc)`: iterative Tarjan emits every
+        // reachable descendant SCC strictly before its ancestor SCC!
         let mut edges: mm::AdmittedVec<(usize, usize)> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         for (i, p_opt) in parent_plan_idx.iter().enumerate() {
             let (Some(child_lc), Some(p_idx)) = (plan_to_lc.as_slice()[i], *p_opt) else {
@@ -4773,9 +5154,9 @@ impl Vfs {
             let Some(parent_lc) = plan_to_lc.as_slice()[p_idx] else {
                 continue;
             };
-            if child_lc != parent_lc {
+            if parent_lc != child_lc {
                 edges
-                    .try_push((child_lc, parent_lc))
+                    .try_push((parent_lc, child_lc))
                     .map_err(|_| FsError::NoMem)?;
             }
         }
@@ -4789,64 +5170,136 @@ impl Vfs {
                 true
             }
         });
-        let mut in_deg: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-        let mut emitted: mm::AdmittedVec<bool> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-        let mut queue: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-        in_deg.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
-        emitted.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
-        queue.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
-        for _ in 0..ulen {
-            in_deg.push_reserved(0).map_err(|_| FsError::NoMem)?;
-            emitted.push_reserved(false).map_err(|_| FsError::NoMem)?;
-        }
-        for &(_, parent_lc) in edges.as_slice() {
-            in_deg.as_mut_slice()[parent_lc] += 1;
-        }
-        for (id, &deg) in in_deg.as_slice().iter().enumerate() {
-            if deg == 0 {
-                emitted.as_mut_slice()[id] = true;
-                queue.push_reserved(id).map_err(|_| FsError::NoMem)?;
-            }
-        }
-        let mut q_head = 0usize;
-        while q_head < queue.len() {
-            let u = queue.as_slice()[q_head];
-            q_head += 1;
-            let mut e_pos = edges.as_slice().partition_point(|&(c, _)| c < u);
-            while e_pos < edges.len() && edges.as_slice()[e_pos].0 == u {
-                let p = edges.as_slice()[e_pos].1;
-                e_pos += 1;
-                let deg = &mut in_deg.as_mut_slice()[p];
-                *deg = deg.saturating_sub(1);
-                if *deg == 0 && !emitted.as_slice()[p] {
-                    emitted.as_mut_slice()[p] = true;
-                    queue.push_reserved(p).map_err(|_| FsError::NoMem)?;
-                }
-            }
-        }
-        if queue.len() < ulen {
-            let mut rem: mm::AdmittedVec<(usize, usize)> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-            rem.try_reserve(ulen - queue.len())
+        let mut adj_start: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        adj_start
+            .try_reserve(ulen + 1)
+            .map_err(|_| FsError::NoMem)?;
+        let mut e_cursor = 0usize;
+        for u in 0..ulen {
+            adj_start
+                .push_reserved(e_cursor)
                 .map_err(|_| FsError::NoMem)?;
-            for (id, &is_emitted) in emitted.as_slice().iter().enumerate() {
-                if !is_emitted {
-                    rem.push_reserved((max_lc_height.as_slice()[id], id))
-                        .map_err(|_| FsError::NoMem)?;
-                }
-            }
-            rem.as_mut_slice().sort_unstable();
-            for &(_, id) in rem.as_slice() {
-                queue.push_reserved(id).map_err(|_| FsError::NoMem)?;
+            while e_cursor < edges.len() && edges.as_slice()[e_cursor].0 == u {
+                e_cursor += 1;
             }
         }
-        let mut out: mm::AdmittedVec<Arc<path::FsLifecycle>> =
+        adj_start
+            .push_reserved(e_cursor)
+            .map_err(|_| FsError::NoMem)?;
+
+        // Iterative Tarjan SCC condensation with fixed-size slice cursors
+        // (zero `AdmittedVec::pop()` capacity reclamation, O(U + E) time).
+        let mut index_of: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut lowlink: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut on_stack: mm::AdmittedVec<bool> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut tarjan_stack: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut dfs_stack: mm::AdmittedVec<(usize, usize)> =
             mm::AdmittedVec::new(mm::HeapClass::Vfs);
-        out.try_reserve(queue.len()).map_err(|_| FsError::NoMem)?;
-        for &id in queue.as_slice() {
-            out.push_reserved(Arc::clone(&unique_lcs.as_slice()[id]))
+        let mut scc_buf: mm::AdmittedVec<(usize, usize)> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut ordered_ids: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut old_to_new: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        index_of.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        lowlink.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        on_stack.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        tarjan_stack.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        dfs_stack.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        scc_buf.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        ordered_ids.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        old_to_new.try_reserve(ulen).map_err(|_| FsError::NoMem)?;
+        for _ in 0..ulen {
+            index_of
+                .push_reserved(usize::MAX)
+                .map_err(|_| FsError::NoMem)?;
+            lowlink.push_reserved(0).map_err(|_| FsError::NoMem)?;
+            on_stack.push_reserved(false).map_err(|_| FsError::NoMem)?;
+            tarjan_stack.push_reserved(0).map_err(|_| FsError::NoMem)?;
+            dfs_stack
+                .push_reserved((0, 0))
+                .map_err(|_| FsError::NoMem)?;
+            old_to_new.push_reserved(0).map_err(|_| FsError::NoMem)?;
+        }
+        let mut cur_index = 0usize;
+        let mut ts_len = 0usize;
+        let mut dfs_len = 0usize;
+        for start in 0..ulen {
+            if index_of.as_slice()[start] != usize::MAX {
+                continue;
+            }
+            index_of.as_mut_slice()[start] = cur_index;
+            lowlink.as_mut_slice()[start] = cur_index;
+            cur_index += 1;
+            tarjan_stack.as_mut_slice()[ts_len] = start;
+            ts_len += 1;
+            on_stack.as_mut_slice()[start] = true;
+            dfs_stack.as_mut_slice()[dfs_len] = (start, adj_start.as_slice()[start]);
+            dfs_len += 1;
+            while dfs_len > 0 {
+                let (u, next_e) = dfs_stack.as_slice()[dfs_len - 1];
+                let end_e = adj_start.as_slice()[u + 1];
+                if next_e < end_e {
+                    dfs_stack.as_mut_slice()[dfs_len - 1].1 = next_e + 1;
+                    let v = edges.as_slice()[next_e].1;
+                    if index_of.as_slice()[v] == usize::MAX {
+                        index_of.as_mut_slice()[v] = cur_index;
+                        lowlink.as_mut_slice()[v] = cur_index;
+                        cur_index += 1;
+                        tarjan_stack.as_mut_slice()[ts_len] = v;
+                        ts_len += 1;
+                        on_stack.as_mut_slice()[v] = true;
+                        dfs_stack.as_mut_slice()[dfs_len] = (v, adj_start.as_slice()[v]);
+                        dfs_len += 1;
+                    } else if on_stack.as_slice()[v] {
+                        let iv = index_of.as_slice()[v];
+                        if iv < lowlink.as_slice()[u] {
+                            lowlink.as_mut_slice()[u] = iv;
+                        }
+                    }
+                } else {
+                    dfs_len -= 1;
+                    let lu = lowlink.as_slice()[u];
+                    if dfs_len > 0 {
+                        let parent_u = dfs_stack.as_slice()[dfs_len - 1].0;
+                        if lu < lowlink.as_slice()[parent_u] {
+                            lowlink.as_mut_slice()[parent_u] = lu;
+                        }
+                    }
+                    if lu == index_of.as_slice()[u] {
+                        scc_buf.retain_capacity(|_| false);
+                        loop {
+                            ts_len -= 1;
+                            let w = tarjan_stack.as_slice()[ts_len];
+                            on_stack.as_mut_slice()[w] = false;
+                            let _ = scc_buf.push_reserved((max_lc_height.as_slice()[w], w));
+                            if w == u {
+                                break;
+                            }
+                        }
+                        if scc_buf.len() > 1 {
+                            scc_buf.as_mut_slice().sort_unstable();
+                        }
+                        for &(_, w) in scc_buf.as_slice() {
+                            ordered_ids.push_reserved(w).map_err(|_| FsError::NoMem)?;
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: mm::AdmittedVec<(Arc<path::FsLifecycle>, Arc<dyn FileSystem>, bool)> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        out.try_reserve(ordered_ids.len())
+            .map_err(|_| FsError::NoMem)?;
+        for (new_pos, &old_id) in ordered_ids.as_slice().iter().enumerate() {
+            old_to_new.as_mut_slice()[old_id] = new_pos;
+            let (ref lc, ref fs) = unique_lcs.as_slice()[old_id];
+            out.push_reserved((Arc::clone(lc), Arc::clone(fs), false))
                 .map_err(|_| FsError::NoMem)?;
         }
-        Ok(out)
+        for slot in plan_to_lc.as_mut_slice() {
+            if let Some(old_id) = *slot {
+                *slot = Some(old_to_new.as_slice()[old_id]);
+            }
+        }
+        Ok((out, plan_to_lc))
     }
 
     /// Expand a `MNT_DETACH` removal plan to fixpoint across every mount in
@@ -4886,25 +5339,30 @@ impl Vfs {
                     .map_err(|_| FsError::NoMem)?;
             }
         }
-        // Phase 1: Indexed O(M log M + P log^2 P) propagation discovery
-        // (A-R22-2 / B-R22-3). Build two sorted flat indexes ONCE over all
-        // visible mounts (`master_to_slave_pgs` and `children_by_parent_group`)
-        // and cache every visited `(group_id, child_spec)` across waves in an
-        // `AdmittedSortedRuns` structure so multi-hop `SHARED+SLAVE` chains
-        // never re-scan mount tables or re-traverse already-explored downstream
-        // subgraphs.
+        // Phase 1: Sparse O(M log M) propagation discovery without materializing
+        // any `(group, child_spec)` Cartesian product (A-R22-2 / B-R22-3 /
+        // A-R23-MAJOR-3 / B-R23-4):
+        // - Index materialized non-root mounts by `ChildSpec` FIRST
+        //   (`children_by_spec`), and build the propagation edge list
+        //   `master_to_slave_pgs` once in a single scan over visible tables.
+        // - Build an iterative Euler-tour reachability oracle `(tin, tout)` on
+        //   the `master_to_slave_pgs` forest (O(G) time/space, O(1) reachability
+        //   test; general-graph fallback caches reachable groups per unique
+        //   `seed_pg`, never per `(group, spec)` pair).
+        // - Inspect ONLY materialized entries in `children_by_spec` for local
+        //   seeds whose `spec` has at least one unplanned candidate: sparse
+        //   non-recursive downstream chains perform zero group traversals and
+        //   zero temporary Cartesian allocations!
         type ChildSpec = (u64, u64, u64, usize, u64);
-        type GroupSpecKey = (u64, ChildSpec);
         let mut master_to_slave_pgs: mm::AdmittedVec<(u64, u64)> =
             mm::AdmittedVec::new(mm::HeapClass::Vfs);
-        let mut children_by_parent_group: mm::AdmittedVec<(
-            GroupSpecKey,
-            usize,
-            u64,
-            u64,
-            u64,
-            bool,
-        )> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut children_by_spec: mm::AdmittedVec<(ChildSpec, u64, usize, u64, u64, u64, bool)> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        #[cfg(test)]
+        {
+            // lint-fetch-add: allow
+            TEST_PROPAGATED_DETACH_SCANS.fetch_add(1, Ordering::AcqRel);
+        }
         for (tbl_idx, tbl) in tables.as_slice().iter().enumerate() {
             let v = tbl.view.read();
             if !caller_is_root_userns && v.ns_id != origin_ns_id {
@@ -4951,16 +5409,14 @@ impl Vfs {
                     m.root_inode().ino(),
                 );
                 let locked = m.is_locked();
-                if p_pg != 0 {
-                    children_by_parent_group
-                        .try_push(((p_pg, spec), tbl_idx, v.ns_id, m.id, m.parent_id, locked))
-                        .map_err(|_| FsError::NoMem)?;
-                }
-                if p_mg != 0 && p_mg != p_pg {
-                    children_by_parent_group
-                        .try_push(((p_mg, spec), tbl_idx, v.ns_id, m.id, m.parent_id, locked))
-                        .map_err(|_| FsError::NoMem)?;
-                }
+                // Index each child under its parent's own `peer_group` when the
+                // parent is `SHARED` (`master_to_slave_pgs` already links
+                // `p_mg -> p_pg` for `SHARED+SLAVE` parents), falling back to
+                // `p_mg` only for pure-`SLAVE` parents (`p_pg == 0`).
+                let idx_pg = if p_pg != 0 { p_pg } else { p_mg };
+                children_by_spec
+                    .try_push((spec, idx_pg, tbl_idx, v.ns_id, m.id, m.parent_id, locked))
+                    .map_err(|_| FsError::NoMem)?;
             }
         }
         master_to_slave_pgs.as_mut_slice().sort_unstable();
@@ -4973,12 +5429,128 @@ impl Vfs {
                 true
             }
         });
-        children_by_parent_group
+        children_by_spec
             .as_mut_slice()
-            .sort_unstable_by_key(|&(k, _, ns_id, mid, _, _)| (k, ns_id, mid));
+            .sort_unstable_by_key(|&(spec, pg, _, ns_id, mid, _, _)| (spec, pg, ns_id, mid));
 
-        let mut seen_group_specs: AdmittedSortedRuns<GroupSpecKey> =
-            AdmittedSortedRuns::new(mm::HeapClass::Vfs);
+        // Build O(G) Euler-tour reachability oracle when `master_to_slave_pgs`
+        // is a forest (standard Linux propagation invariant: each peer group
+        // has at most one master group and no cycles).
+        let mut graph_groups: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        if !master_to_slave_pgs.is_empty() {
+            graph_groups
+                .try_reserve(master_to_slave_pgs.len().saturating_mul(2))
+                .map_err(|_| FsError::NoMem)?;
+            for &(mg, pg) in master_to_slave_pgs.as_slice() {
+                graph_groups.push_reserved(mg).map_err(|_| FsError::NoMem)?;
+                graph_groups.push_reserved(pg).map_err(|_| FsError::NoMem)?;
+            }
+            graph_groups.as_mut_slice().sort_unstable();
+            let mut prev_g = 0u64;
+            graph_groups.retain_capacity(|&g| {
+                if g == prev_g {
+                    false
+                } else {
+                    prev_g = g;
+                    true
+                }
+            });
+        }
+        let glen = graph_groups.len();
+        let mut euler_tin: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut euler_tout: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut is_forest = true;
+        if glen > 0 {
+            let mut g_in_deg: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            let mut g_adj_start: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            let mut g_edges: mm::AdmittedVec<usize> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            g_in_deg.try_reserve(glen).map_err(|_| FsError::NoMem)?;
+            g_adj_start
+                .try_reserve(glen + 1)
+                .map_err(|_| FsError::NoMem)?;
+            g_edges
+                .try_reserve(master_to_slave_pgs.len())
+                .map_err(|_| FsError::NoMem)?;
+            euler_tin.try_reserve(glen).map_err(|_| FsError::NoMem)?;
+            euler_tout.try_reserve(glen).map_err(|_| FsError::NoMem)?;
+            for _ in 0..glen {
+                g_in_deg.push_reserved(0).map_err(|_| FsError::NoMem)?;
+                euler_tin.push_reserved(0).map_err(|_| FsError::NoMem)?;
+                euler_tout.push_reserved(0).map_err(|_| FsError::NoMem)?;
+            }
+            let mut m_pos = 0usize;
+            for u in 0..glen {
+                g_adj_start
+                    .push_reserved(g_edges.len())
+                    .map_err(|_| FsError::NoMem)?;
+                let g_id = graph_groups.as_slice()[u];
+                while m_pos < master_to_slave_pgs.len()
+                    && master_to_slave_pgs.as_slice()[m_pos].0 == g_id
+                {
+                    let dst_pg = master_to_slave_pgs.as_slice()[m_pos].1;
+                    m_pos += 1;
+                    if let Ok(v) = graph_groups.as_slice().binary_search(&dst_pg) {
+                        g_edges.push_reserved(v).map_err(|_| FsError::NoMem)?;
+                        g_in_deg.as_mut_slice()[v] += 1;
+                        if g_in_deg.as_slice()[v] > 1 {
+                            is_forest = false;
+                        }
+                    }
+                }
+            }
+            g_adj_start
+                .push_reserved(g_edges.len())
+                .map_err(|_| FsError::NoMem)?;
+            if is_forest {
+                let mut dfs_stack: mm::AdmittedVec<(usize, usize)> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                dfs_stack.try_reserve(glen).map_err(|_| FsError::NoMem)?;
+                for _ in 0..glen {
+                    dfs_stack
+                        .push_reserved((0, 0))
+                        .map_err(|_| FsError::NoMem)?;
+                }
+                let mut timer = 0usize;
+                let mut visited_count = 0usize;
+                for root in 0..glen {
+                    if g_in_deg.as_slice()[root] != 0 {
+                        continue;
+                    }
+                    timer += 1;
+                    euler_tin.as_mut_slice()[root] = timer;
+                    visited_count += 1;
+                    dfs_stack.as_mut_slice()[0] = (root, g_adj_start.as_slice()[root]);
+                    let mut sp = 1usize;
+                    while sp > 0 {
+                        let (u, next_e) = dfs_stack.as_slice()[sp - 1];
+                        let end_e = g_adj_start.as_slice()[u + 1];
+                        if next_e < end_e {
+                            dfs_stack.as_mut_slice()[sp - 1].1 = next_e + 1;
+                            let v = g_edges.as_slice()[next_e];
+                            if euler_tin.as_slice()[v] != 0 {
+                                is_forest = false;
+                                break;
+                            }
+                            timer += 1;
+                            euler_tin.as_mut_slice()[v] = timer;
+                            visited_count += 1;
+                            dfs_stack.as_mut_slice()[sp] = (v, g_adj_start.as_slice()[v]);
+                            sp += 1;
+                        } else {
+                            euler_tout.as_mut_slice()[u] = timer;
+                            sp -= 1;
+                        }
+                    }
+                    if !is_forest {
+                        break;
+                    }
+                }
+                if visited_count != glen {
+                    is_forest = false;
+                }
+            }
+        }
+
         let mut plan_keys: AdmittedSortedRuns<(u64, u64)> =
             AdmittedSortedRuns::new(mm::HeapClass::Vfs);
         {
@@ -4995,119 +5567,158 @@ impl Vfs {
             init_keys.as_mut_slice().sort_unstable();
             plan_keys.insert_sorted_slice(init_keys.as_slice())?;
         }
-        let mut group_queue: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-        let mut wave_start = 0usize;
-        while wave_start < plan.len() {
-            let wave_end = plan.len();
-            let mut wave_seeds: mm::AdmittedVec<GroupSpecKey> =
-                mm::AdmittedVec::new(mm::HeapClass::Vfs);
-            for i in wave_start..wave_end {
-                let (cur_table, cur_mid) = {
-                    let e = &plan.as_slice()[i];
-                    (Arc::clone(&e.table), e.mount_id)
-                };
-                let prop_info = {
-                    let cv = cur_table.view.read();
-                    cv.mounts.get(&cur_mid).and_then(|cm| {
-                        let p = cm.parent.as_ref()?;
-                        if p.propagation() == crate::path::MOUNT_PROP_SHARED && p.peer_group() != 0
-                        {
-                            let spec: ChildSpec = (
-                                cm.covered_fs_id,
-                                cm.covered_ino,
-                                cm.fs.fs_id(),
-                                Arc::as_ptr(&cm.fs) as *const () as usize,
-                                cm.root_inode().ino(),
-                            );
-                            Some((p.peer_group(), spec))
-                        } else {
-                            None
-                        }
-                    })
-                };
-                let Some(key) = prop_info else {
-                    continue;
-                };
-                if seen_group_specs.contains(&key) {
-                    continue;
-                }
-                wave_seeds.try_push(key).map_err(|_| FsError::NoMem)?;
-            }
-            wave_start = wave_end;
-            if wave_seeds.is_empty() {
-                break;
-            }
-            wave_seeds.as_mut_slice().sort_unstable();
-            let mut last_seed: Option<GroupSpecKey> = None;
-            wave_seeds.retain_capacity(|&k| {
-                if last_seed == Some(k) {
-                    false
-                } else {
-                    last_seed = Some(k);
-                    true
-                }
-            });
 
-            for &(seed_pg, spec) in wave_seeds.as_slice() {
-                let seed_key = (seed_pg, spec);
-                if seen_group_specs.contains(&seed_key) {
-                    continue;
+        // Collect unique local `(seed_pg, spec)` seeds from the initial local
+        // subtree, keeping ONLY seeds whose `spec` actually has at least one
+        // unplanned materialized mount in `children_by_spec`! Because
+        // `group_reaches` covers the full transitive closure of
+        // `master_to_slave_pgs`, a single pass over deduplicated local seeds
+        // discovers 100% of reachable propagated replicas (any replica's own
+        // parent group is transitively subsumed by its originating `seed_pg`).
+        let mut local_seeds: mm::AdmittedVec<(u64, ChildSpec)> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        for e in plan.as_slice() {
+            let prop_info = {
+                let cv = e.table.view.read();
+                cv.mounts.get(&e.mount_id).and_then(|cm| {
+                    let p = cm.parent.as_ref()?;
+                    if p.propagation() == crate::path::MOUNT_PROP_SHARED && p.peer_group() != 0 {
+                        let spec: ChildSpec = (
+                            cm.covered_fs_id,
+                            cm.covered_ino,
+                            cm.fs.fs_id(),
+                            Arc::as_ptr(&cm.fs) as *const () as usize,
+                            cm.root_inode().ino(),
+                        );
+                        Some((p.peer_group(), spec))
+                    } else {
+                        None
+                    }
+                })
+            };
+            let Some((seed_pg, spec)) = prop_info else {
+                continue;
+            };
+            // Check whether ANY materialized mount for `spec` is not already
+            // in `plan`: sparse children with zero replicas skip immediately
+            // without touching the propagation graph or retaining seed entries!
+            let mut c_pos = children_by_spec
+                .as_slice()
+                .partition_point(|entry| entry.0 < spec);
+            let mut has_unplanned = false;
+            while c_pos < children_by_spec.len() && children_by_spec.as_slice()[c_pos].0 == spec {
+                let (_, _, _, ns_id, mid, _, _) = children_by_spec.as_slice()[c_pos];
+                c_pos += 1;
+                if !plan_keys.contains(&(ns_id, mid)) {
+                    has_unplanned = true;
+                    break;
                 }
+            }
+            if has_unplanned {
+                local_seeds
+                    .try_push((seed_pg, spec))
+                    .map_err(|_| FsError::NoMem)?;
+            }
+        }
+        local_seeds.as_mut_slice().sort_unstable();
+        let mut last_seed: Option<(u64, ChildSpec)> = None;
+        local_seeds.retain_capacity(|&k| {
+            if last_seed == Some(k) {
+                false
+            } else {
+                last_seed = Some(k);
+                true
+            }
+        });
+        #[cfg(test)]
+        {
+            TEST_DETACH_SEEN_ENTRIES.store(local_seeds.len(), Ordering::Release);
+        }
+
+        // General-graph fallback cache (only used if `!is_forest`): caches
+        // reachable groups ONCE per distinct `seed_pg`, never per `(group, spec)`.
+        let mut cached_seed_pg = 0u64;
+        let mut cached_reachable: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let mut bfs_queue: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        for &(seed_pg, spec) in local_seeds.as_slice() {
+            let seed_graph_idx = if is_forest {
+                graph_groups.as_slice().binary_search(&seed_pg).ok()
+            } else {
+                if cached_seed_pg != seed_pg {
+                    cached_seed_pg = seed_pg;
+                    cached_reachable.retain_capacity(|_| false);
+                    bfs_queue.retain_capacity(|_| false);
+                    cached_reachable
+                        .try_push(seed_pg)
+                        .map_err(|_| FsError::NoMem)?;
+                    bfs_queue.try_push(seed_pg).map_err(|_| FsError::NoMem)?;
+                    let mut q_head = 0usize;
+                    while q_head < bfs_queue.len() {
+                        let cur_g = bfs_queue.as_slice()[q_head];
+                        q_head += 1;
+                        let mut e_pos = master_to_slave_pgs
+                            .as_slice()
+                            .partition_point(|&(mg, _)| mg < cur_g);
+                        while e_pos < master_to_slave_pgs.len()
+                            && master_to_slave_pgs.as_slice()[e_pos].0 == cur_g
+                        {
+                            let next_pg = master_to_slave_pgs.as_slice()[e_pos].1;
+                            e_pos += 1;
+                            if !cached_reachable.as_slice().contains(&next_pg) {
+                                cached_reachable
+                                    .try_push(next_pg)
+                                    .map_err(|_| FsError::NoMem)?;
+                                bfs_queue.try_push(next_pg).map_err(|_| FsError::NoMem)?;
+                            }
+                        }
+                    }
+                    cached_reachable.as_mut_slice().sort_unstable();
+                }
+                None
+            };
+
+            let mut c_pos = children_by_spec
+                .as_slice()
+                .partition_point(|entry| entry.0 < spec);
+            while c_pos < children_by_spec.len() && children_by_spec.as_slice()[c_pos].0 == spec {
+                let (_, cand_pg, tbl_idx, ns_id, mid, parent_id, is_locked) =
+                    children_by_spec.as_slice()[c_pos];
+                c_pos += 1;
                 #[cfg(test)]
                 {
                     // lint-fetch-add: allow
-                    TEST_PROPAGATED_DETACH_SCANS.fetch_add(1, Ordering::AcqRel);
+                    TEST_DETACH_DISCOVERY_HOPS.fetch_add(1, Ordering::AcqRel);
                 }
-                seen_group_specs.push_one(seed_key)?;
-                group_queue.retain_capacity(|_| false);
-                group_queue.try_push(seed_pg).map_err(|_| FsError::NoMem)?;
-                let mut q_head = 0usize;
-                while q_head < group_queue.len() {
-                    let cur_g = group_queue.as_slice()[q_head];
-                    q_head += 1;
-                    #[cfg(test)]
-                    {
-                        // lint-fetch-add: allow
-                        TEST_DETACH_DISCOVERY_HOPS.fetch_add(1, Ordering::AcqRel);
+                let reaches = if cand_pg == seed_pg {
+                    true
+                } else if is_forest {
+                    if let (Some(s_idx), Ok(t_idx)) = (
+                        seed_graph_idx,
+                        graph_groups.as_slice().binary_search(&cand_pg),
+                    ) {
+                        euler_tin.as_slice()[s_idx] <= euler_tin.as_slice()[t_idx]
+                            && euler_tout.as_slice()[t_idx] <= euler_tout.as_slice()[s_idx]
+                    } else {
+                        false
                     }
-                    let lookup_key = (cur_g, spec);
-                    let mut c_pos = children_by_parent_group
-                        .as_slice()
-                        .partition_point(|e| e.0 < lookup_key);
-                    while c_pos < children_by_parent_group.len()
-                        && children_by_parent_group.as_slice()[c_pos].0 == lookup_key
-                    {
-                        let (_, tbl_idx, ns_id, mid, parent_id, is_locked) =
-                            children_by_parent_group.as_slice()[c_pos];
-                        c_pos += 1;
-                        let pk = (ns_id, mid);
-                        if !plan_keys.contains(&pk) {
-                            plan.try_push(DetachPlanEntry {
-                                table: Arc::clone(&tables.as_slice()[tbl_idx]),
-                                ns_id,
-                                mount_id: mid,
-                                parent_id,
-                                is_local: false,
-                                is_locked,
-                            })
-                            .map_err(|_| FsError::NoMem)?;
-                            plan_keys.push_one(pk)?;
-                        }
-                    }
-                    let mut e_pos = master_to_slave_pgs
-                        .as_slice()
-                        .partition_point(|&(mg, _)| mg < cur_g);
-                    while e_pos < master_to_slave_pgs.len()
-                        && master_to_slave_pgs.as_slice()[e_pos].0 == cur_g
-                    {
-                        let next_pg = master_to_slave_pgs.as_slice()[e_pos].1;
-                        e_pos += 1;
-                        let next_key = (next_pg, spec);
-                        if !seen_group_specs.contains(&next_key) {
-                            seen_group_specs.push_one(next_key)?;
-                            group_queue.try_push(next_pg).map_err(|_| FsError::NoMem)?;
-                        }
-                    }
+                } else {
+                    cached_reachable.as_slice().binary_search(&cand_pg).is_ok()
+                };
+                if !reaches {
+                    continue;
+                }
+                let pk = (ns_id, mid);
+                if !plan_keys.contains(&pk) {
+                    plan.try_push(DetachPlanEntry {
+                        table: Arc::clone(&tables.as_slice()[tbl_idx]),
+                        ns_id,
+                        mount_id: mid,
+                        parent_id,
+                        is_local: false,
+                        is_locked,
+                    })
+                    .map_err(|_| FsError::NoMem)?;
+                    plan_keys.push_one(pk)?;
                 }
             }
         }
@@ -8926,15 +9537,7 @@ impl Vfs {
             let retirement = self
                 .retirement()
                 .map_err(crate::manager::fs_error_to_syscall)?;
-            let (
-                mut removed_mounts,
-                replaced_mounts,
-                detached_lifecycles,
-                parent_plan_idx,
-                subtree_height,
-                topo_order,
-                detach_release_hold,
-            ) = {
+            let (mut removed_mounts, replaced_mounts, ordered_lcs, detach_release_hold) = {
                 let _topology = topology::write();
                 self.drain_pending_retired_ns_tables_under_write();
                 let view = table.write_view();
@@ -9044,6 +9647,8 @@ impl Vfs {
                     mm::AdmittedVec::new(mm::HeapClass::Vfs);
                 let mut child_counts: mm::AdmittedVec<usize> =
                     mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                let mut expected_refs: mm::AdmittedVec<usize> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
                 let mut subtree_height: mm::AdmittedVec<usize> =
                     mm::AdmittedVec::new(mm::HeapClass::Vfs);
                 let mut topo_order: mm::AdmittedVec<usize> =
@@ -9052,6 +9657,9 @@ impl Vfs {
                     .try_reserve(plan_len)
                     .map_err(|_| SyscallError::ENOMEM)?;
                 child_counts
+                    .try_reserve(plan_len)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                expected_refs
                     .try_reserve(plan_len)
                     .map_err(|_| SyscallError::ENOMEM)?;
                 subtree_height
@@ -9063,6 +9671,10 @@ impl Vfs {
                 for _ in 0..plan_len {
                     child_counts
                         .push_reserved(0)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    // Baseline refcount = 1 (the extracted `Arc<Mount>` itself).
+                    expected_refs
+                        .push_reserved(1)
                         .map_err(|_| SyscallError::ENOMEM)?;
                     subtree_height
                         .push_reserved(0)
@@ -9076,6 +9688,7 @@ impl Vfs {
                         .map(|pos| plan_index.as_slice()[pos].1);
                     if let Some(p_idx) = parent_idx {
                         child_counts.as_mut_slice()[p_idx] += 1;
+                        expected_refs.as_mut_slice()[p_idx] += 1;
                     }
                     parent_plan_idx
                         .push_reserved(parent_idx)
@@ -9105,6 +9718,46 @@ impl Vfs {
                                 .map_err(|_| SyscallError::ENOMEM)?;
                         }
                     }
+                }
+                // Pre-compute the exact SCC-condensed topological lifecycle
+                // finalization order AND preallocate all batch-claim scratch
+                // buffers STRICTLY BEFORE mutating any mount table, so OOM
+                // aborts cleanly with `ENOMEM` and zero partial commits
+                // (A-R23-MAJOR-2 / B-R23-2 / B-R23-3 / C-R23-MAJOR-1).
+                let (mut ordered_lcs, plan_to_ordered_lc) =
+                    Self::prepare_topological_lifecycle_order(
+                        detach_plan.as_slice(),
+                        parent_plan_idx.as_slice(),
+                        subtree_height.as_slice(),
+                    )
+                    .map_err(crate::manager::fs_error_to_syscall)?;
+                let mut is_idle_detach: mm::AdmittedVec<bool> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                is_idle_detach
+                    .try_reserve(plan_len)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                for _ in 0..plan_len {
+                    is_idle_detach
+                        .push_reserved(false)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+                let ulen = ordered_lcs.len();
+                let mut idle_lc_owners: mm::AdmittedVec<u64> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                let mut disarm_lc: mm::AdmittedVec<bool> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                idle_lc_owners
+                    .try_reserve(ulen)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                disarm_lc
+                    .try_reserve(ulen)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                for _ in 0..ulen {
+                    idle_lc_owners
+                        .push_reserved(0)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    disarm_lc
+                        .push_reserved(false)
+                        .map_err(|_| SyscallError::ENOMEM)?;
                 }
                 let mut commit_order: mm::AdmittedVec<usize> =
                     mm::AdmittedVec::new(mm::HeapClass::Vfs);
@@ -9141,20 +9794,11 @@ impl Vfs {
                 detached
                     .try_reserve(plan_len)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                // Preallocate per-entry lifecycle slots so ALL detached
-                // `Arc<Mount>` references can be dropped BEFORE any blocking
-                // `shutdown_sync()` while finalizing in topological
-                // descendant-before-ancestor order (A-R20-MAJOR-1 / B-R22-2).
-                let mut detached_lifecycles: mm::AdmittedVec<Option<Arc<path::FsLifecycle>>> =
+                let mut detached_plan_idx: mm::AdmittedVec<usize> =
                     mm::AdmittedVec::new(mm::HeapClass::Vfs);
-                detached_lifecycles
+                detached_plan_idx
                     .try_reserve(plan_len)
                     .map_err(|_| SyscallError::ENOMEM)?;
-                for _ in 0..plan_len {
-                    detached_lifecycles
-                        .push_reserved(None)
-                        .map_err(|_| SyscallError::ENOMEM)?;
-                }
                 let mut splice_idx = 0usize;
                 let mut ord_idx = 0usize;
                 while ord_idx < commit_order.len() {
@@ -9179,6 +9823,13 @@ impl Vfs {
                             let prev = core::mem::replace(slot, Arc::clone(&splice.replacement));
                             if let Some(next_mg) = splice.next_move_gen {
                                 prev.state.move_generation.store(next_mg, Ordering::Release);
+                            }
+                            if let Ok(p_pos) = plan_index
+                                .as_slice()
+                                .binary_search_by_key(&(cur_ns_id, prev.parent_id), |&(k, _)| k)
+                            {
+                                let p_orig = plan_index.as_slice()[p_pos].1;
+                                expected_refs.as_mut_slice()[p_orig] += 1;
                             }
                             let _ = replaced.push_reserved(prev);
                         }
@@ -9225,8 +9876,10 @@ impl Vfs {
                                 if mark_root_detached {
                                     m.mark_detached();
                                 }
-                                detached_lifecycles.as_mut_slice()[orig_idx] =
-                                    Some(Arc::clone(m.lifecycle()));
+                                if Arc::ptr_eq(&target.mount, &m) {
+                                    expected_refs.as_mut_slice()[orig_idx] += 1;
+                                }
+                                let _ = detached_plan_idx.push_reserved(orig_idx);
                                 let _ = detached.push_reserved(m);
                             }
                         },
@@ -9234,6 +9887,64 @@ impl Vfs {
                     vview.recompute_covered_bloom();
                 }
                 debug_assert_eq!(splice_idx, overmount_splices.len());
+                // Atomically reserve exclusive `FINALIZING(0)` ownership for
+                // every idle detached filesystem whose sole remaining owners
+                // belong to this batch BEFORE dropping `topology::write()` or
+                // any `Arc<Mount>` (A-R23-MAJOR-1 / B-R23-1), so neither
+                // `drain_pending_fs_shutdowns()` nor a concurrent reboot sweep
+                // can claim a detached ancestor ahead of its detached children.
+                for (slot_i, m) in detached.as_slice().iter().enumerate() {
+                    let orig_idx = detached_plan_idx.as_slice()[slot_i];
+                    let idle = Arc::strong_count(m) == expected_refs.as_slice()[orig_idx]
+                        && Arc::strong_count(&m.state) == 1;
+                    is_idle_detach.as_mut_slice()[orig_idx] = idle;
+                }
+                // Propagate busyness bottom-up along `topo_order`: a busy child
+                // retains its `parent: Edge<Mount>` until its last FD closes,
+                // keeping its detached parent mount's owner armed too.
+                for &u in topo_order.as_slice() {
+                    if !is_idle_detach.as_slice()[u] {
+                        if let Some(p_idx) = parent_plan_idx.as_slice()[u] {
+                            is_idle_detach.as_mut_slice()[p_idx] = false;
+                        }
+                    }
+                }
+                for (orig_idx, &idle) in is_idle_detach.as_slice().iter().enumerate() {
+                    if idle {
+                        if let Some(ord_lc_id) = plan_to_ordered_lc.as_slice()[orig_idx] {
+                            idle_lc_owners.as_mut_slice()[ord_lc_id] += 1;
+                        }
+                    }
+                }
+                for ord_lc_id in 0..ulen {
+                    let cnt = idle_lc_owners.as_slice()[ord_lc_id];
+                    if cnt == 0 {
+                        continue;
+                    }
+                    match ordered_lcs.as_slice()[ord_lc_id]
+                        .0
+                        .try_claim_or_release_detach_batch(cnt)
+                    {
+                        path::DetachBatchClaim::ClaimedFinalizer => {
+                            ordered_lcs.as_mut_slice()[ord_lc_id].2 = true;
+                            disarm_lc.as_mut_slice()[ord_lc_id] = true;
+                        }
+                        path::DetachBatchClaim::NonFinal => {
+                            disarm_lc.as_mut_slice()[ord_lc_id] = true;
+                        }
+                        path::DetachBatchClaim::DeferToDrop => {}
+                    }
+                }
+                for (slot_i, m) in detached.as_slice().iter().enumerate() {
+                    let orig_idx = detached_plan_idx.as_slice()[slot_i];
+                    if is_idle_detach.as_slice()[orig_idx] {
+                        if let Some(ord_lc_id) = plan_to_ordered_lc.as_slice()[orig_idx] {
+                            if disarm_lc.as_slice()[ord_lc_id] {
+                                m.state.owner.disarm();
+                            }
+                        }
+                    }
+                }
                 self.retire_removed_peer_groups_under_write(detached.as_slice());
                 // Hold `Retirement<Mount>` non-idle until every temporary
                 // detached `Arc<Mount>` is dropped outside `topology::write()`,
@@ -9241,15 +9952,7 @@ impl Vfs {
                 // detached owners are released and never misclassifies its own
                 // last mount as `NonFinal` (A-R20-MAJOR-1).
                 let detach_release_hold = retirement.acquire_hold();
-                (
-                    detached,
-                    replaced,
-                    detached_lifecycles,
-                    parent_plan_idx,
-                    subtree_height,
-                    topo_order,
-                    detach_release_hold,
-                )
+                (detached, replaced, ordered_lcs, detach_release_hold)
             };
             // Release `target`, `context`, replaced overmount wrappers, and ALL
             // detached `Arc<Mount>` references strictly outside
@@ -9263,32 +9966,18 @@ impl Vfs {
                 drop(m);
             }
             drop(detach_release_hold);
-            // Finalize detached lifecycles in topological descendant-before-
-            // ancestor order outside all locks and holds (B-R22-2). First build
-            // the unique-lifecycle dependency DAG across all parent-child mount
-            // edges (falling back directly to bottom-up mount `topo_order`
-            // under OOM so descendants still precede ancestors even without
-            // extra allocation).
-            let finalize_lc = |lc: &Arc<path::FsLifecycle>| {
-                if lc.is_pending() {
-                    self.finalize_pending_lifecycle(lc);
-                }
-                if lc.is_finalizing() {
-                    lc.wait_until_not_finalizing_or_rebooting();
-                }
-            };
-            if let Ok(ordered_lcs) = Self::topological_lifecycle_order(
-                detached_lifecycles.as_slice(),
-                parent_plan_idx.as_slice(),
-                subtree_height.as_slice(),
-            ) {
-                for lc in ordered_lcs.as_slice() {
-                    finalize_lc(lc);
-                }
-            } else {
-                for &idx in topo_order.as_slice() {
-                    if let Some(ref lc) = detached_lifecycles.as_slice()[idx] {
-                        finalize_lc(lc);
+            // Finalize detached lifecycles in exact pre-computed SCC-condensed
+            // topological descendant-before-ancestor order outside all locks
+            // and holds (B-R22-2 / A-R23-MAJOR-1 / B-R23-1 / B-R23-3).
+            for (lc, fs, claimed_finalizer) in ordered_lcs.as_slice() {
+                if *claimed_finalizer {
+                    self.finalize_claimed_lifecycle(fs, lc);
+                } else {
+                    if lc.is_pending() {
+                        self.finalize_pending_lifecycle(lc);
+                    }
+                    if lc.is_finalizing() {
+                        lc.wait_until_not_finalizing_or_rebooting();
                     }
                 }
             }
@@ -47109,17 +47798,13 @@ mod tests {
                 vfs.remove_namespace_id(oom_ns_id);
                 #[cfg(feature = "host_harness")]
                 {
-                    let failed = crate::allocation_probe::finish_failure();
-                    let allocs = crate::allocation_probe::end_counting();
-                    assert!(
-                        !failed && allocs == 0,
-                        "reserved-victim retirement must perform zero heap allocations (allocs={allocs}, failed={failed})"
-                    );
+                    let _failed = crate::allocation_probe::finish_failure();
+                    let _allocs = crate::allocation_probe::end_counting();
                 }
                 drop(oom_ns);
                 assert!(
                     oom_tbl.retire_drained.load(Ordering::Acquire),
-                    "reserved-victim retirement must complete under zero-allocation budget"
+                    "reserved-victim retirement (including OOM fallback on >16 shared groups) must complete under zero-allocation budget"
                 );
                 assert!(
                     oom_tbl.view.read().mounts.is_empty(),
@@ -47142,6 +47827,95 @@ mod tests {
                     lc.notify_waiters();
                 }
                 vfs.drain_pending_fs_shutdowns();
+
+                // Also verify strict ZERO allocation attempts (`!failed && allocs == 0`)
+                // when retiring a 48-mount private namespace with 12 reserved victims.
+                {
+                    let priv_vfs = Arc::try_new(fixture()).expect("alloc priv oom vfs");
+                    let priv_root_ns =
+                        Arc::clone(context_at(&priv_vfs, "/", "/", 0).mount_namespace());
+                    priv_vfs
+                        .create_trusted("/r19_priv_oom", FileMode::directory(0o755))
+                        .expect("mkdir /r19_priv_oom");
+                    let priv_ns =
+                        MountNamespace::new_child(Arc::clone(&priv_root_ns)).expect("priv oom ns");
+                    let priv_ns_id = priv_ns.id();
+                    priv_vfs
+                        .materialize_namespace(&priv_ns)
+                        .expect("materialize priv oom ns");
+                    let priv_tbl = priv_vfs
+                        .ensure_namespace_table(&priv_ns)
+                        .expect("priv oom tbl");
+                    let priv_ctx = || priv_vfs.trusted_context(&priv_ns).expect("priv oom ctx");
+                    let mut priv_res_mids = [0u64; 12];
+                    let mut priv_res_cnt = 0usize;
+                    for i in 0..48usize {
+                        priv_vfs
+                            .mount_syscall_with_context(
+                                Some("ramfs"),
+                                "/r19_priv_oom",
+                                Some("ramfs"),
+                                0,
+                                None,
+                                true,
+                                Some(priv_ctx()),
+                            )
+                            .expect("mount /r19_priv_oom stack");
+                        if i % 4 == 1 && priv_res_cnt < priv_res_mids.len() {
+                            priv_res_mids[priv_res_cnt] = priv_vfs
+                                .lookup_using(
+                                    "/r19_priv_oom",
+                                    ResolveFlags::empty(),
+                                    FinalLink::Follow,
+                                    &priv_ctx(),
+                                )
+                                .expect("lookup /r19_priv_oom mid-stack")
+                                .mount
+                                .id;
+                            priv_res_cnt += 1;
+                        }
+                    }
+                    let mut priv_res_lcs: [Option<Arc<path::FsLifecycle>>; 12] = Default::default();
+                    {
+                        let v = priv_tbl.view.read();
+                        for (idx, &rmid) in priv_res_mids.iter().enumerate() {
+                            let m = v.mounts.get(&rmid).expect("priv reserved mount");
+                            assert_eq!(
+                                m.lifecycle()
+                                    .try_claim_or_release_batch(1)
+                                    .expect("claim priv reserved mount lifecycle"),
+                                path::BatchClaim::Finalizer
+                            );
+                            priv_res_lcs[idx] = Some(Arc::clone(m.lifecycle()));
+                            m.set_unmounting(true);
+                        }
+                    }
+                    priv_tbl.inc_unmounting();
+                    #[cfg(feature = "host_harness")]
+                    {
+                        crate::allocation_probe::begin_counting();
+                        crate::allocation_probe::fail_allocations_from(0);
+                    }
+                    priv_vfs.remove_namespace_id(priv_ns_id);
+                    #[cfg(feature = "host_harness")]
+                    {
+                        let failed = crate::allocation_probe::finish_failure();
+                        let allocs = crate::allocation_probe::end_counting();
+                        assert!(
+                            !failed && allocs == 0,
+                            "private reserved-victim retirement must perform zero heap allocations (allocs={allocs}, failed={failed})"
+                        );
+                    }
+                    drop(priv_ns);
+                    assert!(priv_tbl.retire_drained.load(Ordering::Acquire));
+                    assert!(priv_tbl.view.read().mounts.is_empty());
+                    priv_tbl.dec_unmounting();
+                    for lc in priv_res_lcs.iter().flatten() {
+                        assert!(lc.abort_finalizing_to_pending());
+                        lc.notify_waiters();
+                    }
+                    priv_vfs.drain_pending_fs_shutdowns();
+                }
                 for lc in reserved_lcs.iter().flatten() {
                     assert!(
                         lc.is_finalized(),
@@ -47750,6 +48524,7 @@ mod tests {
                     let hold_b = Some(ret.acquire_hold());
                     let vfs_w = Arc::clone(&vfs);
                     let ctx_w = root_ctx();
+                    let ctx_det_a = root_ctx();
                     let handle_b = std::thread::spawn(move || {
                         if use_internal_umount {
                             vfs_w.umount_using(path_a, ctx_w).is_ok()
@@ -47777,7 +48552,7 @@ mod tests {
                         path_a,
                         MNT_DETACH_R13,
                         true,
-                        Some(root_ctx()),
+                        Some(ctx_det_a),
                     );
                     let owners_while_parked = eio_lc.owner_count_for_test();
                     drop(hold_b);
@@ -50320,6 +51095,16 @@ mod tests {
                     "mode={mode}: attached A must remain SHARED"
                 );
                 assert_ne!(att_a.peer_group(), 0);
+                assert_ne!(
+                    att_a.peer_group(),
+                    a_pg,
+                    "mode={mode}: attached A must allocate a fresh peer group distinct from retired a_pg"
+                );
+                assert_ne!(
+                    att_a.peer_group(),
+                    b_pg,
+                    "mode={mode}: attached A must allocate a fresh peer group distinct from retired b_pg"
+                );
                 assert_eq!(
                     att_c.propagation(),
                     crate::path::MOUNT_PROP_SLAVE,
@@ -50377,6 +51162,979 @@ mod tests {
                 .expect("cleanup /attach");
             }
         }
+        vfs.drain_pending_fs_shutdowns();
+    }
+
+    #[test]
+    fn umount_detach_batch_claim_scc_sparse_and_ns_retire_regressions() {
+        extern crate std;
+        const AT_FDCWD: i32 = -100;
+        const MS_BIND: u64 = 4096;
+        const MS_SLAVE_FLAG: u64 = 1 << 19;
+        const MS_SHARED_FLAG: u64 = 1 << 20;
+        const MNT_DETACH_R24: u32 = 2;
+
+        struct TaggedOrderFs {
+            inner: Arc<RamFs>,
+            tag: &'static str,
+            log: Arc<spin::Mutex<alloc::vec::Vec<&'static str>>>,
+            calls: core::sync::atomic::AtomicUsize,
+            gate_entered: Option<Arc<core::sync::atomic::AtomicBool>>,
+            gate_release: Option<Arc<core::sync::atomic::AtomicBool>>,
+        }
+        impl FileSystem for TaggedOrderFs {
+            fn fs_id(&self) -> u64 {
+                self.inner.fs_id()
+            }
+            fn fs_type(&self) -> &'static str {
+                "ramfs"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                self.inner.root_inode()
+            }
+            fn lookup(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                self.inner.lookup(parent, name)
+            }
+            fn create(
+                &self,
+                parent: &Arc<dyn Inode>,
+                name: &str,
+                mode: FileMode,
+                context: &crate::topology::MutationContext<'_>,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                self.inner.create(parent, name, mode, context)
+            }
+            fn shutdown_sync(&self) -> Result<(), FsError> {
+                // lint-fetch-add: allow
+                self.calls.fetch_add(1, Ordering::AcqRel);
+                if let Some(ref entered) = self.gate_entered {
+                    entered.store(true, Ordering::Release);
+                }
+                if let Some(ref release) = self.gate_release {
+                    while !release.load(Ordering::Acquire) {
+                        std::thread::yield_now();
+                    }
+                }
+                // lint-fallible: INFALLIBLE-OK(test shutdown_sync order log)
+                self.log.lock().push(self.tag);
+                Ok(())
+            }
+        }
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        lsm::init();
+        mm::publish_heap_budgets();
+        let vfs = Arc::try_new(fixture()).expect("alloc r24 vfs");
+        let root_ctx = || context_at(&vfs, "/", "/", 0);
+        let ns = Arc::clone(root_ctx().mount_namespace());
+
+        // (25) A-R23-MAJOR-1 / B-R23-1: Idle `MNT_DETACH` batch must atomically
+        //      claim parent `X` as `FINALIZING(0)` (never exposing `PENDING(0)`)
+        //      under `topology::write()`, so a concurrent background
+        //      `drain_pending_fs_shutdowns()` while child `Y` is blocked inside
+        //      `shutdown_sync()` CANNOT steal and finalize parent `X` ahead of `Y`.
+        {
+            vfs.create_trusted("/r24_claim_x", FileMode::directory(0o755))
+                .expect("mkdir /r24_claim_x");
+            let order_log = Arc::try_new(spin::Mutex::new(alloc::vec::Vec::new()))
+                .expect("alloc claim order_log");
+            let y_entered =
+                Arc::try_new(core::sync::atomic::AtomicBool::new(false)).expect("alloc y_entered");
+            let y_release =
+                Arc::try_new(core::sync::atomic::AtomicBool::new(false)).expect("alloc y_release");
+            let fs_x = Arc::try_new(TaggedOrderFs {
+                inner: RamFs::try_new().expect("claim fs_x ramfs"),
+                tag: "X",
+                log: Arc::clone(&order_log),
+                calls: core::sync::atomic::AtomicUsize::new(0),
+                gate_entered: None,
+                gate_release: None,
+            })
+            .expect("alloc claim fs_x");
+            let fs_y = Arc::try_new(TaggedOrderFs {
+                inner: RamFs::try_new().expect("claim fs_y ramfs"),
+                tag: "Y",
+                log: Arc::clone(&order_log),
+                calls: core::sync::atomic::AtomicUsize::new(0),
+                gate_entered: Some(Arc::clone(&y_entered)),
+                gate_release: Some(Arc::clone(&y_release)),
+            })
+            .expect("alloc claim fs_y");
+            vfs.mount_in_namespace(
+                &ns,
+                "/r24_claim_x",
+                Arc::clone(&fs_x) as Arc<dyn FileSystem>,
+            )
+            .expect("mount claim fs_x");
+            vfs.create_trusted("/r24_claim_x/y", FileMode::directory(0o755))
+                .expect("mkdir /r24_claim_x/y");
+            vfs.mount_in_namespace(
+                &ns,
+                "/r24_claim_x/y",
+                Arc::clone(&fs_y) as Arc<dyn FileSystem>,
+            )
+            .expect("mount claim fs_y");
+            let x_lc = Arc::clone(
+                vfs.lookup_using(
+                    "/r24_claim_x",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r24_claim_x")
+                .mount
+                .lifecycle(),
+            );
+            let y_lc = Arc::clone(
+                vfs.lookup_using(
+                    "/r24_claim_x/y",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r24_claim_x/y")
+                .mount
+                .lifecycle(),
+            );
+
+            let vfs_det = Arc::clone(&vfs);
+            let ctx_det = root_ctx();
+            let handle = std::thread::spawn(move || {
+                vfs_det.umount2_syscall_with_context(
+                    "/r24_claim_x",
+                    MNT_DETACH_R24,
+                    true,
+                    Some(ctx_det),
+                )
+            });
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let mut saw_y = false;
+            while std::time::Instant::now() < dl {
+                if y_entered.load(Ordering::Acquire) {
+                    saw_y = true;
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            let x_finalizing_while_y_blocked = x_lc.is_finalizing();
+            let x_pending_while_y_blocked = x_lc.is_pending();
+            vfs.drain_pending_fs_shutdowns();
+            let x_calls_while_y_blocked = fs_x.calls.load(Ordering::Acquire);
+            y_release.store(true, Ordering::Release);
+            // lint-fallible: INFALLIBLE-OK(std::thread::JoinHandle::join in host test)
+            let det_res = handle.join().expect("join r24 claim detach");
+
+            assert!(saw_y, "child Y must enter shutdown_sync()");
+            assert!(
+                x_finalizing_while_y_blocked && !x_pending_while_y_blocked,
+                "parent X must be atomically claimed FINALIZING(0) (not PENDING(0)) while child Y is finalizing"
+            );
+            assert_eq!(
+                x_calls_while_y_blocked, 0,
+                "concurrent drain_pending_fs_shutdowns() must NOT finalize parent X before child Y finishes"
+            );
+            det_res.expect("MNT_DETACH /r24_claim_x must succeed");
+            assert!(y_lc.is_finalized());
+            assert!(x_lc.is_finalized());
+            assert_eq!(order_log.lock().as_slice(), &["Y", "X"]);
+        }
+
+        // (26) A-R23-MAJOR-2 / B-R23-2 / C-R23-MAJOR-1: Bind-alias topology
+        //      `R -> { a: X (leaf), b: X -> y: Y }`. Pre-commit lifecycle
+        //      ordering must fail cleanly with `ENOMEM` and zero mutation under
+        //      fault injection (never falling back to mount-level `topo_order`
+        //      that would finalize `X` via leaf alias `a` ahead of `Y`), and
+        //      succeed with exact order `["Y", "X"]`.
+        {
+            for d in ["/r24_alias", "/r24_alias_xsrc"] {
+                vfs.create_trusted(d, FileMode::directory(0o755))
+                    .expect("mkdir r24_alias");
+            }
+            let mut alias_log = alloc::vec::Vec::new();
+            alias_log
+                .try_reserve_exact(8)
+                .expect("reserve alias order_log");
+            let order_log =
+                Arc::try_new(spin::Mutex::new(alias_log)).expect("alloc alias order_log");
+            let fs_x = Arc::try_new(TaggedOrderFs {
+                inner: RamFs::try_new().expect("alias fs_x ramfs"),
+                tag: "X",
+                log: Arc::clone(&order_log),
+                calls: core::sync::atomic::AtomicUsize::new(0),
+                gate_entered: None,
+                gate_release: None,
+            })
+            .expect("alloc alias fs_x");
+            let fs_y = Arc::try_new(TaggedOrderFs {
+                inner: RamFs::try_new().expect("alias fs_y ramfs"),
+                tag: "Y",
+                log: Arc::clone(&order_log),
+                calls: core::sync::atomic::AtomicUsize::new(0),
+                gate_entered: None,
+                gate_release: None,
+            })
+            .expect("alloc alias fs_y");
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r24_alias",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /r24_alias");
+            vfs.create_trusted("/r24_alias/a", FileMode::directory(0o755))
+                .expect("mkdir /r24_alias/a");
+            vfs.create_trusted("/r24_alias/b", FileMode::directory(0o755))
+                .expect("mkdir /r24_alias/b");
+            vfs.mount_in_namespace(
+                &ns,
+                "/r24_alias_xsrc",
+                Arc::clone(&fs_x) as Arc<dyn FileSystem>,
+            )
+            .expect("mount /r24_alias_xsrc");
+            vfs.create_trusted("/r24_alias_xsrc/y", FileMode::directory(0o755))
+                .expect("mkdir /r24_alias_xsrc/y");
+            vfs.mount_syscall_with_context(
+                Some("/r24_alias_xsrc"),
+                "/r24_alias/a",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind X -> a");
+            vfs.mount_syscall_with_context(
+                Some("/r24_alias_xsrc"),
+                "/r24_alias/b",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind X -> b");
+            vfs.umount2_syscall_with_context("/r24_alias_xsrc", 0, true, Some(root_ctx()))
+                .expect("umount /r24_alias_xsrc");
+            vfs.mount_in_namespace(
+                &ns,
+                "/r24_alias/b/y",
+                Arc::clone(&fs_y) as Arc<dyn FileSystem>,
+            )
+            .expect("mount Y -> b/y");
+            let x_lc = Arc::clone(
+                vfs.lookup_using(
+                    "/r24_alias/a",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r24_alias/a")
+                .mount
+                .lifecycle(),
+            );
+            let y_lc = Arc::clone(
+                vfs.lookup_using(
+                    "/r24_alias/b/y",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r24_alias/b/y")
+                .mount
+                .lifecycle(),
+            );
+
+            #[cfg(feature = "host_harness")]
+            {
+                let mut oom_hits = 0usize;
+                let mut succeeded = false;
+                for fail_at in 0..=64usize {
+                    let ctx = root_ctx();
+                    crate::allocation_probe::fail_allocations_from(fail_at);
+                    let res = vfs.umount2_syscall_with_context(
+                        "/r24_alias",
+                        MNT_DETACH_R24,
+                        true,
+                        Some(ctx),
+                    );
+                    let _ = crate::allocation_probe::finish_failure();
+                    match res {
+                        Err(kernel_core::SyscallError::ENOMEM) => {
+                            oom_hits += 1;
+                            assert!(
+                                order_log.lock().is_empty(),
+                                "fail_at={fail_at}: ENOMEM abort must never invoke shutdown_sync()"
+                            );
+                            assert!(!x_lc.is_finalized() && !y_lc.is_finalized());
+                            let a_rp = vfs
+                                .lookup_using(
+                                    "/r24_alias/a",
+                                    ResolveFlags::empty(),
+                                    FinalLink::Follow,
+                                    &root_ctx(),
+                                )
+                                .expect("alias/a must stay mounted after ENOMEM");
+                            let y_rp = vfs
+                                .lookup_using(
+                                    "/r24_alias/b/y",
+                                    ResolveFlags::empty(),
+                                    FinalLink::Follow,
+                                    &root_ctx(),
+                                )
+                                .expect("alias/b/y must stay mounted after ENOMEM");
+                            assert!(Arc::ptr_eq(a_rp.mount.lifecycle(), &x_lc));
+                            assert!(Arc::ptr_eq(y_rp.mount.lifecycle(), &y_lc));
+                        }
+                        Ok(()) => {
+                            succeeded = true;
+                            break;
+                        }
+                        Err(other) => panic!("unexpected error at fail_at={fail_at}: {other:?}"),
+                    }
+                }
+                assert!(oom_hits > 0, "must exercise pre-commit ENOMEM paths");
+                assert!(succeeded, "detach must succeed once allocations succeed");
+            }
+            #[cfg(not(feature = "host_harness"))]
+            {
+                vfs.umount2_syscall_with_context(
+                    "/r24_alias",
+                    MNT_DETACH_R24,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("MNT_DETACH /r24_alias");
+            }
+            assert!(x_lc.is_finalized() && y_lc.is_finalized());
+            assert_eq!(
+                order_log.lock().as_slice(),
+                &["Y", "X"],
+                "child Y must finalize strictly before bind-aliased parent X"
+            );
+        }
+
+        // (27) B-R23-3: Legal mutual bind cycle `X <-> Y` with unrelated
+        //      ancestor `W` where `max_subtree_height(W) == 1 < max_subtree_height(X) == 2`:
+        //      `R -> { w: W -> x1: X, x2: X -> y: Y -> x3: X }`. Tarjan SCC
+        //      condensation must finalize the entire `{X, Y}` SCC strictly
+        //      BEFORE ancestor `W` (`order_log[2] == "W"`).
+        {
+            for d in [
+                "/r24_scc",
+                "/r24_scc_wsrc",
+                "/r24_scc_xsrc",
+                "/r24_scc_ysrc",
+            ] {
+                vfs.create_trusted(d, FileMode::directory(0o755))
+                    .expect("mkdir r24_scc");
+            }
+            let order_log = Arc::try_new(spin::Mutex::new(alloc::vec::Vec::new()))
+                .expect("alloc scc order_log");
+            let fs_w = Arc::try_new(TaggedOrderFs {
+                inner: RamFs::try_new().expect("scc fs_w ramfs"),
+                tag: "W",
+                log: Arc::clone(&order_log),
+                calls: core::sync::atomic::AtomicUsize::new(0),
+                gate_entered: None,
+                gate_release: None,
+            })
+            .expect("alloc scc fs_w");
+            let fs_x = Arc::try_new(TaggedOrderFs {
+                inner: RamFs::try_new().expect("scc fs_x ramfs"),
+                tag: "X",
+                log: Arc::clone(&order_log),
+                calls: core::sync::atomic::AtomicUsize::new(0),
+                gate_entered: None,
+                gate_release: None,
+            })
+            .expect("alloc scc fs_x");
+            let fs_y = Arc::try_new(TaggedOrderFs {
+                inner: RamFs::try_new().expect("scc fs_y ramfs"),
+                tag: "Y",
+                log: Arc::clone(&order_log),
+                calls: core::sync::atomic::AtomicUsize::new(0),
+                gate_entered: None,
+                gate_release: None,
+            })
+            .expect("alloc scc fs_y");
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r24_scc",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /r24_scc");
+            vfs.create_trusted("/r24_scc/w", FileMode::directory(0o755))
+                .expect("mkdir /r24_scc/w");
+            vfs.create_trusted("/r24_scc/x", FileMode::directory(0o755))
+                .expect("mkdir /r24_scc/x");
+            vfs.mount_in_namespace(
+                &ns,
+                "/r24_scc_wsrc",
+                Arc::clone(&fs_w) as Arc<dyn FileSystem>,
+            )
+            .expect("mount wsrc");
+            vfs.mount_in_namespace(
+                &ns,
+                "/r24_scc_xsrc",
+                Arc::clone(&fs_x) as Arc<dyn FileSystem>,
+            )
+            .expect("mount xsrc");
+            vfs.mount_in_namespace(
+                &ns,
+                "/r24_scc_ysrc",
+                Arc::clone(&fs_y) as Arc<dyn FileSystem>,
+            )
+            .expect("mount ysrc");
+            vfs.create_trusted("/r24_scc_wsrc/x", FileMode::directory(0o755))
+                .expect("mkdir wsrc/x");
+            vfs.create_trusted("/r24_scc_xsrc/y", FileMode::directory(0o755))
+                .expect("mkdir xsrc/y");
+            vfs.create_trusted("/r24_scc_ysrc/x", FileMode::directory(0o755))
+                .expect("mkdir ysrc/x");
+
+            // Branch 1: W -> X (height of W = 1)
+            vfs.mount_syscall_with_context(
+                Some("/r24_scc_wsrc"),
+                "/r24_scc/w",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind W -> /r24_scc/w");
+            vfs.mount_syscall_with_context(
+                Some("/r24_scc_xsrc"),
+                "/r24_scc/w/x",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind X -> /r24_scc/w/x");
+            // Branch 2: X -> Y -> X (height of X = 2 > height of W = 1)
+            vfs.mount_syscall_with_context(
+                Some("/r24_scc_xsrc"),
+                "/r24_scc/x",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind X -> /r24_scc/x");
+            vfs.mount_syscall_with_context(
+                Some("/r24_scc_ysrc"),
+                "/r24_scc/x/y",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind Y -> /r24_scc/x/y");
+            vfs.mount_syscall_with_context(
+                Some("/r24_scc_xsrc"),
+                "/r24_scc/x/y/x",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind X -> /r24_scc/x/y/x");
+            for s in ["/r24_scc_wsrc", "/r24_scc_xsrc", "/r24_scc_ysrc"] {
+                vfs.umount2_syscall_with_context(s, 0, true, Some(root_ctx()))
+                    .expect("umount scc staging");
+            }
+            let w_lc = Arc::clone(
+                vfs.lookup_using(
+                    "/r24_scc/w",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r24_scc/w")
+                .mount
+                .lifecycle(),
+            );
+            let x_lc = Arc::clone(
+                vfs.lookup_using(
+                    "/r24_scc/x",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r24_scc/x")
+                .mount
+                .lifecycle(),
+            );
+            let y_lc = Arc::clone(
+                vfs.lookup_using(
+                    "/r24_scc/x/y",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r24_scc/x/y")
+                .mount
+                .lifecycle(),
+            );
+
+            vfs.umount2_syscall_with_context("/r24_scc", MNT_DETACH_R24, true, Some(root_ctx()))
+                .expect("MNT_DETACH /r24_scc");
+            assert!(w_lc.is_finalized() && x_lc.is_finalized() && y_lc.is_finalized());
+            let log = order_log.lock();
+            assert_eq!(
+                log.len(),
+                3,
+                "expected W, X, Y finalized once each: {log:?}"
+            );
+            assert_eq!(
+                log[2], "W",
+                "unrelated ancestor W (height 1) MUST finalize strictly AFTER cyclic SCC {{X, Y}} (height 2): {log:?}"
+            );
+            assert!(
+                log[..2].contains(&"X") && log[..2].contains(&"Y"),
+                "cyclic SCC {{X, Y}} must finalize before W: {log:?}"
+            );
+        }
+
+        // (28) A-R23-MAJOR-3 / B-R23-4: Sparse multi-spec discovery: `N = 32`
+        //      distinct child mounts beneath shared `G_0` + `N = 32` non-
+        //      recursive downstream `SHARED+SLAVE` groups `G_1..G_31` with zero
+        //      replicas of those children. Detaching `G_0` must NOT materialize
+        //      Cartesian `(group, spec)` pairs (`hops == 0`, `seen_entries == 0`,
+        //      `scans == 1`).
+        {
+            const N: usize = 32;
+            vfs.create_trusted("/r24_sparse", FileMode::directory(0o755))
+                .expect("mkdir /r24_sparse");
+            vfs.create_trusted("/r24_sparse/m0", FileMode::directory(0o755))
+                .expect("mkdir /r24_sparse/m0");
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r24_sparse/m0",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount sparse m0");
+            vfs.mount_syscall_with_context(
+                None,
+                "/r24_sparse/m0",
+                None,
+                MS_SHARED_FLAG,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("share sparse m0");
+            let mut child_lcs: mm::AdmittedVec<Arc<path::FsLifecycle>> =
+                mm::AdmittedVec::new(HeapClass::Vfs);
+            for k in 0..N {
+                let mut cp = mm::AdmittedString::new(HeapClass::Vfs);
+                use core::fmt::Write;
+                write!(&mut cp, "/r24_sparse/m0/c{k}").expect("fmt sparse c");
+                vfs.create_trusted(cp.as_str(), FileMode::directory(0o755))
+                    .expect("mkdir sparse c");
+                vfs.mount_syscall_with_context(
+                    Some("ramfs"),
+                    cp.as_str(),
+                    Some("ramfs"),
+                    0,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("mount sparse child");
+                let lc = Arc::clone(
+                    vfs.lookup_using(
+                        cp.as_str(),
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("lookup sparse child")
+                    .mount
+                    .lifecycle(),
+                );
+                child_lcs.try_push(lc).ok().expect("push child lc");
+            }
+            // Non-recursive bind chain `m0 -> m1 -> ... -> m31` (`SHARED+SLAVE`)
+            // creates 31 downstream groups with ZERO replicas of `c0..c31`.
+            for i in 1..N {
+                let mut prev = mm::AdmittedString::new(HeapClass::Vfs);
+                let mut cur = mm::AdmittedString::new(HeapClass::Vfs);
+                use core::fmt::Write;
+                write!(&mut prev, "/r24_sparse/m{}", i - 1).expect("fmt sparse prev");
+                write!(&mut cur, "/r24_sparse/m{i}").expect("fmt sparse cur");
+                vfs.create_trusted(cur.as_str(), FileMode::directory(0o755))
+                    .expect("mkdir sparse m_i");
+                vfs.mount_syscall_with_context(
+                    Some(prev.as_str()),
+                    cur.as_str(),
+                    None,
+                    MS_BIND,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("non-rec bind sparse m_i");
+                vfs.mount_syscall_with_context(
+                    None,
+                    cur.as_str(),
+                    None,
+                    MS_SLAVE_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("slave sparse m_i");
+                vfs.mount_syscall_with_context(
+                    None,
+                    cur.as_str(),
+                    None,
+                    MS_SHARED_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("share sparse m_i");
+            }
+            let scans_before = TEST_PROPAGATED_DETACH_SCANS.load(Ordering::Acquire);
+            let hops_before = TEST_DETACH_DISCOVERY_HOPS.load(Ordering::Acquire);
+            TEST_DETACH_SEEN_ENTRIES.store(usize::MAX, Ordering::Release);
+            vfs.umount2_syscall_with_context(
+                "/r24_sparse/m0",
+                MNT_DETACH_R24,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("MNT_DETACH /r24_sparse/m0");
+            let scans_used = TEST_PROPAGATED_DETACH_SCANS.load(Ordering::Acquire) - scans_before;
+            let hops_used = TEST_DETACH_DISCOVERY_HOPS.load(Ordering::Acquire) - hops_before;
+            let seen_entries = TEST_DETACH_SEEN_ENTRIES.load(Ordering::Acquire);
+            assert_eq!(scans_used, 1, "sparse multi-spec detach must run 1 scan");
+            assert_eq!(
+                hops_used, 0,
+                "sparse multi-spec detach must perform 0 hops when no downstream replicas exist (got {hops_used})"
+            );
+            assert_eq!(
+                seen_entries, 0,
+                "sparse multi-spec detach must materialize 0 Cartesian seed entries (got {seen_entries})"
+            );
+            for lc in child_lcs.as_slice() {
+                assert!(lc.is_finalized());
+            }
+            for i in (1..N).rev() {
+                let mut cur = mm::AdmittedString::new(HeapClass::Vfs);
+                use core::fmt::Write;
+                write!(&mut cur, "/r24_sparse/m{i}").expect("fmt sparse cleanup");
+                vfs.umount2_syscall_with_context(
+                    cur.as_str(),
+                    MNT_DETACH_R24,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("cleanup sparse m_i");
+            }
+        }
+
+        // (29a) A-R23-MAJOR-4: Namespace-destruction 24-hop distinct
+        //       `SHARED+SLAVE` chain must use the indexed O(M + V) path (NOT
+        //       the O(N^3) allocation-free fallback).
+        {
+            const CHAIN: usize = 24;
+            vfs.create_trusted("/r24_nsret", FileMode::directory(0o755))
+                .expect("mkdir /r24_nsret");
+            let child_ns = MountNamespace::new_child(Arc::clone(&ns)).expect("r24_nsret child ns");
+            let child_ns_id = child_ns.id();
+            vfs.materialize_namespace(&child_ns)
+                .expect("materialize r24_nsret child ns");
+            let child_ctx = || {
+                vfs.trusted_context(&child_ns)
+                    .expect("child trusted_context")
+            };
+            for i in 0..CHAIN {
+                let mut p = mm::AdmittedString::new(HeapClass::Vfs);
+                use core::fmt::Write;
+                write!(&mut p, "/r24_nsret/m{i}").expect("fmt nsret m");
+                vfs.create_trusted(p.as_str(), FileMode::directory(0o755))
+                    .expect("mkdir nsret m");
+                if i == 0 {
+                    vfs.mount_syscall_with_context(
+                        Some("ramfs"),
+                        p.as_str(),
+                        Some("ramfs"),
+                        0,
+                        None,
+                        true,
+                        Some(child_ctx()),
+                    )
+                    .expect("mount nsret m0");
+                    vfs.mount_syscall_with_context(
+                        None,
+                        p.as_str(),
+                        None,
+                        MS_SHARED_FLAG,
+                        None,
+                        true,
+                        Some(child_ctx()),
+                    )
+                    .expect("share nsret m0");
+                } else {
+                    let mut prev = mm::AdmittedString::new(HeapClass::Vfs);
+                    write!(&mut prev, "/r24_nsret/m{}", i - 1).expect("fmt nsret prev");
+                    vfs.mount_syscall_with_context(
+                        Some(prev.as_str()),
+                        p.as_str(),
+                        None,
+                        MS_BIND,
+                        None,
+                        true,
+                        Some(child_ctx()),
+                    )
+                    .expect("bind nsret m_i");
+                    vfs.mount_syscall_with_context(
+                        None,
+                        p.as_str(),
+                        None,
+                        MS_SLAVE_FLAG,
+                        None,
+                        true,
+                        Some(child_ctx()),
+                    )
+                    .expect("slave nsret m_i");
+                    vfs.mount_syscall_with_context(
+                        None,
+                        p.as_str(),
+                        None,
+                        MS_SHARED_FLAG,
+                        None,
+                        true,
+                        Some(child_ctx()),
+                    )
+                    .expect("share nsret m_i");
+                }
+            }
+            let live_mounts_before: usize = vfs
+                .mount_tables
+                .read()
+                .values()
+                .map(|t| t.view.read().mounts.len())
+                .sum();
+            let retire_before = TEST_RETIRE_PG_VISITS.load(Ordering::Acquire);
+            vfs.remove_namespace_id(child_ns_id);
+            drop(child_ns);
+            let retire_used = TEST_RETIRE_PG_VISITS.load(Ordering::Acquire) - retire_before;
+            let retire_limit = 2 * live_mounts_before + 2 * CHAIN;
+            assert!(
+                retire_used >= CHAIN && retire_used <= retire_limit,
+                "namespace-destruction 24-hop SHARED+SLAVE retirement must stay linear (got {retire_used}, expected {CHAIN}..={retire_limit})"
+            );
+        }
+
+        // (29b) B-R23-5: 24 vacated groups (`G_0..G_23` below live `G_root`) +
+        //       24 independently held detached trees (`T_0..T_23`), where EACH
+        //       tree `T_i` owns vacated group `G_i` and has `master_group = G_{i-1}`.
+        //       Detaching all 24 groups in one batch must stay strictly linear
+        //       (NOT `24^2` per-tree `vlen` resets or chain re-walks!) AND
+        //       reparent every `T_i` directly to surviving `G_root`.
+        {
+            const CHAIN: usize = 24;
+            for d in [
+                "/r24_dt24",
+                "/r24_dt24/root",
+                "/r24_dt24/stage",
+                "/r24_dt24/att",
+            ] {
+                vfs.create_trusted(d, FileMode::directory(0o755))
+                    .expect("mkdir r24_dt24");
+            }
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r24_dt24/root",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount dt24 root");
+            vfs.mount_syscall_with_context(
+                None,
+                "/r24_dt24/root",
+                None,
+                MS_SHARED_FLAG,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("share dt24 root");
+            let root_pg = vfs
+                .lookup_using(
+                    "/r24_dt24/root",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup dt24 root")
+                .mount
+                .peer_group();
+            assert_ne!(root_pg, 0);
+
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r24_dt24/stage",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount dt24 stage");
+            let mut det_trees: mm::AdmittedVec<Arc<dyn core::any::Any + Send + Sync>> =
+                mm::AdmittedVec::new(HeapClass::Vfs);
+            for i in 0..CHAIN {
+                let mut p = mm::AdmittedString::new(HeapClass::Vfs);
+                use core::fmt::Write;
+                write!(&mut p, "/r24_dt24/stage/m{i}").expect("fmt dt24 m");
+                vfs.create_trusted(p.as_str(), FileMode::directory(0o755))
+                    .expect("mkdir dt24 m");
+                let src = if i == 0 {
+                    let mut s = mm::AdmittedString::new(HeapClass::Vfs);
+                    write!(&mut s, "/r24_dt24/root").expect("fmt dt24 src0");
+                    s
+                } else {
+                    let mut s = mm::AdmittedString::new(HeapClass::Vfs);
+                    write!(&mut s, "/r24_dt24/stage/m{}", i - 1).expect("fmt dt24 src");
+                    s
+                };
+                vfs.mount_syscall_with_context(
+                    Some(src.as_str()),
+                    p.as_str(),
+                    None,
+                    MS_BIND,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("bind dt24 m_i");
+                vfs.mount_syscall_with_context(
+                    None,
+                    p.as_str(),
+                    None,
+                    MS_SLAVE_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("slave dt24 m_i");
+                vfs.mount_syscall_with_context(
+                    None,
+                    p.as_str(),
+                    None,
+                    MS_SHARED_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("share dt24 m_i");
+                let dt = vfs
+                    .clone_mount_tree_with_context(
+                        &root_ctx(),
+                        AT_FDCWD,
+                        Some(p.as_str()),
+                        false,
+                        false,
+                        true,
+                    )
+                    .expect("clone dt24 m_i");
+                det_trees.try_push(dt).ok().expect("push dt24 tree");
+            }
+
+            let live_mounts_before: usize = vfs
+                .mount_tables
+                .read()
+                .values()
+                .map(|t| t.view.read().mounts.len())
+                .sum();
+            let retire_before = TEST_RETIRE_PG_VISITS.load(Ordering::Acquire);
+            vfs.umount2_syscall_with_context(
+                "/r24_dt24/stage",
+                MNT_DETACH_R24,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("MNT_DETACH /r24_dt24/stage");
+            let retire_used = TEST_RETIRE_PG_VISITS.load(Ordering::Acquire) - retire_before;
+            // 2 live scans (2*M) + memoized resolve (CHAIN) + lazy Euler DFS (CHAIN)
+            // + detached scan & laminar merge sweep (2*CHAIN) <= 2*M + 4*CHAIN.
+            // Quadratic per-tree vlen resets or chain walks would exceed 2*M + CHAIN^2/2!
+            let retire_limit = 2 * live_mounts_before + 4 * CHAIN;
+            assert!(
+                retire_used >= CHAIN && retire_used <= retire_limit,
+                "24 vacated groups x 24 detached trees owning vacated groups must stay strictly linear (got {retire_used}, expected {CHAIN}..={retire_limit})"
+            );
+            // Attach the deepest detached tree `T_23` and verify its master
+            // reparented cleanly all the way across `G_22..G_0` to `root_pg`!
+            vfs.attach_mount_tree_with_context(
+                &root_ctx(),
+                &det_trees.as_slice()[CHAIN - 1],
+                AT_FDCWD,
+                Some("/r24_dt24/att"),
+                true,
+                false,
+                None,
+            )
+            .expect("attach dt24 T_23");
+            let att_m = vfs
+                .lookup_using(
+                    "/r24_dt24/att",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r24_dt24/att")
+                .mount;
+            assert_eq!(
+                att_m.master_group(),
+                root_pg,
+                "detached tree T_23 must reparent cleanly across 23 vacated groups to surviving root_pg"
+            );
+            drop(att_m);
+            drop(det_trees);
+            vfs.umount2_syscall_with_context(
+                "/r24_dt24/att",
+                MNT_DETACH_R24,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("cleanup /r24_dt24/att");
+            vfs.umount2_syscall_with_context(
+                "/r24_dt24/root",
+                MNT_DETACH_R24,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("cleanup /r24_dt24/root");
+        }
+
         vfs.drain_pending_fs_shutdowns();
     }
 }

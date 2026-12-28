@@ -3887,16 +3887,17 @@ mod tests {
         assert!(has_active_fuse_mounts());
 
         // Inject allocation failure at successive allocation indices `k` during
-        // a second `FuseFs::prepare()` so we deterministically hit EVERY
-        // fallible step (`prepare_mount`, `Arc::try_new(Self)`,
-        // `Arc::try_new(FuseInode)`, `inodes.try_insert`) and confirm
-        // `ACTIVE_FUSE_MOUNTS` remains EXACTLY `base_count + 1` after every
-        // failed prepare!
-        let dev2 = FuseDevEndpoint::open_new().expect("open /dev/fuse 2");
-        let ch2 = dev2.channel();
+        // a second `FuseFs::prepare()` with a FRESH `/dev/fuse` endpoint and
+        // channel per iteration (so channel request-tracking capacity is never
+        // reused across probes), deterministically hitting EVERY fallible step
+        // (`prepare_mount`, `Arc::try_new(Self)`, `Arc::try_new(FuseInode)`,
+        // `inodes.try_insert`) and confirming `ACTIVE_FUSE_MOUNTS` remains
+        // EXACTLY `base_count + 1` after every failed prepare!
         let mut hit_oom_count = 0usize;
         let mut eventually_succeeded = false;
         for fail_at in 0..16usize {
+            let dev2 = FuseDevEndpoint::open_new().expect("open /dev/fuse 2");
+            let ch2 = dev2.channel();
             crate::allocation_probe::begin_counting();
             crate::allocation_probe::fail_allocations_from(fail_at);
             let res = FuseFs::prepare(Arc::clone(&ch2), FuseMountOptions::default());
@@ -3921,18 +3922,20 @@ mod tests {
                     drop((prep2, fs2));
                     assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count + 1);
                     eventually_succeeded = true;
+                    drop((ch2, dev2));
                     break;
                 }
                 Err(other) => {
                     panic!("unexpected FuseFs::prepare error at fail_at={fail_at}: {other:?}")
                 }
             }
+            drop((ch2, dev2));
         }
         assert!(
-            hit_oom_count >= 2 && eventually_succeeded,
-            "probe must exercise multiple OOM points (including Arc::try_new(Self)) before succeeding (hit_oom_count={hit_oom_count})"
+            hit_oom_count >= 4 && eventually_succeeded,
+            "fresh-channel probe must exercise all fallible FuseFs::prepare steps (prepare_mount, Arc::try_new(Self), Arc::try_new(FuseInode), inodes.try_insert) before succeeding (hit_oom_count={hit_oom_count})"
         );
-        drop((prep1, fs1, ch1, dev1, ch2, dev2));
+        drop((prep1, fs1, ch1, dev1));
         assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count);
     }
 }
