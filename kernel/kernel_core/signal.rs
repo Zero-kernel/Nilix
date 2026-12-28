@@ -3489,12 +3489,12 @@ fn send_signal_inner_with_arc(
         match disposition {
             Disposition::Handler { .. } => {
                 if should_wake {
+                    let now_tick = crate::get_ticks();
                     if clear_sleep_on_handler {
-                        proc.sleep_until_tick.store(0, Ordering::Release);
-                        proc.sleep_until_ns.store(0, Ordering::Release);
+                        proc.clear_sleep_deadlines_locked(now_tick);
                     }
                     if proc.state == ProcessState::Blocked {
-                        proc.enter_ready_at(crate::get_ticks());
+                        proc.enter_ready_at(now_tick);
                     } else if let Some(queue_cpu) = crate::steal_hint::hint().queue_cpu(pid) {
                         crate::wait_kick::note_ready_on(queue_cpu);
                     }
@@ -3514,12 +3514,12 @@ fn send_signal_inner_with_arc(
                     && !proc.stopped
                     && !proc.ptrace_stopped
                 {
+                    let now_tick = crate::get_ticks();
                     if !ptrace_sleep_blocks {
-                        proc.sleep_until_tick.store(0, Ordering::Release);
-                        proc.sleep_until_ns.store(0, Ordering::Release);
+                        proc.clear_sleep_deadlines_locked(now_tick);
                     }
                     if proc.state == ProcessState::Blocked {
-                        proc.enter_ready_at(crate::get_ticks());
+                        proc.enter_ready_at(now_tick);
                     } else if let Some(queue_cpu) = crate::steal_hint::hint().queue_cpu(pid) {
                         crate::wait_kick::note_ready_on(queue_cpu);
                     }
@@ -3546,12 +3546,12 @@ fn send_signal_inner_with_arc(
                     && !proc.stopped
                     && !proc.ptrace_stopped
                 {
+                    let now_tick = crate::get_ticks();
                     if !ptrace_sleep_blocks {
-                        proc.sleep_until_tick.store(0, Ordering::Release);
-                        proc.sleep_until_ns.store(0, Ordering::Release);
+                        proc.clear_sleep_deadlines_locked(now_tick);
                     }
                     if proc.state == ProcessState::Blocked {
-                        proc.enter_ready_at(crate::get_ticks());
+                        proc.enter_ready_at(now_tick);
                     } else if let Some(queue_cpu) = crate::steal_hint::hint().queue_cpu(pid) {
                         crate::wait_kick::note_ready_on(queue_cpu);
                     }
@@ -3568,12 +3568,12 @@ fn send_signal_inner_with_arc(
                 {
                     let is_sleeping = proc.is_sleep_armed() && !proc.sleep_blocks_nonfatal_signal();
                     if proc.state == ProcessState::Blocked || is_sleeping {
+                        let now_tick = crate::get_ticks();
                         if !proc.sleep_blocks_nonfatal_signal() {
-                            proc.sleep_until_tick.store(0, Ordering::Release);
-                            proc.sleep_until_ns.store(0, Ordering::Release);
+                            proc.clear_sleep_deadlines_locked(now_tick);
                         }
                         if proc.state == ProcessState::Blocked {
-                            proc.enter_ready_at(crate::get_ticks());
+                            proc.enter_ready_at(now_tick);
                         } else if let Some(queue_cpu) = crate::steal_hint::hint().queue_cpu(pid) {
                             crate::wait_kick::note_ready_on(queue_cpu);
                         }

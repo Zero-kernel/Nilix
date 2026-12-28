@@ -4180,6 +4180,9 @@ impl core::ops::DerefMut for IoThrottleInner {
     }
 }
 
+#[cfg(test)]
+static TEST_FAIL_IO_MAX_WRITE_RESERVE_DEV: AtomicU64 = AtomicU64::new(0);
+
 impl IoThrottleInner {
     const fn new() -> Self {
         Self {
@@ -4259,6 +4262,13 @@ impl IoThrottleInner {
             // leaves a partial read-side update committed.
             let entry = &mut self.devices.as_mut_slice()[pos];
             entry.read.reserve_waiter_queues_for(rbps, riops)?;
+            #[cfg(test)]
+            if (wbps.flatten().is_some() || wiops.flatten().is_some())
+                && TEST_FAIL_IO_MAX_WRITE_RESERVE_DEV.load(Ordering::Acquire)
+                    == ((dev.major as u64) << 32 | (dev.minor as u64) | 1)
+            {
+                return Err(CgroupError::OutOfMemory);
+            }
             entry.write.reserve_waiter_queues_for(wbps, wiops)?;
             let mut next_gen = self.next_gen;
             let r_rel = entry.read.apply_limit(rbps, riops, now_ns, &mut next_gen)?;
@@ -12174,11 +12184,11 @@ impl IoSleepStateGuard {
 
     fn arm_tick(&mut self, wake_tick: u64) {
         if let Some(p) = self.pid {
+            let now_tick = crate::get_ticks();
             let _ = crate::process::with_process_ref(p, |proc_arc| {
                 proc_arc
                     .lock()
-                    .sleep_until_tick
-                    .store(wake_tick, Ordering::Release);
+                    .set_sleep_until_tick_locked(wake_tick, now_tick);
             });
             crate::process::note_sleep_wake_tick(cpu_local::current_cpu_id(), wake_tick);
             self.armed_tick = true;
@@ -12190,10 +12200,11 @@ impl IoSleepStateGuard {
 impl Drop for IoSleepStateGuard {
     fn drop(&mut self) {
         if let Some(p) = self.pid {
+            let now_tick = crate::get_ticks();
             let _ = crate::process::with_process_ref(p, |proc_arc| {
                 let mut proc = proc_arc.lock();
                 if self.armed_tick {
-                    proc.sleep_until_tick.store(0, Ordering::Release);
+                    proc.clear_sleep_deadlines_locked(now_tick);
                 }
                 proc.set_sleep_killable(false);
                 if !proc.is_sleep_armed() && proc.eevdf.exec_start_ns == 0 {
@@ -21902,32 +21913,33 @@ mod cgroup_limit_tests {
             );
         }
 
-        // 4. [A5-M2 / C5-M1] Failed multi-field `io.max` device update under cgroup
-        //    heap exhaustion must NOT partially mutate the existing read limit!
+        // 4. [A5-M2 / C5-M1] Failed multi-field `io.max` device update under write-side
+        //    waiter reservation OOM must NOT partially mutate the existing read limit!
+        //    Uses device-scoped fault injection (instead of depleting the global `mm`
+        //    heap pool) so parallel `unix_socket`/`user_namespace` tests never see ENOMEM.
         {
+            struct FailWriteReserveGuard;
+            impl Drop for FailWriteReserveGuard {
+                fn drop(&mut self) {
+                    TEST_FAIL_IO_MAX_WRITE_RESERVE_DEV.store(0, Ordering::Release);
+                }
+            }
             let cg = create_cgroup(0, CgroupControllers::IO).expect("r5_txn_io_max");
             let dev = IoDeviceKey::new(8, 16);
             cg.set_io_max_device_limit(dev, Some(Some(4096)), None, None, None)
                 .expect("initial rbps=4096");
-            // Exhaust remaining HeapClass::Cgroup budget with temporary reservation
-            // so the write-direction waiter queue reservation fails with OutOfMemory.
-            let hsnap = mm::heap_class_snapshot(HeapClass::Cgroup);
-            let avail = hsnap
-                .capacity_bytes
-                .saturating_sub(hsnap.committed_bytes.saturating_add(hsnap.reserved_bytes));
-            let hold = mm::try_reserve_heap(HeapClass::Cgroup, avail.saturating_sub(16))
-                .ok()
-                .and_then(|r| r.commit().ok());
-            assert!(
-                hold.is_some(),
-                "must be able to pin remaining Cgroup heap budget for OOM test"
+            TEST_FAIL_IO_MAX_WRITE_RESERVE_DEV.store(
+                ((dev.major as u64) << 32) | (dev.minor as u64) | 1,
+                Ordering::Release,
             );
+            let _fault_guard = FailWriteReserveGuard;
             let res = cg.set_io_max_device_limit(dev, Some(None), Some(Some(8192)), None, None);
             assert_eq!(
                 res,
                 Err(CgroupError::OutOfMemory),
-                "exhausted cgroup heap must fail write-side waiter reservation"
+                "injected write-side waiter reservation OOM must fail transactionally"
             );
+            drop(_fault_guard);
             let rules = cg.io_max_device_rules();
             let rule = rules
                 .iter()
@@ -21940,7 +21952,6 @@ mod cgroup_limit_tests {
                 "failed write-side update must NOT clear existing rbps=4096"
             );
             assert_eq!(rule.wbps, None);
-            drop(hold);
             let _ = delete_cgroup(cg.id());
         }
 

@@ -2077,10 +2077,44 @@ fn unregister_uring_poll_sub(wait_key: crate::wait_key::WaitKey, ring_id: u64) {
 /// Callback invoked by `wait_key::notify_wait_key(key)` outside all wait-key and
 /// file locks whenever an underlying readiness source transitions while at least
 /// one async `IORING_OP_POLL_ADD` is armed.
-const POLL_RECHECK_IDLE: u8 = 0;
-const POLL_RECHECK_SCHEDULING: u8 = 1;
-const POLL_RECHECK_QUEUED_CTRL: u8 = 2;
-const POLL_RECHECK_QUEUED_SYS: u8 = 3;
+const POLL_RECHECK_IDLE: u32 = 0;
+const POLL_RECHECK_SCHEDULING: u32 = 1;
+const POLL_RECHECK_QUEUED_CTRL: u32 = 2;
+const POLL_RECHECK_QUEUED_SYS: u32 = 3;
+const POLL_RECHECK_STATE_MASK: u32 = 0b11;
+const POLL_RECHECK_GEN_STEP: u32 = 1 << 2;
+
+#[inline]
+fn poll_recheck_try_claim_scheduling(atom: &AtomicU32) -> Result<u32, u32> {
+    let mut cur = atom.load(Ordering::Acquire);
+    loop {
+        if (cur & POLL_RECHECK_STATE_MASK) != POLL_RECHECK_IDLE {
+            return Err(cur & POLL_RECHECK_STATE_MASK);
+        }
+        let next = cur.wrapping_add(POLL_RECHECK_GEN_STEP) & !POLL_RECHECK_STATE_MASK
+            | POLL_RECHECK_SCHEDULING;
+        match atom.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return Ok(next),
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+#[inline]
+fn poll_recheck_commit_state(atom: &AtomicU32, claimed: u32, target_state: u32) {
+    let next = (claimed & !POLL_RECHECK_STATE_MASK) | (target_state & POLL_RECHECK_STATE_MASK);
+    let _ = atom.compare_exchange(claimed, next, Ordering::AcqRel, Ordering::Acquire);
+}
+
+#[inline]
+fn poll_recheck_mark_idle(atom: &AtomicU32) {
+    let _ = atom.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+        Some(
+            (cur.wrapping_add(POLL_RECHECK_GEN_STEP) & !POLL_RECHECK_STATE_MASK)
+                | POLL_RECHECK_IDLE,
+        )
+    });
+}
 
 /// Fixed-capacity deferred drop queue ensuring `io_uring_try_on_wait_key_notify`
 /// NEVER executes `IoUringState::drop()` synchronously from softirq/deferred
@@ -2201,16 +2235,7 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
                 crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
                 state.wake_sqpoll();
             }
-            if state
-                .poll_recheck_state
-                .compare_exchange(
-                    POLL_RECHECK_IDLE,
-                    POLL_RECHECK_SCHEDULING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
+            if let Ok(claimed) = poll_recheck_try_claim_scheduling(&state.poll_recheck_state) {
                 let mut target_state = POLL_RECHECK_IDLE;
                 if let Some(wq) = io_uring_ctrl_wq() {
                     if wq
@@ -2230,9 +2255,7 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
                         }
                     }
                 }
-                state
-                    .poll_recheck_state
-                    .store(target_state, Ordering::Release);
+                poll_recheck_commit_state(&state.poll_recheck_state, claimed, target_state);
                 if target_state == POLL_RECHECK_IDLE {
                     if !matches!(key, crate::wait_key::WaitKey::IoUring(_)) {
                         let _ = check_async_polls(&state);
@@ -2342,13 +2365,8 @@ fn io_uring_try_on_wait_key_notify(key: crate::wait_key::WaitKey) -> bool {
                     all_delivered = false;
                 }
             }
-            match state.poll_recheck_state.compare_exchange(
-                POLL_RECHECK_IDLE,
-                POLL_RECHECK_SCHEDULING,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
+            match poll_recheck_try_claim_scheduling(&state.poll_recheck_state) {
+                Ok(claimed) => {
                     let mut target_state = POLL_RECHECK_IDLE;
                     let mut woken = false;
                     if let Some(wq) = IO_URING_CTRL_WQ.get().and_then(|o| o.as_ref()) {
@@ -2370,9 +2388,11 @@ fn io_uring_try_on_wait_key_notify(key: crate::wait_key::WaitKey) -> bool {
                             }
                         }
                     }
-                    state
-                        .poll_recheck_state
-                        .store(target_state, Ordering::Release);
+                    // Generation-guarded commit: if the worker already dequeued
+                    // and cleared `poll_recheck_state` to IDLE (bumping the
+                    // generation), this CAS is a safe no-op and never leaves a
+                    // stale `QUEUED_*` latch behind.
+                    poll_recheck_commit_state(&state.poll_recheck_state, claimed, target_state);
                     if target_state == POLL_RECHECK_IDLE || !woken {
                         // Fail closed: no recheck worker durably accepted and woke
                         // for the item, so retain the caller's deferred retry flag.
@@ -2423,9 +2443,7 @@ fn io_uring_poll_recheck_work(ring_id: usize) {
     let Some(state) = state else {
         return;
     };
-    state
-        .poll_recheck_state
-        .store(POLL_RECHECK_IDLE, Ordering::Release);
+    poll_recheck_mark_idle(&state.poll_recheck_state);
     if state.closing.load(Ordering::Acquire) {
         return;
     }
@@ -2603,7 +2621,7 @@ pub struct IoUringState {
     /// Poll recheck state machine (`POLL_RECHECK_IDLE` / `SCHEDULING` /
     /// `QUEUED_CTRL` / `QUEUED_SYS`) preventing premature wake acknowledgement
     /// and ensuring retries wake the exact queue that accepted the recheck.
-    poll_recheck_state: AtomicU8,
+    poll_recheck_state: AtomicU32,
     msg_drain_pending: AtomicBool,
     cq_posted_seq: AtomicU64,
     iowq_inflight: AtomicU32,
@@ -4063,6 +4081,13 @@ fn check_async_polls(state: &IoUringState) -> usize {
                         if write_cqe_slot(state, ud, (revents as u16) as i32, 0).is_some() {
                             reqs.remove(pos)
                         } else {
+                            if let AsyncReqKind::Poll {
+                                ref mut notify_pending,
+                                ..
+                            } = reqs.as_mut_slice()[pos].kind
+                            {
+                                *notify_pending = true;
+                            }
                             None
                         }
                     } else {
@@ -5785,27 +5810,22 @@ fn arm_async_poll_add(
     // Re-probe after arming subscription to close any lost-wakeup race.
     if super::poll::poll_probe(&kind_arc) & watch != 0 {
         if let Some(wq) = io_uring_ctrl_wq() {
-            if state
-                .poll_recheck_state
-                .compare_exchange(
-                    POLL_RECHECK_IDLE,
-                    POLL_RECHECK_SCHEDULING,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
-                .is_ok()
-            {
+            if let Ok(claimed) = poll_recheck_try_claim_scheduling(&state.poll_recheck_state) {
                 if wq
                     .queue_work(io_uring_poll_recheck_work, state.id as usize)
                     .is_ok()
                 {
-                    state
-                        .poll_recheck_state
-                        .store(POLL_RECHECK_QUEUED_CTRL, Ordering::Release);
+                    poll_recheck_commit_state(
+                        &state.poll_recheck_state,
+                        claimed,
+                        POLL_RECHECK_QUEUED_CTRL,
+                    );
                 } else {
-                    state
-                        .poll_recheck_state
-                        .store(POLL_RECHECK_IDLE, Ordering::Release);
+                    poll_recheck_commit_state(
+                        &state.poll_recheck_state,
+                        claimed,
+                        POLL_RECHECK_IDLE,
+                    );
                     check_async_polls(state);
                 }
             }
@@ -9795,6 +9815,7 @@ impl Drop for IoUringFile {
             self.state.closing.store(true, Ordering::Release);
             let _ = IO_URING_RINGS.lock().remove(&self.state.id);
         }
+        drain_deferred_ring_drops();
     }
 }
 
@@ -10090,7 +10111,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         sqpoll_last_audit: spin::Mutex::new(None),
         closing: AtomicBool::new(false),
         live_fd_refs: AtomicUsize::new(1),
-        poll_recheck_state: AtomicU8::new(POLL_RECHECK_IDLE),
+        poll_recheck_state: AtomicU32::new(POLL_RECHECK_IDLE),
         msg_drain_pending: AtomicBool::new(false),
         cq_posted_seq: AtomicU64::new(0),
         iowq_inflight: AtomicU32::new(0),
@@ -26188,7 +26209,7 @@ mod uring_wave4_tests {
             sqpoll_last_audit: spin::Mutex::new(None),
             closing: AtomicBool::new(false),
             live_fd_refs: AtomicUsize::new(0),
-            poll_recheck_state: AtomicU8::new(POLL_RECHECK_IDLE),
+            poll_recheck_state: AtomicU32::new(POLL_RECHECK_IDLE),
             msg_drain_pending: AtomicBool::new(false),
             cq_posted_seq: AtomicU64::new(0),
             iowq_inflight: AtomicU32::new(0),
@@ -28073,7 +28094,7 @@ mod uring_wave4_tests {
                 sqpoll_last_audit: spin::Mutex::new(None),
                 closing: AtomicBool::new(false),
                 live_fd_refs: AtomicUsize::new(0),
-                poll_recheck_state: AtomicU8::new(POLL_RECHECK_IDLE),
+                poll_recheck_state: AtomicU32::new(POLL_RECHECK_IDLE),
                 msg_drain_pending: AtomicBool::new(false),
                 cq_posted_seq: AtomicU64::new(0),
                 iowq_inflight: AtomicU32::new(0),
@@ -31274,7 +31295,7 @@ mod uring_wave4_tests {
             "failed recheck workqueue scheduling must return false so PSI retains notify_pending"
         );
         assert_eq!(
-            ring.poll_recheck_state.load(Ordering::Acquire),
+            ring.poll_recheck_state.load(Ordering::Acquire) & POLL_RECHECK_STATE_MASK,
             POLL_RECHECK_IDLE,
             "failed enqueue must reset poll_recheck_state to IDLE for retry"
         );
@@ -31290,16 +31311,23 @@ mod uring_wave4_tests {
         assert!(marked_pending);
 
         // 2b. Concurrent SCHEDULING state must NOT acknowledge delivery prematurely,
+        //     early worker completion must prevent stale QUEUED commit via generation,
         //     and once ctrl worker is live & preallocated, `try_notify_wait_key`
         //     succeeds non-blockingly and transitions to POLL_RECHECK_QUEUED_CTRL.
-        ring.poll_recheck_state
-            .store(POLL_RECHECK_SCHEDULING, Ordering::Release);
+        let claimed =
+            poll_recheck_try_claim_scheduling(&ring.poll_recheck_state).expect("claim scheduling");
         assert!(
             !crate::wait_key::try_notify_wait_key(wk),
             "in-progress SCHEDULING state must return false instead of acknowledging prematurely"
         );
-        ring.poll_recheck_state
-            .store(POLL_RECHECK_IDLE, Ordering::Release);
+        // Simulate early worker completing before producer commits QUEUED_CTRL:
+        poll_recheck_mark_idle(&ring.poll_recheck_state);
+        poll_recheck_commit_state(&ring.poll_recheck_state, claimed, POLL_RECHECK_QUEUED_CTRL);
+        assert_eq!(
+            ring.poll_recheck_state.load(Ordering::Acquire) & POLL_RECHECK_STATE_MASK,
+            POLL_RECHECK_IDLE,
+            "generation guard must prevent stale QUEUED_CTRL commit after early worker IDLE"
+        );
         if let Some(wq) = ctrl_wq {
             wq.try_preallocate_pending(32).expect("prealloc ctrl wq");
             wq.set_test_virtual_worker_ready(true);
@@ -31308,11 +31336,10 @@ mod uring_wave4_tests {
                 "non-blocking try_notify_wait_key must succeed once ctrl worker is ready"
             );
             assert_eq!(
-                ring.poll_recheck_state.load(Ordering::Acquire),
+                ring.poll_recheck_state.load(Ordering::Acquire) & POLL_RECHECK_STATE_MASK,
                 POLL_RECHECK_QUEUED_CTRL
             );
-            ring.poll_recheck_state
-                .store(POLL_RECHECK_IDLE, Ordering::Release);
+            poll_recheck_mark_idle(&ring.poll_recheck_state);
             wq.clear_test_pending_items();
         }
 
