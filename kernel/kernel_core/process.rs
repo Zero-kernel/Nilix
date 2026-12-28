@@ -537,6 +537,10 @@ pub type CpusetTaskJoinedCallback = fn(u32);
 /// Parameter: cpuset_id (u32)
 pub type CpusetTaskLeftCallback = fn(u32);
 
+/// Cpuset: Callback to kick online CPUs excluded by a cgroup/cpuset mask update.
+/// Parameter: cpu_mask (u64) of CPUs to reschedule/evict.
+pub type CpusetKickCpusCallback = fn(u64);
+
 /// KPTI: Callback to update per-CPU GS-addressable CR3 pair
 ///
 /// Called during context switch to keep the syscall entry/exit assembly's
@@ -3956,6 +3960,13 @@ pub struct MmState {
     /// Cleared in children on `fork()` (POSIX non-inheritance) and reset on `exec()`.
     pub locked_vm_bytes: u64,
 
+    /// Mandatory `RLIMIT_MEMLOCK` charge owned by live `memfd_secret(447)` backings
+    /// materialized by this address space. Lazily allocated on first secretmem
+    /// allocation so normal processes pay zero heap cost, released lock-free by
+    /// `SecretMemlockCharge::drop` when the last backing reference disappears, and
+    /// unaffected by `munlock()`/`munlockall()`/`mprotect(PROT_NONE)`.
+    pub secret_locked_vm_bytes: Option<Arc<core::sync::atomic::AtomicU64>>,
+
     /// Active `mlockall()` flags (`MCL_CURRENT` / `MCL_FUTURE` / `MCL_ONFAULT`).
     /// Cleared on `munlockall()`, `fork()`, and `exec()`.
     pub mlockall_flags: u8,
@@ -4183,9 +4194,12 @@ pub struct MmState {
     /// non-shared lazy-anon VMAs in `mmap_regions` so `reserve_shared_fault_pt`
     /// and `reclaim_empty_shared_fault_pt_capacity` run in O(1) on hot
     /// `mmap`/`munmap` loops instead of scanning `mmap_regions`.
+    /// Stored as `u32` (48-bit x86-64 user VA spans at most ~64M PT frames) so
+    /// adding `secret_locked_vm_bytes` keeps `MmState`/`MmLock` within the 1x
+    /// boot `CoreProcess` budget.
     pub(crate) lazy_anon_cache_valid: bool,
-    pub(crate) lazy_anon_region_count: usize,
-    pub(crate) lazy_pt_bound_slots: usize,
+    pub(crate) lazy_anon_region_count: u32,
+    pub(crate) lazy_pt_bound_slots: u32,
 
     /// Linux 6.3+ `prctl(PR_SET_MDWE)` / `prctl(PR_GET_MDWE)` address-space
     /// Memory-Deny-Write-Execute flags (`MMF_VM_MDWE` / `MMF_VM_MDWE_NO_INHERIT`).
@@ -4542,6 +4556,34 @@ impl MmState {
     }
 
     /// Return `true` if `page_base` belongs to a direct-map-unmapped
+    /// Current mandatory `memfd_secret(447)` locked bytes charged to this address space.
+    #[inline]
+    pub fn secret_locked_vm_bytes(&self) -> u64 {
+        self.secret_locked_vm_bytes
+            .as_ref()
+            .map_or(0, |c| c.load(Ordering::Acquire))
+    }
+
+    /// Combined `RLIMIT_MEMLOCK` usage: voluntary `mlock()`/`mlockall()` bytes plus
+    /// mandatory live `memfd_secret(447)` backing bytes.
+    #[inline]
+    pub fn total_locked_vm_bytes(&self) -> u64 {
+        self.locked_vm_bytes
+            .saturating_add(self.secret_locked_vm_bytes())
+    }
+
+    /// Lazily initialize and return the atomic counter backing `secret_locked_vm_bytes`.
+    pub fn ensure_secret_locked_counter(
+        &mut self,
+    ) -> Result<Arc<core::sync::atomic::AtomicU64>, ()> {
+        if let Some(ref counter) = self.secret_locked_vm_bytes {
+            return Ok(Arc::clone(counter));
+        }
+        let counter = Arc::try_new(core::sync::atomic::AtomicU64::new(0)).map_err(|_| ())?;
+        self.secret_locked_vm_bytes = Some(Arc::clone(&counter));
+        Ok(counter)
+    }
+
     /// `memfd_secret(447)` region (must never be read/written via `phys_to_virt`
     /// by `ptrace`, `process_vm_readv`/`writev`, or coredump).
     #[inline]
@@ -5506,6 +5548,7 @@ impl MmState {
             private_file_resident_pages: 0,
             shared_fault_resident_pages: 0,
             locked_vm_bytes: 0,
+            secret_locked_vm_bytes: None,
             mlockall_flags: 0,
             membarrier_state: 0,
             dumpable: true,
@@ -5712,9 +5755,14 @@ impl MmState {
             return;
         }
         if length > 0 {
-            if let Some(bound) = Self::shared_pt_bound(base, length) {
-                if let Some(next_slots) = self.lazy_pt_bound_slots.checked_add(bound) {
-                    self.lazy_anon_region_count += 1;
+            if let Some(bound) =
+                Self::shared_pt_bound(base, length).and_then(|b| u32::try_from(b).ok())
+            {
+                if let (Some(next_count), Some(next_slots)) = (
+                    self.lazy_anon_region_count.checked_add(1),
+                    self.lazy_pt_bound_slots.checked_add(bound),
+                ) {
+                    self.lazy_anon_region_count = next_count;
                     self.lazy_pt_bound_slots = next_slots;
                     return;
                 }
@@ -5729,7 +5777,9 @@ impl MmState {
             return;
         }
         if length > 0 {
-            if let Some(bound) = Self::shared_pt_bound(base, length) {
+            if let Some(bound) =
+                Self::shared_pt_bound(base, length).and_then(|b| u32::try_from(b).ok())
+            {
                 if self.lazy_anon_region_count > 0 && self.lazy_pt_bound_slots >= bound {
                     self.lazy_anon_region_count -= 1;
                     self.lazy_pt_bound_slots -= bound;
@@ -5744,16 +5794,16 @@ impl MmState {
         if self.lazy_anon_cache_valid {
             return Ok(());
         }
-        let mut count = 0usize;
-        let mut slots = 0usize;
+        let mut count = 0u32;
+        let mut slots = 0u32;
         for (&base, &entry) in self.mmap_regions.iter() {
             if entry.is_lazy_anon() && !entry.is_prot_none() && !entry.is_shared() {
                 let length = entry.len();
                 if length > 0 {
-                    slots = slots
-                        .checked_add(Self::shared_pt_bound(base, length).ok_or(())?)
-                        .ok_or(())?;
-                    count += 1;
+                    let bound = u32::try_from(Self::shared_pt_bound(base, length).ok_or(())?)
+                        .map_err(|_| ())?;
+                    slots = slots.checked_add(bound).ok_or(())?;
+                    count = count.checked_add(1).ok_or(())?;
                 }
             }
         }
@@ -5782,7 +5832,7 @@ impl MmState {
     ) -> Result<(), ()> {
         self.sync_lazy_anon_cache()?;
         let mut additional = extra_slots
-            .checked_add(self.lazy_pt_bound_slots)
+            .checked_add(self.lazy_pt_bound_slots as usize)
             .ok_or(())?;
         for (&base, region) in self.shared_regions.iter() {
             let length = region.page_count.checked_mul(0x1000).ok_or(())?;
@@ -6951,6 +7001,9 @@ impl FdState {
         cloexec: bool,
         limit: i32,
     ) -> Option<i32> {
+        if self.owners == 0 {
+            return None;
+        }
         let fd = self.next_available_fd_from(min_fd, limit)?;
         self.prepare_fd_reservation_storage_for(fd, cloexec).ok()?;
         crate::cgroup::try_charge_fds(self.charge_cgroup, 1).ok()?;
@@ -6968,7 +7021,7 @@ impl FdState {
         Some(fd)
     }
 
-    fn commit_reserved_fd(&mut self, fd: i32, desc: FileDescriptor) {
+    pub(crate) fn commit_reserved_fd(&mut self, fd: i32, desc: FileDescriptor) {
         assert!(
             self.fd_is_reserved(fd) && !self.fd_table.contains_key(&fd),
             "R180-23: invalid or occupied FD reservation at commit"
@@ -7008,9 +7061,24 @@ impl FdState {
         self.fds_charged_count = next_installed_count;
     }
 
+    /// Fallibly publish into a reserved slot, returning `Err(desc)` if the
+    /// owning table was already torn down (`owners == 0`) or its reservation
+    /// was cleared concurrently (e.g. async `io-wq` completion racing exit).
+    pub(crate) fn try_commit_reserved_fd(
+        &mut self,
+        fd: i32,
+        desc: FileDescriptor,
+    ) -> Result<(), FileDescriptor> {
+        if self.owners == 0 || !self.fd_is_reserved(fd) || self.fd_table.contains_key(&fd) {
+            return Err(desc);
+        }
+        self.commit_reserved_fd(fd, desc);
+        Ok(())
+    }
+
     /// Cancel one reservation and return its files.max credit. Idempotent false
     /// on stale/mismatched tokens so a double-cancel cannot undercharge.
-    fn cancel_fd_reservation(&mut self, fd: i32) -> bool {
+    pub(crate) fn cancel_fd_reservation(&mut self, fd: i32) -> bool {
         if !self.fd_is_reserved(fd) || self.fd_reservations_charged_count == 0 {
             return false;
         }
@@ -7042,7 +7110,7 @@ impl FdState {
     ///
     /// 关闭文件描述符时使用，描述符的 Drop 会自动处理资源清理
     /// 同时清除 CLOEXEC 标记
-    fn remove_fd(&mut self, fd: i32, cap_table: &CapTable) -> Option<FileDescriptor> {
+    pub(crate) fn remove_fd(&mut self, fd: i32, cap_table: &CapTable) -> Option<FileDescriptor> {
         if fd < 0 || self.fd_is_reserved(fd) {
             return None;
         }
@@ -7293,6 +7361,11 @@ impl FdState {
         self.owners == 0
     }
 
+    #[cfg(test)]
+    pub(crate) fn release_owner_for_test(&mut self) -> bool {
+        self.release_owner()
+    }
+
     /// Tasks currently holding this table.
     pub(crate) fn owners(&self) -> usize {
         self.owners
@@ -7320,6 +7393,92 @@ impl FdState {
             return None;
         }
         self.fd_table.get(&fd)
+    }
+
+    #[inline]
+    fn map_cap_increment_error(err: cap::CapError) -> SyscallError {
+        match err {
+            cap::CapError::OutOfMemory => SyscallError::EMFILE,
+            _ => SyscallError::EBADF,
+        }
+    }
+
+    /// Atomically clone `oldfd`, acquire its capability refcount (if any), and
+    /// publish the new FD at the lowest available slot `>= min_fd` under a
+    /// single `FilesTable` lock guard.
+    ///
+    /// Acquiring the capability refcount BEFORE inserting into `fd_table`
+    /// prevents sibling `close()` from observing an unreferenced FD or revoking
+    /// the capability between clone and publish; any allocation/EMFILE failure
+    /// rolls the refcount back before returning.
+    pub(crate) fn dup_from_with_cloexec(
+        &mut self,
+        oldfd: i32,
+        min_fd: i32,
+        cloexec: bool,
+        limit: i32,
+        cap_table: &CapTable,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<i32, SyscallError> {
+        let src = self.get_fd_direct(oldfd).ok_or(SyscallError::EBADF)?;
+        let cloned = src.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
+        let cid = cloned.cap_id();
+        if let Some(cid) = cid {
+            if let Err(err) = cap_table.increment_refcount(cid) {
+                *rejected_out = Some(cloned);
+                return Err(Self::map_cap_increment_error(err));
+            }
+        }
+        match self.allocate_fd_from_with_cloexec(cloned, min_fd, cloexec, limit) {
+            Ok(fd) => Ok(fd),
+            Err(rejected) => {
+                if let Some(cid) = cid {
+                    let _ = cap_table.decrement_refcount_or_revoke(cid);
+                }
+                *rejected_out = Some(rejected);
+                Err(SyscallError::EMFILE)
+            }
+        }
+    }
+
+    /// Atomically clone `oldfd`, acquire its capability refcount (if any), and
+    /// install/replace `newfd` under a single `FilesTable` lock guard.
+    ///
+    /// Incrementing the source capability refcount BEFORE `replace_fd_charged_with_cloexec`
+    /// ensures both that sibling `close()` cannot observe an unreferenced FD and
+    /// that replacing an FD sharing the same `CapId` never transiently drops the
+    /// refcount to zero.
+    pub(crate) fn dup_replace_with_cloexec(
+        &mut self,
+        oldfd: i32,
+        newfd: i32,
+        cloexec: bool,
+        limit: i32,
+        cap_table: &CapTable,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<Option<FileDescriptor>, SyscallError> {
+        if newfd >= limit {
+            return Err(SyscallError::EBADF);
+        }
+        let src = self.get_fd_direct(oldfd).ok_or(SyscallError::EBADF)?;
+        let cloned = src.try_clone_box().map_err(|_| SyscallError::ENOMEM)?;
+        let cid = cloned.cap_id();
+        if let Some(cid) = cid {
+            if let Err(err) = cap_table.increment_refcount(cid) {
+                *rejected_out = Some(cloned);
+                return Err(Self::map_cap_increment_error(err));
+            }
+        }
+        match self.replace_fd_charged_with_cloexec(newfd, cloned, cloexec, limit, cap_table) {
+            Ok(displaced) => Ok(displaced),
+            Err(rejected) => {
+                if let Some(cid) = cid {
+                    let _ = cap_table.decrement_refcount_or_revoke(cid);
+                }
+                *rejected_out = Some(rejected);
+                Err(SyscallError::EMFILE)
+            }
+        }
     }
 
     /// Single-lock fast `dup(oldfd)` for both cap-free and cap-bearing descriptors
@@ -7353,6 +7512,9 @@ impl FdState {
         cap_table: &CapTable,
         rejected_out: &mut Option<FileDescriptor>,
     ) -> Result<i32, SyscallError> {
+        if self.charge_cgroup != 0 {
+            return self.dup_from_with_cloexec(oldfd, 0, cloexec, limit, cap_table, rejected_out);
+        }
         let src = match self.get_fd_direct(oldfd) {
             Some(d) => d,
             None => return Err(SyscallError::EBADF),
@@ -7362,20 +7524,6 @@ impl FdState {
             Err(()) => return Err(SyscallError::ENOMEM),
         };
         let cid = cloned.cap_id();
-        if self.charge_cgroup != 0 {
-            return match self.allocate_fd_from_with_cloexec(cloned, 0, cloexec, limit) {
-                Ok(fd) => {
-                    if let Some(cid) = cid {
-                        let _ = cap_table.increment_refcount(cid);
-                    }
-                    Ok(fd)
-                }
-                Err(rejected) => {
-                    *rejected_out = Some(rejected);
-                    Err(SyscallError::EMFILE)
-                }
-            };
-        }
         let upper = limit.min(MAX_FD);
         let chosen = if self.fd_reservations_charged_count == 0 {
             let mut cand = 0i32;
@@ -7414,18 +7562,31 @@ impl FdState {
             *rejected_out = Some(cloned);
             return Err(SyscallError::ENOMEM);
         }
+        if cloexec && self.cloexec_fds.ensure_capacity_for_fd(fd).is_err() {
+            *rejected_out = Some(cloned);
+            return Err(SyscallError::ENOMEM);
+        }
         let Some(next_charged) = self.fds_charged_count.checked_add(1) else {
             *rejected_out = Some(cloned);
             return Err(SyscallError::ENOMEM);
         };
+        if let Some(cid) = cid {
+            if let Err(err) = cap_table.increment_refcount(cid) {
+                *rejected_out = Some(cloned);
+                return Err(Self::map_cap_increment_error(err));
+            }
+        }
         if let Err((_fd, rejected)) = self.fd_table.insert_unique_reserved(fd, cloned) {
+            if let Some(cid) = cid {
+                let _ = cap_table.decrement_refcount_or_revoke(cid);
+            }
             *rejected_out = Some(rejected);
             return Err(SyscallError::EMFILE);
         }
-        self.fds_charged_count = next_charged;
-        if let Some(cid) = cid {
-            let _ = cap_table.increment_refcount(cid);
+        if cloexec {
+            let _ = self.cloexec_fds.insert_reserved(fd);
         }
+        self.fds_charged_count = next_charged;
         Ok(fd)
     }
 
@@ -7638,9 +7799,19 @@ impl FdState {
             *rejected_out = Some(cloned);
             return Some(Err(SyscallError::ENOMEM));
         };
+        if let Some(cid) = cid {
+            if let Err(err) = cap_table.increment_refcount(cid) {
+                *rejected_out = Some(cloned);
+                return Some(Err(Self::map_cap_increment_error(err)));
+            }
+        }
         // Single-pass non-displacing insert: O(1) tail push when `newfd > last_k`;
-        // on duplicate key (`newfd` already occupied) fall back to slow displacing path.
+        // on duplicate key (`newfd` already occupied) roll back the refcount and
+        // fall back to slow displacing path.
         if let Err((_fd, rejected)) = self.fd_table.insert_unique_reserved(newfd, cloned) {
+            if let Some(cid) = cid {
+                let _ = cap_table.decrement_refcount_or_revoke(cid);
+            }
             *rejected_out = Some(rejected);
             return None;
         }
@@ -7648,9 +7819,6 @@ impl FdState {
             let _ = self.cloexec_fds.insert_reserved(newfd);
         }
         self.fds_charged_count = next_charged;
-        if let Some(cid) = cid {
-            let _ = cap_table.increment_refcount(cid);
-        }
         Some(Ok(newfd))
     }
 
@@ -9708,6 +9876,12 @@ pub struct Process {
     /// 避免 SIGSTOP 覆盖 Blocked 状态导致丢失唤醒（H-34）。
     pub stopped: bool,
 
+    /// Address of the `ipc::WaitQueue` currently holding this task's queued
+    /// entry (`0` when not queued). Set on enqueue and cleared on dequeue under
+    /// the PCB lock so `finish_wait()` skips O(N) `cancel_wait()` scans on normal
+    /// wakeups while still detecting signal-readied stale entries in O(1).
+    pub waitq_addr: usize,
+
     /// 挂起的信号位图（1-64）
     pub pending_signals: PendingSignals,
 
@@ -11163,6 +11337,7 @@ impl Process {
                 exe_path: _,
                 state: _,
                 stopped: _,
+                waitq_addr: _,
                 pending_signals: _,
                 blocked: _,
                 sigactions: _,
@@ -11360,6 +11535,7 @@ impl Process {
         addr_of_mut!((*dst).exe_path).write(None);
         addr_of_mut!((*dst).state).write(ProcessState::Ready);
         addr_of_mut!((*dst).stopped).write(false); // Job-control stop flag starts cleared
+        addr_of_mut!((*dst).waitq_addr).write(0);
         addr_of_mut!((*dst).pending_signals).write(PendingSignals::new());
         // M0 item 5: signal-handler state born clean (no handlers, empty mask,
         // no live handler frame).
@@ -11661,6 +11837,9 @@ impl Process {
     /// at or above `min_fd`, including 0..2 when explicitly requested, while
     /// skipping every in-flight reservation bit.
     pub fn reserve_fd_from_with_cloexec(&mut self, min_fd: i32, cloexec: bool) -> Option<i32> {
+        if self.files_released {
+            return None;
+        }
         let limit = self.effective_fd_limit();
         self.files
             .lock()
@@ -11694,6 +11873,15 @@ impl Process {
     /// different hierarchy from the one originally charged.
     pub fn total_fd_charge_count(&self) -> u64 {
         self.files.lock().total_fd_charge_count()
+    }
+
+    /// True if this process's FD table cannot safely have its cgroup ownership
+    /// re-pointed right now (either still shared via `CLONE_FILES` or holding an
+    /// in-flight `FdPublicationReservation` whose cancel/commit may run from a
+    /// departed sibling or async worker).
+    pub fn has_unmovable_fd_reservations(&self) -> bool {
+        let files = self.files.lock();
+        files.owners() > 1 || files.fd_reservations_charged_count != 0
     }
 
     /// Re-point cgroup membership. The caller has already moved every movable
@@ -11741,6 +11929,46 @@ impl Process {
         self.files
             .lock()
             .allocate_fd_from_with_cloexec(desc, min_fd, cloexec, limit)
+    }
+
+    /// Atomically clone `oldfd`, acquire its capability refcount, and publish
+    /// the new descriptor at the lowest slot `>= min_fd` under one `files.lock()`.
+    pub fn dup_fd_from_with_cloexec(
+        &mut self,
+        oldfd: i32,
+        min_fd: i32,
+        cloexec: bool,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<i32, SyscallError> {
+        let limit = self.effective_fd_limit();
+        self.files.lock().dup_from_with_cloexec(
+            oldfd,
+            min_fd,
+            cloexec,
+            limit,
+            &self.cap_table,
+            rejected_out,
+        )
+    }
+
+    /// Atomically clone `oldfd`, acquire its capability refcount, and install or
+    /// replace `newfd` under one `files.lock()`.
+    pub fn dup_fd_replace_with_cloexec(
+        &mut self,
+        oldfd: i32,
+        newfd: i32,
+        cloexec: bool,
+        rejected_out: &mut Option<FileDescriptor>,
+    ) -> Result<Option<FileDescriptor>, SyscallError> {
+        let limit = self.effective_fd_limit();
+        self.files.lock().dup_replace_with_cloexec(
+            oldfd,
+            newfd,
+            cloexec,
+            limit,
+            &self.cap_table,
+            rejected_out,
+        )
     }
 
     /// 获取指定 fd 对应的描述符引用
@@ -12496,6 +12724,13 @@ impl Process {
         ) || self.stopped;
         let starts_new_epoch = self.state != ProcessState::Ready || self.stopped || on_cpu;
         self.state = ProcessState::Ready;
+        if !(self.sleep_uninterruptible.load(Ordering::Acquire)
+            && self.active_sleep_deadline(now_tick).is_some())
+        {
+            if let Some(ref wd) = self.watchdog_handle {
+                let _ = trace::watchdog::try_pause_uninterruptible(wd);
+            }
+        }
         if waking_from_non_runnable && self.sched_policy == crate::sched_policy::SCHED_DEADLINE {
             self.dl.needs_cbs_wakeup = true;
         }
@@ -12525,6 +12760,9 @@ impl Process {
     #[inline]
     pub fn enter_running_at(&mut self, now_tick: u64) {
         self.state = ProcessState::Running;
+        if let Some(ref wd) = self.watchdog_handle {
+            let _ = trace::watchdog::try_pause_uninterruptible(wd);
+        }
         self.wait_ticks = 0;
         self.wait_age_tick = now_tick;
     }
@@ -12779,6 +13017,8 @@ impl Process {
             return Err(SyscallError::EPERM);
         }
         let credentials = authorization.read();
+        let (audit_uid, audit_gid, audit_user_ns_id) =
+            host_audit_ids_from_creds(&credentials, &self.user_ns);
         let proc_ctx = LsmProcessCtx::new(
             self.pid,
             self.tgid,
@@ -12786,7 +13026,8 @@ impl Process {
             credentials.gid,
             credentials.euid,
             credentials.egid,
-        );
+        )
+        .with_audit_ids(audit_uid, audit_gid, audit_user_ns_id);
         lsm::hook_task_cap_modify(&proc_ctx, cap::CapId::INVALID, lsm::cap_op::ALLOCATE)
             .map_err(|_| SyscallError::EPERM)?;
         let capability = authority
@@ -12830,6 +13071,8 @@ impl Process {
             return Err(SyscallError::EPERM);
         }
         let credentials = authorization.read();
+        let (audit_uid, audit_gid, audit_user_ns_id) =
+            host_audit_ids_from_creds(&credentials, &self.user_ns);
         let proc_ctx = LsmProcessCtx::new(
             self.pid,
             self.tgid,
@@ -12837,7 +13080,8 @@ impl Process {
             credentials.gid,
             credentials.euid,
             credentials.egid,
-        );
+        )
+        .with_audit_ids(audit_uid, audit_gid, audit_user_ns_id);
         if !lsm::is_permissive_noop() {
             lsm::hook_task_cap_modify(&proc_ctx, cap::CapId::INVALID, lsm::cap_op::ALLOCATE)
                 .map_err(|_| SyscallError::EPERM)?;
@@ -12870,6 +13114,35 @@ impl Process {
         Ok(CapabilityTableInheritance { table })
     }
 
+    /// Clone this process's capability table for a non-`CLONE_THREAD` `clone()` /
+    /// `vfork()` while the caller already holds `parent_files` (`FilesTable ->
+    /// CapTable` lock order). When `self.capability_table_is_shared()` is true,
+    /// reconciles every cloned fd-backed capability's refcount to the exact
+    /// descriptor histogram inherited by the child (#434 cap-2).
+    pub(crate) fn clone_capability_table_for_non_thread_clone(
+        &self,
+        fd_snapshot: &[(i32, FileDescriptor, bool)],
+        share_files: bool,
+        parent_files: &FdState,
+    ) -> Result<CapabilityTableInheritance, ()> {
+        if self.capability_table_is_shared() {
+            let counts = if share_files {
+                build_cap_refcount_histogram(
+                    parent_files.fd_table.values(),
+                    parent_files.fd_table.len(),
+                )?
+            } else {
+                build_cap_refcount_histogram(
+                    fd_snapshot.iter().map(|(_, desc, _)| desc),
+                    fd_snapshot.len(),
+                )?
+            };
+            self.try_clone_capability_table_for_fork(Some(&counts))
+        } else {
+            self.try_clone_capability_table_for_fork(None)
+        }
+    }
+
     /// Populate an unpublished child's already-allocated empty `CapTable`
     /// directly during `fork()`, avoiding allocating and immediately dropping
     /// a second `Arc<CapTable>`.
@@ -12896,8 +13169,24 @@ impl Process {
     }
 
     #[inline]
-    pub(crate) fn capability_increment_refcount(&self, cap_id: cap::CapId) {
-        let _ = self.cap_table.increment_refcount(cap_id);
+    #[must_use = "capability refcount increment can fail if the slot was concurrently revoked"]
+    pub(crate) fn capability_increment_refcount(
+        &self,
+        cap_id: cap::CapId,
+    ) -> Result<(), cap::CapError> {
+        self.cap_table.increment_refcount(cap_id)
+    }
+
+    #[inline]
+    #[must_use = "pipe capability increment fails if the CapId is foreign, mismatched, or revoked"]
+    pub(crate) fn capability_increment_pipe_refcount(
+        &self,
+        cap_id: cap::CapId,
+        pipe_id: u64,
+        end_type: cap::PipeEndType,
+    ) -> Result<(), cap::CapError> {
+        self.cap_table
+            .increment_pipe_refcount(cap_id, pipe_id, end_type)
     }
 
     #[inline]
@@ -13902,6 +14191,7 @@ static FUTEX_EXEC: spin::Once<FutexExecCallback> = spin::Once::new();
 static CPUSET_TASK_JOINED: spin::Once<CpusetTaskJoinedCallback> = spin::Once::new();
 /// Cpuset: Task left callback (for process exit)
 static CPUSET_TASK_LEFT: spin::Once<CpusetTaskLeftCallback> = spin::Once::new();
+static CPUSET_KICK_CPUS: spin::Once<CpusetKickCpusCallback> = spin::Once::new();
 
 /// Issue #109 §4.2: lock-free cached physical address of the boot PML4 root.
 ///
@@ -14897,6 +15187,7 @@ fn try_pop_recycled_pcb_for_fork(
                 exe_path: _,
                 state: _,
                 stopped: _,
+                waitq_addr: _,
                 pending_signals: _,
                 blocked: _,
                 sigactions: _,
@@ -15095,6 +15386,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.exe_path = None;
         proc.state = ProcessState::Ready;
         proc.stopped = false;
+        proc.waitq_addr = 0;
         proc.pending_signals = PendingSignals::new();
         proc.blocked = 0;
         // sigactions already reset on park
@@ -15940,7 +16232,7 @@ fn create_process_arc_inner<N: IntoProcessNameSnapshot>(
             // so `watchdog_handle` installs under the SAME PCB lock (avoiding an
             // extra post-publish `process.lock()` on every fork/clone). On any
             // publish failure, `cleanup_unpublished_process_resources` unregisters it.
-            let now_ms = time::current_timestamp_ms();
+            let now_ms = time::monotonic_ns() / 1_000_000;
             let cfg = WatchdogConfig {
                 task_id: pid as u64,
                 timeout_ms: WATCHDOG_TIMEOUT_MS,
@@ -16295,7 +16587,7 @@ fn create_process_in_namespace_inner<N: IntoProcessNameSnapshot>(
 
     // Observability: Register watchdog for hung-task detection.
     // Best-effort registration - failure is logged but doesn't fail process creation.
-    let now_ms = time::current_timestamp_ms();
+    let now_ms = time::monotonic_ns() / 1_000_000;
     let cfg = WatchdogConfig {
         task_id: pid as u64,
         timeout_ms: WATCHDOG_TIMEOUT_MS,
@@ -17257,16 +17549,24 @@ pub fn any_live_process_uses_session_keyring(session_serial: i32, exclude_pid: P
     if session_serial <= 0 {
         return false;
     }
+    // Keep new PCB publication frozen across two passes while holding
+    // `PROCESS_TABLE.read()`. A previously published child PCB at a lower
+    // slot can inherit `session_keyring` from a parent at a higher slot right
+    // before the parent clears its binding during exit; the second pass is
+    // guaranteed to observe the child and no new child can be published while
+    // the read lock is held.
     let table = PROCESS_TABLE.read();
-    for slot in table.iter() {
-        if let Some(p_arc) = slot {
-            let p = p_arc.lock();
-            if p.pid != exclude_pid
-                && p.session_keyring == session_serial
-                && p.state != ProcessState::Zombie
-                && p.state != ProcessState::Terminated
-            {
-                return true;
+    for _ in 0..2 {
+        for slot in table.iter() {
+            if let Some(p_arc) = slot {
+                let p = p_arc.lock();
+                if p.pid != exclude_pid
+                    && p.session_keyring == session_serial
+                    && p.state != ProcessState::Zombie
+                    && p.state != ProcessState::Terminated
+                {
+                    return true;
+                }
             }
         }
     }
@@ -18974,9 +19274,12 @@ struct SyscallEntryCacheSlot {
     blocked_sig_seq: AtomicU64,
     sigactions_non_dfl_mask: AtomicU64,
     personality: AtomicU64,
+    // Cache line 4 (64 bytes, touched only for non-root user namespaces)
+    audit_host_euid_egid: AtomicU64,
+    audit_user_ns_id: AtomicU64,
 }
 
-const _: () = assert!(core::mem::size_of::<SyscallEntryCacheSlot>() == 256);
+const _: () = assert!(core::mem::size_of::<SyscallEntryCacheSlot>() == 320);
 
 impl SyscallEntryCacheSlot {
     const fn new() -> Self {
@@ -19013,6 +19316,8 @@ impl SyscallEntryCacheSlot {
             blocked_sig_seq: AtomicU64::new(0),
             sigactions_non_dfl_mask: AtomicU64::new(u64::MAX),
             personality: AtomicU64::new(0),
+            audit_host_euid_egid: AtomicU64::new(0),
+            audit_user_ns_id: AtomicU64::new(0),
         }
     }
 }
@@ -19154,6 +19459,16 @@ fn try_read_syscall_entry_cache(
     let cached_ns_tid = slot.ns_tid.load(Ordering::Relaxed);
     let uid_gid = slot.uid_gid.load(Ordering::Relaxed);
     let euid_egid = slot.euid_egid.load(Ordering::Relaxed);
+    let meta_flags = slot.meta_flags.load(Ordering::Relaxed);
+    let is_root_user_ns_cached = ((meta_flags >> 41) & 1) != 0;
+    let (audit_host_euid_egid, audit_user_ns_id) = if is_root_user_ns_cached {
+        (euid_egid, audit::AuditSubject::ROOT_USER_NS_ID)
+    } else {
+        (
+            slot.audit_host_euid_egid.load(Ordering::Relaxed),
+            slot.audit_user_ns_id.load(Ordering::Relaxed),
+        )
+    };
 
     let fast_cache = if syscall_needs_extended_entry_cache(syscall_num) {
         let suid_sgid = slot.suid_sgid.load(Ordering::Relaxed);
@@ -19161,7 +19476,6 @@ fn try_read_syscall_entry_cache(
         let blocked = slot.blocked.load(Ordering::Relaxed);
         let altstack_sp = slot.altstack_sp.load(Ordering::Relaxed);
         let altstack_size = slot.altstack_size.load(Ordering::Relaxed);
-        let meta_flags = slot.meta_flags.load(Ordering::Relaxed);
         let cgroup_id = slot.cgroup_id.load(Ordering::Relaxed);
         let rlim_nofile_packed = slot.rlim_nofile_packed.load(Ordering::Relaxed);
         let (
@@ -19233,6 +19547,11 @@ fn try_read_syscall_entry_cache(
             euid: euid_egid as u32,
             egid: (euid_egid >> 32) as u32,
         }),
+        audit_ids: Some((
+            audit_host_euid_egid as u32,
+            (audit_host_euid_egid >> 32) as u32,
+            audit_user_ns_id,
+        )),
         fast_ns_id,
         fast_cache,
         fast_clean_tail: syscall_clean_tail_eligible_with_args(syscall_num, args),
@@ -19251,6 +19570,7 @@ fn populate_syscall_entry_cache(
     ns_tgid: usize,
     ns_tid: usize,
     creds: CredentialIds,
+    audit_ids: (u32, u32, u64),
     ext: SyscallEntryFastCache,
     line2: SyscallEntryLine2,
 ) {
@@ -19334,6 +19654,11 @@ fn populate_syscall_entry_cache(
             slot.sigactions_non_dfl_mask
                 .store(line2.sigactions_non_dfl_mask, Ordering::Relaxed);
             slot.personality.store(line2.personality, Ordering::Relaxed);
+            slot.audit_host_euid_egid.store(
+                (audit_ids.0 as u64) | ((audit_ids.1 as u64) << 32),
+                Ordering::Relaxed,
+            );
+            slot.audit_user_ns_id.store(audit_ids.2, Ordering::Relaxed);
             slot.seq.store(s.wrapping_add(2), Ordering::Release);
         }
     });
@@ -19357,6 +19682,10 @@ pub enum SyscallEntryState {
         verdict: SeccompVerdict,
         tgid: ProcessId,
         creds: Option<CredentialIds>,
+        /// Host-mapped `(euid, egid, user_ns_id)` for audit/seccomp emission.
+        /// `None` means a cached non-root user_ns task whose host mapping is
+        /// resolved lazily only if an audit/seccomp record is actually emitted.
+        audit_ids: Option<(u32, u32, u64)>,
         /// Pre-resolved namespace ID for `sys_getpid` (39) or `sys_gettid` (186):
         /// `Some(Ok(id))` or `Some(Err(()))` (EFAULT on missing ns translation).
         fast_ns_id: Option<Result<usize, ()>>,
@@ -19388,6 +19717,7 @@ impl core::fmt::Debug for SyscallEntryState {
                 verdict,
                 tgid,
                 creds,
+                audit_ids,
                 fast_ns_id,
                 fast_cache,
                 fast_clean_tail,
@@ -19399,6 +19729,7 @@ impl core::fmt::Debug for SyscallEntryState {
                 .field("verdict", verdict)
                 .field("tgid", tgid)
                 .field("creds", creds)
+                .field("audit_ids", audit_ids)
                 .field("fast_ns_id", fast_ns_id)
                 .field("fast_cache", fast_cache)
                 .field("fast_clean_tail", fast_clean_tail)
@@ -19492,6 +19823,27 @@ impl FastLeafSlot {
         #[cfg(not(target_os = "none"))]
         {
             0
+        }
+    }
+
+    /// Snapshot the cached invoking host-mapped `(euid | (egid << 32), user_ns_id)`
+    /// for audit attribution. Root user-namespace callers reuse `euid_egid` on
+    /// cache line 0 without touching cache line 4.
+    #[inline(always)]
+    pub fn audit_host_ids(&self, euid_egid: u64, is_root_user_ns: bool) -> (u64, u64) {
+        if is_root_user_ns {
+            return (euid_egid, audit::AuditSubject::ROOT_USER_NS_ID);
+        }
+        #[cfg(target_os = "none")]
+        {
+            (
+                self.slot.audit_host_euid_egid.load(Ordering::Relaxed),
+                self.slot.audit_user_ns_id.load(Ordering::Relaxed),
+            )
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            (euid_egid, audit::AuditSubject::ROOT_USER_NS_ID)
         }
     }
 
@@ -20433,7 +20785,13 @@ pub fn syscall_entry_prepare(
             // Retire any signal frames abandoned by `siglongjmp()` once user
             // RSP has unwound past them, restoring FastLeafSlot eligibility.
             let user_rsp = unsafe { (*(frame_ptr as *const crate::syscall::SyscallFrame)).rsp };
-            proc.signal_frames.retire_unwound(user_rsp);
+            if proc.signal_frames.retire_unwound(user_rsp) > 0 {
+                crate::probes::sync_uprobe_steps_sig_depth(
+                    proc.pid,
+                    proc.signal_frames.depth(),
+                    None,
+                );
+            }
         }
     } else if want_snapshot
         || matches!(syscall_num, 15 | 59 | 322 | 517)
@@ -20448,16 +20806,25 @@ pub fn syscall_entry_prepare(
         proc.saved_frame_owner = 0;
     }
     let exec_handoff = matches!(decision, SyscallSafePoint::ExecHandoff);
-    let verdict = if exec_handoff {
-        SeccompVerdict::allow()
+    // Snapshot the immutable seccomp/pledge evaluation inputs under `proc.lock()`
+    // (O(1) `Arc::clone`, zero heap allocation) so filter interpretation runs
+    // strictly AFTER releasing both `proc.lock()` and `PROCESS_TABLE.read()`.
+    let seccomp_eval_job = if exec_handoff {
+        None
     } else {
-        evaluate_seccomp_locked(&proc, syscall_num, args)
+        capture_seccomp_eval_job_locked(&proc)
     };
     let tgid = proc.tgid;
-    let (creds, creds_extra) = match proc.credentials.try_read() {
+    let entry_user_ns_id = if proc.user_ns.is_root() {
+        audit::AuditSubject::ROOT_USER_NS_ID
+    } else {
+        proc.user_ns.id().raw()
+    };
+    let (creds, audit_ids, creds_extra) = match proc.credentials.try_read() {
         Some(c) => {
             let [uid, euid, suid, fsuid] = c.visible_uids(&proc.user_ns);
             let [gid, egid, sgid, fsgid] = c.visible_gids(&proc.user_ns);
+            let host_audit_ids = host_audit_ids_from_creds(&c, &proc.user_ns);
             (
                 Some(CredentialIds {
                     uid,
@@ -20465,6 +20832,7 @@ pub fn syscall_entry_prepare(
                     euid,
                     egid,
                 }),
+                Some(host_audit_ids),
                 Some((
                     suid,
                     sgid,
@@ -20478,7 +20846,15 @@ pub fn syscall_entry_prepare(
                 )),
             )
         }
-        None => (None, None),
+        None => (
+            None,
+            Some((
+                audit::AuditSubject::UNKNOWN_ID,
+                audit::AuditSubject::UNKNOWN_ID,
+                entry_user_ns_id,
+            )),
+            None,
+        ),
     };
     let ns_tid_opt = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain);
     let ns_tgid_opt = if proc.tgid != proc.pid {
@@ -20690,14 +21066,30 @@ pub fn syscall_entry_prepare(
                 (c, ntgid, ntid, ext, line2)
             });
         drop(table);
+        let verdict = match seccomp_eval_job {
+            Some(job) => job.evaluate(syscall_num, args),
+            None => SeccompVerdict::allow(),
+        };
         let fast_cache = if syscall_needs_extended_entry_cache(syscall_num) {
             cache_payload.as_ref().map(|(_, _, _, ext, _)| *ext)
         } else {
             None
         };
         #[cfg(target_os = "none")]
-        if let Some((c, ntgid, ntid, ext, line2)) = cache_payload {
-            populate_syscall_entry_cache(entry_event_seq, pid, tgid, ntgid, ntid, c, ext, line2);
+        if let (Some((c, ntgid, ntid, ext, line2)), Some(entry_audit_ids)) =
+            (cache_payload, audit_ids)
+        {
+            populate_syscall_entry_cache(
+                entry_event_seq,
+                pid,
+                tgid,
+                ntgid,
+                ntid,
+                c,
+                entry_audit_ids,
+                ext,
+                line2,
+            );
         }
         return SyscallEntryState::Ready {
             proc_arc: None,
@@ -20705,6 +21097,7 @@ pub fn syscall_entry_prepare(
             verdict,
             tgid,
             creds,
+            audit_ids,
             fast_ns_id,
             fast_cache,
             fast_clean_tail: true,
@@ -20746,6 +21139,10 @@ pub fn syscall_entry_prepare(
         (c, ntgid, ntid, ext, line2)
     });
     drop(table);
+    let verdict = match seccomp_eval_job {
+        Some(job) => job.evaluate(syscall_num, args),
+        None => SeccompVerdict::allow(),
+    };
     if let Some((group, released)) = retarget {
         retarget_shared_signals_mask(pid, &group, released);
     }
@@ -20755,8 +21152,19 @@ pub fn syscall_entry_prepare(
         None
     };
     #[cfg(target_os = "none")]
-    if let Some((c, ntgid, ntid, ext, line2)) = cache_payload {
-        populate_syscall_entry_cache(entry_event_seq, pid, tgid, ntgid, ntid, c, ext, line2);
+    if let (Some((c, ntgid, ntid, ext, line2)), Some(entry_audit_ids)) = (cache_payload, audit_ids)
+    {
+        populate_syscall_entry_cache(
+            entry_event_seq,
+            pid,
+            tgid,
+            ntgid,
+            ntid,
+            c,
+            entry_audit_ids,
+            ext,
+            line2,
+        );
     }
     SyscallEntryState::Ready {
         proc_arc: Some(proc_arc),
@@ -20764,6 +21172,7 @@ pub fn syscall_entry_prepare(
         verdict,
         tgid,
         creds,
+        audit_ids,
         fast_ns_id,
         fast_cache,
         fast_clean_tail: false,
@@ -20953,6 +21362,7 @@ pub(crate) fn request_process_exit_locked(
         proc.sleep_until_ns.store(0, Ordering::Release);
     }
     proc.pending_kill.store(true, Ordering::Release);
+    register_emergency_alloc_pid(proc.pid);
     bump_syscall_slow_event_seq();
 
     let transitioned = needs_ready || (proc.state == ProcessState::Ready && was_stopped);
@@ -21140,6 +21550,7 @@ fn ptrace_barrier_state(proc: &Process, pid: ProcessId, generation: u64) -> Stop
 pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<i32> {
     use x86_64::instructions::interrupts;
 
+    notify_job_stopped(pid);
     let entered_with_interrupts = interrupts::are_enabled();
     let mut attempted_schedule = false;
     loop {
@@ -21233,7 +21644,10 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
             StopBarrierState::Wait => {}
         }
         if attempted_schedule {
+            let cpu_id = cpu_local::current_cpu_id();
+            trace::watchdog::cpu_enter_idle(cpu_id, crate::time::monotonic_ns() / 1_000_000);
             interrupts::enable_and_hlt();
+            trace::watchdog::cpu_heartbeat(cpu_id, crate::time::monotonic_ns() / 1_000_000);
             attempted_schedule = false;
         } else {
             interrupts::enable();
@@ -21264,6 +21678,7 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
 pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, defer_fatal: bool) {
     use x86_64::instructions::interrupts;
 
+    notify_job_stopped(pid);
     let entered_with_interrupts = interrupts::are_enabled();
     let mut attempted_schedule = false;
     loop {
@@ -21382,7 +21797,10 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
             // A scheduler attempt may have returned on contention or no runnable
             // candidate. The atomic STI/HLT pair admits pending timer/IPI work;
             // every wake repeats the identity/fatal/stop observation.
+            let cpu_id = cpu_local::current_cpu_id();
+            trace::watchdog::cpu_enter_idle(cpu_id, crate::time::monotonic_ns() / 1_000_000);
             interrupts::enable_and_hlt();
+            trace::watchdog::cpu_heartbeat(cpu_id, crate::time::monotonic_ns() / 1_000_000);
             attempted_schedule = false;
         } else {
             interrupts::enable();
@@ -22040,6 +22458,29 @@ impl DacOrigins {
     }
 }
 
+/// Copyable snapshot of a task's effective UID/GID and their user-namespace
+/// origins, enabling origin-aware host ID translation outside `Process::lock()`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct EffectiveHostIdSnapshot {
+    pub(crate) euid: u32,
+    pub(crate) egid: u32,
+    dac_origins: DacOrigins,
+}
+
+impl EffectiveHostIdSnapshot {
+    #[inline]
+    pub(crate) fn host_effective_ids(
+        self,
+        ns: &crate::UserNamespace,
+    ) -> (Option<u32>, Option<u32>) {
+        let (uid, gid, _) = self.dac_origins.unpack();
+        (
+            id_source(ns, uid.effective).and_then(|s| s.map_uid_from_ns(self.euid)),
+            id_source(ns, gid.effective).and_then(|s| s.map_gid_from_ns(self.egid)),
+        )
+    }
+}
+
 /// 进程凭证结构
 #[derive(Debug)]
 pub struct Credentials {
@@ -22136,11 +22577,19 @@ impl Credentials {
     }
 
     pub fn host_effective_ids(&self, ns: &crate::UserNamespace) -> (Option<u32>, Option<u32>) {
-        let (uid, gid, _) = self.dac_origins.unpack();
-        (
-            id_source(ns, uid.effective).and_then(|s| s.map_uid_from_ns(self.euid)),
-            id_source(ns, gid.effective).and_then(|s| s.map_gid_from_ns(self.egid)),
-        )
+        self.effective_host_id_snapshot().host_effective_ids(ns)
+    }
+
+    /// Capture a small `Copy` snapshot of effective UID/GID and their
+    /// user-namespace origins so host ID mapping can execute outside
+    /// `Process::lock()` without losing inherited-origin semantics.
+    #[inline]
+    pub(crate) fn effective_host_id_snapshot(&self) -> EffectiveHostIdSnapshot {
+        EffectiveHostIdSnapshot {
+            euid: self.euid,
+            egid: self.egid,
+            dac_origins: self.dac_origins,
+        }
     }
 
     pub fn host_fs_ids(&self, ns: &crate::UserNamespace) -> (Option<u32>, Option<u32>) {
@@ -22625,6 +23074,13 @@ pub struct CapabilityTableAuthority {
 
 pub(crate) struct CapabilityTableInheritance {
     table: Arc<CapTable>,
+}
+
+impl CapabilityTableInheritance {
+    #[inline]
+    pub(crate) fn clone_table(&self) -> Arc<CapTable> {
+        Arc::clone(&self.table)
+    }
 }
 
 impl CredentialAuthorization {
@@ -23427,6 +23883,141 @@ pub struct CredentialIds {
     pub egid: u32,
 }
 
+/// Map a task's live [`Credentials`] in `user_ns` to host-mapped
+/// `(euid, egid, user_ns_id)` for audit attribution, honoring inherited
+/// `dac_origins` so pre-mapping or inherited parent-namespace credentials keep
+/// their true host identity rather than being mis-mapped through `user_ns`.
+/// Unmapped IDs in a non-root user namespace map to
+/// `audit::AuditSubject::OVERFLOW_ID` (65534).
+#[inline]
+pub(crate) fn host_audit_ids_from_creds(
+    creds: &Credentials,
+    user_ns: &crate::user_namespace::UserNamespace,
+) -> (u32, u32, u64) {
+    let (host_euid, host_egid) = creds.host_effective_ids(user_ns);
+    let user_ns_id = if user_ns.is_root() {
+        audit::AuditSubject::ROOT_USER_NS_ID
+    } else {
+        user_ns.id().raw()
+    };
+    (
+        host_euid.unwrap_or(audit::AuditSubject::OVERFLOW_ID),
+        host_egid.unwrap_or(audit::AuditSubject::OVERFLOW_ID),
+        user_ns_id,
+    )
+}
+
+/// Map namespace-local `(ns_euid, ns_egid)` to host-mapped `(uid, gid, user_ns_id)`
+/// for audit attribution. Unmapped IDs in a non-root user namespace map to
+/// `audit::AuditSubject::OVERFLOW_ID` (65534).
+#[inline]
+pub fn map_audit_ids_for_user_ns(
+    user_ns: &crate::user_namespace::UserNamespace,
+    ns_euid: u32,
+    ns_egid: u32,
+) -> (u32, u32, u64) {
+    if user_ns.is_root() {
+        (ns_euid, ns_egid, audit::AuditSubject::ROOT_USER_NS_ID)
+    } else {
+        let host_euid = user_ns
+            .map_uid_from_ns(ns_euid)
+            .unwrap_or(audit::AuditSubject::OVERFLOW_ID);
+        let host_egid = user_ns
+            .map_gid_from_ns(ns_egid)
+            .unwrap_or(audit::AuditSubject::OVERFLOW_ID);
+        (host_euid, host_egid, user_ns.id().raw())
+    }
+}
+
+/// Build an [`audit::AuditSubject`] for a specific process using host-mapped
+/// `(euid, egid)` (respecting `dac_origins`) and its `user_ns_id`.
+///
+/// If the process exists (or cannot be found) and its credentials cannot be read,
+/// records `AuditSubject::UNKNOWN_ID` rather than defaulting to host root (`0`).
+pub fn audit_subject_for_pid(pid: ProcessId) -> audit::AuditSubject {
+    let Some(proc_arc) = get_process(pid) else {
+        return audit::AuditSubject::unknown_creds(
+            pid as u32,
+            audit::AuditSubject::ROOT_USER_NS_ID,
+        );
+    };
+    let proc = proc_arc.lock();
+    let subject = match proc.credentials.try_read() {
+        Some(c) => {
+            let (host_uid, host_gid, ns_id) = host_audit_ids_from_creds(&c, &proc.user_ns);
+            audit::AuditSubject::new_in_user_ns(pid as u32, host_uid, host_gid, None, ns_id)
+        }
+        None => {
+            let ns_id = if proc.user_ns.is_root() {
+                audit::AuditSubject::ROOT_USER_NS_ID
+            } else {
+                proc.user_ns.id().raw()
+            };
+            audit::AuditSubject::unknown_creds(pid as u32, ns_id)
+        }
+    };
+    subject
+}
+
+/// Non-blocking variant of [`audit_subject_for_pid`] safe to invoke from paths
+/// that may already hold `PROCESS_TABLE` or the task's `Process` mutex (such as
+/// LSM hooks or capability-allocation audit drop guards).
+///
+/// Returns `None` if `PROCESS_TABLE` or the task's PCB mutex is currently held.
+pub fn try_audit_subject_for_pid(pid: ProcessId) -> Option<audit::AuditSubject> {
+    let proc_arc = {
+        let table = PROCESS_TABLE.try_read()?;
+        match table.get(pid).and_then(|slot| slot.as_ref()) {
+            Some(arc) => Arc::clone(arc),
+            None => {
+                return Some(audit::AuditSubject::unknown_creds(
+                    pid as u32,
+                    audit::AuditSubject::ROOT_USER_NS_ID,
+                ));
+            }
+        }
+    };
+    let proc = proc_arc.try_lock()?;
+    let subject = match proc.credentials.try_read() {
+        Some(c) => {
+            let (host_uid, host_gid, ns_id) = host_audit_ids_from_creds(&c, &proc.user_ns);
+            audit::AuditSubject::new_in_user_ns(pid as u32, host_uid, host_gid, None, ns_id)
+        }
+        None => {
+            let ns_id = if proc.user_ns.is_root() {
+                audit::AuditSubject::ROOT_USER_NS_ID
+            } else {
+                proc.user_ns.id().raw()
+            };
+            audit::AuditSubject::unknown_creds(pid as u32, ns_id)
+        }
+    };
+    Some(subject)
+}
+
+/// Resolve host-mapped `(uid, gid, user_ns_id)` for a task PID (cold-path hook
+/// for LSM denial auditing and slow/non-root audit fallback).
+///
+/// Uses `try_lock` so invoking an LSM hook while a caller holds `Process` or
+/// `PROCESS_TABLE` can never self-deadlock.
+pub fn audit_ids_for_pid(pid: ProcessId) -> Option<(u32, u32, u64)> {
+    let subject = try_audit_subject_for_pid(pid)?;
+    Some((subject.uid, subject.gid, subject.user_ns_id))
+}
+
+/// Build an [`audit::AuditSubject`] for the current process context.
+///
+/// Returns `AuditSubject::kernel()` only when there is no current user process.
+/// When a current process exists, maps `(euid, egid)` through its `user_ns`
+/// (using `65534` if unmapped), attaches `user_ns_id`, and uses `UNKNOWN_ID`
+/// (never `0`) if credentials cannot be read.
+pub fn current_audit_subject() -> audit::AuditSubject {
+    match current_pid() {
+        Some(pid) => audit_subject_for_pid(pid),
+        None => audit::AuditSubject::kernel(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CredentialsError {
     NoCurrentProcess,
@@ -23436,15 +24027,18 @@ pub enum CredentialsError {
     OutOfMemory,
 }
 
-/// Single-lock snapshot of `(pid, tgid, credentials)` for LSM subjects.
+/// Single-lock snapshot of `(pid, tgid, credentials, host audit IDs)` for LSM subjects.
 #[derive(Debug, Clone, Copy)]
 pub struct ProcessSubjectSnapshot {
     pub pid: ProcessId,
     pub tgid: ProcessId,
     pub creds: CredentialIds,
+    pub audit_uid: u32,
+    pub audit_gid: u32,
+    pub user_ns_id: u64,
 }
 
-/// Read `(pid, tgid, credentials)` for the current process under one
+/// Read `(pid, tgid, credentials, host audit IDs)` for the current process under one
 /// `get_process` + `PCB` lock (avoiding holding `PROCESS_TABLE` across `PCB`
 /// and avoiding the double-lookup in `current_credentials` + `current_tgid`).
 pub fn current_subject_snapshot() -> Option<ProcessSubjectSnapshot> {
@@ -23454,6 +24048,7 @@ pub fn current_subject_snapshot() -> Option<ProcessSubjectSnapshot> {
     let creds = proc.credentials.try_read()?;
     let [uid, euid, _, _] = creds.visible_uids(&proc.user_ns);
     let [gid, egid, _, _] = creds.visible_gids(&proc.user_ns);
+    let (audit_uid, audit_gid, user_ns_id) = host_audit_ids_from_creds(&creds, &proc.user_ns);
     Some(ProcessSubjectSnapshot {
         pid,
         tgid: proc.tgid,
@@ -23463,6 +24058,9 @@ pub fn current_subject_snapshot() -> Option<ProcessSubjectSnapshot> {
             euid,
             egid,
         },
+        audit_uid,
+        audit_gid,
+        user_ns_id,
     })
 }
 
@@ -23529,12 +24127,11 @@ pub fn current_euid() -> Option<u32> {
 /// 未映射的 UID 返回 None。65534 是有效的 host UID，不能用作授权哨兵。
 pub fn current_host_euid() -> Option<u32> {
     let pid = current_pid()?;
-    let (ns_euid, user_ns) = with_process_ref(pid, |slot| {
+    with_process_ref(pid, |slot| {
         let proc = slot.lock();
-        let ns_euid = proc.credentials.try_read()?.euid;
-        Some((ns_euid, proc.user_ns.clone()))
-    })??;
-    user_ns.map_uid_from_ns(ns_euid)
+        let creds = proc.credentials.try_read()?;
+        creds.host_effective_ids(&proc.user_ns).0
+    })?
 }
 
 /// Map the current process's effective UID and GID through its user namespace
@@ -23548,9 +24145,11 @@ pub fn current_host_euid_egid() -> Option<(u32, u32)> {
     };
     let auth = creds_arc.begin_authorization();
     let creds = auth.read();
-    let uid = user_ns.map_uid_from_ns(creds.euid).unwrap_or(65534);
-    let gid = user_ns.map_gid_from_ns(creds.egid).unwrap_or(65534);
-    Some((uid, gid))
+    let (h_uid, h_gid) = creds.host_effective_ids(&user_ns);
+    Some((
+        h_uid.unwrap_or(audit::AuditSubject::OVERFLOW_ID),
+        h_gid.unwrap_or(audit::AuditSubject::OVERFLOW_ID),
+    ))
 }
 
 /// Map the current process's filesystem UID and GID (`fsuid`/`fsgid`) through its
@@ -23896,6 +24495,8 @@ pub struct CgroupGovernanceAuth {
     pub ns_euid: u32,
     pub ns_egid: u32,
     pub host_euid: Option<u32>,
+    pub host_egid: Option<u32>,
+    pub user_ns_id: u64,
     pub is_host_root: bool,
     pub has_cap_rights: bool,
 }
@@ -23909,67 +24510,40 @@ pub fn current_cgroup_governance_auth_with_proc(
     cached_proc: Option<&ProcessArc>,
 ) -> Option<CgroupGovernanceAuth> {
     let pid = current_pid()?;
-    let (ns_euid, ns_egid, has_cap_rights, has_root_sys_admin, root_host_euid, non_root_user_ns) =
-        if let Some(proc_arc) = cached_proc {
-            let proc = proc_arc.lock();
+    let extract =
+        |proc: &Process| -> Option<(u32, u32, bool, bool, Option<u32>, Option<u32>, u64)> {
             let creds = proc.credentials.try_read()?;
-            let ns_euid = creds.euid;
-            let ns_egid = creds.egid;
+            let [_, ns_euid, _, _] = creds.visible_uids(&proc.user_ns);
+            let [_, ns_egid, _, _] = creds.visible_gids(&proc.user_ns);
+            let (host_euid, host_egid) = creds.host_effective_ids(&proc.user_ns);
             let has_sys_admin = creds.has_cap(CAP_SYS_ADMIN);
             drop(creds);
             let has_cap_rights = proc.has_cap_rights(rights);
-            if proc.user_ns.is_root() {
-                (
-                    ns_euid,
-                    ns_egid,
-                    has_cap_rights,
-                    has_sys_admin,
-                    Some(ns_euid),
-                    None,
-                )
+            let is_root = proc.user_ns.is_root();
+            let user_ns_id = if is_root {
+                audit::AuditSubject::ROOT_USER_NS_ID
             } else {
-                (
-                    ns_euid,
-                    ns_egid,
-                    has_cap_rights,
-                    false,
-                    None,
-                    Some(proc.user_ns.clone()),
-                )
-            }
+                proc.user_ns.id().raw()
+            };
+            Some((
+                ns_euid,
+                ns_egid,
+                has_cap_rights,
+                is_root && has_sys_admin,
+                host_euid,
+                host_egid,
+                user_ns_id,
+            ))
+        };
+    let (ns_euid, ns_egid, has_cap_rights, has_root_sys_admin, host_euid, host_egid, user_ns_id) =
+        if let Some(proc_arc) = cached_proc {
+            let proc = proc_arc.lock();
+            extract(&proc)?
         } else {
             let table = PROCESS_TABLE.read();
             let proc = table.get(pid)?.as_ref()?.lock();
-            let creds = proc.credentials.try_read()?;
-            let ns_euid = creds.euid;
-            let ns_egid = creds.egid;
-            let has_sys_admin = creds.has_cap(CAP_SYS_ADMIN);
-            drop(creds);
-            let has_cap_rights = proc.has_cap_rights(rights);
-            if proc.user_ns.is_root() {
-                (
-                    ns_euid,
-                    ns_egid,
-                    has_cap_rights,
-                    has_sys_admin,
-                    Some(ns_euid),
-                    None,
-                )
-            } else {
-                (
-                    ns_euid,
-                    ns_egid,
-                    has_cap_rights,
-                    false,
-                    None,
-                    Some(proc.user_ns.clone()),
-                )
-            }
+            extract(&proc)?
         };
-    let host_euid = match non_root_user_ns {
-        Some(user_ns) => user_ns.map_uid_from_ns(ns_euid),
-        None => root_host_euid,
-    };
     // N-5: Cgroup governance requires root-ns CAP_SYS_ADMIN (not bare euid == 0).
     let is_host_root = has_root_sys_admin;
     Some(CgroupGovernanceAuth {
@@ -23977,6 +24551,8 @@ pub fn current_cgroup_governance_auth_with_proc(
         ns_euid,
         ns_egid,
         host_euid,
+        host_egid,
+        user_ns_id,
         is_host_root,
         has_cap_rights,
     })
@@ -24533,6 +25109,84 @@ impl Process {
     }
 }
 
+/// Unlocked evaluation inputs snapshotted under `proc.lock()` so cBPF filter
+/// interpretation never holds `PROCESS_TABLE.read()` or `proc.lock()`.
+struct SeccompEvalJob {
+    pledge_state: Option<PledgeState>,
+    chain: Option<seccomp::SeccompChainSnapshot>,
+    log_violations: bool,
+    user_ip: u64,
+}
+
+#[cfg(test)]
+static SECCOMP_EVAL_TEST_HOOK: spin::Mutex<Option<fn()>> = spin::Mutex::new(None);
+
+#[inline]
+fn read_saved_user_ip_locked(proc: &Process) -> u64 {
+    let ptr = proc.saved_frame_ptr;
+    let lo = proc.kernel_stack.as_u64();
+    let hi = proc.kernel_stack_top.as_u64();
+    let frame_sz = core::mem::size_of::<crate::syscall::SyscallFrame>() as u64;
+    if ptr != 0
+        && proc.saved_frame_owner == proc.pid as u64
+        && (ptr & 0x7) == 0
+        && lo != 0
+        && hi > lo
+        && ptr >= lo
+        && ptr.checked_add(frame_sz).is_some_and(|end| end <= hi)
+    {
+        // SAFETY: `ptr` is aligned and bounded within the task's live kernel stack.
+        unsafe { (*(ptr as *const crate::syscall::SyscallFrame)).rcx }
+    } else {
+        0
+    }
+}
+
+#[inline]
+fn capture_seccomp_eval_job_locked(proc: &Process) -> Option<SeccompEvalJob> {
+    if !ANY_SECCOMP_OR_PLEDGE_ACTIVE.load(Ordering::Acquire)
+        || !proc.has_seccomp_or_pledge.load(Ordering::Acquire)
+    {
+        return None;
+    }
+    let pledge_state = proc.pledge_state.clone();
+    let chain = proc.seccomp_state.snapshot_chain();
+    if pledge_state.is_none() && chain.is_none() {
+        return None;
+    }
+    let user_ip = if chain.is_some() {
+        read_saved_user_ip_locked(proc)
+    } else {
+        0
+    };
+    Some(SeccompEvalJob {
+        pledge_state,
+        chain,
+        log_violations: proc.seccomp_state.log_violations,
+        user_ip,
+    })
+}
+
+impl SeccompEvalJob {
+    fn evaluate(self, syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
+        #[cfg(test)]
+        if let Some(hook) = *SECCOMP_EVAL_TEST_HOOK.lock() {
+            hook();
+        }
+        if let Some(ref pledge) = self.pledge_state {
+            if !pledge.allows(syscall_nr, args) {
+                return SeccompVerdict::kill(0);
+            }
+        }
+        match self.chain {
+            Some(chain) => {
+                chain.evaluate_with_ip(syscall_nr, args, self.user_ip, self.log_violations)
+            }
+            None => SeccompVerdict::allow(),
+        }
+    }
+}
+
 /// Evaluate seccomp/pledge filters for an already-locked `Process`, gated by
 /// the fail-closed `Acquire`/`Release` atomic fast-path flags.
 #[inline]
@@ -24555,39 +25209,9 @@ pub(crate) fn evaluate_seccomp_locked(
     }
 
     // Then evaluate seccomp filters
-    if proc.seccomp_state.has_filters() {
-        let user_ip = {
-            let ptr = proc.saved_frame_ptr;
-            let lo = proc.kernel_stack.as_u64();
-            let hi = proc.kernel_stack_top.as_u64();
-            let frame_sz = core::mem::size_of::<crate::syscall::SyscallFrame>() as u64;
-            if ptr != 0
-                && proc.saved_frame_owner == proc.pid as u64
-                && (ptr & 0x7) == 0
-                && lo != 0
-                && hi > lo
-                && ptr >= lo
-                && ptr.checked_add(frame_sz).is_some_and(|end| end <= hi)
-            {
-                // SAFETY: `ptr` is aligned and bounded within the task's live kernel stack.
-                unsafe { (*(ptr as *const crate::syscall::SyscallFrame)).rcx }
-            } else {
-                0
-            }
-        };
-        let mut verdict = proc
-            .seccomp_state
-            .evaluate_with_ip(syscall_nr, args, user_ip);
-
-        // Honor log_violations flag
-        // When log_violations is set, convert Allow to Log for auditing
-        if proc.seccomp_state.log_violations {
-            if matches!(verdict.action, seccomp::SeccompAction::Allow) {
-                verdict.action = seccomp::SeccompAction::Log;
-            }
-        }
-
-        verdict
+    if let Some(chain) = proc.seccomp_state.snapshot_chain() {
+        let user_ip = read_saved_user_ip_locked(proc);
+        chain.evaluate_with_ip(syscall_nr, args, user_ip, proc.seccomp_state.log_violations)
     } else {
         SeccompVerdict::allow()
     }
@@ -24599,17 +25223,21 @@ pub fn evaluate_seccomp(syscall_nr: u64, args: &[u64; 6]) -> SeccompVerdict {
         None => return SeccompVerdict::kill(0),
     };
 
-    // Use get_process() instead of holding PROCESS_TABLE lock
-    // for the entire seccomp evaluation.  get_process() briefly locks the
-    // table to clone the Arc, then releases.  Only the per-process Mutex is
-    // held during the O(n) filter evaluation, removing PROCESS_TABLE as a
-    // global contention point on every syscall.
+    // Clone the immutable seccomp chain Arc under `proc.lock()`, then drop
+    // both `proc.lock()` and `PROCESS_TABLE` before interpreting the chain.
     let proc_arc = match get_process(pid) {
         Some(p) => p,
         None => return SeccompVerdict::kill(0),
     };
-    let proc = proc_arc.lock();
-    evaluate_seccomp_locked(&proc, syscall_nr, args)
+    let job = {
+        let proc = proc_arc.lock();
+        capture_seccomp_eval_job_locked(&proc)
+    };
+    drop(proc_arc);
+    match job {
+        Some(job) => job.evaluate(syscall_nr, args),
+        None => SeccompVerdict::allow(),
+    }
 }
 
 /// 检查当前进程是否启用了 seccomp
@@ -25053,6 +25681,53 @@ pub fn with_process_ref<R>(pid: ProcessId, f: impl FnOnce(&ProcessArc) -> R) -> 
 pub fn try_get_process(pid: ProcessId) -> Option<Option<ProcessArc>> {
     let table = PROCESS_TABLE.try_read()?;
     Some(table.get(pid).and_then(|slot| slot.clone()))
+}
+
+/// Bounded contention-tolerant `PROCESS_TABLE` lookup for lock-sensitive VFS
+/// notification paths: waits out brief remote writer contention (e.g. concurrent
+/// reap on another CPU) while failing closed immediately if this CPU already
+/// holds the exclusive table write lock (preventing self-deadlock).
+pub(crate) fn try_get_process_bounded(
+    pid: ProcessId,
+    max_spins: usize,
+) -> Option<Option<ProcessArc>> {
+    if let Some(res) = try_get_process(pid) {
+        return Some(res);
+    }
+    for _ in 0..max_spins {
+        #[cfg(target_os = "none")]
+        if PROCESS_TABLE.writer_held_by_current_cpu() {
+            return None;
+        }
+        crate::owner_lock::spin_wait_for_owner();
+        if let Some(res) = try_get_process(pid) {
+            return Some(res);
+        }
+    }
+    None
+}
+
+/// Bounded contention-tolerant PCB lock for lock-sensitive VFS notification
+/// paths: waits out brief remote-CPU PCB contention while bailing immediately
+/// on bare-metal if the calling CPU already holds `task`.
+pub(crate) fn try_lock_process_bounded<'a>(
+    task: &'a ProcessArc,
+    max_spins: usize,
+) -> Option<crate::owner_lock::OwnerCpuMutexGuard<'a, Process>> {
+    if let Some(guard) = task.try_lock() {
+        return Some(guard);
+    }
+    for _ in 0..max_spins {
+        #[cfg(target_os = "none")]
+        if task.held_by_current_cpu() {
+            return None;
+        }
+        crate::owner_lock::spin_wait_for_owner();
+        if let Some(guard) = task.try_lock() {
+            return Some(guard);
+        }
+    }
+    None
 }
 
 /// Non-blocking `PROCESS_TABLE.try_read()` lookup that borrows `&ProcessArc`
@@ -25516,8 +26191,13 @@ mod thread_group_tests {
         }
     }
 
+    // All groups share the timer slots. A tick that finds its slot locked, as by
+    // another test that looks for a free one, puts the signal off.
+    static CPU_ITIMER_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
     #[test]
     fn cpu_itimer_virtual_and_prof_tick_accounting_and_reload() {
+        let _serial = CPU_ITIMER_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let group = ThreadGroup::new();
         assert_eq!(group.get_cpu_itimer(99, false), (0, 0));
@@ -25561,6 +26241,7 @@ mod thread_group_tests {
 
     #[test]
     fn cpu_itimer_oneshot_releases_slot_after_expiry_for_over_64_groups() {
+        let _serial = CPU_ITIMER_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let mut live_groups = alloc::vec::Vec::new();
         for i in 0..(MAX_CPU_ITIMERS + 8) {
@@ -25622,6 +26303,8 @@ mod thread_group_tests {
 
     #[test]
     fn is_orphaned_pgrp_posix_rules() {
+        // The OOM test must not see the dying process of this test.
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         // Use high PIDs to stay clear of any other hosted fixtures, and always clean up.
         let sid = 901usize;
@@ -26026,6 +26709,109 @@ mod thread_group_tests {
             SyscallEntryState::MissingProcess => {}
             other => panic!("expected MissingProcess, got {:?}", other),
         }
+    }
+
+    #[test]
+    fn syscall_entry_prepare_evaluates_seccomp_after_dropping_table_and_pcb_locks() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize};
+
+        static PROBE_RAN: AtomicBool = AtomicBool::new(false);
+        static TABLE_UNLOCKED: AtomicBool = AtomicBool::new(false);
+        static PCB_UNLOCKED: AtomicBool = AtomicBool::new(false);
+        static TARGET_PID: AtomicUsize = AtomicUsize::new(0);
+
+        fn probe_locks() {
+            extern crate std;
+            let pid = TARGET_PID.load(Ordering::Acquire);
+            if pid == 0 {
+                return;
+            }
+            PROBE_RAN.store(true, Ordering::Release);
+            // Retry while yielding in case a parallel hosted test momentarily
+            // holds PROCESS_TABLE; if THIS thread held PROCESS_TABLE.read(),
+            // try_lock() would never succeed.
+            let mut got_table = false;
+            for _ in 0..4096 {
+                if let Some(table) = PROCESS_TABLE.try_lock() {
+                    got_table = true;
+                    if let Some(Some(arc)) = table.get(pid) {
+                        if arc.try_lock().is_some() {
+                            PCB_UNLOCKED.store(true, Ordering::Release);
+                        }
+                    }
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            if got_table {
+                TABLE_UNLOCKED.store(true, Ordering::Release);
+            }
+        }
+
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let pid = {
+            let mut table = PROCESS_TABLE.lock();
+            if table.len() <= 200 {
+                let need = 201 - table.len();
+                table.try_reserve(need).expect("reserve table");
+                for _ in 0..need {
+                    table
+                        .push_reserved(None)
+                        .unwrap_or_else(|_| panic!("table slot"));
+                }
+            }
+            let free_pid = (150..table.len())
+                .find(|&i| table.get(i).is_some_and(Option::is_none))
+                .unwrap_or_else(|| {
+                    let next = table.len();
+                    table.try_push(None).unwrap_or_else(|_| panic!("push slot"));
+                    next
+                });
+            let proc_arc = pcb(free_pid, 1);
+            {
+                let mut proc = proc_arc.lock();
+                proc.seccomp_state
+                    .add_filter(seccomp::strict_filter())
+                    .expect("strict filter");
+                proc.sync_seccomp_or_pledge_flag();
+            }
+            *table.get_mut(free_pid).unwrap() = Some(proc_arc);
+            free_pid
+        };
+
+        PROBE_RAN.store(false, Ordering::Release);
+        TABLE_UNLOCKED.store(false, Ordering::Release);
+        PCB_UNLOCKED.store(false, Ordering::Release);
+        TARGET_PID.store(pid, Ordering::Release);
+        *SECCOMP_EVAL_TEST_HOOK.lock() = Some(probe_locks);
+
+        let result = syscall_entry_prepare(pid, 57, &[0; 6], None, false);
+
+        *SECCOMP_EVAL_TEST_HOOK.lock() = None;
+        TARGET_PID.store(0, Ordering::Release);
+        {
+            let mut table = PROCESS_TABLE.lock();
+            if let Some(slot) = table.get_mut(pid) {
+                *slot = None;
+            }
+        }
+
+        match result {
+            SyscallEntryState::Ready { verdict, .. } => {
+                assert_eq!(verdict.action, seccomp::SeccompAction::Kill);
+            }
+            other => panic!("expected Ready with Kill verdict, got {:?}", other),
+        }
+        assert!(PROBE_RAN.load(Ordering::Acquire), "eval hook must run");
+        assert!(
+            TABLE_UNLOCKED.load(Ordering::Acquire),
+            "PROCESS_TABLE.read() must be dropped before evaluating seccomp filters"
+        );
+        assert!(
+            PCB_UNLOCKED.load(Ordering::Acquire),
+            "proc.lock() must be dropped before evaluating seccomp filters"
+        );
     }
 
     #[test]
@@ -26869,6 +27655,11 @@ pub fn register_cpuset_task_left(callback: CpusetTaskLeftCallback) {
     let _ = CPUSET_TASK_LEFT.call_once(|| callback);
 }
 
+/// Cpuset: Register callback to kick online CPUs removed from a cgroup/cpuset mask.
+pub fn register_cpuset_kick_cpus(callback: CpusetKickCpusCallback) {
+    let _ = CPUSET_KICK_CPUS.call_once(|| callback);
+}
+
 /// Cpuset: Notify that a task joined a cpuset
 ///
 /// Called when a new process is created via fork/clone.
@@ -26884,6 +27675,16 @@ pub fn notify_cpuset_task_joined(cpuset_id: u32) {
 pub fn notify_cpuset_task_left(cpuset_id: u32) {
     if let Some(cb) = CPUSET_TASK_LEFT.get().copied() {
         cb(cpuset_id);
+    }
+}
+
+/// Cpuset: Kick online CPUs excluded by a cgroup cpuset change or migration.
+pub fn notify_cpuset_kick_cpus(cpu_mask: u64) {
+    if cpu_mask == 0 {
+        return;
+    }
+    if let Some(cb) = CPUSET_KICK_CPUS.get().copied() {
+        cb(cpu_mask);
     }
 }
 
@@ -27443,6 +28244,7 @@ fn claim_exit_locked(proc: &mut Process) -> bool {
         return false;
     }
     proc.pending_kill.store(false, Ordering::Release);
+    register_emergency_alloc_pid(proc.pid);
     clear_stopped_locked(proc);
     proc.ptrace_stopped = false;
     true
@@ -27568,7 +28370,10 @@ pub fn terminate_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
             }
             TerminalSwitchRetryAction::HaltUntilInterrupt => {
                 attempt = 0;
+                let cpu_id = cpu_local::current_cpu_id();
+                trace::watchdog::cpu_enter_idle(cpu_id, crate::time::monotonic_ns() / 1_000_000);
                 x86_64::instructions::interrupts::enable_and_hlt();
+                trace::watchdog::cpu_heartbeat(cpu_id, crate::time::monotonic_ns() / 1_000_000);
                 x86_64::instructions::interrupts::disable();
             }
         }
@@ -28626,6 +29431,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let claimed_exit = ClaimedGroupExit::from_leader_locked(&proc);
             debug_assert!(proc.state == ProcessState::Zombie);
             proc.teardown_done.store(true, Ordering::Release);
+            unregister_emergency_alloc_pid(pid);
             let self_exit_on_cpu =
                 current_pid() == Some(pid) && proc.on_cpu.load(Ordering::Acquire);
             break (
@@ -29637,6 +30443,9 @@ pub(crate) fn notify_job_parent_if_current(
     stopped: bool,
     event_sig: u8,
 ) {
+    if stopped {
+        notify_job_stopped(child_pid);
+    }
     let expected_group = expected.map(|orig| {
         let p = orig.lock();
         (p.tgid, p.thread_group.id())
@@ -30488,6 +31297,27 @@ pub(crate) fn propagate_group_job_control(
 /// Carry the already authorized transition to siblings even if the
 /// selected PID no longer names the same process. `expected_seq` aborts
 /// the walk if a newer stop/continue transition has already superseded it.
+static JOB_STOP_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Register a process-context hook invoked strictly outside PCB / `PROCESS_TABLE`
+/// locks whenever a task enters a job-control stop, allowing `ipc::Pipe` to
+/// hand off any in-flight `wake_one` write baton to the next runnable writer.
+pub fn register_job_stop_hook(hook: fn(ProcessId)) {
+    JOB_STOP_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+/// Notify the registered job-stop hook (if any) for `pid`. Must be called
+/// strictly outside PCB and `PROCESS_TABLE` locks.
+#[inline]
+pub fn notify_job_stopped(pid: ProcessId) {
+    let raw = JOB_STOP_HOOK.load(core::sync::atomic::Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: `raw` was stored from a valid `fn(ProcessId)` function pointer.
+        let f: fn(ProcessId) = unsafe { core::mem::transmute(raw) };
+        f(pid);
+    }
+}
+
 pub(crate) fn propagate_pinned_job_control(
     selected: &ProcessArc,
     group: &Arc<ThreadGroup>,
@@ -30496,33 +31326,59 @@ pub(crate) fn propagate_pinned_job_control(
 ) -> bool {
     // Check membership only while the selected PCB is still locked at
     // the call site. A sole survivor here can be a different member.
-    let table = PROCESS_TABLE.read();
+    // Flush stopped-sibling notifications in stack batches outside
+    // `PROCESS_TABLE` so groups with >32 threads never drop a notification.
+    let mut stopped_siblings = [0usize; 32];
+    let mut cursor = 0usize;
     let mut kick = false;
-    for (member, slot) in table.iter().enumerate() {
-        let Some(arc) = slot else {
-            continue;
-        };
-        if Arc::ptr_eq(arc, selected) {
-            continue;
-        }
-        let mut proc = arc.lock();
-        if !Arc::ptr_eq(&proc.thread_group, group)
-            || matches!(
-                proc.state,
-                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
-            )
+    loop {
+        let mut stopped_count = 0usize;
+        let mut done = true;
         {
-            continue;
+            let table = PROCESS_TABLE.read();
+            for (member, slot) in table.iter().enumerate().skip(cursor) {
+                let Some(arc) = slot else {
+                    continue;
+                };
+                if Arc::ptr_eq(arc, selected) {
+                    continue;
+                }
+                let mut proc = arc.lock();
+                if !Arc::ptr_eq(&proc.thread_group, group)
+                    || matches!(
+                        proc.state,
+                        ProcessState::Provisioning
+                            | ProcessState::Zombie
+                            | ProcessState::Terminated
+                    )
+                {
+                    continue;
+                }
+                if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
+                    break;
+                }
+                if resume {
+                    let generation = proc.generation;
+                    kick |= resume_job_control_locked(&mut proc, member, generation);
+                } else {
+                    // A posted fatal exit wins over the stop (RF178-35 precedence).
+                    if try_mark_job_control_stopped_locked(&mut proc) {
+                        stopped_siblings[stopped_count] = member;
+                        stopped_count += 1;
+                        if stopped_count == stopped_siblings.len() {
+                            cursor = member + 1;
+                            done = false;
+                            break;
+                        }
+                    }
+                }
+            }
         }
-        if expected_seq.is_some_and(|seq| group.job_control_seq() != seq) {
+        for &member in &stopped_siblings[..stopped_count] {
+            notify_job_stopped(member);
+        }
+        if done {
             break;
-        }
-        if resume {
-            let generation = proc.generation;
-            kick |= resume_job_control_locked(&mut proc, member, generation);
-        } else {
-            // A posted fatal exit wins over the stop (RF178-35 precedence).
-            let _ = try_mark_job_control_stopped_locked(&mut proc);
         }
     }
     kick
@@ -30966,6 +31822,7 @@ fn live_group_member_locked(
         };
         let proc = arc.lock();
         if Arc::ptr_eq(&proc.thread_group, group)
+            && !proc.procfs_unpublished
             && !matches!(
                 proc.state,
                 ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
@@ -30982,15 +31839,23 @@ fn live_group_member_locked(
 /// its group's last thread (a multi-threaded namespace init), a live member of
 /// its group, as Linux moves `child_reaper` to a surviving thread. Caller holds
 /// PROCESS_TABLE and no PCB lock.
-fn resolve_reaper_locked(table: &[Option<ProcessArc>], cand: ProcessId) -> Option<ProcessId> {
+pub(crate) fn resolve_reaper_locked(
+    table: &[Option<ProcessArc>],
+    cand: ProcessId,
+) -> Option<ProcessId> {
     let arc = table.get(cand)?.as_ref()?;
     let group = {
         let proc = arc.lock();
+        if proc.procfs_unpublished {
+            return None;
+        }
         match proc.state {
             ProcessState::Zombie if proc.tgid == cand && proc.thread_group.live() > 0 => {
                 Arc::clone(&proc.thread_group)
             }
-            ProcessState::Zombie | ProcessState::Terminated => return None,
+            ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated => {
+                return None;
+            }
             _ => return Some(cand),
         }
     };
@@ -31330,11 +32195,13 @@ fn try_commit_reaper(
     };
     let (adopter_sigchld_ign, adopter_nocldwait) = {
         let mut adopter_proc = adopter.lock();
-        if matches!(
-            adopter_proc.state,
-            ProcessState::Zombie | ProcessState::Terminated
-        ) {
-            return None; // dead/Zombie adopter ⇒ advance the cursor
+        if adopter_proc.procfs_unpublished
+            || matches!(
+                adopter_proc.state,
+                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+            )
+        {
+            return None; // uncommitted/dead/Zombie adopter ⇒ advance the cursor
         }
         if !adopter_proc.children.contains(&child_pid)
             && adopter_proc.try_add_child(child_pid).is_err()
@@ -31510,9 +32377,6 @@ fn handle_namespace_init_death(
     // `force_remote_kill` (built on `request_process_exit`), which merely defers the
     // current task instead of self-halting it.
 
-    // SIGKILL's exit code, identical to send_signal_kernel(SIGKILL).
-    let sigkill_code = crate::signal::signal_exit_code(crate::signal::Signal::SIGKILL);
-
     // Check each namespace in the chain (root has no cascade).
     for membership in pid_ns_chain.iter() {
         if membership.ns.is_root() {
@@ -31522,26 +32386,39 @@ fn handle_namespace_init_death(
         if membership.ns.is_init(dying_pid) {
             // mark_shutting_down latches once: only the first init-death cascades.
             if membership.ns.mark_shutting_down() {
-                // Gate to prevent leaking namespace IDs + PIDs.
-                kprintln!(
-                    "[PID NS] Init death cascade: namespace {} is shutting down (init pid={})",
-                    membership.ns.id().raw(),
-                    dying_pid
-                );
-
-                // The latch excludes further publications in the whole
-                // subtree. Post deferred exits only after releasing map locks.
-                membership
-                    .ns
-                    .for_each_shutdown_victim(dying_pid, |victim_pid| {
-                        force_remote_kill(victim_pid, sigkill_code, &membership.ns);
-                    });
+                cascade_namespace_shutdown(dying_pid, &membership.ns);
             }
             // Only one namespace can have this process as init
             // (processes are init only in their owning namespace)
             break;
         }
     }
+}
+
+/// Run the deferred SIGKILL victim cascade for a PID namespace whose shutdown
+/// latch was just claimed by `dying_pid`.
+///
+/// Must be called with no PID mapping, namespace, `PROCESS_TABLE`, or PCB locks
+/// held. Uses the deferred, no-return-free `force_remote_kill` helper so it is
+/// safe both from `terminate_process` and from failed-fork init rollback.
+pub(crate) fn cascade_namespace_shutdown(
+    dying_pid: ProcessId,
+    shutting_namespace: &crate::pid_namespace::PidNamespaceArc,
+) {
+    // SIGKILL's exit code, identical to send_signal_kernel(SIGKILL).
+    let sigkill_code = crate::signal::signal_exit_code(crate::signal::Signal::SIGKILL);
+    // Gate to prevent leaking namespace IDs + PIDs.
+    kprintln!(
+        "[PID NS] Init death cascade: namespace {} is shutting down (init pid={})",
+        shutting_namespace.id().raw(),
+        dying_pid
+    );
+
+    // The latch excludes further publications in the whole
+    // subtree. Post deferred exits only after releasing map locks.
+    shutting_namespace.for_each_shutdown_victim(dying_pid, |victim_pid| {
+        force_remote_kill(victim_pid, sigkill_code, shutting_namespace);
+    });
 }
 
 /// Deferred, no-return-free remote kill used by the
@@ -31984,6 +32861,9 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                 note_process_table_remove_locked();
                 let mut proc = process.lock();
                 proc.state = ProcessState::Terminated;
+                // Clear any emergency-alloc privilege posted by a concurrent
+                // namespace shutdown cascade before the PID can be recycled.
+                unregister_emergency_alloc_pid(pid);
                 // Membership follows the table slot. A
                 // never-run thread leaves a group whose creator is still alive,
                 // so its removal can never be the group's last-member report.
@@ -32421,6 +33301,7 @@ fn detach_sole_owner_mm_for_exit(
     mm.private_file_resident_pages = 0;
     mm.shared_fault_resident_pages = 0;
     mm.locked_vm_bytes = 0;
+    mm.secret_locked_vm_bytes = None;
     mm.mlockall_flags = 0;
     mm.membarrier_state = 0;
     mm.pt_inherited_bytes = 0;
@@ -32571,6 +33452,7 @@ fn free_process_resources(proc: &mut Process, keep_address_space: bool) -> Defer
         mm.private_file_resident_pages = 0;
         mm.shared_fault_resident_pages = 0;
         mm.locked_vm_bytes = 0;
+        mm.secret_locked_vm_bytes = None;
         mm.mlockall_flags = 0;
         mm.membarrier_state = 0;
         mm.pt_inherited_bytes = 0;
@@ -33878,6 +34760,33 @@ fn oom_resident_pages(state: &MmState) -> u64 {
         / 4096
 }
 
+/// Adds `N` slots to `PROCESS_TABLE` for a test and returns their PIDs.
+///
+/// Each slot gets a placeholder that every scan skips. Empty slots would not be
+/// safe: when a process of another test goes away and all slots are empty,
+/// `reclaim_empty_process_table` frees the whole table.
+#[cfg(test)]
+pub(crate) fn reserve_test_pids<const N: usize>() -> [ProcessId; N] {
+    // Never dropped, so that filling a slot does not free it under the table lock.
+    static PLACEHOLDER: spin::Once<ProcessArc> = spin::Once::new();
+    let placeholder = PLACEHOLDER.call_once(|| {
+        let name = ProcessNameSnapshot::from_parts("reserved", "");
+        let pcb = Process::try_new_pcb(0, 0, name, 120).expect("create placeholder pcb");
+        pcb.lock().state = ProcessState::Provisioning;
+        pcb
+    });
+    let mut table = PROCESS_TABLE.write();
+    while table.len() < 2 {
+        table.try_push(None).expect("grow test PROCESS_TABLE");
+    }
+    core::array::from_fn(|_| {
+        table
+            .try_push(Some(Arc::clone(placeholder)))
+            .expect("grow test PROCESS_TABLE");
+        table.len() - 1
+    })
+}
+
 #[cfg(test)]
 #[test]
 fn oom_counts_heap_image_and_page_tables() {
@@ -33925,16 +34834,18 @@ fn oom_counts_heap_image_and_page_tables() {
     let tg_b = Arc::new(ThreadGroup::new());
     let tg_c = Arc::new(ThreadGroup::new());
 
-    // Allocate four fresh PID slots at the tail of PROCESS_TABLE so this test
-    // works even before `process::init()` and never collides with live entries.
-    let [pid_a1, pid_a2, pid_b1, pid_c1] = {
-        let mut table = PROCESS_TABLE.write();
-        let base = table.len().max(2);
-        while table.len() < base + 4 {
-            table.try_push(None).expect("grow test PROCESS_TABLE");
-        }
-        [base, base + 1, base + 2, base + 3]
+    // The OOM code never waits for a lock that another test holds.
+    let snapshot = |now| {
+        crate::retry_hosted_contention(|| match oom_snapshot_at(now) {
+            mm::oom_killer::OomSelection::Contended => None,
+            other => Some(other),
+        })
     };
+    let kill = |pid, generation| {
+        crate::retry_hosted_contention(|| oom_kill(pid, generation, -9).then_some(()))
+    };
+
+    let [pid_a1, pid_a2, pid_b1, pid_c1] = reserve_test_pids();
     let proc_a1 = make_proc(pid_a1, pid_a1, Arc::clone(&tg_a), 500);
     let proc_a2 = make_proc(pid_a2, pid_a1, Arc::clone(&tg_a), 500);
     let proc_b1 = make_proc(pid_b1, pid_b1, Arc::clone(&tg_b), 300);
@@ -33956,7 +34867,7 @@ fn oom_counts_heap_image_and_page_tables() {
     }
 
     // 1. Kill A1 -> group A is marked OOM_GROUP_KILLED and owns OOM_EXIT_GRACE.
-    assert!(oom_kill(pid_a1, gen_a1, -9));
+    kill(pid_a1, gen_a1);
     assert!(tg_a.is_oom_killed());
     // Immediate duplicate kill against sibling A2 is rejected.
     assert!(!oom_kill(pid_a2, gen_a2, -9));
@@ -33967,7 +34878,7 @@ fn oom_counts_heap_image_and_page_tables() {
         .expect("oom_kill armed grace")
         .since_ns;
     assert!(matches!(
-        oom_snapshot_at(t_start + 1_000_000),
+        snapshot(t_start + 1_000_000),
         mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_a1
     ));
 
@@ -33976,21 +34887,21 @@ fn oom_counts_heap_image_and_page_tables() {
     //    both A1 and A2 and selects B1.
     let t_after_a = t_start.saturating_add(OomExitGrace::TIMEOUT_NS + 1);
     assert!(matches!(
-        oom_snapshot_at(t_after_a),
+        snapshot(t_after_a),
         mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_b1
     ));
 
     // 4. Kill B1 (overwriting the single global OOM_EXIT_GRACE with B), then
     //    clear OOM_EXIT_GRACE (simulating B finishing teardown while A is
     //    still stuck before terminate_process).
-    assert!(oom_kill(pid_b1, gen_b1, -9));
+    kill(pid_b1, gen_b1);
     assert!(tg_b.is_oom_killed());
     *OOM_EXIT_GRACE.lock() = None;
 
     // 5. Snapshot must STILL skip A2 (never re-select A2 and never re-arm a
     //    fresh grace for A) and immediately select healthy group C1.
     assert!(matches!(
-        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 1)),
+        snapshot(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 1)),
         mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_c1
     ));
     assert!(OOM_EXIT_GRACE.lock().is_none());
@@ -34033,7 +34944,7 @@ fn oom_counts_heap_image_and_page_tables() {
     );
     assert!(!tg_b.is_oom_killed());
     assert!(matches!(
-        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 2)),
+        snapshot(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 2)),
         mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_c1
     ));
 
@@ -34049,7 +34960,7 @@ fn oom_counts_heap_image_and_page_tables() {
         tg_b.live.store(0, Ordering::Release);
     }
     assert!(matches!(
-        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 3)),
+        snapshot(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 3)),
         mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_b1
     ));
     assert_eq!(
@@ -34066,7 +34977,7 @@ fn oom_counts_heap_image_and_page_tables() {
         since_ns: t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 4),
     });
     assert!(matches!(
-        oom_snapshot_at(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 5)),
+        snapshot(t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS + 5)),
         mm::oom_killer::OomSelection::VictimPending { tgid } if tgid == pid_b1
     ));
     assert_eq!(
@@ -34089,10 +35000,10 @@ fn oom_counts_heap_image_and_page_tables() {
     }
     let t_after_b = t_after_a.saturating_add(OomExitGrace::TIMEOUT_NS * 3);
     assert!(matches!(
-        oom_snapshot_at(t_after_b),
+        snapshot(t_after_b),
         mm::oom_killer::OomSelection::Candidate(info) if info.pid == pid_b1
     ));
-    assert!(oom_kill(pid_b1, gen_b1, -9));
+    kill(pid_b1, gen_b1);
     assert!(tg_b.is_oom_killed());
 
     // 12. If an unscheduled CLONE_THREAD child was OOM-killed before failing
@@ -34102,13 +35013,7 @@ fn oom_counts_heap_image_and_page_tables() {
     let tg_d = Arc::new(ThreadGroup::new());
     tg_d.members.store(2, Ordering::Release);
     tg_d.live.store(2, Ordering::Release);
-    let [pid_d1, pid_d2] = {
-        let mut table = PROCESS_TABLE.write();
-        let base = table.len();
-        table.try_push(None).expect("grow table d1");
-        table.try_push(None).expect("grow table d2");
-        [base, base + 1]
-    };
+    let [pid_d1, pid_d2] = reserve_test_pids();
     let proc_d1 = make_proc(pid_d1, pid_d1, Arc::clone(&tg_d), 10);
     let proc_d2 = make_proc(pid_d2, pid_d1, Arc::clone(&tg_d), 10);
     let gen_d2 = proc_d2.lock().generation;
@@ -34117,7 +35022,7 @@ fn oom_counts_heap_image_and_page_tables() {
         table[pid_d1] = Some(Arc::clone(&proc_d1));
         table[pid_d2] = Some(Arc::clone(&proc_d2));
     }
-    assert!(oom_kill(pid_d2, gen_d2, -9));
+    kill(pid_d2, gen_d2);
     assert!(tg_d.is_oom_killed());
     assert_eq!(tg_d.oom_victim_pid.load(Ordering::Acquire), pid_d2 as u32);
     // Clear memory_space before host rollback so cleanup_unscheduled_process
@@ -34199,6 +35104,7 @@ fn oom_excludes_sparse_and_mremap_reservations() {
         tgid: 100,
         uid: 1000,
         gid: 1000,
+        user_ns_id: 0,
         rss_pages: 1,
         nice: 0,
         oom_score_adj: 0,
@@ -34454,7 +35360,7 @@ fn oom_snapshot_at(now: u64) -> mm::oom_killer::OomSelection {
             oom_resident_pages(&mm_state)
         };
 
-        let (uid, gid) = {
+        let (uid, gid, user_ns_id) = {
             let creds = match proc.credentials.try_read() {
                 Some(creds) => creds,
                 None => {
@@ -34462,7 +35368,7 @@ fn oom_snapshot_at(now: u64) -> mm::oom_killer::OomSelection {
                     continue;
                 }
             };
-            (creds.uid, creds.gid)
+            host_audit_ids_from_creds(&creds, &proc.user_ns)
         };
 
         let cgroup_id = proc.cgroup_id;
@@ -34472,6 +35378,7 @@ fn oom_snapshot_at(now: u64) -> mm::oom_killer::OomSelection {
             tgid: proc.tgid,
             uid,
             gid,
+            user_ns_id,
             rss_pages,
             nice: proc.nice,
             oom_score_adj: proc.oom_score_adj,
@@ -34616,12 +35523,80 @@ pub fn oom_timestamp() -> u64 {
     time::current_timestamp_ms()
 }
 
+/// Lock-free per-PID atomic bitmap covering the entire valid PID range
+/// (`1..=PID_MAX`) so [`current_task_is_emergency_alloc`] grants emergency
+/// reserve access to any number of simultaneous dying / OOM-killed tasks in
+/// O(1) without touching `PROCESS_TABLE` or `proc.lock()`.
+const EMERGENCY_ALLOC_BITMAP_WORDS: usize = (PID_MAX / 64) + 1;
+static EMERGENCY_ALLOC_PID_BITMAP: [AtomicU64; EMERGENCY_ALLOC_BITMAP_WORDS] =
+    [const { AtomicU64::new(0) }; EMERGENCY_ALLOC_BITMAP_WORDS];
+
+#[inline]
+pub(crate) fn register_emergency_alloc_pid(pid: ProcessId) {
+    if pid == 0 || pid > PID_MAX {
+        return;
+    }
+    let word = pid >> 6;
+    let bit = 1u64 << (pid & 63);
+    EMERGENCY_ALLOC_PID_BITMAP[word].fetch_or(bit, Ordering::Release);
+}
+
+#[inline]
+pub(crate) fn unregister_emergency_alloc_pid(pid: ProcessId) {
+    if pid == 0 || pid > PID_MAX {
+        return;
+    }
+    let word = pid >> 6;
+    let bit = 1u64 << (pid & 63);
+    EMERGENCY_ALLOC_PID_BITMAP[word].fetch_and(!bit, Ordering::Release);
+}
+
+/// Lock-free O(1) predicate returning `true` iff `pid` has a fatal exit or
+/// teardown in progress (safe to call while holding `PROCESS_TABLE`,
+/// `proc.lock()`, or any MM lock).
+#[inline]
+pub fn is_emergency_alloc_pid(pid: ProcessId) -> bool {
+    if pid == 0 || pid > PID_MAX {
+        return false;
+    }
+    let word = pid >> 6;
+    let bit = 1u64 << (pid & 63);
+    (EMERGENCY_ALLOC_PID_BITMAP[word].load(Ordering::Acquire) & bit) != 0
+}
+
+/// Lock-free predicate returning `true` iff the current task is an emergency
+/// memory-freeing context (`kswapd0`, `bdi-flush`, or a dying OOM victim with
+/// `pending_kill` / `teardown_claimed`) permitted to dip below `min_pages / 2`
+/// (`#455 mm-alloc-cache-3`).
+pub fn current_task_is_emergency_alloc() -> bool {
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    if crate::kswapd::is_kswapd_pid(pid)
+        || crate::bdi_flush::is_bdi_flush_pid(pid)
+        || is_pending_irq_kill(pid)
+        || is_emergency_alloc_pid(pid)
+    {
+        return true;
+    }
+    try_with_process_ref(pid, |arc| {
+        arc.try_lock().is_some_and(|p| {
+            p.pending_kill.load(Ordering::Acquire)
+                || p.teardown_claimed.load(Ordering::Acquire)
+                || p.thread_group.is_oom_killed()
+        })
+    })
+    .flatten()
+    .unwrap_or(false)
+}
+
 /// 注册 OOM killer 回调
 ///
 /// 在内核初始化时调用，将进程管理函数注册到 OOM killer
 pub fn register_oom_callbacks() {
     mm::register_oom_callbacks(oom_snapshot, oom_kill, oom_timestamp);
     mm::register_oom_cache_reclaim_callback(crate::kstack_flush::reclaim_cached_kstack_pages);
+    mm::register_emergency_alloc_hook(current_task_is_emergency_alloc);
     klog!(Info, "  OOM killer callbacks registered");
 }
 
@@ -34965,6 +35940,8 @@ mod process_hotpath_tests {
 
     #[test]
     fn vfork_detach_and_exec_swap_single_owner_contract() {
+        // The OOM test must not see the dying process of this test.
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let parent = Process::try_new_pcb(
             1,
@@ -35431,8 +36408,12 @@ mod process_hotpath_tests {
         tg.end_seccomp_install();
     }
 
+    // Tests that create demand-paged file regions change one global count.
+    static DEMAND_REGION_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
     #[test]
     fn shared_cache_faults_keep_sparse_slots_across_protection_changes() {
+        let _serial = DEMAND_REGION_TEST_LOCK.lock();
         struct Sparse(spin::Mutex<()>);
         impl MmapFileBacking for Sparse {
             fn dev_ino(&self) -> (u64, u64) {
@@ -35494,6 +36475,7 @@ mod process_hotpath_tests {
 
     #[test]
     fn file_mmap_region_demand_paged_counter_lifecycle() {
+        let _serial = DEMAND_REGION_TEST_LOCK.lock();
         struct DummyBacking;
         impl MmapFileBacking for DummyBacking {
             fn file_size(&self) -> Result<u64, crate::syscall::SyscallError> {
@@ -35935,5 +36917,612 @@ mod process_hotpath_tests {
             core::mem::size_of::<SharedCredentials>() <= 160,
             "SharedCredentials size must stay within the 160-byte 1x boot CoreProcess budget"
         );
+        assert!(
+            core::mem::size_of::<MmState>() <= 888,
+            "MmState size must stay within the 888-byte 1x boot CoreProcess budget"
+        );
+    }
+
+    #[test]
+    fn audit_subject_maps_user_ns_root_to_host_uid_and_unknown_creds_not_root() {
+        mm::publish_heap_budgets();
+
+        // Create a child user namespace mapping inner uid/gid 0 -> host 1000.
+        let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        let child_ns = crate::user_namespace::UserNamespace::new_child(Arc::clone(&root_ns))
+            .expect("create child user_ns");
+        let child_ns_id = child_ns.id().raw();
+        assert_ne!(
+            child_ns_id,
+            audit::AuditSubject::ROOT_USER_NS_ID,
+            "child user namespace must have a non-root id"
+        );
+        child_ns
+            .set_uid_map_from_parent(
+                alloc::vec![crate::user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 1,
+                }],
+                &root_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("set uid_map");
+        child_ns
+            .set_gid_map_from_parent(
+                alloc::vec![crate::user_namespace::UidGidMapping {
+                    ns_id: 0,
+                    host_id: 1000,
+                    count: 1,
+                }],
+                &root_ns,
+                0,
+                true,
+                true,
+            )
+            .expect("set gid_map");
+
+        let proc_arc = Process::try_new_pcb(
+            54321,
+            1,
+            ProcessNameSnapshot::from_parts("userns-audit", ""),
+            120,
+        )
+        .expect("create pcb");
+        let pid = {
+            let mut table = PROCESS_TABLE.lock();
+            let idx = table.len();
+            table.try_push(Some(Arc::clone(&proc_arc))).unwrap();
+            {
+                let mut p = proc_arc.lock();
+                p.pid = idx;
+                p.tgid = idx;
+                p.user_ns = Arc::clone(&child_ns);
+                let mut c = p.credentials.credentials.write();
+                c.uid = 0;
+                c.euid = 0;
+                c.gid = 0;
+                c.egid = 0;
+            }
+            idx
+        };
+        struct SlotCleanup(usize);
+        impl Drop for SlotCleanup {
+            fn drop(&mut self) {
+                let mut table = PROCESS_TABLE.lock();
+                if let Some(s) = table.get_mut(self.0) {
+                    *s = None;
+                }
+            }
+        }
+        let _cleanup = SlotCleanup(pid);
+
+        // 1. Inner uid/gid 0 mapped to host 1000 must audit as host uid/gid 1000 + child_ns_id.
+        let subject = audit_subject_for_pid(pid);
+        assert_eq!(subject.pid, pid as u32);
+        assert_eq!(subject.uid, 1000);
+        assert_eq!(subject.gid, 1000);
+        assert_eq!(subject.user_ns_id, child_ns_id);
+        assert_eq!(
+            crate::retry_hosted_contention(|| audit_ids_for_pid(pid)),
+            (1000, 1000, child_ns_id)
+        );
+
+        // Syscall entry preparation must also carry host-mapped (1000, 1000, child_ns_id).
+        match syscall_entry_prepare(pid, 257, &[0; 6], None, false) {
+            SyscallEntryState::Ready {
+                audit_ids: Some((uid, gid, ns_id)),
+                ..
+            } => {
+                assert_eq!(uid, 1000);
+                assert_eq!(gid, 1000);
+                assert_eq!(ns_id, child_ns_id);
+            }
+            other => panic!("expected Ready with host-mapped audit_ids, got {:?}", other),
+        }
+
+        // 2. Unmapped inner uid/gid in child user_ns must record overflow id 65534.
+        {
+            let p = proc_arc.lock();
+            let mut c = p.credentials.credentials.write();
+            c.euid = 500;
+            c.egid = 501;
+        }
+        let unmapped = audit_subject_for_pid(pid);
+        assert_eq!(unmapped.uid, audit::AuditSubject::OVERFLOW_ID);
+        assert_eq!(unmapped.gid, audit::AuditSubject::OVERFLOW_ID);
+        assert_eq!(unmapped.user_ns_id, child_ns_id);
+
+        // 3. Unreadable/contended credentials must record UNKNOWN_ID, never uid 0.
+        let creds_arc = {
+            let p = proc_arc.lock();
+            Arc::clone(&p.credentials)
+        };
+        let _cred_write_guard = creds_arc.credentials.write();
+        let unknown = audit_subject_for_pid(pid);
+        assert_eq!(unknown.pid, pid as u32);
+        assert_eq!(unknown.uid, audit::AuditSubject::UNKNOWN_ID);
+        assert_eq!(unknown.gid, audit::AuditSubject::UNKNOWN_ID);
+        assert_ne!(unknown.uid, 0);
+        assert_ne!(unknown.gid, 0);
+        assert_eq!(unknown.user_ns_id, child_ns_id);
+        drop(_cred_write_guard);
+
+        // 4. Missing process slot must also never default to uid 0.
+        let missing = audit_subject_for_pid(usize::MAX);
+        assert_eq!(missing.uid, audit::AuditSubject::UNKNOWN_ID);
+        assert_eq!(missing.gid, audit::AuditSubject::UNKNOWN_ID);
+        assert_ne!(missing.uid, 0);
+    }
+
+    #[test]
+    fn dup_fd_atomic_refcount_fails_closed_on_revoked_cap_and_rolls_back_on_emfile() {
+        struct CapTestFd {
+            cap: cap::CapId,
+        }
+        impl FileOps for CapTestFd {
+            fn cap_id(&self) -> Option<cap::CapId> {
+                Some(self.cap)
+            }
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(CapTestFd { cap: self.cap }, HeapClass::CoreProcess)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "CapTestFd"
+            }
+        }
+
+        mm::publish_heap_budgets();
+        let cap_table = CapTable::new();
+        let cap_id = cap_table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::Pipe(cap::Pipe {
+                    pipe_id: 9001,
+                    end_type: cap::PipeEndType::Read,
+                }),
+                cap::CapRights::READ,
+            ))
+            .expect("allocate capability");
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 1);
+
+        let mut files = FdState::new();
+        let desc = FileDescriptor::try_new(CapTestFd { cap: cap_id }, HeapClass::CoreProcess)
+            .expect("box fd");
+        let fd0 = files
+            .allocate_fd_from_with_cloexec(desc, 0, false, 4)
+            .expect("install fd 0");
+        assert_eq!(fd0, 0);
+
+        // 1. Atomic dup increments capability refcount before publication.
+        let mut rejected = None;
+        let fd1 = files
+            .dup_from_with_cloexec(fd0, 1, true, 4, &cap_table, &mut rejected)
+            .expect("atomic F_DUPFD_CLOEXEC");
+        assert_eq!(fd1, 1);
+        assert!(files.cloexec_fds.contains(&fd1));
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 2);
+
+        // 2. EMFILE on dup must roll back the pre-acquired capability refcount.
+        let err = files
+            .dup_from_with_cloexec(fd0, 2, false, 2, &cap_table, &mut rejected)
+            .expect_err("limit=2 with min_fd=2 must return EMFILE");
+        assert_eq!(err, SyscallError::EMFILE);
+        assert!(rejected.take().is_some());
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 2);
+
+        // 3. Revoking the capability causes all dup paths to fail closed with
+        // EBADF without publishing a dead FD in fd_table.
+        cap_table.revoke(cap_id).expect("revoke capability");
+        let prev_len = files.fd_table.len();
+        assert_eq!(
+            files.dup_from_with_cloexec(fd0, 0, false, 4, &cap_table, &mut rejected),
+            Err(SyscallError::EBADF)
+        );
+        assert!(rejected.take().is_some());
+        assert_eq!(
+            files.dup_fast(fd0, 4, &cap_table, &mut rejected),
+            Err(SyscallError::EBADF)
+        );
+        assert!(rejected.take().is_some());
+        assert!(matches!(
+            files.dup_replace_with_cloexec(fd0, 2, false, 4, &cap_table, &mut rejected),
+            Err(SyscallError::EBADF)
+        ));
+        assert!(rejected.take().is_some());
+        assert_eq!(
+            files.dup_target_fast(fd0, 2, false, 4, &cap_table, &mut rejected),
+            Some(Err(SyscallError::EBADF))
+        );
+        assert!(rejected.take().is_some());
+        assert_eq!(files.fd_table.len(), prev_len);
+    }
+
+    #[test]
+    fn dup_fd_replace_same_cap_and_close_immediately_after_cap_install() {
+        struct CapTestFd {
+            cap: cap::CapId,
+        }
+        impl FileOps for CapTestFd {
+            fn cap_id(&self) -> Option<cap::CapId> {
+                Some(self.cap)
+            }
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(CapTestFd { cap: self.cap }, HeapClass::CoreProcess)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "CapTestFd"
+            }
+        }
+
+        mm::publish_heap_budgets();
+        let cap_table = CapTable::new();
+        let initial_len = cap_table.len();
+
+        // Install reserved capability BEFORE publishing FD; immediate close
+        // returns CapTable::len() to its exact earlier value with zero leak.
+        let cap_id = cap_table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::RegularFile(cap::RegularFile {
+                    inode_id: 77,
+                    fs_id: 1,
+                }),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+            ))
+            .expect("allocate file cap");
+        assert_eq!(cap_table.len(), initial_len + 1);
+
+        let mut files = FdState::new();
+        let desc = FileDescriptor::try_new(CapTestFd { cap: cap_id }, HeapClass::CoreProcess)
+            .expect("box fd");
+        let fd0 = files
+            .allocate_fd_from_with_cloexec(desc, 0, false, 8)
+            .expect("publish fd 0");
+
+        // Dup fd 0 -> fd 1 (refcount 2), then dup2(0, 1) replacing a descriptor
+        // backed by the SAME CapId: refcount goes 2 -> 3 -> 2 (never hits 0).
+        let mut rejected = None;
+        let fd1 = files
+            .dup_fast(fd0, 8, &cap_table, &mut rejected)
+            .expect("dup_fast fd 0 -> fd 1");
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 2);
+
+        let displaced = files
+            .dup_replace_with_cloexec(fd0, fd1, true, 8, &cap_table, &mut rejected)
+            .expect("dup_replace same cap");
+        assert!(displaced.is_some());
+        assert!(files.cloexec_fds.contains(&fd1));
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 2);
+
+        // Close both FDs -> CapTable::len() returns to initial_len.
+        let _ = files.remove_fd_fast(fd1, &cap_table).expect("close fd 1");
+        assert_eq!(cap_table.lookup(cap_id).unwrap().refcount(), 1);
+        let _ = files.remove_fd_fast(fd0, &cap_table).expect("close fd 0");
+        assert_eq!(cap_table.len(), initial_len);
     }
 }
+
+/// Build a sorted, deduplicated `(CapId, fd_count)` histogram from an iterator
+/// of file descriptors using fallible heap reservation.
+///
+/// Shared by both `fork()` (`fork.rs`) and non-`CLONE_THREAD` `clone()` /
+/// `vfork()` (`syscall/proc.rs`) when reconciling a child's cloned `CapTable`
+/// refcounts against the exact descriptors the child inherits (#434 cap-2).
+pub(crate) fn build_cap_refcount_histogram<'a>(
+    fds: impl Iterator<Item = &'a FileDescriptor>,
+    capacity: usize,
+) -> Result<alloc::vec::Vec<(cap::CapId, usize)>, ()> {
+    let mut counts: alloc::vec::Vec<(cap::CapId, usize)> = alloc::vec::Vec::new();
+    counts.try_reserve_exact(capacity).map_err(|_| ())?;
+    for desc in fds {
+        if let Some(cid) = desc.cap_id() {
+            counts.push((cid, 1));
+        }
+    }
+    counts.sort_unstable_by_key(|entry| entry.0);
+    let mut unique_len = 0usize;
+    for index in 0..counts.len() {
+        let (cid, count) = counts[index];
+        if unique_len != 0 && counts[unique_len - 1].0 == cid {
+            counts[unique_len - 1].1 = counts[unique_len - 1].1.checked_add(count).ok_or(())?;
+        } else {
+            counts[unique_len] = (cid, count);
+            unique_len += 1;
+        }
+    }
+    counts.truncate(unique_len);
+    Ok(counts)
+}
+
+#[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+mod cap_clone_reconcile_tests {
+    extern crate std;
+
+    use super::*;
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc as StdArc, Barrier};
+    use std::thread;
+
+    #[derive(Clone, Copy)]
+    struct MockCapFile {
+        cap_id: cap::CapId,
+    }
+
+    impl FileOps for MockCapFile {
+        fn clone_box(&self) -> Result<FileDescriptor, ()> {
+            FileDescriptor::try_new(*self, HeapClass::CoreProcess)
+        }
+
+        fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn type_name(&self) -> &'static str {
+            "MockCapFile"
+        }
+
+        fn cap_id(&self) -> Option<cap::CapId> {
+            Some(self.cap_id)
+        }
+    }
+
+    #[test]
+    fn clone_vm_reconciles_shared_cap_table_refcounts_to_child_fds() {
+        mm::publish_heap_budgets();
+        let fixture = child_creation_test_support::Fixture::new();
+        let parent = &fixture.parent;
+
+        // Share parent's cap_table with a simulated sibling thread so
+        // `capability_table_is_shared()` is true (refcount includes sibling fds).
+        let sibling_cap_share = parent.lock().share_capability_table();
+        assert!(parent.lock().capability_table_is_shared());
+
+        // Allocate two fd-backed socket capabilities in the shared table:
+        // - `shared_cap`: refcount = 3 (1 fd in parent + 2 fds in sibling)
+        // - `sibling_only_cap`: refcount = 1 (0 fds in parent, 1 fd in sibling)
+        let shared_cap = parent
+            .lock()
+            .cap_table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::Socket(cap::Socket::new(7001, 0)),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+            ))
+            .expect("allocate shared_cap");
+        parent
+            .lock()
+            .cap_table
+            .increment_refcount(shared_cap)
+            .expect("bump shared_cap to 2");
+        parent
+            .lock()
+            .cap_table
+            .increment_refcount(shared_cap)
+            .expect("bump shared_cap to 3");
+        assert_eq!(
+            parent
+                .lock()
+                .capability_lookup(shared_cap)
+                .unwrap()
+                .refcount(),
+            3
+        );
+
+        let sibling_only_cap = parent
+            .lock()
+            .cap_table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::Socket(cap::Socket::new(7002, 0)),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+            ))
+            .expect("allocate sibling_only_cap");
+
+        // Install only ONE fd carrying `shared_cap` in parent's fd_table.
+        {
+            let p = parent.lock();
+            let mut files = p.files.lock();
+            files.fd_table.ensure_capacity_for(1).unwrap();
+            let desc =
+                FileDescriptor::try_new(MockCapFile { cap_id: shared_cap }, HeapClass::CoreProcess)
+                    .unwrap();
+            files.fd_table.insert_unique_reserved(10, desc).unwrap();
+        }
+
+        // Run the non-thread CLONE_VM snapshot + cap-table clone path under
+        // one `FilesTable -> CapTable` lock hold.
+        let child_cap_inheritance = {
+            let p = parent.lock();
+            let files = p.files.lock();
+            let mut fd_snapshot = alloc::vec::Vec::new();
+            for (&fd, desc) in files.fd_table.iter() {
+                fd_snapshot.push((fd, desc.try_clone_box().unwrap(), false));
+            }
+            p.clone_capability_table_for_non_thread_clone(&fd_snapshot, false, &files)
+                .expect("reconciled cap clone")
+        };
+
+        // Child's private table must have `shared_cap` reconciled to 1 (not 3)
+        // and orphan `sibling_only_cap` revoked.
+        assert_eq!(
+            child_cap_inheritance
+                .table
+                .lookup(shared_cap)
+                .expect("shared_cap present in child")
+                .refcount(),
+            1,
+            "child cap refcount must match the 1 inherited child fd, not shared refcount 3"
+        );
+        assert!(
+            child_cap_inheritance
+                .table
+                .lookup(sibling_only_cap)
+                .is_err(),
+            "orphan sibling-only capability must be revoked from child's cloned table"
+        );
+
+        // Closing the child's single fd must immediately free the slot.
+        assert!(
+            child_cap_inheritance
+                .table
+                .decrement_refcount_or_revoke(shared_cap)
+                .unwrap()
+                .is_some(),
+            "closing child's sole fd must revoke the slot immediately"
+        );
+        assert!(child_cap_inheritance.table.lookup(shared_cap).is_err());
+
+        // Parent/sibling shared table remains intact.
+        assert_eq!(
+            parent
+                .lock()
+                .capability_lookup(shared_cap)
+                .unwrap()
+                .refcount(),
+            3
+        );
+        assert_eq!(
+            parent
+                .lock()
+                .capability_lookup(sibling_only_cap)
+                .unwrap()
+                .refcount(),
+            1
+        );
+        drop(sibling_cap_share);
+    }
+
+    #[test]
+    fn clone_vm_concurrent_dup_close_preserves_exact_child_cap_refcount() {
+        mm::publish_heap_budgets();
+        let fixture = child_creation_test_support::Fixture::new();
+        let parent = Arc::clone(&fixture.parent);
+
+        // Simulate a sibling thread sharing both `FilesTable` and `CapTable`.
+        let shared_files = Arc::clone(&parent.lock().files);
+        let shared_cap_table = parent.lock().share_capability_table();
+        let sock_cap = shared_cap_table
+            .table
+            .allocate(cap::CapEntry::new(
+                cap::CapObject::Socket(cap::Socket::new(7100, 0)),
+                cap::CapRights::READ | cap::CapRights::WRITE,
+            ))
+            .expect("allocate sock_cap");
+        {
+            let mut files = shared_files.lock();
+            files.fd_table.ensure_capacity_for(2).unwrap();
+            let desc =
+                FileDescriptor::try_new(MockCapFile { cap_id: sock_cap }, HeapClass::CoreProcess)
+                    .unwrap();
+            files.fd_table.insert_unique_reserved(10, desc).unwrap();
+        }
+
+        let stop = StdArc::new(AtomicBool::new(false));
+        let barrier = StdArc::new(Barrier::new(2));
+
+        let files_mutator = Arc::clone(&shared_files);
+        let cap_mutator = Arc::clone(&shared_cap_table.table);
+        let stop_mutator = StdArc::clone(&stop);
+        let barrier_mutator = StdArc::clone(&barrier);
+        let mutator = thread::spawn(move || {
+            barrier_mutator.wait();
+            while !stop_mutator.load(Ordering::Acquire) {
+                // Dup fd 10 -> fd 11 and bump refcount under FilesTable lock.
+                {
+                    let mut files = files_mutator.lock();
+                    if !files.fd_table.contains_key(&11) {
+                        cap_mutator.increment_refcount(sock_cap).unwrap();
+                        let dup_desc = FileDescriptor::try_new(
+                            MockCapFile { cap_id: sock_cap },
+                            HeapClass::CoreProcess,
+                        )
+                        .unwrap();
+                        files.fd_table.insert_unique_reserved(11, dup_desc).unwrap();
+                    }
+                }
+                thread::yield_now();
+                // Close fd 11 and decrement refcount under FilesTable lock.
+                {
+                    let mut files = files_mutator.lock();
+                    if files.fd_table.remove(&11).is_some() {
+                        let revoked = cap_mutator
+                            .decrement_refcount_or_revoke(sock_cap)
+                            .unwrap()
+                            .is_some();
+                        assert!(!revoked, "fd 10 still holds sock_cap");
+                    }
+                }
+                thread::yield_now();
+            }
+        });
+
+        barrier.wait();
+        for _ in 0..200 {
+            let (fd_snapshot, child_cap) = {
+                let p = parent.lock();
+                let files = p.files.lock();
+                let mut snap = alloc::vec::Vec::new();
+                for (&fd, desc) in files.fd_table.iter() {
+                    snap.push((fd, desc.try_clone_box().unwrap(), false));
+                }
+                let cloned = p
+                    .clone_capability_table_for_non_thread_clone(&snap, false, &files)
+                    .expect("reconciled cap clone");
+                (snap, cloned)
+            };
+
+            let expected_count = fd_snapshot
+                .iter()
+                .filter(|(_, d, _)| d.cap_id() == Some(sock_cap))
+                .count();
+            assert!(expected_count == 1 || expected_count == 2);
+            assert_eq!(
+                child_cap
+                    .table
+                    .lookup(sock_cap)
+                    .expect("sock_cap must exist in child")
+                    .refcount(),
+                expected_count,
+                "child refcount must equal exact snapshotted fd count under concurrent dup/close"
+            );
+            // Simulate child closing all inherited copies of `sock_cap`:
+            // if 2 copies, closing 1 must keep it alive and closing the 2nd must revoke it.
+            for idx in 0..expected_count {
+                let revoked = child_cap
+                    .table
+                    .decrement_refcount_or_revoke(sock_cap)
+                    .unwrap()
+                    .is_some();
+                assert_eq!(revoked, idx + 1 == expected_count);
+            }
+            assert!(child_cap.table.lookup(sock_cap).is_err());
+        }
+
+        stop.store(true, Ordering::Release);
+        mutator.join().expect("join mutator");
+        drop(shared_cap_table);
+    }
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/oom_emergency_lockfree.rs"]
+mod oom_emergency_lockfree_regression_tests;
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/audit_host_uid_ns.rs"]
+mod audit_host_uid_ns_regression_tests;

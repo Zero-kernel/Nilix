@@ -546,6 +546,7 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
     let Some(taken) = crate::process::take_exec_handoff(&process) else {
         return Err(SyscallError::EINTR);
     };
+    let invoking_subject = get_audit_subject();
     let peak = taken.peak;
     let result = exec_from_bytes(
         process,
@@ -569,7 +570,7 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
     let _ = audit::emit(
         AuditKind::Syscall,
         outcome,
-        get_audit_subject(),
+        invoking_subject,
         AuditObject::None,
         &[59, 0, 0, 0, 0, 0, 0],
         errno,
@@ -1359,7 +1360,7 @@ pub(super) fn exec_from_bytes(
         min_initial_stack_bytes,
     )
     .map_err(|e| {
-        klog!(Error, "exec_from_bytes: ELF load failed: {:?}", e);
+        klog_ratelimited!(Error, "exec_from_bytes: ELF load failed: {:?}", e);
         SyscallError::ENOEXEC
     })?;
     // load_elf has consumed every byte it needs. Release the image
@@ -3439,6 +3440,7 @@ mod exec_exe_path_tests {
 
     #[test]
     fn resolve_exec_chain_carries_canonical_vfs_leaf_path_across_shebangs() {
+        let _serial = crate::HOSTED_IMA_MODE_TEST_LOCK.lock();
         let read = |p: &str| -> Result<ExecReadResult, SyscallError> {
             match p {
                 "/usr/bin/script" => Ok(ExecReadResult {
