@@ -618,9 +618,9 @@ fn console_owner_allows(
 
 /// Called outside PCB and keyboard locks by both standard-fd and VFS paths.
 pub fn console_input_allowed() -> bool {
-    let ring0_debug_shell_owns_console = compliance::policy().debug_interfaces_enabled
-        && !cfg!(feature = "busybox_gate")
-        && !ring3_init_active();
+    let ring0_debug_shell_owns_console = !cfg!(feature = "busybox_gate")
+        && !ring3_init_active()
+        && compliance::policy().debug_interfaces_enabled;
     if ring0_debug_shell_owns_console {
         return false;
     }
@@ -634,6 +634,38 @@ pub fn console_input_allowed() -> bool {
             job.pgid,
             p.thread_group.has_console_ctty() && job == fg,
         )
+    });
+    let tty_owner = ((fg.sid != 0).then_some(fg.sid), fg.pgid);
+    console_owner_allows(false, caller, tty_owner)
+}
+
+/// Evaluate controlling-terminal / foreground process-group console input
+/// ownership for an explicit generation-validated task `(pid, expected_gen)`
+/// (used by background `io_uring` async poll workers so rechecks validate the
+/// submitting task rather than the workqueue thread). Returns `false` if the
+/// task has exited or its PID has been recycled to a newer generation.
+pub fn console_input_allowed_for_pid_gen(pid: ProcessId, expected_gen: u64) -> bool {
+    let ring0_debug_shell_owns_console = !cfg!(feature = "busybox_gate")
+        && !ring3_init_active()
+        && compliance::policy().debug_interfaces_enabled;
+    if ring0_debug_shell_owns_console {
+        return false;
+    }
+    let fg = console_tty_owner();
+    let caller = get_process(pid).and_then(|proc| {
+        let p = proc.lock();
+        if p.generation != expected_gen
+            || matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
+        {
+            return None;
+        }
+        let job = p.thread_group.job();
+        Some((
+            p.tgid,
+            job.sid,
+            job.pgid,
+            p.thread_group.has_console_ctty() && job == fg,
+        ))
     });
     let tty_owner = ((fg.sid != 0).then_some(fg.sid), fg.pgid);
     console_owner_allows(false, caller, tty_owner)
@@ -8947,6 +8979,33 @@ static JOB_BANKS: [Mutex<JobBank>; JOB_BANK_COUNT] = [const {
     })
 }; JOB_BANK_COUNT];
 
+/// Per-`JobSlot` `.bss` storage for privileged/AT_SECURE `execve` perf
+/// revocation generations and their paired pre-exec task CPU cutoffs.
+/// Indexed by `ThreadGroup.job.0` (`0..PROCESS_ARC_CHARGE_SLOTS`) so
+/// `ThreadGroup` stays within the 168-byte 1x `CoreProcess` boot budget.
+struct PerfExecRevocationSlot {
+    gen: AtomicU64,
+    cpu_ns: AtomicU64,
+}
+
+impl PerfExecRevocationSlot {
+    const fn new() -> Self {
+        Self {
+            gen: AtomicU64::new(0),
+            cpu_ns: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn reset(&self) {
+        self.cpu_ns.store(0, Ordering::Release);
+        self.gen.store(0, Ordering::Release);
+    }
+}
+
+static TG_PERF_EXEC_REVOCATION: [PerfExecRevocationSlot; PROCESS_ARC_CHARGE_SLOTS] =
+    [const { PerfExecRevocationSlot::new() }; PROCESS_ARC_CHARGE_SLOTS];
+
 #[derive(Debug)]
 struct JobSlot(u16);
 
@@ -8961,7 +9020,9 @@ impl JobSlot {
                     return None;
                 }
                 state.occupied |= 1u64 << bit;
-                Some(Self((bank * 64 + bit) as u16))
+                let idx = bank * 64 + bit;
+                TG_PERF_EXEC_REVOCATION[idx].reset();
+                Some(Self(idx as u16))
             });
             if let Some(slot) = slot {
                 return Ok(slot);
@@ -8984,6 +9045,7 @@ impl Drop for JobSlot {
         let index = self.0 as usize;
         with_irq_safe_lock(&JOB_BANKS[index / 64], |state| {
             let bit = index % 64;
+            TG_PERF_EXEC_REVOCATION[index].reset();
             state.jobs[bit] = JobGroup::NONE;
             state.occupied &= !(1u64 << bit);
         });
@@ -9163,13 +9225,6 @@ pub struct ThreadGroup {
     job: JobSlot,
     /// True once this process has called `execve(2)` (POSIX `setpgid` EACCES gate).
     has_execed: AtomicBool,
-    /// Monotonic counter incremented atomically when a privileged or
-    /// nondumpable (`AT_SECURE`) `execve` revokes unprivileged `perf_event`s.
-    perf_exec_revocation_gen: AtomicU64,
-    /// Authoritative pre-exec task CPU time (in ns) captured atomically with
-    /// `perf_exec_revocation_gen` so lazy `perf_event` reads never miss the
-    /// exact cutoff even before `detach_unpriv_perf_events_for_exec` runs.
-    perf_exec_revocation_cpu_ns: AtomicU64,
     /// Controlling terminal binding: `0` = none, `1` = console, `>= 2` = PTY generation.
     ctty: AtomicU64,
     /// Bit-packed unreported job-control wait events:
@@ -9208,6 +9263,8 @@ pub struct ThreadGroup {
     /// Pending CPU-itimer delivery bits (`CPU_ITIMER_SIG_VTALRM` / `CPU_ITIMER_SIG_PROF`).
     itimer_pending_sigs: core::sync::atomic::AtomicU8,
 }
+
+const _: () = assert!(core::mem::size_of::<ThreadGroup>() <= 168);
 
 impl Drop for ThreadGroup {
     fn drop(&mut self) {
@@ -9258,8 +9315,6 @@ impl ThreadGroup {
             child_waiters: core::sync::atomic::AtomicU32::new(0),
             job,
             has_execed: AtomicBool::new(false),
-            perf_exec_revocation_gen: AtomicU64::new(0),
-            perf_exec_revocation_cpu_ns: AtomicU64::new(0),
             ctty: AtomicU64::new(0),
             job_wait_state: AtomicU64::new(0),
             core_dump_claimed: AtomicBool::new(false),
@@ -9283,26 +9338,38 @@ impl ThreadGroup {
         self.id.load(Ordering::Acquire)
     }
 
+    #[inline]
+    fn perf_exec_revocation_slot(&self) -> &'static PerfExecRevocationSlot {
+        &TG_PERF_EXEC_REVOCATION[self.job.0 as usize]
+    }
+
+    #[inline]
+    fn reset_perf_exec_revocation(&self) {
+        self.perf_exec_revocation_slot().reset();
+    }
+
     /// Monotonic counter bumped on each privileged/AT_SECURE `execve`.
     #[inline]
     pub fn perf_exec_revocation_gen(&self) -> u64 {
-        self.perf_exec_revocation_gen.load(Ordering::Acquire)
+        self.perf_exec_revocation_slot().gen.load(Ordering::Acquire)
     }
 
     /// Authoritative pre-exec task CPU time (in ns) paired with the most recent
     /// `perf_exec_revocation_gen` bump.
     #[inline]
     pub fn perf_exec_revocation_cpu_ns(&self) -> u64 {
-        self.perf_exec_revocation_cpu_ns.load(Ordering::Acquire)
+        self.perf_exec_revocation_slot()
+            .cpu_ns
+            .load(Ordering::Acquire)
     }
 
     /// Publish the authoritative pre-exec task CPU cutoff (`Release`) before
     /// advancing the privileged-exec perf revocation generation (`SeqCst`).
     #[inline]
     pub fn record_perf_exec_revocation(&self, cpu_ns: u64) -> u64 {
-        self.perf_exec_revocation_cpu_ns
-            .store(cpu_ns, Ordering::Release);
-        self.perf_exec_revocation_gen
+        let slot = self.perf_exec_revocation_slot();
+        slot.cpu_ns.store(cpu_ns, Ordering::Release);
+        slot.gen
             .fetch_update(Ordering::SeqCst, Ordering::Acquire, |g| {
                 Some(g.wrapping_add(1))
             })
@@ -9342,8 +9409,7 @@ impl ThreadGroup {
         self.child_waiters.store(0, Ordering::Release);
         self.job.with_job(|job| *job = JobGroup::NONE);
         self.has_execed.store(false, Ordering::Release);
-        self.perf_exec_revocation_gen.store(0, Ordering::Release);
-        self.perf_exec_revocation_cpu_ns.store(0, Ordering::Release);
+        self.reset_perf_exec_revocation();
         self.ctty.store(0, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
         self.core_dump_claimed.store(false, Ordering::Release);
@@ -9814,8 +9880,7 @@ impl ThreadGroup {
         self.job.with_job(|job| *job = inherited);
         self.ctty.store(parent.ctty_raw(), Ordering::Release);
         self.has_execed.store(false, Ordering::Release);
-        self.perf_exec_revocation_gen.store(0, Ordering::Release);
-        self.perf_exec_revocation_cpu_ns.store(0, Ordering::Release);
+        self.reset_perf_exec_revocation();
         self.job_wait_state.store(0, Ordering::Release);
     }
 
@@ -31569,6 +31634,11 @@ pub(crate) fn console_tty_owner() -> JobGroup {
     with_irq_safe_lock(&CONSOLE_TTY, |tty| *tty)
 }
 
+#[cfg(test)]
+pub(crate) fn set_console_tty_owner_for_test(job: JobGroup) -> JobGroup {
+    with_irq_safe_lock(&CONSOLE_TTY, |tty| core::mem::replace(tty, job))
+}
+
 pub(crate) fn console_tty_take_signals() -> (JobGroup, u64, u64) {
     with_irq_safe_lock(&CONSOLE_TTY, |tty| {
         (
@@ -38194,6 +38264,10 @@ mod process_hotpath_tests {
         assert!(
             core::mem::size_of::<Process>() <= 3776,
             "Process PCB size must stay within the 3776-byte 1x boot CoreProcess budget"
+        );
+        assert!(
+            core::mem::size_of::<ThreadGroup>() <= 168,
+            "ThreadGroup size must stay within the 168-byte 1x boot CoreProcess budget"
         );
         assert!(
             core::mem::size_of::<SharedCredentials>() <= 160,

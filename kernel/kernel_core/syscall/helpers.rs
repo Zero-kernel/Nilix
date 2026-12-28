@@ -69,7 +69,6 @@ const STDIN_WAKE_WAITERS_BIT: u8 = 1 << 2;
 const STDIN_WAKE_ALL_BITS: u8 =
     STDIN_WAKE_URING_BIT | STDIN_WAKE_EPOLL_BIT | STDIN_WAKE_WAITERS_BIT;
 pub(super) static STDIN_WAKE_PENDING_BITS: AtomicU8 = AtomicU8::new(0);
-static STDIN_EPOLL_NOTIF_SEQ: AtomicU64 = AtomicU64::new(1);
 static STDIN_PENDING_EPOLL_NOTIF: AtomicU64 = AtomicU64::new(0);
 
 /// 准备等待 stdin 输入（第一阶段）
@@ -366,11 +365,10 @@ pub(crate) fn wake_all_stdin_waiters_on_handoff() {
 /// `drain_deferred_stdin_wakes()` in process context.
 pub fn wake_stdin_waiters() {
     crate::wait_key::bump_wait_key_epoch_irq(crate::wait_key::WaitKey::ConsoleStdin);
-    let notif = STDIN_EPOLL_NOTIF_SEQ
-        .fetch_update(AtomicOrdering::AcqRel, AtomicOrdering::Acquire, |v| {
-            Some(v.wrapping_add(1).max(1))
-        })
-        .unwrap_or(1);
+    // Allocate one unified monotonic token from `URING_POLL_SUB_GEN_SEQ` AFTER
+    // input publication so derived epoll deduplication and derived `io_uring`
+    // publication-time cutoffs share the exact originating IRQ boundary.
+    let notif = crate::syscall::uring_security::next_uring_poll_sub_gen();
     STDIN_PENDING_EPOLL_NOTIF.fetch_max(notif, AtomicOrdering::AcqRel);
     STDIN_WAKE_PENDING_BITS.fetch_or(STDIN_WAKE_ALL_BITS, AtomicOrdering::Release);
     crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
@@ -403,7 +401,10 @@ pub fn drain_deferred_stdin_wakes() {
     // independent completion bit so contention on epoll hub locks or
     // `STDIN_WAITERS` never replays a completed root `io_uring` wake.
     if (bits & STDIN_WAKE_URING_BIT) != 0 {
-        crate::wait_key::dispatch_io_uring_root_irq(crate::wait_key::WaitKey::ConsoleStdin);
+        crate::wait_key::dispatch_io_uring_root_irq(
+            crate::wait_key::WaitKey::ConsoleStdin,
+            epoll_notif,
+        );
     }
 
     // Notify event-driven poll/select and epoll watchers of ConsoleStdin

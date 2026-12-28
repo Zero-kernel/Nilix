@@ -104,7 +104,7 @@ pub struct OwnedPollProbe {
     retire_poll_overflow_matches_pass: Option<unsafe fn(*const (), u64) -> Option<u64>>,
     clear_retire_poll_overflow_pass: Option<unsafe fn(*const (), u64)>,
     retire_uring_overflow_cutoff: Option<unsafe fn(*const ()) -> u64>,
-    clear_retire_uring_overflow: Option<unsafe fn(*const ())>,
+    clear_retire_uring_overflow: Option<unsafe fn(*const (), u64)>,
     lockfree: bool,
 }
 
@@ -277,7 +277,7 @@ impl OwnedPollProbe {
         retire_poll_overflow_matches_pass: unsafe fn(*const (), u64) -> Option<u64>,
         clear_retire_poll_overflow_pass: unsafe fn(*const (), u64),
         retire_uring_overflow_cutoff: unsafe fn(*const ()) -> u64,
-        clear_retire_uring_overflow: unsafe fn(*const ()),
+        clear_retire_uring_overflow: unsafe fn(*const (), u64),
     ) -> Self {
         self.terminal_retire_gen = Some(terminal_retire_gen);
         self.arm_retire_poll_overflow_pass = Some(arm_retire_poll_overflow_pass);
@@ -357,9 +357,9 @@ impl OwnedPollProbe {
     }
 
     #[inline]
-    pub fn clear_retire_uring_overflow(&self) {
+    pub fn clear_retire_uring_overflow(&self, expected_cutoff: u64) {
         if let Some(f) = self.clear_retire_uring_overflow {
-            unsafe { f(self.ptr) };
+            unsafe { f(self.ptr, expected_cutoff) };
         }
     }
 

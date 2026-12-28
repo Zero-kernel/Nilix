@@ -247,7 +247,6 @@ const EVDEV_WAKE_EPOLL_BIT: u8 = 1 << 2;
 const EVDEV_WAKE_ALL_BITS: u8 =
     EVDEV_WAKE_READERS_BIT | EVDEV_WAKE_URING_BIT | EVDEV_WAKE_EPOLL_BIT;
 static EVDEV_WAKE_PENDING_BITS: AtomicU8 = AtomicU8::new(0);
-static EVDEV_EPOLL_NOTIF_SEQ: AtomicU64 = AtomicU64::new(1);
 static EVDEV_PENDING_EPOLL_NOTIF: AtomicU64 = AtomicU64::new(0);
 
 /// PS/2 Set 1 extended scancode prefix state (`0xE0` = 1, `0xE1` skip count = 2..3).
@@ -655,6 +654,19 @@ impl EvdevEndpoint {
     }
 }
 
+/// Pin a live `EvdevEndpoint` handle by `client_id` from `EVDEV_CLIENTS` so
+/// `EPOLL_CTL_ADD` can hold strong client ownership until watch publication
+/// completes strictly outside `EPOLL_GRAPH_LOCK`.
+pub fn try_pin_evdev_client(client_id: u64) -> Option<EvdevEndpoint> {
+    let table = EVDEV_CLIENTS.read();
+    table
+        .iter()
+        .flatten()
+        .find(|(id, _)| *id == client_id)
+        .and_then(|(_, w)| w.upgrade())
+        .map(|inner| EvdevEndpoint { inner })
+}
+
 /// Query poll readiness for an open `evdev` client ID.
 pub fn poll_evdev_client(client_id: u64) -> PollStatus {
     let client = {
@@ -771,11 +783,10 @@ fn push_event_pair_raw(first: InputEvent, second: InputEvent) {
 #[inline]
 fn schedule_evdev_wake_irq() {
     wait_key::bump_wait_key_epoch_irq(WaitKey::Evdev(0));
-    let notif = EVDEV_EPOLL_NOTIF_SEQ
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
-            Some(v.wrapping_add(1).max(1))
-        })
-        .unwrap_or(1);
+    // Allocate one unified monotonic token from `URING_POLL_SUB_GEN_SEQ` AFTER
+    // event publication so derived epoll deduplication and derived `io_uring`
+    // publication-time cutoffs share the exact originating IRQ boundary.
+    let notif = crate::syscall::uring_security::next_uring_poll_sub_gen();
     EVDEV_PENDING_EPOLL_NOTIF.fetch_max(notif, Ordering::AcqRel);
     EVDEV_WAKE_PENDING_BITS.fetch_or(EVDEV_WAKE_ALL_BITS, Ordering::Release);
     crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
@@ -906,7 +917,7 @@ pub fn drain_deferred_evdev_wakes() {
         EVDEV_READERS.wake_all();
     }
     if (bits & EVDEV_WAKE_URING_BIT) != 0 {
-        wait_key::dispatch_io_uring_root_irq(WaitKey::Evdev(0));
+        wait_key::dispatch_io_uring_root_irq(WaitKey::Evdev(0), epoll_notif);
     }
     if (bits & EVDEV_WAKE_EPOLL_BIT) != 0
         && !wait_key::try_notify_wait_key_no_epoch_dedup(WaitKey::Evdev(0), epoll_notif)

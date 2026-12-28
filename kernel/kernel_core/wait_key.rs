@@ -304,6 +304,14 @@ pub fn enter_epoll_wait() -> EpollWaiterGuard {
 /// IRQ-safe epoch bump: pure lock-free atomic increment for all non-epoll keys,
 /// and non-blocking `EPOLL_TABLE.try_read()` + atomic per-instance `watch_epoch`
 /// increment for `WaitKey::Epoll(_)`.
+#[cfg(test)]
+static CONSOLE_STDIN_NOTIFY_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+pub(crate) fn console_stdin_notify_count_for_test() -> usize {
+    CONSOLE_STDIN_NOTIFY_COUNT.load(Ordering::Acquire)
+}
+
 #[inline]
 pub fn bump_wait_key_epoch_irq(key: WaitKey) -> u64 {
     if let WaitKey::Epoll(ep_id) = key {
@@ -311,6 +319,11 @@ pub fn bump_wait_key_epoch_irq(key: WaitKey) -> u64 {
             return v;
         }
         return 0;
+    }
+    #[cfg(test)]
+    if matches!(key, WaitKey::ConsoleStdin) {
+        // Test-only exact per-source counter (collision-free vs hashed WAIT_KEY_EPOCHS). lint-fetch-add: allow
+        CONSOLE_STDIN_NOTIFY_COUNT.fetch_add(1, Ordering::AcqRel);
     }
     WAIT_KEY_EPOCHS[key.epoch_slot()]
         // Monotonic readiness-transition epoch, never an identity. lint-fetch-add: allow
@@ -456,12 +469,13 @@ pub fn register_io_uring_wait_key_hook(hook: fn(WaitKey)) {
 /// Register the lock-free, softirq-safe `io_uring` deferred notification
 /// callback invoked whenever a direct or derived `WaitKey` wake must defer
 /// `Arc<IoUringState>` lookup/drop to process context. The second `bool`
-/// argument is `epoll_latched`: `true` when `EpollInstance::uring_deferred_pending`
-/// was already set (or the key is non-epoll), and `false` if a direct softirq
+/// argument is `epoll_latched`: `true` when `EpollInstance::uring_deferred_cutoff`
+/// was already latched (or the key is non-epoll), and `false` if a direct softirq
 /// `WaitKey::Epoll` hit `EPOLL_TABLE` contention so the consumer must still
-/// dispatch the queued ID rather than discarding it.
+/// dispatch the queued ID rather than discarding it. The third `u64` argument
+/// carries the originating source publication cutoff (`0` when synchronous/untagged).
 #[inline]
-pub fn register_io_uring_deferred_wait_key_hook(hook: fn(WaitKey, bool)) {
+pub fn register_io_uring_deferred_wait_key_hook(hook: fn(WaitKey, bool, u64)) {
     IO_URING_DEFERRED_WAIT_KEY_HOOK.store(hook as usize, Ordering::Release);
 }
 
@@ -488,21 +502,26 @@ pub(crate) fn can_run_sync_io_uring_hook() -> bool {
 }
 
 #[inline]
-fn dispatch_io_uring_wait_key_hook<const TRY: bool>(key: WaitKey) {
-    dispatch_io_uring_wait_key_hook_with_ep::<TRY>(key, None);
+fn dispatch_io_uring_wait_key_hook<const TRY: bool>(key: WaitKey, origin_cutoff: u64) {
+    dispatch_io_uring_wait_key_hook_with_ep::<TRY>(key, None, origin_cutoff);
 }
 
 #[inline]
 fn dispatch_io_uring_wait_key_hook_with_ep<const TRY: bool>(
     key: WaitKey,
     pinned_ep: Option<&crate::epoll::EpollInstance>,
+    origin_cutoff: u64,
 ) {
     if ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) == 0 {
         return;
     }
     let use_deferred = TRY || !can_run_sync_io_uring_hook();
     if use_deferred {
-        let pub_cutoff = crate::syscall::uring_security::current_uring_poll_sub_gen();
+        let pub_cutoff = if origin_cutoff != 0 {
+            origin_cutoff
+        } else {
+            crate::syscall::uring_security::next_uring_poll_sub_gen()
+        };
         let epoll_latched = if let WaitKey::Epoll(ep_id) = key {
             if let Some(ep) = pinned_ep {
                 ep.mark_uring_deferred_pending(pub_cutoff);
@@ -515,8 +534,8 @@ fn dispatch_io_uring_wait_key_hook_with_ep<const TRY: bool>(
         };
         let fn_ptr = IO_URING_DEFERRED_WAIT_KEY_HOOK.load(Ordering::Acquire);
         if fn_ptr != 0 {
-            let hook: fn(WaitKey, bool) = unsafe { core::mem::transmute(fn_ptr) };
-            hook(key, epoll_latched);
+            let hook: fn(WaitKey, bool, u64) = unsafe { core::mem::transmute(fn_ptr) };
+            hook(key, epoll_latched, pub_cutoff);
         }
     } else {
         let fn_ptr = IO_URING_WAIT_KEY_HOOK.load(Ordering::Acquire);
@@ -1301,7 +1320,7 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool, bump_epoch: bool
     //     called from softirq/BH/hard-IRQ context so final `IoUringState` drop
     //     never executes inside softirq/IRQ).
     if uring_active {
-        dispatch_io_uring_wait_key_hook::<false>(key);
+        dispatch_io_uring_wait_key_hook::<false>(key, notif_id);
     }
 
     // 2. Wake matching epoll instances (plus nested parent epolls up to depth 5).
@@ -1398,6 +1417,7 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool, bump_epoch: bool
                             dispatch_io_uring_wait_key_hook_with_ep::<false>(
                                 ep_key,
                                 pinned_ep.as_deref(),
+                                notif_id,
                             );
                         }
                     }
@@ -1558,7 +1578,7 @@ fn notify_subscribers<const TRY: bool, const CALL_IO_URING: bool>(
                         return false;
                     };
                     if should_dispatch {
-                        dispatch_io_uring_wait_key_hook_with_ep::<TRY>(ep_key, Some(ep));
+                        dispatch_io_uring_wait_key_hook_with_ep::<TRY>(ep_key, Some(ep), notif_id);
                     }
                 }
             }
@@ -1842,9 +1862,9 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
 /// softirq callers tracking root `io_uring` completion independently of
 /// fallible epoll and legacy wait-queue locks.
 #[inline]
-pub(crate) fn dispatch_io_uring_root_irq(key: WaitKey) {
+pub(crate) fn dispatch_io_uring_root_irq(key: WaitKey, origin_cutoff: u64) {
     if ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
-        dispatch_io_uring_wait_key_hook::<true>(key);
+        dispatch_io_uring_wait_key_hook::<true>(key, origin_cutoff);
     }
 }
 
@@ -1882,7 +1902,7 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool, const DISPATCH_ROOT_URING: 
 
     if ACTIVE_EPOLL_SUBS.load(Ordering::SeqCst) == 0 {
         if DISPATCH_ROOT_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
-            dispatch_io_uring_wait_key_hook::<true>(key);
+            dispatch_io_uring_wait_key_hook::<true>(key, notif_id);
         }
         return true;
     }
@@ -1950,12 +1970,12 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool, const DISPATCH_ROOT_URING: 
                         return false;
                     };
                     if should_dispatch {
-                        dispatch_io_uring_wait_key_hook_with_ep::<true>(ep_key, Some(ep));
+                        dispatch_io_uring_wait_key_hook_with_ep::<true>(ep_key, Some(ep), notif_id);
                     }
                 }
             }
             if DISPATCH_ROOT_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
-                dispatch_io_uring_wait_key_hook::<true>(key);
+                dispatch_io_uring_wait_key_hook::<true>(key, notif_id);
             }
             return true;
         }
@@ -1963,7 +1983,7 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool, const DISPATCH_ROOT_URING: 
 
     let ok = notify_wait_key_nested_slow::<true, true, TRY_FRONTIER_CAP>(key, source_key, notif_id);
     if ok && DISPATCH_ROOT_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
-        dispatch_io_uring_wait_key_hook::<true>(key);
+        dispatch_io_uring_wait_key_hook::<true>(key, notif_id);
     }
     ok
 }
