@@ -317,10 +317,13 @@ pub struct MutationContext<'a> {
     /// before a post-commit journal error so error-path reconciliation updates
     /// both destination detaches and moved-source covered entries/exec handles.
     rename_committed: AtomicBool,
-    /// Non-zero nodeid recorded by userspace-blocking backends (FUSE) as soon as
-    /// the daemon replies `Ok` to a create/mkdir/mknod/symlink/link RPC, BEFORE
-    /// fallible local inode materialization, so VFS still publishes the committed
-    /// creation even if local `Arc::try_new` / cache insertion hits OOM.
+    /// Set by userspace-blocking backends (FUSE) as soon as the daemon replies
+    /// `Ok` to a create/mkdir/mknod/symlink/link RPC, independently of whether
+    /// the reply carried a valid child nodeid or local inode insertion succeeded.
+    create_succeeded: AtomicBool,
+    /// Non-zero, non-root child nodeid recorded by backends when a new entry
+    /// was durably linked/created before a post-commit error (e.g. FUSE local
+    /// OOM or Ext2/FAT32 partial rename rollback failure).
     created_nodeid: AtomicU64,
     /// Optional late-reply callback attached on userspace-blocking (FUSE)
     /// namespace mutations so an interrupted in-flight RPC reconciles VFS
@@ -355,7 +358,18 @@ impl MutationContext<'_> {
     }
 
     #[inline]
+    pub(crate) fn mark_create_succeeded(&self) {
+        self.create_succeeded.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn create_succeeded(&self) -> bool {
+        self.create_succeeded.load(Ordering::Acquire)
+    }
+
+    #[inline]
     pub(crate) fn mark_create_committed(&self, nodeid: u64) {
+        self.create_succeeded.store(true, Ordering::Release);
         if nodeid != 0 {
             self.created_nodeid.store(nodeid, Ordering::Release);
         }
@@ -387,6 +401,7 @@ impl WriteGuard {
             mapped: authority.fsuid.is_some() && authority.fsgid.is_some(),
             target_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
+            create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
         }
@@ -409,6 +424,7 @@ impl WriteGuard {
             mapped: true,
             target_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
+            create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
         })
@@ -437,6 +453,7 @@ impl WriteGuard {
             mapped: true,
             target_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
+            create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
         })
@@ -451,6 +468,7 @@ impl WriteGuard {
             mapped: true,
             target_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
+            create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
         }

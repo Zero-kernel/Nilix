@@ -2641,6 +2641,8 @@ impl FuseChannel {
                                 }
                                 None => None,
                             };
+                            let created_child_nodeid =
+                                target_nodeid.filter(|&id| id != FUSE_ROOT_ID);
                             if let Some(tid) = target_nodeid {
                                 if let Some(fh_end) = fh_offset.checked_add(8) {
                                     if reply.len() >= fh_end {
@@ -2658,36 +2660,43 @@ impl FuseChannel {
                                         );
                                     }
                                 }
-                                if let Some(fnode) = forget_node {
-                                    fnode.commit_forget(tid, 1);
-                                }
                             }
+                            // Run late VFS publication BEFORE queuing compensating
+                            // `FUSE_FORGET` so the daemon cannot reuse `tid` before
+                            // VFS creation notifications complete.
                             if let Some(cb) = late_cb {
-                                cb(0, target_nodeid);
+                                cb(0, created_child_nodeid);
+                            }
+                            if let Some(tid) = target_nodeid {
+                                if let Some(fnode) = forget_node {
+                                    if tid != FUSE_ROOT_ID {
+                                        fnode.commit_forget(tid, 1);
+                                    }
+                                }
                             }
                         }
                         CancelCleanup::EntryForget {
                             allow_root,
                             late_cb,
                         } => {
-                            let mut created_nodeid = None;
-                            {
-                                let res = FuseForgetReservation {
-                                    channel: self,
-                                    active: true,
-                                };
-                                if reply.len() >= 8 {
-                                    let tid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
-                                    if tid != 0 {
-                                        created_nodeid = Some(tid);
-                                        if allow_root || tid != FUSE_ROOT_ID {
-                                            res.commit_forget_inner(tid, 1, allow_root);
-                                        }
-                                    }
-                                }
-                            }
+                            let res = FuseForgetReservation {
+                                channel: self,
+                                active: true,
+                            };
+                            let raw_tid = if reply.len() >= 8 {
+                                let tid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                                (tid != 0).then_some(tid)
+                            } else {
+                                None
+                            };
+                            let created_child_nodeid = raw_tid.filter(|&id| id != FUSE_ROOT_ID);
                             if let Some(cb) = late_cb {
-                                cb(0, created_nodeid);
+                                cb(0, created_child_nodeid);
+                            }
+                            if let Some(tid) = raw_tid {
+                                if allow_root || tid != FUSE_ROOT_ID {
+                                    res.commit_forget_inner(tid, 1, allow_root);
+                                }
                             }
                         }
                         CancelCleanup::LateCallback(cb) => {
@@ -3309,11 +3318,22 @@ impl FuseChannel {
                 wake_dev: bool,
             },
         }
+        enum DeferredLateForget {
+            ReservedSlot {
+                nodeid: u64,
+                allow_root: bool,
+            },
+            OwnedNode {
+                nodeid: u64,
+                forget_res: FuseFinalForgetNode,
+            },
+        }
         let mut completed_release_node: Option<Box<PendingReleaseNode>> = None;
         let mut completed_forget_node: Option<Box<PendingForgetNode>> = None;
         let mut dropped_canceled_req: Option<Arc<FusePendingRequest>> = None;
         let mut discarded_reply_copy: Option<FuseBuffer> = None;
         let mut late_callback: Option<(FuseLateReplyCallback, i32, Option<u64>)> = None;
+        let mut deferred_late_forget: Option<DeferredLateForget> = None;
         let handled = {
             let mut st = self.inner.lock();
             if st.aborted {
@@ -3366,32 +3386,44 @@ impl FuseChannel {
                                     allow_root,
                                     late_cb,
                                 } => {
-                                    st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
-                                    let mut created_nodeid = None;
-                                    if error == 0 {
-                                        if payload_slice.len() >= 8 {
-                                            let target_nodeid = u64::from_le_bytes(
-                                                payload_slice[0..8].try_into().unwrap(),
-                                            );
-                                            if target_nodeid != 0 {
-                                                created_nodeid = Some(target_nodeid);
-                                                if (allow_root || target_nodeid != FUSE_ROOT_ID)
-                                                    && st.push_forget_coalesced(
-                                                        target_nodeid,
-                                                        1,
-                                                        false,
-                                                        true,
-                                                    )
-                                                    && !st
-                                                        .has_pending_release_for_node(target_nodeid)
-                                                {
-                                                    wake_dev = true;
-                                                }
+                                    let mut created_child_nodeid = None;
+                                    let mut forget_tid = None;
+                                    if error == 0 && payload_slice.len() >= 8 {
+                                        let target_nodeid = u64::from_le_bytes(
+                                            payload_slice[0..8].try_into().unwrap(),
+                                        );
+                                        if target_nodeid != 0 {
+                                            if target_nodeid != FUSE_ROOT_ID {
+                                                created_child_nodeid = Some(target_nodeid);
+                                            }
+                                            if allow_root || target_nodeid != FUSE_ROOT_ID {
+                                                forget_tid = Some(target_nodeid);
                                             }
                                         }
                                     }
                                     if let Some(cb) = late_cb {
-                                        late_callback = Some((cb, error, created_nodeid));
+                                        if let Some(tid) = forget_tid {
+                                            // Keep `reserved_forgets` slot alive until
+                                            // `cb` finishes publishing outside `st`.
+                                            deferred_late_forget =
+                                                Some(DeferredLateForget::ReservedSlot {
+                                                    nodeid: tid,
+                                                    allow_root,
+                                                });
+                                        } else {
+                                            st.reserved_forgets =
+                                                st.reserved_forgets.saturating_sub(1);
+                                        }
+                                        late_callback = Some((cb, error, created_child_nodeid));
+                                    } else {
+                                        st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                                        if let Some(tid) = forget_tid {
+                                            if st.push_forget_coalesced(tid, 1, false, true)
+                                                && !st.has_pending_release_for_node(tid)
+                                            {
+                                                wake_dev = true;
+                                            }
+                                        }
                                     }
                                 }
                                 CancelCleanup::Release {
@@ -3406,7 +3438,9 @@ impl FuseChannel {
                                     forget_node,
                                     late_cb,
                                 } => {
-                                    let mut created_nodeid = None;
+                                    let mut created_child_nodeid = None;
+                                    let mut deferred_fnode: Option<(u64, FuseFinalForgetNode)> =
+                                        None;
                                     if error == 0 {
                                         let target_nodeid = match spec_nodeid {
                                             Some(id) => (id != 0).then_some(id),
@@ -3418,7 +3452,8 @@ impl FuseChannel {
                                             }
                                             None => None,
                                         };
-                                        created_nodeid = target_nodeid;
+                                        created_child_nodeid =
+                                            target_nodeid.filter(|&id| id != FUSE_ROOT_ID);
                                         if let Some(tid) = target_nodeid {
                                             if let Some(fh_end) = fh_offset.checked_add(8) {
                                                 if payload_slice.len() >= fh_end {
@@ -3446,7 +3481,11 @@ impl FuseChannel {
                                             }
                                             if let Some(forget_res) = forget_node {
                                                 if tid != FUSE_ROOT_ID {
-                                                    if let Some(fnode) = forget_res.into_node() {
+                                                    if late_cb.is_some() {
+                                                        deferred_fnode = Some((tid, forget_res));
+                                                    } else if let Some(fnode) =
+                                                        forget_res.into_node()
+                                                    {
                                                         let (ready, spare) = st
                                                             .push_owned_forget_coalesced(
                                                                 fnode, tid, 1, false,
@@ -3459,7 +3498,14 @@ impl FuseChannel {
                                         }
                                     }
                                     if let Some(cb) = late_cb {
-                                        late_callback = Some((cb, error, created_nodeid));
+                                        if let Some((tid, forget_res)) = deferred_fnode {
+                                            deferred_late_forget =
+                                                Some(DeferredLateForget::OwnedNode {
+                                                    nodeid: tid,
+                                                    forget_res,
+                                                });
+                                        }
+                                        late_callback = Some((cb, error, created_child_nodeid));
                                     }
                                 }
                                 CancelCleanup::LateCallback(cb) => {
@@ -3552,6 +3598,24 @@ impl FuseChannel {
         drop(dropped_canceled_req);
         if let Some((cb, err, created_nodeid)) = late_callback {
             cb(err, created_nodeid);
+        }
+        // Enqueue any deferred compensating `FUSE_FORGET` strictly AFTER `cb`
+        // finishes publishing so the daemon cannot reuse `nodeid` before VFS
+        // creation notifications complete (while still preserving the
+        // `FUSE_RELEASE` barrier for `FUSE_CREATE`).
+        if let Some(df) = deferred_late_forget {
+            match df {
+                DeferredLateForget::ReservedSlot { nodeid, allow_root } => {
+                    let res = FuseForgetReservation {
+                        channel: self,
+                        active: true,
+                    };
+                    res.commit_forget_inner(nodeid, 1, allow_root);
+                }
+                DeferredLateForget::OwnedNode { nodeid, forget_res } => {
+                    forget_res.commit_forget(nodeid, 1);
+                }
+            }
         }
 
         match handled {

@@ -2214,12 +2214,83 @@ impl Fat32Fs {
         }
     }
 
-    fn free_chain(&self, st: &mut Fat32State, start: u32) -> Result<(), FsError> {
+    /// Allocation-free cluster chain reclamation using pre-admitted sector
+    /// scratch buffers (`read_fat_entry_noalloc` + `write_fat_entry_report_fat0`)
+    /// so unlink, overwrite, directory-expansion rollback, and final inode
+    /// destruction never fail or leak clusters under heap OOM.
+    fn free_chain_noalloc(&self, st: &mut Fat32State, start: u32) -> Result<(), FsError> {
         if start == 0 {
             return Ok(());
         }
-        let chain = self.collect_chain(start)?;
-        self.free_chain_slice(st, &chain)
+        let max_steps = self.geom.data_clusters as usize;
+        let mut cur = start;
+        let mut first_err: Option<FsError> = None;
+        for _ in 0..max_steps {
+            if !self.geom.is_valid_cluster(cur) {
+                break;
+            }
+            let next_raw = match self.read_fat_entry_noalloc(cur) {
+                Ok(v) => v,
+                Err(e) => {
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    break;
+                }
+            };
+            let next = if next_raw >= FAT32_EOC_MIN || !self.geom.is_valid_cluster(next_raw) {
+                None
+            } else if next_raw == cur || next_raw == start {
+                None
+            } else {
+                Some(next_raw)
+            };
+            let (fat0_ok, res) = self.write_fat_entry_report_fat0(cur, FAT32_FREE);
+            if fat0_ok {
+                if let Some(ref mut free) = st.free_clusters {
+                    *free = (*free).saturating_add(1).min(self.geom.data_clusters);
+                }
+                if cur < st.next_free_hint {
+                    st.next_free_hint = cur;
+                }
+                st.fsinfo_dirty = true;
+            }
+            if let Err(e) = res {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+                if !fat0_ok {
+                    if self
+                        .read_fat_entry_noalloc(cur)
+                        .is_ok_and(|v| v == FAT32_FREE)
+                    {
+                        if let Some(ref mut free) = st.free_clusters {
+                            *free = (*free).saturating_add(1).min(self.geom.data_clusters);
+                        }
+                        if cur < st.next_free_hint {
+                            st.next_free_hint = cur;
+                        }
+                        st.fsinfo_dirty = true;
+                    } else {
+                        st.free_clusters = None;
+                        st.fsinfo_dirty = true;
+                        break;
+                    }
+                }
+            }
+            match next {
+                Some(n) => cur = n,
+                None => break,
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn free_chain(&self, st: &mut Fat32State, start: u32) -> Result<(), FsError> {
+        self.free_chain_noalloc(st, start)
     }
 
     fn flush_fsinfo_locked(&self, st: &mut Fat32State) -> Result<(), FsError> {
@@ -2502,9 +2573,25 @@ impl Fat32Fs {
         };
 
         // Write LFN entries first and the 8.3 entry last so crash readers never
-        // observe a dangling 8.3 entry without its LFN. Roll back on I/O error.
+        // observe a dangling 8.3 entry without its LFN. On any write error,
+        // inspect the failing slot `i` allocation-free too (in case a short
+        // sector write already persisted it) before rolling back slots `0..i`
+        // and any newly extended clusters.
         for (i, slot) in slots.iter().enumerate() {
             if let Err(e) = self.write_dir_slot(chain, start_slot + i, slot) {
+                if let Ok(verify) = self.read_dir_slot(chain, start_slot + i) {
+                    if verify[0] != 0xE5 && verify[0] != 0x00 {
+                        let mut dead = verify;
+                        dead[0] = 0xE5;
+                        let _ = self.write_dir_slot(chain, start_slot + i, &dead);
+                    }
+                } else {
+                    // Ambiguous short write where readback also fails: attempt
+                    // an unconditional tombstone write on slot `i`.
+                    let mut dead = [0u8; 32];
+                    dead[0] = 0xE5;
+                    let _ = self.write_dir_slot(chain, start_slot + i, &dead);
+                }
                 for j in (0..i).rev() {
                     let mut dead = [0u8; 32];
                     dead[0] = 0xE5;
@@ -2512,7 +2599,7 @@ impl Fat32Fs {
                 }
                 if let Some(first_c) = first_new {
                     let _ = self.write_fat_entry(prev_tail, FAT32_EOC_WRITE);
-                    let _ = self.free_chain(st, first_c);
+                    let _ = self.free_chain_noalloc(st, first_c);
                 }
                 return Err(e);
             }
@@ -2534,73 +2621,45 @@ impl Fat32Fs {
     /// Allocation-free deletion of directory slots `[first_slot..=short_slot]`
     /// using a pre-collected directory cluster `chain`.
     ///
-    /// Returns `(short_slot_deleted_or_uncertain, result)`:
-    /// - `false` ONLY when the 8.3 short slot is confirmed intact on disk (safe
-    ///   for rename rollback).
-    /// - `true` once the 8.3 short slot write succeeded, or when an ambiguous
-    ///   short-slot write error cannot prove the source entry survived (so rename
-    ///   preserves the newly inserted destination instead of risking losing both).
+    /// Returns `(short_slot_outcome, result)` with an explicit three-state
+    /// outcome for the live 8.3 short slot:
+    /// - `SlotDeleteOutcome::Intact`: confirmed live on disk (`slot[0] != 0xE5`).
+    /// - `SlotDeleteOutcome::Deleted`: confirmed tombstoned (`0xE5`) on disk;
+    ///   ONLY this state authorizes cluster reclamation and committed removal.
+    /// - `SlotDeleteOutcome::Unknown`: short-slot write failed AND allocation-free
+    ///   verification read also failed; callers MUST NOT free clusters or claim
+    ///   definitive removal, and rename MUST NOT roll back the new destination.
     fn mark_slots_deleted_in_chain_tracked(
         &self,
         chain: &[u32],
         first_slot: usize,
         short_slot: usize,
-    ) -> (bool, Result<(), FsError>) {
-        let mut short_deleted = false;
+    ) -> (SlotDeleteOutcome, Result<(), FsError>) {
+        let mut short_outcome = SlotDeleteOutcome::Intact;
         // Delete the 8.3 slot first so the entry disappears atomically from
         // concurrent/crash readers before wiping LFN slots.
         for slot_idx in (first_slot..=short_slot).rev() {
             let mut raw = match self.read_dir_slot(chain, slot_idx) {
                 Ok(r) => r,
-                Err(e) => return (short_deleted, Err(e)),
+                Err(e) => return (short_outcome, Err(e)),
             };
             raw[0] = 0xE5;
             if let Err(e) = self.write_dir_slot(chain, slot_idx, &raw) {
                 if slot_idx == short_slot {
-                    // Distinguish a clean non-persisted write failure from a
-                    // short/partial write that already persisted `0xE5`: only
-                    // report `short_deleted = false` when an allocation-free
-                    // re-read proves the short entry is still live on disk.
-                    let confirmed_intact = self
-                        .read_dir_slot(chain, short_slot)
-                        .is_ok_and(|verify| verify[0] != 0xE5);
-                    return (!confirmed_intact, Err(e));
+                    let verified = match self.read_dir_slot(chain, short_slot) {
+                        Ok(v) if v[0] == 0xE5 => SlotDeleteOutcome::Deleted,
+                        Ok(_) => SlotDeleteOutcome::Intact,
+                        Err(_) => SlotDeleteOutcome::Unknown,
+                    };
+                    return (verified, Err(e));
                 }
-                return (short_deleted, Err(e));
+                return (short_outcome, Err(e));
             }
             if slot_idx == short_slot {
-                short_deleted = true;
+                short_outcome = SlotDeleteOutcome::Deleted;
             }
         }
-        (short_deleted, Ok(()))
-    }
-
-    /// Mark directory slots `[first_slot..=short_slot]` as deleted (`0xE5`),
-    /// returning `(short_slot_deleted, result)` so callers know authoritatively
-    /// whether the live 8.3 short entry was durably removed before any trailing
-    /// LFN cleanup error occurred.
-    fn mark_slots_deleted_tracked(
-        &self,
-        dir_cluster: u32,
-        first_slot: usize,
-        short_slot: usize,
-    ) -> (bool, Result<(), FsError>) {
-        let chain = match self.collect_chain(dir_cluster) {
-            Ok(c) => c,
-            Err(e) => return (false, Err(e)),
-        };
-        self.mark_slots_deleted_in_chain_tracked(&chain, first_slot, short_slot)
-    }
-
-    /// Mark directory slots `[first_slot..=short_slot]` as deleted (`0xE5`).
-    fn mark_slots_deleted(
-        &self,
-        dir_cluster: u32,
-        first_slot: usize,
-        short_slot: usize,
-    ) -> Result<(), FsError> {
-        self.mark_slots_deleted_tracked(dir_cluster, first_slot, short_slot)
-            .1
+        (short_outcome, Ok(()))
     }
 
     /// Persist updated metadata (`first_cluster`, `size`, `attr`, timestamps) to
@@ -4040,13 +4099,16 @@ impl FileSystem for Fat32Fs {
 
         let dir_chain = self.collect_chain(dir_cluster)?;
         st.dir_cache = None;
-        let (short_deleted, del_res) = self.mark_slots_deleted_in_chain_tracked(
+        let (short_outcome, del_res) = self.mark_slots_deleted_in_chain_tracked(
             &dir_chain,
             entry.first_slot,
             entry.short_slot,
         );
-        if !short_deleted {
-            return del_res;
+        // ONLY a confirmed deletion authorizes `mark_target_removed()`, dropping
+        // `loc_to_ino`, or reclaiming clusters. On `Intact` or `Unknown`, keep
+        // clusters intact and return the I/O error.
+        if short_outcome != SlotDeleteOutcome::Deleted {
+            return Err(del_res.err().unwrap_or(FsError::Io));
         }
         _context.mark_target_removed();
         st.loc_to_ino.remove(&loc);
@@ -4073,7 +4135,7 @@ impl FileSystem for Fat32Fs {
                 .map(|m| m.first_cluster)
                 .unwrap_or(entry.first_cluster);
             if cluster_to_free != 0 {
-                if let Err(e) = self.free_chain(&mut st, cluster_to_free) {
+                if let Err(e) = self.free_chain_noalloc(&mut st, cluster_to_free) {
                     if post_err.is_none() {
                         post_err = Some(e);
                     }
@@ -4278,16 +4340,17 @@ impl FileSystem for Fat32Fs {
         let prepared_dotdot = if src_is_dir && !same_dir && cur_cluster != 0 {
             let child_chain = self.collect_chain(cur_cluster)?;
             if !child_chain.is_empty() {
-                let mut dotdot = self.read_dir_slot(&child_chain, 1)?;
-                if &dotdot[..11] == b"..         " {
+                let old_dotdot = self.read_dir_slot(&child_chain, 1)?;
+                if &old_dotdot[..11] == b"..         " {
+                    let mut new_dotdot = old_dotdot;
                     let parent_clus = if new_dir_cluster == self.geom.root_cluster {
                         0
                     } else {
                         new_dir_cluster
                     };
-                    write_u16_le(&mut dotdot, 20, ((parent_clus >> 16) & 0x0FFF) as u16);
-                    write_u16_le(&mut dotdot, 26, (parent_clus & 0xFFFF) as u16);
-                    Some((child_chain, dotdot))
+                    write_u16_le(&mut new_dotdot, 20, ((parent_clus >> 16) & 0x0FFF) as u16);
+                    write_u16_le(&mut new_dotdot, 26, (parent_clus & 0xFFFF) as u16);
+                    Some((child_chain, old_dotdot, new_dotdot))
                 } else {
                     None
                 }
@@ -4324,25 +4387,58 @@ impl FileSystem for Fat32Fs {
         let (new_first_slot, new_short_slot) =
             self.insert_dir_slots_with_chain(&mut st, &mut new_dir_chain, &slots)?;
 
+        // Persist the updated `..` entry BEFORE deleting the source directory
+        // entry so a cross-directory move never commits with a stale on-disk
+        // parent link. If `..` persistence fails, roll back the inserted
+        // destination entry allocation-free and preserve the original tree.
+        if let Some((ref child_chain, ref _old_dotdot, ref new_dotdot)) = prepared_dotdot {
+            if let Err(e) = self.write_dir_slot(child_chain, 1, new_dotdot) {
+                let _ = self.mark_slots_deleted_in_chain_tracked(
+                    &new_dir_chain,
+                    new_first_slot,
+                    new_short_slot,
+                );
+                return Err(e);
+            }
+        }
+
         // Delete the old source directory entry now that the destination exists.
-        // Only roll back the newly inserted destination slots if the source's
-        // live 8.3 short entry is confirmed intact on disk; once the source
-        // short entry is gone (or ambiguous after a short write), preserve the
-        // destination and never delete both names.
+        // Only roll back the newly inserted destination slots (and `..`) when
+        // the source's live 8.3 short entry is confirmed `Intact` on disk; on
+        // `Unknown` preserve the destination without claiming committed removal
+        // or freeing clusters, and only mark rename committed on `Deleted`.
         st.dir_cache = None;
         let old_chain_ref: &[u32] = match old_dir_chain_opt.as_deref() {
             Some(chain) => chain,
             None => &new_dir_chain,
         };
-        let (src_short_deleted, src_del_res) =
+        let (src_outcome, src_del_res) =
             self.mark_slots_deleted_in_chain_tracked(old_chain_ref, src_first_slot, src_short_slot);
-        if !src_short_deleted {
-            let _ = self.mark_slots_deleted_in_chain_tracked(
-                &new_dir_chain,
-                new_first_slot,
-                new_short_slot,
-            );
-            return Err(src_del_res.err().unwrap_or(FsError::Io));
+        match src_outcome {
+            SlotDeleteOutcome::Intact => {
+                if let Some((ref child_chain, ref old_dotdot, _)) = prepared_dotdot {
+                    let _ = self.write_dir_slot(child_chain, 1, old_dotdot);
+                }
+                let (rb_outcome, _rb_res) = self.mark_slots_deleted_in_chain_tracked(
+                    &new_dir_chain,
+                    new_first_slot,
+                    new_short_slot,
+                );
+                if rb_outcome != SlotDeleteOutcome::Deleted {
+                    // Destination rollback failed: notify VFS that destination
+                    // may exist as a surviving link (without marking rename committed).
+                    _context.mark_create_committed(src_ino);
+                }
+                return Err(src_del_res.err().unwrap_or(FsError::Io));
+            }
+            SlotDeleteOutcome::Unknown => {
+                // Indeterminate source deletion: preserve destination so both
+                // names are not lost, and do NOT claim committed rename or free
+                // any replaced destination clusters.
+                _context.mark_create_committed(src_ino);
+                return Err(src_del_res.err().unwrap_or(FsError::Io));
+            }
+            SlotDeleteOutcome::Deleted => {}
         }
         _context.mark_rename_committed();
         let mut post_commit_err: Option<FsError> = src_del_res.err();
@@ -4378,16 +4474,16 @@ impl FileSystem for Fat32Fs {
         }
 
         // Now remove the replaced destination entry (if any) allocation-free
-        // and free/defer its clusters.
+        // and free/defer its clusters ONLY on confirmed `SlotDeleteOutcome::Deleted`.
         if let Some((dst_first_slot, dst_short_slot, dst_first_cluster, dst_ino, dst_is_dir)) =
             replacing_dst
         {
-            let (dst_short_deleted, dst_del_res) = self.mark_slots_deleted_in_chain_tracked(
+            let (dst_outcome, dst_del_res) = self.mark_slots_deleted_in_chain_tracked(
                 &new_dir_chain,
                 dst_first_slot,
                 dst_short_slot,
             );
-            if dst_short_deleted {
+            if dst_outcome == SlotDeleteOutcome::Deleted {
                 _context.mark_target_removed();
                 st.loc_to_ino.remove(&DirEntryLoc {
                     parent_cluster: new_dir_cluster,
@@ -4412,20 +4508,15 @@ impl FileSystem for Fat32Fs {
                         .map(|m| m.first_cluster)
                         .unwrap_or(dst_first_cluster);
                     if to_free != 0 {
-                        let _ = self.free_chain(&mut st, to_free);
+                        if let Err(e) = self.free_chain_noalloc(&mut st, to_free) {
+                            if post_commit_err.is_none() {
+                                post_commit_err = Some(e);
+                            }
+                        }
                     }
                 }
             }
             if let Err(e) = dst_del_res {
-                if post_commit_err.is_none() {
-                    post_commit_err = Some(e);
-                }
-            }
-        }
-
-        // Persist the prepared `..` entry when moving a directory across parents.
-        if let Some((child_chain, dotdot)) = prepared_dotdot {
-            if let Err(e) = self.write_dir_slot(&child_chain, 1, &dotdot) {
                 if post_commit_err.is_none() {
                     post_commit_err = Some(e);
                 }
@@ -4489,6 +4580,7 @@ impl Drop for Fat32Inode {
         if self.ino == ROOT_INO || !self.published.load(Ordering::Acquire) {
             return;
         }
+        let mut retire_watches = false;
         if let Some(fs) = self.fs.upgrade() {
             let mut st = fs.state.lock();
             // Only remove if the cache still points to a dead Weak (i.e. not replaced).
@@ -4501,8 +4593,9 @@ impl Drop for Fat32Inode {
                 st.inodes.remove(&self.ino);
                 if let Some(meta) = st.metas.remove(&self.ino) {
                     if meta.unlinked {
+                        retire_watches = true;
                         if meta.first_cluster != 0 {
-                            let _ = fs.free_chain(&mut st, meta.first_cluster);
+                            let _ = fs.free_chain_noalloc(&mut st, meta.first_cluster);
                         }
                     } else {
                         let loc = DirEntryLoc {
@@ -4516,7 +4609,19 @@ impl Drop for Fat32Inode {
                 }
             }
         }
+        // Retire inotify/fanotify watches strictly outside `fs.state.lock()` on
+        // deferred final reclamation of an unlinked inode.
+        if retire_watches {
+            kernel_core::fs_notify::notify_inode_destroyed(self.fs_id, self.ino);
+        }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlotDeleteOutcome {
+    Intact,
+    Deleted,
+    Unknown,
 }
 
 impl Inode for Fat32Inode {

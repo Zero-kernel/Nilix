@@ -809,22 +809,23 @@ impl FileSystem for FuseFs {
                     forget,
                     context.take_late_completion(),
                 )?;
+                context.mark_create_succeeded();
                 let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
                     Ok(parsed) => parsed,
                     Err(err) => {
                         if reply.len() >= 8 {
                             let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
-                            if raw_nodeid != 0 {
+                            if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
                                 context.mark_create_committed(raw_nodeid);
-                                if raw_nodeid != FUSE_ROOT_ID {
-                                    forget.commit_forget(raw_nodeid, 1);
-                                }
+                                forget.commit_forget(raw_nodeid, 1);
                             }
                         }
                         return Err(err);
                     }
                 };
-                context.mark_create_committed(nodeid);
+                if nodeid != FUSE_ROOT_ID {
+                    context.mark_create_committed(nodeid);
+                }
                 Ok(self.get_or_create_inode_with_reservation(
                     nodeid,
                     stat.mode.file_type,
@@ -852,6 +853,7 @@ impl FileSystem for FuseFs {
                     context.take_late_completion(),
                 ) {
                     Ok((reply, release_res, cancel_forget)) => {
+                        context.mark_create_succeeded();
                         let pid = current_pid().unwrap_or(0) as u32;
                         if reply.len() < FUSE_ENTRY_OUT_LEN + FUSE_OPEN_OUT_LEN {
                             // Even on a truncated successful FUSE_CREATE reply,
@@ -862,7 +864,9 @@ impl FileSystem for FuseFs {
                                 let raw_nodeid =
                                     u64::from_le_bytes(reply[0..8].try_into().unwrap());
                                 if raw_nodeid != 0 {
-                                    context.mark_create_committed(raw_nodeid);
+                                    if raw_nodeid != FUSE_ROOT_ID {
+                                        context.mark_create_committed(raw_nodeid);
+                                    }
                                     if reply.len() >= FUSE_ENTRY_OUT_LEN + 8 {
                                         let fh = u64::from_le_bytes(
                                             reply[FUSE_ENTRY_OUT_LEN..FUSE_ENTRY_OUT_LEN + 8]
@@ -897,7 +901,9 @@ impl FileSystem for FuseFs {
                                 let raw_nodeid =
                                     u64::from_le_bytes(reply[0..8].try_into().unwrap());
                                 if raw_nodeid != 0 {
-                                    context.mark_create_committed(raw_nodeid);
+                                    if raw_nodeid != FUSE_ROOT_ID {
+                                        context.mark_create_committed(raw_nodeid);
+                                    }
                                     release_res.commit_release_with_creds(
                                         FUSE_RELEASE,
                                         raw_nodeid,
@@ -919,7 +925,9 @@ impl FileSystem for FuseFs {
                         // (preserving the initiating caller's uid/gid/pid) so
                         // FUSE_FORGET for `nodeid` can never overtake
                         // FUSE_RELEASE and queue saturation never drops it.
-                        context.mark_create_committed(nodeid);
+                        if nodeid != FUSE_ROOT_ID {
+                            context.mark_create_committed(nodeid);
+                        }
                         release_res.commit_release_with_creds(
                             FUSE_RELEASE,
                             nodeid,
@@ -951,23 +959,24 @@ impl FileSystem for FuseFs {
                             forget,
                             returned_cb,
                         )?;
+                        context.mark_create_succeeded();
                         let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
                             Ok(parsed) => parsed,
                             Err(err) => {
                                 if reply.len() >= 8 {
                                     let raw_nodeid =
                                         u64::from_le_bytes(reply[0..8].try_into().unwrap());
-                                    if raw_nodeid != 0 {
+                                    if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
                                         context.mark_create_committed(raw_nodeid);
-                                        if raw_nodeid != FUSE_ROOT_ID {
-                                            forget.commit_forget(raw_nodeid, 1);
-                                        }
+                                        forget.commit_forget(raw_nodeid, 1);
                                     }
                                 }
                                 return Err(err);
                             }
                         };
-                        context.mark_create_committed(nodeid);
+                        if nodeid != FUSE_ROOT_ID {
+                            context.mark_create_committed(nodeid);
+                        }
                         Ok(self.get_or_create_inode_with_reservation(
                             nodeid,
                             stat.mode.file_type,
@@ -993,22 +1002,23 @@ impl FileSystem for FuseFs {
                     forget,
                     context.take_late_completion(),
                 )?;
+                context.mark_create_succeeded();
                 let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
                     Ok(parsed) => parsed,
                     Err(err) => {
                         if reply.len() >= 8 {
                             let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
-                            if raw_nodeid != 0 {
+                            if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
                                 context.mark_create_committed(raw_nodeid);
-                                if raw_nodeid != FUSE_ROOT_ID {
-                                    forget.commit_forget(raw_nodeid, 1);
-                                }
+                                forget.commit_forget(raw_nodeid, 1);
                             }
                         }
                         return Err(err);
                     }
                 };
-                context.mark_create_committed(nodeid);
+                if nodeid != FUSE_ROOT_ID {
+                    context.mark_create_committed(nodeid);
+                }
                 Ok(self.get_or_create_inode_with_reservation(
                     nodeid,
                     stat.mode.file_type,
@@ -1272,22 +1282,23 @@ impl FileSystem for FuseFs {
             forget,
             context.take_late_completion(),
         )?;
+        context.mark_create_succeeded();
         let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
             Ok(parsed) => parsed,
             Err(err) => {
                 if reply.len() >= 8 {
                     let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
-                    if raw_nodeid != 0 {
+                    if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
                         context.mark_create_committed(raw_nodeid);
-                        if raw_nodeid != FUSE_ROOT_ID {
-                            forget.commit_forget(raw_nodeid, 1);
-                        }
+                        forget.commit_forget(raw_nodeid, 1);
                     }
                 }
                 return Err(err);
             }
         };
-        context.mark_create_committed(nodeid);
+        if nodeid != FUSE_ROOT_ID {
+            context.mark_create_committed(nodeid);
+        }
         Ok(self.get_or_create_inode_with_reservation(nodeid, stat.mode.file_type, forget)?)
     }
 
@@ -1316,10 +1327,13 @@ impl FileSystem for FuseFs {
             forget,
             context.take_late_completion(),
         )?;
+        context.mark_create_succeeded();
         let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
             Ok(parsed) => parsed,
             Err(err) => {
-                context.mark_create_committed(oldnodeid);
+                if oldnodeid != FUSE_ROOT_ID {
+                    context.mark_create_committed(oldnodeid);
+                }
                 if reply.len() >= 8 {
                     let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                     if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
@@ -1329,7 +1343,9 @@ impl FileSystem for FuseFs {
                 return Err(err);
             }
         };
-        context.mark_create_committed(nodeid);
+        if nodeid != FUSE_ROOT_ID {
+            context.mark_create_committed(nodeid);
+        }
         let _ = self.get_or_create_inode_with_reservation(nodeid, stat.mode.file_type, forget)?;
         Ok(())
     }

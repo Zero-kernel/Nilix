@@ -614,7 +614,17 @@ fn cancel_and_reap_race_delivers_ok_err_and_composable_entry_forget_unlocked() {
     *req3.cancel_release.lock() = Some(CancelCleanup::EntryForget {
         allow_root: false,
         late_cb: Some(alloc::boxed::Box::new(move |err, created_ino| {
-            assert!(ch3.inner.try_lock().is_some());
+            let guard = ch3
+                .inner
+                .try_lock()
+                .expect("ch.inner must be unlocked in late_cb");
+            assert!(
+                guard.forgets.is_empty()
+                    && guard.ready_owned_forgets.is_empty()
+                    && guard.blocked_owned_forgets.is_empty(),
+                "compensating FUSE_FORGET must be deferred strictly AFTER late_cb returns"
+            );
+            drop(guard);
             // lint-fetch-add: allow
             c3.fetch_add(1, Ordering::AcqRel);
             e3.store(err, Ordering::Release);
@@ -644,6 +654,50 @@ fn cancel_and_reap_race_delivers_ok_err_and_composable_entry_forget_unlocked() {
     assert_eq!(op, FUSE_FORGET);
     assert_eq!(nodeid, 42);
     assert_eq!(nlookup, 1);
+
+    // 3b. Malformed FUSE_ROOT_ID (1) reply to a canceled create (`allow_root: false`)
+    //     must pass `None` to `late_cb` (never `Some(FUSE_ROOT_ID)`) and must not
+    //     emit a compensating FUSE_FORGET for root.
+    let calls3b = Arc::new(AtomicUsize::new(0));
+    let ino3b = Arc::new(AtomicU64::new(999));
+    let c3b = Arc::clone(&calls3b);
+    let i3b = Arc::clone(&ino3b);
+    let mut forget_res3b = ch.reserve_forget_slot().expect("reserve forget slot 3b");
+    forget_res3b.active = false;
+    let req3b = FusePendingRequest::try_new(
+        ch.alloc_unique().unwrap(),
+        FUSE_MKDIR,
+        FUSE_ROOT_ID,
+        0,
+        0,
+        1,
+        b"badroot\0",
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+    *req3b.cancel_release.lock() = Some(CancelCleanup::EntryForget {
+        allow_root: false,
+        late_cb: Some(alloc::boxed::Box::new(move |err, created_ino| {
+            assert_eq!(err, 0);
+            // lint-fetch-add: allow
+            c3b.fetch_add(1, Ordering::AcqRel);
+            i3b.store(created_ino.unwrap_or(0), Ordering::Release);
+        })),
+    });
+    ch.inner.lock().queue_foreground(&req3b).unwrap();
+    assert!(ep.read(&mut buf, true).is_ok());
+    ch.cancel_request(req3b.unique);
+    let mut root_reply = [0u8; FUSE_OUT_HEADER_LEN + 128];
+    let root_len = root_reply.len() as u32;
+    root_reply[0..4].copy_from_slice(&root_len.to_le_bytes());
+    root_reply[8..16].copy_from_slice(&req3b.unique.to_le_bytes());
+    root_reply[16..24].copy_from_slice(&FUSE_ROOT_ID.to_le_bytes());
+    assert_eq!(ep.write(&root_reply), Ok(root_reply.len()));
+    assert_eq!(calls3b.load(Ordering::Acquire), 1);
+    assert_eq!(ino3b.load(Ordering::Acquire), 0);
+    assert_eq!(ep.read(&mut buf, true), Err(SyscallError::EAGAIN));
 
     // 4. Composable FUSE_CREATE CancelCleanup::Release + forget_node + late_cb
     //    queues FUSE_RELEASE before FUSE_FORGET (behind release barrier) AND

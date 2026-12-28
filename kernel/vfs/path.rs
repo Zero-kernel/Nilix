@@ -814,9 +814,14 @@ impl Mount {
                 // stacked mountpoint duplicate detection.
                 return true;
             }
-            // Named mutation (`unlink`/`rename`): match ONLY when this mount is
-            // stacked over a file bind mount whose actual source dentry is
-            // tracked in `covered_entry` (never unrelated hardlinks).
+            // Directories have no hardlinks: a mount stacked over a directory
+            // bind mount covers that directory inode for all named mutations.
+            if self.covered.as_ref().is_some_and(|c| c.is_dir()) {
+                return true;
+            }
+            // Named mutation (`unlink`/`rename`) on a non-directory stacked
+            // mount: match ONLY the underlying file bind root's actual source
+            // dentry (never unrelated hardlinks of that inode).
             if !self.has_covered_entry.load(Ordering::Acquire) {
                 return false;
             }

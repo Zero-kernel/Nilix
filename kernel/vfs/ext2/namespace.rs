@@ -3860,6 +3860,7 @@ impl Ext2Fs {
         parent: &Arc<dyn Inode>,
         name: &str,
         target: &Arc<dyn Inode>,
+        committed_out: Option<&AtomicBool>,
     ) -> Result<(), FsError> {
         valid_name(name)?;
         self.ensure_io_healthy()?;
@@ -3996,6 +3997,9 @@ impl Ext2Fs {
         *parent_raw = next_parent;
         *child_raw = next_child;
         target.sync_dirty_ts_after_metadata_change(next_child.ctime);
+        if let Some(flag) = committed_out {
+            flag.store(true, Ordering::Release);
+        }
         match result {
             Ok(()) => Ok(()),
             Err(failure) => Err(failure.error),

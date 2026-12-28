@@ -19889,7 +19889,7 @@ impl FileSystem for Ext2Fs {
         target: &Arc<dyn Inode>,
         _context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
-        self.link_namespace(parent, name, target)
+        self.link_namespace(parent, name, target, None)
     }
 
     /// Transactional rename for regular files and symlinks (POSIX `rename(2)`
@@ -20141,7 +20141,15 @@ impl FileSystem for Ext2Fs {
                     Some(context),
                     None,
                 )?;
-                self.link_namespace(new_parent, new_name, &src_dyn)?;
+                let link_committed = AtomicBool::new(false);
+                if let Err(err) =
+                    self.link_namespace(new_parent, new_name, &src_dyn, Some(&link_committed))
+                {
+                    if link_committed.load(Ordering::Acquire) {
+                        context.mark_create_committed(expected_src_ino);
+                    }
+                    return Err(err);
+                }
                 let src_removed = AtomicBool::new(false);
                 if let Err(err) = self.unlink_namespace(
                     old_parent,
@@ -20154,14 +20162,18 @@ impl FileSystem for Ext2Fs {
                     if src_removed.load(Ordering::Acquire) {
                         context.mark_rename_committed();
                     } else {
-                        let _ = self.unlink_namespace(
+                        let rb_removed = AtomicBool::new(false);
+                        let rb_res = self.unlink_namespace(
                             new_parent,
                             new_name,
                             expected_src_ino,
                             Some(false),
                             None,
-                            None,
+                            Some(&rb_removed),
                         );
+                        if rb_res.is_err() && !rb_removed.load(Ordering::Acquire) {
+                            context.mark_create_committed(expected_src_ino);
+                        }
                     }
                     return Err(err);
                 }
@@ -20410,7 +20422,14 @@ impl FileSystem for Ext2Fs {
         // require the immutable mount proof. Check before publishing either.
         self.require_verified_links()?;
         let src_dyn: Arc<dyn Inode> = src_inode.clone();
-        self.link_namespace(new_parent, new_name, &src_dyn)?;
+        let link_committed = AtomicBool::new(false);
+        if let Err(err) = self.link_namespace(new_parent, new_name, &src_dyn, Some(&link_committed))
+        {
+            if link_committed.load(Ordering::Acquire) {
+                context.mark_create_committed(expected_src_ino);
+            }
+            return Err(err);
+        }
         let src_removed = AtomicBool::new(false);
         if let Err(err) = self.unlink_namespace(
             old_parent,
@@ -20423,14 +20442,18 @@ impl FileSystem for Ext2Fs {
             if src_removed.load(Ordering::Acquire) {
                 context.mark_rename_committed();
             } else {
-                let _ = self.unlink_namespace(
+                let rb_removed = AtomicBool::new(false);
+                let rb_res = self.unlink_namespace(
                     new_parent,
                     new_name,
                     expected_src_ino,
                     Some(false),
                     None,
-                    None,
+                    Some(&rb_removed),
                 );
+                if rb_res.is_err() && !rb_removed.load(Ordering::Acquire) {
+                    context.mark_create_committed(expected_src_ino);
+                }
             }
             return Err(err);
         }
