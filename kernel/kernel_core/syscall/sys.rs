@@ -1854,10 +1854,7 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
                 }
                 let mut changed = false;
                 if p.nice != new_nice {
-                    crate::process::settle_self_exec_locked(
-                        &mut p,
-                        crate::sched_policy::ExecDisarmMode::KeepArmed,
-                    );
+                    let _ = crate::process::settle_exec_for_sched_param_locked(&mut p);
                     p.nice = new_nice;
                     let sched_prio = sched_compute_effective_priority(
                         p.sched_policy,
@@ -1939,10 +1936,7 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
             continue;
         }
         if p.nice != new_nice {
-            crate::process::settle_self_exec_locked(
-                &mut p,
-                crate::sched_policy::ExecDisarmMode::KeepArmed,
-            );
+            let _ = crate::process::settle_exec_for_sched_param_locked(&mut p);
             any_changed = true;
             p.nice = new_nice;
             let sched_prio =
@@ -2415,10 +2409,7 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
             || t.sched_reset_on_fork != reset_on_fork;
         let policy_or_prio_changed = old_policy != base_policy || t.sched_rt_priority != u_prio;
         if policy_or_prio_changed {
-            crate::process::settle_self_exec_locked(
-                &mut t,
-                crate::sched_policy::ExecDisarmMode::KeepArmed,
-            );
+            let _ = crate::process::settle_exec_for_sched_param_locked(&mut t);
         }
         t.sched_policy = base_policy;
         t.sched_rt_priority = u_prio;
@@ -2480,10 +2471,26 @@ pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult 
         return Err(SyscallError::EFAULT);
     }
     let (_gid, target_arc) = sched_resolve_target(pid)?;
-    let policy = { target_arc.lock().sched_policy };
+    let (policy, fair_slice_ns) = {
+        let t = target_arc.lock();
+        let slice = if t.eevdf.slice_ns > 0 {
+            t.eevdf.slice_ns
+        } else {
+            crate::sched_policy::uclamp_adjusted_slice_ns(
+                crate::sched_policy::DEFAULT_SLICE_NS,
+                t.sched_util_min,
+                t.sched_util_max,
+            )
+        };
+        (t.sched_policy, slice)
+    };
     let (tv_sec, tv_nsec): (i64, i64) = match policy {
         SCHED_FIFO | SCHED_DEADLINE => (0, 0),
-        _ => (0, SCHED_RR_DEFAULT_QUANTUM_NS),
+        SCHED_RR => (0, SCHED_RR_DEFAULT_QUANTUM_NS),
+        _ => (
+            (fair_slice_ns / 1_000_000_000) as i64,
+            (fair_slice_ns % 1_000_000_000) as i64,
+        ),
     };
     let mut out = [0u8; 16];
     out[0..8].copy_from_slice(&tv_sec.to_ne_bytes());
@@ -2743,10 +2750,13 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
                 || t.sched_runtime != new_runtime
                 || t.sched_deadline != new_deadline
                 || t.sched_period != new_period;
+            let uclamp_changed =
+                t.sched_util_min != new_util_min || t.sched_util_max != new_util_max;
             let policy_or_prio_changed = t.sched_policy != new_policy
                 || t.sched_rt_priority != new_rt_prio
                 || old_nice != new_nice
-                || dl_params_changed;
+                || dl_params_changed
+                || uclamp_changed;
             let old_policy = t.sched_policy;
             if new_policy == SCHED_DEADLINE {
                 let online_mask = crate::process::sched_online_cpu_mask();
@@ -2764,11 +2774,8 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
                     .map_err(|()| SyscallError::EBUSY)?;
                     t.dl.reserved_bw_units = new_bw;
                 }
-                if policy_or_prio_changed || old_nice != new_nice || dl_params_changed {
-                    crate::process::settle_self_exec_locked(
-                        t,
-                        crate::sched_policy::ExecDisarmMode::KeepArmed,
-                    );
+                if policy_or_prio_changed {
+                    let _ = crate::process::settle_exec_for_sched_param_locked(t);
                 }
                 if !was_dl {
                     let now_ns = crate::time::get_ticks().saturating_mul(1_000_000);
@@ -2781,11 +2788,8 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
                             .min(new_runtime.min(i64::MAX as u64) as i64);
                 }
             } else {
-                if policy_or_prio_changed || old_nice != new_nice || dl_params_changed {
-                    crate::process::settle_self_exec_locked(
-                        t,
-                        crate::sched_policy::ExecDisarmMode::KeepArmed,
-                    );
+                if policy_or_prio_changed {
+                    let _ = crate::process::settle_exec_for_sched_param_locked(t);
                 }
                 t.dl.release_bandwidth();
             }
@@ -3062,10 +3066,12 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
             || t.sched_runtime != new_runtime
             || t.sched_deadline != new_deadline
             || t.sched_period != new_period;
+        let uclamp_changed = t.sched_util_min != new_util_min || t.sched_util_max != new_util_max;
         let policy_or_prio_changed = t.sched_policy != new_policy
             || t.sched_rt_priority != new_rt_prio
             || old_nice != new_nice
-            || dl_params_changed;
+            || dl_params_changed
+            || uclamp_changed;
         let old_policy = t.sched_policy;
         if new_policy == SCHED_DEADLINE {
             let online_mask = crate::process::sched_online_cpu_mask();
@@ -3083,11 +3089,8 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
                 .map_err(|()| SyscallError::EBUSY)?;
                 t.dl.reserved_bw_units = new_bw;
             }
-            if policy_or_prio_changed || old_nice != new_nice || dl_params_changed {
-                crate::process::settle_self_exec_locked(
-                    &mut t,
-                    crate::sched_policy::ExecDisarmMode::KeepArmed,
-                );
+            if policy_or_prio_changed {
+                let _ = crate::process::settle_exec_for_sched_param_locked(&mut t);
             }
             if !was_dl {
                 let now_ns = crate::time::get_ticks().saturating_mul(1_000_000);
@@ -3100,11 +3103,8 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
                         .min(new_runtime.min(i64::MAX as u64) as i64);
             }
         } else {
-            if policy_or_prio_changed || old_nice != new_nice || dl_params_changed {
-                crate::process::settle_self_exec_locked(
-                    &mut t,
-                    crate::sched_policy::ExecDisarmMode::KeepArmed,
-                );
+            if policy_or_prio_changed {
+                let _ = crate::process::settle_exec_for_sched_param_locked(&mut t);
             }
             t.dl.release_bandwidth();
         }

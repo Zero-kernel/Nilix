@@ -1721,27 +1721,25 @@ fn drain_tick_debt_before_switch() -> DrainTickDebtOutcome {
 
         let now_mono_ns = kernel_core::time::monotonic_ns();
         let now_ns = kernel_core::get_ticks().saturating_mul(TICK_NS);
+        let active_fallback_ns = user_ns.saturating_add(sys_ns);
         let exec_delta_ns = if physically_parked {
             0
         } else {
-            proc.eevdf.take_elapsed_or_fallback(now_mono_ns, user_ns)
+            proc.eevdf
+                .take_elapsed_or_fallback(now_mono_ns, active_fallback_ns)
         };
         let mut dl_exhausted = false;
         let has_debt = proc.cpu_quota_debt_ns > 0 && proc.cpu_quota_debt_cgid == proc.cgroup_id;
+        let sys_samples = if physically_parked { 0 } else { sys_ticks };
         if exec_delta_ns > 0 || has_debt {
-            let prev_cpu_time = proc.cpu_time;
-            let budget = sched_policy::charge_task_exec_budgets(
+            let budget = sched_policy::charge_task_exec_budgets_with_sys(
                 &mut proc,
                 cpu_id,
                 now_ns,
                 exec_delta_ns,
                 TICK_NS,
+                sys_samples,
             );
-            if !physically_parked && sys_ticks > 0 {
-                let credited = proc.cpu_time.saturating_sub(prev_cpu_time);
-                let sys_add = sys_ticks.min(credited).min(u32::MAX as u64) as u32;
-                proc.sys_ticks = proc.sys_ticks.saturating_add(sys_add);
-            }
             if budget.preempted_by_quota
                 || budget.rt_throttled
                 || budget.dl_throttled
@@ -1758,6 +1756,8 @@ fn drain_tick_debt_before_switch() -> DrainTickDebtOutcome {
                 process::note_dl_replenish_ns(cpu_id, budget.dl_replenish_ns);
             }
             dl_exhausted = budget.dl_throttled;
+        } else if sys_samples > 0 {
+            sched_policy::reconcile_sys_ticks_for_credited(&mut proc, 0, sys_samples);
         }
         return DrainTickDebtOutcome {
             ready: true,
@@ -1773,7 +1773,6 @@ fn drain_tick_debt_before_switch() -> DrainTickDebtOutcome {
     let now_tick = kernel_core::get_ticks();
     let now_ns = now_tick.saturating_mul(TICK_NS);
     let now_mono_ns = kernel_core::time::monotonic_ns();
-    let prev_cpu_time = proc.cpu_time;
     let exec_delta_ns = proc.eevdf.take_elapsed_or_fallback(now_mono_ns, ns);
     process::note_cpu_user_ticks(cpu_id, user_ticks, proc.nice > 0);
     process::note_cpu_system_ticks(cpu_id, sys_ticks);
@@ -1782,13 +1781,14 @@ fn drain_tick_debt_before_switch() -> DrainTickDebtOutcome {
         TICK_NS.saturating_mul(user_ticks),
         TICK_NS.saturating_mul(sys_ticks),
     );
-    let budget =
-        sched_policy::charge_task_exec_budgets(&mut proc, cpu_id, now_ns, exec_delta_ns, TICK_NS);
-    // Preserve monotonic derived user ticks (`cpu_time - sys_ticks`): sys_ticks
-    // may grow by at most the whole ticks newly credited to `cpu_time`.
-    let credited = proc.cpu_time.saturating_sub(prev_cpu_time);
-    let sys_add = sys_ticks.min(credited).min(u32::MAX as u64) as u32;
-    proc.sys_ticks = proc.sys_ticks.saturating_add(sys_add);
+    let budget = sched_policy::charge_task_exec_budgets_with_sys(
+        &mut proc,
+        cpu_id,
+        now_ns,
+        exec_delta_ns,
+        TICK_NS,
+        sys_ticks,
+    );
 
     if budget.preempted_by_quota {
         if proc.state == ProcessState::Running {
@@ -2093,6 +2093,10 @@ impl Scheduler {
                                         sched_policy::record_deferred_cgroup_debt(cpu, key.1);
                                         false
                                     }
+                                    cgroup::CpuQuotaStatus::UsageContentionDeferred => {
+                                        sched_policy::record_deferred_cgroup_debt(cpu, key.1);
+                                        true
+                                    }
                                     cgroup::CpuQuotaStatus::Throttled(until) => {
                                         cgroup::note_throttle_expiry_on_cpu(cpu, until);
                                         true
@@ -2188,6 +2192,11 @@ impl Scheduler {
                             }
                             if !proc.needs_exit_progress() {
                                 return true;
+                            }
+                        }
+                        cgroup::CpuQuotaStatus::UsageContentionDeferred => {
+                            if let Some(cpu) = note_throttle_cpu {
+                                sched_policy::record_deferred_cgroup_debt(cpu, proc.pid);
                             }
                         }
                         cgroup::CpuQuotaStatus::Allowed | cgroup::CpuQuotaStatus::Unlimited => {}
@@ -2396,6 +2405,11 @@ impl Scheduler {
                         }
                         if !proc.needs_exit_progress() {
                             return Err(SelectReject::CpusetUnavailable);
+                        }
+                    }
+                    cgroup::CpuQuotaStatus::UsageContentionDeferred => {
+                        if let Some(cpu) = note_throttle_cpu {
+                            sched_policy::record_deferred_cgroup_debt(cpu, proc.pid);
                         }
                     }
                     cgroup::CpuQuotaStatus::Allowed | cgroup::CpuQuotaStatus::Unlimited => {}
@@ -5328,14 +5342,14 @@ impl Scheduler {
 
             // Cgroup v2 cpu.max and local RT bandwidth replenishment:
             // wake throttled tasks promptly when their period resets.
+            // Snapshot `rt_was_due` now, but defer `rt_bandwidth_poll_replenish`
+            // until AFTER settling any interrupted task so an RT execution
+            // interval crossing `period_end_ns` splits accurately across the
+            // boundary instead of being billed entirely to the new window.
             let now_tick = kernel_core::get_ticks();
             let now_ns = now_tick.saturating_mul(TICK_NS);
             let cgroup_replenished = cgroup::poll_throttle_replenishment(now_ns);
-            let rt_replenished = sched_policy::rt_bandwidth_poll_replenish(cpu_id, now_ns);
-            if cgroup_replenished || rt_replenished {
-                if rt_replenished {
-                    steal_hint::hint().publish_cpu(cpu_id);
-                }
+            if cgroup_replenished {
                 if cpu_id < max_cpus() {
                     LOCAL_NO_PEER_SEEN_SEQ[cpu_id].0.store(0, Ordering::Release);
                 }
@@ -5345,6 +5359,35 @@ impl Scheduler {
                 );
                 current_cpu().set_need_resched();
             }
+            struct RtReplenishOnExit {
+                cpu_id: usize,
+                now_ns: u64,
+                was_due: bool,
+            }
+            impl Drop for RtReplenishOnExit {
+                fn drop(&mut self) {
+                    if sched_policy::rt_bandwidth_poll_replenish(self.cpu_id, self.now_ns)
+                        || self.was_due
+                    {
+                        steal_hint::hint().publish_cpu(self.cpu_id);
+                        if self.cpu_id < max_cpus() {
+                            LOCAL_NO_PEER_SEEN_SEQ[self.cpu_id]
+                                .0
+                                .store(0, Ordering::Release);
+                        }
+                        BALANCE_DUE.store(true, Ordering::Release);
+                        kernel_core::scheduler_hook::notify_deferred_work(
+                            kernel_core::scheduler_hook::DEFERRED_BIT_BALANCE_DUE,
+                        );
+                        current_cpu().set_need_resched();
+                    }
+                }
+            }
+            let _rt_replenish_guard = RtReplenishOnExit {
+                cpu_id,
+                now_ns,
+                was_due: sched_policy::rt_bandwidth_replenish_due(cpu_id, now_ns),
+            };
             if process::poll_sleep_wake_tick(cpu_id, now_tick)
                 || process::poll_dl_replenish_ns(cpu_id, now_ns)
             {
@@ -5434,21 +5477,23 @@ impl Scheduler {
                         && !matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
                         && !proc.eevdf.is_exec_parked();
                     if physically_active {
+                        let sys_total = debt_sys.saturating_add(tick_delta);
+                        let active_fallback_ns =
+                            TICK_NS.saturating_mul(debt_user.saturating_add(sys_total));
                         let now_mono_ns = kernel_core::time::monotonic_ns();
-                        let residual_ns = proc.eevdf.take_elapsed_or_fallback(
-                            now_mono_ns,
-                            TICK_NS.saturating_mul(debt_user),
-                        );
+                        let residual_ns = proc
+                            .eevdf
+                            .take_elapsed_or_fallback(now_mono_ns, active_fallback_ns);
                         let has_debt = proc.cpu_quota_debt_ns > 0
                             && proc.cpu_quota_debt_cgid == proc.cgroup_id;
-                        let prev_cpu_time = proc.cpu_time;
                         if residual_ns > 0 || has_debt {
-                            let outcome = sched_policy::charge_task_exec_budgets(
+                            let outcome = sched_policy::charge_task_exec_budgets_with_sys(
                                 &mut proc,
                                 cpu_id,
                                 now_ns,
                                 residual_ns,
                                 TICK_NS,
+                                sys_total,
                             );
                             if outcome.preempted_by_quota
                                 || outcome.rt_throttled
@@ -5467,11 +5512,9 @@ impl Scheduler {
                             if outcome.dl_replenish_ns > 0 {
                                 process::note_dl_replenish_ns(cpu_id, outcome.dl_replenish_ns);
                             }
+                        } else if sys_total > 0 {
+                            sched_policy::reconcile_sys_ticks_for_credited(&mut proc, 0, sys_total);
                         }
-                        let sys_total = debt_sys.saturating_add(tick_delta);
-                        let credited = proc.cpu_time.saturating_sub(prev_cpu_time);
-                        let sys_add = sys_total.min(credited).min(u32::MAX as u64) as u32;
-                        proc.sys_ticks = proc.sys_ticks.saturating_add(sys_add);
                         process::note_cpu_system_ticks(cpu_id, sys_total);
                         proc.thread_group.account_cpu_itimer_tick(
                             proc.tgid,
@@ -5505,7 +5548,6 @@ impl Scheduler {
                 let accounted_ticks = accounted_user.saturating_add(accounted_sys);
                 let accounted_ns = TICK_NS.saturating_mul(accounted_ticks);
                 let now_mono_ns = kernel_core::time::monotonic_ns();
-                let prev_cpu_time = proc.cpu_time;
                 let exec_delta_ns = proc
                     .eevdf
                     .take_elapsed_or_fallback(now_mono_ns, accounted_ns);
@@ -5521,18 +5563,14 @@ impl Scheduler {
                     TICK_NS.saturating_mul(accounted_sys),
                 );
 
-                let budget = sched_policy::charge_task_exec_budgets(
+                let budget = sched_policy::charge_task_exec_budgets_with_sys(
                     &mut proc,
                     cpu_id,
                     now_ns,
                     exec_delta_ns,
                     TICK_NS,
+                    accounted_sys,
                 );
-                // Preserve monotonic derived user ticks (`cpu_time - sys_ticks`):
-                // sys_ticks may grow by at most the whole ticks newly credited.
-                let credited = proc.cpu_time.saturating_sub(prev_cpu_time);
-                let sys_add = accounted_sys.min(credited).min(u32::MAX as u64) as u32;
-                proc.sys_ticks = proc.sys_ticks.saturating_add(sys_add);
 
                 let preempted_by_quota = budget.preempted_by_quota;
                 if preempted_by_quota {
@@ -6106,6 +6144,9 @@ impl Scheduler {
                                 valid = false;
                             }
                         }
+                        cgroup::CpuQuotaStatus::UsageContentionDeferred => {
+                            sched_policy::record_deferred_cgroup_debt(local_cpu, next.pid);
+                        }
                         cgroup::CpuQuotaStatus::Allowed | cgroup::CpuQuotaStatus::Unlimited => {}
                     }
                 }
@@ -6322,6 +6363,9 @@ impl Scheduler {
                                     old.saved_frame_owner = owner;
                                 }
                                 Self::save_outgoing_tls_and_fpu(old_pid, &mut old);
+                                if old.rseq_addr != 0 {
+                                    old.rseq_preempt_seq = old.rseq_preempt_seq.wrapping_add(1);
+                                }
                                 old.eevdf.disarm_exec();
                                 old.enter_ready_at(kernel_core::get_ticks());
                                 if queue.len() > SELECT_VISIT_BUDGET
@@ -6799,6 +6843,9 @@ impl Scheduler {
                         }
                     }
                 }
+                if old.rseq_addr != 0 {
+                    old.rseq_preempt_seq = old.rseq_preempt_seq.wrapping_add(1);
+                }
                 old.eevdf.disarm_exec();
                 old.enter_ready_at(now_tick);
                 if queue.len() > SELECT_VISIT_BUDGET {
@@ -6859,6 +6906,9 @@ impl Scheduler {
                         };
                         old.eevdf.save_lag_for_reason(target_avg, dequeue_reason);
                     }
+                }
+                if old.rseq_addr != 0 {
+                    old.rseq_preempt_seq = old.rseq_preempt_seq.wrapping_add(1);
                 }
                 old.eevdf.disarm_exec();
                 if let Some(wake_tick) = old.active_sleep_deadline(now_tick) {

@@ -2069,6 +2069,8 @@ pub(super) fn exec_from_bytes(
         proc.rseq_len = 0;
         proc.rseq_sig = 0;
         proc.rseq_last_cpu = u32::MAX;
+        proc.rseq_preempt_seq = 0;
+        proc.rseq_handled_preempt_seq = 0;
         // The set_tid_address word is address-space-local too (Linux clears
         // it in exec_mm_release). Without this, an exit after an exec that did
         // not re-register zeroes and futex-wakes an address in the new image.

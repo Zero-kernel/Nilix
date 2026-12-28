@@ -1905,15 +1905,13 @@ impl CgroupCtrlInode {
                     });
                 }
 
-                // Settle any active self-execution interval and synchronously
-                // flush deferred source debt BEFORE `migrate_task` releases
-                // `from_id`'s membership freeze so a concurrent rmdir cannot
-                // drop the source cgroup before its cpuacct/quota debt lands.
+                // Settle any active local or remote execution interval and
+                // synchronously flush deferred source debt BEFORE `migrate_task`
+                // releases `from_id`'s membership freeze so a concurrent rmdir
+                // cannot drop the source cgroup before its cpuacct/quota debt lands.
                 let is_self = kernel_core::process::current_pid() == Some(pid);
-                kernel_core::process::settle_self_exec_locked(
-                    &mut proc_guard,
-                    kernel_core::sched_policy::ExecDisarmMode::KeepArmed,
-                );
+                let remote_cpu =
+                    kernel_core::process::settle_exec_for_cgroup_migrate_locked(&mut proc_guard);
                 let quota_debt = (proc_guard.cpu_quota_debt_cgid, proc_guard.cpu_quota_debt_ns);
                 proc_guard.cpu_quota_debt_ns = 0;
                 cgroup::flush_cpu_quota_debt(
@@ -1952,6 +1950,8 @@ impl CgroupCtrlInode {
                     // before returning to userspace, persisting across transient
                     // scheduler lock contention.
                     kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+                } else if remote_cpu.is_some() {
+                    kernel_core::scheduler_hook::notify_sched_param_changed(pid);
                 }
                 cgroup::notify_task_migrated_cpuset(self.cgroup_id, is_self);
                 Ok(())
@@ -2777,6 +2777,8 @@ mod tests {
     #[cfg(feature = "host_harness")]
     struct PidNsCgroupFixture {
         saved_pid: Option<usize>,
+        saved_mandatory_desched: bool,
+        saved_need_resched: bool,
         pids: Vec<usize>,
         cgroups: Vec<CgroupId>,
     }
@@ -2788,6 +2790,9 @@ mod tests {
             process::force_init_current_pid();
             Self {
                 saved_pid: process::current_pid(),
+                saved_mandatory_desched: kernel_core::scheduler_hook::is_mandatory_desched_pending(
+                ),
+                saved_need_resched: kernel_core::scheduler_hook::is_need_resched_pending(),
                 pids: Vec::new(),
                 cgroups: Vec::new(),
             }
@@ -2881,6 +2886,12 @@ mod tests {
     impl Drop for PidNsCgroupFixture {
         fn drop(&mut self) {
             process::set_current_pid(self.saved_pid);
+            if self.saved_mandatory_desched {
+                kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+            } else {
+                kernel_core::scheduler_hook::clear_mandatory_desched_retry();
+            }
+            kernel_core::scheduler_hook::restore_need_resched(self.saved_need_resched);
             for &pid in self.pids.iter().rev() {
                 let task = process::PROCESS_TABLE
                     .lock()
@@ -2986,8 +2997,13 @@ mod tests {
         let n = target_threads.read_at(0, &mut buf).unwrap();
         assert_eq!(&buf[..n], format!("2\n{local}").as_bytes());
 
-        // Writing 0 migrates caller itself into dest.
+        // Writing 0 migrates caller itself into dest and arms mandatory desched retry.
+        kernel_core::scheduler_hook::clear_mandatory_desched_retry();
         assert_eq!(target_procs.write_at(0, b"0\n"), Ok(2));
+        assert!(
+            kernel_core::scheduler_hook::is_mandatory_desched_pending(),
+            "self-migration via cgroup.procs must arm mandatory desched retry"
+        );
         let n = target_procs.read_at(0, &mut buf).unwrap();
         assert_eq!(&buf[..n], format!("1\n{local}").as_bytes());
         let n = target_procs.read_at(2, &mut buf).unwrap();

@@ -1408,6 +1408,14 @@ pub fn cpu_weight_generation() -> u64 {
     CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire)
 }
 
+/// Hosted test helper: block until any concurrent `CGROUP_REGISTRY.write()`
+/// holder (e.g. `uncharge_ports_waits_for_registry_writer`) releases the lock.
+#[cfg(test)]
+#[inline]
+pub fn wait_for_registry_quiesce_for_test() {
+    drop(CGROUP_REGISTRY.read());
+}
+
 #[inline]
 fn bump_cpu_weight_generation() {
     // lint-fetch-add: allow (monotonic cgroup weight cache generation)
@@ -1657,10 +1665,14 @@ impl CgroupStats {
         self.pids_peak.fetch_max(after, Ordering::AcqRel);
     }
 
-    /// Records additional CPU time consumed by this cgroup.
+    /// Records additional CPU time consumed by this cgroup (saturating on u64::MAX).
     #[inline]
     pub fn add_cpu_time(&self, delta_ns: u64) {
-        self.cpu_time_ns.fetch_add(delta_ns, Ordering::Relaxed);
+        let _ = self
+            .cpu_time_ns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_add(delta_ns))
+            });
     }
 
     // Removed set_memory_current() which used bare store().
@@ -2429,6 +2441,13 @@ pub enum CpuQuotaStatus {
     /// delta into the per-PCB quota debt ONLY in this case — folding on a
     /// genuine `Throttled` would double-count a delta that already landed.
     ContentionDeferred(u64),
+    /// NOTHING was accumulated because `CGROUP_REGISTRY` was transiently
+    /// contended while NO cgroup on the host has an active finite `cpu.max`
+    /// or freeze (`ACTIVE_CPU_QUOTA_COUNT == 0 && ANY_CGROUP_FROZEN == 0`).
+    /// The caller still stashes `delta_ns` into `Process::cpu_quota_debt_ns`
+    /// for eventual exact `cpuacct` repayment, without imposing mandatory
+    /// quota preemption on an unlimited cgroup.
+    UsageContentionDeferred,
 }
 
 // ============================================================================
@@ -6407,12 +6426,13 @@ pub fn try_effective_cpu_weight_scale(cgroup_id: CgroupId) -> Option<u64> {
     hotpath_test_counters::inc_registry_reads();
     let registry = CGROUP_REGISTRY.try_read()?;
     let origin = registry.get(&cgroup_id)?;
-    // Dyadic fixed-point `(mant * 2^exp2)` avoids `u128` overflow across
-    // `MAX_CGROUP_DEPTH = 32` without floating-point instructions or premature
-    // clamping on deep hierarchies. Walk borrowed `&CgroupNode` references under
-    // the held registry read guard to avoid `Arc::clone` / `Weak::upgrade` churn.
-    let mut mant: u128 = 100u128 << 50;
-    let mut exp2: i32 = -50;
+    // Exact fixed-size multiword integer arithmetic (`100 * prod(w_i) / 100^k`)
+    // avoids intermediate truncation error and `u128` overflow across all
+    // `MAX_CGROUP_DEPTH = 32` levels (`100 * 10_000^33 < 2^446 < 2^512`) with
+    // zero heap allocation. Walk borrowed `&CgroupNode` references under the
+    // held registry read guard to avoid `Arc::clone` / `Weak::upgrade` churn.
+    let mut limbs: [u64; 8] = [100, 0, 0, 0, 0, 0, 0, 0];
+    let mut cpu_levels: u32 = 0;
     let mut depth: u32 = 0;
     let mut cursor: Option<&CgroupNode> = Some(&**origin);
     while let Some(cgroup) = cursor {
@@ -6421,16 +6441,13 @@ pub fn try_effective_cpu_weight_scale(cgroup_id: CgroupId) -> Option<u64> {
                 .cpu_weight_atomic
                 .load(Ordering::Acquire)
                 .clamp(1, 10_000) as u128;
-            // `mant < 2^64`, `w <= 10_000 < 2^14`, so `mant * w < 2^78 << u128::MAX`.
-            mant = (mant * w) / 100;
-            while mant >= (1u128 << 64) {
-                mant >>= 1;
-                exp2 = exp2.saturating_add(1);
+            let mut carry: u128 = 0;
+            for limb in &mut limbs {
+                let prod = (*limb as u128) * w + carry;
+                *limb = prod as u64;
+                carry = prod >> 64;
             }
-            while mant > 0 && mant < (1u128 << 50) {
-                mant <<= 1;
-                exp2 = exp2.saturating_sub(1);
-            }
+            cpu_levels = cpu_levels.saturating_add(1);
         }
         if depth >= MAX_CGROUP_DEPTH {
             break;
@@ -6443,17 +6460,29 @@ pub fn try_effective_cpu_weight_scale(cgroup_id: CgroupId) -> Option<u64> {
         };
     }
     drop(registry);
-    let scale = if exp2 >= 64 {
-        10_000
-    } else if exp2 <= -64 || mant == 0 {
-        1
-    } else {
-        let scaled = if exp2 >= 0 {
-            mant.checked_shl(exp2 as u32).unwrap_or(u128::MAX)
+    // Divide the exact product by `100^cpu_levels` once at the end (using
+    // repeated short division by 10_000 / 100; integer floor division is
+    // associative: `floor(floor(N / a) / b) == floor(N / (a * b))`).
+    let mut rem_levels = cpu_levels;
+    while rem_levels > 0 {
+        let div: u128 = if rem_levels >= 2 {
+            rem_levels -= 2;
+            10_000
         } else {
-            mant >> ((-exp2) as u32)
+            rem_levels -= 1;
+            100
         };
-        scaled.clamp(1, 10_000) as u64
+        let mut rem: u128 = 0;
+        for limb in limbs.iter_mut().rev() {
+            let cur = (rem << 64) | (*limb as u128);
+            *limb = (cur / div) as u64;
+            rem = cur % div;
+        }
+    }
+    let scale = if limbs[1..].iter().any(|&x| x != 0) || limbs[0] >= 10_000 {
+        10_000
+    } else {
+        limbs[0].clamp(1, 10_000)
     };
     if cacheable && gen_before != 0 {
         let gen_after = CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire);
@@ -8308,11 +8337,21 @@ pub fn charge_cgroup_exec(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> Cp
     }
 
     let Some(registry) = CGROUP_REGISTRY.try_read() else {
+        if ACTIVE_CPU_QUOTA_COUNT.load(Ordering::Acquire) == 0
+            && ANY_CGROUP_FROZEN.load(Ordering::Acquire) == 0
+        {
+            return CpuQuotaStatus::UsageContentionDeferred;
+        }
         return CpuQuotaStatus::ContentionDeferred(
             now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
         );
     };
     let Some(origin) = registry.get(&cgroup_id) else {
+        if ACTIVE_CPU_QUOTA_COUNT.load(Ordering::Acquire) == 0
+            && ANY_CGROUP_FROZEN.load(Ordering::Acquire) == 0
+        {
+            return CpuQuotaStatus::UsageContentionDeferred;
+        }
         return CpuQuotaStatus::ContentionDeferred(
             now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
         );
@@ -8347,11 +8386,21 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
     #[cfg(test)]
     hotpath_test_counters::inc_registry_reads();
     let Some(registry) = CGROUP_REGISTRY.try_read() else {
+        if ACTIVE_CPU_QUOTA_COUNT.load(Ordering::Acquire) == 0
+            && ANY_CGROUP_FROZEN.load(Ordering::Acquire) == 0
+        {
+            return CpuQuotaStatus::UsageContentionDeferred;
+        }
         return CpuQuotaStatus::ContentionDeferred(
             now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
         );
     };
     let Some(origin) = registry.get(&cgroup_id) else {
+        if ACTIVE_CPU_QUOTA_COUNT.load(Ordering::Acquire) == 0
+            && ANY_CGROUP_FROZEN.load(Ordering::Acquire) == 0
+        {
+            return CpuQuotaStatus::UsageContentionDeferred;
+        }
         return CpuQuotaStatus::ContentionDeferred(
             now_ns.saturating_add(LOCK_CONTENTION_THROTTLE_NS),
         );
@@ -11838,6 +11887,122 @@ mod cgroup_limit_tests {
         reset_throttle_trackers_for_test();
     }
 
+    #[test]
+    fn cgroup_hierarchical_weight_exact_multiword_and_saturating_cpu_time() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        init();
+
+        // Exact integer ratios that dyadic intermediate truncation rounded down (B-M-03).
+        let cases: &[([u32; 3], u64)] = &[
+            ([10_000, 2, 1], 2),
+            ([10_000, 3, 1], 3),
+            ([10_000, 7, 7], 49),
+            ([10_000, 99, 99], 9_801),
+        ];
+        for &(weights, expected) in cases {
+            let a = create_cgroup(0, CgroupControllers::CPU).expect("create level a");
+            let b = create_cgroup(a.id(), CgroupControllers::CPU).expect("create level b");
+            let c = create_cgroup(b.id(), CgroupControllers::CPU).expect("create level c");
+            a.set_limit(CgroupLimits {
+                cpu_weight: Some(weights[0]),
+                ..Default::default()
+            })
+            .expect("weight a");
+            b.set_limit(CgroupLimits {
+                cpu_weight: Some(weights[1]),
+                ..Default::default()
+            })
+            .expect("weight b");
+            c.set_limit(CgroupLimits {
+                cpu_weight: Some(weights[2]),
+                ..Default::default()
+            })
+            .expect("weight c");
+
+            let got = retry_hosted_contention(|| try_effective_cpu_weight_scale(c.id()));
+            assert_eq!(
+                got, expected,
+                "hierarchical weight product {weights:?} must equal exact {expected}"
+            );
+
+            delete_cgroup(c.id()).expect("delete c");
+            delete_cgroup(b.id()).expect("delete b");
+            delete_cgroup(a.id()).expect("delete a");
+        }
+
+        // Saturating cpu_time_ns never wraps modulo 2^64 (B-M-04).
+        let stats = CgroupStats::new();
+        stats.cpu_time_ns.store(u64::MAX - 50, Ordering::Release);
+        stats.add_cpu_time(100);
+        assert_eq!(stats.cpu_time_ns.load(Ordering::Acquire), u64::MAX);
+    }
+
+    #[test]
+    fn unlimited_cgroup_exec_registry_contention_defers_usage_without_mandatory_preempt() {
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
+        reset_throttle_trackers_for_test();
+        crate::sched_policy::reset_deferred_cgroup_debt_for_test();
+        mm::publish_heap_budgets();
+        init();
+
+        // Ensure no active finite quotas or freezes exist under THROTTLE_TEST_LOCK.
+        if ACTIVE_CPU_QUOTA_COUNT.load(Ordering::Acquire) == 0
+            && ANY_CGROUP_FROZEN.load(Ordering::Acquire) == 0
+        {
+            let cg = create_cgroup(0, CgroupControllers::CPU).expect("create unlimited cg");
+            let pcb = Process::try_new_pcb(
+                910_201,
+                0,
+                ProcessNameSnapshot::from_parts("unlim_contend", ""),
+                120,
+            )
+            .expect("unlim pcb");
+            let mut proc = pcb.lock();
+            proc.cgroup_id = cg.id();
+            {
+                let _writer = CGROUP_REGISTRY.write();
+                assert_eq!(
+                    charge_cgroup_exec(cg.id(), 500_000, 10_000_000),
+                    CpuQuotaStatus::UsageContentionDeferred
+                );
+                let out = crate::sched_policy::charge_task_exec_budgets(
+                    &mut proc, 1, 10_000_000, 500_000, 1_000_000,
+                );
+                assert!(
+                    !out.preempted_by_quota,
+                    "unlimited cgroup accounting contention must not force quota preemption"
+                );
+                assert!(
+                    !out.quota_contention_deferred,
+                    "unlimited cgroup accounting contention must not arm mandatory desched"
+                );
+                assert_eq!(proc.cpu_quota_debt_ns, 500_000);
+                assert_eq!(proc.cpu_quota_debt_cgid, cg.id());
+            }
+            // Retry after writer drops lands exact cpuacct once.
+            let retry_status =
+                retry_hosted_contention(
+                    || match crate::sched_policy::retry_cgroup_exec_debt_locked(
+                        &mut proc, 10_000_000,
+                    ) {
+                        CpuQuotaStatus::ContentionDeferred(_)
+                        | CpuQuotaStatus::UsageContentionDeferred => None,
+                        other => Some(other),
+                    },
+                );
+            assert_eq!(retry_status, CpuQuotaStatus::Unlimited);
+            assert_eq!(proc.cpu_quota_debt_ns, 0);
+            assert_eq!(cg.get_stats().cpu_time_ns, 500_000);
+
+            let _ = delete_cgroup(cg.id());
+        }
+        crate::sched_policy::reset_deferred_cgroup_debt_for_test();
+        reset_throttle_trackers_for_test();
+    }
+
     use super::THROTTLE_TEST_LOCK;
 
     fn charge_with_retry(id: CgroupId, delta: u64, now: u64) -> CpuQuotaStatus {
@@ -11850,9 +12015,12 @@ mod cgroup_limit_tests {
     // Under contention `effective_cpu_weight_scale` returns its default of 100, so
     // retry only that value. Tests must therefore expect some other scale.
     fn weight_scale_with_retry(id: CgroupId) -> u64 {
-        retry_hosted_contention(|| match effective_cpu_weight_scale(id) {
-            100 => None,
-            scale => Some(scale),
+        retry_hosted_contention(|| {
+            let scale = try_effective_cpu_weight_scale(id);
+            if scale.is_none() {
+                wait_for_registry_quiesce_for_test();
+            }
+            scale
         })
     }
 
@@ -12575,13 +12743,21 @@ mod cgroup_limit_tests {
         // `CGROUP_REGISTRY.try_read()` or bumped `CGROUP_WEIGHT_GENERATION`.
         let expected_initial = crate::sched_policy::effective_fair_weight(0, 0, 300);
         let mut verified_cached = false;
-        for _ in 0..32 {
+        for _ in 0..128 {
             // Wait for any concurrent CGROUP_REGISTRY writer (such as
             // `uncharge_ports_waits_for_registry_writer`) before sampling.
             drop(CGROUP_REGISTRY.read());
             let gen_before = cpu_weight_generation();
+            // Reset weight before each attempt so matching `expected_initial`
+            // proves `try_effective_cpu_weight_scale` actually populated the
+            // cache under `gen_before` rather than preserving a prior value on
+            // lock contention.
+            proc.eevdf.weight = 0;
             proc.refresh_eevdf_weight();
-            if proc.eevdf.weight != expected_initial {
+            if proc.eevdf.weight != expected_initial || cpu_weight_generation() != gen_before {
+                #[cfg(feature = "host_harness")]
+                std::thread::yield_now();
+                #[cfg(not(feature = "host_harness"))]
                 core::hint::spin_loop();
                 continue;
             }
@@ -12785,7 +12961,10 @@ mod cgroup_limit_tests {
         set_cpuset_cpus(parent.id(), 0b0110, online).expect("set parent cpuset.cpus");
         assert_eq!(effective_cpuset_cpus(parent.id(), online), 0b0110);
         assert_eq!(effective_cpuset_cpus(child.id(), online), 0b0110);
-        assert_eq!(try_effective_cpuset_cpus(child.id(), online), Some(0b0110));
+        assert_eq!(
+            retry_hosted_contention(|| try_effective_cpuset_cpus(child.id(), online)),
+            0b0110
+        );
         assert_eq!(active_cpuset_override_count(), before_overrides + 1);
 
         // Disjoint mask on child (CPU 0 only) has no CPU in common with parent -> EINVAL.

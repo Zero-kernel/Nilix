@@ -3646,13 +3646,16 @@ fn finish_signal_handler(
         let cur_cpu = cpu_local::current_cpu_id() as u32;
         #[cfg(any(test, feature = "host_harness"))]
         let cur_cpu = 0u32;
+        let snap_preempt_seq = proc_arc.lock().rseq_preempt_seq;
         match super::modern::rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, &mut ctx.rip) {
             Ok(_) => {
-                proc_arc.lock().rseq_last_cpu = cur_cpu;
+                let mut proc = proc_arc.lock();
+                proc.rseq_last_cpu = cur_cpu;
+                proc.rseq_handled_preempt_seq = snap_preempt_seq;
             }
-            Err(()) => {
+            Err(_) => {
                 drop(proc_arc);
-                terminate_self_and_halt(pid, 128 + 11);
+                crate::signal::terminate_rseq_fault_self(pid);
             }
         }
     }
@@ -4123,7 +4126,7 @@ fn try_deliver_signal_on_irq_return_inner(
     interrupted_r15: u64,
     fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
     forced_trap: Option<(crate::signal::Signal, crate::signal::SigInfo)>,
-    pending_rseq_commit: &mut Option<(ProcessId, u32)>,
+    pending_rseq_commit: &mut Option<(ProcessId, u32, u16)>,
 ) -> Result<Option<IrqSignalRedirect>, IrqRseqFault> {
     // FIX A: try_get_process instead of blocking get_process.
     let proc_arc = match crate::process::try_get_process(pid as usize) {
@@ -4252,8 +4255,11 @@ fn try_deliver_signal_on_irq_return_inner(
                 )
             };
         let mm = Arc::clone(&proc_guard.mm);
-        let rseq_info =
-            (proc_guard.rseq_addr != 0).then_some((proc_guard.rseq_addr, proc_guard.rseq_sig));
+        let rseq_info = (proc_guard.rseq_addr != 0).then_some((
+            proc_guard.rseq_addr,
+            proc_guard.rseq_sig,
+            proc_guard.rseq_preempt_seq,
+        ));
         (
             sig,
             siginfo,
@@ -4276,19 +4282,26 @@ fn try_deliver_signal_on_irq_return_inner(
     // even if subsequent signal-frame commit encounters contention and defers
     // (R10-02), and records `*pending_rseq_commit` if post-fixup `try_lock()`
     // contends so the final IRQ gate commits `rseq_last_cpu` (R10-03).
-    if let Some((rseq_addr, rseq_sig)) = rseq_info {
+    if let Some((rseq_addr, rseq_sig, snap_preempt_seq)) = rseq_info {
         #[cfg(not(any(test, feature = "host_harness")))]
         let cur_cpu = cpu_local::current_cpu_id() as u32;
         #[cfg(any(test, feature = "host_harness"))]
         let cur_cpu = 0u32;
-        // Return the fault to the architecture exit path. A blocking send
-        // here could abandon both proc_arc and mm on a fatal self-signal.
-        super::modern::rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, interrupted_rip)
-            .map_err(|()| super::modern::IrqRseqFault(pid as ProcessId))?;
+        // Return permanent ABI faults to the architecture exit path, and defer
+        // IRQ-disabled user-access faults (`Ok(None)`) so the IRQ exit path can
+        // retry residency recovery with interrupts enabled (B-06).
+        match super::modern::rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, interrupted_rip) {
+            Ok(_) => {}
+            Err(super::modern::RseqFixupError::UserAccessFault) => return Ok(None),
+            Err(super::modern::RseqFixupError::InvalidAbi) => {
+                return Err(super::modern::IrqRseqFault(pid as ProcessId));
+            }
+        }
         if let Some(mut g) = proc_arc.try_lock() {
             g.rseq_last_cpu = cur_cpu;
+            g.rseq_handled_preempt_seq = snap_preempt_seq;
         } else {
-            *pending_rseq_commit = Some((pid as ProcessId, cur_cpu));
+            *pending_rseq_commit = Some((pid as ProcessId, cur_cpu, snap_preempt_seq));
         }
     }
     let handler = sa.handler;
@@ -4624,7 +4637,7 @@ pub fn try_deliver_signal_on_irq_return(
     interrupted_r14: u64,
     interrupted_r15: u64,
     fpu_state: &[u8; crate::fpu::FPU_STATE_SIZE],
-    pending_rseq_commit: &mut Option<(ProcessId, u32)>,
+    pending_rseq_commit: &mut Option<(ProcessId, u32, u16)>,
 ) -> Result<Option<IrqSignalRedirect>, IrqRseqFault> {
     try_deliver_signal_on_irq_return_inner(
         pid,
@@ -4840,9 +4853,7 @@ fn deliver_exception_signal_on_return_inner(
         };
 
         let fatal_sigsegv = || -> ExceptionSignalOutcome {
-            let mut p = proc_arc.lock();
-            p.group_fatal = true;
-            p.term_sig = crate::signal::Signal::SIGSEGV.as_u8();
+            crate::signal::force_rseq_sigsegv_disposition_with_arc(&proc_arc);
             ExceptionSignalOutcome::Fatal(128 + 11)
         };
 
@@ -4851,6 +4862,7 @@ fn deliver_exception_signal_on_return_inner(
             let cur_cpu = cpu_local::current_cpu_id() as u32;
             #[cfg(any(test, feature = "host_harness"))]
             let cur_cpu = 0u32;
+            let snap_preempt_seq = proc_arc.lock().rseq_preempt_seq;
             match super::modern::rseq_fixup_user_ip(
                 rseq_addr,
                 rseq_sig,
@@ -4858,9 +4870,11 @@ fn deliver_exception_signal_on_return_inner(
                 &mut interrupted_rip,
             ) {
                 Ok(_) => {
-                    proc_arc.lock().rseq_last_cpu = cur_cpu;
+                    let mut p = proc_arc.lock();
+                    p.rseq_last_cpu = cur_cpu;
+                    p.rseq_handled_preempt_seq = snap_preempt_seq;
                 }
-                Err(()) => {
+                Err(_) => {
                     return fatal_sigsegv();
                 }
             }

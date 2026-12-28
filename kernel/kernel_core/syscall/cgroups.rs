@@ -490,10 +490,7 @@ pub(super) fn sys_cgroup_attach(
     // freeze so `from_id` cannot be deleted before its deferred cpuacct/quota
     // charge lands on `from_id` and its surviving ancestors.
     let is_self = current_pid() == Some(pid);
-    crate::process::settle_self_exec_locked(
-        &mut proc,
-        crate::sched_policy::ExecDisarmMode::KeepArmed,
-    );
+    let remote_cpu = crate::process::settle_exec_for_cgroup_migrate_locked(&mut proc);
     let quota_debt = (proc.cpu_quota_debt_cgid, proc.cpu_quota_debt_ns);
     proc.cpu_quota_debt_ns = 0;
     cgroup::flush_cpu_quota_debt(
@@ -527,6 +524,8 @@ pub(super) fn sys_cgroup_attach(
         // Revalidate the destination cgroup's quota/throttle state before
         // returning to userspace, persisting across transient lock contention.
         crate::scheduler_hook::mark_mandatory_desched_retry();
+    } else if remote_cpu.is_some() {
+        crate::scheduler_hook::notify_sched_param_changed(pid);
     }
     cgroup::notify_task_migrated_cpuset(cgroup_id, is_self);
     let _ = audit::emit_cgroup_governance_event(

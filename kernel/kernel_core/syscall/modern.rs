@@ -271,6 +271,8 @@ pub(super) fn sys_rseq(rseq_ptr: u64, rseq_len: u32, flags: i32, sig: u32) -> Sy
         proc.rseq_len = 0;
         proc.rseq_sig = 0;
         proc.rseq_last_cpu = u32::MAX;
+        proc.rseq_preempt_seq = 0;
+        proc.rseq_handled_preempt_seq = 0;
         return Ok(0);
     }
 
@@ -300,54 +302,70 @@ pub(super) fn sys_rseq(rseq_ptr: u64, rseq_len: u32, flags: i32, sig: u32) -> Sy
     proc.rseq_len = rseq_len as u16;
     proc.rseq_sig = sig;
     proc.rseq_last_cpu = cur_cpu;
+    proc.rseq_handled_preempt_seq = proc.rseq_preempt_seq;
     ANY_RSEQ_REGISTERED.store(true, Ordering::Release);
     crate::process::bump_syscall_slow_event_seq();
     Ok(0)
 }
 
+/// Failure classification for [`rseq_fixup_user_ip`], distinguishing
+/// potentially recoverable user-memory residency faults (when invoked under
+/// `IF=0` where demand-paging/swap-in is disabled) from permanent ABI errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RseqFixupError {
+    /// User-space copy faulted (may succeed when retried in process context
+    /// with interrupts enabled so demand-paging/swap-in can run).
+    UserAccessFault,
+    /// Invalid or corrupt rseq ABI descriptor, flags, alignment, or signature.
+    InvalidAbi,
+}
+
 /// Update `rseq` CPU-ID fields and perform critical-section IP abort fixup on
-/// signal delivery or CPU migration.
+/// signal delivery or CPU migration / preemption.
 ///
 /// Must be invoked with NO spinlocks held (performs faultable usercopy).
 /// Returns `Ok(true)` if `*user_rip` was redirected to `abort_ip`, `Ok(false)`
-/// if no redirect was needed, or `Err(())` if user memory/descriptor/signature
-/// validation failed (caller should deliver `SIGSEGV`).
+/// if no redirect was needed, or `Err(RseqFixupError)` on user-memory fault or
+/// ABI validation failure.
 pub(super) fn rseq_fixup_user_ip(
     rseq_addr: u64,
     rseq_sig: u32,
     cur_cpu: u32,
     user_rip: &mut u64,
-) -> Result<bool, ()> {
-    write_rseq_cpu_fields(rseq_addr, cur_cpu).map_err(|_| ())?;
+) -> Result<bool, RseqFixupError> {
+    write_rseq_cpu_fields(rseq_addr, cur_cpu).map_err(|_| RseqFixupError::UserAccessFault)?;
 
     // Check `rseq.flags` (offset 16): Linux 6.x rejects deprecated/unknown flags.
     let mut rseq_flags_bytes = [0u8; 4];
-    crate::usercopy::copy_from_user_safe(&mut rseq_flags_bytes, (rseq_addr + 16) as *const u8)?;
+    crate::usercopy::copy_from_user_safe(&mut rseq_flags_bytes, (rseq_addr + 16) as *const u8)
+        .map_err(|()| RseqFixupError::UserAccessFault)?;
     if u32::from_ne_bytes(rseq_flags_bytes) != 0 {
-        return Err(());
+        return Err(RseqFixupError::InvalidAbi);
     }
 
     let mut cs_ptr_bytes = [0u8; 8];
-    crate::usercopy::copy_from_user_safe(&mut cs_ptr_bytes, (rseq_addr + 8) as *const u8)?;
+    crate::usercopy::copy_from_user_safe(&mut cs_ptr_bytes, (rseq_addr + 8) as *const u8)
+        .map_err(|()| RseqFixupError::UserAccessFault)?;
     let cs_ptr = u64::from_ne_bytes(cs_ptr_bytes);
     if cs_ptr == 0 {
         return Ok(false);
     }
 
     if (cs_ptr & 31) != 0 {
-        return Err(());
+        return Err(RseqFixupError::InvalidAbi);
     }
     let cs_end = cs_ptr
         .checked_add(core::mem::size_of::<RseqCs>() as u64)
-        .ok_or(())?;
+        .ok_or(RseqFixupError::InvalidAbi)?;
     if !crate::signal_frame::is_canonical_user_addr(cs_ptr)
         || !crate::signal_frame::is_canonical_user_addr(cs_end - 1)
     {
-        return Err(());
+        return Err(RseqFixupError::InvalidAbi);
     }
 
     let mut cs_raw = [0u8; core::mem::size_of::<RseqCs>()];
-    crate::usercopy::copy_from_user_safe(&mut cs_raw, cs_ptr as *const u8)?;
+    crate::usercopy::copy_from_user_safe(&mut cs_raw, cs_ptr as *const u8)
+        .map_err(|()| RseqFixupError::UserAccessFault)?;
     let cs = RseqCs {
         version: u32::from_ne_bytes([cs_raw[0], cs_raw[1], cs_raw[2], cs_raw[3]]),
         flags: u32::from_ne_bytes([cs_raw[4], cs_raw[5], cs_raw[6], cs_raw[7]]),
@@ -365,20 +383,22 @@ pub(super) fn rseq_fixup_user_ip(
         ]),
     };
 
-    let decision = evaluate_rseq_cs(&cs, *user_rip)?;
+    let decision = evaluate_rseq_cs(&cs, *user_rip).map_err(|()| RseqFixupError::InvalidAbi)?;
 
     // Always clear `rseq.rseq_cs = 0` on resume/preemption/signal (Linux `clear_rseq_cs`).
     let zero = [0u8; 8];
-    crate::usercopy::copy_to_user_safe((rseq_addr + 8) as *mut u8, &zero)?;
+    crate::usercopy::copy_to_user_safe((rseq_addr + 8) as *mut u8, &zero)
+        .map_err(|()| RseqFixupError::UserAccessFault)?;
 
     match decision {
         RseqCsDecision::Outside => Ok(false),
         RseqCsDecision::AbortTo(abort_ip) => {
             let mut sig_bytes = [0u8; 4];
-            crate::usercopy::copy_from_user_safe(&mut sig_bytes, (abort_ip - 4) as *const u8)?;
+            crate::usercopy::copy_from_user_safe(&mut sig_bytes, (abort_ip - 4) as *const u8)
+                .map_err(|()| RseqFixupError::UserAccessFault)?;
             let found_sig = u32::from_ne_bytes(sig_bytes);
             if found_sig != rseq_sig {
-                return Err(());
+                return Err(RseqFixupError::InvalidAbi);
             }
             *user_rip = abort_ip;
             Ok(true)
@@ -423,12 +443,15 @@ fn rseq_on_syscall_return_with_frame(pid: ProcessId, fallback_frame_ptr: u64) {
         return;
     };
     let cur_cpu = current_rseq_cpu_id();
-    let (rseq_addr, rseq_sig) = {
+    let (rseq_addr, rseq_sig, snap_preempt_seq) = {
         let proc = proc_arc.lock();
-        if proc.rseq_addr == 0 || proc.rseq_last_cpu == cur_cpu {
+        if proc.rseq_addr == 0
+            || (proc.rseq_last_cpu == cur_cpu
+                && proc.rseq_preempt_seq == proc.rseq_handled_preempt_seq)
+        {
             return;
         }
-        (proc.rseq_addr, proc.rseq_sig)
+        (proc.rseq_addr, proc.rseq_sig, proc.rseq_preempt_seq)
     };
 
     let overlay_rip = proc_arc
@@ -471,17 +494,22 @@ fn rseq_on_syscall_return_with_frame(pid: ProcessId, fallback_frame_ptr: u64) {
                             (*(fallback_frame_ptr as *mut SyscallFrame)).rcx = user_rip;
                         }
                     }
-                    proc_arc.lock().rseq_last_cpu = cur_cpu;
+                    let mut proc = proc_arc.lock();
+                    proc.rseq_last_cpu = cur_cpu;
+                    proc.rseq_handled_preempt_seq = snap_preempt_seq;
                     return;
                 }
                 proc.rseq_last_cpu = cur_cpu;
+                proc.rseq_handled_preempt_seq = snap_preempt_seq;
                 return;
             }
-            proc_arc.lock().rseq_last_cpu = cur_cpu;
+            let mut proc = proc_arc.lock();
+            proc.rseq_last_cpu = cur_cpu;
+            proc.rseq_handled_preempt_seq = snap_preempt_seq;
         }
-        Err(()) => {
+        Err(_) => {
             drop(proc_arc);
-            terminate_self_and_halt(pid, 128 + 11);
+            crate::signal::terminate_rseq_fault_self(pid);
         }
     }
 }
@@ -525,8 +553,13 @@ pub enum IrqRseqOutcome {
     CommitPending {
         pid: ProcessId,
         committed_cpu: u32,
+        preempt_seq: u16,
         aborted_rip: Option<u64>,
     },
+    /// User-space rseq memory access faulted under `IF=0` where demand-paging /
+    /// swap-in is disabled; caller must unmask IRQs and retry in process
+    /// context via [`try_rseq_fixup_process_ctx`] before treating as fatal.
+    ResidencyRetry,
     /// Invalid or corrupt user `rseq` area; caller must unmask IRQs and deliver
     /// thread-directed `SIGSEGV`.
     Fault(IrqRseqFault),
@@ -539,29 +572,80 @@ pub fn any_rseq_registered_fast() -> bool {
     ANY_RSEQ_REGISTERED.load(Ordering::Relaxed)
 }
 
-/// Non-blocking commit of `proc.rseq_last_cpu = committed_cpu` after
+/// Non-blocking commit of `proc.rseq_last_cpu = committed_cpu` and
+/// `proc.rseq_handled_preempt_seq = preempt_seq` after
 /// [`IrqRseqOutcome::CommitPending`] (R9-01).
 ///
-/// Safe under `IF=0`: uses `try_get_process` + `try_lock`. Returns `Ok(())`
-/// when `rseq_last_cpu` is committed (or the process/registration no longer
-/// exists), or `Err(())` on transient lock contention.
-pub fn try_commit_rseq_last_cpu(pid: ProcessId, committed_cpu: u32) -> Result<(), ()> {
-    let proc_arc = match crate::process::try_get_process(pid) {
-        Some(Some(arc)) => arc,
-        Some(None) => return Ok(()),
-        None => return Err(()),
-    };
-    let Some(mut proc) = proc_arc.try_lock() else {
-        return Err(());
-    };
-    if proc.rseq_addr != 0 {
-        proc.rseq_last_cpu = committed_cpu;
+/// Safe under `IF=0`: borrows `&ProcessArc` via `try_with_process_ref` (zero
+/// `ProcessArc` clone/drop) + `try_lock`. Returns `Ok(())` when committed (or
+/// the process/registration no longer exists), or `Err(())` on transient lock
+/// contention.
+pub fn try_commit_rseq_last_cpu(
+    pid: ProcessId,
+    committed_cpu: u32,
+    preempt_seq: u16,
+) -> Result<(), ()> {
+    match crate::process::try_with_process_ref(pid, |proc_arc| {
+        let mut proc = proc_arc.try_lock().ok_or(())?;
+        if proc.rseq_addr != 0 {
+            proc.rseq_last_cpu = committed_cpu;
+            proc.rseq_handled_preempt_seq = preempt_seq;
+        }
+        Ok(())
+    }) {
+        Some(Some(res)) => res,
+        Some(None) => Ok(()),
+        None => Err(()),
     }
-    Ok(())
+}
+
+/// Process-context (`IF=1`) `rseq(2)` reconciliation used when
+/// [`try_rseq_on_irq_return_detailed`] observed a usercopy fault under `IF=0`
+/// (e.g., a swapped-out or demand-paged `rseq` page that can be resolved with
+/// interrupts enabled).
+///
+/// Returns `Ok(Some(new_rip))` if an active critical section was aborted,
+/// `Ok(None)` if CPU-ID / preemption state was reconciled without an abort,
+/// or `Err(IrqRseqFault)` if user access or ABI validation still failed with
+/// interrupts enabled.
+pub fn try_rseq_fixup_process_ctx(
+    pid: ProcessId,
+    mut user_rip: u64,
+) -> Result<Option<u64>, IrqRseqFault> {
+    if !ANY_RSEQ_REGISTERED.load(Ordering::Relaxed) {
+        return Ok(None);
+    }
+    let Some(proc_arc) = get_process(pid) else {
+        return Ok(None);
+    };
+    let cur_cpu = current_rseq_cpu_id();
+    let (rseq_addr, rseq_sig, snap_preempt_seq) = {
+        let proc = proc_arc.lock();
+        if proc.rseq_addr == 0
+            || (proc.rseq_last_cpu == cur_cpu
+                && proc.rseq_preempt_seq == proc.rseq_handled_preempt_seq)
+            || proc.exec_in_progress
+            || proc.pending_kill.load(Ordering::Acquire)
+        {
+            return Ok(None);
+        }
+        (proc.rseq_addr, proc.rseq_sig, proc.rseq_preempt_seq)
+    };
+    let aborted = match rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, &mut user_rip) {
+        Ok(aborted) => aborted,
+        Err(_) => return Err(IrqRseqFault(pid)),
+    };
+    let mut proc = proc_arc.lock();
+    if proc.rseq_addr != 0 {
+        proc.rseq_last_cpu = cur_cpu;
+        proc.rseq_handled_preempt_seq = snap_preempt_seq;
+    }
+    Ok(aborted.then_some(user_rip))
 }
 
 /// Non-blocking IRQ-return `rseq(2)` hook distinguishing pre-fixup contention,
-/// post-fixup `rseq_last_cpu` commit contention, abort, and fault (R8-02 / R9-01).
+/// post-fixup `rseq_last_cpu` commit contention, recoverable residency fault,
+/// abort, and permanent ABI fault (R8-02 / R9-01 / B-06 / B-07).
 ///
 /// Uses an all-`try_lock` call graph (safe under `IF=0`) and short-circuits
 /// with a single relaxed atomic load when no thread has registered `rseq`.
@@ -569,31 +653,34 @@ pub fn try_rseq_on_irq_return_detailed(pid: ProcessId, mut user_rip: u64) -> Irq
     if !ANY_RSEQ_REGISTERED.load(Ordering::Relaxed) {
         return IrqRseqOutcome::NoAction;
     }
-    let proc_arc = match crate::process::try_get_process(pid) {
-        Some(Some(arc)) => arc,
-        Some(None) => return IrqRseqOutcome::NoAction,
-        None => return IrqRseqOutcome::Contended,
-    };
     let cur_cpu = current_rseq_cpu_id();
-    let (rseq_addr, rseq_sig) = {
-        let Some(proc) = proc_arc.try_lock() else {
-            return IrqRseqOutcome::Contended;
+    let (rseq_addr, rseq_sig, snap_preempt_seq) =
+        match crate::process::try_with_process_ref(pid, |proc_arc| {
+            let Some(proc) = proc_arc.try_lock() else {
+                return Err(());
+            };
+            if proc.rseq_addr == 0
+                || (proc.rseq_last_cpu == cur_cpu
+                    && proc.rseq_preempt_seq == proc.rseq_handled_preempt_seq)
+                || proc.exec_in_progress
+                || proc.pending_kill.load(Ordering::Acquire)
+            {
+                return Ok(None);
+            }
+            Ok(Some((proc.rseq_addr, proc.rseq_sig, proc.rseq_preempt_seq)))
+        }) {
+            None => return IrqRseqOutcome::Contended,
+            Some(None) => return IrqRseqOutcome::NoAction,
+            Some(Some(Err(()))) => return IrqRseqOutcome::Contended,
+            Some(Some(Ok(None))) => return IrqRseqOutcome::NoAction,
+            Some(Some(Ok(Some(info)))) => info,
         };
-        if proc.rseq_addr == 0
-            || proc.rseq_last_cpu == cur_cpu
-            || proc.exec_in_progress
-            || proc.pending_kill.load(Ordering::Acquire)
-        {
-            return IrqRseqOutcome::NoAction;
-        }
-        (proc.rseq_addr, proc.rseq_sig)
-    };
     let aborted = match rseq_fixup_user_ip(rseq_addr, rseq_sig, cur_cpu, &mut user_rip) {
         Ok(aborted) => aborted,
-        Err(()) => return IrqRseqOutcome::Fault(IrqRseqFault(pid)),
+        Err(RseqFixupError::UserAccessFault) => return IrqRseqOutcome::ResidencyRetry,
+        Err(RseqFixupError::InvalidAbi) => return IrqRseqOutcome::Fault(IrqRseqFault(pid)),
     };
-    let outcome = if let Some(mut proc) = proc_arc.try_lock() {
-        proc.rseq_last_cpu = cur_cpu;
+    if try_commit_rseq_last_cpu(pid, cur_cpu, snap_preempt_seq).is_ok() {
         if aborted {
             IrqRseqOutcome::Aborted(user_rip)
         } else {
@@ -603,10 +690,10 @@ pub fn try_rseq_on_irq_return_detailed(pid: ProcessId, mut user_rip: u64) -> Irq
         IrqRseqOutcome::CommitPending {
             pid,
             committed_cpu: cur_cpu,
+            preempt_seq: snap_preempt_seq,
             aborted_rip: aborted.then_some(user_rip),
         }
-    };
-    outcome
+    }
 }
 
 /// Non-blocking IRQ-return `rseq(2)` hook for pure Ring-3 threads that
@@ -619,7 +706,9 @@ pub fn try_rseq_on_irq_return_detailed(pid: ProcessId, mut user_rip: u64) -> Irq
 /// An invalid rseq area requires SIGSEGV once the caller restores IRQs.
 pub fn try_rseq_on_irq_return(pid: ProcessId, user_rip: u64) -> Result<Option<u64>, IrqRseqFault> {
     match try_rseq_on_irq_return_detailed(pid, user_rip) {
-        IrqRseqOutcome::NoAction | IrqRseqOutcome::Contended => Ok(None),
+        IrqRseqOutcome::NoAction | IrqRseqOutcome::Contended | IrqRseqOutcome::ResidencyRetry => {
+            Ok(None)
+        }
         IrqRseqOutcome::Aborted(new_rip) => Ok(Some(new_rip)),
         IrqRseqOutcome::CommitPending { aborted_rip, .. } => Ok(aborted_rip),
         IrqRseqOutcome::Fault(fault) => Err(fault),
@@ -780,5 +869,88 @@ mod modern_syscall_tests {
         let mut bad_abort = cs;
         bad_abort.abort_ip = 0xFFFF_8000_0000_1000;
         assert_eq!(evaluate_rseq_cs(&bad_abort, 0x40_1004), Err(()));
+    }
+
+    #[test]
+    fn same_cpu_rseq_preemption_triggers_reconciliation_and_commit_tracks_seq() {
+        extern crate std;
+        use crate::process::{Process, ProcessNameSnapshot, PROCESS_TABLE};
+
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let saved_any = ANY_RSEQ_REGISTERED.swap(true, Ordering::AcqRel);
+
+        let pid = {
+            let mut table = PROCESS_TABLE.lock();
+            let idx = table.len().max(129);
+            while table.len() <= idx {
+                table.try_push(None).expect("reserve table slot");
+            }
+            let pcb = Process::try_new_pcb(
+                idx,
+                0,
+                ProcessNameSnapshot::from_parts("rseq_samecpu", ""),
+                120,
+            )
+            .expect("rseq test pcb");
+            {
+                let mut proc = pcb.lock();
+                proc.rseq_addr = 0x4000_0000;
+                proc.rseq_len = 32;
+                proc.rseq_sig = 0x5305_3053;
+                // Same CPU (0 == current_rseq_cpu_id() in host_harness), no preemption yet.
+                proc.rseq_last_cpu = current_rseq_cpu_id();
+                proc.rseq_preempt_seq = 1;
+                proc.rseq_handled_preempt_seq = 1;
+            }
+            table[idx] = Some(pcb);
+            idx
+        };
+
+        let run_uncontended = |rip: u64| {
+            for _ in 0..128 {
+                match try_rseq_on_irq_return_detailed(pid, rip) {
+                    IrqRseqOutcome::Contended => std::thread::yield_now(),
+                    other => return other,
+                }
+            }
+            try_rseq_on_irq_return_detailed(pid, rip)
+        };
+
+        // 1. Same CPU with matching handled_preempt_seq -> NoAction.
+        assert!(matches!(
+            run_uncontended(0x40_1004),
+            IrqRseqOutcome::NoAction
+        ));
+
+        // 2. Same-CPU context switch-out bumps rseq_preempt_seq -> MUST NOT skip!
+        //    In host_harness usercopy faults on unmapped 0x4000_0000, classifying
+        //    under IF=0 as `ResidencyRetry` (B-06) rather than immediate ABI fault.
+        {
+            let pcb = crate::process::get_process(pid).expect("pcb present");
+            pcb.lock().rseq_preempt_seq = 2;
+        }
+        assert!(matches!(
+            run_uncontended(0x40_1004),
+            IrqRseqOutcome::ResidencyRetry
+        ));
+
+        // 3. Committing seq 2 updates rseq_handled_preempt_seq and restores NoAction.
+        let mut committed = false;
+        for _ in 0..128 {
+            if try_commit_rseq_last_cpu(pid, current_rseq_cpu_id(), 2).is_ok() {
+                committed = true;
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(committed);
+        assert!(matches!(
+            run_uncontended(0x40_1004),
+            IrqRseqOutcome::NoAction
+        ));
+
+        let _ = PROCESS_TABLE.lock()[pid].take();
+        ANY_RSEQ_REGISTERED.store(saved_any, Ordering::Release);
     }
 }

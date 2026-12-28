@@ -2775,7 +2775,20 @@ pub fn force_rseq_sigsegv_disposition(tid: ProcessId) {
     }
 }
 
-fn force_rseq_sigsegv_disposition_with_arc(proc_arc: &process::ProcessArc) {
+/// Shared process-context termination helper for fatal `rseq(2)` ABI/access
+/// faults across IRQ return, syscall return, and signal delivery (B-05).
+///
+/// Resets `SIGSEGV` to `SIG_DFL`, records `group_fatal` and `term_sig = SIGSEGV`
+/// on both the task and its thread group (ensuring `WIFSIGNALED(SIGSEGV)` wait
+/// status), and immediately terminates the calling thread. Callers must hold
+/// no PCB or table locks.
+#[cold]
+pub fn terminate_rseq_fault_self(tid: ProcessId) -> ! {
+    force_rseq_sigsegv_disposition(tid);
+    process::terminate_self_and_halt(tid, 128 + Signal::SIGSEGV.as_u8() as i32);
+}
+
+pub(crate) fn force_rseq_sigsegv_disposition_with_arc(proc_arc: &process::ProcessArc) {
     let mut proc = proc_arc.lock();
     proc.sigactions.replace(
         (Signal::SIGSEGV.as_u8() - 1) as usize,

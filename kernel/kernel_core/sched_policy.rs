@@ -176,6 +176,7 @@ static SYSCTL_RT_RUNTIME_US: AtomicI64 = AtomicI64::new(DEFAULT_RT_RUNTIME_US);
 struct RtBandwidthWindow {
     period_end_ns: AtomicU64,
     consumed_ns: AtomicU64,
+    remote_consumed_ns: AtomicU64,
     throttled_until_ns: AtomicU64,
     reset_pending: AtomicBool,
 }
@@ -185,17 +186,33 @@ impl RtBandwidthWindow {
         Self {
             period_end_ns: AtomicU64::new(0),
             consumed_ns: AtomicU64::new(0),
+            remote_consumed_ns: AtomicU64::new(0),
             throttled_until_ns: AtomicU64::new(0),
             reset_pending: AtomicBool::new(false),
         }
     }
 
     fn start_period(&self, now_ns: u64) {
-        let period_ns = get_rt_period_us().saturating_mul(1_000);
+        let period_ns = get_rt_period_us().saturating_mul(1_000).max(1_000);
         self.period_end_ns
-            .store(now_ns.saturating_add(period_ns), AtomicOrdering::Relaxed);
-        self.consumed_ns.store(0, AtomicOrdering::Relaxed);
+            .store(now_ns.saturating_add(period_ns), AtomicOrdering::Release);
+        self.consumed_ns.store(0, AtomicOrdering::Release);
+        self.remote_consumed_ns.store(0, AtomicOrdering::Release);
         self.throttled_until_ns.store(0, AtomicOrdering::Release);
+    }
+
+    /// Advance an established period boundary preserving period alignment.
+    /// Returns the start timestamp (`new_end - period_ns`) of the window
+    /// containing `now_ns`.
+    fn advance_aligned_period(&self, prev_end: u64, now_ns: u64, period_ns: u64) -> u64 {
+        let elapsed_past = now_ns.saturating_sub(prev_end);
+        let periods_advanced = (elapsed_past / period_ns).saturating_add(1);
+        let new_end = prev_end.saturating_add(periods_advanced.saturating_mul(period_ns));
+        let new_start = new_end.saturating_sub(period_ns);
+        self.period_end_ns.store(new_end, AtomicOrdering::Release);
+        self.consumed_ns.store(0, AtomicOrdering::Release);
+        self.throttled_until_ns.store(0, AtomicOrdering::Release);
+        new_start
     }
 }
 
@@ -243,17 +260,90 @@ pub fn reset_rt_bandwidth_for_test() {
     SYSCTL_RT_PERIOD_US.store(DEFAULT_RT_PERIOD_US, AtomicOrdering::Release);
     SYSCTL_RT_RUNTIME_US.store(DEFAULT_RT_RUNTIME_US, AtomicOrdering::Release);
     for window in &RT_BW_WINDOWS {
+        window.period_end_ns.store(0, AtomicOrdering::Release);
+        window.consumed_ns.store(0, AtomicOrdering::Release);
+        window.remote_consumed_ns.store(0, AtomicOrdering::Release);
+        window.throttled_until_ns.store(0, AtomicOrdering::Release);
         window.reset_pending.store(true, AtomicOrdering::Release);
     }
+}
+
+/// Read-only accessor for the target CPU's active RT bandwidth replenishment
+/// deadline (`Some(until_ns)` when throttled, `None` otherwise) for tickless
+/// `NO_HZ_IDLE` deadline planning.
+#[inline]
+pub fn rt_bandwidth_throttled_until_ns(cpu: usize) -> Option<u64> {
+    if cpu >= cpu_local::MAX_CPUS || get_rt_runtime_us() < 0 {
+        return None;
+    }
+    let window = &RT_BW_WINDOWS[cpu];
+    if window.reset_pending.load(AtomicOrdering::Acquire) {
+        return None;
+    }
+    let until = window.throttled_until_ns.load(AtomicOrdering::Acquire);
+    (until != 0).then_some(until)
+}
+
+/// Read-only check for whether `cpu` has a due RT replenishment transition
+/// that must publish a wakeup once the interrupted task's crossing execution
+/// interval has been settled.
+#[inline]
+pub fn rt_bandwidth_replenish_due(cpu: usize, now_ns: u64) -> bool {
+    if cpu >= cpu_local::MAX_CPUS {
+        return false;
+    }
+    let window = &RT_BW_WINDOWS[cpu];
+    let until = window.throttled_until_ns.load(AtomicOrdering::Acquire);
+    if window.reset_pending.load(AtomicOrdering::Acquire) {
+        return until != 0;
+    }
+    until != 0 && now_ns >= until
+}
+
+/// Attribute RT execution from a remote CPU settling a task running on `cpu`
+/// (e.g. remote `sched_setscheduler` / PI unboost / cgroup migration).
+/// Lock-free and safe from any CPU; folded into `consumed_ns` on `cpu` and
+/// visible immediately to `rt_bandwidth_is_throttled`.
+#[inline]
+pub fn rt_bandwidth_account_remote(cpu: usize, delta_ns: u64) {
+    if delta_ns == 0 || cpu >= cpu_local::MAX_CPUS || get_rt_runtime_us() < 0 {
+        return;
+    }
+    let _ = RT_BW_WINDOWS[cpu].remote_consumed_ns.fetch_update(
+        AtomicOrdering::AcqRel,
+        AtomicOrdering::Acquire,
+        |cur| Some(cur.saturating_add(delta_ns)),
+    );
 }
 
 /// Read the target CPU's RT throttle without consuming its wakeup.
 #[inline]
 pub fn rt_bandwidth_is_throttled(cpu: usize, now_ns: u64) -> bool {
+    if cpu >= cpu_local::MAX_CPUS {
+        return false;
+    }
+    let runtime_us = get_rt_runtime_us();
+    if runtime_us < 0 {
+        return false;
+    }
     let window = &RT_BW_WINDOWS[cpu];
-    window.throttled_until_ns.load(AtomicOrdering::Acquire) > now_ns
-        && !window.reset_pending.load(AtomicOrdering::Acquire)
-        && get_rt_runtime_us() >= 0
+    if window.reset_pending.load(AtomicOrdering::Acquire) {
+        return false;
+    }
+    if window.throttled_until_ns.load(AtomicOrdering::Acquire) > now_ns {
+        return true;
+    }
+    let period_end = window.period_end_ns.load(AtomicOrdering::Acquire);
+    if period_end > now_ns {
+        let consumed = window
+            .consumed_ns
+            .load(AtomicOrdering::Acquire)
+            .saturating_add(window.remote_consumed_ns.load(AtomicOrdering::Acquire));
+        if consumed >= (runtime_us as u64).saturating_mul(1_000) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A throttled RT policy waits for replenishment. A PI owner retains its
@@ -274,9 +364,13 @@ pub fn dispatch_class(
 
 /// Charge the class that ran, including inherited RT service. Called only
 /// with IRQs masked on `cpu`. No cross-CPU pool or contended try-lock.
+///
+/// When an execution interval `[now_ns - delta_ns, now_ns]` crosses an
+/// established period boundary `period_end_ns`, advances the period preserving
+/// period alignment and charges only the portion inside the new window.
 #[inline]
 pub fn rt_bandwidth_account(cpu: usize, now_ns: u64, class: SchedClass, delta_ns: u64) -> bool {
-    if class != SchedClass::RealTime {
+    if class != SchedClass::RealTime || cpu >= cpu_local::MAX_CPUS {
         return false;
     }
     let runtime_us = get_rt_runtime_us();
@@ -284,21 +378,30 @@ pub fn rt_bandwidth_account(cpu: usize, now_ns: u64, class: SchedClass, delta_ns
         return false;
     }
     let window = &RT_BW_WINDOWS[cpu];
-    if window.reset_pending.swap(false, AtomicOrdering::AcqRel)
-        || now_ns >= window.period_end_ns.load(AtomicOrdering::Relaxed)
-    {
+    let period_ns = get_rt_period_us().saturating_mul(1_000).max(1_000);
+    let remote_ns = window.remote_consumed_ns.swap(0, AtomicOrdering::AcqRel);
+    let reset = window.reset_pending.swap(false, AtomicOrdering::AcqRel);
+    let prev_end = window.period_end_ns.load(AtomicOrdering::Acquire);
+    let charge_ns = if reset || prev_end == 0 {
         window.start_period(now_ns);
-    }
+        delta_ns.saturating_add(remote_ns)
+    } else if now_ns >= prev_end {
+        let new_start = window.advance_aligned_period(prev_end, now_ns, period_ns);
+        let in_new_window = now_ns.saturating_sub(new_start).min(delta_ns);
+        in_new_window.saturating_add(remote_ns)
+    } else {
+        delta_ns.saturating_add(remote_ns)
+    };
     let consumed_ns = window
         .consumed_ns
         .load(AtomicOrdering::Relaxed)
-        .saturating_add(delta_ns);
+        .saturating_add(charge_ns);
     window
         .consumed_ns
-        .store(consumed_ns, AtomicOrdering::Relaxed);
+        .store(consumed_ns, AtomicOrdering::Release);
     if consumed_ns >= (runtime_us as u64).saturating_mul(1_000) {
         window.throttled_until_ns.store(
-            window.period_end_ns.load(AtomicOrdering::Relaxed),
+            window.period_end_ns.load(AtomicOrdering::Acquire),
             AtomicOrdering::Release,
         );
         return true;
@@ -309,6 +412,9 @@ pub fn rt_bandwidth_account(cpu: usize, now_ns: u64, class: SchedClass, delta_ns
 /// The owning CPU's tick consumes the transition and rearms local selection.
 #[inline]
 pub fn rt_bandwidth_poll_replenish(cpu: usize, now_ns: u64) -> bool {
+    if cpu >= cpu_local::MAX_CPUS {
+        return false;
+    }
     let window = &RT_BW_WINDOWS[cpu];
     let until = window.throttled_until_ns.load(AtomicOrdering::Acquire);
     if window.reset_pending.load(AtomicOrdering::Acquire) {
@@ -319,7 +425,14 @@ pub fn rt_bandwidth_poll_replenish(cpu: usize, now_ns: u64) -> bool {
     if until == 0 || now_ns < until {
         return false;
     }
-    window.start_period(now_ns);
+    let period_ns = get_rt_period_us().saturating_mul(1_000).max(1_000);
+    let prev_end = window.period_end_ns.load(AtomicOrdering::Acquire);
+    window.remote_consumed_ns.store(0, AtomicOrdering::Release);
+    if prev_end != 0 && now_ns >= prev_end {
+        let _ = window.advance_aligned_period(prev_end, now_ns, period_ns);
+    } else {
+        window.start_period(now_ns);
+    }
     true
 }
 
@@ -575,8 +688,18 @@ impl DeadlineEntity {
         } else {
             self.throttled = false;
             self.replenish_ns = 0;
-            self.abs_deadline_ns = now_ns.saturating_add(deadline_ns);
-            self.remaining_runtime_ns = runtime_ns.min(i64::MAX as u64) as i64;
+            // Preserve the carried-over overrun balance & advanced deadline
+            // whenever the deadline remains in the future and satisfies the
+            // CBS bandwidth invariant (`remaining / (deadline - now) <= runtime / deadline`).
+            if new_deadline > now_ns {
+                let time_left = new_deadline - now_ns;
+                let lhs = (new_remaining as u128).saturating_mul(deadline_ns as u128);
+                let rhs = (runtime_ns as u128).saturating_mul(time_left as u128);
+                if lhs <= rhs {
+                    return true;
+                }
+            }
+            self.init_cbs(now_ns, runtime_ns, deadline_ns);
         }
         true
     }
@@ -1598,7 +1721,8 @@ pub fn retry_cgroup_exec_debt_locked(
     }
     let debt_ns = proc.cpu_quota_debt_ns;
     match crate::cgroup::charge_cgroup_exec(proc.cgroup_id, debt_ns, now_ns) {
-        status @ crate::cgroup::CpuQuotaStatus::ContentionDeferred(_) => status,
+        status @ (crate::cgroup::CpuQuotaStatus::ContentionDeferred(_)
+        | crate::cgroup::CpuQuotaStatus::UsageContentionDeferred) => status,
         status @ (crate::cgroup::CpuQuotaStatus::Throttled(_)
         | crate::cgroup::CpuQuotaStatus::Allowed
         | crate::cgroup::CpuQuotaStatus::Unlimited) => {
@@ -1606,6 +1730,34 @@ pub fn retry_cgroup_exec_debt_locked(
             status
         }
     }
+}
+
+/// Reconcile `proc.sys_ticks` and `proc.pending_sys_samples` against
+/// `whole_ticks` newly credited to `proc.cpu_time` and `sys_samples` kernel-mode
+/// tick observations from this settlement.
+///
+/// Preserves `sys_ticks <= cpu_time` and monotonic derived user time
+/// (`cpu_time - sys_ticks`) while retaining fractional kernel-mode attribution
+/// across sub-tick settlements until a subsequent settlement completes the tick.
+#[inline]
+pub fn reconcile_sys_ticks_for_credited(
+    proc: &mut crate::process::Process,
+    whole_ticks: u64,
+    sys_samples: u64,
+) {
+    let avail = (proc.pending_sys_samples as u64).saturating_add(sys_samples);
+    let sys_add = avail.min(whole_ticks);
+    if sys_add > 0 {
+        proc.sys_ticks = proc
+            .sys_ticks
+            .saturating_add(sys_add.min(u32::MAX as u64) as u32);
+    }
+    let leftover = avail.saturating_sub(sys_add);
+    proc.pending_sys_samples = if proc.eevdf.exec_rem_ns > 0 && leftover > 0 {
+        1
+    } else {
+        0
+    };
 }
 
 /// Charge exact on-CPU execution (`delta_ns`) for `proc` on `cpu_id`.
@@ -1621,10 +1773,24 @@ pub fn charge_task_exec_budgets(
     delta_ns: u64,
     tick_ns: u64,
 ) -> ExecBudgetResult {
+    charge_task_exec_budgets_with_sys(proc, cpu_id, now_ns, delta_ns, tick_ns, 0)
+}
+
+/// Variant of [`charge_task_exec_budgets`] that also reconciles `sys_samples`
+/// observed on this tick atomically with `whole_ticks` credited to `cpu_time`.
+pub fn charge_task_exec_budgets_with_sys(
+    proc: &mut crate::process::Process,
+    cpu_id: usize,
+    now_ns: u64,
+    delta_ns: u64,
+    tick_ns: u64,
+    sys_samples: u64,
+) -> ExecBudgetResult {
     let whole_ticks = proc.eevdf.credit_cpu_time_ticks(delta_ns, tick_ns);
     if whole_ticks > 0 {
         proc.cpu_time = proc.cpu_time.saturating_add(whole_ticks);
     }
+    reconcile_sys_ticks_for_credited(proc, whole_ticks, sys_samples);
 
     let charged_cgid = proc.cgroup_id;
     let debt_ns = if proc.cpu_quota_debt_cgid == charged_cgid {
@@ -1644,6 +1810,14 @@ pub fn charge_task_exec_budgets(
                 proc.cpu_quota_debt_cgid = charged_cgid;
                 quota_contention_deferred = true;
                 preempted_by_quota = enforce_quota;
+                record_deferred_cgroup_debt(cpu_id, proc.pid);
+            }
+            crate::cgroup::CpuQuotaStatus::UsageContentionDeferred => {
+                // Unlimited host (`ACTIVE_CPU_QUOTA_COUNT == 0 && ANY_CGROUP_FROZEN == 0`):
+                // preserve exact cpuacct repayment via deferred debt without
+                // imposing mandatory quota preemption on an unlimited task.
+                proc.cpu_quota_debt_ns = total_charge_ns;
+                proc.cpu_quota_debt_cgid = charged_cgid;
                 record_deferred_cgroup_debt(cpu_id, proc.pid);
             }
             crate::cgroup::CpuQuotaStatus::Throttled(_) => {
@@ -1937,7 +2111,12 @@ pub fn record_deferred_cgroup_debt(cpu_id: usize, pid: usize) {
 }
 
 /// Drain pending deferred cgroup debt slots on `cpu_id` using non-blocking
-/// `try_get_process` / `try_lock`.
+/// Drain pending deferred cgroup debt entries for `cpu_id` without blocking.
+///
+/// Safe with IRQs disabled under scheduler selection (`IF=0`): borrows
+/// `&ProcessArc` via `try_with_process_ref` (ZERO `ProcessArc::clone`/`drop`,
+/// preventing final PCB destruction and allocator locks under `IF=0`) and
+/// uses non-blocking `try_lock`.
 ///
 /// Arms a one-tick throttle retry expiry when slot repayment encounters
 /// contention; overflow retry publication is managed by the caller's bounded
@@ -1948,17 +2127,30 @@ pub fn drain_deferred_cgroup_debt_for_cpu(
     now_ns: u64,
     tick_ns: u64,
 ) -> DeferredDebtDrainOutcome {
-    drain_deferred_cgroup_debt_with_lookup(cpu_id, now_ns, tick_ns, crate::process::try_get_process)
+    drain_deferred_cgroup_debt_with_borrow(cpu_id, now_ns, tick_ns, |pid, f| {
+        crate::process::try_with_process_ref(pid, |pcb| f(pcb))
+    })
 }
 
-fn drain_deferred_cgroup_debt_with_lookup<Lookup>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DebtSlotOutcome {
+    Done,
+    HardContended,
+    UsageContended,
+    Throttled(u64),
+}
+
+fn drain_deferred_cgroup_debt_with_borrow<Borrow>(
     cpu_id: usize,
     now_ns: u64,
     tick_ns: u64,
-    mut try_lookup: Lookup,
+    mut try_borrow: Borrow,
 ) -> DeferredDebtDrainOutcome
 where
-    Lookup: FnMut(crate::process::ProcessId) -> Option<Option<crate::process::ProcessArc>>,
+    Borrow: FnMut(
+        crate::process::ProcessId,
+        &mut dyn FnMut(&crate::process::ProcessArc) -> DebtSlotOutcome,
+    ) -> Option<Option<DebtSlotOutcome>>,
 {
     if cpu_id >= cpu_local::MAX_CPUS {
         return DeferredDebtDrainOutcome {
@@ -1981,33 +2173,40 @@ where
     let (count, overflow_active, overflow_epoch) = tracker.take_batch(&mut batch);
     let mut any_deferred_or_contended = false;
     for &pid in &batch[..count] {
-        match try_lookup(pid) {
-            None => {
+        let mut handle_pcb = |pcb: &crate::process::ProcessArc| match pcb.try_lock() {
+            None => DebtSlotOutcome::HardContended,
+            Some(mut proc) => {
+                if proc.cpu_quota_debt_ns > 0 {
+                    match retry_cgroup_exec_debt_locked(&mut proc, now_ns) {
+                        crate::cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
+                            DebtSlotOutcome::HardContended
+                        }
+                        crate::cgroup::CpuQuotaStatus::UsageContentionDeferred => {
+                            DebtSlotOutcome::UsageContended
+                        }
+                        crate::cgroup::CpuQuotaStatus::Throttled(until) => {
+                            DebtSlotOutcome::Throttled(until)
+                        }
+                        crate::cgroup::CpuQuotaStatus::Allowed
+                        | crate::cgroup::CpuQuotaStatus::Unlimited => DebtSlotOutcome::Done,
+                    }
+                } else {
+                    DebtSlotOutcome::Done
+                }
+            }
+        };
+        match try_borrow(pid, &mut handle_pcb) {
+            None | Some(Some(DebtSlotOutcome::HardContended)) => {
                 tracker.record_pid(pid);
                 any_deferred_or_contended = true;
             }
-            Some(None) => {}
-            Some(Some(pcb)) => match pcb.try_lock() {
-                None => {
-                    tracker.record_pid(pid);
-                    any_deferred_or_contended = true;
-                }
-                Some(mut proc) => {
-                    if proc.cpu_quota_debt_ns > 0 {
-                        match retry_cgroup_exec_debt_locked(&mut proc, now_ns) {
-                            crate::cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
-                                tracker.record_pid(pid);
-                                any_deferred_or_contended = true;
-                            }
-                            crate::cgroup::CpuQuotaStatus::Throttled(until) => {
-                                crate::cgroup::note_throttle_expiry_on_cpu(cpu_id, until);
-                            }
-                            crate::cgroup::CpuQuotaStatus::Allowed
-                            | crate::cgroup::CpuQuotaStatus::Unlimited => {}
-                        }
-                    }
-                }
-            },
+            Some(Some(DebtSlotOutcome::UsageContended)) => {
+                tracker.record_pid(pid);
+            }
+            Some(Some(DebtSlotOutcome::Throttled(until))) => {
+                crate::cgroup::note_throttle_expiry_on_cpu(cpu_id, until);
+            }
+            Some(None) | Some(Some(DebtSlotOutcome::Done)) => {}
         }
     }
     if any_deferred_or_contended {
@@ -2019,6 +2218,157 @@ where
         overflow_active,
         overflow_epoch,
     }
+}
+
+#[cfg(test)]
+fn drain_deferred_cgroup_debt_with_lookup<Lookup>(
+    cpu_id: usize,
+    now_ns: u64,
+    tick_ns: u64,
+    mut try_lookup: Lookup,
+) -> DeferredDebtDrainOutcome
+where
+    Lookup: FnMut(crate::process::ProcessId) -> Option<Option<crate::process::ProcessArc>>,
+{
+    drain_deferred_cgroup_debt_with_borrow(cpu_id, now_ns, tick_ns, |pid, f| {
+        try_lookup(pid).map(|opt| opt.as_ref().map(|pcb| f(pcb)))
+    })
+}
+
+#[cfg(test)]
+pub fn deferred_cgroup_debt_has_pending_for_test(cpu_id: usize) -> bool {
+    cpu_id < cpu_local::MAX_CPUS && DEFERRED_CGROUP_DEBT[cpu_id].has_pending()
+}
+
+/// Settle outstanding active execution on a task currently running on a REMOTE
+/// CPU (`proc.on_cpu == true && current_pid() != Some(proc.pid)`) while holding
+/// `proc`'s PCB lock, strictly BEFORE mutating its cgroup membership, policy,
+/// nice, uclamp, or PI boost state.
+///
+/// Advances `proc.eevdf.exec_start_ns` to `now_mono_ns` while keeping
+/// `ExecClockState::Active`, and bills the elapsed delta under the task's
+/// pre-transition cgroup, class, policy, and weight:
+/// - When `defer_cgroup_for_blocking_flush` is `true` (cgroup migration), folds
+///   the delta into `proc.cpu_quota_debt_ns` so the caller synchronously flushes
+///   all source cgroup debt before `migrate_task`.
+/// - Otherwise (remote sched param / PI change), charges `proc.cgroup_id` via
+///   non-blocking `charge_cgroup_exec` and defers on contention to `owner_cpu`.
+/// - RT bandwidth is recorded lock-free via `rt_bandwidth_account_remote(owner_cpu)`
+///   and folded on `owner_cpu`; CBS, RR, and EEVDF state are updated directly
+///   under the held PCB lock.
+///
+/// Returns `Some(owner_cpu)` when an active remote interval was settled so the
+/// caller can notify `owner_cpu` after releasing `proc`'s lock.
+pub fn settle_remote_exec_locked(
+    proc: &mut crate::process::Process,
+    now_mono_ns: u64,
+    now_budget_ns: u64,
+    tick_ns: u64,
+    defer_cgroup_for_blocking_flush: bool,
+) -> Option<usize> {
+    if !proc.on_cpu.load(AtomicOrdering::Acquire) || !proc.eevdf.is_exec_active() {
+        return None;
+    }
+    let owner_cpu = (proc.last_cpu as usize).min(cpu_local::MAX_CPUS - 1);
+    let delta_ns = proc.eevdf.take_elapsed_ns(now_mono_ns);
+    if delta_ns == 0 {
+        return Some(owner_cpu);
+    }
+
+    let whole_ticks = proc.eevdf.credit_cpu_time_ticks(delta_ns, tick_ns);
+    if whole_ticks > 0 {
+        proc.cpu_time = proc.cpu_time.saturating_add(whole_ticks);
+    }
+    reconcile_sys_ticks_for_credited(proc, whole_ticks, 0);
+
+    let charged_cgid = proc.cgroup_id;
+    let existing_debt = if proc.cpu_quota_debt_cgid == charged_cgid {
+        proc.cpu_quota_debt_ns
+    } else {
+        proc.cpu_quota_debt_ns = 0;
+        0
+    };
+    let total_charge_ns = delta_ns.saturating_add(existing_debt);
+    if defer_cgroup_for_blocking_flush {
+        proc.cpu_quota_debt_cgid = charged_cgid;
+        proc.cpu_quota_debt_ns = total_charge_ns;
+    } else if total_charge_ns > 0 {
+        match crate::cgroup::charge_cgroup_exec(charged_cgid, total_charge_ns, now_budget_ns) {
+            crate::cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
+                proc.cpu_quota_debt_ns = total_charge_ns;
+                proc.cpu_quota_debt_cgid = charged_cgid;
+                record_deferred_cgroup_debt(owner_cpu, proc.pid);
+                if !proc.needs_exit_progress() {
+                    crate::cgroup::note_throttle_expiry_on_cpu(
+                        owner_cpu,
+                        now_budget_ns.saturating_add(tick_ns),
+                    );
+                }
+            }
+            crate::cgroup::CpuQuotaStatus::UsageContentionDeferred => {
+                proc.cpu_quota_debt_ns = total_charge_ns;
+                proc.cpu_quota_debt_cgid = charged_cgid;
+                record_deferred_cgroup_debt(owner_cpu, proc.pid);
+            }
+            crate::cgroup::CpuQuotaStatus::Throttled(until) => {
+                proc.cpu_quota_debt_ns = 0;
+                crate::cgroup::note_throttle_expiry_on_cpu(owner_cpu, until);
+            }
+            crate::cgroup::CpuQuotaStatus::Allowed | crate::cgroup::CpuQuotaStatus::Unlimited => {
+                proc.cpu_quota_debt_ns = 0;
+            }
+        }
+    }
+
+    let charged_class = dispatch_class(
+        proc.sched_policy,
+        proc.sched_class(),
+        owner_cpu,
+        now_budget_ns,
+    )
+    .unwrap_or(SchedClass::RealTime);
+    if charged_class == SchedClass::RealTime {
+        rt_bandwidth_account_remote(owner_cpu, delta_ns);
+    }
+
+    let terminal = matches!(
+        proc.state,
+        crate::process::ProcessState::Zombie | crate::process::ProcessState::Terminated
+    );
+    if !terminal
+        && proc.sched_policy == SCHED_DEADLINE
+        && proc.sched_runtime > 0
+        && proc.sched_deadline > 0
+        && proc.sched_period > 0
+        && (proc.dl.reserved_bw_units != 0 || proc.dl.abs_deadline_ns != 0)
+    {
+        let (dl_rt, dl_dl, dl_per) = (proc.sched_runtime, proc.sched_deadline, proc.sched_period);
+        if proc
+            .dl
+            .account_exec(delta_ns, now_budget_ns, dl_rt, dl_dl, dl_per)
+            && proc.dl.throttled
+            && proc.dl.replenish_ns > 0
+        {
+            crate::process::note_dl_replenish_ns(owner_cpu, proc.dl.replenish_ns);
+        }
+    }
+
+    if !terminal {
+        if proc.sched_policy == SCHED_RR {
+            let rr_expired = proc.eevdf.account_rr_exec(delta_ns);
+            let ticks_div = tick_ns.max(1);
+            proc.time_slice = proc.eevdf.slice_remaining_ns.div_ceil(ticks_div).max(1) as u32;
+            if rr_expired {
+                proc.eevdf.rt_enqueue_seq = 0;
+            }
+        } else if matches!(charged_class, SchedClass::Fair | SchedClass::Idle)
+            && !proc.eevdf.needs_vruntime_place
+        {
+            let _ = account_fair_slice_update(proc, delta_ns, tick_ns);
+        }
+    }
+
+    Some(owner_cpu)
 }
 
 /// Outcome of inspecting/retrying a task's deferred cgroup execution debt
@@ -2049,7 +2399,8 @@ pub fn settle_or_capture_migration_debt_locked(
         return MigrationDebtState::default();
     }
     match retry_cgroup_exec_debt_locked(proc, now_ns) {
-        crate::cgroup::CpuQuotaStatus::ContentionDeferred(_) => MigrationDebtState {
+        crate::cgroup::CpuQuotaStatus::ContentionDeferred(_)
+        | crate::cgroup::CpuQuotaStatus::UsageContentionDeferred => MigrationDebtState {
             has_deferred_debt: proc.cpu_quota_debt_ns > 0,
             throttle_until: None,
         },
@@ -2800,7 +3151,7 @@ mod tests {
     }
 
     fn retry_hosted_sched_contention<T>(mut op: impl FnMut() -> Option<T>) -> T {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             if let Some(val) = op() {
                 return val;
@@ -2809,6 +3160,7 @@ mod tests {
                 std::time::Instant::now() < deadline,
                 "persistent hosted cgroup lock contention"
             );
+            crate::cgroup::wait_for_registry_quiesce_for_test();
             std::thread::yield_now();
         }
     }
@@ -2822,8 +3174,12 @@ mod tests {
                 return Some(crate::cgroup::CpuQuotaStatus::Allowed);
             }
             let status = retry_cgroup_exec_debt_locked(proc, now_ns);
-            (!matches!(status, crate::cgroup::CpuQuotaStatus::ContentionDeferred(_)))
-                .then_some(status)
+            (!matches!(
+                status,
+                crate::cgroup::CpuQuotaStatus::ContentionDeferred(_)
+                    | crate::cgroup::CpuQuotaStatus::UsageContentionDeferred
+            ))
+            .then_some(status)
         })
     }
 
@@ -3239,6 +3595,8 @@ mod tests {
         }
 
         let _ = cgroup::delete_cgroup(cg.id());
+        reset_deferred_cgroup_debt_for_test();
+        assert!(!deferred_cgroup_debt_has_pending_for_test(4));
         reset_rt_bandwidth_for_test();
         cgroup::reset_throttle_trackers_for_test();
     }
@@ -3340,6 +3698,8 @@ mod tests {
         }
 
         let _ = cgroup::delete_cgroup(cg.id());
+        reset_deferred_cgroup_debt_for_test();
+        assert!(!deferred_cgroup_debt_has_pending_for_test(5));
         reset_rt_bandwidth_for_test();
         cgroup::reset_throttle_trackers_for_test();
     }
@@ -3672,6 +4032,13 @@ mod tests {
         );
 
         set_current_cpu_exec_parked(TEST_CPU, false);
+        crate::process::reset_dl_replenish_tracker_for_test(TEST_CPU);
+        assert!(
+            crate::process::earliest_dl_replenish_ns(TEST_CPU).is_none(),
+            "park regression must not leak DL replenishment deadlines"
+        );
+        reset_deferred_cgroup_debt_for_test();
+        assert!(!deferred_cgroup_debt_has_pending_for_test(TEST_CPU));
         crate::scheduler_hook::clear_mandatory_desched_retry();
         reset_rt_bandwidth_for_test();
         cgroup::reset_throttle_trackers_for_test();
@@ -4068,7 +4435,7 @@ mod tests {
         //    shared `cpu.max` + hierarchical `cpuacct` ONCE without executing `pid9`,
         //    and immediately throttles the shared ancestor for DST_CPU's DL peer.
         let mut drained = false;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !drained {
             let outcome =
                 drain_deferred_cgroup_debt_with_lookup(DST_CPU, 10_000_000, TICK_NS, |pid| {
@@ -4085,6 +4452,7 @@ mod tests {
                     std::time::Instant::now() < deadline,
                     "DST_CPU drain stalled"
                 );
+                cgroup::wait_for_registry_quiesce_for_test();
                 std::thread::yield_now();
             }
         }
@@ -4131,7 +4499,7 @@ mod tests {
             TICK_NS,
         );
         let mut rolled_back_drained = false;
-        let rb_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let rb_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !rolled_back_drained {
             let out = drain_deferred_cgroup_debt_with_lookup(SRC_CPU, 15_000_000, TICK_NS, |pid| {
                 if pid == pid9 {
@@ -4147,6 +4515,7 @@ mod tests {
                     std::time::Instant::now() < rb_deadline,
                     "SRC_CPU rollback drain stalled"
                 );
+                cgroup::wait_for_registry_quiesce_for_test();
                 std::thread::yield_now();
             }
         }
@@ -4415,7 +4784,7 @@ mod tests {
                 "transferred debt MUST already be visible on DST_CPU immediately upon queue unlock"
             );
             let mut drained = false;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while !drained {
                 let out =
                     drain_deferred_cgroup_debt_with_lookup(DST_CPU, 10_000_000, TICK_NS, |pid| {
@@ -4425,6 +4794,7 @@ mod tests {
                     drained = true;
                 } else {
                     assert!(std::time::Instant::now() < deadline);
+                    cgroup::wait_for_registry_quiesce_for_test();
                     std::thread::yield_now();
                 }
             }
@@ -4488,7 +4858,7 @@ mod tests {
             let sq = src_queue.lock();
             assert!(DEFERRED_CGROUP_DEBT[SRC_CPU].has_pending());
             let mut drained = false;
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while !drained {
                 let out =
                     drain_deferred_cgroup_debt_with_lookup(SRC_CPU, 15_000_000, TICK_NS, |pid| {
@@ -4498,6 +4868,7 @@ mod tests {
                     drained = true;
                 } else {
                     assert!(std::time::Instant::now() < deadline);
+                    cgroup::wait_for_registry_quiesce_for_test();
                     std::thread::yield_now();
                 }
             }
@@ -4510,9 +4881,411 @@ mod tests {
             if ov {
                 let _ = finish_deferred_cgroup_debt_overflow(cpu, ep);
             }
+            assert!(!deferred_cgroup_debt_has_pending_for_test(cpu));
         }
         let _ = cgroup::delete_cgroup(child.id());
         let _ = cgroup::delete_cgroup(parent.id());
         cgroup::reset_throttle_trackers_for_test();
+    }
+
+    #[test]
+    fn deferred_debt_drain_uses_borrowed_ref_without_cloning_pcb() {
+        use crate::cgroup::{self, CgroupControllers};
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        const CPU: usize = 3;
+        const TICK_NS: u64 = 1_000_000;
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
+        reset_deferred_cgroup_debt_for_test();
+        cgroup::reset_throttle_trackers_for_test();
+
+        let cg = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("create borrow cg");
+        let pcb = Process::try_new_pcb(
+            910_101,
+            0,
+            ProcessNameSnapshot::from_parts("borrow_debt", ""),
+            120,
+        )
+        .expect("borrow pcb");
+        {
+            let mut proc = pcb.lock();
+            proc.cgroup_id = cg.id();
+            proc.cpu_quota_debt_cgid = cg.id();
+            proc.cpu_quota_debt_ns = 750_000;
+        }
+        record_deferred_cgroup_debt(CPU, 910_101);
+        record_deferred_cgroup_debt(CPU, 910_102); // Already reaped PID
+
+        let mut strong_counts_observed = 0usize;
+        let mut drained = false;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !drained {
+            let out = drain_deferred_cgroup_debt_with_borrow(CPU, 10_000_000, TICK_NS, |pid, f| {
+                if pid == 910_101 {
+                    assert_eq!(
+                        alloc::sync::Arc::strong_count(&pcb),
+                        1,
+                        "borrowed debt recovery must never clone an owning ProcessArc under IF=0"
+                    );
+                    strong_counts_observed += 1;
+                    Some(Some(f(&pcb)))
+                } else {
+                    Some(None)
+                }
+            });
+            if !out.any_deferred_or_contended && pcb.lock().cpu_quota_debt_ns == 0 {
+                drained = true;
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            cgroup::wait_for_registry_quiesce_for_test();
+            std::thread::yield_now();
+        }
+        assert!(drained);
+        assert!(strong_counts_observed >= 1);
+        assert_eq!(cg.get_stats().cpu_time_ns, 750_000);
+        assert!(!deferred_cgroup_debt_has_pending_for_test(CPU));
+
+        let _ = cgroup::delete_cgroup(cg.id());
+        reset_deferred_cgroup_debt_for_test();
+        cgroup::reset_throttle_trackers_for_test();
+    }
+
+    #[test]
+    fn cbs_overrun_carry_over_preserved_when_replenish_at_or_before_now() {
+        // Case 1 (Angle A): 2 ms runtime / 10 ms deadline & period, delayed
+        // settlement of 3 ms at t=11 ms => carries 1 ms runtime, abs_deadline 20 ms.
+        let mut dl1 = DeadlineEntity::default();
+        dl1.init_cbs(0, 2_000_000, 10_000_000);
+        assert!(dl1.account_exec(3_000_000, 11_000_000, 2_000_000, 10_000_000, 10_000_000));
+        assert!(!dl1.throttled);
+        assert_eq!(dl1.replenish_ns, 0);
+        assert_eq!(dl1.remaining_runtime_ns, 1_000_000);
+        assert_eq!(dl1.abs_deadline_ns, 20_000_000);
+
+        // Case 2 (Angle B): 9 ms runtime / 10 ms deadline & period, settlement
+        // of 9.5 ms right at t=10 ms => carries 8.5 ms runtime, abs_deadline 20 ms.
+        let mut dl2 = DeadlineEntity::default();
+        dl2.init_cbs(0, 9_000_000, 10_000_000);
+        assert!(dl2.account_exec(9_500_000, 10_000_000, 9_000_000, 10_000_000, 10_000_000));
+        assert!(!dl2.throttled);
+        assert_eq!(dl2.replenish_ns, 0);
+        assert_eq!(dl2.remaining_runtime_ns, 8_500_000);
+        assert_eq!(dl2.abs_deadline_ns, 20_000_000);
+
+        // Case 3: settlement 1 ns BEFORE replenish (t=9_999_999) stays throttled until 10 ms.
+        let mut dl3 = DeadlineEntity::default();
+        dl3.init_cbs(0, 9_000_000, 10_000_000);
+        assert!(dl3.account_exec(9_500_000, 9_999_999, 9_000_000, 10_000_000, 10_000_000));
+        assert!(dl3.throttled);
+        assert_eq!(dl3.replenish_ns, 10_000_000);
+        assert_eq!(dl3.remaining_runtime_ns, 8_500_000);
+        assert_eq!(dl3.abs_deadline_ns, 20_000_000);
+
+        // Case 4: settlement far past new_deadline (t=25 ms) re-initializes fresh CBS window.
+        let mut dl4 = DeadlineEntity::default();
+        dl4.init_cbs(0, 2_000_000, 10_000_000);
+        assert!(dl4.account_exec(3_000_000, 25_000_000, 2_000_000, 10_000_000, 10_000_000));
+        assert!(!dl4.throttled);
+        assert_eq!(dl4.remaining_runtime_ns, 2_000_000);
+        assert_eq!(dl4.abs_deadline_ns, 35_000_000);
+    }
+
+    #[test]
+    fn rt_bandwidth_crossing_period_split_and_idle_wake_deadline() {
+        const CPU: usize = 2;
+        let _rt_guard = RT_BW_TEST_LOCK.lock();
+        reset_rt_bandwidth_for_test();
+        set_rt_runtime_us(50_000).expect("50 ms runtime");
+        set_rt_period_us(100_000).expect("100 ms period");
+
+        // Establish period [0, 100 ms) at t=0.
+        assert!(!rt_bandwidth_account(
+            CPU,
+            0,
+            SchedClass::RealTime,
+            1_000_000
+        ));
+        assert_eq!(
+            RT_BW_WINDOWS[CPU]
+                .period_end_ns
+                .load(AtomicOrdering::Acquire),
+            100_000_000
+        );
+        // Before boundary: full delta charged to [0, 100 ms).
+        assert!(!rt_bandwidth_account(
+            CPU,
+            99_500_000,
+            SchedClass::RealTime,
+            1_000_000
+        ));
+        assert_eq!(
+            RT_BW_WINDOWS[CPU].consumed_ns.load(AtomicOrdering::Acquire),
+            2_000_000
+        );
+        // Crossing [99.5 ms, 100.5 ms]: only 500 us lands in the aligned new period [100 ms, 200 ms).
+        assert!(!rt_bandwidth_account(
+            CPU,
+            100_500_000,
+            SchedClass::RealTime,
+            1_000_000
+        ));
+        assert_eq!(
+            RT_BW_WINDOWS[CPU]
+                .period_end_ns
+                .load(AtomicOrdering::Acquire),
+            200_000_000
+        );
+        assert_eq!(
+            RT_BW_WINDOWS[CPU].consumed_ns.load(AtomicOrdering::Acquire),
+            500_000
+        );
+        // Exact boundary [199 ms, 200 ms]: 0 ns in new period [200 ms, 300 ms).
+        assert!(!rt_bandwidth_account(
+            CPU,
+            200_000_000,
+            SchedClass::RealTime,
+            1_000_000
+        ));
+        assert_eq!(
+            RT_BW_WINDOWS[CPU]
+                .period_end_ns
+                .load(AtomicOrdering::Acquire),
+            300_000_000
+        );
+        assert_eq!(
+            RT_BW_WINDOWS[CPU].consumed_ns.load(AtomicOrdering::Acquire),
+            0
+        );
+
+        // Exhaust runtime -> throttled until 300 ms -> visible to idle wake planner!
+        assert!(rt_bandwidth_account(
+            CPU,
+            250_000_000,
+            SchedClass::RealTime,
+            50_000_000
+        ));
+        assert_eq!(rt_bandwidth_throttled_until_ns(CPU), Some(300_000_000));
+        let now_tick_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+        RT_BW_WINDOWS[CPU].throttled_until_ns.store(
+            now_tick_ns.saturating_add(5_000_000),
+            AtomicOrdering::Release,
+        );
+        let wake_delta = crate::time::next_idle_wake_delta_ns(CPU);
+        assert!(
+            wake_delta <= 5_000_000,
+            "tickless idle wake delta ({wake_delta}) must not overshoot 5 ms RT replenishment"
+        );
+
+        reset_rt_bandwidth_for_test();
+    }
+
+    #[test]
+    fn fractional_sys_ticks_preserved_across_settlements_and_blocked_fallback() {
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        const TICK_NS: u64 = 1_000_000;
+        let _throttle_guard = crate::cgroup::THROTTLE_TEST_LOCK.lock();
+        let _rt_guard = RT_BW_TEST_LOCK.lock();
+        reset_deferred_cgroup_debt_for_test();
+        reset_rt_bandwidth_for_test();
+
+        let pcb = Process::try_new_pcb(
+            910_111,
+            0,
+            ProcessNameSnapshot::from_parts("sys_frac", ""),
+            120,
+        )
+        .expect("sys frac pcb");
+        let mut proc = pcb.lock();
+
+        // Kernel-mode tick observes 600 us (0 whole ticks) -> carries pending sys sample.
+        let _ = charge_task_exec_budgets_with_sys(&mut proc, 1, 10_000_000, 600_000, TICK_NS, 1);
+        assert_eq!(proc.cpu_time, 0);
+        assert_eq!(proc.sys_ticks, 0);
+        assert_eq!(proc.pending_sys_samples, 1);
+
+        // Subsequent non-tick switch-out adds 400 us -> completes 1 whole tick and credits sys_ticks = 1!
+        let _ = charge_task_exec_budgets(&mut proc, 1, 10_000_000, 400_000, TICK_NS);
+        assert_eq!(proc.cpu_time, 1);
+        assert_eq!(proc.sys_ticks, 1);
+        assert_eq!(proc.pending_sys_samples, 0);
+        assert_eq!(proc.cpu_time - proc.sys_ticks as u64, 0);
+
+        // Three tiny 200 us kernel ticks cap pending_sys_samples at 1 so future
+        // user execution is never over-attributed as system time.
+        for _ in 0..3 {
+            let _ =
+                charge_task_exec_budgets_with_sys(&mut proc, 1, 11_000_000, 200_000, TICK_NS, 1);
+        }
+        assert_eq!(proc.pending_sys_samples, 1);
+        // 3.4 ms of subsequent user execution credits 4 whole ticks (0.6 + 3.4 = 4.0 ms):
+        // 1 sys tick + 3 user ticks.
+        let _ = charge_task_exec_budgets_with_sys(&mut proc, 1, 15_000_000, 3_400_000, TICK_NS, 0);
+        assert_eq!(proc.cpu_time, 5);
+        assert_eq!(proc.sys_ticks, 2);
+        assert_eq!(proc.cpu_time - proc.sys_ticks as u64, 3);
+
+        // ActiveUnclocked blocked task fallback includes system ticks, while Parked excludes them.
+        proc.eevdf.exec_clock_state = ExecClockState::ActiveUnclocked;
+        assert_eq!(proc.eevdf.take_elapsed_or_fallback(0, TICK_NS), TICK_NS);
+        proc.eevdf.park_exec();
+        assert_eq!(proc.eevdf.take_elapsed_or_fallback(0, TICK_NS), 0);
+
+        reset_deferred_cgroup_debt_for_test();
+        reset_rt_bandwidth_for_test();
+    }
+
+    #[test]
+    fn remote_exec_settlement_attributes_old_weight_class_and_cgroup() {
+        use crate::cgroup::{self, CgroupControllers};
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        const REMOTE_CPU: usize = 5;
+        const TICK_NS: u64 = 1_000_000;
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
+        let _rt_guard = RT_BW_TEST_LOCK.lock();
+        reset_deferred_cgroup_debt_for_test();
+        reset_rt_bandwidth_for_test();
+        cgroup::reset_throttle_trackers_for_test();
+
+        let src_cg = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("remote src cg");
+        let dst_cg = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("remote dst cg");
+
+        // 1. Remote Fair nice change settles 600 us under OLD weight (1024) before reweighting.
+        let pcb = Process::try_new_pcb(
+            910_121,
+            0,
+            ProcessNameSnapshot::from_parts("rem_fair", ""),
+            120,
+        )
+        .expect("remote fair pcb");
+        {
+            let mut proc = pcb.lock();
+            proc.cgroup_id = src_cg.id();
+            proc.last_cpu = REMOTE_CPU as u8;
+            proc.on_cpu.store(true, AtomicOrdering::Release);
+            proc.eevdf.short_burst = false;
+            proc.eevdf.place(10_000_000, false);
+            proc.eevdf.arm_exec(10_000_000);
+            let vr_before = proc.eevdf.vruntime;
+
+            assert_eq!(
+                settle_remote_exec_locked(&mut proc, 10_600_000, 10_000_000, TICK_NS, true),
+                Some(REMOTE_CPU)
+            );
+            // 600 us at nice 0 (weight 1024) => exact +600_000 vruntime!
+            assert_eq!(proc.eevdf.vruntime, vr_before + 600_000);
+            // Pre-migration delta folded into source cgroup debt for synchronous flush before migrate_task.
+            assert_eq!(proc.cpu_quota_debt_cgid, src_cg.id());
+            assert_eq!(proc.cpu_quota_debt_ns, 600_000);
+            let debt = core::mem::take(&mut proc.cpu_quota_debt_ns);
+            cgroup::flush_cpu_quota_debt(proc.cpu_quota_debt_cgid, debt, 10_000_000);
+            proc.cgroup_id = dst_cg.id();
+            assert_eq!(src_cg.get_stats().cpu_time_ns, 600_000);
+            assert_eq!(dst_cg.get_stats().cpu_time_ns, 0);
+
+            // 2. Remote RT task settles into owner CPU's remote RT bandwidth accumulator.
+            proc.sched_policy = SCHED_RR;
+            proc.init_rr_quantum();
+            assert_eq!(
+                settle_remote_exec_locked(&mut proc, 11_000_000, 11_000_000, TICK_NS, false),
+                Some(REMOTE_CPU)
+            );
+            assert_eq!(proc.eevdf.slice_remaining_ns, RR_QUANTUM_NS - 400_000);
+            assert_eq!(
+                RT_BW_WINDOWS[REMOTE_CPU]
+                    .remote_consumed_ns
+                    .load(AtomicOrdering::Acquire),
+                400_000
+            );
+            // Owner CPU folds remote RT consumption into its window on next RT charge.
+            assert!(!rt_bandwidth_account(
+                REMOTE_CPU,
+                11_000_000,
+                SchedClass::RealTime,
+                100_000
+            ));
+            assert_eq!(
+                RT_BW_WINDOWS[REMOTE_CPU]
+                    .consumed_ns
+                    .load(AtomicOrdering::Acquire),
+                500_000
+            );
+            assert_eq!(
+                RT_BW_WINDOWS[REMOTE_CPU]
+                    .remote_consumed_ns
+                    .load(AtomicOrdering::Acquire),
+                0
+            );
+        }
+
+        let _ = cgroup::delete_cgroup(src_cg.id());
+        let _ = cgroup::delete_cgroup(dst_cg.id());
+        reset_deferred_cgroup_debt_for_test();
+        reset_rt_bandwidth_for_test();
+        cgroup::reset_throttle_trackers_for_test();
+    }
+
+    #[test]
+    fn refresh_eevdf_weight_recomputes_vdeadline_on_cgroup_reweight_and_uclamp() {
+        use crate::cgroup::{self, CgroupControllers, CgroupLimits};
+        use crate::process::{Process, ProcessNameSnapshot};
+
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
+        let cg = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("reweight vd cg");
+        let pcb = Process::try_new_pcb(
+            910_131,
+            0,
+            ProcessNameSnapshot::from_parts("reweight_vd", ""),
+            120,
+        )
+        .expect("reweight vd pcb");
+        {
+            let mut proc = pcb.lock();
+            proc.cgroup_id = cg.id();
+            proc.eevdf.short_burst = false;
+            proc.refresh_eevdf_weight();
+            proc.eevdf.place(50_000_000, false);
+            assert!(!proc.eevdf.account_fair_exec(2_000_000));
+            assert_eq!(proc.eevdf.slice_remaining_ns, 2_000_000);
+            let vr = proc.eevdf.vruntime;
+            assert_eq!(proc.eevdf.vdeadline, vr + 2_000_000);
+
+            // Double cgroup weight (100 -> 200) -> weight doubles, virtual deadline increment halves!
+            cg.set_limit(CgroupLimits {
+                cpu_weight: Some(200),
+                ..Default::default()
+            })
+            .expect("set weight 200");
+            for _ in 0..128 {
+                cgroup::wait_for_registry_quiesce_for_test();
+                proc.refresh_eevdf_weight();
+                if proc.eevdf.weight == effective_fair_weight(0, 0, 200) {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            let expected_w = effective_fair_weight(0, 0, 200);
+            assert_eq!(proc.eevdf.weight, expected_w);
+            let expected_vd = vr.wrapping_add(calc_delta_fair(2_000_000, expected_w) as i64);
+            assert_eq!(
+                proc.eevdf.vdeadline, expected_vd,
+                "refresh_eevdf_weight must recompute vdeadline when weight changes"
+            );
+
+            // Raising uclamp_min to 1024 shortens slice_ns from 4 ms to 2 ms;
+            // if residual was 3 ms, refresh_eevdf_weight clamps residual to 2 ms and updates vdeadline.
+            proc.eevdf.slice_remaining_ns = 3_000_000;
+            proc.sched_util_min = 1024;
+            proc.refresh_eevdf_weight();
+            assert_eq!(proc.eevdf.slice_ns, 2_000_000);
+            assert_eq!(proc.eevdf.slice_remaining_ns, 2_000_000);
+            assert_eq!(
+                proc.eevdf.vdeadline,
+                vr.wrapping_add(calc_delta_fair(2_000_000, expected_w) as i64)
+            );
+        }
+        let _ = cgroup::delete_cgroup(cg.id());
     }
 }

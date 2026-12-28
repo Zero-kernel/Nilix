@@ -267,7 +267,8 @@ pub(crate) use memory::{
 };
 pub use modern::{
     any_rseq_registered_fast, refresh_current_rseq_after_syscall_resched, try_commit_rseq_last_cpu,
-    try_rseq_on_irq_return, try_rseq_on_irq_return_detailed, IrqRseqFault, IrqRseqOutcome,
+    try_rseq_fixup_process_ctx, try_rseq_on_irq_return, try_rseq_on_irq_return_detailed,
+    IrqRseqFault, IrqRseqOutcome,
 };
 pub use poll::run_poll_socket_arm_self_test;
 pub(crate) use ptrace::read_tracee_regs;

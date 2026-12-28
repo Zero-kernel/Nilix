@@ -989,6 +989,19 @@ pub fn set_need_resched() {
     current_cpu().set_need_resched();
 }
 
+/// Query whether `need_resched` is currently armed on this CPU.
+#[inline]
+pub fn is_need_resched_pending() -> bool {
+    current_cpu().need_resched.load(Ordering::Acquire)
+}
+
+/// Restore `need_resched` on this CPU (used by hosted test fixtures to avoid
+/// leaking scheduling flags across tests).
+#[inline]
+pub fn restore_need_resched(pending: bool) {
+    current_cpu().need_resched.store(pending, Ordering::Release);
+}
+
 /// Assert the persistent mandatory-descheduling obligation on the current CPU
 /// along with `need_resched`.
 #[inline]

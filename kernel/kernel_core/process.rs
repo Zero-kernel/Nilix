@@ -11212,6 +11212,10 @@ pub struct Process {
     /// implicit `__WALL` wait eligibility through final reap after teardown clears
     /// `tracer_pid`.
     pub ptrace_exited_to_parent: bool,
+    /// Uncredited fractional kernel-mode tick sample (0 or 1), reconciled with
+    /// `sys_ticks` when a subsequent settlement completes a whole CPU tick.
+    /// Packs into existing 1-byte padding before `wait_ticks` (0 bytes growth).
+    pub pending_sys_samples: u8,
 
     /// 等待时间计数器（调度器tick数）
     ///
@@ -11320,8 +11324,15 @@ pub struct Process {
     /// Cleared on `fork()`/`clone()` child creation and `execve()`.
     pub rseq_addr: u64,
     pub rseq_len: u16,
+    /// Monotonic sequence bumped on every real context switch-out while
+    /// `rseq_addr != 0` so same-CPU preemption reconciles active critical
+    /// sections (Linux `kernel/rseq.c` parity). Packs into existing padding.
+    pub rseq_preempt_seq: u16,
     pub rseq_sig: u32,
     pub rseq_last_cpu: u32,
+    /// Last `rseq_preempt_seq` already reconciled to userspace. Packs into
+    /// existing padding alongside `last_cpu`.
+    pub rseq_handled_preempt_seq: u16,
 
     /// Last CPU ID this task was scheduled onto (for `/proc/[pid]/stat` field 39).
     /// Stored as `u8` (`MAX_CPUS <= 64`) so it packs into existing PCB padding
@@ -12337,6 +12348,7 @@ impl Process {
                 exit_signal: _,
                 autoreap: _,
                 ptrace_exited_to_parent: _,
+                pending_sys_samples: _,
                 wait_ticks: _,
                 wait_age_tick: _,
                 allowed_cpus: _,
@@ -12374,8 +12386,10 @@ impl Process {
                 robust_list_len: _,
                 rseq_addr: _,
                 rseq_len: _,
+                rseq_preempt_seq: _,
                 rseq_sig: _,
                 rseq_last_cpu: _,
+                rseq_handled_preempt_seq: _,
                 last_cpu: _,
                 pid_ns_chain: _,
                 exit_pid_identity: _,
@@ -12555,6 +12569,7 @@ impl Process {
         addr_of_mut!((*dst).exit_signal).write(crate::signal::Signal::SIGCHLD.as_u8());
         addr_of_mut!((*dst).autoreap).write(false);
         addr_of_mut!((*dst).ptrace_exited_to_parent).write(false);
+        addr_of_mut!((*dst).pending_sys_samples).write(0);
         // No deferred quota debt at birth.
         addr_of_mut!((*dst).cpu_quota_debt_ns).write(0);
         addr_of_mut!((*dst).cpu_quota_debt_cgid).write(0);
@@ -12601,8 +12616,10 @@ impl Process {
         addr_of_mut!((*dst).robust_list_len).write(0);
         addr_of_mut!((*dst).rseq_addr).write(0);
         addr_of_mut!((*dst).rseq_len).write(0);
+        addr_of_mut!((*dst).rseq_preempt_seq).write(0);
         addr_of_mut!((*dst).rseq_sig).write(0);
         addr_of_mut!((*dst).rseq_last_cpu).write(u32::MAX);
+        addr_of_mut!((*dst).rseq_handled_preempt_seq).write(0);
         addr_of_mut!((*dst).last_cpu).write(0);
         // PID namespace - default to root namespace
         addr_of_mut!((*dst).pid_ns_chain).write(AdmittedVec::new(HeapClass::CoreProcess));
@@ -13350,6 +13367,8 @@ impl Process {
     /// transiently contended rather than substituting neutral weight 100.
     #[inline]
     pub fn refresh_eevdf_weight(&mut self) {
+        let old_weight = self.eevdf.weight;
+        let old_slice = self.eevdf.slice_ns;
         if let Some(cg_scale) = crate::cgroup::try_effective_cpu_weight_scale(self.cgroup_id) {
             let weight = crate::sched_policy::effective_fair_weight(
                 self.sched_policy,
@@ -13364,6 +13383,13 @@ impl Process {
             self.sched_util_max,
         );
         self.eevdf.slice_ns = self.eevdf.adaptive_slice_ns(base_slice);
+        if (self.eevdf.weight != old_weight || self.eevdf.slice_ns != old_slice)
+            && self.sched_class() == crate::sched_policy::SchedClass::Fair
+            && !self.eevdf.needs_vruntime_place
+        {
+            self.eevdf.slice_remaining_ns = self.eevdf.slice_remaining_ns.min(self.eevdf.slice_ns);
+            self.eevdf.recompute_vdeadline_for_remaining();
+        }
     }
 
     /// Classify this task into strict RealTime, Fair (EEVDF), or Idle class.
@@ -13528,10 +13554,7 @@ impl Process {
                         && (old_class == crate::sched_policy::SchedClass::RealTime
                             || priority.donates_rt());
                     if may_change_class {
-                        settle_self_exec_locked(
-                            self,
-                            crate::sched_policy::ExecDisarmMode::KeepArmed,
-                        );
+                        let _ = settle_exec_for_sched_param_locked(self);
                     }
                     if let Some(slot) = self.pi_boosts.get_mut(&key) {
                         *slot = priority;
@@ -13552,7 +13575,7 @@ impl Process {
                     && priority.donates_rt()
                     && old_class != crate::sched_policy::SchedClass::RealTime
                 {
-                    settle_self_exec_locked(self, crate::sched_policy::ExecDisarmMode::KeepArmed);
+                    let _ = settle_exec_for_sched_param_locked(self);
                 }
                 self.pi_boosts.try_insert(key, priority).map_err(|_| ())?;
                 if consumes_reservation {
@@ -13566,10 +13589,7 @@ impl Process {
                     // Settle local PI-boosted RT execution BEFORE removing the
                     // donation so boosted work reaches the local RT bandwidth window.
                     if non_native_rt && old_class == crate::sched_policy::SchedClass::RealTime {
-                        settle_self_exec_locked(
-                            self,
-                            crate::sched_policy::ExecDisarmMode::KeepArmed,
-                        );
+                        let _ = settle_exec_for_sched_param_locked(self);
                     }
                     let _ = self.pi_boosts.remove(&key);
                     Ok(self.recompute_effective_priority() || self.sched_class() != old_class)
@@ -15076,6 +15096,15 @@ pub fn earliest_dl_replenish_ns(cpu: usize) -> Option<u64> {
     DL_REPLENISH_TRACKERS[cpu].earliest()
 }
 
+#[cfg(test)]
+pub fn reset_dl_replenish_tracker_for_test(cpu: usize) {
+    if cpu < cpu_local::MAX_CPUS {
+        let _ = DL_REPLENISH_TRACKERS[cpu].poll(u64::MAX);
+        let epoch = DL_REPLENISH_TRACKERS[cpu].begin_full_scan();
+        DL_REPLENISH_TRACKERS[cpu].finish_full_scan(epoch);
+    }
+}
+
 /// Query the earliest pending sleep wake tick on `cpu` for tickless `NO_HZ_IDLE`
 /// deadline planning (`Some(0)` indicates overflow fallback -> cap to 1 ms).
 #[inline]
@@ -16254,6 +16283,7 @@ fn try_pop_recycled_pcb_for_fork(
                 exit_signal: _,
                 autoreap: _,
                 ptrace_exited_to_parent: _,
+                pending_sys_samples: _,
                 wait_ticks: _,
                 wait_age_tick: _,
                 allowed_cpus: _,
@@ -16291,8 +16321,10 @@ fn try_pop_recycled_pcb_for_fork(
                 robust_list_len: _,
                 rseq_addr: _,
                 rseq_len: _,
+                rseq_preempt_seq: _,
                 rseq_sig: _,
                 rseq_last_cpu: _,
+                rseq_handled_preempt_seq: _,
                 last_cpu: _,
                 pid_ns_chain: _,
                 exit_pid_identity: _,
@@ -16450,6 +16482,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.exit_signal = crate::signal::Signal::SIGCHLD.as_u8();
         proc.autoreap = false;
         proc.ptrace_exited_to_parent = false;
+        proc.pending_sys_samples = 0;
         proc.cpu_quota_debt_ns = 0;
         proc.cpu_quota_debt_cgid = 0;
         proc.wait_ticks = 0;
@@ -16488,8 +16521,10 @@ fn try_pop_recycled_pcb_for_fork(
         proc.robust_list_len = 0;
         proc.rseq_addr = 0;
         proc.rseq_len = 0;
+        proc.rseq_preempt_seq = 0;
         proc.rseq_sig = 0;
         proc.rseq_last_cpu = u32::MAX;
+        proc.rseq_handled_preempt_seq = 0;
         proc.last_cpu = 0;
         // pid_ns_chain, exit_pid_identity, namespaces already reset on park
         proc.cgroup_id = 0;
@@ -23427,6 +23462,61 @@ pub fn settle_self_exec_locked(
             crate::sched_policy::apply_exec_settlement_actions(actions, cpu_id);
         }
     });
+}
+
+/// Settle active execution on `proc` (whether executing locally on this CPU OR
+/// remotely on another CPU) BEFORE mutating scheduling policy, nice, uclamp,
+/// or PI boost state.
+///
+/// Returns `Some(remote_cpu)` when a remotely executing interval was settled.
+pub fn settle_exec_for_sched_param_locked(proc: &mut Process) -> Option<usize> {
+    if !proc.on_cpu.load(Ordering::Acquire) {
+        return None;
+    }
+    if current_pid() == Some(proc.pid) {
+        settle_self_exec_locked(proc, crate::sched_policy::ExecDisarmMode::KeepArmed);
+        None
+    } else {
+        let now_mono_ns = crate::time::monotonic_ns();
+        let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+        crate::sched_policy::settle_remote_exec_locked(
+            proc,
+            now_mono_ns,
+            now_budget_ns,
+            1_000_000,
+            false,
+        )
+    }
+}
+
+/// Settle active execution on `proc` (whether executing locally OR remotely)
+/// BEFORE cgroup migration flushes source `cpu_quota_debt_ns` and calls
+/// `migrate_task`.
+///
+/// For remotely executing tasks, folds the settled pre-migration delta directly
+/// into `proc.cpu_quota_debt_ns` (tagged with the source `cgroup_id`) so the
+/// caller synchronously lands 100% of source execution on the source cgroup
+/// before releasing membership freeze.
+///
+/// Returns `Some(remote_cpu)` when a remotely executing task was settled.
+pub fn settle_exec_for_cgroup_migrate_locked(proc: &mut Process) -> Option<usize> {
+    if !proc.on_cpu.load(Ordering::Acquire) {
+        return None;
+    }
+    if current_pid() == Some(proc.pid) {
+        settle_self_exec_locked(proc, crate::sched_policy::ExecDisarmMode::KeepArmed);
+        None
+    } else {
+        let now_mono_ns = crate::time::monotonic_ns();
+        let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+        crate::sched_policy::settle_remote_exec_locked(
+            proc,
+            now_mono_ns,
+            now_budget_ns,
+            1_000_000,
+            true,
+        )
+    }
 }
 
 /// Process-context helper called right before an in-place `hlt` wait.
