@@ -71,6 +71,11 @@ struct ExternalPtmxLeafState {
     leaf: Option<crate::traits::PinnedLeafName>,
     generation: u64,
     invalidated: bool,
+    /// When `true` (mount-placement / `O_PATH` entry trackers), cross-directory
+    /// renames and `RENAME_EXCHANGE` update `(parent_ino, leaf)` in place
+    /// instead of invalidating the tracker. External `devpts` `ptmx` trackers
+    /// set this to `false` so moving `ptmx` away from sibling `pts` fails closed.
+    follow_cross_dir: bool,
 }
 
 struct ExternalPtmxLeafTrackInner {
@@ -91,6 +96,21 @@ impl ExternalPtmxLeafTrack {
             return None;
         }
         Some((st.generation, st.leaf?))
+    }
+
+    pub(crate) fn current_parent_and_leaf(&self) -> Option<(u64, crate::traits::PinnedLeafName)> {
+        let st = self.inner.state.as_ref()?.lock();
+        if st.invalidated {
+            return None;
+        }
+        Some((st.parent_ino, st.leaf?))
+    }
+
+    pub(crate) fn is_invalidated(&self) -> bool {
+        self.inner
+            .state
+            .as_ref()
+            .is_none_or(|s| s.lock().invalidated)
     }
 }
 
@@ -158,6 +178,28 @@ pub(crate) fn register_external_ptmx_tracker(
     ptmx_ino: u64,
     leaf: Option<crate::traits::PinnedLeafName>,
 ) -> Result<ExternalPtmxLeafTrack, FsError> {
+    register_leaf_tracker_inner(fs_id, parent_ino, ptmx_ino, leaf, false)
+}
+
+/// Register a dentry tracker for single-file mountpoints or `O_PATH` handles
+/// that follows both same-directory and cross-directory renames/exchanges while
+/// still invalidating immediately on unlink or overwrite.
+pub(crate) fn register_mount_leaf_tracker(
+    fs_id: u64,
+    parent_ino: u64,
+    ptmx_ino: u64,
+    leaf: Option<crate::traits::PinnedLeafName>,
+) -> Result<ExternalPtmxLeafTrack, FsError> {
+    register_leaf_tracker_inner(fs_id, parent_ino, ptmx_ino, leaf, true)
+}
+
+fn register_leaf_tracker_inner(
+    fs_id: u64,
+    parent_ino: u64,
+    ptmx_ino: u64,
+    leaf: Option<crate::traits::PinnedLeafName>,
+    follow_cross_dir: bool,
+) -> Result<ExternalPtmxLeafTrack, FsError> {
     let state_bytes =
         arc_charge_bytes::<spin::Mutex<ExternalPtmxLeafState>>().map_err(|_| FsError::NoMem)?;
     let inner_bytes =
@@ -172,6 +214,7 @@ pub(crate) fn register_external_ptmx_tracker(
         leaf,
         generation: 0,
         invalidated: leaf.is_none(),
+        follow_cross_dir,
     }))
     .map_err(|_| FsError::NoMem)?;
     let weak_state = Arc::downgrade(&state);
@@ -260,7 +303,8 @@ pub(crate) fn notify_external_ptmx_rename(
                 && st.ptmx_ino == moved_ino
                 && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(old_name)
             {
-                if old_parent_ino == new_parent_ino {
+                if old_parent_ino == new_parent_ino || st.follow_cross_dir {
+                    st.parent_ino = new_parent_ino;
                     st.leaf = crate::traits::PinnedLeafName::from_path(new_name);
                     st.generation = st.generation.wrapping_add(1);
                     if st.leaf.is_none() {
@@ -301,7 +345,8 @@ pub(crate) fn notify_external_ptmx_rename_exchange(
                 && st.ptmx_ino == ino_a
                 && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(name_a)
             {
-                if parent_a == parent_b {
+                if parent_a == parent_b || st.follow_cross_dir {
+                    st.parent_ino = parent_b;
                     st.leaf = crate::traits::PinnedLeafName::from_path(name_b);
                     st.generation = st.generation.wrapping_add(1);
                     if st.leaf.is_none() {
@@ -315,7 +360,8 @@ pub(crate) fn notify_external_ptmx_rename_exchange(
                 && st.ptmx_ino == ino_b
                 && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(name_b)
             {
-                if parent_a == parent_b {
+                if parent_a == parent_b || st.follow_cross_dir {
+                    st.parent_ino = parent_a;
                     st.leaf = crate::traits::PinnedLeafName::from_path(name_a);
                     st.generation = st.generation.wrapping_add(1);
                     if st.leaf.is_none() {

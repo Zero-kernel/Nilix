@@ -1560,6 +1560,7 @@ struct SharedFileExtra {
     endpoint_peer: Option<SharedFileOffset>,
     parent_dir: Option<Arc<dyn Inode>>,
     parent_leaf: Option<PinnedLeafName>,
+    entry_track: Option<crate::devpts::ExternalPtmxLeafTrack>,
     pending_context: spin::Mutex<Option<alloc::boxed::Box<crate::context::OperationContext>>>,
     charge: MaybeUninit<HeapCharge>,
 }
@@ -1593,6 +1594,7 @@ impl OwnedSharedFileExtra {
             endpoint_peer: None,
             parent_dir: None,
             parent_leaf: None,
+            entry_track: None,
             pending_context: spin::Mutex::new(None),
             charge: MaybeUninit::uninit(),
         })
@@ -2135,6 +2137,11 @@ impl SharedFileOffset {
     #[inline]
     fn parent_leaf_raw(&self) -> Option<PinnedLeafName> {
         self.extra().and_then(|e| e.parent_leaf)
+    }
+
+    #[inline]
+    pub(crate) fn entry_track(&self) -> Option<&crate::devpts::ExternalPtmxLeafTrack> {
+        self.extra().and_then(|e| e.entry_track.as_ref())
     }
 
     #[inline]
@@ -2739,6 +2746,16 @@ impl PreparedFileHandle {
     ) -> Result<Self, FsError> {
         if let Some(leaf) = leaf {
             self.ensure_extra()?.parent_leaf = Some(leaf);
+        }
+        Ok(self)
+    }
+
+    pub(crate) fn try_with_entry_track(
+        mut self,
+        track: Option<crate::devpts::ExternalPtmxLeafTrack>,
+    ) -> Result<Self, FsError> {
+        if let Some(track) = track {
+            self.ensure_extra()?.entry_track = Some(track);
         }
         Ok(self)
     }

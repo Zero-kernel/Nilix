@@ -263,10 +263,40 @@ pub(crate) enum RebootSyncClaim {
 /// strictly in FIFO (child-before-parent) order.
 static NEXT_PENDING_SHUTDOWN_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Non-zero token identifying the current task/thread executing `shutdown_sync()`
+/// so concurrent `drain_pending_fs_shutdowns()` callers wait for earlier
+/// `FINALIZING` children while re-entrant calls on the same thread bail out
+/// without self-deadlocking.
+#[inline]
+pub(crate) fn current_finalizer_token() -> u64 {
+    #[cfg(target_os = "none")]
+    {
+        kernel_core::current_pid()
+            .map(|p| (p as u64).wrapping_add(1))
+            .unwrap_or(1)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        extern crate std;
+        static NEXT_HOST_THREAD_TOKEN: AtomicU64 = AtomicU64::new(1);
+        std::thread_local! {
+            static HOST_THREAD_TOKEN: u64 = {
+                // Hosted test-only thread identity token.
+                // lint-fetch-add: allow
+                NEXT_HOST_THREAD_TOKEN.fetch_add(1, Ordering::Relaxed)
+            };
+        }
+        HOST_THREAD_TOKEN.with(|&t| t)
+    }
+}
+
 pub(crate) struct FsLifecycle {
     state: AtomicU64,
     /// Ordering sequence assigned upon entering `PENDING(0)` (`0` until pending).
     pending_seq: AtomicU64,
+    /// Non-zero [`current_finalizer_token`] of the task currently executing
+    /// `shutdown_sync()` in `FINALIZING` phase (`0` when idle).
+    finalizer_owner: AtomicU64,
     /// Number of active `MNT_DETACH` finalizers currently finalizing detached
     /// descendants of this filesystem before releasing this ancestor for
     /// deferred `PENDING(0)` finalization (A-R25-2 / B-R25-2). Unlike logical
@@ -341,6 +371,7 @@ impl FsLifecycle {
         let lc = Arc::try_new(Self {
             state: AtomicU64::new(LIFECYCLE_PHASE_ACTIVE | 1),
             pending_seq: AtomicU64::new(0),
+            finalizer_owner: AtomicU64::new(0),
             detach_defer_count: core::sync::atomic::AtomicU32::new(0),
             attached_owners: AtomicU64::new(0),
             #[cfg(test)]
@@ -415,6 +446,60 @@ impl FsLifecycle {
     #[inline]
     pub(crate) fn pending_seq(&self) -> u64 {
         self.pending_seq.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_finalizer_owner_current(&self) {
+        self.finalizer_owner
+            .store(current_finalizer_token(), Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn clear_finalizer_owner(&self) {
+        self.finalizer_owner.store(0, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_finalizer_owned_by_current(&self) -> bool {
+        let owner = self.finalizer_owner.load(Ordering::Acquire);
+        owner != 0 && owner == current_finalizer_token()
+    }
+
+    /// Shared CAS helper for publishing `PENDING(0)` with a monotonic
+    /// `pending_seq`, balanced `pending_counter` accounting, and background
+    /// shutdown notification. Used by both [`Self::release_owner_on_drop`] and
+    /// [`Self::abort_finalizing_to_pending`].
+    fn try_publish_pending_cas(&self, cur: u64, reboot_bit: u64) -> Result<(), u64> {
+        let Some(ref counter) = self.pending_counter else {
+            let next = LIFECYCLE_PHASE_FINALIZED | reboot_bit;
+            return self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                .map(|_| ());
+        };
+        // Increment `pending_counter` and stamp monotonic `pending_seq` BEFORE
+        // publishing `PENDING(0)` via Release CAS so any reader observing
+        // `is_pending()` sees a strictly ordered non-zero `pending_seq` and
+        // `pending_counter` never underflows on concurrent claim.
+        counter.inc();
+        // Order-only FIFO sequence for deferred shutdown draining, never an identity.
+        // lint-fetch-add: allow
+        let seq = NEXT_PENDING_SHUTDOWN_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.pending_seq.store(seq, Ordering::Relaxed);
+        let next = LIFECYCLE_PHASE_PENDING | LIFECYCLE_PUBLISHED_BIT | reboot_bit;
+        match self
+            .state
+            .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => {
+                kernel_core::bdi_flush::note_pending_fs_shutdown();
+                Ok(())
+            }
+            Err(actual) => {
+                counter.dec();
+                Err(actual)
+            }
+        }
     }
 
     #[inline]
@@ -697,11 +782,10 @@ impl FsLifecycle {
     }
 
     /// Revert a failed ordinary unmount from `FINALIZING` to `PENDING(0)` when
-    /// every namespace owning a victim mount was destroyed during unlocked
-    /// `shutdown_sync()`. Mirrors [`Self::release_owner_on_drop`]: increments
-    /// `pending_counter` BEFORE publishing `PENDING(0)`, undoes the increment
-    /// on CAS failure, and signals `bdi_flush::note_pending_fs_shutdown()` on
-    /// success so deferred drain runs with zero phantom `ACTIVE` owner.
+    /// every namespace owning a victim mount was destroyed or foreign-detached
+    /// during unlocked `shutdown_sync()`. Shares [`Self::try_publish_pending_cas`]
+    /// with [`Self::release_owner_on_drop`] so `pending_seq`, `pending_counter`,
+    /// and deferred-drain wakeup remain identical across both transitions.
     pub(crate) fn abort_finalizing_to_pending(&self) -> bool {
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
@@ -712,25 +796,12 @@ impl FsLifecycle {
             let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
             let published_bit = cur & LIFECYCLE_PUBLISHED_BIT;
             if published_bit != 0 {
-                if let Some(ref counter) = self.pending_counter {
-                    counter.inc();
-                    let next = LIFECYCLE_PHASE_PENDING | LIFECYCLE_PUBLISHED_BIT | reboot_bit;
-                    match self.state.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => {
-                            kernel_core::bdi_flush::note_pending_fs_shutdown();
-                            return true;
-                        }
-                        Err(actual) => {
-                            counter.dec();
-                            cur = actual;
-                        }
+                match self.try_publish_pending_cas(cur, reboot_bit) {
+                    Ok(()) => return self.pending_counter.is_some(),
+                    Err(actual) => {
+                        cur = actual;
+                        continue;
                     }
-                    continue;
                 }
             }
             let next = LIFECYCLE_PHASE_FINALIZED | reboot_bit;
@@ -983,44 +1054,9 @@ impl FsLifecycle {
                     Err(actual) => cur = actual,
                 }
             } else if published_bit != 0 {
-                if let Some(ref counter) = self.pending_counter {
-                    // Increment `pending_counter` BEFORE publishing `PENDING(0)` so a
-                    // concurrent claimant can never observe `PENDING(0)` and saturate
-                    // the counter at 0 before the increment executes. Stamp a monotonic
-                    // `pending_seq` before the Release CAS so `drain_pending_fs_shutdowns`
-                    // finalizes child-before-parent strictly in drop order.
-                    counter.inc();
-                    // Order-only FIFO sequence for deferred shutdown draining, never an identity.
-                    // lint-fetch-add: allow
-                    let seq = NEXT_PENDING_SHUTDOWN_SEQ.fetch_add(1, Ordering::Relaxed);
-                    self.pending_seq.store(seq, Ordering::Relaxed);
-                    let next = LIFECYCLE_PHASE_PENDING | LIFECYCLE_PUBLISHED_BIT | reboot_bit;
-                    match self.state.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => {
-                            kernel_core::bdi_flush::note_pending_fs_shutdown();
-                            return;
-                        }
-                        Err(actual) => {
-                            counter.dec();
-                            cur = actual;
-                        }
-                    }
-                } else {
-                    let next = LIFECYCLE_PHASE_FINALIZED | reboot_bit;
-                    match self.state.compare_exchange_weak(
-                        cur,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => return,
-                        Err(actual) => cur = actual,
-                    }
+                match self.try_publish_pending_cas(cur, reboot_bit) {
+                    Ok(()) => return,
+                    Err(actual) => cur = actual,
                 }
             } else {
                 // Unpublished mount construction failed before publication:
@@ -1216,6 +1252,12 @@ pub(crate) struct MountState {
     /// concurrent `rmdir`/replacement `mount` while rejecting new path crossings
     /// and structural mutations with `FsError::Busy`.
     pub unmounting: AtomicBool,
+    /// Set when a committed post-RPC foreign-namespace removal detaches a mount
+    /// that was reserved (`unmounting == true`) by an in-flight ordinary unmount.
+    /// Ensures foreign-detach out-of-lock finalization waits for the ordinary
+    /// unmount's `FINALIZING(0)` lifecycle before finalizing ancestors, and never
+    /// double-finalizes or double-disarms the victim.
+    pub foreign_detached_while_unmounting: AtomicBool,
     /// Linux `MNT_LOCKED`: set on mounts cloned across a user-namespace privilege
     /// boundary so less-privileged user namespaces cannot unmount or non-recursively
     /// bind-bypass overmounts / masked paths inherited from an ancestor namespace.
@@ -1315,6 +1357,7 @@ impl MountState {
             detached: AtomicBool::new(false),
             retired: AtomicBool::new(false),
             unmounting: AtomicBool::new(false),
+            foreign_detached_while_unmounting: AtomicBool::new(false),
             locked: AtomicBool::new(false),
             owner_ns_id: AtomicU64::new(0),
             owner_table: spin::Once::new(),
@@ -1725,7 +1768,32 @@ impl Mount {
 
     #[inline]
     pub(crate) fn covered_parent(&self) -> Option<Arc<dyn Inode>> {
+        if let Some(entry) = self.covered_entry() {
+            return Some(entry.parent_inode);
+        }
         self.covered_parent.get().cloned()
+    }
+
+    /// Copy placement coverage metadata (`covered_entry`, `covered_is_stacked`,
+    /// `covered_dir_entry`) and leaf/parent tracking from `src` onto `self`.
+    /// Shared by `move_mount` subtree rebuilds and `MNT_DETACH` overmount
+    /// splicing so hardlink-exact coverage is never lost across mount rebuilds.
+    pub(crate) fn copy_coverage_meta_from(&self, src: &Mount) {
+        if let Some(track) = src.covered_leaf_track() {
+            self.set_covered_leaf_track(track);
+        }
+        if let Some(pdir) = src.covered_parent() {
+            self.set_covered_parent(pdir);
+        }
+        if let Some(entry) = src.covered_entry() {
+            self.set_covered_entry(entry);
+        }
+        if src.is_covered_stacked() {
+            self.mark_covered_stacked();
+        }
+        if let Some(dir_entry) = src.covered_dir_entry() {
+            self.set_covered_dir_entry(dir_entry);
+        }
     }
 
     #[inline]
@@ -2114,16 +2182,6 @@ impl Mount {
     }
 
     #[inline]
-    pub(crate) fn mark_unlinked_from_ns(&self) {
-        self.state.mark_retired();
-    }
-
-    #[inline]
-    pub(crate) fn is_unlinked_from_ns(&self) -> bool {
-        self.state.is_retired()
-    }
-
-    #[inline]
     pub(crate) fn mark_retired(&self) {
         self.state.mark_retired();
     }
@@ -2131,6 +2189,20 @@ impl Mount {
     #[inline]
     pub(crate) fn is_retired(&self) -> bool {
         self.state.is_retired()
+    }
+
+    #[inline]
+    pub(crate) fn mark_foreign_detached_while_unmounting(&self) {
+        self.state
+            .foreign_detached_while_unmounting
+            .store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_foreign_detached_while_unmounting(&self) -> bool {
+        self.state
+            .foreign_detached_while_unmounting
+            .load(Ordering::Acquire)
     }
 
     #[inline]
@@ -5419,6 +5491,95 @@ pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
 ) -> Result<ParentLeafSearch, FsError> {
     let root = mount.root_inode();
     find_parent_and_leaf_in_root_unlocked(&mount.fs, &root, child)
+}
+
+/// Locate the exact tracked directory `(target_parent_ino, target_leaf)` inside
+/// `mount` resolving to `child`, used after a cross-directory rename of an
+/// `O_PATH` file handle so recovery never retargets an unrelated hardlink.
+pub(crate) fn find_tracked_parent_and_leaf_in_mount_unlocked(
+    mount: &Arc<Mount>,
+    target_parent_ino: u64,
+    target_leaf: &crate::traits::PinnedLeafName,
+    child: &Arc<dyn Inode>,
+) -> Result<ParentLeafSearch, FsError> {
+    let Some(leaf_str) = target_leaf.as_str() else {
+        return Ok(ParentLeafSearch::NotFound);
+    };
+    let root = mount.root_inode();
+    if !root.is_dir() {
+        return Ok(ParentLeafSearch::NotFound);
+    }
+    let child_fs_id = child.fs_id();
+    let child_ino = child.ino();
+    let max_scan_dirs: usize = 512;
+    let mut visited: mm::AdmittedSet<u64> = mm::AdmittedSet::new(HeapClass::Vfs);
+    let mut queue: mm::AdmittedVec<Arc<dyn Inode>> = mm::AdmittedVec::new(HeapClass::Vfs);
+    visited.try_insert(root.ino()).map_err(|_| FsError::NoMem)?;
+    queue.try_push(root).map_err(|_| FsError::NoMem)?;
+    let mut q_idx = 0usize;
+    let mut hit_limit = false;
+    while q_idx < queue.len() {
+        let dir = Arc::clone(&queue.as_slice()[q_idx]);
+        q_idx += 1;
+        if dir.ino() == target_parent_ino {
+            match mount.fs.lookup(&dir, leaf_str) {
+                Ok(cur) if cur.fs_id() == child_fs_id && cur.ino() == child_ino => {
+                    return Ok(ParentLeafSearch::Found(dir, *target_leaf));
+                }
+                Ok(_) | Err(FsError::NotFound | FsError::NotDir) => {
+                    return Ok(ParentLeafSearch::NotFound);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let scan_dir = match dir.open_dir_scan(&dir) {
+            Ok(d) => d,
+            Err(FsError::NotFound | FsError::NotDir) => continue,
+            Err(err) => return Err(err),
+        };
+        let mut offset = 0usize;
+        let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
+        for _ in 0..4096 {
+            match scan_dir.readdir(offset) {
+                Ok(Some((next_off, entry))) => {
+                    if !cycle.step(offset, next_off) {
+                        break;
+                    }
+                    offset = next_off;
+                    if entry.name == "." || entry.name == ".." {
+                        continue;
+                    }
+                    match mount.fs.lookup(&dir, &entry.name) {
+                        Ok(resolved) => {
+                            if resolved.is_dir()
+                                && resolved.fs_id() == child_fs_id
+                                && !visited.contains(&resolved.ino())
+                            {
+                                if queue.len() < max_scan_dirs {
+                                    visited
+                                        .try_insert(resolved.ino())
+                                        .map_err(|_| FsError::NoMem)?;
+                                    queue.try_push(resolved).map_err(|_| FsError::NoMem)?;
+                                } else {
+                                    hit_limit = true;
+                                }
+                            }
+                        }
+                        Err(FsError::NotFound) => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(None) => break,
+                Err(FsError::NotFound | FsError::NotDir) => break,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    if hit_limit {
+        Ok(ParentLeafSearch::LimitExceeded)
+    } else {
+        Ok(ParentLeafSearch::NotFound)
+    }
 }
 
 pub(crate) fn walk_landlock_ancestors(

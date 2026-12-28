@@ -427,6 +427,13 @@ pub(crate) struct VfsSharedRegistry {
     /// discoverable for finalization and reboot without contributing logical
     /// ownership to `FsLifecycle`.
     pub(crate) fs_registry: RwLock<mm::AdmittedMap<usize, FsRegistryEntry>>,
+    /// Weak registry of live detached `PinnedMountTree`s (created by
+    /// `open_tree(OPEN_TREE_CLONE)` or materialized `fsmount` descriptors).
+    /// Stored inside `VfsSharedRegistry` so both ordinary/lazy unmounts AND
+    /// post-RPC foreign-detach callbacks retire vacated peer groups in place.
+    /// Lock order: `mt_state -> topology -> mount_tables -> table.view -> detached_trees -> tree.nodes`.
+    pub(crate) detached_trees:
+        RwLock<mm::AdmittedVec<alloc::sync::Weak<operations::PinnedMountTree>>>,
     pub(crate) unlocked_mutations: spin::Mutex<mm::AdmittedVec<operations::UnlockedEntryKey>>,
     /// Zero-allocation intrusive retirement list for `Arc<ExecFileHandle>` (and
     /// their displaced parent inodes) when `ForeignDetachGuard` encounters OOM
@@ -471,13 +478,6 @@ pub struct Vfs {
     /// excluded from filesystem visibility snapshots until a single Release
     /// store publishes the entire transaction atomically across all namespaces.
     tx_committed_seq: core::sync::atomic::AtomicU64,
-    /// Weak registry of live detached `PinnedMountTree`s (created by
-    /// `open_tree(OPEN_TREE_CLONE)` or materialized `fsmount` descriptors).
-    /// When the last live `SHARED` mount leaves a peer group, surviving
-    /// detached nodes are updated directly in place (zero allocation at commit
-    /// time, zero unbounded redirect retention when detached trees drop).
-    /// Lock order: `mt_state -> topology -> mount_tables -> table.view -> detached_trees -> tree.nodes`.
-    detached_trees: RwLock<mm::AdmittedVec<alloc::sync::Weak<operations::PinnedMountTree>>>,
     /// Intrusive singly-linked list head of namespace mount tables pending
     /// removal and peer-group retirement (queued when `remove_namespace_id`
     /// runs while `topology` is contended/re-entered). Uses each table's
