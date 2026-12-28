@@ -288,3 +288,315 @@ fn fs_notify_host_uid_blocks_on_cred_writer_and_preserves_unshared_origin() {
     writer.join().expect("writer");
     assert_eq!(reader.join().expect("reader"), 2000);
 }
+
+#[test]
+fn fanotify_real_pcb_reader_ns_exit_survival_and_pcb_contention() {
+    use crate::pid_namespace::{
+        assign_pid_chain, detach_pid_chain, PidNamespace, ROOT_PID_NAMESPACE,
+    };
+
+    mm::publish_heap_budgets();
+
+    let child_ns = PidNamespace::new_child(Arc::clone(&ROOT_PID_NAMESPACE)).expect("child pid ns");
+    let sibling_ns =
+        PidNamespace::new_child(Arc::clone(&ROOT_PID_NAMESPACE)).expect("sibling pid ns");
+
+    let leader_global = 44_501usize;
+    let worker_global = 44_502usize;
+    let root_reader_global = 44_503usize;
+    let sibling_reader_global = 44_504usize;
+
+    let leader_chain =
+        assign_pid_chain(Arc::clone(&child_ns), leader_global).expect("leader chain");
+    let worker_chain =
+        assign_pid_chain(Arc::clone(&child_ns), worker_global).expect("worker chain");
+    let root_reader_chain =
+        assign_pid_chain(Arc::clone(&ROOT_PID_NAMESPACE), root_reader_global).expect("root chain");
+    let sibling_reader_chain =
+        assign_pid_chain(Arc::clone(&sibling_ns), sibling_reader_global).expect("sibling chain");
+
+    let leader_local = child_ns.lookup_ns_pid(leader_global).expect("leader local") as i32;
+    let worker_local = child_ns.lookup_ns_pid(worker_global).expect("worker local") as i32;
+
+    let leader_proc = crate::process::Process::try_new_pcb(
+        leader_global,
+        0,
+        crate::process::ProcessNameSnapshot::from_parts("fan-leader", ""),
+        120,
+    )
+    .expect("leader pcb");
+    let worker_proc = crate::process::Process::try_new_pcb(
+        worker_global,
+        0,
+        crate::process::ProcessNameSnapshot::from_parts("fan-worker", ""),
+        120,
+    )
+    .expect("worker pcb");
+    let root_reader_proc = crate::process::Process::try_new_pcb(
+        root_reader_global,
+        0,
+        crate::process::ProcessNameSnapshot::from_parts("fan-root-reader", ""),
+        120,
+    )
+    .expect("root reader pcb");
+    let sibling_reader_proc = crate::process::Process::try_new_pcb(
+        sibling_reader_global,
+        0,
+        crate::process::ProcessNameSnapshot::from_parts("fan-sib-reader", ""),
+        120,
+    )
+    .expect("sibling reader pcb");
+
+    let shared_group = {
+        let mut p = leader_proc.lock();
+        p.pid_ns_chain = leader_chain;
+        Arc::clone(&p.thread_group)
+    };
+    {
+        let mut p = worker_proc.lock();
+        p.tgid = leader_global;
+        p.thread_group = Arc::clone(&shared_group);
+        p.pid_ns_chain = worker_chain;
+    }
+    root_reader_proc.lock().pid_ns_chain = root_reader_chain;
+    sibling_reader_proc.lock().pid_ns_chain = sibling_reader_chain;
+
+    // 1. Capture live worker emitter via production FanotifyEmitter::from_process.
+    let worker_emitter =
+        FanotifyEmitter::from_process(&worker_proc, worker_global).expect("worker emitter");
+
+    // 2. Enqueue events into privileged TGID and TID groups, plus unprivileged group.
+    let uid = 51_445u32;
+    let tgid_id = create_fanotify_for_host_uid(
+        FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK,
+        0,
+        false,
+        uid,
+    )
+    .expect("tgid group");
+    let tid_id = create_fanotify_for_host_uid(
+        FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_REPORT_TID | FAN_NONBLOCK,
+        0,
+        false,
+        uid,
+    )
+    .expect("tid group");
+    let unpriv_id = create_fanotify_for_host_uid(
+        FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK,
+        0,
+        true,
+        uid,
+    )
+    .expect("unpriv group");
+
+    let tgid_group = get_fanotify(tgid_id).expect("tgid inst");
+    let tid_group = get_fanotify(tid_id).expect("tid inst");
+    let unpriv_group = get_fanotify(unpriv_id).expect("unpriv inst");
+    for g in [&tgid_group, &tid_group, &unpriv_group] {
+        g.apply_mark(FAN_MARK_ADD, FAN_MODIFY, 88_445, 0, 77)
+            .expect("mark");
+    }
+
+    assert!(tgid_group.handle_fs_event(88_445, 0, 77, FAN_MODIFY, Some(worker_emitter), None));
+    assert!(tgid_group.handle_fs_event(88_445, 0, 77, FAN_MODIFY, Some(worker_emitter), None));
+    assert!(tgid_group.handle_fs_event(88_445, 0, 77, FAN_MODIFY, Some(worker_emitter), None));
+    assert!(tid_group.handle_fs_event(88_445, 0, 77, FAN_MODIFY, Some(worker_emitter), None));
+    assert!(tid_group.handle_fs_event(88_445, 0, 77, FAN_MODIFY, Some(worker_emitter), None));
+    assert!(unpriv_group.handle_fs_event(88_445, 0, 77, FAN_MODIFY, Some(worker_emitter), None));
+    assert!(unpriv_group.handle_fs_event(88_445, 0, 77, FAN_MODIFY, Some(worker_emitter), None));
+
+    // 3. Detach worker's PID chain BEFORE reading (simulating worker exit before read).
+    let detached_worker_chain = core::mem::replace(
+        &mut worker_proc.lock().pid_ns_chain,
+        AdmittedVec::new(HeapClass::CoreProcess),
+    );
+    detach_pid_chain(&detached_worker_chain, worker_global);
+    assert_eq!(child_ns.lookup_ns_pid(worker_global), None);
+
+    let read_one_pid = |group: &FanotifyInstance, reader: &ProcessArc| -> i32 {
+        let mut pid = None;
+        group
+            .read_with_commit_for_process(
+                FANOTIFY_FID_RECORD_SIZE,
+                true,
+                Some(Arc::clone(reader)),
+                |buf| {
+                    pid = Some(i32::from_ne_bytes(buf[20..24].try_into().unwrap()));
+                    Ok(())
+                },
+            )
+            .expect("read event");
+        pid.unwrap()
+    };
+
+    // TGID group read by same-ns leader, ancestor root reader, and sibling-ns reader.
+    assert_eq!(read_one_pid(&tgid_group, &leader_proc), leader_local);
+    assert_eq!(
+        read_one_pid(&tgid_group, &root_reader_proc),
+        leader_global as i32
+    );
+    assert_eq!(read_one_pid(&tgid_group, &sibling_reader_proc), 0);
+
+    // TID group survives worker exit/detach and translates into reader's PID namespace.
+    assert_eq!(read_one_pid(&tid_group, &leader_proc), worker_local);
+    assert_eq!(
+        read_one_pid(&tid_group, &root_reader_proc),
+        worker_global as i32
+    );
+
+    // Unprivileged group reports own thread-group TGID to leader, 0 to unrelated root reader.
+    assert_eq!(read_one_pid(&unpriv_group, &leader_proc), leader_local);
+    assert_eq!(read_one_pid(&unpriv_group, &root_reader_proc), 0);
+
+    // 4. Contention test: brief remote PCB hold resolves cleanly without dropping PID;
+    // same-thread held PCB returns None cleanly without deadlocking.
+    {
+        let _self_hold = leader_proc.lock();
+        assert!(FanotifyEmitter::from_process(&leader_proc, leader_global).is_none());
+    }
+    let locked = Arc::new(AtomicBool::new(false));
+    let locked_bg = Arc::clone(&locked);
+    let proc_bg = Arc::clone(&leader_proc);
+    let holder = std::thread::spawn(move || {
+        let _guard = proc_bg.lock();
+        locked_bg.store(true, Ordering::Release);
+        for _ in 0..64 {
+            core::hint::spin_loop();
+        }
+    });
+    while !locked.load(Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let captured = FanotifyEmitter::from_process(&leader_proc, leader_global);
+    holder.join().expect("holder");
+    assert!(
+        captured.is_some(),
+        "brief remote PCB contention must resolve instead of silently losing PID"
+    );
+
+    // Cleanup all PID namespace chains and fanotify instances.
+    for (p, global) in [
+        (&leader_proc, leader_global),
+        (&root_reader_proc, root_reader_global),
+        (&sibling_reader_proc, sibling_reader_global),
+    ] {
+        let chain = core::mem::replace(
+            &mut p.lock().pid_ns_chain,
+            AdmittedVec::new(HeapClass::CoreProcess),
+        );
+        detach_pid_chain(&chain, global);
+    }
+    close_fanotify(tgid_id);
+    close_fanotify(tid_id);
+    close_fanotify(unpriv_id);
+}
+
+#[test]
+fn fanotify_fd_reservation_survives_unshare_files_and_exit_teardown() {
+    mm::publish_heap_budgets();
+
+    let proc_a = crate::process::Process::try_new_pcb(
+        44_510,
+        0,
+        crate::process::ProcessNameSnapshot::from_parts("fan-res-a", ""),
+        120,
+    )
+    .expect("proc_a");
+
+    // Simulate CLONE_FILES sharing so `unshare_files_excluding` actually splits the table.
+    let shared_files = {
+        let p = proc_a.lock();
+        p.files.lock().add_owner();
+        Arc::clone(&p.files)
+    };
+
+    // 1. Reserve an FD slot, then unshare proc_a's files table before installing.
+    let res_install = FdPublicationReservation::try_new(Arc::clone(&proc_a), true)
+        .expect("reserve fd before unshare");
+    let res_cancel = FdPublicationReservation::try_new(Arc::clone(&proc_a), false)
+        .expect("reserve second fd before unshare");
+    assert!(
+        proc_a.lock().has_unmovable_fd_reservations(),
+        "in-flight reservation must block cgroup migration"
+    );
+    let pinned_table = Arc::clone(res_install.files());
+    let reserved_fd = res_install.fd();
+
+    let unshared = proc_a
+        .lock()
+        .unshare_files_excluding(None)
+        .expect("unshare files");
+    assert!(unshared.is_some(), "shared files table must be replaced");
+    assert!(
+        !Arc::ptr_eq(&proc_a.lock().files, &shared_files),
+        "proc_a must now point to the new unshared FilesTable"
+    );
+    assert!(
+        !proc_a.lock().has_unmovable_fd_reservations(),
+        "new unshared table with zero reservations allows cgroup migration"
+    );
+
+    // Same-table batch helper refuses to split a single read batch across the
+    // newly unshared FilesTable.
+    assert!(matches!(
+        FdPublicationReservation::try_new_same_table(Arc::clone(&proc_a), &pinned_table, false),
+        Err(SyscallError::EAGAIN)
+    ));
+
+    // Installing into the pinned original FilesTable succeeds without panicking,
+    // and dropping the second reservation cancels cleanly on the original table.
+    let fan_id = create_fanotify_for_host_uid(
+        FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK,
+        0,
+        true,
+        51_446,
+    )
+    .expect("fanotify for fd");
+    let desc = FileDescriptor::try_prepare(HeapClass::CoreProcess)
+        .expect("prep desc")
+        .finalize(crate::syscall::FanotifyFile::new_detached(fan_id));
+    assert_eq!(res_install.install(desc).ok(), Some(reserved_fd));
+    drop(res_cancel);
+    assert_eq!(shared_files.lock().fd_reservations_charged_count, 0);
+
+    // Clean up installed FD from `shared_files` outside the table lock.
+    let cap_table = cap::CapTable::new();
+    let removed = shared_files.lock().remove_fd(reserved_fd, &cap_table);
+    drop(removed);
+
+    // 2. Concurrent exit teardown (`owners == 0`) before install: `install` returns
+    // `Err(desc)` cleanly without panicking and without double-uncharging.
+    let res_after_exit = FdPublicationReservation::try_new(Arc::clone(&proc_a), false)
+        .expect("reserve fd before exit");
+    let proc_a_files = Arc::clone(&proc_a.lock().files);
+    {
+        let mut st = proc_a_files.lock();
+        // Simulate last-owner exit teardown clearing all reservations.
+        st.fd_reservations.fill(0);
+        st.fd_cloexec_reservations.fill(0);
+        st.fd_reservations_charged_count = 0;
+        let _ = st.release_owner_for_test();
+    }
+    let fan_id2 = create_fanotify_for_host_uid(
+        FAN_CLASS_NOTIF | FAN_REPORT_FID | FAN_NONBLOCK,
+        0,
+        true,
+        51_446,
+    )
+    .expect("fanotify2");
+    let desc2 = FileDescriptor::try_prepare(HeapClass::CoreProcess)
+        .expect("prep desc2")
+        .finalize(crate::syscall::FanotifyFile::new_detached(fan_id2));
+    let err_desc = res_after_exit
+        .install(desc2)
+        .expect_err("torn-down table must reject late install cleanly");
+    drop(err_desc);
+
+    // 3. New reservation *after* exit teardown (`owners == 0`) must be rejected
+    // before acquiring any reservation slot or cgroup charge.
+    assert!(matches!(
+        FdPublicationReservation::try_new(Arc::clone(&proc_a), false),
+        Err(SyscallError::EMFILE)
+    ));
+    assert_eq!(proc_a_files.lock().fd_reservations_charged_count, 0);
+}

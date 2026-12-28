@@ -3186,6 +3186,35 @@ impl CgroupNode {
         self.processes.lock().contains(&task)
     }
 
+    /// Snapshot the directly attached global task IDs of this cgroup.
+    ///
+    /// Reserves capacity strictly outside `self.processes` so Level-4 heap
+    /// admission never executes under a Level-5 cgroup mutex, retrying if tasks
+    /// attach concurrently.
+    pub fn snapshot_tasks(&self) -> Result<AdmittedVec<TaskId>, CgroupError> {
+        let mut pids: AdmittedVec<TaskId> = AdmittedVec::new(HeapClass::Cgroup);
+        let mut needed = self.processes.lock().len();
+        loop {
+            if needed != 0 && pids.capacity() < needed {
+                let prepared = PreparedAdmittedVecCapacity::try_new(HeapClass::Cgroup, needed)
+                    .map_err(|_| CgroupError::OutOfMemory)?;
+                pids.install_prepared(prepared)
+                    .map_err(|_| CgroupError::OutOfMemory)?;
+            }
+            let procs = self.processes.lock();
+            if procs.len() > pids.capacity() {
+                needed = procs.len();
+                drop(procs);
+                continue;
+            }
+            for &tid in procs.iter() {
+                pids.push_reserved(tid)
+                    .map_err(|_| CgroupError::OutOfMemory)?;
+            }
+            return Ok(pids);
+        }
+    }
+
     /// Creates a new child cgroup under this parent.
     ///
     /// # Arguments
