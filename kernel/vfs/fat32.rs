@@ -2375,9 +2375,10 @@ impl Fat32Fs {
     }
 
     fn flush_fsinfo_locked(&self, st: &mut Fat32State) -> Result<(), FsError> {
-        if self.opts.readonly || self.is_io_faulted() || !st.fsinfo_dirty {
+        if self.opts.readonly || !st.fsinfo_dirty {
             return Ok(());
         }
+        self.require_writable()?;
         let Some(fi_sec) = self.geom.fs_info_sector else {
             st.fsinfo_dirty = false;
             return Ok(());
@@ -2638,7 +2639,9 @@ impl Fat32Fs {
                                 .is_ok_and(|v| v >= FAT32_EOC_MIN);
                         if tail_confirmed {
                             if let Some(first_c) = first_new {
-                                let _ = self.free_chain_noalloc(st, first_c);
+                                if self.free_chain_noalloc(st, first_c).is_err() {
+                                    self.mark_io_faulted();
+                                }
                             }
                         } else {
                             self.mark_io_faulted();
@@ -2659,15 +2662,27 @@ impl Fat32Fs {
                             .read_fat_entry_noalloc(prev_tail)
                             .is_ok_and(|v| v >= FAT32_EOC_MIN);
                     if tail_confirmed {
-                        if let Some(first_c) = first_new {
-                            let _ = self.free_chain_noalloc(st, first_c);
-                        }
-                        // Free `new_cluster` only if not already freed via `first_new`.
-                        if self
-                            .read_fat_entry_noalloc(new_cluster)
-                            .is_ok_and(|v| v != FAT32_FREE)
-                        {
-                            let _ = self.free_chain_noalloc(st, new_cluster);
+                        let first_freed_ok = match first_new {
+                            Some(first_c) => self.free_chain_noalloc(st, first_c).is_ok(),
+                            None => true,
+                        };
+                        if !first_freed_ok {
+                            // A failed predecessor in `first_new` may still reference
+                            // `new_cluster`; do not free `new_cluster` independently.
+                            self.mark_io_faulted();
+                        } else {
+                            // Free `new_cluster` only if not already freed via `first_new`.
+                            match self.read_fat_entry_noalloc(new_cluster) {
+                                Ok(v) if v == FAT32_FREE => {}
+                                Ok(_) => {
+                                    if self.free_chain_noalloc(st, new_cluster).is_err() {
+                                        self.mark_io_faulted();
+                                    }
+                                }
+                                Err(_) => {
+                                    self.mark_io_faulted();
+                                }
+                            }
                         }
                     } else {
                         self.mark_io_faulted();
@@ -2682,47 +2697,88 @@ impl Fat32Fs {
             start
         };
 
+        // If we are about to write at or past the old end-of-directory sentinel,
+        // pre-write the new `0x00` sentinel at `start_slot + needed` BEFORE
+        // modifying any live directory slots so stale entries beyond `old_eod`
+        // can never become visible on crash or rollback, and a sentinel write
+        // error rolls back cleanly before any directory slots are dirtied.
+        let next_slot = start_slot + needed;
+        if let Some(old_eod) = eod_slot {
+            if next_slot > old_eod && next_slot < chain.len() * slots_per_cluster {
+                let zero_slot = [0u8; 32];
+                if let Err(e) = self.write_dir_slot(chain, next_slot, &zero_slot) {
+                    if !self
+                        .read_dir_slot(chain, next_slot)
+                        .is_ok_and(|v| v[0] == 0x00)
+                    {
+                        if let Some(first_c) = first_new {
+                            let (fat0_ok, tail_res) =
+                                self.write_fat_entry_report_fat0(prev_tail, FAT32_EOC_WRITE);
+                            let tail_confirmed = tail_res.is_ok()
+                                || fat0_ok
+                                || self
+                                    .read_fat_entry_noalloc(prev_tail)
+                                    .is_ok_and(|v| v >= FAT32_EOC_MIN);
+                            if !tail_confirmed || self.free_chain_noalloc(st, first_c).is_err() {
+                                self.mark_io_faulted();
+                            }
+                        }
+                        return Err(e);
+                    }
+                }
+            }
+        }
+
         // Write LFN entries first and the 8.3 entry last so crash readers never
         // observe a dangling 8.3 entry without its LFN. On any write error,
-        // verify/tombstone the failing slot `i` AND `0..i`, restore `prev_tail`
-        // before freeing any appended clusters, and transition the filesystem
-        // into fail-closed `io_faulted` if ANY rollback confirmation fails so
-        // callers never reclaim a cluster that could still be referenced on disk.
+        // verify/tombstone the failing slot `i` AND `0..i` (restoring `0x00` if
+        // the original end-of-directory sentinel was overwritten), restore
+        // `prev_tail` before freeing any appended clusters, and transition the
+        // filesystem into fail-closed `io_faulted` if ANY rollback confirmation
+        // fails so callers never reclaim a cluster that could still be referenced.
         for (i, slot) in slots.iter().enumerate() {
             if let Err(e) = self.write_dir_slot(chain, start_slot + i, slot) {
                 let mut rollback_confirmed = true;
-                match self.read_dir_slot(chain, start_slot + i) {
-                    Ok(verify) if verify[0] == 0xE5 || verify[0] == 0x00 => {}
-                    Ok(mut verify) => {
-                        verify[0] = 0xE5;
-                        if self.write_dir_slot(chain, start_slot + i, &verify).is_err()
-                            && !self
-                                .read_dir_slot(chain, start_slot + i)
-                                .is_ok_and(|v| v[0] == 0xE5 || v[0] == 0x00)
+                let restore_slot = |slot_pos: usize| -> bool {
+                    let is_old_eod = eod_slot == Some(slot_pos);
+                    if is_old_eod {
+                        if self
+                            .read_dir_slot(chain, slot_pos)
+                            .is_ok_and(|v| v[0] == 0x00)
                         {
-                            rollback_confirmed = false;
+                            return true;
+                        }
+                        let zero = [0u8; 32];
+                        self.write_dir_slot(chain, slot_pos, &zero).is_ok()
+                            || self
+                                .read_dir_slot(chain, slot_pos)
+                                .is_ok_and(|v| v[0] == 0x00)
+                    } else {
+                        match self.read_dir_slot(chain, slot_pos) {
+                            Ok(verify) if verify[0] == 0xE5 || verify[0] == 0x00 => true,
+                            Ok(mut verify) => {
+                                verify[0] = 0xE5;
+                                self.write_dir_slot(chain, slot_pos, &verify).is_ok()
+                                    || self
+                                        .read_dir_slot(chain, slot_pos)
+                                        .is_ok_and(|v| v[0] == 0xE5 || v[0] == 0x00)
+                            }
+                            Err(_) => {
+                                let mut dead = [0u8; 32];
+                                dead[0] = 0xE5;
+                                self.write_dir_slot(chain, slot_pos, &dead).is_ok()
+                                    || self
+                                        .read_dir_slot(chain, slot_pos)
+                                        .is_ok_and(|v| v[0] == 0xE5 || v[0] == 0x00)
+                            }
                         }
                     }
-                    Err(_) => {
-                        let mut dead = [0u8; 32];
-                        dead[0] = 0xE5;
-                        if self.write_dir_slot(chain, start_slot + i, &dead).is_err()
-                            && !self
-                                .read_dir_slot(chain, start_slot + i)
-                                .is_ok_and(|v| v[0] == 0xE5 || v[0] == 0x00)
-                        {
-                            rollback_confirmed = false;
-                        }
-                    }
+                };
+                if !restore_slot(start_slot + i) {
+                    rollback_confirmed = false;
                 }
                 for j in (0..i).rev() {
-                    let mut dead = [0u8; 32];
-                    dead[0] = 0xE5;
-                    if self.write_dir_slot(chain, start_slot + j, &dead).is_err()
-                        && !self
-                            .read_dir_slot(chain, start_slot + j)
-                            .is_ok_and(|v| v[0] == 0xE5 || v[0] == 0x00)
-                    {
+                    if !restore_slot(start_slot + j) {
                         rollback_confirmed = false;
                     }
                 }
@@ -2735,7 +2791,9 @@ impl Fat32Fs {
                             .read_fat_entry_noalloc(prev_tail)
                             .is_ok_and(|v| v >= FAT32_EOC_MIN);
                     if tail_confirmed && rollback_confirmed {
-                        let _ = self.free_chain_noalloc(st, first_c);
+                        if self.free_chain_noalloc(st, first_c).is_err() {
+                            rollback_confirmed = false;
+                        }
                     } else {
                         rollback_confirmed = false;
                     }
@@ -2744,16 +2802,6 @@ impl Fat32Fs {
                     self.mark_io_faulted();
                 }
                 return Err(e);
-            }
-        }
-
-        // If we wrote at or past the old end-of-directory sentinel, ensure the
-        // immediately following slot (when within the current chain) carries `0x00`.
-        let next_slot = start_slot + needed;
-        if let Some(old_eod) = eod_slot {
-            if next_slot >= old_eod && next_slot < chain.len() * slots_per_cluster {
-                let zero_slot = [0u8; 32];
-                let _ = self.write_dir_slot(chain, next_slot, &zero_slot);
             }
         }
 
@@ -2877,14 +2925,11 @@ impl Fat32Fs {
         let ino = if let Some(&existing_ino) = st.loc_to_ino.get(&loc) {
             existing_ino
         } else {
-            let candidate = make_slot_ino(parent_cluster, entry.short_slot);
-            if st.metas.contains_key(&candidate) {
-                self.next_dynamic_ino
-                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
-                    .map_err(|_| FsError::NoMem)?
-            } else {
-                candidate
-            }
+            self.allocate_noncolliding_ino_locked(
+                st,
+                None,
+                make_slot_ino(parent_cluster, entry.short_slot),
+            )?
         };
 
         if let Some(weak) = st.inodes.get(&ino) {
@@ -2957,6 +3002,33 @@ impl Fat32Fs {
         Ok(inode)
     }
 
+    /// Select an inode number that does not collide with any live or retiring
+    /// inode identity currently reserved in `st.metas` or `st.inodes`.
+    fn allocate_noncolliding_ino_locked(
+        &self,
+        st: &Fat32State,
+        preferred: Option<u64>,
+        slot_candidate: u64,
+    ) -> Result<u64, FsError> {
+        if let Some(pref) = preferred {
+            if !st.metas.contains_key(&pref) && !st.inodes.contains_key(&pref) {
+                return Ok(pref);
+            }
+        }
+        if !st.metas.contains_key(&slot_candidate) && !st.inodes.contains_key(&slot_candidate) {
+            return Ok(slot_candidate);
+        }
+        loop {
+            let dyn_ino = self
+                .next_dynamic_ino
+                .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_add(1))
+                .map_err(|_| FsError::NoMem)?;
+            if !st.metas.contains_key(&dyn_ino) && !st.inodes.contains_key(&dyn_ino) {
+                return Ok(dyn_ino);
+            }
+        }
+    }
+
     /// Resolve an [`Arc<Fat32Inode>`] for a directory identified by its
     /// `first_cluster`, reconstructing it from `dir_info` or grandparent scan
     /// even if intermediate `Arc<Fat32Inode>` handles were already dropped.
@@ -2989,10 +3061,12 @@ impl Fat32Fs {
             };
             let ino = if let Some(&existing) = st.loc_to_ino.get(&loc) {
                 existing
-            } else if !st.metas.contains_key(&info.ino) {
-                info.ino
             } else {
-                make_slot_ino(info.parent_cluster, info.short_slot)
+                self.allocate_noncolliding_ino_locked(
+                    st,
+                    Some(info.ino),
+                    make_slot_ino(info.parent_cluster, info.short_slot),
+                )?
             };
             st.reserve_inode(ino, &loc, None)?;
             let weak_fs = self.self_ref.lock().clone().ok_or(FsError::Io)?;
@@ -4544,15 +4618,22 @@ impl FileSystem for Fat32Fs {
                                 .is_ok_and(|cur| cur == *old_dotdot)
                     }
                 };
-                let (rb_outcome, _rb_res) = self.mark_slots_deleted_in_chain_tracked(
+                let (rb_outcome, rb_res) = self.mark_slots_deleted_in_chain_tracked(
                     &new_dir_chain,
                     new_first_slot,
                     new_short_slot,
                 );
-                if rb_outcome != SlotDeleteOutcome::Deleted {
+                let dest_confirmed_live = match rb_outcome {
+                    SlotDeleteOutcome::Intact => true,
+                    SlotDeleteOutcome::Unknown => self
+                        .read_dir_slot(&new_dir_chain, new_short_slot)
+                        .is_ok_and(|v| v[0] != 0xE5 && v[0] != 0x00),
+                    SlotDeleteOutcome::Deleted => false,
+                };
+                if dest_confirmed_live {
                     _context.mark_create_committed(src_ino);
                 }
-                if !dotdot_restored || rb_outcome != SlotDeleteOutcome::Deleted {
+                if !dotdot_restored || rb_outcome != SlotDeleteOutcome::Deleted || rb_res.is_err() {
                     self.mark_io_faulted();
                 }
                 return Err(e);
@@ -4580,15 +4661,22 @@ impl FileSystem for Fat32Fs {
                             .read_dir_slot(child_chain, 1)
                             .is_ok_and(|cur| cur == *old_dotdot);
                 }
-                let (rb_outcome, _rb_res) = self.mark_slots_deleted_in_chain_tracked(
+                let (rb_outcome, rb_res) = self.mark_slots_deleted_in_chain_tracked(
                     &new_dir_chain,
                     new_first_slot,
                     new_short_slot,
                 );
-                if rb_outcome != SlotDeleteOutcome::Deleted {
+                let dest_confirmed_live = match rb_outcome {
+                    SlotDeleteOutcome::Intact => true,
+                    SlotDeleteOutcome::Unknown => self
+                        .read_dir_slot(&new_dir_chain, new_short_slot)
+                        .is_ok_and(|v| v[0] != 0xE5 && v[0] != 0x00),
+                    SlotDeleteOutcome::Deleted => false,
+                };
+                if dest_confirmed_live {
                     _context.mark_create_committed(src_ino);
                 }
-                if !dotdot_restored || rb_outcome != SlotDeleteOutcome::Deleted {
+                if !dotdot_restored || rb_outcome != SlotDeleteOutcome::Deleted || rb_res.is_err() {
                     self.mark_io_faulted();
                 }
                 return Err(src_del_res.err().unwrap_or(FsError::Io));
@@ -5075,9 +5163,7 @@ impl Inode for Fat32Inode {
             return Err(FsError::IsDir);
         }
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
-        if fs.is_inherently_readonly() {
-            return Err(FsError::ReadOnly);
-        }
+        fs.require_writable()?;
         let st = fs.state.lock();
         let meta = st.metas.get(&self.ino).ok_or(FsError::NotFound)?;
         let end = u64::from(meta.size)
@@ -6180,6 +6266,8 @@ mod tests {
             assert_eq!(fs.free_chain_noalloc(&mut st, c_a), Err(FsError::Io));
             assert_eq!(st.free_clusters, free_before);
             assert_eq!(fs.read_fat_entry_noalloc(c_a).unwrap(), c_b);
+            assert_eq!(fs.read_fat_entry_noalloc(c_b).unwrap(), c_c);
+            assert_eq!(fs.read_fat_entry_noalloc(c_c).unwrap(), c_b);
 
             // (b) Bad-cluster marker A -> FAT32_BAD
             fs.write_fat_entry(c_a, FAT32_BAD).unwrap();
@@ -6191,6 +6279,7 @@ mod tests {
             fs.write_fat_entry(c_a, FAT32_FREE).unwrap();
             assert_eq!(fs.free_chain_noalloc(&mut st, c_a), Err(FsError::Io));
             assert_eq!(st.free_clusters, free_before);
+            assert_eq!(fs.read_fat_entry_noalloc(c_a).unwrap(), FAT32_FREE);
 
             // Clean up valid chains
             fs.write_fat_entry(c_a, FAT32_EOC_WRITE).unwrap();
@@ -6215,18 +6304,22 @@ mod tests {
             let root = fs.root_inode();
             let root_sec = fs.geom.cluster_byte_offset(fs.geom.root_cluster).unwrap()
                 / u64::from(fs.geom.bytes_per_sector);
-            let free_before = fs.statfs().unwrap().f_bfree;
-            // Fail writes AND reads on root directory sector after persisting short slot!
-            fault.persist_before_fail.store(true, Ordering::Release);
-            fault.fail_write_sector.store(root_sec, Ordering::Release);
-            fault.fail_read_sector.store(root_sec, Ordering::Release);
             let topo = crate::topology::write();
             let ctx = topo.setup(0, 0);
-            // Note: `create` reads root dir first (needs read), so arm fail_read only
-            // indirectly via write failure + failed tombstone write (read succeeds showing
-            // persisted short entry, then tombstone write fails AND second verify read sees
-            // live short entry -> rollback_confirmed == false!).
-            fault.fail_read_sector.store(u64::MAX, Ordering::Release);
+            // Create and unlink a placeholder so slot 0 is `0xE5` before `eod_slot = 1`,
+            // ensuring `create("DIR1")` writes directly to slot 0 without advancing EOD.
+            let pad = fs
+                .create(&root, "PAD.TXT", FileMode::regular(0o644), &ctx)
+                .unwrap();
+            fs.unlink(&root, "PAD.TXT", pad.ino(), Some(false), &ctx)
+                .unwrap();
+            drop(pad);
+            let free_before = fs.statfs().unwrap().f_bfree;
+            // Persist the first short-slot write and fail the compensating tombstone
+            // write without persisting so readback observes a surviving live entry
+            // (`rollback_confirmed == false` -> `io_faulted`).
+            fault.persist_before_fail.store(true, Ordering::Release);
+            fault.fail_write_sector.store(root_sec, Ordering::Release);
             let res = fs.create(&root, "DIR1", FileMode::directory(0o755), &ctx);
             assert_eq!(res.err(), Some(FsError::Io));
             assert!(
@@ -6252,35 +6345,6 @@ mod tests {
         // 3. Indeterminate (`Unknown`) deletion during `unlink` must transition
         //    to `io_faulted` so neither slot reuse nor metadata writeback can run.
         {
-            let img = format_fat32_buffer(4096, 1);
-            let mem = MemBlockDevice::test_new("fat32-unlink-unk", img);
-            let fault = FaultSectorDisk::new(mem);
-            let dev: Arc<dyn BlockDevice> = fault.clone();
-            let lease_key = Arc::as_ptr(&dev) as *const () as usize;
-            let fs = Fat32Fs::mount_with_options(dev, lease_key, Fat32MountOptions::default())
-                .expect("mount unlink unknown fat32");
-            let root = fs.root_inode();
-            let topo = crate::topology::write();
-            let ctx = topo.setup(0, 0);
-            let victim = fs
-                .create(&root, "VICTIM.TXT", FileMode::regular(0o644), &ctx)
-                .expect("create victim");
-            let root_sec = fs.geom.cluster_byte_offset(fs.geom.root_cluster).unwrap()
-                / u64::from(fs.geom.bytes_per_sector);
-            // Wrap a one-shot read failure right after unlink's initial scan by
-            // directly driving `mark_slots_deleted_in_chain_tracked` or faulting
-            // write+read on a second unlink after pre-failing: here we verify
-            // `SlotDeleteOutcome::Unknown` directly triggers `io_faulted` on rename/unlink
-            // by using a custom disk that fails writes on `root_sec` AND fails reads
-            // after the first write failure.
-            let _ = root_sec;
-            fault.persist_before_fail.store(true, Ordering::Release);
-            // Create a fresh disk with write-triggered read failure for true Unknown outcome.
-            drop(victim);
-            drop(root);
-            drop(topo);
-            drop(fs);
-
             struct UnknownDeleteDisk {
                 inner: Arc<MemBlockDevice>,
                 target_sec: u64,
@@ -6322,7 +6386,6 @@ mod tests {
 
             let img2 = format_fat32_buffer(4096, 1);
             let mem2 = MemBlockDevice::test_new("fat32-unk2", img2);
-            // Root cluster is cluster 2; mount first to read exact root sector, or use default.
             let unk = Arc::try_new(UnknownDeleteDisk {
                 inner: mem2,
                 target_sec: 0,
@@ -6366,7 +6429,8 @@ mod tests {
                 "SlotDeleteOutcome::Unknown must transition FAT32 to io_faulted"
             );
             assert!(!ctx3.target_removed());
-            // Clear fault: subsequent create and metadata writeback must STILL fail closed!
+            // Clear fault: subsequent create, metadata writeback, acct preflight,
+            // and dirty fsinfo flush must STILL fail closed!
             unk3.armed.store(false, Ordering::Release);
             unk3.write_failed.store(false, Ordering::Release);
             assert_eq!(
@@ -6375,6 +6439,12 @@ mod tests {
                 Some(FsError::Io)
             );
             assert_eq!(keep.setattr(&SetAttr::default(), &ctx3), Err(FsError::Io));
+            assert_eq!(keep.check_acct_appendable(64), Err(FsError::Io));
+            {
+                let mut st3 = fs3.state.lock();
+                st3.fsinfo_dirty = true;
+                assert_eq!(fs3.flush_fsinfo_locked(&mut st3), Err(FsError::Io));
+            }
         }
 
         // 4. Failed `..` write during cross-dir rename must restore `..` cleanly
@@ -6399,9 +6469,18 @@ mod tests {
             let sub = fs
                 .create(&d1, "SUB", FileMode::directory(0o755), &ctx)
                 .unwrap();
+            let d1_cluster = fs.state.lock().metas.get(&d1.ino()).unwrap().first_cluster;
+            let d2_cluster = fs.state.lock().metas.get(&d2.ino()).unwrap().first_cluster;
             let sub_cluster = fs.state.lock().metas.get(&sub.ino()).unwrap().first_cluster;
             let sub_sec = fs.geom.cluster_byte_offset(sub_cluster).unwrap()
                 / u64::from(fs.geom.bytes_per_sector);
+            let read_dotdot_cluster = || -> u32 {
+                let raw = fs.read_dir_slot(&[sub_cluster], 1).unwrap();
+                let hi = u32::from(u16::from_le_bytes([raw[20], raw[21]]));
+                let lo = u32::from(u16::from_le_bytes([raw[26], raw[27]]));
+                (hi << 16) | lo
+            };
+            assert_eq!(read_dotdot_cluster(), d1_cluster);
             // Fault `..` write WITHOUT persisting -> rollback deletes dest and verifies old_dotdot.
             fault.persist_before_fail.store(false, Ordering::Release);
             fault.fail_write_sector.store(sub_sec, Ordering::Release);
@@ -6411,13 +6490,15 @@ mod tests {
                 !fs.is_io_faulted(),
                 "cleanly verified .. rollback must keep filesystem writable"
             );
+            assert_eq!(read_dotdot_cluster(), d1_cluster);
             assert!(fs.lookup(&d1, "SUB").is_ok());
             assert_eq!(fs.lookup(&d2, "SUB").err(), Some(FsError::NotFound));
 
-            // Now persist corrupted `..` before failing AND block restore write -> must fault closed!
+            // Now persist corrupted `..` (pointing to d2) before failing AND block restore write -> must fault closed!
             fault.persist_before_fail.store(true, Ordering::Release);
             let r2 = fs.rename(&d1, "SUB", &d2, "SUB", false, sub.ino(), None, &ctx);
             assert_eq!(r2, Err(FsError::Io));
+            assert_eq!(read_dotdot_cluster(), d2_cluster);
             assert!(
                 fs.is_io_faulted(),
                 "unrestorable partial .. write must transition FAT32 to io_faulted"

@@ -1014,7 +1014,13 @@ impl FileSystem for FuseFs {
                                         u64::from_le_bytes(reply[0..8].try_into().unwrap());
                                     if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
                                         context.mark_create_committed(raw_nodeid);
-                                        forget.commit_forget(raw_nodeid, 1);
+                                        context.defer_post_publish_cleanup(
+                                            crate::topology::PostPublishCleanup::FuseReservedForget {
+                                                reservation: forget
+                                                    .into_owned(Arc::clone(&self.channel)),
+                                                nodeid: raw_nodeid,
+                                            },
+                                        );
                                     }
                                 }
                                 return Err(err);
@@ -1023,10 +1029,12 @@ impl FileSystem for FuseFs {
                         if nodeid != FUSE_ROOT_ID {
                             context.mark_create_committed(nodeid);
                         }
-                        Ok(self.get_or_create_inode_with_reservation(
+                        Ok(self.get_or_create_inode_with_reservation_deferred(
                             nodeid,
                             stat.mode.file_type,
                             forget,
+                            None,
+                            Some(context),
                         )?)
                     }
                     Err((e, _)) => Err(e),
