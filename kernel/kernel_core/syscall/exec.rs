@@ -546,6 +546,7 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
     let Some(taken) = crate::process::take_exec_handoff(&process) else {
         return Err(SyscallError::EINTR);
     };
+    let invoking_subject = get_audit_subject();
     let peak = taken.peak;
     let result = exec_from_bytes(
         process,
@@ -569,7 +570,7 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
     let _ = audit::emit(
         AuditKind::Syscall,
         outcome,
-        get_audit_subject(),
+        invoking_subject,
         AuditObject::None,
         &[59, 0, 0, 0, 0, 0, 0],
         errno,
