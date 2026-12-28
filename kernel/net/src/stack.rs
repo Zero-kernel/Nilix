@@ -234,6 +234,26 @@ impl NetStats {
 // Packet Processing Result
 // ============================================================================
 
+/// Conntrack incarnation binding carried on a [`PreparedReply`] so delayed
+/// retries and queued handshake replies remain bound to the exact ingress flow
+/// that produced them and never clobber a replacement incarnation (B3-4 / B4-2 /
+/// R4-A4 / B4-4).
+#[cfg(feature = "conntrack")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreparedReplyCtPolicy {
+    /// Ordinary reply not yet bound to an ingress-observed TCP incarnation
+    /// (e.g. non-TCP, deferred outbound data, or manually built test frame).
+    Unconstrained,
+    /// Explicit firewall/socket RST generated for an originally untracked
+    /// packet. Preserved across retries so it can never acquire authority over
+    /// a replacement flow created later on the same 5-tuple (B4-2).
+    StatelessUntrackedRst,
+    /// Tracked TCP reply (RST OR socket-bound handshake reply: passive SYN-ACK,
+    /// active final ACK, simultaneous-open SYN-ACK) pinned to the exact
+    /// ingress-observed flow incarnation (B3-4 / R4-A4 / B4-4).
+    PinnedIncarnation(core::num::NonZeroU64),
+}
+
 /// A complete prepared egress frame whose policy decision and conntrack
 /// publication remain bound to the eventual device-queue operation. This is
 /// used by both ingress-generated replies and outbound frames parked on ARP.
@@ -246,6 +266,10 @@ pub struct PreparedReply {
     tx_context: Option<u64>,
     tcp_binding: Option<TcpReplyBinding>,
     tcp_close: Option<crate::conntrack::TcpCloseToken>,
+    /// Explicit conntrack incarnation policy for TCP replies (tracked
+    /// incarnation pin vs originally untracked stateless RST).
+    #[cfg(feature = "conntrack")]
+    tcp_ct_policy: PreparedReplyCtPolicy,
     stat: PreparedReplyStat,
     reject_count: u8,
     retry_not_before_ms: u64,
@@ -306,6 +330,8 @@ impl PreparedReply {
             tx_context: None,
             tcp_binding: None,
             tcp_close: None,
+            #[cfg(feature = "conntrack")]
+            tcp_ct_policy: PreparedReplyCtPolicy::Unconstrained,
             stat: PreparedReplyStat::None,
             reject_count: 0,
             retry_not_before_ms: 0,
@@ -316,6 +342,30 @@ impl PreparedReply {
             nft_gen: None,
             tx_device_pin: None,
         }
+    }
+
+    /// Pin a tracked TCP reply (RST or socket-bound handshake reply) to the
+    /// exact observed conntrack incarnation so delayed retries never clobber
+    /// or attach to a replacement flow on the same 5-tuple (B3-4 / R4-A4 / B4-4).
+    #[cfg(feature = "conntrack")]
+    #[inline]
+    fn pin_tcp_incarnation(&mut self, incarnation: core::num::NonZeroU64) {
+        self.tcp_ct_policy = PreparedReplyCtPolicy::PinnedIncarnation(incarnation);
+    }
+
+    #[cfg(all(test, feature = "conntrack"))]
+    #[inline]
+    fn pin_tcp_rst_incarnation(&mut self, incarnation: core::num::NonZeroU64) {
+        self.pin_tcp_incarnation(incarnation);
+    }
+
+    /// Mark an explicit firewall/socket RST generated for an originally
+    /// untracked packet so retries remain stateless and fail closed if a new
+    /// tracked flow later occupies the same 5-tuple (B4-2).
+    #[cfg(feature = "conntrack")]
+    #[inline]
+    fn mark_stateless_untracked_rst(&mut self) {
+        self.tcp_ct_policy = PreparedReplyCtPolicy::StatelessUntrackedRst;
     }
 
     /// Pin this deferred frame to the `(device_index, ownership_gen)` token
@@ -2233,7 +2283,7 @@ enum EgressFirewallDecision {
 }
 
 #[cfg(feature = "conntrack")]
-fn egress_ct_decision(
+fn egress_ct_decision_and_observation(
     net_ns_id: u64,
     proto: Ipv4Proto,
     src_ip: Ipv4Addr,
@@ -2241,7 +2291,10 @@ fn egress_ct_decision(
     src_port: Option<u16>,
     dst_port: Option<u16>,
     egress_class: PreparedEgressClass,
-) -> Option<crate::conntrack::CtDecision> {
+) -> (
+    Option<crate::conntrack::CtDecision>,
+    crate::conntrack::CtIngressObservation,
+) {
     use crate::conntrack::{conntrack_table, CtDecision, FlowKey};
 
     let proto_u8 = match proto {
@@ -2258,9 +2311,10 @@ fn egress_ct_decision(
         src_port.unwrap_or(0),
         dst_port.unwrap_or(0),
     );
-    let entry = conntrack_table().lookup(&key);
+    let table = conntrack_table();
+    let (entry, obs) = table.lookup_with_observation(&key);
 
-    match egress_class {
+    let decision = match egress_class {
         PreparedEgressClass::IngressReply => Some(match entry {
             Some(_) => CtDecision::Established,
             None => CtDecision::Related,
@@ -2276,7 +2330,55 @@ fn egress_ct_decision(
                 CtDecision::New
             }
         }),
-    }
+    };
+    (decision, obs)
+}
+
+#[cfg(feature = "conntrack")]
+fn egress_ct_decision_and_incarnation(
+    net_ns_id: u64,
+    proto: Ipv4Proto,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+    egress_class: PreparedEgressClass,
+) -> (
+    Option<crate::conntrack::CtDecision>,
+    Option<core::num::NonZeroU64>,
+) {
+    let (decision, obs) = egress_ct_decision_and_observation(
+        net_ns_id,
+        proto,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        egress_class,
+    );
+    (decision, obs.committed_incarnation())
+}
+
+#[cfg(feature = "conntrack")]
+fn egress_ct_decision(
+    net_ns_id: u64,
+    proto: Ipv4Proto,
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: Option<u16>,
+    dst_port: Option<u16>,
+    egress_class: PreparedEgressClass,
+) -> Option<crate::conntrack::CtDecision> {
+    egress_ct_decision_and_incarnation(
+        net_ns_id,
+        proto,
+        src_ip,
+        dst_ip,
+        src_port,
+        dst_port,
+        egress_class,
+    )
+    .0
 }
 
 /// Evaluate a prepared frame against the egress firewall.
@@ -4649,23 +4751,23 @@ fn process_tcp(
     // Conntrack: Update connection tracking state (used by firewall).
     // On loopback RX, the TX side already committed this packet's conntrack
     // transition; query read-only to avoid double-updating the shared flow.
+    // Capture `CtIngressObservation` atomically during the SINGLE classification
+    // so reply-policy construction never performs a second racy lookup (R5-A4 / B5-3).
     #[cfg(feature = "conntrack")]
-    let (ct_decision, ct_exhausted) = if is_loopback {
-        (
-            egress_ct_decision(
-                net_ns_id.0,
-                Ipv4Proto::Tcp,
-                ip_hdr.src,
-                ip_hdr.dst,
-                Some(tcp_hdr.src_port),
-                Some(tcp_hdr.dst_port),
-                PreparedEgressClass::DeferredOutbound,
-            ),
-            false,
-        )
+    let (ct_decision, ct_obs, ct_exhausted) = if is_loopback {
+        let (decision, obs) = egress_ct_decision_and_observation(
+            net_ns_id.0,
+            Ipv4Proto::Tcp,
+            ip_hdr.src,
+            ip_hdr.dst,
+            Some(tcp_hdr.src_port),
+            Some(tcp_hdr.dst_port),
+            PreparedEgressClass::DeferredOutbound,
+        );
+        (decision, obs, false)
     } else {
-        use crate::conntrack::ct_process_tcp;
-        let r = ct_process_tcp(
+        use crate::conntrack::ct_process_tcp_with_observation;
+        let (r, obs) = ct_process_tcp_with_observation(
             // Include network namespace in conntrack key.
             net_ns_id.0,
             ip_hdr.src,
@@ -4676,10 +4778,16 @@ fn process_tcp(
             tcp_payload.len(),
             now_ms,
         );
-        (Some(r.decision), r.resource_exhausted)
+        (Some(r.decision), obs, r.resource_exhausted)
     };
+    #[cfg(feature = "conntrack")]
+    let ct_incarnation = ct_obs.committed_incarnation();
     #[cfg(not(feature = "conntrack"))]
-    let (ct_decision, ct_exhausted): (Option<crate::conntrack::CtDecision>, bool) = (None, false);
+    let (ct_decision, ct_incarnation, ct_exhausted): (
+        Option<crate::conntrack::CtDecision>,
+        Option<core::num::NonZeroU64>,
+        bool,
+    ) = (None, None, false);
 
     // Conntrack admission failure is fail-closed before firewall.
     if ct_exhausted {
@@ -4704,9 +4812,18 @@ fn process_tcp(
         });
     };
     let fw_verdict = fw_table.evaluate(&fw_packet);
-    if let Some(result) =
+    #[cfg_attr(not(feature = "conntrack"), allow(unused_mut))]
+    if let Some(mut result) =
         apply_firewall_verdict(&fw_verdict, &fw_packet, ip_hdr, eth_hdr, payload, now_ms)
     {
+        #[cfg(feature = "conntrack")]
+        if let ProcessResult::Reply(ref mut reply) = result {
+            if let Some(incarnation) = ct_obs.reply_pin_incarnation() {
+                reply.pin_tcp_incarnation(incarnation);
+            } else {
+                reply.mark_stateless_untracked_rst();
+            }
+        }
         return result;
     }
     if nft_has_active_hooks() {
@@ -4723,7 +4840,8 @@ fn process_tcp(
             0,
             ct_decision,
         );
-        if let Some(result) = apply_nft_ipv4_verdict(
+        #[cfg_attr(not(feature = "conntrack"), allow(unused_mut))]
+        if let Some(mut result) = apply_nft_ipv4_verdict(
             nft_v,
             Some(Ipv4Proto::Tcp),
             ip_hdr,
@@ -4732,6 +4850,14 @@ fn process_tcp(
             payload,
             now_ms,
         ) {
+            #[cfg(feature = "conntrack")]
+            if let ProcessResult::Reply(ref mut reply) = result {
+                if let Some(incarnation) = ct_obs.reply_pin_incarnation() {
+                    reply.pin_tcp_incarnation(incarnation);
+                } else {
+                    reply.mark_stateless_untracked_rst();
+                }
+            }
             return result;
         }
     }
@@ -4747,7 +4873,8 @@ fn process_tcp(
     let mut reply_binding = None;
     let mut ingress_handshake_committed = false;
     let mut ingress_closed = None;
-    let response = socket_table().process_tcp_segment(
+    let mut ct_handshake_committed = false;
+    let response = socket_table().process_tcp_segment_with_ct_binding(
         net_ns_id,
         ip_hdr.src,
         ip_hdr.dst,
@@ -4757,17 +4884,23 @@ fn process_tcp(
         &mut reply_binding,
         &mut ingress_handshake_committed,
         &mut ingress_closed,
+        &mut ct_handshake_committed,
+        crate::conntrack::CtIngressBinding::Tracked(ct_incarnation),
     );
 
     #[cfg(feature = "conntrack")]
-    if ingress_handshake_committed {
-        if !crate::conntrack::ct_commit_tcp_ingress_handshake(
-            net_ns_id.0,
-            ip_hdr.src,
-            ip_hdr.dst,
-            tcp_hdr.src_port,
-            tcp_hdr.dst_port,
-        ) {
+    if ingress_handshake_committed && !ct_handshake_committed {
+        let committed = ct_incarnation.is_some_and(|incarnation| {
+            crate::conntrack::ct_commit_tcp_ingress_handshake_for_incarnation(
+                net_ns_id.0,
+                ip_hdr.src,
+                ip_hdr.dst,
+                tcp_hdr.src_port,
+                tcp_hdr.dst_port,
+                incarnation,
+            )
+        });
+        if !committed {
             return ProcessResult::Dropped(DropReason::ConntrackInvalid);
         }
     }
@@ -4779,6 +4912,9 @@ fn process_tcp(
         if resp_seg.is_empty() {
             return ProcessResult::Handled;
         }
+        #[cfg(feature = "conntrack")]
+        let is_rst_reply = parse_tcp_header(&resp_seg)
+            .is_ok_and(|hdr| (hdr.flags & crate::tcp::TCP_FLAG_RST) != 0);
         // The completing ACK advances SynRecv→Established.
         // use parse_tcp_header instead of a fragile byte offset.
         let frame = match try_prepare_tcp_reply_frame(
@@ -4795,6 +4931,16 @@ fn process_tcp(
         let mut reply = PreparedReply::new(frame);
         reply.bind_tcp(reply_binding);
         reply.tcp_close = ingress_closed;
+        #[cfg(feature = "conntrack")]
+        if let Some(incarnation) = ct_obs.reply_pin_incarnation() {
+            // Pin EVERY tracked TCP reply (RST, passive SYN-ACK, active final
+            // ACK, simultaneous-open SYN-ACK, challenge ACK) to the exact
+            // ingress-observed conntrack incarnation without a second tuple
+            // lookup (R4-A4 / B4-4 / R5-A4 / B5-3).
+            reply.pin_tcp_incarnation(incarnation);
+        } else if is_rst_reply {
+            reply.mark_stateless_untracked_rst();
+        }
         return ProcessResult::Reply(reply);
     }
 
@@ -5936,6 +6082,21 @@ mod tx_auth {
         /// `Weak<NetNamespace>` refs). Paired with `quiesce_device_tx()` after
         /// `move_device` bumps the seqlock generation, no frame from a prior
         /// owner can be enqueued after `move_device` returns.
+        #[cfg(test)]
+        pub(super) fn from_handle_for_test(
+            dev: NetDeviceHandle,
+            device_index: u32,
+            owner_ns_id: u64,
+            ownership_gen: u64,
+        ) -> Self {
+            Self {
+                dev,
+                device_index,
+                owner_ns_id,
+                ownership_gen,
+            }
+        }
+
         pub(super) fn capabilities(&self) -> crate::DeviceCaps {
             self.dev.lock().capabilities()
         }
@@ -5968,6 +6129,21 @@ mod tx_auth {
         }
 
         pub(super) fn transmit_ref(&self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
+            self.transmit_ref_on_accept(buf, || {})
+        }
+
+        /// Transmit `buf` under `self.dev.lock()` and, strictly on `Ok(())`,
+        /// invoke `on_accept` BEFORE dropping `self.dev.lock()`. Because
+        /// `AuthorizedRxDevice::receive_one_if_owned` must acquire `self.dev.lock()`
+        /// to pop any received frame, conntrack settlement and socket
+        /// `queue_marker` publication performed inside `on_accept` are
+        /// guaranteed globally visible before any RX thread can observe a peer
+        /// response (R4-A2). On `Err(...)`, `on_accept` is never invoked.
+        pub(super) fn transmit_ref_on_accept<A: FnOnce()>(
+            &self,
+            buf: NetBuf,
+            on_accept: A,
+        ) -> Result<(), (TxError, NetBuf)> {
             let mut device = self.dev.lock();
             if !crate::socket::netns_device_ownership_matches(
                 self.device_index,
@@ -5986,7 +6162,11 @@ mod tx_auth {
             ) {
                 return Err((TxError::LinkDown, buf));
             }
-            device.transmit(buf)
+            let res = device.transmit(buf);
+            if res.is_ok() {
+                on_accept();
+            }
+            res
         }
 
         pub(super) fn transmit(self, buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
@@ -7674,7 +7854,7 @@ fn transmit_veth(
     #[cfg(feature = "conntrack")]
     {
         use crate::conntrack::{
-            ct_egress_tcp, ct_egress_tcp_with_commit, ct_egress_udp, CtEgressResult,
+            ct_egress_tcp, ct_egress_tcp_with_hooks, ct_egress_udp, CtEgressResult,
         };
 
         let outcome = match proto {
@@ -7690,7 +7870,8 @@ fn transmit_veth(
                     let mut operation = socket_table()
                         .lock_tcp_reply_operation(binding, &tcp)
                         .ok_or(TxError::InvalidBuffer)?;
-                    let outcome = ct_egress_tcp_with_commit(
+                    let queue_marker = operation.queue_marker();
+                    let outcome = ct_egress_tcp_with_hooks(
                         net_ns_id,
                         effective_src,
                         dst_ip,
@@ -7699,7 +7880,9 @@ fn transmit_veth(
                         tcp.flags,
                         payload.len() - header_len,
                         now_ms,
+                        None,
                         || Ok(()),
+                        || queue_marker.mark_queued(now_ms),
                         || operation.commit(&tcp, now_ms),
                     );
                     drop(operation);
@@ -7743,7 +7926,9 @@ fn transmit_veth(
 
         match outcome {
             CtEgressResult::Committed(_) => send_hop(ip_pkt),
+            CtEgressResult::Rejected(res) if res.resource_exhausted => Err(TxError::NoBuffers),
             CtEgressResult::Rejected(_) => Err(TxError::InvalidBuffer),
+            CtEgressResult::Contended => Err(TxError::QueueFull),
             CtEgressResult::QueueFailed(error) => Err(error),
             CtEgressResult::QueuedOwnerStale(_) => Err(TxError::InvalidBuffer),
             CtEgressResult::StateLost { .. } => Err(TxError::IoError),
@@ -8490,6 +8675,7 @@ fn process_softirq_ipv4_result(
         hop: next_hop,
         pkt: next_ip_pkt,
     };
+    #[cfg_attr(not(feature = "conntrack"), allow(unused_mut))]
     let mut slot: Option<SoftnetSlotReservation> = None;
     if complete_prepared_reply_transaction(reply, now_ms, net_ns_id, stats, true, || {
         slot = Some(reserve_softnet_slot(cpu)?);
@@ -9525,7 +9711,11 @@ pub(crate) fn loopback_udp_direct_admit(
         );
         match outcome {
             CtEgressResult::Committed(_) => {}
+            CtEgressResult::Rejected(res) if res.resource_exhausted => {
+                return Err(TxError::NoBuffers)
+            }
             CtEgressResult::Rejected(_) => return Err(TxError::InvalidBuffer),
+            CtEgressResult::Contended => return Err(TxError::QueueFull),
             CtEgressResult::QueueFailed(error) => return Err(error),
             CtEgressResult::QueuedOwnerStale(_) => return Err(TxError::InvalidBuffer),
             CtEgressResult::StateLost { .. } => return Err(TxError::IoError),
@@ -9653,12 +9843,13 @@ fn transmit_loopback(
     let pending_item = prepare_loopback_direct_item(
         src_ip, dst_ip, proto, eff_ttl, dscp_ecn, payload, net_ns_id, now_ms,
     )?;
+    #[cfg_attr(not(feature = "conntrack"), allow(unused_mut))]
     let mut slot: Option<SoftnetSlotReservation> = None;
 
     #[cfg(feature = "conntrack")]
     {
         use crate::conntrack::{
-            ct_egress_tcp, ct_egress_tcp_with_commit, ct_egress_udp, CtEgressResult,
+            ct_egress_tcp, ct_egress_tcp_with_hooks, ct_egress_udp, CtEgressResult,
         };
 
         let outcome = match proto {
@@ -9674,7 +9865,8 @@ fn transmit_loopback(
                     let mut operation = socket_table()
                         .lock_tcp_reply_operation(binding, &tcp)
                         .ok_or(TxError::InvalidBuffer)?;
-                    let outcome = ct_egress_tcp_with_commit(
+                    let queue_marker = operation.queue_marker();
+                    let outcome = ct_egress_tcp_with_hooks(
                         net_ns_id,
                         src_ip,
                         dst_ip,
@@ -9683,10 +9875,12 @@ fn transmit_loopback(
                         tcp.flags,
                         payload.len() - header_len,
                         now_ms,
+                        None,
                         || {
                             slot = Some(reserve_softnet_slot(cpu)?);
                             Ok(())
                         },
+                        || queue_marker.mark_queued(now_ms),
                         || operation.commit(&tcp, now_ms),
                     );
                     drop(operation);
@@ -9749,7 +9943,11 @@ fn transmit_loopback(
                 kick_net_rx_softirq(cpu);
                 return Ok(());
             }
+            CtEgressResult::Rejected(res) if res.resource_exhausted => {
+                return Err(TxError::NoBuffers)
+            }
             CtEgressResult::Rejected(_) => return Err(TxError::InvalidBuffer),
+            CtEgressResult::Contended => return Err(TxError::QueueFull),
             CtEgressResult::QueueFailed(error) => return Err(error),
             CtEgressResult::QueuedOwnerStale(_) => return Err(TxError::InvalidBuffer),
             CtEgressResult::StateLost { .. } => return Err(TxError::IoError),
@@ -10083,12 +10281,243 @@ where
     dispatch_eth0_tx_offload_with_tap(caps, frame, proto, gso_mss, |_| {}, emit)
 }
 
-fn transmit_eth0_with_offload(
+/// Per-segment software GSO transmission with independent conntrack settlement
+/// per physical MSS segment (R5-A2 / B5-1 / R5-A3 / B5-2):
+/// - DMA buffer allocation runs BEFORE entering conntrack so `NoBuffers` rolls
+///   back zero state.
+/// - Each segment settles conntrack using ONLY its own wire flags (e.g. FIN is
+///   present strictly on the final segment) and exact payload length, right
+///   inside `tx_seg` before releasing `dev.lock()`.
+/// - Partial failure on segment k > 1 never commits an unsent FIN or unsent
+///   payload bytes and never violates `QueueFailed` / deferred-drain invariants.
+/// Apply optional hardware TX checksum offload to a fully checksummed single
+/// Ethernet+IPv4+TCP/UDP segment AFTER POSTROUTING NAT and outgoing packet
+/// tapping so NAT always validates a complete checksum and the partial
+/// pseudo-header seed reflects the translated addresses (R6-A2 / B6-1 / C-MAJOR 2).
+#[cfg(feature = "conntrack")]
+fn apply_post_nat_tx_csum_offload(caps: crate::DeviceCaps, buf: &mut NetBuf, proto: Ipv4Proto) {
+    if !caps.tx_checksum || !matches!(proto, Ipv4Proto::Tcp | Ipv4Proto::Udp) {
+        return;
+    }
+    let data = buf.data_mut();
+    if data.len() < ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN {
+        return;
+    }
+    let ihl = usize::from(data[ETH_HEADER_SIZE] & 0x0f) * 4;
+    if ihl < IPV4_HEADER_MIN_LEN || data.len() < ETH_HEADER_SIZE + ihl {
+        return;
+    }
+    let l4_off = ETH_HEADER_SIZE + ihl;
+    let (l4_proto, csum_offset): (u8, u16) = match proto {
+        Ipv4Proto::Tcp => (crate::tcp::TCP_PROTO, 16),
+        Ipv4Proto::Udp => (crate::udp::UDP_PROTO, 6),
+        _ => return,
+    };
+    if data.len() < l4_off + usize::from(csum_offset) + 2 {
+        return;
+    }
+    let src_ip = Ipv4Addr([
+        data[ETH_HEADER_SIZE + 12],
+        data[ETH_HEADER_SIZE + 13],
+        data[ETH_HEADER_SIZE + 14],
+        data[ETH_HEADER_SIZE + 15],
+    ]);
+    let dst_ip = Ipv4Addr([
+        data[ETH_HEADER_SIZE + 16],
+        data[ETH_HEADER_SIZE + 17],
+        data[ETH_HEADER_SIZE + 18],
+        data[ETH_HEADER_SIZE + 19],
+    ]);
+    let l4_len = (data.len() - l4_off) as u16;
+    let partial = compute_ipv4_partial_pseudo_csum(src_ip, dst_ip, l4_proto, l4_len);
+    let csum_pos = l4_off + usize::from(csum_offset);
+    data[csum_pos..csum_pos + 2].copy_from_slice(&partial.to_be_bytes());
+    buf.set_tx_offload(crate::TxOffload::Csum {
+        csum_start: l4_off as u16,
+        csum_offset,
+    });
+}
+
+#[cfg(feature = "conntrack")]
+#[allow(clippy::too_many_arguments)]
+fn transmit_sw_gso_segments_with_conntrack<AllocSeg, TxSeg>(
+    caps: crate::DeviceCaps,
+    net_ns_id: u64,
+    eth0_ip_for_nat: Ipv4Addr,
+    frame_bytes: &mut [u8],
+    proto: Ipv4Proto,
+    gso_mss: u16,
+    ct_now_ms: u64,
+    mut alloc_seg_buf: AllocSeg,
+    mut tx_seg: TxSeg,
+) -> Result<(), TxError>
+where
+    AllocSeg: FnMut() -> Result<NetBuf, TxError>,
+    TxSeg: FnMut(NetBuf, &mut dyn FnMut()) -> Result<(), (TxError, NetBuf)>,
+{
+    use crate::conntrack::{ct_egress_tcp_on_accept, ct_egress_udp_on_accept, CtEgressResult};
+
+    let mut accepted_segments: usize = 0;
+    let mut tx_err: Option<TxError> = None;
+
+    let mut emit_segment = |seg_bytes: &[u8]| {
+        if tx_err.is_some() {
+            return;
+        }
+        let step_res: Result<(), TxError> = (|| {
+            if seg_bytes.len() <= ETH_HEADER_SIZE {
+                return Err(TxError::InvalidBuffer);
+            }
+            let (ip_hdr, _opts, l4_bytes) =
+                parse_ipv4(&seg_bytes[ETH_HEADER_SIZE..]).map_err(|_| TxError::InvalidBuffer)?;
+            // Allocate segment buffer strictly BEFORE entering conntrack so
+            // `NoBuffers` never creates or mutates a conntrack entry (R5-A2 / B5-1).
+            let mut seg_buf = alloc_seg_buf()?;
+            let dst = seg_buf
+                .push_tail(seg_bytes.len())
+                .ok_or(TxError::InvalidBuffer)?;
+            dst.copy_from_slice(seg_bytes);
+
+            let mut run_seg_tx =
+                |mut buf: NetBuf, on_accept: &mut dyn FnMut()| -> Result<(), TxError> {
+                    // Apply POSTROUTING NAT to the fully checksummed segment FIRST
+                    // so NAT checksum validation succeeds even when `caps.tx_checksum`
+                    // is enabled (R6-A2 / B6-1 / C-MAJOR 2).
+                    if crate::nat::has_nat_or_forward(net_ns_id) && buf.len() > ETH_HEADER_SIZE {
+                        let nat_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+                        if crate::nat::apply_postrouting_nat(
+                            net_ns_id,
+                            crate::route::IFINDEX_ETH0,
+                            Some(eth0_ip_for_nat),
+                            &mut buf.data_mut()[ETH_HEADER_SIZE..],
+                            nat_now_ms,
+                        ) == crate::nat::NatPostroutingOutcome::Drop
+                        {
+                            return Err(TxError::FirewallDenied);
+                        }
+                    }
+                    // Tap the post-NAT fully checksummed packet before replacing
+                    // its L4 checksum with any hardware offload partial seed.
+                    crate::packet_sock::tap_packet_frame(
+                        net_ns_id,
+                        crate::route::IFINDEX_ETH0,
+                        crate::packet_sock::ARPHRD_ETHER,
+                        crate::packet_sock::PACKET_OUTGOING,
+                        buf.data(),
+                    );
+                    apply_post_nat_tx_csum_offload(caps, &mut buf, proto);
+                    let mut accepted_here = false;
+                    let res = tx_seg(buf, &mut || {
+                        accepted_here = true;
+                        on_accept();
+                    })
+                    .map_err(|(error, _returned)| error);
+                    if accepted_here {
+                        accepted_segments = accepted_segments.saturating_add(1);
+                    }
+                    res
+                };
+
+            let outcome = match proto {
+                Ipv4Proto::Tcp => {
+                    let tcp = parse_tcp_header(l4_bytes).map_err(|_| TxError::InvalidBuffer)?;
+                    let header_len = tcp.header_len();
+                    if header_len < TCP_HEADER_MIN_LEN || header_len > l4_bytes.len() {
+                        return Err(TxError::InvalidBuffer);
+                    }
+                    ct_egress_tcp_on_accept(
+                        net_ns_id,
+                        ip_hdr.src,
+                        ip_hdr.dst,
+                        tcp.src_port,
+                        tcp.dst_port,
+                        tcp.flags,
+                        l4_bytes.len() - header_len,
+                        ct_now_ms,
+                        move |on_accept| run_seg_tx(seg_buf, on_accept),
+                    )
+                }
+                Ipv4Proto::Udp => {
+                    let udp = parse_udp_header(l4_bytes).map_err(|_| TxError::InvalidBuffer)?;
+                    if udp.length as usize != l4_bytes.len() || l4_bytes.len() < UDP_HEADER_LEN {
+                        return Err(TxError::InvalidBuffer);
+                    }
+                    ct_egress_udp_on_accept(
+                        net_ns_id,
+                        ip_hdr.src,
+                        ip_hdr.dst,
+                        udp.src_port,
+                        udp.dst_port,
+                        l4_bytes.len() - UDP_HEADER_LEN,
+                        ct_now_ms,
+                        move |on_accept| run_seg_tx(seg_buf, on_accept),
+                    )
+                }
+                _ => return run_seg_tx(seg_buf, &mut || {}),
+            };
+            match outcome {
+                CtEgressResult::Committed(_) => Ok(()),
+                // Preserve resource-exhaustion semantics (`NoBuffers` / `ENOBUFS`)
+                // instead of misreporting `EPERM` (B7-3), and never return
+                // `TxError::InvalidBuffer` so outer GSO callers never replay
+                // already-accepted segments (R6-A3 / B6-2).
+                CtEgressResult::Rejected(res) => Err(if res.resource_exhausted {
+                    TxError::NoBuffers
+                } else if accepted_segments > 0 {
+                    TxError::IoError
+                } else {
+                    TxError::FirewallDenied
+                }),
+                CtEgressResult::Contended => {
+                    Err(if proto == Ipv4Proto::Udp && accepted_segments > 0 {
+                        TxError::NoBuffers
+                    } else {
+                        TxError::QueueFull
+                    })
+                }
+                CtEgressResult::QueueFailed(error) => Err(error),
+                CtEgressResult::QueuedOwnerStale(_) => Err(TxError::IoError),
+                CtEgressResult::StateLost { .. } => Err(TxError::IoError),
+            }
+        })();
+        if let Err(err) = step_res {
+            tx_err = Some(err);
+        }
+    };
+
+    let seg_res = match proto {
+        Ipv4Proto::Udp => {
+            crate::gso_gro::segment_udp_v4_gso(frame_bytes, gso_mss, &mut emit_segment)
+        }
+        Ipv4Proto::Tcp => {
+            crate::virtio_net::segment_tcp_v4_gso(frame_bytes, gso_mss, &mut emit_segment)
+        }
+        _ => Err(TxError::InvalidBuffer),
+    };
+    let final_res = match (seg_res, tx_err) {
+        (_, Some(err)) => Err(err),
+        (Err(err), None) => Err(err),
+        (Ok(_), None) => Ok(()),
+    };
+    match final_res {
+        Err(TxError::InvalidBuffer) if accepted_segments > 0 => Err(TxError::IoError),
+        // Prevent a partially transmitted UDP GSO batch from surfacing as
+        // retryable `QueueFull` / `EAGAIN` (which would cause userspace to
+        // resend segment 1 from offset 0) (R7-A3).
+        Err(TxError::QueueFull) if proto == Ipv4Proto::Udp && accepted_segments > 0 => {
+            Err(TxError::NoBuffers)
+        }
+        other => other,
+    }
+}
+
+fn transmit_eth0_with_offload_on_accept(
     dev: &tx_auth::AuthorizedTxDevice,
     net_ns_id: u64,
     mut buf: NetBuf,
     proto: Ipv4Proto,
     gso_mss: Option<u16>,
+    on_accept: &mut dyn FnMut(),
 ) -> Result<(), TxError> {
     let caps = dev.capabilities();
     // Single-buffer fast path: reuse `buf` in place without an extra DMA allocation
@@ -10114,11 +10543,14 @@ fn transmit_eth0_with_offload(
             },
         )?;
         buf.set_tx_offload(selected_offload);
-        return dev.transmit_ref(buf).map_err(|(error, _returned)| error);
+        return dev
+            .transmit_ref_on_accept(buf, on_accept)
+            .map_err(|(error, _returned)| error);
     }
     // Software GSO fallback path: tap each checksummed MSS segment (not the
     // checksum-zeroed aggregate) and transmit in individual DMA buffers.
-    dispatch_eth0_tx_offload_with_tap(
+    let mut accepted_once = false;
+    let res = dispatch_eth0_tx_offload_with_tap(
         caps,
         buf.data_mut(),
         proto,
@@ -10140,10 +10572,22 @@ fn transmit_eth0_with_offload(
                 .ok_or(TxError::InvalidBuffer)?;
             dst.copy_from_slice(seg_bytes);
             seg_buf.set_tx_offload(offload);
-            dev.transmit_ref(seg_buf)
-                .map_err(|(error, _returned)| error)
+            dev.transmit_ref_on_accept(seg_buf, || {
+                if !accepted_once {
+                    accepted_once = true;
+                    on_accept();
+                }
+            })
+            .map_err(|(error, _returned)| error)
         },
-    )
+    );
+    match res {
+        Err(TxError::InvalidBuffer) if accepted_once => Err(TxError::IoError),
+        Err(TxError::QueueFull) if proto == Ipv4Proto::Udp && accepted_once => {
+            Err(TxError::NoBuffers)
+        }
+        other => other,
+    }
 }
 
 fn build_frame_and_transmit_opts(
@@ -10817,30 +11261,80 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
     // closure strictly AFTER conntrack validation so rejected packets never
     // allocate a NAT binding and NAT Drop rolls back conntrack cleanly.
     let eth0_ip_for_nat = cfg.our_ip;
-    let transmit_eth0 = move |mut buf: NetBuf| -> Result<(), TxError> {
-        if crate::nat::has_nat_or_forward(net_ns_id) && buf.len() > ETH_HEADER_SIZE {
-            let nat_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
-            if crate::nat::apply_postrouting_nat(
+
+    #[cfg(feature = "conntrack")]
+    if let (Some(gso_mss), true) = (effective_gso_mss, tcp_binding.is_none()) {
+        let dev_caps = dev.capabilities();
+        // Route TCP GSO through the per-segment software GSO path whenever
+        // hardware TSO4 is unavailable OR POSTROUTING NAT/forwarding is active
+        // on this namespace so NAT always validates complete per-segment
+        // checksums instead of a zeroed aggregate TSO checksum (B8-2).
+        let sw_gso = !(proto == Ipv4Proto::Tcp
+            && dev_caps.tso4
+            && dev_caps.tx_checksum
+            && !crate::nat::has_nat_or_forward(net_ns_id));
+        if sw_gso {
+            let ct_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+            return transmit_sw_gso_segments_with_conntrack(
+                dev_caps,
                 net_ns_id,
-                crate::route::IFINDEX_ETH0,
-                Some(eth0_ip_for_nat),
-                &mut buf.data_mut()[ETH_HEADER_SIZE..],
-                nat_now_ms,
-            ) == crate::nat::NatPostroutingOutcome::Drop
-            {
-                return Err(TxError::FirewallDenied);
-            }
+                eth0_ip_for_nat,
+                buf.data_mut(),
+                proto,
+                gso_mss,
+                ct_now_ms,
+                || {
+                    let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+                    NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)
+                },
+                |seg_buf, on_accept| dev.transmit_ref_on_accept(seg_buf, on_accept),
+            );
         }
-        transmit_eth0_with_offload(&dev, net_ns_id, buf, proto, effective_gso_mss)
-    };
+    }
+
+    let transmit_eth0 =
+        move |mut buf: NetBuf, on_accept: &mut dyn FnMut()| -> Result<(), TxError> {
+            if crate::nat::has_nat_or_forward(net_ns_id) && buf.len() > ETH_HEADER_SIZE {
+                // Never submit an unsegmented, zero-checksum TCP GSO aggregate
+                // to POSTROUTING NAT (either on `--no-default-features` or if
+                // NAT activated concurrently after the software-GSO check).
+                // Returning `InvalidBuffer` strictly BEFORE device acceptance
+                // rolls back conntrack cleanly and triggers the outer caller's
+                // individual-segment fallback with valid checksums (R9-A1 / B9-1).
+                if proto == Ipv4Proto::Tcp && effective_gso_mss.is_some() {
+                    return Err(TxError::InvalidBuffer);
+                }
+                let nat_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+                if crate::nat::apply_postrouting_nat(
+                    net_ns_id,
+                    crate::route::IFINDEX_ETH0,
+                    Some(eth0_ip_for_nat),
+                    &mut buf.data_mut()[ETH_HEADER_SIZE..],
+                    nat_now_ms,
+                ) == crate::nat::NatPostroutingOutcome::Drop
+                {
+                    return Err(TxError::FirewallDenied);
+                }
+            }
+            transmit_eth0_with_offload_on_accept(
+                &dev,
+                net_ns_id,
+                buf,
+                proto,
+                effective_gso_mss,
+                on_accept,
+            )
+        };
 
     #[cfg(feature = "conntrack")]
     {
         use crate::conntrack::{
-            ct_egress_tcp, ct_egress_tcp_with_commit, ct_egress_udp, CtEgressResult,
+            ct_egress_tcp_on_accept, ct_egress_tcp_with_accept_hooks, ct_egress_udp_on_accept,
+            CtEgressResult,
         };
 
         let ct_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
+
         let outcome = match proto {
             Ipv4Proto::Tcp => {
                 let ValidatedTransport::Tcp(tcp) = transport else {
@@ -10854,7 +11348,8 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
                     let mut operation = socket_table()
                         .lock_tcp_reply_operation(binding, &tcp)
                         .ok_or(TxError::InvalidBuffer)?;
-                    let outcome = ct_egress_tcp_with_commit(
+                    let queue_marker = operation.queue_marker();
+                    let outcome = ct_egress_tcp_with_accept_hooks(
                         net_ns_id,
                         eth_src,
                         dst_ip,
@@ -10863,13 +11358,15 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
                         tcp.flags,
                         payload.len() - header_len,
                         ct_now_ms,
-                        move || transmit_eth0(buf),
+                        None,
+                        move |on_accept| transmit_eth0(buf, on_accept),
+                        || queue_marker.mark_queued(ct_now_ms),
                         || operation.commit(&tcp, ct_now_ms),
                     );
                     drop(operation);
                     outcome
                 } else {
-                    ct_egress_tcp(
+                    ct_egress_tcp_on_accept(
                         net_ns_id,
                         eth_src,
                         dst_ip,
@@ -10878,7 +11375,7 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
                         tcp.flags,
                         payload.len() - header_len,
                         ct_now_ms,
-                        move || transmit_eth0(buf),
+                        move |on_accept| transmit_eth0(buf, on_accept),
                     )
                 }
             }
@@ -10889,7 +11386,7 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
                 if udp.length as usize != payload.len() || payload.len() < UDP_HEADER_LEN {
                     return Err(TxError::InvalidBuffer);
                 }
-                ct_egress_udp(
+                ct_egress_udp_on_accept(
                     net_ns_id,
                     eth_src,
                     dst_ip,
@@ -10897,19 +11394,25 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
                     udp.dst_port,
                     payload.len() - UDP_HEADER_LEN,
                     ct_now_ms,
-                    move || transmit_eth0(buf),
+                    move |on_accept| transmit_eth0(buf, on_accept),
                 )
             }
             _ => {
-                return transmit_eth0(buf);
+                return transmit_eth0(buf, &mut || {});
             }
         };
 
         return match outcome {
             CtEgressResult::Committed(_) => Ok(()),
-            CtEgressResult::Rejected(_) => Err(TxError::InvalidBuffer),
+            CtEgressResult::Rejected(res) if res.resource_exhausted => Err(TxError::NoBuffers),
+            CtEgressResult::Rejected(_) => Err(if effective_gso_mss.is_some() {
+                TxError::FirewallDenied
+            } else {
+                TxError::InvalidBuffer
+            }),
+            CtEgressResult::Contended => Err(TxError::QueueFull),
             CtEgressResult::QueueFailed(error) => Err(error),
-            CtEgressResult::QueuedOwnerStale(_) => Err(TxError::InvalidBuffer),
+            CtEgressResult::QueuedOwnerStale(_) => Err(TxError::IoError),
             CtEgressResult::StateLost { .. } => Err(TxError::IoError),
         };
     }
@@ -10926,7 +11429,8 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
             let mut operation = socket_table()
                 .lock_tcp_reply_operation(binding, &tcp)
                 .ok_or(TxError::InvalidBuffer)?;
-            let result = transmit_eth0(buf);
+            let queue_marker = operation.queue_marker();
+            let result = transmit_eth0(buf, &mut || queue_marker.mark_queued(0));
             let result = match result {
                 Ok(()) if operation.commit(&tcp, 0) => Ok(()),
                 Ok(()) => Err(TxError::InvalidBuffer),
@@ -10935,7 +11439,7 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
             drop(operation);
             return result;
         }
-        transmit_eth0(buf)
+        transmit_eth0(buf, &mut || {})
     }
 }
 
@@ -11077,9 +11581,13 @@ pub fn transmit_prepared_reply(
             ));
         }
     }
-    transmit_prepared_reply_with_queue(reply, now_ms, net_ns_id, stats, move |buf| {
-        dev.transmit(buf)
-    })
+    transmit_prepared_reply_with_queue_on_accept(
+        reply,
+        now_ms,
+        net_ns_id,
+        stats,
+        move |buf, on_accept| dev.transmit_ref_on_accept(buf, on_accept),
+    )
 }
 
 /// ARP-PROBE SEAM (Codex round-22 R6): build ONE ARP
@@ -11498,6 +12006,7 @@ fn emit_arp_probe(intent: ProbeIntent) {
     }
 }
 
+#[cfg(test)]
 fn transmit_prepared_reply_with_queue<F>(
     reply: PreparedReply,
     now_ms: u64,
@@ -11507,6 +12016,31 @@ fn transmit_prepared_reply_with_queue<F>(
 ) -> Result<(), PreparedReplyTxError>
 where
     F: FnOnce(NetBuf) -> Result<(), (TxError, NetBuf)>,
+{
+    transmit_prepared_reply_with_queue_on_accept(
+        reply,
+        now_ms,
+        net_ns_id,
+        stats,
+        move |buf, on_accept| {
+            let res = queue(buf);
+            if res.is_ok() {
+                on_accept();
+            }
+            res
+        },
+    )
+}
+
+fn transmit_prepared_reply_with_queue_on_accept<F>(
+    reply: PreparedReply,
+    now_ms: u64,
+    net_ns_id: u64,
+    stats: &NetStats,
+    queue: F,
+) -> Result<(), PreparedReplyTxError>
+where
+    F: FnOnce(NetBuf, &mut dyn FnMut()) -> Result<(), (TxError, NetBuf)>,
 {
     let dma = match alloc_dma_buffer(DMA_PAGE_SIZE) {
         Ok(dma) => dma,
@@ -11528,30 +12062,37 @@ where
     };
     data.copy_from_slice(&reply);
 
-    complete_prepared_reply_transaction(reply, now_ms, net_ns_id, stats, false, move || {
-        // Apply POSTROUTING NAT (e.g. reverse-DNAT for local DNAT TCP SYN-ACKs)
-        // inside the queue closure strictly AFTER conntrack validation.
-        if crate::nat::has_nat_or_forward(net_ns_id) && buf.len() > ETH_HEADER_SIZE {
-            let is_ipv4 = {
-                let d = buf.data();
-                u16::from_be_bytes([d[12], d[13]]) == ETHERTYPE_IPV4
-            };
-            if is_ipv4 {
-                let eth0_ip = tx_net_config(net_ns_id).ok().map(|c| c.our_ip);
-                if crate::nat::apply_postrouting_nat(
-                    net_ns_id,
-                    crate::route::IFINDEX_ETH0,
-                    eth0_ip,
-                    &mut buf.data_mut()[ETH_HEADER_SIZE..],
-                    now_ms,
-                ) == crate::nat::NatPostroutingOutcome::Drop
-                {
-                    return Err(TxError::FirewallDenied);
+    complete_prepared_reply_transaction_on_accept(
+        reply,
+        now_ms,
+        net_ns_id,
+        stats,
+        false,
+        move |on_accept| {
+            // Apply POSTROUTING NAT (e.g. reverse-DNAT for local DNAT TCP SYN-ACKs)
+            // inside the queue closure strictly AFTER conntrack validation.
+            if crate::nat::has_nat_or_forward(net_ns_id) && buf.len() > ETH_HEADER_SIZE {
+                let is_ipv4 = {
+                    let d = buf.data();
+                    u16::from_be_bytes([d[12], d[13]]) == ETHERTYPE_IPV4
+                };
+                if is_ipv4 {
+                    let eth0_ip = tx_net_config(net_ns_id).ok().map(|c| c.our_ip);
+                    if crate::nat::apply_postrouting_nat(
+                        net_ns_id,
+                        crate::route::IFINDEX_ETH0,
+                        eth0_ip,
+                        &mut buf.data_mut()[ETH_HEADER_SIZE..],
+                        now_ms,
+                    ) == crate::nat::NatPostroutingOutcome::Drop
+                    {
+                        return Err(TxError::FirewallDenied);
+                    }
                 }
             }
-        }
-        queue(buf).map_err(|(error, _returned)| error)
-    })
+            queue(buf, on_accept).map_err(|(error, _returned)| error)
+        },
+    )
 }
 
 fn complete_prepared_reply_transaction<F>(
@@ -11564,6 +12105,33 @@ fn complete_prepared_reply_transaction<F>(
 ) -> Result<(), PreparedReplyTxError>
 where
     F: FnOnce() -> Result<(), TxError>,
+{
+    complete_prepared_reply_transaction_on_accept(
+        reply,
+        now_ms,
+        net_ns_id,
+        stats,
+        is_loopback,
+        move |on_accept| {
+            let res = queue();
+            if res.is_ok() {
+                on_accept();
+            }
+            res
+        },
+    )
+}
+
+fn complete_prepared_reply_transaction_on_accept<F>(
+    reply: PreparedReply,
+    now_ms: u64,
+    net_ns_id: u64,
+    stats: &NetStats,
+    is_loopback: bool,
+    queue: F,
+) -> Result<(), PreparedReplyTxError>
+where
+    F: FnOnce(&mut dyn FnMut()) -> Result<(), TxError>,
 {
     let (eth, _vlan_tag, ip_bytes) = match crate::ethernet::parse_ethernet_vlan(&reply) {
         Ok(parsed) => parsed,
@@ -11578,8 +12146,8 @@ where
     #[cfg(feature = "conntrack")]
     if eth.ethertype == ETHERTYPE_IPV4 {
         use crate::conntrack::{
-            conntrack_table, ct_egress_tcp_with_commit, ct_egress_udp, CtEgressResult, FlowKey,
-            IPPROTO_TCP,
+            conntrack_table, ct_egress_tcp_with_accept_hooks, ct_egress_udp_on_accept,
+            CtEgressResult, FlowKey, IPPROTO_TCP,
         };
 
         let (ip, _options, l4_bytes) = if is_loopback {
@@ -11629,7 +12197,7 @@ where
                     reply,
                 ));
             }
-            let outcome = ct_egress_udp(
+            let outcome = ct_egress_udp_on_accept(
                 net_ns_id,
                 ip.src,
                 ip.dst,
@@ -11644,10 +12212,16 @@ where
                     reply.commit_stat(stats);
                     Ok(())
                 }
+                CtEgressResult::Rejected(res) if res.resource_exhausted => {
+                    Err(PreparedReplyTxError::Retryable(TxError::NoBuffers, reply))
+                }
                 CtEgressResult::Rejected(_) => Err(PreparedReplyTxError::Retryable(
                     TxError::InvalidBuffer,
                     reply,
                 )),
+                CtEgressResult::Contended => {
+                    Err(PreparedReplyTxError::Retryable(TxError::QueueFull, reply))
+                }
                 CtEgressResult::QueueFailed(error) => {
                     let mut reply = reply;
                     if error == TxError::QueueFull {
@@ -11685,6 +12259,7 @@ where
                 ));
             }
 
+            let tcp_payload_len = l4_bytes.len() - header_len;
             let (key, _) = FlowKey::from_packet(
                 net_ns_id,
                 IPPROTO_TCP,
@@ -11693,21 +12268,41 @@ where
                 tcp.src_port,
                 tcp.dst_port,
             );
-            // An explicit firewall RST for an untracked packet is intentionally
-            // stateless. Every state-advancing TCP reply has an ingress-created
-            // flow and must use the transaction below.
-            // lookup hides pending egress, which is still tracked.
-            // Let the transaction return the owner for retry while it is busy;
-            // a stateless send here would skip the tracked flow's Close commit.
-            if !conntrack_table().contains_flow(&key) && tcp.flags & TCP_FLAG_RST != 0 {
-                let queued = queue();
+            // Enforce explicit incarnation isolation for TCP replies:
+            // - `StatelessUntrackedRst`: originally untracked firewall/socket
+            //   RST; fail closed (`Consumed`) if a replacement flow now occupies
+            //   the 5-tuple, otherwise transmit statelessly while preserving
+            //   `StatelessUntrackedRst` on retry (B4-2).
+            // - `Unconstrained` + RST (e.g. unit-test-constructed RST): classify
+            //   once on first attempt into either `PinnedIncarnation(inc)` (incl.
+            //   creating reservation hidden from `lookup()`) or
+            //   `StatelessUntrackedRst` (B3-4 / B4-2).
+            // - `PinnedIncarnation(inc)`: pass `Some(inc)` to conntrack so any
+            //   evicted/replaced flow fails closed (`Consumed`) for BOTH RSTs
+            //   and socket-bound handshake replies (R4-A4 / B4-4).
+            let mut reply = reply;
+            if reply.tcp_ct_policy == PreparedReplyCtPolicy::Unconstrained
+                && (tcp.flags & TCP_FLAG_RST) != 0
+            {
+                if let Some(incarnation) =
+                    conntrack_table().flow_incarnation_including_pending(&key)
+                {
+                    reply.pin_tcp_incarnation(incarnation);
+                } else {
+                    reply.mark_stateless_untracked_rst();
+                }
+            }
+            if reply.tcp_ct_policy == PreparedReplyCtPolicy::StatelessUntrackedRst {
+                if conntrack_table().contains_flow(&key) {
+                    return Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer));
+                }
+                let queued = queue(&mut || {});
                 return match queued {
                     Ok(()) => {
                         reply.commit_stat(stats);
                         Ok(())
                     }
                     Err(error) => {
-                        let mut reply = reply;
                         if error == TxError::QueueFull {
                             reply.note_queue_rejection(now_ms);
                         }
@@ -11715,6 +12310,11 @@ where
                     }
                 };
             }
+            let expected_incarnation = match reply.tcp_ct_policy {
+                PreparedReplyCtPolicy::PinnedIncarnation(incarnation) => Some(incarnation),
+                PreparedReplyCtPolicy::Unconstrained
+                | PreparedReplyCtPolicy::StatelessUntrackedRst => None,
+            };
 
             let operation_result = reply
                 .tcp_binding
@@ -11729,17 +12329,24 @@ where
                 ));
             }
             let mut operation = operation_result.flatten();
+            let queue_marker = operation.as_ref().map(|op| op.queue_marker());
 
-            let outcome = ct_egress_tcp_with_commit(
+            let outcome = ct_egress_tcp_with_accept_hooks(
                 net_ns_id,
                 ip.src,
                 ip.dst,
                 tcp.src_port,
                 tcp.dst_port,
                 tcp.flags,
-                l4_bytes.len() - header_len,
+                tcp_payload_len,
                 now_ms,
+                expected_incarnation,
                 queue,
+                || {
+                    if let Some(marker) = &queue_marker {
+                        marker.mark_queued(now_ms);
+                    }
+                },
                 || {
                     operation
                         .as_mut()
@@ -11756,10 +12363,22 @@ where
                     reply.commit_stat(stats);
                     Ok(())
                 }
-                CtEgressResult::Rejected(_) => Err(PreparedReplyTxError::Retryable(
-                    TxError::InvalidBuffer,
-                    reply,
-                )),
+                CtEgressResult::Rejected(res) if res.resource_exhausted => {
+                    Err(PreparedReplyTxError::Retryable(TxError::NoBuffers, reply))
+                }
+                CtEgressResult::Rejected(_) => {
+                    if expected_incarnation.is_some() {
+                        Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+                    } else {
+                        Err(PreparedReplyTxError::Retryable(
+                            TxError::InvalidBuffer,
+                            reply,
+                        ))
+                    }
+                }
+                CtEgressResult::Contended => {
+                    Err(PreparedReplyTxError::Retryable(TxError::QueueFull, reply))
+                }
                 CtEgressResult::QueueFailed(error) => {
                     let mut reply = reply;
                     if error == TxError::QueueFull {
@@ -11832,7 +12451,12 @@ where
                 ));
             }
             let mut operation = operation_result.flatten();
-            let queued = queue();
+            let queue_marker = operation.as_ref().map(|op| op.queue_marker());
+            let queued = queue(&mut || {
+                if let Some(marker) = &queue_marker {
+                    marker.mark_queued(now_ms);
+                }
+            });
             return match queued {
                 Ok(()) => {
                     reply.commit_stat(stats);
@@ -11859,7 +12483,7 @@ where
         }
     }
 
-    let queued = queue();
+    let queued = queue(&mut || {});
     match queued {
         Ok(()) => {
             if reply.stat == PreparedReplyStat::ArpProbe && eth.ethertype == ETHERTYPE_ARP {
@@ -12622,7 +13246,7 @@ fn segment_and_transmit_udp_v4_datagrams(
         let raw_csum = crate::udp::compute_udp_checksum(eff_src, dst_ip, buf);
         let csum = if raw_csum == 0 { 0xffff } else { raw_csum };
         buf[6..8].copy_from_slice(&csum.to_be_bytes());
-        transmit_udp_datagram_tos_opts_if(
+        match transmit_udp_datagram_tos_opts_if(
             src_ip,
             dst_ip,
             buf,
@@ -12630,7 +13254,11 @@ fn segment_and_transmit_udp_v4_datagrams(
             ttl,
             dscp_ecn,
             out_ifindex,
-        )?;
+        ) {
+            Ok(()) => {}
+            Err(TxError::QueueFull) if offset > 0 => return Err(TxError::NoBuffers),
+            Err(err) => return Err(err),
+        }
         offset += chunk_len;
     }
     Ok(())
@@ -16216,6 +16844,14 @@ mod rx_auth {
     }
 
     impl AuthorizedRxDevice {
+        #[cfg(test)]
+        pub(super) fn from_handle_for_test(dev: NetDeviceHandle, registry_index: usize) -> Self {
+            Self {
+                dev,
+                registry_index,
+            }
+        }
+
         #[inline]
         pub(super) fn registry_index(&self) -> usize {
             self.registry_index
@@ -17551,12 +18187,17 @@ mod tests {
                 peer,
                 8080,
                 40_192,
-                &L4Meta::new(TCP_FLAG_ACK, 0),
+                &L4Meta::new(TCP_FLAG_FIN | TCP_FLAG_ACK, 0),
                 3,
                 || {
-                    // A committed-state lookup deliberately hides this flow.
-                    assert!(table.lookup(&key).is_none());
-                    if let Err(PreparedReplyTxError::Retryable(TxError::InvalidBuffer, owner)) =
+                    // An existing flow with a pending state change still exposes
+                    // its committed state to lookup(), while a racing state-changing
+                    // RST sees Contended (QueueFull) and never falls back to stateless RST.
+                    assert_eq!(
+                        table.lookup(&key).unwrap().state,
+                        CtProtoState::Tcp(TcpCtState::Established)
+                    );
+                    if let Err(PreparedReplyTxError::Retryable(TxError::QueueFull, owner)) =
                         complete_prepared_reply_transaction(reply, 4, NS, &stats, false, || {
                             rst_queued.set(true);
                             Ok(())
@@ -17583,10 +18224,12 @@ mod tests {
                 !rst_queued.get(),
                 "pending tracking must not use stateless RST egress"
             );
-            assert_eq!(
-                table.lookup(&key).unwrap().state,
+            let expected_after_outer = if outer_succeeds {
+                CtProtoState::Tcp(TcpCtState::CloseWait)
+            } else {
                 CtProtoState::Tcp(TcpCtState::Established)
-            );
+            };
+            assert_eq!(table.lookup(&key).unwrap().state, expected_after_outer);
             let reply = retry.expect("contention preserves the prepared retry owner");
             assert!(
                 complete_prepared_reply_transaction(reply, 5, NS, &stats, false, || Ok(())).is_ok()
@@ -17596,6 +18239,1405 @@ mod tests {
                 CtProtoState::Tcp(TcpCtState::Close)
             );
             assert_eq!(ct_drain_ns(NS), 1);
+        }
+
+        // R2-A3: An incarnation-pinned prepared RST that encounters `Contended`
+        // must fail closed (`Consumed(InvalidBuffer)`) if the original flow is
+        // removed and a replacement incarnation occupies the same 5-tuple.
+        let key = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, 40_194, 8080).0;
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                NS,
+                IPPROTO_TCP,
+                local,
+                peer,
+                40_194,
+                8080,
+                &L4Meta::new(TCP_FLAG_SYN, 0),
+                10,
+                || Ok::<(), TxError>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let inc_a = table.lookup(&key).unwrap().incarnation();
+        let rst_a = build_tcp_segment(local, peer, 40_194, 8080, 1, 0, TCP_FLAG_RST, 0, &[]);
+        let frame_a = try_prepare_tcp_reply_frame(
+            EthAddr::new(0x02, 0, 0, 0, 0, 61),
+            EthAddr::new(0x02, 0, 0, 0, 0, 62),
+            peer,
+            local,
+            rst_a,
+        )
+        .expect("pinned RST frame");
+        let mut pinned_reply = PreparedReply::new(frame_a);
+        pinned_reply.pin_tcp_rst_incarnation(inc_a);
+        pinned_reply.authorize(NS, 11);
+        let mut retry_pinned = None;
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                NS,
+                IPPROTO_TCP,
+                local,
+                peer,
+                40_194,
+                8080,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                11,
+                || {
+                    if let Err(PreparedReplyTxError::Retryable(TxError::QueueFull, owner)) =
+                        complete_prepared_reply_transaction(
+                            pinned_reply,
+                            11,
+                            NS,
+                            &stats,
+                            false,
+                            || Ok(()),
+                        )
+                    {
+                        retry_pinned = Some(owner);
+                    }
+                    Ok::<(), TxError>(())
+                },
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let retry_pinned = retry_pinned.expect("contended pinned RST preserves retry owner");
+        // Remove incarnation A and recreate incarnation B on the same 5-tuple.
+        assert!(table.remove(&key));
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                NS,
+                IPPROTO_TCP,
+                local,
+                peer,
+                40_194,
+                8080,
+                &L4Meta::new(TCP_FLAG_SYN, 0),
+                12,
+                || Ok::<(), TxError>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let inc_b = table.lookup(&key).unwrap().incarnation();
+        assert_ne!(inc_a, inc_b);
+        let mut queued_stale_rst = false;
+        let stale_retry =
+            complete_prepared_reply_transaction(retry_pinned, 13, NS, &stats, false, || {
+                queued_stale_rst = true;
+                Ok(())
+            });
+        assert!(matches!(
+            stale_retry,
+            Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+        ));
+        assert!(
+            !queued_stale_rst,
+            "stale pinned RST must never transmit against replacement incarnation"
+        );
+        let live_b = table.lookup(&key).unwrap();
+        assert_eq!(live_b.incarnation(), inc_b);
+        assert_eq!(live_b.state, CtProtoState::Tcp(TcpCtState::SynSent));
+        assert_eq!(ct_drain_ns(NS), 1);
+    }
+
+    #[cfg(feature = "conntrack")]
+    #[test]
+    fn prepared_rst_retries_a_creating_syn_hidden_from_lookup() {
+        use crate::conntrack::{
+            conntrack_table, ct_drain_ns, CtEgressResult, CtProtoState, FlowKey, L4Meta,
+            TcpCtState, IPPROTO_TCP,
+        };
+        use core::cell::Cell;
+
+        const NS: u64 = 0x7e57_1923_0002;
+        let _serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _tcp_counters = crate::socket::lock_test_tcp_counters();
+        let table = conntrack_table();
+        let local = Ipv4Addr::new(192, 0, 2, 194);
+        let peer = Ipv4Addr::new(192, 0, 2, 195);
+        let stats = NetStats::new();
+        ct_drain_ns(NS);
+
+        for outer_succeeds in [true, false] {
+            let key = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, 40_193, 8080).0;
+            let rst = build_tcp_segment(
+                local,
+                peer,
+                40_193,
+                8080,
+                1,
+                0,
+                TCP_FLAG_RST | TCP_FLAG_ACK,
+                0,
+                &[],
+            );
+            let frame = try_prepare_tcp_reply_frame(
+                EthAddr::new(0x02, 0, 0, 0, 0, 195),
+                EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                peer,
+                local,
+                rst,
+            )
+            .expect("RST frame");
+            let mut reply = PreparedReply::new(frame);
+            reply.authorize(NS, 1);
+            let rst_queued = Cell::new(false);
+            let mut retry = None;
+
+            let outer = table.update_on_egress_transaction(
+                NS,
+                IPPROTO_TCP,
+                local,
+                peer,
+                40_193,
+                8080,
+                &L4Meta::new(TCP_FLAG_SYN, 0),
+                1,
+                || {
+                    // Creating SYN has no committed state yet: lookup/has_live_flow
+                    // stay hidden, while contains_flow prevents stateless RST bypass.
+                    assert!(table.lookup(&key).is_none());
+                    assert!(table.contains_flow(&key));
+                    assert!(!table.has_live_flow(&key, 1));
+                    if let Err(PreparedReplyTxError::Retryable(TxError::QueueFull, owner)) =
+                        complete_prepared_reply_transaction(reply, 2, NS, &stats, false, || {
+                            rst_queued.set(true);
+                            Ok(())
+                        })
+                    {
+                        retry = Some(owner);
+                    }
+                    if outer_succeeds {
+                        Ok(())
+                    } else {
+                        Err(TxError::QueueFull)
+                    }
+                },
+            );
+            assert!(
+                !rst_queued.get(),
+                "creating SYN reservation must block stateless RST bypass"
+            );
+            let reply = retry.expect("contention must preserve prepared RST owner");
+            if outer_succeeds {
+                assert!(matches!(outer, CtEgressResult::Committed(_)));
+                assert_eq!(
+                    table.lookup(&key).unwrap().state,
+                    CtProtoState::Tcp(TcpCtState::SynSent)
+                );
+                assert!(complete_prepared_reply_transaction(
+                    reply,
+                    3,
+                    NS,
+                    &stats,
+                    false,
+                    || Ok(())
+                )
+                .is_ok());
+                assert_eq!(
+                    table.lookup(&key).unwrap().state,
+                    CtProtoState::Tcp(TcpCtState::Close)
+                );
+                assert_eq!(ct_drain_ns(NS), 1);
+            } else {
+                assert!(matches!(
+                    outer,
+                    CtEgressResult::QueueFailed(TxError::QueueFull)
+                ));
+                assert!(!table.contains_flow(&key));
+                // B3-4: `reply` was incarnation-pinned to the creating SYN
+                // reservation when it contended; once that reservation rolls
+                // back, retrying the stale RST must fail closed (`Consumed`)
+                // instead of slipping out statelessly or clobbering a
+                // replacement incarnation on the same 5-tuple!
+                assert!(matches!(
+                    complete_prepared_reply_transaction(reply, 3, NS, &stats, false, || Ok(())),
+                    Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+                ));
+                assert!(!table.contains_flow(&key));
+            }
+        }
+
+        // B3-4 replacement-incarnation regression: creating SYN reservation A
+        // rolls back after contending with an initially unpinned RST, then a
+        // fresh SYN establishes replacement incarnation B on the exact same
+        // 5-tuple. Retrying the RST pinned to A MUST be consumed and leave
+        // incarnation B untouched in `SynSent`!
+        let key_repl = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, 40_194, 8080).0;
+        let rst_repl = build_tcp_segment(
+            local,
+            peer,
+            40_194,
+            8080,
+            1,
+            0,
+            TCP_FLAG_RST | TCP_FLAG_ACK,
+            0,
+            &[],
+        );
+        let frame_repl = try_prepare_tcp_reply_frame(
+            EthAddr::new(0x02, 0, 0, 0, 0, 195),
+            EthAddr::new(0x02, 0, 0, 0, 0, 194),
+            peer,
+            local,
+            rst_repl,
+        )
+        .expect("replacement RST frame");
+        let mut reply_repl = PreparedReply::new(frame_repl);
+        reply_repl.authorize(NS, 10);
+        let mut retry_repl = None;
+        let outer_fail = table.update_on_egress_transaction(
+            NS,
+            IPPROTO_TCP,
+            local,
+            peer,
+            40_194,
+            8080,
+            &L4Meta::new(TCP_FLAG_SYN, 0),
+            10,
+            || {
+                if let Err(PreparedReplyTxError::Retryable(TxError::QueueFull, owner)) =
+                    complete_prepared_reply_transaction(
+                        reply_repl,
+                        11,
+                        NS,
+                        &stats,
+                        false,
+                        || Ok(()),
+                    )
+                {
+                    retry_repl = Some(owner);
+                }
+                Err(TxError::QueueFull)
+            },
+        );
+        assert!(matches!(
+            outer_fail,
+            CtEgressResult::QueueFailed(TxError::QueueFull)
+        ));
+        assert!(!table.contains_flow(&key_repl));
+        // Establish replacement incarnation B on the same 5-tuple.
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                NS,
+                IPPROTO_TCP,
+                local,
+                peer,
+                40_194,
+                8080,
+                &L4Meta::new(TCP_FLAG_SYN, 0),
+                12,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let inc_b = table.lookup(&key_repl).unwrap().incarnation();
+        let retry_repl = retry_repl.expect("contended RST owner preserved");
+        assert!(matches!(
+            complete_prepared_reply_transaction(retry_repl, 13, NS, &stats, false, || Ok(())),
+            Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+        ));
+        let after = table.lookup(&key_repl).expect("incarnation B must survive");
+        assert_eq!(after.incarnation(), inc_b);
+        assert_eq!(after.state, CtProtoState::Tcp(TcpCtState::SynSent));
+        assert_eq!(ct_drain_ns(NS), 1);
+
+        // B4-2 regression: an originally untracked RST that hits `QueueFull`
+        // must stay `StatelessUntrackedRst` across retries and fail closed
+        // (`Consumed`) if a replacement incarnation B later occupies the tuple.
+        let key_untracked = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, 40_195, 8080).0;
+        let rst_untracked = build_tcp_segment(
+            local,
+            peer,
+            40_195,
+            8080,
+            1,
+            0,
+            TCP_FLAG_RST | TCP_FLAG_ACK,
+            0,
+            &[],
+        );
+        let frame_untracked = try_prepare_tcp_reply_frame(
+            EthAddr::new(0x02, 0, 0, 0, 0, 195),
+            EthAddr::new(0x02, 0, 0, 0, 0, 194),
+            peer,
+            local,
+            rst_untracked,
+        )
+        .expect("untracked RST frame");
+        let mut reply_untracked = PreparedReply::new(frame_untracked);
+        reply_untracked.authorize(NS, 20);
+        let retry_untracked = match complete_prepared_reply_transaction(
+            reply_untracked,
+            20,
+            NS,
+            &stats,
+            false,
+            || Err(TxError::QueueFull),
+        ) {
+            Err(PreparedReplyTxError::Retryable(TxError::QueueFull, owner)) => owner,
+            _ => panic!("untracked RST QueueFull must preserve retry owner"),
+        };
+        assert_eq!(
+            retry_untracked.tcp_ct_policy,
+            PreparedReplyCtPolicy::StatelessUntrackedRst
+        );
+        // Replacement flow B arrives on the same 5-tuple before retry!
+        assert!(matches!(
+            table.update_on_egress_transaction(
+                NS,
+                IPPROTO_TCP,
+                local,
+                peer,
+                40_195,
+                8080,
+                &L4Meta::new(TCP_FLAG_SYN, 0),
+                21,
+                || Ok::<(), ()>(()),
+            ),
+            CtEgressResult::Committed(_)
+        ));
+        let inc_b2 = table.lookup(&key_untracked).unwrap().incarnation();
+        let mut untracked_queued = false;
+        assert!(matches!(
+            complete_prepared_reply_transaction(retry_untracked, 22, NS, &stats, false, || {
+                untracked_queued = true;
+                Ok(())
+            }),
+            Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+        ));
+        assert!(!untracked_queued);
+        let after_b2 = table
+            .lookup(&key_untracked)
+            .expect("incarnation B2 must survive stale untracked RST");
+        assert_eq!(after_b2.incarnation(), inc_b2);
+        assert_eq!(after_b2.state, CtProtoState::Tcp(TcpCtState::SynSent));
+        assert_eq!(ct_drain_ns(NS), 1);
+
+        // R4-A4 / B4-4 / C-MINOR 1 regression: drive REAL `process_tcp()`
+        // ingress for BOTH passive SYN-ACK AND active-open final ACK so
+        // `PreparedReply` automatically receives BOTH its real `tcp_binding`
+        // AND `PinnedIncarnation(inc_a)` from production code (never calling
+        // `pin_tcp_incarnation` manually!). Replace incarnation A with B on
+        // the same 5-tuple before transmission and assert `Consumed`,
+        // incarnation B untouched, AND socket uncommitted!
+        {
+            use crate::socket::{BindCharge, SocketLabel};
+            use crate::tcp::{TcpControlBlock, TcpState};
+            use cap::NamespaceId;
+
+            let ns_id = NamespaceId(NS);
+            let st = socket_table();
+            let lsm_ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
+            let label = SocketLabel {
+                creator: lsm_ctx,
+                secmark: 0,
+            };
+            let fw_tbl = crate::firewall::firewall_table_for_ns(NS);
+            let allow_tcp = crate::firewall::FirewallRule::builder(10)
+                .priority(10)
+                .proto(Ipv4Proto::Tcp)
+                .action(crate::firewall::FirewallAction::Accept)
+                .build();
+            let _ = fw_tbl.replace_rules(alloc::vec![allow_tcp]);
+
+            // (a) Real passive SYN -> real `process_tcp()` emits bound,
+            // incarnation-pinned SYN-ACK `PreparedReply`.
+            let srv_port = 18_196u16;
+            let cli_port = 40_196u16;
+            let listener = st
+                .create_tcp_socket(label, ns_id)
+                .expect("create listener for C-MINOR 1");
+            st.bind_tcp(
+                &listener,
+                &lsm_ctx,
+                cap::CapId::INVALID,
+                local,
+                Some(srv_port),
+                true,
+                BindCharge::None,
+            )
+            .expect("bind listener");
+            st.listen(&listener, &lsm_ctx, cap::CapId::INVALID, 4, true)
+                .expect("listen");
+
+            let cli_syn = build_tcp_segment(
+                peer,
+                local,
+                cli_port,
+                srv_port,
+                500,
+                0,
+                TCP_FLAG_SYN,
+                0,
+                &[],
+            );
+            let make_ip_pkt = |tcp_seg: &[u8]| -> ([u8; IPV4_HEADER_MIN_LEN], alloc::vec::Vec<u8>) {
+                let mut hdr = [0u8; IPV4_HEADER_MIN_LEN];
+                hdr[0] = 0x45;
+                hdr[2..4]
+                    .copy_from_slice(&((IPV4_HEADER_MIN_LEN + tcp_seg.len()) as u16).to_be_bytes());
+                hdr[8] = 64;
+                hdr[9] = IPPROTO_TCP;
+                hdr[12..16].copy_from_slice(&peer.0);
+                hdr[16..20].copy_from_slice(&local.0);
+                let mut sum: u32 = 0;
+                for chunk in hdr.chunks_exact(2) {
+                    sum += u16::from_be_bytes([chunk[0], chunk[1]]) as u32;
+                }
+                while (sum >> 16) != 0 {
+                    sum = (sum & 0xffff) + (sum >> 16);
+                }
+                let csum = !(sum as u16);
+                hdr[10..12].copy_from_slice(&csum.to_be_bytes());
+                let mut pkt = alloc::vec::Vec::with_capacity(IPV4_HEADER_MIN_LEN + tcp_seg.len());
+                pkt.extend_from_slice(&hdr);
+                pkt.extend_from_slice(tcp_seg);
+                (hdr, pkt)
+            };
+            let (ip_hdr_bytes, ip_pkt) = make_ip_pkt(&cli_syn);
+            let (parsed_ip, _, _) = parse_ipv4(&ip_pkt).expect("parse ip hdr");
+            let eth_in = crate::ethernet::EthHeader {
+                dst: EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                src: EthAddr::new(0x02, 0, 0, 0, 0, 195),
+                ethertype: ETHERTYPE_IPV4,
+            };
+            let mut syn_ack_reply = match process_tcp(
+                cli_syn.as_slice(),
+                &parsed_ip,
+                &ip_hdr_bytes,
+                &eth_in,
+                EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                &stats,
+                false,
+                ns_id,
+                30,
+                false,
+                crate::route::IFINDEX_ETH0,
+            ) {
+                ProcessResult::Reply(reply) => reply,
+                other => panic!("real passive SYN must produce Reply, got {other:?}"),
+            };
+            let key_p = FlowKey::from_packet(NS, IPPROTO_TCP, peer, local, cli_port, srv_port).0;
+            let inc_a = table.lookup(&key_p).unwrap().incarnation();
+            assert!(syn_ack_reply.tcp_binding.is_some());
+            assert_eq!(
+                syn_ack_reply.tcp_ct_policy,
+                PreparedReplyCtPolicy::PinnedIncarnation(inc_a)
+            );
+            syn_ack_reply.authorize(NS, 31);
+            // Replace incarnation A with B on the same tuple before TX.
+            assert!(table.remove(&key_p));
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    peer,
+                    local,
+                    cli_port,
+                    srv_port,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    32,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let inc_b = table.lookup(&key_p).unwrap().incarnation();
+            assert_ne!(inc_a, inc_b);
+            let mut stale_queued = false;
+            assert!(matches!(
+                complete_prepared_reply_transaction(syn_ack_reply, 33, NS, &stats, false, || {
+                    stale_queued = true;
+                    Ok(())
+                }),
+                Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+            ));
+            assert!(!stale_queued);
+            let surviving = table.lookup(&key_p).unwrap();
+            assert_eq!(surviving.incarnation(), inc_b);
+            assert_eq!(surviving.state, CtProtoState::Tcp(TcpCtState::SynSent));
+            assert_eq!(surviving.packets_reply, 0);
+            let child = st
+                .lookup_tcp_conn(ns_id, local, srv_port, peer, cli_port)
+                .expect("unconfirmed passive child");
+            assert!(
+                !child.passive_egress_confirmed_for_test(),
+                "stale passive SYN-ACK must not confirm socket egress"
+            );
+            st.close(child.id);
+            st.close(listener.id);
+            assert_eq!(ct_drain_ns(NS), 1);
+
+            // (b) Real active-open SYN-ACK -> real `process_tcp()` emits bound,
+            // incarnation-pinned final ACK `PreparedReply`.
+            let act_port = 40_197u16;
+            let act_sock = st
+                .create_tcp_socket(label, ns_id)
+                .expect("create active socket for C-MINOR 1");
+            let mut act_tcb = TcpControlBlock::new_client(local, act_port, peer, 8080, 900);
+            act_tcb.state = TcpState::SynSent;
+            act_tcb.snd_una = 900;
+            act_tcb.snd_nxt = 901;
+            act_sock
+                .setup_active_tcp_for_test(local, act_port, peer, 8080, act_tcb)
+                .expect("attach active TCB");
+            st.register_tcp_conn_for_test(ns_id, local, act_port, peer, 8080, &act_sock);
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    local,
+                    peer,
+                    act_port,
+                    8080,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    34,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let key_a = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, act_port, 8080).0;
+            let inc_a2 = table.lookup(&key_a).unwrap().incarnation();
+            let peer_sa = build_tcp_segment(
+                peer,
+                local,
+                8080,
+                act_port,
+                1200,
+                901,
+                TCP_FLAG_SYN | TCP_FLAG_ACK,
+                0,
+                &[],
+            );
+            let (ip_hdr_bytes2, ip_pkt2) = make_ip_pkt(&peer_sa);
+            let (parsed_ip2, _, _) = parse_ipv4(&ip_pkt2).expect("parse ip hdr 2");
+            let mut ack_reply = match process_tcp(
+                peer_sa.as_slice(),
+                &parsed_ip2,
+                &ip_hdr_bytes2,
+                &eth_in,
+                EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                &stats,
+                false,
+                ns_id,
+                35,
+                false,
+                crate::route::IFINDEX_ETH0,
+            ) {
+                ProcessResult::Reply(reply) => reply,
+                other => panic!("real active SYN-ACK must produce Reply, got {other:?}"),
+            };
+            assert!(ack_reply.tcp_binding.is_some());
+            assert_eq!(
+                ack_reply.tcp_ct_policy,
+                PreparedReplyCtPolicy::PinnedIncarnation(inc_a2)
+            );
+            ack_reply.authorize(NS, 35);
+            assert!(table.remove(&key_a));
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    local,
+                    peer,
+                    act_port,
+                    8080,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    36,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let inc_b2 = table.lookup(&key_a).unwrap().incarnation();
+            assert_ne!(inc_a2, inc_b2);
+            let mut stale_ack_queued = false;
+            assert!(matches!(
+                complete_prepared_reply_transaction(ack_reply, 37, NS, &stats, false, || {
+                    stale_ack_queued = true;
+                    Ok(())
+                }),
+                Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+            ));
+            assert!(!stale_ack_queued);
+            let surviving2 = table.lookup(&key_a).unwrap();
+            assert_eq!(surviving2.incarnation(), inc_b2);
+            assert_eq!(surviving2.state, CtProtoState::Tcp(TcpCtState::SynSent));
+            assert_eq!(surviving2.packets_orig, 1);
+            assert_eq!(
+                act_sock.tcp_state(),
+                Some(TcpState::SynSent),
+                "stale active final ACK must not promote socket to Established"
+            );
+            st.close(act_sock.id);
+            assert_eq!(ct_drain_ns(NS), 1);
+
+            // (c) R5-A4 / B5-3 regression: real `process_tcp()` with firewall
+            // REJECT on an untracked non-SYN packet immediately stamps
+            // `StatelessUntrackedRst` from atomic `CtIngressObservation::Absent`
+            // (no second lookup!), so even if replacement flow B is created
+            // right after `process_tcp()` returns, transmitting the RST fails
+            // closed (`Consumed`) and leaves B untouched in `SynSent`!
+            let reject_rule = crate::firewall::FirewallRule::builder(1)
+                .priority(1)
+                .proto(Ipv4Proto::Tcp)
+                .dst_port(8088.into())
+                .action(crate::firewall::FirewallAction::Reject { icmp_code: 3 })
+                .build();
+            let _ = fw_tbl.replace_rules(alloc::vec![reject_rule]);
+            let stray_ack =
+                build_tcp_segment(peer, local, 40_199, 8088, 10, 20, TCP_FLAG_ACK, 0, &[]);
+            let (ip_hdr_bytes3, ip_pkt3) = make_ip_pkt(&stray_ack);
+            let (parsed_ip3, _, _) = parse_ipv4(&ip_pkt3).expect("parse ip hdr 3");
+            let mut fw_rst_reply = match process_tcp(
+                stray_ack.as_slice(),
+                &parsed_ip3,
+                &ip_hdr_bytes3,
+                &eth_in,
+                EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                &stats,
+                false,
+                ns_id,
+                38,
+                false,
+                crate::route::IFINDEX_ETH0,
+            ) {
+                ProcessResult::Reply(reply) => reply,
+                other => panic!("firewall REJECT must emit RST Reply, got {other:?}"),
+            };
+            assert_eq!(
+                fw_rst_reply.tcp_ct_policy,
+                PreparedReplyCtPolicy::StatelessUntrackedRst
+            );
+            fw_rst_reply.authorize(NS, 38);
+            // Restore default rules for NS.
+            crate::firewall::firewall_remove_ns(NS);
+            // Replacement flow B created BEFORE first TX attempt!
+            let key_fw = FlowKey::from_packet(NS, IPPROTO_TCP, peer, local, 40_199, 8088).0;
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    peer,
+                    local,
+                    40_199,
+                    8088,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    39,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let inc_fw_b = table.lookup(&key_fw).unwrap().incarnation();
+            let mut fw_rst_queued = false;
+            assert!(matches!(
+                complete_prepared_reply_transaction(fw_rst_reply, 40, NS, &stats, false, || {
+                    fw_rst_queued = true;
+                    Ok(())
+                }),
+                Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+            ));
+            assert!(!fw_rst_queued);
+            let surv_fw = table.lookup(&key_fw).unwrap();
+            assert_eq!(surv_fw.incarnation(), inc_fw_b);
+            assert_eq!(surv_fw.state, CtProtoState::Tcp(TcpCtState::SynSent));
+            assert_eq!(ct_drain_ns(NS), 1);
+
+            // (d) R6-A4 / B6-3 regression: loopback `process_tcp(..., is_loopback = true)`
+            // classifies and observes the flow incarnation atomically via
+            // `lookup_with_observation()` (single lock acquisition). A firewall
+            // REJECT on an absent loopback tuple stamps `StatelessUntrackedRst`,
+            // so even if replacement flow B is created immediately after, the
+            // RST fails closed (`Consumed`) and leaves B untouched!
+            let fw_tbl_lb = crate::firewall::firewall_table_for_ns(NS);
+            let lb_reject_rule = crate::firewall::FirewallRule::builder(2)
+                .priority(1)
+                .proto(Ipv4Proto::Tcp)
+                .dst_port(8089.into())
+                .action(crate::firewall::FirewallAction::Reject { icmp_code: 3 })
+                .build();
+            fw_tbl_lb
+                .replace_rules(alloc::vec![lb_reject_rule])
+                .expect("install loopback firewall reject rule");
+            let lb_stray_ack =
+                build_tcp_segment(peer, local, 40_201, 8089, 11, 22, TCP_FLAG_ACK, 0, &[]);
+            let (ip_hdr_lb, ip_pkt_lb) = make_ip_pkt(&lb_stray_ack);
+            let (parsed_ip_lb, _, _) = parse_ipv4(&ip_pkt_lb).expect("parse lb ip hdr");
+            let mut lb_rst_reply = match process_tcp(
+                lb_stray_ack.as_slice(),
+                &parsed_ip_lb,
+                &ip_hdr_lb,
+                &eth_in,
+                EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                &stats,
+                false,
+                ns_id,
+                41,
+                true,
+                crate::route::IFINDEX_LO,
+            ) {
+                ProcessResult::Reply(reply) => reply,
+                other => panic!("loopback firewall REJECT must emit RST Reply, got {other:?}"),
+            };
+            assert!(
+                lb_rst_reply.is_firewall_reject,
+                "loopback reject reply must originate from the live namespace firewall rule"
+            );
+            assert_eq!(
+                lb_rst_reply.tcp_ct_policy,
+                PreparedReplyCtPolicy::StatelessUntrackedRst
+            );
+            lb_rst_reply.authorize(NS, 41);
+            crate::firewall::firewall_remove_ns(NS);
+            let key_lb = FlowKey::from_packet(NS, IPPROTO_TCP, peer, local, 40_201, 8089).0;
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    peer,
+                    local,
+                    40_201,
+                    8089,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    42,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let inc_lb_b = table.lookup(&key_lb).unwrap().incarnation();
+            let mut lb_rst_queued = false;
+            assert!(matches!(
+                complete_prepared_reply_transaction(lb_rst_reply, 43, NS, &stats, false, || {
+                    lb_rst_queued = true;
+                    Ok(())
+                }),
+                Err(PreparedReplyTxError::Consumed(TxError::InvalidBuffer))
+            ));
+            assert!(!lb_rst_queued);
+            let surv_lb = table.lookup(&key_lb).unwrap();
+            assert_eq!(surv_lb.incarnation(), inc_lb_b);
+            assert_eq!(surv_lb.state, CtProtoState::Tcp(TcpCtState::SynSent));
+            assert_eq!(ct_drain_ns(NS), 1);
+        }
+
+        // R4-A2 / R5-A5 / C-MINOR 1 regression: exercise REAL
+        // `AuthorizedTxDevice::transmit_ref_on_accept` and REAL
+        // `AuthorizedRxDevice::receive_one_if_owned` sharing one
+        // `NetDeviceHandle` mutex across two threads using unwind-safe
+        // `mpsc::sync_channel` synchronization (never hangs on panic!).
+        {
+            extern crate std;
+
+            struct SyncMockDevice {
+                tx_ready: alloc::sync::Arc<spin::Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
+            }
+            struct DropTxReady(
+                alloc::sync::Arc<spin::Mutex<Option<std::sync::mpsc::SyncSender<()>>>>,
+            );
+            impl Drop for DropTxReady {
+                fn drop(&mut self) {
+                    let _ = self.0.lock().take();
+                }
+            }
+            impl crate::NetDevice for SyncMockDevice {
+                fn name(&self) -> &str {
+                    "mock-sync"
+                }
+                fn mac_address(&self) -> crate::MacAddress {
+                    [0x02, 0, 0, 0, 0, 0x99]
+                }
+                fn set_mac_address(
+                    &mut self,
+                    _mac: crate::MacAddress,
+                ) -> Result<(), crate::NetError> {
+                    Err(crate::NetError::NotSupported)
+                }
+                fn capabilities(&self) -> crate::DeviceCaps {
+                    crate::DeviceCaps::default()
+                }
+                fn link_status(&self) -> crate::LinkStatus {
+                    crate::LinkStatus::UP_UNKNOWN
+                }
+                fn operating_mode(&self) -> crate::OperatingMode {
+                    crate::OperatingMode::Polling
+                }
+                fn set_operating_mode(
+                    &mut self,
+                    _mode: crate::OperatingMode,
+                ) -> Result<(), crate::NetError> {
+                    Ok(())
+                }
+                fn enable_interrupts(&mut self) -> Result<(), crate::NetError> {
+                    Ok(())
+                }
+                fn disable_interrupts(&mut self) -> Result<(), crate::NetError> {
+                    Ok(())
+                }
+                fn transmit(&mut self, _buf: NetBuf) -> Result<(), (TxError, NetBuf)> {
+                    let tx = self.tx_ready.lock().take();
+                    if let Some(tx) = tx {
+                        let _ = tx.send(());
+                    }
+                    Ok(())
+                }
+                fn reclaim_tx(&mut self) -> usize {
+                    0
+                }
+                fn tx_queue_space(&self) -> usize {
+                    64
+                }
+                fn receive(&mut self) -> Result<Option<NetBuf>, crate::RxError> {
+                    Ok(None)
+                }
+                fn replenish_rx(&mut self, _pool: &crate::BufPool, _count: usize) -> usize {
+                    0
+                }
+                fn rx_owned_rx_buffers(&self) -> usize {
+                    0
+                }
+                fn supports_rx_replenishment(&self) -> bool {
+                    false
+                }
+                fn poll(&mut self) -> bool {
+                    false
+                }
+                fn handle_interrupt(&mut self) {}
+            }
+
+            const MOCK_DEV_IDX: u32 = (crate::MAX_NET_DEVICES - 1) as u32;
+            let (dev_owner_ns, dev_owner_gen) =
+                crate::socket::netns_device_ownership(MOCK_DEV_IDX).unwrap_or((0, 1));
+            let key_phys = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, 40_198, 8080).0;
+            let (tx_ready_tx, tx_ready_rx) = std::sync::mpsc::sync_channel::<()>(0);
+            let tx_ready_slot = alloc::sync::Arc::new(spin::Mutex::new(Some(tx_ready_tx)));
+            let handle: crate::NetDeviceHandle =
+                alloc::sync::Arc::new(spin::Mutex::new(alloc::boxed::Box::new(SyncMockDevice {
+                    tx_ready: tx_ready_slot.clone(),
+                })));
+            let tx_dev = tx_auth::AuthorizedTxDevice::from_handle_for_test(
+                handle.clone(),
+                MOCK_DEV_IDX,
+                dev_owner_ns,
+                dev_owner_gen,
+            );
+            let rx_dev =
+                rx_auth::AuthorizedRxDevice::from_handle_for_test(handle, MOCK_DEV_IDX as usize);
+            let settled_live_flag = core::sync::atomic::AtomicBool::new(false);
+            let settled_ref = &settled_live_flag;
+
+            let mut tx_buf = NetBuf::new_host_for_test(0x1000_0000);
+            tx_buf.push_tail(64).unwrap().fill(0);
+
+            std::thread::scope(|s| {
+                let rx_handle = s.spawn(move || {
+                    // Rendezvous strictly while TX holds `dev.lock()` inside
+                    // `device.transmit()`; if TX unwinds early, `DropTxReady`
+                    // drops the sender independently of `rx_dev`'s `Arc`,
+                    // unblocking `recv()` immediately instead of hanging!
+                    if tx_ready_rx.recv().is_err() {
+                        return;
+                    }
+                    // Attempt authorized RX on the exact same device:
+                    // MUST block on `dev.lock()` until `on_accept()` finishes!
+                    let _ = rx_dev.receive_one_if_owned(dev_owner_ns, dev_owner_gen);
+                    // Immediately after `receive_one_if_owned` acquires+releases
+                    // `dev.lock()`, BOTH `on_settled_live` AND conntrack
+                    // `SynSent` MUST ALREADY BE VISIBLE!
+                    assert!(
+                        settled_ref.load(core::sync::atomic::Ordering::Acquire),
+                        "on_settled_live must be visible before dev.lock() releases to RX"
+                    );
+                    assert!(
+                        table.lookup(&key_phys).is_some(),
+                        "conntrack flow must be visible before dev.lock() releases to RX"
+                    );
+                    let (resp, resp_inc) = table.update_on_packet_with_incarnation(
+                        NS,
+                        IPPROTO_TCP,
+                        peer,
+                        local,
+                        8080,
+                        40_198,
+                        &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                        42,
+                    );
+                    assert_eq!(resp.decision, crate::conntrack::CtDecision::Related);
+                    assert_eq!(resp.state, CtProtoState::Tcp(TcpCtState::SynRecv));
+                    assert!(resp_inc.is_some());
+                });
+
+                let _cancel_tx_ready = DropTxReady(tx_ready_slot);
+                let phys_res = crate::conntrack::ct_egress_tcp_with_accept_hooks(
+                    NS,
+                    local,
+                    peer,
+                    40_198,
+                    8080,
+                    TCP_FLAG_SYN,
+                    0,
+                    40,
+                    None,
+                    move |on_accept| {
+                        // Before device acceptance: creating reservation is hidden.
+                        assert!(table.lookup(&key_phys).is_none());
+                        assert_eq!(
+                            table
+                                .update_on_packet(
+                                    NS,
+                                    IPPROTO_TCP,
+                                    peer,
+                                    local,
+                                    8080,
+                                    40_198,
+                                    &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                                    41,
+                                )
+                                .decision,
+                            crate::conntrack::CtDecision::Invalid
+                        );
+                        tx_dev
+                            .transmit_ref_on_accept(tx_buf, on_accept)
+                            .map_err(|(e, _)| e)
+                    },
+                    || {
+                        settled_ref.store(true, core::sync::atomic::Ordering::Release);
+                    },
+                    || settled_ref.load(core::sync::atomic::Ordering::Acquire),
+                );
+                assert!(matches!(phys_res, CtEgressResult::Committed(_)));
+                rx_handle.join().expect("RX thread panicked");
+            });
+            assert_eq!(ct_drain_ns(NS), 1);
+        }
+
+        // R5-A2 / B5-1 regression: Software GSO per-segment conntrack settles
+        // ONLY accepted segments with their own exact flags and payload length;
+        // a coalesced TCP+FIN super-frame whose second (FIN-bearing) segment
+        // fails with `QueueFull` or `NoBuffers` MUST leave conntrack in
+        // `Established` (NOT `FinWait`) with ONLY segment 1's payload bytes!
+        {
+            let key_gso = FlowKey::from_packet(NS, IPPROTO_TCP, local, peer, 40_200, 8080).0;
+            // Establish flow: SYN -> SYN-ACK -> ACK.
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    local,
+                    peer,
+                    40_200,
+                    8080,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    50,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let _ = table.update_on_packet(
+                NS,
+                IPPROTO_TCP,
+                peer,
+                local,
+                8080,
+                40_200,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                51,
+            );
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    local,
+                    peer,
+                    40_200,
+                    8080,
+                    &L4Meta::new(TCP_FLAG_ACK, 0),
+                    52,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            assert_eq!(
+                table.lookup(&key_gso).unwrap().state,
+                CtProtoState::Tcp(TcpCtState::Established)
+            );
+            let before = table.lookup(&key_gso).unwrap();
+
+            // Build a 2-segment GSO TCP+FIN super-frame (MSS = 100, total payload = 160 -> seg1=100 no FIN, seg2=60 with FIN).
+            let mut gso_payload = alloc::vec![0x5Au8; 160];
+            let tcp_seg = build_tcp_segment(
+                local,
+                peer,
+                40_200,
+                8080,
+                1000,
+                2000,
+                TCP_FLAG_ACK | TCP_FLAG_FIN,
+                0,
+                &gso_payload,
+            );
+            let _ = &mut gso_payload;
+            let mut super_frame = try_prepare_tcp_reply_frame(
+                EthAddr::new(0x02, 0, 0, 0, 0, 195),
+                EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                peer,
+                local,
+                tcp_seg,
+            )
+            .expect("GSO super-frame");
+
+            let mut fake_phys = 0x2000_0000u64;
+            for fail_err in [TxError::QueueFull, TxError::NoBuffers] {
+                let mut frame_copy = super_frame.as_slice().to_vec();
+                let mut alloc_idx = 0usize;
+                let mut seg_idx = 0usize;
+                let res = transmit_sw_gso_segments_with_conntrack(
+                    crate::DeviceCaps::default(),
+                    NS,
+                    local,
+                    &mut frame_copy,
+                    Ipv4Proto::Tcp,
+                    100,
+                    53,
+                    || {
+                        alloc_idx += 1;
+                        if fail_err == TxError::NoBuffers && alloc_idx == 2 {
+                            return Err(TxError::NoBuffers);
+                        }
+                        fake_phys += DMA_PAGE_SIZE as u64;
+                        Ok(NetBuf::new_host_for_test(fake_phys))
+                    },
+                    |seg_buf, on_accept| {
+                        seg_idx += 1;
+                        if seg_idx == 1 {
+                            on_accept();
+                            Ok(())
+                        } else {
+                            Err((fail_err, seg_buf))
+                        }
+                    },
+                );
+                assert_eq!(res, Err(fail_err));
+                if fail_err == TxError::NoBuffers {
+                    // Allocation failure happened strictly BEFORE segment 2 entered conntrack/tx.
+                    assert_eq!(seg_idx, 1);
+                } else {
+                    assert_eq!(seg_idx, 2);
+                }
+                let after = table.lookup(&key_gso).unwrap();
+                assert_eq!(
+                    after.state,
+                    CtProtoState::Tcp(TcpCtState::Established),
+                    "failed FIN-bearing segment 2 must NOT transition conntrack to FinWait"
+                );
+            }
+            let mid = table.lookup(&key_gso).unwrap();
+            assert_eq!(mid.packets_orig, before.packets_orig + 2);
+            assert_eq!(mid.bytes_orig, before.bytes_orig + 200);
+
+            // Now let BOTH segments succeed -> final FIN segment transitions to `FinWait`
+            // and accounts exact `100 + 60 = 160` bytes!
+            let mut frame_ok = super_frame.as_slice().to_vec();
+            let _ = &mut super_frame;
+            let res_ok = transmit_sw_gso_segments_with_conntrack(
+                crate::DeviceCaps::default(),
+                NS,
+                local,
+                &mut frame_ok,
+                Ipv4Proto::Tcp,
+                100,
+                54,
+                || {
+                    fake_phys += DMA_PAGE_SIZE as u64;
+                    Ok(NetBuf::new_host_for_test(fake_phys))
+                },
+                |_seg_buf, on_accept| {
+                    on_accept();
+                    Ok(())
+                },
+            );
+            assert_eq!(res_ok, Ok(()));
+            let final_ct = table.lookup(&key_gso).unwrap();
+            assert_eq!(final_ct.state, CtProtoState::Tcp(TcpCtState::FinWait));
+            assert_eq!(final_ct.packets_orig, mid.packets_orig + 2);
+            assert_eq!(final_ct.bytes_orig, mid.bytes_orig + 160);
+            assert_eq!(ct_drain_ns(NS), 1);
+
+            // R6-A3 / B6-2 / C-MAJOR 3 regression: once segment 1 has been
+            // accepted, a subsequent segment failing with `InvalidBuffer` MUST
+            // remap to non-retryable `TxError::IoError` (NEVER `InvalidBuffer`),
+            // so outer TCP/UDP GSO callers never replay segment 1 from offset 0!
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    local,
+                    peer,
+                    40_200,
+                    8080,
+                    &L4Meta::new(TCP_FLAG_SYN, 0),
+                    55,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let _ = table.update_on_packet(
+                NS,
+                IPPROTO_TCP,
+                peer,
+                local,
+                8080,
+                40_200,
+                &L4Meta::new(TCP_FLAG_SYN | TCP_FLAG_ACK, 0),
+                56,
+            );
+            assert!(matches!(
+                table.update_on_egress_transaction(
+                    NS,
+                    IPPROTO_TCP,
+                    local,
+                    peer,
+                    40_200,
+                    8080,
+                    &L4Meta::new(TCP_FLAG_ACK, 0),
+                    57,
+                    || Ok::<(), ()>(()),
+                ),
+                CtEgressResult::Committed(_)
+            ));
+            let mut frame_partial_inv = super_frame.as_slice().to_vec();
+            let mut partial_tx_count = 0usize;
+            let partial_inv_res = transmit_sw_gso_segments_with_conntrack(
+                crate::DeviceCaps::default(),
+                NS,
+                local,
+                &mut frame_partial_inv,
+                Ipv4Proto::Tcp,
+                100,
+                58,
+                || {
+                    fake_phys += DMA_PAGE_SIZE as u64;
+                    Ok(NetBuf::new_host_for_test(fake_phys))
+                },
+                |seg_buf, on_accept| {
+                    partial_tx_count += 1;
+                    if partial_tx_count == 1 {
+                        on_accept();
+                        Ok(())
+                    } else {
+                        Err((TxError::InvalidBuffer, seg_buf))
+                    }
+                },
+            );
+            assert_eq!(
+                partial_inv_res,
+                Err(TxError::IoError),
+                "post-accept InvalidBuffer must remap to IoError to prevent outer GSO replay"
+            );
+            assert_eq!(partial_tx_count, 2);
+
+            // R6-A2 / B6-1 / C-MAJOR 2 / C-MAJOR 1 regression: TCP AND UDP
+            // software GSO with `caps.tx_checksum = true` AND active POSTROUTING
+            // SNAT MUST run NAT on the fully checksummed segment BEFORE replacing
+            // the L4 checksum with the post-NAT hardware offload partial seed.
+            // Serialize with global NAT timeout tests (`NAT_TEST_SERIAL`)!
+            let _nat_serial = crate::nat::lock_nat_test_serial();
+            let nat_ip = Ipv4Addr::new(198, 51, 100, 77);
+            crate::nat::nat_drain_ns(NS);
+            crate::nat::nat_add_rule(
+                NS,
+                crate::nat::NatRule::Snat {
+                    src_net: local,
+                    prefix_len: 32,
+                    out_ifindex: crate::route::IFINDEX_ETH0,
+                    to_ip: nat_ip,
+                },
+            )
+            .expect("install SNAT rule");
+            let mut csum_caps = crate::DeviceCaps::default();
+            csum_caps.tx_checksum = true;
+
+            // (1) TCP software GSO + TX checksum offload + active SNAT
+            let mut frame_tcp_nat = super_frame.as_slice().to_vec();
+            let mut tcp_nat_segs = 0usize;
+            let tcp_nat_res = transmit_sw_gso_segments_with_conntrack(
+                csum_caps,
+                NS,
+                local,
+                &mut frame_tcp_nat,
+                Ipv4Proto::Tcp,
+                100,
+                59,
+                || {
+                    fake_phys += DMA_PAGE_SIZE as u64;
+                    Ok(NetBuf::new_host_for_test(fake_phys))
+                },
+                |seg_buf, on_accept| {
+                    tcp_nat_segs += 1;
+                    let data = seg_buf.data();
+                    // Verify SNAT rewrote source IP and TxOffload::Csum carries
+                    // the partial pseudo-header seed for the TRANSLATED tuple!
+                    assert_eq!(&data[ETH_HEADER_SIZE + 12..ETH_HEADER_SIZE + 16], &nat_ip.0);
+                    let l4_off = ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN;
+                    let expected_partial = compute_ipv4_partial_pseudo_csum(
+                        nat_ip,
+                        peer,
+                        crate::tcp::TCP_PROTO,
+                        (data.len() - l4_off) as u16,
+                    );
+                    assert_eq!(
+                        u16::from_be_bytes([data[l4_off + 16], data[l4_off + 17]]),
+                        expected_partial
+                    );
+                    assert_eq!(
+                        seg_buf.tx_offload(),
+                        crate::TxOffload::Csum {
+                            csum_start: l4_off as u16,
+                            csum_offset: 16,
+                        }
+                    );
+                    on_accept();
+                    Ok(())
+                },
+            );
+            assert_eq!(tcp_nat_res, Ok(()));
+            assert_eq!(tcp_nat_segs, 2);
+
+            // (2) UDP software GSO + TX checksum offload + active SNAT +
+            //     post-accept InvalidBuffer non-replay guarantee!
+            let udp_payload = alloc::vec![0x3Cu8; 160];
+            let udp_len = (UDP_HEADER_LEN + udp_payload.len()) as u16;
+            let mut udp_dgram = alloc::vec![0u8; udp_len as usize];
+            udp_dgram[0..2].copy_from_slice(&40_202u16.to_be_bytes());
+            udp_dgram[2..4].copy_from_slice(&5353u16.to_be_bytes());
+            udp_dgram[4..6].copy_from_slice(&udp_len.to_be_bytes());
+            udp_dgram[UDP_HEADER_LEN..].copy_from_slice(&udp_payload);
+            let udp_csum = crate::udp::compute_udp_checksum(local, peer, &udp_dgram);
+            let udp_csum = if udp_csum == 0 { 0xffff } else { udp_csum };
+            udp_dgram[6..8].copy_from_slice(&udp_csum.to_be_bytes());
+            let udp_ip_hdr = build_ipv4_header(local, peer, Ipv4Proto::Udp, udp_len, 64);
+            let udp_eth = crate::ethernet::EthHeader {
+                dst: EthAddr::new(0x02, 0, 0, 0, 0, 195),
+                src: EthAddr::new(0x02, 0, 0, 0, 0, 194),
+                ethertype: ETHERTYPE_IPV4,
+            };
+            let mut udp_super =
+                alloc::vec![0u8; ETH_HEADER_SIZE + udp_ip_hdr.len() + udp_dgram.len()];
+            udp_super[..ETH_HEADER_SIZE].copy_from_slice(&udp_eth.to_bytes());
+            udp_super[ETH_HEADER_SIZE..ETH_HEADER_SIZE + udp_ip_hdr.len()]
+                .copy_from_slice(&udp_ip_hdr);
+            udp_super[ETH_HEADER_SIZE + udp_ip_hdr.len()..].copy_from_slice(&udp_dgram);
+
+            let mut udp_frame_nat = udp_super.clone();
+            let mut udp_nat_segs = 0usize;
+            let udp_nat_res = transmit_sw_gso_segments_with_conntrack(
+                csum_caps,
+                NS,
+                local,
+                &mut udp_frame_nat,
+                Ipv4Proto::Udp,
+                100,
+                60,
+                || {
+                    fake_phys += DMA_PAGE_SIZE as u64;
+                    Ok(NetBuf::new_host_for_test(fake_phys))
+                },
+                |seg_buf, on_accept| {
+                    udp_nat_segs += 1;
+                    let data = seg_buf.data();
+                    assert_eq!(&data[ETH_HEADER_SIZE + 12..ETH_HEADER_SIZE + 16], &nat_ip.0);
+                    let l4_off = ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN;
+                    let expected_partial = compute_ipv4_partial_pseudo_csum(
+                        nat_ip,
+                        peer,
+                        crate::udp::UDP_PROTO,
+                        (data.len() - l4_off) as u16,
+                    );
+                    assert_eq!(
+                        u16::from_be_bytes([data[l4_off + 6], data[l4_off + 7]]),
+                        expected_partial
+                    );
+                    assert_eq!(
+                        seg_buf.tx_offload(),
+                        crate::TxOffload::Csum {
+                            csum_start: l4_off as u16,
+                            csum_offset: 6,
+                        }
+                    );
+                    on_accept();
+                    Ok(())
+                },
+            );
+            assert_eq!(udp_nat_res, Ok(()));
+            assert_eq!(udp_nat_segs, 2);
+
+            let mut udp_frame_inv = udp_super.clone();
+            let mut udp_inv_calls = 0usize;
+            let udp_inv_res = transmit_sw_gso_segments_with_conntrack(
+                csum_caps,
+                NS,
+                local,
+                &mut udp_frame_inv,
+                Ipv4Proto::Udp,
+                100,
+                61,
+                || {
+                    fake_phys += DMA_PAGE_SIZE as u64;
+                    Ok(NetBuf::new_host_for_test(fake_phys))
+                },
+                |seg_buf, on_accept| {
+                    udp_inv_calls += 1;
+                    if udp_inv_calls == 1 {
+                        on_accept();
+                        Ok(())
+                    } else {
+                        Err((TxError::InvalidBuffer, seg_buf))
+                    }
+                },
+            );
+            assert_eq!(
+                udp_inv_res,
+                Err(TxError::IoError),
+                "UDP post-accept InvalidBuffer must remap to IoError so seg 1 is never replayed"
+            );
+            assert_eq!(udp_inv_calls, 2);
+
+            // R7-A3 regression: UDP software GSO where segment 1 was already
+            // accepted and segment 2 encounters `TxError::QueueFull` MUST NOT
+            // surface retryable `QueueFull` (`EAGAIN`); it remaps to non-retryable
+            // `TxError::NoBuffers` (`ENOBUFS`) so callers never resend segment 1!
+            let mut udp_frame_qfull = udp_super;
+            let mut udp_qfull_calls = 0usize;
+            let udp_qfull_res = transmit_sw_gso_segments_with_conntrack(
+                csum_caps,
+                NS,
+                local,
+                &mut udp_frame_qfull,
+                Ipv4Proto::Udp,
+                100,
+                62,
+                || {
+                    fake_phys += DMA_PAGE_SIZE as u64;
+                    Ok(NetBuf::new_host_for_test(fake_phys))
+                },
+                |seg_buf, on_accept| {
+                    udp_qfull_calls += 1;
+                    if udp_qfull_calls == 1 {
+                        on_accept();
+                        Ok(())
+                    } else {
+                        Err((TxError::QueueFull, seg_buf))
+                    }
+                },
+            );
+            assert_eq!(
+                udp_qfull_res,
+                Err(TxError::NoBuffers),
+                "UDP post-accept QueueFull must remap to NoBuffers (ENOBUFS), never EAGAIN"
+            );
+            assert_eq!(udp_qfull_calls, 2);
+
+            crate::nat::nat_drain_ns(NS);
+            drop(_nat_serial);
+            assert_eq!(ct_drain_ns(NS), 2);
         }
     }
 
@@ -17746,8 +19788,14 @@ mod tests {
     /// T2 from the original design (a sink recheck-method test) is deliberately
     /// ABSENT: under the mint-time safe-scope there is no runtime re-check to
     /// test, and the single-use / non-Clone properties are compile-time enforced.
+    /// Serializes hosted tests that temporarily mutate or inspect root-ns
+    /// primary network configuration (`rebind_root_primary_mac` vs
+    /// `d1iso_resolver_gates_tx_by_namespace_ownership`, C-MAJOR 2).
+    static GLOBAL_ROOT_NET_CONFIG_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
     #[test]
     fn d1iso_resolver_gates_tx_by_namespace_ownership() {
+        let _root_cfg_serial = GLOBAL_ROOT_NET_CONFIG_TEST_LOCK.lock();
         // Make "eth0" resolvable. The registry rejects duplicate names, so if a
         // parallel test already registered one this is a no-op — every assert
         // below is invariant to WHICH eth0 instance is registered.
@@ -19581,6 +21629,7 @@ mod tests {
 
     #[test]
     fn veth_bridge_tuntap_and_packet_sock_enforce_per_ns_quotas() {
+        let _root_cfg_serial = GLOBAL_ROOT_NET_CONFIG_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ns = 91_885u64;
         // Packet sockets per-ns cap (MAX_PACKET_SOCKETS_PER_NS = 16).
