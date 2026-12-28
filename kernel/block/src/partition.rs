@@ -730,10 +730,19 @@ impl PartitionGateShared {
 #[derive(Debug)]
 pub(crate) struct PartitionIoGuard {
     gate: Arc<PartitionGateShared>,
+    released: bool,
 }
 
-impl Drop for PartitionIoGuard {
-    fn drop(&mut self) {
+impl PartitionIoGuard {
+    /// Release the in-flight partition admission counter and invoke the
+    /// IRQ/softirq-safe loop-autoclear drain hook without dropping or
+    /// deallocating `self.gate`. Safe to call from hard-IRQ overflow paths
+    /// immediately before `core::mem::forget(bio)`.
+    pub(crate) fn release_without_drop(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
         let notify_loop = self.gate.with_state_irq_saved(|g| {
             g.inflight_io = g.inflight_io.saturating_sub(1);
             if g.inflight_io == 0 && g.open_holders == 0 && !g.retired && g.notify_on_inflight_zero
@@ -753,6 +762,12 @@ impl Drop for PartitionIoGuard {
                 cb(&self.gate.parent_name);
             }
         }
+    }
+}
+
+impl Drop for PartitionIoGuard {
+    fn drop(&mut self) {
+        self.release_without_drop();
     }
 }
 
@@ -815,6 +830,18 @@ impl PartitionBlockDevice {
         desc: PartitionDescriptor,
         initial_retired: bool,
     ) -> Result<Self, BlockError> {
+        // Enforce the whole-disk parent invariant across all public Rust
+        // constructors: reject nested partitions (which would overwrite
+        // `Bio::part_io_guard`) and DM-backed partition wrappers (which would
+        // conceal lower DM dependencies from cycle, depth, and mounted-suspend
+        // tracking).
+        if parent.parent_name().is_some()
+            || parent.as_partition_device().is_some()
+            || parent.dev_major() == crate::dm::DM_DEV_MAJOR
+            || parent.as_dm_device().is_some()
+        {
+            return Err(BlockError::Invalid);
+        }
         let end = desc
             .start_lba
             .checked_add(desc.sector_count)
@@ -964,6 +991,7 @@ impl PartitionBlockDevice {
             g.inflight_io = g.inflight_io.checked_add(1).ok_or(BlockError::Busy)?;
             Ok(PartitionIoGuard {
                 gate: Arc::clone(&self.holder_gate),
+                released: false,
             })
         })
     }
@@ -1722,5 +1750,130 @@ mod tests {
             Some(raw)
         );
         assert_eq!(parse_gpt_guid("not-a-guid"), None);
+    }
+
+    #[test]
+    fn partition_rejects_nested_partition_and_dm_parents() {
+        let disk = MemBlockDevice::new("vdz", 256);
+        let desc = PartitionDescriptor {
+            scheme: PartitionScheme::Mbr,
+            number: 1,
+            start_lba: 16,
+            sector_count: 128,
+            mbr_type: 0x83,
+            gpt_type_guid: [0u8; 16],
+            gpt_unique_guid: [0u8; 16],
+        };
+        let p1: Arc<dyn BlockDevice> =
+            Arc::new(PartitionBlockDevice::try_new(disk.clone(), desc).expect("p1"));
+        let nested_desc = PartitionDescriptor {
+            scheme: PartitionScheme::Mbr,
+            number: 1,
+            start_lba: 0,
+            sector_count: 64,
+            mbr_type: 0x83,
+            gpt_type_guid: [0u8; 16],
+            gpt_unique_guid: [0u8; 16],
+        };
+        assert!(matches!(
+            PartitionBlockDevice::try_new(p1, nested_desc),
+            Err(BlockError::Invalid)
+        ));
+
+        let dm: Arc<dyn BlockDevice> = crate::dm::DmDevice::try_new(
+            "dm-part-parent-reject-test",
+            512,
+            false,
+            alloc::vec![crate::dm::DmTableEntry {
+                logical_start: 0,
+                sector_count: 128,
+                kind: crate::dm::DmTargetKind::Linear {
+                    target: disk,
+                    start_sector: 0,
+                },
+            }],
+        )
+        .expect("create dm");
+        assert!(matches!(
+            PartitionBlockDevice::try_new(dm, nested_desc),
+            Err(BlockError::Invalid)
+        ));
+    }
+
+    #[test]
+    fn partition_async_submit_bio_blocks_retire_until_complete_or_irq_overflow_release() {
+        struct DeferredBioDisk {
+            pending: spin::Mutex<Option<Bio>>,
+        }
+        impl BlockDevice for DeferredBioDisk {
+            fn name(&self) -> &str {
+                "async0"
+            }
+            fn sector_size(&self) -> u32 {
+                512
+            }
+            fn capacity_sectors(&self) -> u64 {
+                256
+            }
+            fn submit_bio(&self, bio: Bio) -> Result<(), BlockError> {
+                *self.pending.lock() = Some(bio);
+                Ok(())
+            }
+            fn read_sync(&self, _sector: u64, _buf: &mut [u8]) -> Result<usize, BlockError> {
+                Ok(512)
+            }
+            fn write_sync(&self, _sector: u64, _buf: &[u8]) -> Result<usize, BlockError> {
+                Ok(512)
+            }
+            fn flush(&self) -> Result<(), BlockError> {
+                Ok(())
+            }
+        }
+
+        let parent = Arc::new(DeferredBioDisk {
+            pending: spin::Mutex::new(None),
+        });
+        let desc = PartitionDescriptor {
+            scheme: PartitionScheme::Mbr,
+            number: 1,
+            start_lba: 16,
+            sector_count: 128,
+            mbr_type: 0x83,
+            gpt_type_guid: [0u8; 16],
+            gpt_unique_guid: [0u8; 16],
+        };
+        let part = Arc::new(PartitionBlockDevice::try_new(parent.clone(), desc).expect("part"));
+
+        // 1. Ordinary async BIO: retirement stays blocked after `submit_bio`
+        //    returns until `Bio::complete()` drops the embedded guard.
+        let completed = Arc::new(core::sync::atomic::AtomicBool::new(false));
+        let completed_cb = Arc::clone(&completed);
+        let bio = Bio::new(crate::BioOp::Flush, 0)
+            .expect("bio")
+            .with_completion(alloc::boxed::Box::new(move |_res, _bio| {
+                completed_cb.store(true, Ordering::Release);
+            }));
+        assert_eq!(part.submit_bio(bio), Ok(()));
+        assert_eq!(part.try_begin_retire(), Err(BlockError::Busy));
+        let deferred = parent.pending.lock().take().expect("queued async bio");
+        deferred.complete(Ok(0));
+        assert!(completed.load(Ordering::Acquire));
+        assert_eq!(part.try_begin_retire(), Ok(()));
+        part.cancel_retire();
+
+        // 2. Hard-IRQ double-ring overflow path (`release_without_drop` before
+        //    `core::mem::forget`): retirement still unblocks without leaking
+        //    `inflight_io` or dropping heap storage.
+        let bio2 = Bio::new(crate::BioOp::Flush, 0).expect("bio2");
+        assert_eq!(part.submit_bio(bio2), Ok(()));
+        assert_eq!(part.try_begin_retire(), Err(BlockError::Busy));
+        let mut spilled = parent.pending.lock().take().expect("queued bio2");
+        if let Some(guard) = spilled.part_io_guard.as_mut() {
+            guard.release_without_drop();
+        }
+        // Dropping `spilled` after `release_without_drop()` must also be an
+        // idempotent no-op (no double-decrement).
+        drop(spilled);
+        assert_eq!(part.try_begin_retire(), Ok(()));
     }
 }

@@ -147,6 +147,51 @@ impl LoopInfo64 {
     }
 }
 
+/// RAII residency pin preventing a swap-capable backing inode (e.g. `tmpfs`)
+/// from being swapped out while bound to a loop device so stacked filesystem
+/// I/O beneath spinlocks can never recurse into `swap_in_kernel_page`.
+struct LoopSwapPin {
+    inode: Arc<dyn crate::traits::Inode>,
+}
+
+impl Drop for LoopSwapPin {
+    fn drop(&mut self) {
+        self.inode.unpin_resident_for_loop();
+    }
+}
+
+/// Resolve any stacked wrapper inode (e.g. OverlayFS) to its concrete regular
+/// backing inode and pin swap-capable storage resident in RAM strictly outside
+/// all loop/DM/rescan locks.
+fn resolve_and_pin_loop_backing(
+    mut inode: Arc<dyn crate::traits::Inode>,
+    writable: bool,
+) -> Result<(Arc<dyn crate::traits::Inode>, Option<LoopSwapPin>), FsError> {
+    const MAX_RESOLVE_DEPTH: usize = 8;
+    for _ in 0..MAX_RESOLVE_DEPTH {
+        match inode.resolve_loop_backing_inode(writable)? {
+            Some(next) => inode = next,
+            None => break,
+        }
+    }
+    if inode.resolve_loop_backing_inode(writable)?.is_some() {
+        return Err(FsError::Invalid);
+    }
+    if crate::fuse::is_fuse_inode(inode.as_ref())
+        || crate::virtiofs::is_virtiofs_inode(inode.as_ref())
+    {
+        return Err(FsError::Invalid);
+    }
+    let pin = if inode.pin_resident_for_loop()? {
+        Some(LoopSwapPin {
+            inode: Arc::clone(&inode),
+        })
+    } else {
+        None
+    };
+    Ok((inode, pin))
+}
+
 struct LoopBacking {
     inode: Arc<dyn crate::traits::Inode>,
     /// Retained backing open-file description pinning the underlying mount
@@ -154,6 +199,9 @@ struct LoopBacking {
     /// so `umount` and `mount -o remount,ro` fail with `EBUSY` while attached,
     /// and routing raw loop `flush()` through `FileHandle::fsync()`.
     backing_handle: Option<Arc<FileHandle>>,
+    /// Residency pin keeping swap-capable backing inodes (`tmpfs`) in RAM for
+    /// the lifetime of this binding so loop I/O never triggers swap-in recursion.
+    _swap_pin: Option<LoopSwapPin>,
     backing_writable: bool,
     lo_device: u64,
     lo_inode: u64,
@@ -688,15 +736,22 @@ impl LoopBlockDevice {
             }
         }
 
-        // Perform filesystem metadata I/O and any prospective partition scan
+        // Perform filesystem metadata I/O, backing-inode resolution/residency
+        // pinning (for `tmpfs`/OverlayFS), and any prospective partition scan
         // strictly BEFORE acquiring `BLOCK_RESCAN_LOCK` and `ctl_lock` so no
         // spinlock is ever held across potentially scheduling backing I/O.
-        let st = backing_inode.stat()?;
-        if st.mode.file_type != FileType::Regular {
+        let initial_st = backing_inode.stat()?;
+        if initial_st.mode.file_type != FileType::Regular {
             return Err(FsError::Invalid);
         }
         if self_arc.removed.load(Ordering::Acquire) {
             return Err(FsError::NoDevice);
+        }
+        let (backing_inode, swap_pin) =
+            resolve_and_pin_loop_backing(backing_inode, backing_writable)?;
+        let st = backing_inode.stat()?;
+        if st.mode.file_type != FileType::Regular {
+            return Err(FsError::Invalid);
         }
 
         let used_default_bs = matches!(requested_block_size, Some(0) | None);
@@ -777,6 +832,7 @@ impl LoopBlockDevice {
         let mut backing = LoopBacking {
             inode: backing_inode,
             backing_handle: backing_handle_arc,
+            _swap_pin: swap_pin,
             backing_writable,
             lo_device: st.dev,
             lo_inode: st.ino,
@@ -6160,7 +6216,7 @@ mod tests {
         let lo_b = Arc::clone(&lo);
         let ino_b: Arc<dyn crate::traits::Inode> = inode.clone();
         let (tx_b, rx_b) = std::sync::mpsc::channel();
-        let t_b = std::thread::spawn(move || {
+        let t_b_handle = std::thread::spawn(move || {
             let bind_res = LoopBlockDevice::set_backing(&lo_b, ino_b, false, None, Some(512));
             let mut new_mbr = [0u8; 512];
             new_mbr[446 + 4] = 0x83;
@@ -6172,10 +6228,15 @@ mod tests {
             let clear_res = LoopBlockDevice::clear_backing(&lo_b);
             let _ = tx_b.send((bind_res, write_res, clear_res));
         });
+        let mut t_b_join = Defer(Some(move || {
+            let _ = t_b_handle.join();
+        }));
         let (bind_res, write_res, clear_res) = rx_b
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("watchdog: intervening bind/write/clear cycle timed out");
-        t_b.join().expect("join B");
+        if let Some(join_fn) = t_b_join.0.take() {
+            join_fn();
+        }
         assert_eq!(bind_res, Ok(()));
         assert_eq!(write_res, Ok(512));
         assert_eq!(clear_res, Ok(()));
@@ -6555,14 +6616,20 @@ mod tests {
 
         let open_guard = LoopBlockDevice::acquire_open_guard(&lo).expect("open loop11");
         {
+            let p1_t = Arc::clone(&p1);
+            let (tx_w, rx_w) = std::sync::mpsc::channel();
+            let t_w_handle = std::thread::spawn(move || {
+                let _ = tx_w.send(p1_t.write_sync(0, &[0x5Au8; 512]));
+            });
+            // Declare `t_w_join` BEFORE `_release_guard` so on panic
+            // `_release_guard` unblocks `t_w`, `t_w_join` joins it cleanly,
+            // and only then do outer fixture guards clean up.
+            let mut t_w_join = Defer(Some(move || {
+                let _ = t_w_handle.join();
+            }));
             let _release_guard = GoReleaseGuard(&inode.release);
             lo_guard.set_skip_clear_on_panic(true);
 
-            let p1_t = Arc::clone(&p1);
-            let (tx_w, rx_w) = std::sync::mpsc::channel();
-            let t_w = std::thread::spawn(move || {
-                let _ = tx_w.send(p1_t.write_sync(0, &[0x5Au8; 512]));
-            });
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while !inode.entered.load(Ordering::Acquire) {
                 assert!(
@@ -6590,7 +6657,9 @@ mod tests {
                     .expect("partition write_sync timeout"),
                 Ok(512)
             );
-            t_w.join().expect("join partition writer");
+            if let Some(join_fn) = t_w_join.0.take() {
+                join_fn();
+            }
             lo_guard.set_skip_clear_on_panic(false);
         }
 
@@ -6690,5 +6759,46 @@ mod tests {
 
         LoopBlockDevice::clear_backing(&lo).expect("clear loop12");
         let _ = vfs.unregister_block_device("loop12");
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn loop_backing_pins_ramfs_inode_against_swap_and_releases_on_detach() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ram = RamFs::try_new().expect("ramfs");
+        let root = ram.root_inode();
+        let img = {
+            let guard = topology::write();
+            let ctx = guard.setup(0, 0);
+            let f = ram
+                .create(&root, "loop-swap-pin.img", FileMode::regular(0o600), &ctx)
+                .expect("create img");
+            assert_eq!(f.truncate(16 * 512), Ok(()));
+            f
+        };
+        let ram_inode = img
+            .as_any()
+            .downcast_ref::<crate::ramfs::RamFsInode>()
+            .expect("RamFsInode");
+        assert_eq!(ram_inode.loop_backing_pin_count(), 0);
+
+        let lo_guard = LoopSlotGuard::install(13);
+        let lo = Arc::clone(&lo_guard.dev);
+        LoopBlockDevice::set_backing(&lo, img.clone(), false, None, Some(512))
+            .expect("bind loop13");
+        assert_eq!(ram_inode.loop_backing_pin_count(), 1);
+
+        // Failing re-bind on an already-bound loop must cleanly roll back its
+        // temporary pin rather than leaking `loop_backing_pins`.
+        assert_eq!(
+            LoopBlockDevice::set_backing(&lo, img.clone(), false, None, Some(512)),
+            Err(FsError::Busy)
+        );
+        assert_eq!(ram_inode.loop_backing_pin_count(), 1);
+
+        LoopBlockDevice::clear_backing(&lo).expect("clear loop13");
+        assert_eq!(ram_inode.loop_backing_pin_count(), 0);
     }
 }

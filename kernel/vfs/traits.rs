@@ -1311,6 +1311,29 @@ pub trait Inode: Send + Sync {
         false
     }
 
+    /// Resolve a stacked/wrapper inode (such as OverlayFS) to its concrete
+    /// underlying regular-file backing inode when binding a loop device
+    /// (performing copy-up up front when `writable` is true so loop I/O never
+    /// triggers copy-up beneath a stacked filesystem spinlock).
+    fn resolve_loop_backing_inode(
+        &self,
+        _writable: bool,
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        Ok(None)
+    }
+
+    /// Pin any swap-capable backing storage of this inode resident in RAM while
+    /// bound to a loop device (recalling any already-swapped pages in safe
+    /// process context) so stacked filesystem I/O beneath spinlocks can never
+    /// recurse into `swap_in_kernel_page`. Returns `Ok(true)` iff a pin was
+    /// acquired and must be released via [`Self::unpin_resident_for_loop`].
+    fn pin_resident_for_loop(&self) -> Result<bool, FsError> {
+        Ok(false)
+    }
+
+    /// Release a residency pin previously acquired via [`Self::pin_resident_for_loop`].
+    fn unpin_resident_for_loop(&self) {}
+
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn Any;
 

@@ -709,7 +709,14 @@ pub fn complete_bio_async(bio: Bio, result: BioResult) {
                     Err(item) => Some(item),
                 }
             };
-            if let Some(item) = spilled {
+            if let Some(mut item) = spilled {
+                // Release any partition in-flight admission via the IRQ-safe,
+                // allocation-free helper BEFORE forgetting the BIO so total
+                // hard-IRQ ring saturation can never permanently pin partition
+                // retirement or strand deferred loop autoclear.
+                if let Some(guard) = item.0.part_io_guard.as_mut() {
+                    guard.release_without_drop();
+                }
                 // Both 256-slot rings are completely saturated in hard-IRQ context;
                 // never invoke the global heap allocator (`Drop for Bio`) with IF=0.
                 core::mem::forget(item);

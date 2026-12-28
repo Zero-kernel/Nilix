@@ -5753,6 +5753,21 @@ impl Inode for OverlayInode {
             .is_some_and(|u| u.has_writable_shared_mappings())
     }
 
+    fn resolve_loop_backing_inode(
+        &self,
+        writable: bool,
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        if self.file_type != FileType::Regular {
+            return Err(FsError::Invalid);
+        }
+        if writable {
+            let fs = self.upgrade_fs()?;
+            Ok(Some(fs.copy_up_data_standalone(self, false)?))
+        } else {
+            Ok(Some(self.data_backing()?))
+        }
+    }
+
     fn as_any(&self) -> &dyn Any {
         self
     }
