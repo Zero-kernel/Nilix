@@ -15305,6 +15305,8 @@ fn evict_map_fixed_overlaps(
         fast_removed_shared,
         fast_retired_uffd,
         fast_uffd_removed,
+        mut live_uffd_woken,
+        mut live_uffd_retired,
     ) = {
         let proc = process.lock();
         let tgid = proc.tgid;
@@ -15390,12 +15392,15 @@ fn evict_map_fixed_overlaps(
         }
 
         // Pre-admit and preallocate all retirement vectors (including any
-        // replacement `uffd_ranges` + wakeup records) from the already-inspected
-        // overlap set BEFORE splitting boundaries or mutating `mm` so cleanup
-        // never ignores a fallible reservation or fails mid-eviction.
+        // replacement `uffd_ranges`, live split capacity, and wakeup/retirement
+        // buffers) from the already-inspected overlap set BEFORE splitting
+        // boundaries or mutating `mm` so neither fast nor live cleanup ignores
+        // a fallible reservation or fails mid-eviction.
         let mut file_overlap_cap = 0usize;
         let mut shared_overlap_cap = 0usize;
         let mut fast_uffd_clip_ranges: mm::AdmittedVec<(usize, usize)> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let mut live_uffd_clip_ranges: mm::AdmittedVec<(usize, usize)> =
             mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         for &(rb, re) in overlaps.as_slice() {
             if re.is_file() {
@@ -15404,20 +15409,29 @@ fn evict_map_fixed_overlaps(
             if re.is_shared() {
                 shared_overlap_cap += 1;
             }
-            let no_live_ptes = re.is_prot_none() || (re.is_unfaulted() && !re.is_shared());
-            if no_live_ptes && !mm.uffd_ranges.is_empty() {
+            if !mm.uffd_ranges.is_empty() {
                 let clip_start = rb.max(base);
                 let clip_end = rb.saturating_add(mmap_region_len(re)).min(end);
                 if clip_start < clip_end {
-                    fast_uffd_clip_ranges
-                        .try_push((clip_start, clip_end))
-                        .map_err(|_| SyscallError::ENOMEM)?;
+                    let no_live_ptes = re.is_prot_none() || (re.is_unfaulted() && !re.is_shared());
+                    if no_live_ptes {
+                        fast_uffd_clip_ranges
+                            .try_push((clip_start, clip_end))
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    } else {
+                        live_uffd_clip_ranges
+                            .try_push((clip_start, clip_end))
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
                 }
             }
         }
-        let prepared_uffd_removal =
-            mm.try_prepare_remove_uffd_ranges(fast_uffd_clip_ranges.as_slice())?;
+        let prepared_uffd_removal = mm.try_prepare_remove_uffd_ranges(
+            fast_uffd_clip_ranges.as_slice(),
+            live_uffd_clip_ranges.as_slice(),
+        )?;
         drop(fast_uffd_clip_ranges);
+        drop(live_uffd_clip_ranges);
         let mut fast_remove: mm::AdmittedVec<(usize, usize, usize)> =
             mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         fast_remove
@@ -15486,13 +15500,16 @@ fn evict_map_fixed_overlaps(
         }
 
         let cgroup_id = proc.cgroup_id;
-        let (fast_retired_uffd, fast_uffd_removed) = match prepared_uffd_removal {
-            Some(prepared) => mm.commit_prepared_uffd_removal(prepared),
-            None => (
-                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-            ),
-        };
+        let (fast_retired_uffd, fast_uffd_removed, live_uffd_woken, live_uffd_retired) =
+            match prepared_uffd_removal {
+                Some(prepared) => mm.commit_prepared_uffd_removal(prepared),
+                None => (
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                ),
+            };
         for &(rb, rlen, rflags) in fast_remove.as_slice() {
             if mm.mmap_regions.remove(&rb).is_some() {
                 mm.clear_huge_policy_range(rb, rb.saturating_add(rlen));
@@ -15553,6 +15570,8 @@ fn evict_map_fixed_overlaps(
             fast_removed_shared,
             fast_retired_uffd,
             fast_uffd_removed,
+            live_uffd_woken,
+            live_uffd_retired,
         )
     };
     drop(retired_split_sfps);
@@ -15608,18 +15627,25 @@ fn evict_map_fixed_overlaps(
                     return Err(e);
                 }
             };
-        let (shared_region, file_region, uffd_removed) = {
+        let (shared_region, file_region, retired_empty_uffd) = {
             let proc = process.lock();
             let mut mm = mm_arc.lock();
             let cgroup_id = proc.cgroup_id;
             let was_present = mm.mmap_regions.remove(&vma_base).is_some();
-            let uffd_removed = if was_present {
+            let retired_empty_uffd = if was_present {
                 mm.clear_huge_policy_range(vma_base, vma_base.saturating_add(vma_len));
                 mm.clear_madv_flags_range(vma_base, vma_base.saturating_add(vma_len));
                 mm.clear_mbind_policies_range(vma_base, vma_base.saturating_add(vma_len));
-                mm.remove_uffd_range_collect(vma_base, vma_base.saturating_add(vma_len), None)
+                mm.remove_uffd_range_collect_into(
+                    vma_base,
+                    vma_base.saturating_add(vma_len),
+                    None,
+                    &mut live_uffd_woken,
+                    &mut live_uffd_retired,
+                );
+                mm.uffd_ranges.take_empty_capacity()
             } else {
-                mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
+                None
             };
             let shared_region = if (vma_flags & MMAP_REGION_FLAG_SHARED) != 0 {
                 mm.shared_regions.remove(&vma_base)
@@ -15687,8 +15713,9 @@ fn evict_map_fixed_overlaps(
                 mm.invalidate_lazy_anon_cache();
             }
             mm.reclaim_empty_shared_fault_pt_capacity();
-            (shared_region, file_region, uffd_removed)
+            (shared_region, file_region, retired_empty_uffd)
         };
+        drop(retired_empty_uffd);
         {
             let mut fa = mm::memory::FrameAllocator::new();
             for f in table_frames.drain(..) {
@@ -15702,9 +15729,11 @@ fn evict_map_fixed_overlaps(
             fr.stage_dirty_shared_pages();
         }
         drop(file_region);
-        for (uffd, ustart, uend) in uffd_removed.as_slice() {
+        for (uffd, ustart, uend) in live_uffd_woken.as_slice() {
             uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
         }
+        live_uffd_woken.clear_retaining_capacity();
+        live_uffd_retired.clear_retaining_capacity();
     }
 
     Ok(())
