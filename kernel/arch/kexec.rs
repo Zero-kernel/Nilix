@@ -308,16 +308,24 @@ unsafe fn pci_cfg_write32(bus: u8, dev: u8, func: u8, offset: u8, val: u32) {
     );
 }
 
-/// Clear `PCI_COMMAND_BUS_MASTER` (bit 2) and fence with a config read-back on
-/// every present non-host-bridge PCI function so no active DMA engine (e.g.
-/// e1000 RX rings, virtio/NVMe queues) can write into physical RAM while the
+/// Clear `PCI_COMMAND_BUS_MASTER` (bit 2) and verify via config read-back on
+/// every present non-bridge PCI endpoint so no active DMA engine (e.g. e1000
+/// RX rings, virtio/NVMe queues) can write into physical RAM while the
 /// relocation trampoline overwrites memory.
+///
+/// Host bridges (`06:00`) and PCI-to-PCI bridges (`06:04`) are left untouched
+/// so CPU-to-PCI config space and downstream forwarding remain intact for the
+/// receiving kernel, consistent with `iommu::vtd::VtdUnit::take_over`.
+///
+/// Returns `true` iff every discovered endpoint on segment 0 verified
+/// `PCI_COMMAND_BUS_MASTER == 0` on read-back.
 ///
 /// Called with interrupts disabled and all peer CPUs already halted so no
 /// driver or peer CPU can concurrently touch `0xCF8`/`0xCFC` or re-enable DMA.
 #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-unsafe fn quiesce_pci_bus_masters() {
+unsafe fn quiesce_pci_bus_masters() -> bool {
     const PCI_COMMAND_BUS_MASTER: u32 = 1 << 2;
+    let mut all_quiesced = true;
     for bus in 0..=255u8 {
         for dev in 0..32u8 {
             let id0 = pci_cfg_read32(bus, dev, 0, 0x00);
@@ -336,9 +344,10 @@ unsafe fn quiesce_pci_bus_masters() {
                 let class_reg = pci_cfg_read32(bus, dev, func, 0x08);
                 let base_class = (class_reg >> 24) & 0xff;
                 let sub_class = (class_reg >> 16) & 0xff;
-                // Leave Host Bridges (06:00) untouched so CPU-to-PCI config
-                // space remains accessible while quiescing all DMA endpoints.
-                if base_class == 0x06 && sub_class == 0x00 {
+                // Leave Host Bridges (06:00) and PCI-to-PCI Bridges (06:04)
+                // untouched so config space and upstream forwarding remain
+                // usable in the next kernel while quiescing all DMA endpoints.
+                if base_class == 0x06 && (sub_class == 0x00 || sub_class == 0x04) {
                     continue;
                 }
                 let cmd_status = pci_cfg_read32(bus, dev, func, 0x04);
@@ -347,12 +356,16 @@ unsafe fn quiesce_pci_bus_masters() {
                     // to high 16-bit Status (RW1C) so status bits stay intact.
                     let new_cmd = (cmd_status & 0xffff) & !PCI_COMMAND_BUS_MASTER;
                     pci_cfg_write32(bus, dev, func, 0x04, new_cmd);
-                    // Read-back fence guarantees the device sees Bus Master=0.
-                    let _ = pci_cfg_read32(bus, dev, func, 0x04);
+                    // Read-back verifies the device observed Bus Master=0.
+                    let readback = pci_cfg_read32(bus, dev, func, 0x04);
+                    if (readback & PCI_COMMAND_BUS_MASTER) != 0 {
+                        all_quiesced = false;
+                    }
                 }
             }
         }
     }
+    all_quiesced
 }
 
 /// Shared single-coordinator claim across BOTH normal kexec and panic
@@ -427,7 +440,31 @@ pub unsafe fn execute_machine_kexec(
 
         // 5. Quiesce all PCI DMA bus-mastering endpoints so active RX/TX rings
         //    (e.g. e1000, virtio, NVMe) cannot corrupt RAM during relocation.
-        quiesce_pci_bus_masters();
+        //    If any endpoint refuses to clear BME, preserve IOMMU translation
+        //    and fail-stop rather than opening a DMA bypass window.
+        if !quiesce_pci_bus_masters() {
+            if on_crash {
+                return kernel_core::syscall::SyscallError::EBUSY;
+            }
+            loop {
+                x86_64::instructions::hlt();
+            }
+        }
+
+        // The kernel links iommu::shutdown under this C symbol. Keep DMA
+        // translation active until all bus masters and peer CPUs are stopped,
+        // and refuse relocation if any IOMMU unit fails to quiesce.
+        extern "C" {
+            fn nilix_iommu_shutdown() -> bool;
+        }
+        if !nilix_iommu_shutdown() {
+            if on_crash {
+                return kernel_core::syscall::SyscallError::EBUSY;
+            }
+            loop {
+                x86_64::instructions::hlt();
+            }
+        }
 
         // 6. Disarm local LAPIC timer and mask legacy 8259 PIC IMRs.
         if crate::apic::lapic_initialized() {
