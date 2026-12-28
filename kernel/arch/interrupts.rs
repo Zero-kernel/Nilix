@@ -3472,7 +3472,10 @@ extern "C" fn page_fault_handler(
                             Err(kernel_core::fork::ElfDemandFaultError::Bus) => {
                                 demand_file_sigbus = true;
                             }
-                            Err(kernel_core::fork::ElfDemandFaultError::Fatal) => {
+                            Err(
+                                kernel_core::fork::ElfDemandFaultError::OutOfMemory
+                                | kernel_core::fork::ElfDemandFaultError::Fatal,
+                            ) => {
                                 log_user_fault!(
                                     stack_frame,
                                     "MM: demand ELF fault failed at {:#x} (pid {})",

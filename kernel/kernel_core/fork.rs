@@ -1302,6 +1302,8 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
                 );
                 return Err(match err {
                     crate::syscall::SyscallError::EAGAIN => ForkError::MmapTransientState,
+                    crate::syscall::SyscallError::ENOMEM => ForkError::MemoryAllocationFailed,
+                    crate::syscall::SyscallError::EINTR => ForkError::ParentKilled,
                     _ => ForkError::InvalidChildTid,
                 });
             }
@@ -2250,55 +2252,110 @@ impl PreparedUserWordWrites {
         #[cfg(target_os = "none")]
         fn resolve_unresolved_page_sw(
             mm: &Arc<crate::process::MmLock>,
+            root_phys: usize,
             pid: ProcessId,
             page_va: usize,
             kind: UnresolvedKind,
         ) -> SwPageResolve {
+            let page_base = page_va & !0xfff;
+            let resolve_uffd_block = |uffd: Arc<crate::userfaultfd::UserfaultfdState>,
+                                      uffd_va: usize,
+                                      is_write: bool,
+                                      is_wp: bool|
+             -> SwPageResolve {
+                let uffd_check = Arc::clone(&uffd);
+                let mode = if is_wp {
+                    crate::userfaultfd::UFFDIO_REGISTER_MODE_WP
+                } else {
+                    crate::userfaultfd::UFFDIO_REGISTER_MODE_MISSING
+                };
+                match crate::userfaultfd::handle_userfault_block_interruptible(
+                    pid,
+                    uffd,
+                    uffd_va,
+                    is_write,
+                    is_wp,
+                    || {
+                        let mm_guard = mm.lock();
+                        let registered = mm_guard
+                            .lookup_uffd_for_fault(uffd_va, mode)
+                            .is_some_and(|live| Arc::ptr_eq(&live, &uffd_check));
+                        if !registered {
+                            return false;
+                        }
+                        let leaf = unsafe {
+                            mm::page_table::with_user_root_manager(root_phys as u64, |mgr| {
+                                mgr.inspect_user_leaf(VirtAddr::new((uffd_va & !0xfff) as u64))
+                            })
+                        }
+                        .flatten();
+                        if is_wp {
+                            matches!(
+                                leaf,
+                                Some(
+                                    mm::page_table::UserLeafEntry::Leaf4K { flags, .. }
+                                        | mm::page_table::UserLeafEntry::Huge2M { flags, .. }
+                                ) if flags.contains(
+                                    PageTableFlags::PRESENT
+                                        | PageTableFlags::USER_ACCESSIBLE
+                                        | mm::page_table::PTE_UFFD_WP
+                                ) && !flags.contains(PageTableFlags::WRITABLE)
+                            )
+                        } else {
+                            leaf.is_none()
+                        }
+                    },
+                ) {
+                    Ok(()) => SwPageResolve::Progressed,
+                    Err(err) => SwPageResolve::Failed(err),
+                }
+            };
             match kind {
                 UnresolvedKind::UffdWp => {
                     let uffd_opt = {
                         let mm_guard = mm.lock();
                         mm_guard.lookup_uffd_for_fault(
-                            page_va,
+                            page_base,
                             crate::userfaultfd::UFFDIO_REGISTER_MODE_WP,
                         )
                     };
                     let Some(uffd) = uffd_opt else {
-                        return SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT);
+                        // Registration may have just been removed concurrently;
+                        // restart PTE inspection instead of spuriously faulting.
+                        return SwPageResolve::Retry;
                     };
-                    if crate::userfaultfd::handle_userfault_block(pid, uffd, page_va, true, true)
-                        .is_ok()
-                    {
-                        SwPageResolve::Progressed
-                    } else {
-                        SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
-                    }
+                    resolve_uffd_block(uffd, page_base, true, true)
                 }
                 UnresolvedKind::NonPresent => {
-                    match unsafe { handle_demand_page_fault(pid, page_va, true, false, true) } {
+                    match unsafe { handle_demand_page_fault(pid, page_base, true, false, true) } {
                         SharedFaultResult::Handled => SwPageResolve::Progressed,
                         SharedFaultResult::Busy | SharedFaultResult::Reentry(_) => {
                             crate::scheduler_hook::force_reschedule();
                             SwPageResolve::Retry
                         }
                         SharedFaultResult::NeedsSwapIn(swap_pte) => {
-                            match crate::swap::handle_swap_in_fault(pid, page_va, swap_pte) {
+                            match crate::swap::handle_swap_in_fault_for_syscall(
+                                pid, page_base, swap_pte,
+                            ) {
                                 Ok(()) => SwPageResolve::Progressed,
-                                Err(crate::swap::SwapInError::Retry) => {
+                                Err(crate::swap::SwapInSyscallError::Retry) => {
                                     crate::scheduler_hook::force_reschedule();
                                     SwPageResolve::Retry
                                 }
-                                Err(crate::swap::SwapInError::Fatal) => {
+                                Err(crate::swap::SwapInSyscallError::OutOfMemory) => {
+                                    SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+                                }
+                                Err(crate::swap::SwapInSyscallError::Fatal) => {
                                     SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
                                 }
                             }
                         }
                         SharedFaultResult::NeedsElfDemand {
-                            page_base,
+                            page_base: elf_page_base,
                             mm_exec_gen,
                         } => match handle_elf_demand_page_fault(
                             pid,
-                            page_base,
+                            elf_page_base,
                             mm_exec_gen,
                             true,
                             false,
@@ -2307,6 +2364,9 @@ impl PreparedUserWordWrites {
                             Err(ElfDemandFaultError::Retry) => {
                                 crate::scheduler_hook::force_reschedule();
                                 SwPageResolve::Retry
+                            }
+                            Err(ElfDemandFaultError::OutOfMemory) => {
+                                SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
                             }
                             Err(ElfDemandFaultError::Fatal | ElfDemandFaultError::Bus) => {
                                 SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
@@ -2317,26 +2377,17 @@ impl PreparedUserWordWrites {
                             page_va: uffd_va,
                             is_write: uw,
                             is_wp,
-                        } => {
-                            if crate::userfaultfd::handle_userfault_block(
-                                pid, uffd, uffd_va, uw, is_wp,
-                            )
-                            .is_ok()
-                            {
-                                SwPageResolve::Progressed
-                            } else {
-                                SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
-                            }
-                        }
+                        } => resolve_uffd_block(uffd, uffd_va, uw, is_wp),
                         SharedFaultResult::NeedsReclaim => {
-                            if reclaim_for_page_fault_bounded(pid, page_va) {
+                            if reclaim_for_page_fault_bounded(pid, page_base) {
                                 SwPageResolve::Retry
                             } else {
                                 SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
                             }
                         }
                         SharedFaultResult::NotShared => {
-                            match crate::syscall::try_demand_grow_user_stack_outcome(pid, page_va) {
+                            match crate::syscall::try_demand_grow_user_stack_outcome(pid, page_base)
+                            {
                                 crate::syscall::DemandStackGrowOutcome::Handled => {
                                     SwPageResolve::Progressed
                                 }
@@ -2345,7 +2396,7 @@ impl PreparedUserWordWrites {
                                     SwPageResolve::Retry
                                 }
                                 crate::syscall::DemandStackGrowOutcome::NeedsReclaim => {
-                                    if reclaim_for_page_fault_bounded(pid, page_va) {
+                                    if reclaim_for_page_fault_bounded(pid, page_base) {
                                         SwPageResolve::Retry
                                     } else {
                                         SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
@@ -2367,14 +2418,14 @@ impl PreparedUserWordWrites {
                         }
                     }
                 }
-                UnresolvedKind::Cow => match unsafe { handle_cow_page_fault(pid, page_va) } {
+                UnresolvedKind::Cow => match unsafe { handle_cow_page_fault(pid, page_base) } {
                     CowFaultResult::Handled => SwPageResolve::Progressed,
                     CowFaultResult::Busy | CowFaultResult::SwapOutInProgress => {
                         crate::scheduler_hook::force_reschedule();
                         SwPageResolve::Retry
                     }
                     CowFaultResult::NeedsReclaim => {
-                        if reclaim_for_page_fault_bounded(pid, page_va) {
+                        if reclaim_for_page_fault_bounded(pid, page_base) {
                             SwPageResolve::Retry
                         } else {
                             SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
@@ -2390,7 +2441,9 @@ impl PreparedUserWordWrites {
             }
         }
 
-        const MAX_PIN_RETRIES: usize = 8;
+        const MAX_PIN_RETRIES: usize = 32;
+        #[cfg(target_os = "none")]
+        let mut saw_transient = false;
         for _ in 0..MAX_PIN_RETRIES {
             // Phase 1: Acquire `ForkMmReservation` to check exclusions and
             // inspect leaf PTEs against a stable VMA layout.
@@ -2514,22 +2567,25 @@ impl PreparedUserWordWrites {
                 // fault resolution so demand-page and swap-in handlers never
                 // see `fork_in_progress == true` and never deadlock, while
                 // keeping ZERO hardware probes on MMIO mappings.
+                // Resolve ONLY the first unresolved page and immediately
+                // restart Phase 1 PTE inspection so any concurrent change
+                // (e.g., UFFD unprotecting multiple pages during a blocking
+                // wait) is observed live rather than acting on a stale snapshot.
                 drop(mm_pin);
                 let pid =
                     crate::process::current_pid().ok_or(crate::syscall::SyscallError::EFAULT)?;
-                let mut any_progressed_or_retry = false;
-                for &(page_va, kind) in &unresolved[..unresolved_len] {
-                    match resolve_unresolved_page_sw(mm, pid, page_va, kind) {
-                        SwPageResolve::Progressed | SwPageResolve::Retry => {
-                            any_progressed_or_retry = true;
-                        }
-                        SwPageResolve::Failed(err) => {
-                            return Err(err);
-                        }
+                let (page_va, kind) = unresolved[0];
+                match resolve_unresolved_page_sw(mm, root_phys, pid, page_va, kind) {
+                    SwPageResolve::Progressed => {
+                        clear_pf_reclaim_streak(pid, page_va);
+                        saw_transient = true;
                     }
-                }
-                if !any_progressed_or_retry {
-                    return Err(crate::syscall::SyscallError::EFAULT);
+                    SwPageResolve::Retry => {
+                        saw_transient = true;
+                    }
+                    SwPageResolve::Failed(err) => {
+                        return Err(err);
+                    }
                 }
                 continue;
             }
@@ -2564,6 +2620,10 @@ impl PreparedUserWordWrites {
             }
         }
 
+        #[cfg(target_os = "none")]
+        if saw_transient {
+            return Err(crate::syscall::SyscallError::EAGAIN);
+        }
         Err(crate::syscall::SyscallError::EFAULT)
     }
 
@@ -2683,7 +2743,7 @@ fn apply_child_set_tid_plan(
                     let page = Page::containing_address(virt);
                     let slice =
                         &tid_bytes[page_plan.byte_start..page_plan.byte_start + page_plan.byte_len];
-                    match mgr.lookup_present_leaf_mut(page) {
+                    let mark_dirty = match mgr.lookup_present_leaf_mut(page) {
                         Ok(mut leaf) => {
                             let flags = leaf.flags();
                             let old_frame = leaf.frame();
@@ -2716,7 +2776,7 @@ fn apply_child_set_tid_plan(
                                 let mut new_flags = flags;
                                 new_flags.remove(cow_flag());
                                 new_flags.remove(cow_readonly_flag());
-                                new_flags.insert(PageTableFlags::WRITABLE);
+                                new_flags.insert(PageTableFlags::WRITABLE | PageTableFlags::DIRTY);
                                 if leaf.replace(old_frame, new_frame, new_flags).is_ok() {
                                     let old_phys = old_frame.start_address().as_u64() as usize;
                                     if PAGE_REF_COUNT.release(old_phys) == CowPageRelease::Last {
@@ -2726,12 +2786,16 @@ fn apply_child_set_tid_plan(
                                     page_plan.cow_frame = Some(new_frame);
                                     debug_assert!(false, "child_tid leaf.replace failed");
                                 }
+                                false
                             } else if flags.contains(PageTableFlags::WRITABLE) {
                                 write_tid_slice_to_frame(
                                     old_frame.start_address(),
                                     page_plan.page_off,
                                     slice,
                                 );
+                                true
+                            } else {
+                                false
                             }
                         }
                         Err(_) => {
@@ -2744,14 +2808,24 @@ fn apply_child_set_tid_plan(
                                     let sub_base = frame.start_address()
                                         + (page_plan.page_va & (mm::HUGE_PAGE_2M_SIZE - 1)) as u64;
                                     write_tid_slice_to_frame(sub_base, page_plan.page_off, slice);
+                                    true
+                                } else {
+                                    false
                                 }
                             } else {
                                 debug_assert!(
                                     false,
                                     "prepared CLONE_CHILD_SETTID page missing during apply"
                                 );
+                                false
                             }
                         }
+                    };
+                    if mark_dirty {
+                        // Direct-map writes bypass hardware page-table walking;
+                        // mark the child leaf DIRTY so MAP_SHARED file pages
+                        // preserve dirty state for writeback/unmap.
+                        let _ = mgr.mark_present_leaf_dirty(virt);
                     }
                 }
                 ((), false)
@@ -5875,7 +5949,10 @@ pub enum ElfDemandFaultError {
     /// Access landed past current backing EOF (e.g. post-`mmap` truncation) or
     /// hit a backing I/O error; Ring-3 faults should receive `SIGBUS`.
     Bus,
-    /// Fatal OOM, cgroup memory limit exceeded, or invalid permission/access.
+    /// Physical frame, page-table, or cgroup memory allocation failed after
+    /// bounded reclaim; syscall callers should propagate `ENOMEM`.
+    OutOfMemory,
+    /// Non-OOM fatal error (invalid permission/access, corrupt metadata, etc.).
     Fatal,
 }
 
@@ -6509,7 +6586,7 @@ fn handle_elf_demand_page_fault_inner(
             if reclaim_for_page_fault() {
                 return Err(ElfDemandFaultError::Retry);
             }
-            return Err(ElfDemandFaultError::Fatal);
+            return Err(ElfDemandFaultError::OutOfMemory);
         }
     };
     let Some(frame_virt) = mm::try_phys_to_virt(frame.start_address(), 4096) else {
@@ -6586,6 +6663,7 @@ fn handle_elf_demand_page_fault_inner(
         AlreadyMapped,
         Retry,
         NeedsReclaim,
+        OutOfMemory,
         Fatal,
     }
     let outcome = {
@@ -6689,7 +6767,7 @@ fn handle_elf_demand_page_fault_inner(
                 } else if needs_per_page_charge
                     && crate::cgroup::try_charge_memory(cgroup_id, 4096).is_err()
                 {
-                    InstallOutcome::Fatal
+                    InstallOutcome::OutOfMemory
                 } else {
                     charged_data = needs_per_page_charge;
                     // Demand-paged read-only `MAP_SHARED` file frames are classified as shared
@@ -6698,7 +6776,7 @@ fn handle_elf_demand_page_fault_inner(
                     // `fork()` increments it cleanly (`1 -> 2`) and teardown frees the frame only
                     // when the final process unmaps it.
                     if tracked_shared && PAGE_REF_COUNT.track_shared_frame(frame_phys).is_err() {
-                        InstallOutcome::Fatal
+                        InstallOutcome::OutOfMemory
                     } else {
                         tracked_shared_ref = tracked_shared;
                         // Clear UNFAULTED before installing any demand-file PTE while
@@ -6832,8 +6910,12 @@ fn handle_elf_demand_page_fault_inner(
             if reclaim_for_page_fault() {
                 Err(ElfDemandFaultError::Retry)
             } else {
-                Err(ElfDemandFaultError::Fatal)
+                Err(ElfDemandFaultError::OutOfMemory)
             }
+        }
+        InstallOutcome::OutOfMemory => {
+            frame_alloc.deallocate_frame(frame);
+            Err(ElfDemandFaultError::OutOfMemory)
         }
         InstallOutcome::Fatal => {
             frame_alloc.deallocate_frame(frame);
@@ -7071,7 +7153,7 @@ pub fn materialize_elf_demand_range(
                     Err(ElfDemandFaultError::Bus) => {
                         return Err(crate::syscall::SyscallError::EFAULT);
                     }
-                    Err(ElfDemandFaultError::Fatal) => {
+                    Err(ElfDemandFaultError::OutOfMemory | ElfDemandFaultError::Fatal) => {
                         return Err(crate::syscall::SyscallError::ENOMEM);
                     }
                 }

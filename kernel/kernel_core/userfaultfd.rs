@@ -765,6 +765,162 @@ pub unsafe fn probe_uffd_wp_fault(pid: ProcessId, fault_addr: usize) -> UffdWpPr
     }
 }
 
+/// Syscall-safe, interruptible variant of [`handle_userfault_block`] for
+/// Ring-0 syscall paths holding staged resources (e.g. `clone`/`fork` TID
+/// output preparation) that must unwind cleanly on fatal signals / `cgroup.kill`
+/// instead of calling the non-returning `terminate_group_self_and_halt`.
+///
+/// Registers the waiter and arms `PollWaitGuard` *before* invoking
+/// `still_faulting` (with `uffd.inner` dropped so the caller can safely acquire
+/// `MmState -> PT_LOCK`), eliminating lost wakeups when a handler unprotects or
+/// resolves the page concurrently. If `still_faulting()` returns `false` or the
+/// waiter is already marked resolved, returns `Ok(())` without enqueuing a
+/// stale `UffdMsg`.
+///
+/// # Safety / Caller Contract
+///
+/// MUST be invoked with **zero kernel spinlocks held** and `IF=1`.
+pub fn handle_userfault_block_interruptible<F>(
+    pid: ProcessId,
+    uffd: Arc<UserfaultfdState>,
+    page_va: usize,
+    is_write: bool,
+    is_wp: bool,
+    mut still_faulting: F,
+) -> Result<(), SyscallError>
+where
+    F: FnMut() -> bool,
+{
+    if uffd.is_closed() {
+        return Err(SyscallError::EFAULT);
+    }
+    if crate::signal::pending_fatal_signal(pid).is_some() {
+        return Err(SyscallError::EINTR);
+    }
+    let page_base = page_va & !0xfff;
+    let mut flags = 0u64;
+    if is_write {
+        flags |= UFFD_PAGEFAULT_FLAG_WRITE;
+    }
+    if is_wp {
+        flags |= UFFD_PAGEFAULT_FLAG_WP;
+    }
+    let ptid = if (uffd.features.load(Ordering::Acquire) & UFFD_FEATURE_THREAD_ID) != 0 {
+        pid as u32
+    } else {
+        0
+    };
+    let msg = UffdMsg::pagefault(page_base, flags, ptid);
+
+    // Arm the page wait key and register our waiter BEFORE re-validating the
+    // live PTE/registration so any concurrent `UFFDIO_WRITEPROTECT`/`COPY`/
+    // `WAKE`/`UNREGISTER` either clears the fault before `still_faulting()`
+    // observes it or marks our waiter resolved after.
+    let wait_keys = [WaitKey::UserfaultPage(uffd.id)];
+    let guard = PollWaitGuard::try_acquire(&wait_keys);
+
+    let waiter_id = {
+        let mut inner = uffd.inner.lock();
+        if uffd.is_closed() || inner.queue.len() >= MAX_PENDING_UFFD_MSGS {
+            return Err(SyscallError::EFAULT);
+        }
+        let wid = inner.next_waiter_id;
+        inner.next_waiter_id = inner.next_waiter_id.wrapping_add(1).max(1);
+        if inner
+            .waiters
+            .try_push(UffdFaultWaiter {
+                id: wid,
+                page_va: page_base,
+                is_wp,
+                resolved: false,
+                aborted: false,
+            })
+            .is_err()
+        {
+            return Err(SyscallError::ENOMEM);
+        }
+        wid
+    };
+
+    struct WaiterCleanup<'a> {
+        uffd: &'a UserfaultfdState,
+        waiter_id: u64,
+    }
+    impl Drop for WaiterCleanup<'_> {
+        fn drop(&mut self) {
+            let mut inner = self.uffd.inner.lock();
+            inner.waiters.retain(|w| w.id != self.waiter_id);
+        }
+    }
+    let _cleanup = WaiterCleanup {
+        uffd: &uffd,
+        waiter_id,
+    };
+
+    // Re-check live registration + PTE strictly outside `uffd.inner` so lock
+    // ordering (`MmState -> PT_LOCK`) is preserved without inversion.
+    let faulting = still_faulting();
+
+    {
+        let mut inner = uffd.inner.lock();
+        let state = inner
+            .waiters
+            .as_slice()
+            .iter()
+            .find(|w| w.id == waiter_id)
+            .map(|w| (w.resolved, w.aborted));
+        match state {
+            Some((true, _)) | None => return Ok(()),
+            Some((_, true)) => return Err(SyscallError::EFAULT),
+            Some((false, false)) => {}
+        }
+        if uffd.is_closed() {
+            return Err(SyscallError::EFAULT);
+        }
+        if !faulting {
+            // Fault already cleared concurrently before we enqueued a message;
+            // let the caller restart PTE inspection immediately.
+            return Ok(());
+        }
+        if inner.queue.len() >= MAX_PENDING_UFFD_MSGS {
+            return Err(SyscallError::EFAULT);
+        }
+        if inner.queue.try_push(msg).is_err() {
+            return Err(SyscallError::ENOMEM);
+        }
+    }
+
+    // Wake any handler thread sleeping in `read(uffd)`, `poll(uffd)`, or `epoll_wait`.
+    notify_wait_key(WaitKey::Userfaultfd(uffd.id));
+
+    loop {
+        if let Some(ref g) = guard {
+            g.prepare_scan();
+        }
+        {
+            let inner = uffd.inner.lock();
+            if let Some(w) = inner.waiters.as_slice().iter().find(|w| w.id == waiter_id) {
+                if w.resolved {
+                    return Ok(());
+                }
+                if w.aborted || uffd.is_closed() {
+                    return Err(SyscallError::EFAULT);
+                }
+            } else {
+                return Ok(());
+            }
+        }
+        if crate::signal::pending_fatal_signal(pid).is_some() {
+            return Err(SyscallError::EINTR);
+        }
+        if let Some(ref g) = guard {
+            let _ = g.wait_with_timeout(Some(50_000_000));
+        } else {
+            crate::scheduler_hook::force_reschedule();
+        }
+    }
+}
+
 /// Block the faulting thread in `#PF` until user space resolves `page_va` via
 /// `UFFDIO_COPY`, `UFFDIO_ZEROPAGE`, `UFFDIO_WRITEPROTECT` (unprotect),
 /// `UFFDIO_WAKE`, `UFFDIO_UNREGISTER`, or closes the `userfaultfd`.
@@ -2624,5 +2780,75 @@ mod tests {
         drop(ioctl);
         assert!(st.is_closed());
         assert!(UserfaultfdFile::try_pin(&st).is_err());
+    }
+
+    #[test]
+    fn uffd_interruptible_block_returns_eintr_on_fatal_signal_and_skips_stale_fault() {
+        mm::publish_heap_budgets();
+        let _ctx_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let fixture = crate::process::child_creation_test_support::Fixture::new();
+        let (pid, _) = fixture.pids();
+
+        let st = UserfaultfdState::try_new(88, pid, Weak::new(), 0, true).expect("alloc uffd");
+        st.api_initialized.store(true, Ordering::Release);
+
+        // 1. Stale UFFD-WP snapshot (`still_faulting` returns `false`):
+        //    must return Ok(()) immediately without enqueuing a UffdMsg or
+        //    leaving a dangling waiter behind.
+        assert_eq!(
+            handle_userfault_block_interruptible(
+                pid,
+                Arc::clone(&st),
+                0x5000_0000,
+                true,
+                true,
+                || false,
+            ),
+            Ok(())
+        );
+        assert!(!st.has_pending_events());
+        assert!(st.inner.lock().waiters.is_empty());
+
+        // 2. Concurrent `wake_range` firing during `still_faulting()` must also
+        //    resolve cleanly without enqueuing a duplicate UffdMsg.
+        let st_for_cb = Arc::clone(&st);
+        assert_eq!(
+            handle_userfault_block_interruptible(
+                pid,
+                Arc::clone(&st),
+                0x5000_1000,
+                true,
+                true,
+                || {
+                    st_for_cb.wake_range(0x5000_1000, 0x1000);
+                    true
+                },
+            ),
+            Ok(())
+        );
+        assert!(!st.has_pending_events());
+        assert!(st.inner.lock().waiters.is_empty());
+
+        // 3. Fatal signal (`pending_kill`, as set by `cgroup.kill`) must return
+        //    `Err(SyscallError::EINTR)` so callers unwind staged guards instead
+        //    of diverging via `terminate_group_self_and_halt`.
+        fixture
+            .parent
+            .lock()
+            .pending_kill
+            .store(true, Ordering::Release);
+        assert_eq!(
+            handle_userfault_block_interruptible(
+                pid,
+                Arc::clone(&st),
+                0x5000_2000,
+                true,
+                true,
+                || true,
+            ),
+            Err(SyscallError::EINTR)
+        );
+        assert!(!st.has_pending_events());
+        assert!(st.inner.lock().waiters.is_empty());
     }
 }

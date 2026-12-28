@@ -17345,6 +17345,9 @@ fn madvise_populate_range(
                                 crate::scheduler_hook::force_reschedule();
                                 continue;
                             }
+                            Err(ElfDemandFaultError::OutOfMemory) => {
+                                return Err(SyscallError::ENOMEM);
+                            }
                             Err(ElfDemandFaultError::Fatal | ElfDemandFaultError::Bus) => {
                                 return Err(SyscallError::EFAULT);
                             }
