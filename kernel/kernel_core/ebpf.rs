@@ -2602,6 +2602,15 @@ pub trait BpfMapRuntime: Send + Sync {
     fn lookup_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, out: &mut [u8]) -> bool {
         self.lookup_copy_cpu(key, cpu_id, out)
     }
+    /// Non-blocking IRQ-safe `DEVMAP` target lookup returning `(ifindex, link_gen)`.
+    fn lookup_devmap_target_irq(&self, key: &[u8]) -> Option<(u32, u64)> {
+        let mut out = [0u8; 4];
+        if self.lookup_copy_cpu_irq(key, 0, &mut out) {
+            Some((u32::from_ne_bytes(out), 0))
+        } else {
+            None
+        }
+    }
     /// Non-blocking, zero-allocation IRQ/trap-safe per-CPU map update (`try_lock`-only).
     fn update_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, val: &[u8], flags: u64) -> i64 {
         self.update_copy_cpu(key, cpu_id, val, flags)
@@ -2815,6 +2824,9 @@ pub struct BpfExecEnv<'a> {
     /// Packed `(kind: u32 << 32) | (target: u32)` populated by `bpf_redirect`
     /// and `bpf_redirect_map` (`0` = none, `1` = dev ifindex, `2` = cpu index).
     xdp_redirect: core::sync::atomic::AtomicU64,
+    /// Optional monotonic virtual-link generation pinned by `BPF_MAP_TYPE_DEVMAP`
+    /// (`u64::MAX` means unpinned direct `bpf_redirect`).
+    xdp_redirect_link_gen: core::sync::atomic::AtomicU64,
 }
 
 const _: () = assert!(core::mem::offset_of!(BpfExecEnv<'_>, tail_active) == 0);
@@ -2850,13 +2862,26 @@ impl<'a> BpfExecEnv<'a> {
             pending_tail_ctx: [0u8; BPF_STATIC_CTX_SIZE],
             irq_scratch: core::ptr::null_mut(),
             xdp_redirect: core::sync::atomic::AtomicU64::new(0),
+            xdp_redirect_link_gen: core::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 
     /// Record an `XDP_REDIRECT` target (`BPF_XDP_REDIRECT_{NONE,DEV,CPU}`).
     #[inline]
     pub fn set_xdp_redirect(&self, kind: u32, target: u32) {
+        self.xdp_redirect_link_gen
+            .store(u64::MAX, core::sync::atomic::Ordering::Release);
         let packed = (u64::from(kind) << 32) | u64::from(target);
+        self.xdp_redirect
+            .store(packed, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Record a `DEVMAP` `XDP_REDIRECT` target pinned to monotonic `link_gen`.
+    #[inline]
+    pub fn set_xdp_redirect_dev_gen(&self, target: u32, link_gen: u64) {
+        self.xdp_redirect_link_gen
+            .store(link_gen, core::sync::atomic::Ordering::Release);
+        let packed = (u64::from(BPF_XDP_REDIRECT_DEV) << 32) | u64::from(target);
         self.xdp_redirect
             .store(packed, core::sync::atomic::Ordering::Release);
     }
@@ -2868,6 +2893,19 @@ impl<'a> BpfExecEnv<'a> {
             .xdp_redirect
             .load(core::sync::atomic::Ordering::Acquire);
         ((packed >> 32) as u32, packed as u32)
+    }
+
+    /// Read the optional `DEVMAP` link generation pinned for the current redirect.
+    #[inline]
+    pub fn xdp_redirect_link_gen(&self) -> Option<u64> {
+        let gen = self
+            .xdp_redirect_link_gen
+            .load(core::sync::atomic::Ordering::Acquire);
+        if gen == u64::MAX {
+            None
+        } else {
+            Some(gen)
+        }
     }
 
     /// Attach a per-CPU static [`BpfIrqScratch`] buffer to switch this execution
@@ -4150,22 +4188,30 @@ extern "C" fn jit_helper_redirect_map(
             return fallback;
         }
         let key_bytes = (key as u32).to_ne_bytes();
-        let mut val_bytes = [0u8; 4];
-        if !map.lookup_copy_cpu_irq(&key_bytes, env.cpu_id, &mut val_bytes) {
-            env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
-            return fallback;
-        }
-        let val = u32::from_ne_bytes(val_bytes);
-        if val == 0 {
-            env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
-            return fallback;
-        }
         match map.map_type() {
             BPF_MAP_TYPE_DEVMAP => {
-                env.set_xdp_redirect(BPF_XDP_REDIRECT_DEV, val);
+                let Some((val, link_gen)) = map.lookup_devmap_target_irq(&key_bytes) else {
+                    env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+                    return fallback;
+                };
+                if val == 0 {
+                    env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+                    return fallback;
+                }
+                env.set_xdp_redirect_dev_gen(val, link_gen);
                 4 // XDP_REDIRECT
             }
             BPF_MAP_TYPE_CPUMAP => {
+                let mut val_bytes = [0u8; 4];
+                if !map.lookup_copy_cpu_irq(&key_bytes, env.cpu_id, &mut val_bytes) {
+                    env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+                    return fallback;
+                }
+                let val = u32::from_ne_bytes(val_bytes);
+                if val == 0 {
+                    env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+                    return fallback;
+                }
                 env.set_xdp_redirect(BPF_XDP_REDIRECT_CPU, key as u32);
                 4 // XDP_REDIRECT
             }
@@ -4764,12 +4810,16 @@ fn bpf_to_hw(bpf_reg: u8) -> u8 {
 
 struct X86Emitter {
     buf: mm::AdmittedVec<u8>,
+    thunk_fixups: mm::AdmittedVec<usize>,
+    placement_sensitive: bool,
 }
 
 impl X86Emitter {
     fn new() -> Self {
         Self {
             buf: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            thunk_fixups: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            placement_sensitive: false,
         }
     }
 
@@ -4977,6 +5027,41 @@ impl X86Emitter {
         Ok(patch_off)
     }
 
+    fn call_helper(&mut self, rx_base: Option<u64>, target: u64) -> Result<(), SyscallError> {
+        if let Some(base) = rx_base {
+            let next_rip = i128::from(base) + self.len() as i128 + 5;
+            if let Ok(rel) = i32::try_from(i128::from(target) - next_rip) {
+                self.placement_sensitive = true;
+                self.emit(0xe8)?;
+                return self.emit_slice(&rel.to_le_bytes());
+            }
+            // A miss near the rel32 boundary may become reachable in another
+            // slot. Skip remapping when no RIP in the JIT region could reach it.
+            let lowest = i128::from(mm::BPF_JIT_REGION_BASE) + i128::from(i32::MIN);
+            let highest = i128::from(mm::BPF_JIT_REGION_END) + i128::from(i32::MAX);
+            self.placement_sensitive |= (lowest..=highest).contains(&i128::from(target));
+        }
+        self.mov_ri64(HW_RAX, target)?;
+        let patch = self.call_rel32_placeholder()?;
+        self.thunk_fixups
+            .try_push(patch)
+            .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    /// The outer call supplies the helper's return address. The thunk's inner
+    /// call feeds the capture loop to the RSB, then replaces only its own
+    /// stack slot with RAX. At helper entry RSP is identical to a direct call.
+    fn emit_rax_retpoline(&mut self) -> Result<(), SyscallError> {
+        self.emit_slice(&[
+            0xe8, 7, 0, 0, 0, // call setup
+            0xf3, 0x90, // capture: pause
+            0x0f, 0xae, 0xe8, // lfence
+            0xeb, 0xf9, // jmp capture (-7)
+            0x48, 0x89, 0x04, 0x24, // setup: mov [rsp], rax
+            0xc3, // ret
+        ])
+    }
+
     /// Emit `lea dst64, [rip + disp32]` with a rel32 placeholder for `BPF_PSEUDO_FUNC`.
     fn lea_rip_rel32_placeholder(&mut self, dst: u8) -> Result<usize, SyscallError> {
         self.emit_rex(true, dst, 0, false)?;
@@ -5119,6 +5204,16 @@ impl X86Emitter {
 /// Generated helper subprogram signature (`subprog_idx > 0`):
 /// `extern "C" fn(r1: u64, r2: u64, r3: u64, r4: u64, r5: u64, env_ptr: *mut ()) -> u64`
 pub fn jit_compile_x86_64(prog: &VerifiedEbpfProgram) -> Result<mm::AdmittedVec<u8>, SyscallError> {
+    // Raw output can be copied anywhere. Its heap address is never an RX base.
+    Ok(jit_compile_x86_64_at(prog, None)?.0)
+}
+
+/// Compile for a proposed RX address. The flag indicates that placement can
+/// affect helper calls and must be checked against the actual mapping.
+fn jit_compile_x86_64_at(
+    prog: &VerifiedEbpfProgram,
+    rx_base: Option<u64>,
+) -> Result<(mm::AdmittedVec<u8>, bool), SyscallError> {
     let insns = prog.insns.as_slice();
     let subprog_starts = prog.subprog_starts.as_slice();
     if subprog_starts.is_empty() || subprog_starts[0] != 0 {
@@ -5452,8 +5547,7 @@ pub fn jit_compile_x86_64(prog: &VerifiedEbpfProgram) -> Result<mm::AdmittedVec<
                                 let fn_addr =
                                     helper_fn_address(insn.imm).ok_or(SyscallError::EACCES)?;
                                 e.mov_rr(true, HW_R9, HW_R12)?;
-                                e.mov_ri64(HW_RAX, fn_addr)?;
-                                e.emit_slice(&[0xff, 0xd0])?;
+                                e.call_helper(rx_base, fn_addr)?;
                                 if insn.imm == BPF_FUNC_TAIL_CALL
                                     || (insn.imm == BPF_FUNC_LOOP && prog.has_tail_call)
                                 {
@@ -5544,6 +5638,16 @@ pub fn jit_compile_x86_64(prog: &VerifiedEbpfProgram) -> Result<mm::AdmittedVec<
         }
     }
 
+    // Verified subprograms cannot fall through. EXIT fixups skip the thunk.
+    if !e.thunk_fixups.is_empty() {
+        let thunk = e.len();
+        e.emit_rax_retpoline()?;
+        while let Some(patch) = e.thunk_fixups.pop() {
+            let rel = i32::try_from(thunk - (patch + 4)).map_err(|_| SyscallError::E2BIG)?;
+            e.patch_i32(patch, rel);
+        }
+    }
+
     // ---- Shared Epilogue (identical frame layout across main & all subprograms) ----
     let epilogue_off = e.len();
     e.alu_ri32(true, 0, HW_RSP, 8)?; // add rsp, 8
@@ -5584,7 +5688,7 @@ pub fn jit_compile_x86_64(prog: &VerifiedEbpfProgram) -> Result<mm::AdmittedVec<
         e.patch_i32(patch_off, rel32);
     }
 
-    Ok(e.buf)
+    Ok((e.buf, e.placement_sensitive))
 }
 
 // ============================================================================
@@ -5599,9 +5703,20 @@ pub struct BpfJitImage {
 impl BpfJitImage {
     /// Compile `prog` and seal the emitted x86_64 machine code into `mm::BPF_JIT_REGION`.
     pub fn compile_and_seal(prog: &VerifiedEbpfProgram) -> Result<Self, SyscallError> {
-        let machine_code = jit_compile_x86_64(prog)?;
-        let region =
-            mm::map_bpf_jit_code(machine_code.as_slice()).map_err(|_| SyscallError::ENOMEM)?;
+        // The first-fit mapper selects the RX slot only after copying the bytes.
+        // Never publish a direct call at the wrong base or write to sealed code.
+        // Retry at the observed slot, then use relocatable code if it moves again.
+        let mut base = mm::BPF_JIT_REGION_BASE;
+        for _ in 0..2 {
+            let (code, placement_sensitive) = jit_compile_x86_64_at(prog, Some(base))?;
+            let region = mm::map_bpf_jit_code(code.as_slice()).map_err(|_| SyscallError::ENOMEM)?;
+            if !placement_sensitive || region.entry_addr() == base {
+                return Ok(Self { region });
+            }
+            base = region.entry_addr();
+        }
+        let code = jit_compile_x86_64(prog)?;
+        let region = mm::map_bpf_jit_code(code.as_slice()).map_err(|_| SyscallError::ENOMEM)?;
         Ok(Self { region })
     }
 
@@ -6434,6 +6549,100 @@ mod tests {
             insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
         ];
         assert!(verify_ebpf_program(&ptr_leak_jset, no_maps, None).is_err());
+    }
+
+    // Branch across the call so both layouts exercise instruction and EXIT fixups.
+    fn helper_program() -> VerifiedEbpfProgram {
+        mm::publish_heap_budgets();
+        let raw = [
+            insn(BPF_LDX | BPF_W | BPF_MEM, 0, 1, 0, 0),
+            insn(BPF_JMP | BPF_JEQ | BPF_K, 0, 0, 1, 0),
+            insn(BPF_JMP | BPF_CALL, 0, 0, 0, BPF_FUNC_KTIME_GET_NS),
+            insn(BPF_JMP | BPF_EXIT, 0, 0, 0, 0),
+        ];
+        verify_ebpf_program(&raw, |_| Err(SyscallError::EBADF), None).unwrap()
+    }
+
+    fn rel32(code: &[u8], end: usize) -> i32 {
+        i32::from_le_bytes(code[end - 4..end].try_into().unwrap())
+    }
+
+    fn helper_site(code: &[u8], call_len: usize) -> usize {
+        let je = code.windows(2).position(|w| w == [0x0f, 0x84]).unwrap();
+        let site = je + 6 + 3;
+        assert_eq!(&code[je + 6..site], &[0x4d, 0x89, 0xe1]); // mov r9,r12
+        assert_eq!(je + 6 + rel32(code, je + 6) as usize, site + call_len);
+        assert_eq!(code[site + call_len], 0xe9); // EXIT
+        site
+    }
+
+    #[test]
+    fn jit_near_helper_calls_exact_target() {
+        let prog = helper_program();
+        let target = helper_fn_address(BPF_FUNC_KTIME_GET_NS).unwrap();
+        let base = target - 4096;
+        let (code, sensitive) = jit_compile_x86_64_at(&prog, Some(base)).unwrap();
+        assert!(sensitive);
+        let code = code.as_slice();
+        let site = helper_site(code, 5);
+        assert_eq!(code[site], 0xe8);
+        let end = site + 5;
+        assert_eq!(
+            (base + end as u64).wrapping_add_signed(rel32(code, end) as i64),
+            target
+        );
+        assert!(!code.windows(2).any(|w| w == [0xff, 0xd0]));
+        assert_eq!(rel32(code, end + 5), 0); // EXIT directly precedes epilogue
+    }
+
+    #[test]
+    fn jit_far_helper_calls_rax_retpoline() {
+        let prog = helper_program();
+        let target = helper_fn_address(BPF_FUNC_KTIME_GET_NS).unwrap();
+        let base = target + (1 << 32);
+        let (code, _) = jit_compile_x86_64_at(&prog, Some(base)).unwrap();
+        let code = code.as_slice();
+        assert_eq!(code, jit_compile_x86_64(&prog).unwrap().as_slice());
+        let site = helper_site(code, 15);
+        assert_eq!(&code[site..site + 2], &[0x48, 0xb8]);
+        assert_eq!(&code[site + 2..site + 10], &target.to_le_bytes());
+        assert_eq!(code[site + 10], 0xe8);
+        let end = site + 15;
+        let thunk = end + rel32(code, end) as usize;
+        assert_eq!(thunk, end + 5);
+        // Exclude the address literal, which can contain arbitrary byte pairs.
+        assert!(!code[site + 10..thunk + 17].contains(&0xff));
+        assert_eq!(rel32(code, end + 5), 17); // EXIT skips the entire thunk
+        assert_eq!(&code[thunk..thunk + 5], &[0xe8, 7, 0, 0, 0]);
+        assert_eq!(
+            &code[thunk + 5..thunk + 12],
+            &[0xf3, 0x90, 0x0f, 0xae, 0xe8, 0xeb, 0xf9]
+        );
+        assert_eq!(
+            &code[thunk + 12..thunk + 17],
+            &[0x48, 0x89, 0x04, 0x24, 0xc3]
+        );
+    }
+
+    #[test]
+    fn jit_helper_rel32_limits() {
+        mm::publish_heap_budgets();
+        let base = mm::BPF_JIT_REGION_BASE;
+        let min = i64::from(i32::MIN);
+        let max = i64::from(i32::MAX);
+        for delta in [min - 1, min, max, max + 1] {
+            let mut e = X86Emitter::new();
+            e.call_helper(Some(base), (base + 5).wrapping_add_signed(delta))
+                .unwrap();
+            if (min..=max).contains(&delta) {
+                assert_eq!(e.len(), 5);
+                assert_eq!(e.buf.as_slice()[0], 0xe8);
+                assert_eq!(i64::from(rel32(e.buf.as_slice(), 5)), delta);
+            } else {
+                assert_eq!(e.len(), 15);
+                assert_eq!(e.thunk_fixups.as_slice(), &[11]);
+            }
+        }
     }
 
     #[test]
@@ -7726,6 +7935,7 @@ mod tests {
             }
         }
 
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let owner =
             mm::heap_admission::HeapOwner::try_new_for_uid(44102).expect("ebpf test heap owner");

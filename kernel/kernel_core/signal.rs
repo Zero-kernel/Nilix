@@ -2399,6 +2399,40 @@ pub fn send_signal_tgsigqueueinfo(
     )
 }
 
+/// Publish a deferred fatal `SIGKILL` under an already-held PCB lock.
+///
+/// Caller MUST drop the PCB lock (and any cgroup/table locks) before passing
+/// the returned [`process::FatalExitPost`] to [`finish_deferred_sigkill`].
+pub(crate) fn post_deferred_sigkill_locked(proc: &mut process::Process) -> process::FatalExitPost {
+    if proc.is_kthread || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
+        return process::FatalExitPost::None;
+    }
+    let code = signal_exit_code(Signal::SIGKILL);
+    let post = process::request_process_exit_locked(proc, code, crate::get_ticks());
+    if post != process::FatalExitPost::None {
+        proc.group_fatal = true;
+        if proc.term_sig == 0 {
+            proc.term_sig = Signal::SIGKILL.as_u8();
+        }
+        proc.thread_group
+            .record_term_sig_if_unset(Signal::SIGKILL.as_u8() as u32);
+    }
+    post
+}
+
+/// Complete scheduler wakeup and signalfd notifications for a deferred fatal
+/// `SIGKILL` published by [`post_deferred_sigkill_locked`]. Must be called with
+/// no PCB, `PROCESS_TABLE`, or cgroup locks held.
+pub(crate) fn finish_deferred_sigkill(post: process::FatalExitPost) -> bool {
+    if post == process::FatalExitPost::None {
+        return false;
+    }
+    if crate::event_fd::has_active_signalfds() {
+        crate::event_fd::notify_signalfds_for_signal(Signal::SIGKILL);
+    }
+    process::finish_process_exit_request(post)
+}
+
 /// Post a deferred fatal `SIGKILL` to `pid` without ever diverging inline.
 ///
 /// Unlike `send_signal(..., Signal::SIGKILL)`, this helper NEVER calls
@@ -2416,29 +2450,9 @@ pub(crate) fn post_deferred_sigkill(pid: ProcessId) -> bool {
     };
     let post = {
         let mut proc = proc_arc.lock();
-        if proc.is_kthread || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
-        {
-            return false;
-        }
-        let code = signal_exit_code(Signal::SIGKILL);
-        let post = process::request_process_exit_locked(&mut proc, code, crate::get_ticks());
-        if post != process::FatalExitPost::None {
-            proc.group_fatal = true;
-            if proc.term_sig == 0 {
-                proc.term_sig = Signal::SIGKILL.as_u8();
-            }
-            proc.thread_group
-                .record_term_sig_if_unset(Signal::SIGKILL.as_u8() as u32);
-        }
-        post
+        post_deferred_sigkill_locked(&mut proc)
     };
-    if post == process::FatalExitPost::None {
-        return false;
-    }
-    if crate::event_fd::has_active_signalfds() {
-        crate::event_fd::notify_signalfds_for_signal(Signal::SIGKILL);
-    }
-    process::finish_process_exit_request(post)
+    finish_deferred_sigkill(post)
 }
 
 /// Kernel-authoritative signal delivery — bypasses POSIX permission checks.

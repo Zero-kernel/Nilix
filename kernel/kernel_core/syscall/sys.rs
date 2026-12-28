@@ -3385,7 +3385,9 @@ pub(super) static AUDIT_EXPORT_LIMITER: spin::Mutex<AuditExportTokenBucket> =
 ///   - EFAULT: Invalid pointer
 ///   - ENOSPC: Buffer too small for header + ≥1 record
 ///   - EINVAL: `max_events == 0`
-///   - EAGAIN: Rate limited
+///   - EAGAIN: Rate limited or concurrent audit contention
+///   - ENOMEM: Out of memory reserving capture storage
+///   - ENOSYS: Audit subsystem not initialized
 pub(super) fn sys_audit_export(
     buf: *mut u8,
     buf_len: usize,
@@ -3455,6 +3457,10 @@ pub(super) fn sys_audit_export(
         Err(audit::AuditError::Uninitialized) => {
             AUDIT_EXPORT_LIMITER.lock().refund(reserved);
             return Err(SyscallError::ENOSYS);
+        }
+        Err(audit::AuditError::OutOfMemory | audit::AuditError::NoMemory) => {
+            AUDIT_EXPORT_LIMITER.lock().refund(reserved);
+            return Err(SyscallError::ENOMEM);
         }
         Err(_) => {
             AUDIT_EXPORT_LIMITER.lock().refund(reserved);
@@ -3650,6 +3656,7 @@ pub(super) fn sys_kpatch_enable_all() -> Result<usize, SyscallError> {
         match result {
             -1 => Err(SyscallError::EPERM),
             -2 => Err(SyscallError::ENOENT),
+            -12 => Err(SyscallError::ENOMEM),
             -13 => Err(SyscallError::EACCES),
             -16 => Err(SyscallError::EBUSY),
             -22 => Err(SyscallError::EINVAL),
@@ -3684,6 +3691,7 @@ pub(super) fn sys_kpatch_disable_all() -> Result<usize, SyscallError> {
         match result {
             -1 => Err(SyscallError::EPERM),
             -2 => Err(SyscallError::ENOENT),
+            -12 => Err(SyscallError::ENOMEM),
             -16 => Err(SyscallError::EBUSY),
             -22 => Err(SyscallError::EINVAL),
             -38 => Err(SyscallError::ENOSYS),

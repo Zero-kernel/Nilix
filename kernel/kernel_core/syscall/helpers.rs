@@ -3537,6 +3537,7 @@ pub(super) fn socket_error_to_syscall(err: net::SocketError) -> SyscallError {
         net::SocketError::IdExhausted => SyscallError::ENOSPC,
         net::SocketError::Lsm(e) => lsm_error_to_syscall(e),
         net::SocketError::NoMemory => SyscallError::ENOMEM,
+        net::SocketError::DeviceNotFound => SyscallError::ENODEV,
         // A blocking socket op interrupted by a pending kill -> EINTR.
         net::SocketError::Interrupted => SyscallError::EINTR,
         net::SocketError::Tx(e) => tx_error_to_syscall(e),
@@ -3664,8 +3665,10 @@ pub(super) fn enforce_lsm_task_fork_arcs(
     };
 
     if result.is_err() {
-        parent_arc.lock().remove_child(child_pid);
         let _ = parent_pid;
+        // `cleanup_unscheduled_process` atomically unlinks `child_pid` from its
+        // final parent (deferring backing reclamation outside locks) and wakes
+        // any concurrent parent/sibling `wait*` caller.
         cleanup_unscheduled_process(child_pid);
     }
     result
