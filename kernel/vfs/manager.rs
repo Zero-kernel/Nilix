@@ -351,8 +351,8 @@ pub struct Vfs {
     /// ownership to `FsLifecycle`.
     fs_registry: RwLock<mm::AdmittedMap<usize, FsRegistryEntry>>,
     /// Lazily-allocated count of `PENDING(0)` entries in `fs_registry` awaiting
-    /// safe process-context `shutdown_sync()`.
-    pending_shutdown_count: RwLock<Option<Arc<core::sync::atomic::AtomicUsize>>>,
+    /// safe process-context `shutdown_sync()` (charged to `HeapClass::Vfs`).
+    pending_shutdown_count: RwLock<Option<Arc<crate::path::PendingShutdownCounter>>>,
 }
 
 impl Vfs {

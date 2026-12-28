@@ -28611,6 +28611,14 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         drop(exit_fds);
         drop(exit_fs_handle);
         drop(exit_fs_state);
+        if pid == 1 {
+            // Flush all live, detached, and pending filesystems BEFORE
+            // publishing `ProcessState::Zombie` / `teardown_done` so any
+            // sleepable wait for an in-flight `FINALIZING` unmount runs while
+            // PID 1 is still schedulable (never risking terminal scheduler
+            // handoff abandoning the sweep or `CI-EXIT`).
+            crate::syscall::invoke_vfs_shutdown_sync();
+        }
         {
             let mut proc = process.lock();
             // G7 (review D3): group signals this task claimed but never
@@ -29494,10 +29502,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
     // local guard/Arc drops. This is not a scheduler-retirement or global
     // quiescence claim; the host retains a tail window and final diagnostics.
     if pid == 1 {
-        // Flush any buffered filesystem writes (e.g. ext2 writeback cache)
-        // before emitting CI-EXIT so clean guest shutdown persists all writes
-        // to durable media before the host terminates QEMU or inspects disk.
-        crate::syscall::invoke_vfs_shutdown_sync();
         if teardown_completed {
             klog_always!("CI-EXIT pid=1 code={} stage=teardown-complete", exit_code);
         }

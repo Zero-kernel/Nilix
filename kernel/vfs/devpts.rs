@@ -765,10 +765,14 @@ fn revalidate_sibling_devpts_mount(
         let Some(child) = next else {
             break;
         };
+        if child.is_unmounting() {
+            return Err(SyscallError::ENODEV);
+        }
         cur_inode = child.root_inode();
         cur_mount = child;
     }
-    if cur_mount.fs.fs_type() != "devpts"
+    if cur_mount.is_unmounting()
+        || cur_mount.fs.fs_type() != "devpts"
         || cur_mount.fs.fs_id() != expected_fs_id
         || !cur_inode.is_dir()
         || cur_inode.ino() != cur_mount.fs.root_inode().ino()
@@ -797,7 +801,7 @@ pub fn open_slave_peer(
         let mount = match &po.source {
             DevPtsPeerSource::DirectMount(weak_mount) => {
                 let m = weak_mount.upgrade().ok_or(SyscallError::ENODEV)?;
-                if m.fs.fs_id() != devpts_instance {
+                if m.fs.fs_id() != devpts_instance || m.is_unmounting() {
                     return Err(SyscallError::ENODEV);
                 }
                 Some(m)

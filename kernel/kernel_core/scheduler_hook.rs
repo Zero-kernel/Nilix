@@ -258,6 +258,7 @@ pub const DEFERRED_BIT_BALANCE_DUE: u32 = 1 << 10;
 pub const DEFERRED_BIT_SOFTIRQ: u32 = 1 << 11;
 pub(crate) const DEFERRED_BIT_IPC_RETIREMENT: u32 = 1 << 12;
 const DEFERRED_BIT_ORPHAN_DISPATCH: u32 = 1 << 13;
+pub(crate) const DEFERRED_BIT_FS_SHUTDOWN: u32 = 1 << 14;
 pub(crate) const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
 const DEFERRED_WORK_CLEAR_MASK: u32 = !DEFERRED_BIT_NOT_READY;
 
@@ -703,6 +704,11 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         if let Some(dispatch) = ORPHAN_DISPATCH.get() {
             dispatch();
         }
+    }
+    if post_drain.is_none()
+        && (claimed_bits & (DEFERRED_BIT_FS_SHUTDOWN | DEFERRED_BIT_PERIODIC_TICK)) != 0
+    {
+        crate::bdi_flush::service_pending_fs_shutdowns_process_context();
     }
     let run_all = post_drain.is_some();
 

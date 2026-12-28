@@ -112,6 +112,13 @@ pub fn register_vfs_pending_shutdown_drain_callback(cb: fn()) {
     *VFS_PENDING_SHUTDOWN_DRAIN_CALLBACK.lock() = Some(cb);
 }
 
+/// Hosted test helper: replace the pending-shutdown drain callback and return
+/// the previous registration so tests can isolate and restore shared state.
+#[cfg(any(test, feature = "host_harness"))]
+pub fn swap_vfs_pending_shutdown_drain_callback_for_test(cb: Option<fn()>) -> Option<fn()> {
+    core::mem::replace(&mut *VFS_PENDING_SHUTDOWN_DRAIN_CALLBACK.lock(), cb)
+}
+
 /// Lock-free, allocation-free signal safe from arbitrary `Drop` contexts
 /// indicating that at least one filesystem entered `PENDING(0)` and requires
 /// process-context `shutdown_sync()`.
@@ -119,6 +126,34 @@ pub fn register_vfs_pending_shutdown_drain_callback(cb: fn()) {
 pub fn note_pending_fs_shutdown() {
     PENDING_FS_SHUTDOWN_HINT.store(true, Ordering::Release);
     BDI_FLUSH_WAKE_PENDING.store(true, Ordering::Release);
+    crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_FS_SHUTDOWN);
+}
+
+/// Service pending VFS deferred filesystem shutdowns from a full sleepable
+/// process-context boundary (`IF=1`, no locks held).
+///
+/// When `bdi-flush` is active, wakes it asynchronously so blocking filesystems
+/// do not stall an arbitrary caller. When `bdi-flush` is unavailable (never
+/// started, failed to spawn, or stopped), drains directly in sleepable task
+/// context so pending filesystems are never stranded indefinitely.
+pub(crate) fn service_pending_fs_shutdowns_process_context() {
+    if !PENDING_FS_SHUTDOWN_HINT.load(Ordering::Acquire) {
+        return;
+    }
+    if is_bdi_flush_running() {
+        wakeup_bdi_flush();
+        return;
+    }
+    #[cfg(target_os = "none")]
+    if !crate::process::current_pid().is_some_and(|p| p != 0) {
+        // Avoid sleeping on the idle task stack; keep the deferred bit armed
+        // so the next schedulable task-context boundary drains it.
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_FS_SHUTDOWN,
+        );
+        return;
+    }
+    maybe_drain_pending_fs_shutdowns();
 }
 
 /// Drain any pending VFS deferred filesystem shutdowns in sleepable process
@@ -384,6 +419,7 @@ fn bdi_flush_thread_fn(gen: usize) -> i32 {
         }
     }
 
+    maybe_drain_pending_fs_shutdowns();
     0
 }
 
@@ -416,6 +452,7 @@ pub fn stop_bdi_flush() -> Result<i32, KthreadError> {
     wakeup_bdi_flush();
     let res = kthread_stop(handle);
     let _ = BDI_FLUSH_PID.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
+    maybe_drain_pending_fs_shutdowns();
     res
 }
 
@@ -437,5 +474,33 @@ mod tests {
         balance_dirty_pages();
         let after = bdi_flush_stats();
         assert_eq!(after.throttle_events, before.throttle_events);
+    }
+
+    #[test]
+    fn pending_fs_shutdown_drains_via_process_context_fallback_when_bdi_stopped() {
+        use core::sync::atomic::AtomicUsize;
+        static CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn test_drain() {
+            // lint-fetch-add: allow
+            CALLS.fetch_add(1, Ordering::AcqRel);
+        }
+        CALLS.store(0, Ordering::Release);
+        let prev = swap_vfs_pending_shutdown_drain_callback_for_test(Some(test_drain));
+        struct Restore(Option<fn()>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = swap_vfs_pending_shutdown_drain_callback_for_test(self.0);
+            }
+        }
+        let _restore = Restore(prev);
+
+        assert!(!is_bdi_flush_running());
+        note_pending_fs_shutdown();
+        assert_eq!(CALLS.load(Ordering::Acquire), 0);
+        service_pending_fs_shutdowns_process_context();
+        assert_eq!(CALLS.load(Ordering::Acquire), 1);
+        // Second call without new hint is a no-op.
+        service_pending_fs_shutdowns_process_context();
+        assert_eq!(CALLS.load(Ordering::Acquire), 1);
     }
 }

@@ -455,9 +455,12 @@ impl Drop for PollWaitGuard {
                 meta[self.slot] = PollSlotMeta::empty();
                 let prev = ACTIVE_POLL_WAITERS.fetch_sub(1, Ordering::AcqRel);
                 debug_assert!(prev > 0, "ACTIVE_POLL_WAITERS underflow");
+                // Drain stale wakeups BEFORE releasing `POLL_SLOTS_META` so a
+                // subsequent waiter reusing `self.slot` can never have its
+                // fresh wakeup wiped by this guard's trailing drain.
+                POLL_WAIT_QUEUES[self.slot].drain_wakeups();
             }
         });
-        POLL_WAIT_QUEUES[self.slot].drain_wakeups();
     }
 }
 
@@ -1658,5 +1661,41 @@ mod tests {
             unsubscribe_epoll(key, ep.id, false);
             crate::epoll::close_epoll_instance(ep.id);
         }
+    }
+
+    #[test]
+    fn poll_wait_guard_slot_reuse_preserves_fs_shutdown_wakeup_after_drop() {
+        let _serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let old_key = WaitKey::FsShutdown(0xF500_0001);
+        let new_key = WaitKey::FsShutdown(0xF500_0002);
+
+        // Prime a stale wakeup on a slot, then drop the old guard. Because
+        // `Drop` drains stale wakeups under `POLL_SLOTS_META` before exposing
+        // the slot for reuse, immediate re-acquisition gets a clean slot whose
+        // subsequent wakeup cannot be wiped by the old guard's teardown.
+        let old_guard = PollWaitGuard::try_acquire(&[old_key]).expect("acquire old slot");
+        let reused_slot = old_guard.slot;
+        old_guard.prepare_scan();
+        notify_wait_key_direct(old_key);
+        drop(old_guard);
+
+        let new_guard = PollWaitGuard::try_acquire(&[new_key]).expect("acquire reused slot");
+        assert_eq!(
+            new_guard.slot, reused_slot,
+            "must deterministically reuse slot"
+        );
+        assert!(
+            !POLL_WAIT_QUEUES[reused_slot].try_consume_wakeup(),
+            "old guard drop must drain stale wakeups before releasing slot"
+        );
+
+        // Simulate finalization completing between `prepare_scan()` and wait.
+        new_guard.prepare_scan();
+        notify_wait_key_direct(new_key);
+        assert_eq!(
+            new_guard.wait_with_timeout(Some(1_000_000)),
+            net::WaitOutcome::Woken,
+            "FsShutdown notification after prepare_scan must never be lost on reused slot"
+        );
     }
 }

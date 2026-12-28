@@ -4023,7 +4023,16 @@ impl FileSystem for Fat32Fs {
     }
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
-        self.sync()
+        match self.sync() {
+            Ok(()) => Ok(()),
+            // Writable FAT32 must not allow ordinary unmount to treat a
+            // missing or failed block durability barrier as a clean flush
+            // (matching ext2's `shutdown_sync` durability contract).
+            Err(FsError::NotSupported) if !(self.opts.readonly || self.dev.is_read_only()) => {
+                Err(FsError::Io)
+            }
+            Err(err) => Err(err),
+        }
     }
 }
 
