@@ -4244,11 +4244,23 @@ impl DmControlRegistry {
     }
 
     /// Return `true` iff any device-mapper active or staged table depends directly
-    /// or transitively on `dev_name` (whole disk or partition).
+    /// or transitively on `dev_name` (whole disk or partition). Fails closed
+    /// (`true`) on traversal allocation failure.
     pub fn is_device_referenced(&self, dev_name: &str) -> bool {
-        self.slots
-            .iter()
-            .any(|s| !s.creating && s.device.depends_on(dev_name, 0))
+        self.try_is_device_referenced(dev_name).unwrap_or(true)
+    }
+
+    /// Fallible variant of [`Self::is_device_referenced`] that distinguishes
+    /// `Err(BlockError::NoMem)` during stacked-DM dependency traversal from a
+    /// genuine reference so autoclear can schedule an independent OOM retry.
+    pub fn try_is_device_referenced(&self, dev_name: &str) -> Result<bool, BlockError> {
+        let mut visited = PtrVisitedSet::new();
+        for slot in &self.slots {
+            if !slot.creating && slot.device.depends_on_visited(dev_name, 0, &mut visited)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Resolve a device-mapper logical name (e.g. from `/dev/mapper/<name>`)
@@ -7326,7 +7338,15 @@ mod tests {
         )
         .expect("stage growth");
 
+        struct ReleaseFlagGuard<'a>(&'a AtomicBool);
+        impl Drop for ReleaseFlagGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
         // Thread 1: stall a write on generation A.
+        let _release_guard = ReleaseFlagGuard(&dev.release);
         let dm_w = Arc::clone(&dm);
         let (tx_w, rx_w) = std::sync::mpsc::channel();
         let t_w = std::thread::spawn(move || {
@@ -7362,19 +7382,30 @@ mod tests {
 
         // While generation A's write is STILL stalled:
         // 1) Ordinary I/O on generation B (including the grown sector 12) MUST
-        //    admit immediately without blocking.
-        let mut rbuf = [0u8; 512];
-        assert_eq!(dm.read_sync(12, &mut rbuf), Ok(512));
-        assert!(rbuf.iter().all(|&b| b == 0x5A));
+        //    admit immediately without blocking (bounded via watchdog thread).
+        let dm_probe = Arc::clone(&dm);
+        let (tx_p, rx_p) = std::sync::mpsc::channel();
+        let t_p = std::thread::spawn(move || {
+            let mut rbuf = [0u8; 512];
+            let r_res = dm_probe.read_sync(12, &mut rbuf);
+            let s_res = dm_probe.set_suspended(true);
+            let _ = tx_p.send((r_res, rbuf[0], s_res));
+        });
+        let (r_res, first_byte, s_res) = rx_p
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("watchdog: DrainingRetired probe timed out");
+        t_p.join().expect("join probe");
+        assert_eq!(r_res, Ok(512));
+        assert_eq!(first_byte, 0x5A);
         // 2) Concurrent `set_suspended(true)` MUST fail closed with `Busy`
         //    instead of draining only B and acknowledging suspend early!
-        assert_eq!(dm.set_suspended(true), Err(BlockError::Busy));
+        assert_eq!(s_res, Err(BlockError::Busy));
         // 3) Reload must NOT have completed yet.
         assert!(rx_r.try_recv().is_err());
 
         // Release generation A's write -> both write and reload complete cleanly,
         // and subsequent suspend succeeds.
-        dev.release.store(true, Ordering::Release);
+        drop(_release_guard);
         assert_eq!(
             rx_w.recv_timeout(std::time::Duration::from_secs(5))
                 .expect("write timeout"),
@@ -7479,7 +7510,15 @@ mod tests {
         )
         .expect("stage ro table");
 
+        struct ReleaseFlagGuard<'a>(&'a AtomicBool);
+        impl Drop for ReleaseFlagGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
         // Start a write on writable generation A and stall it mid-flight.
+        let _release_guard = ReleaseFlagGuard(&dev.release);
         let dm_w = Arc::clone(&dm);
         let (tx_w, rx_w) = std::sync::mpsc::channel();
         let t_w = std::thread::spawn(move || {
@@ -7514,11 +7553,19 @@ mod tests {
             );
             std::thread::yield_now();
         }
+        let dm_wprobe = Arc::clone(&dm);
+        let (tx_wp, rx_wp) = std::sync::mpsc::channel();
+        let t_wp = std::thread::spawn(move || {
+            let _ = tx_wp.send(dm_wprobe.write_sync(1, &[0u8; 512]));
+        });
         assert_eq!(
-            dm.write_sync(1, &[0u8; 512]),
+            rx_wp
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("watchdog: write probe timed out"),
             Err(BlockError::Suspended),
             "writes must also fail immediately with Suspended while quiescing"
         );
+        t_wp.join().expect("join write probe");
         assert_eq!(
             dev.flushed_writes.load(Ordering::Acquire),
             0,
@@ -7527,7 +7574,7 @@ mod tests {
 
         // Release the stalled write -> write completes FIRST, THEN flush covers
         // it, THEN read-only table becomes active!
-        dev.release.store(true, Ordering::Release);
+        drop(_release_guard);
         assert_eq!(
             rx_w.recv_timeout(std::time::Duration::from_secs(5))
                 .expect("write timeout"),

@@ -286,6 +286,9 @@ pub struct LoopBlockDevice {
     /// `GLOBAL_DM_REGISTRY` is NEVER acquired while holding `state`, and all
     /// `BlockDevice` metadata queries read lock-free atomic mirrors below.
     ctl_lock: Mutex<()>,
+    /// Serializes byte-addressed partial-sector read-modify-write operations in
+    /// `write_bytes_at` (never acquired while holding `ctl_lock` or `state`).
+    rmw_lock: Mutex<()>,
     state: RwLock<Option<LoopBacking>>,
     default_block_size: Mutex<u32>,
     open_count: AtomicU32,
@@ -323,6 +326,7 @@ impl LoopBlockDevice {
             number,
             name,
             ctl_lock: Mutex::new(()),
+            rmw_lock: Mutex::new(()),
             state: RwLock::new(None),
             default_block_size: Mutex::new(512),
             open_count: AtomicU32::new(0),
@@ -416,15 +420,17 @@ impl LoopBlockDevice {
     /// contention or an active/staged DM reference, records `autoclear_pending`
     /// so [`retry_pending_autoclears`] retries once references/locks clear.
     pub(crate) fn try_autoclear(self_arc: &Arc<Self>) {
-        let _ = Self::try_autoclear_inner(self_arc, false);
+        let _ = Self::try_autoclear_inner(self_arc, RescanAcquireMode::DirectTry);
     }
 
-    /// Returns `true` iff detachment remains deferred solely because an active
-    /// or staged DM table still references this loop device or its partitions.
-    fn try_autoclear_inner(self_arc: &Arc<Self>, allow_block_rescan: bool) -> bool {
+    /// Attempt automatic detach according to `mode`, reporting whether the
+    /// device finished (or no longer qualifies), remains deferred on a real DM
+    /// reference, or hit lock contention / transient OOM and needs an
+    /// independent retry.
+    fn try_autoclear_inner(self_arc: &Arc<Self>, mode: RescanAcquireMode) -> AutoclearOutcome {
         let should_clear = {
             if self_arc.open_count.load(Ordering::Acquire) != 0 {
-                return false;
+                return AutoclearOutcome::Done;
             }
             let guard = self_arc.state.read();
             guard
@@ -432,7 +438,7 @@ impl LoopBlockDevice {
                 .is_some_and(|b| (b.flags & LO_FLAGS_AUTOCLEAR) != 0)
         };
         if !should_clear {
-            return false;
+            return AutoclearOutcome::Done;
         }
         // Serialize against DM table publication without deadlocking when invoked
         // from `BlockMountLease::drop` during a rescan that already holds
@@ -441,24 +447,47 @@ impl LoopBlockDevice {
         // the deferred retry; wrap successful non-worker `try_lock()` in
         // `RescanAutoclearGuard` so a competing concurrent close is serviced on
         // every return path.
-        let (rescan_guard, raw_rescan) = if allow_block_rescan {
-            (None, Some(BLOCK_RESCAN_LOCK.lock()))
-        } else {
-            self_arc.autoclear_pending.store(true, Ordering::Release);
-            HAS_RESCAN_CONTENTION_RETRY.store(true, Ordering::Release);
-            core::sync::atomic::fence(Ordering::SeqCst);
-            let Some(guard) = BLOCK_RESCAN_LOCK.try_lock() else {
-                return false;
-            };
-            (Some(RescanAutoclearGuard(Some(guard))), None)
+        let (rescan_guard, raw_rescan) = match mode {
+            RescanAcquireMode::Blocking => (None, Some(BLOCK_RESCAN_LOCK.lock())),
+            RescanAcquireMode::DirectTry => {
+                self_arc.autoclear_pending.store(true, Ordering::Release);
+                HAS_RESCAN_CONTENTION_RETRY.store(true, Ordering::Release);
+                core::sync::atomic::fence(Ordering::SeqCst);
+                let Some(guard) = BLOCK_RESCAN_LOCK.try_lock() else {
+                    return AutoclearOutcome::RetryLater;
+                };
+                (Some(RescanAutoclearGuard(Some(guard))), None)
+            }
+            RescanAcquireMode::SoftProgressTry => {
+                if let Some(guard) = BLOCK_RESCAN_LOCK.try_lock() {
+                    (None, Some(guard))
+                } else {
+                    self_arc.autoclear_pending.store(true, Ordering::Release);
+                    HAS_RESCAN_CONTENTION_RETRY.store(true, Ordering::Release);
+                    core::sync::atomic::fence(Ordering::SeqCst);
+                    let Some(guard) = BLOCK_RESCAN_LOCK.try_lock() else {
+                        return AutoclearOutcome::RetryLater;
+                    };
+                    (None, Some(guard))
+                }
+            }
         };
-        let ctl = self_arc.ctl_lock.lock();
+        let ctl = match mode {
+            RescanAcquireMode::SoftProgressTry => match self_arc.ctl_lock.try_lock() {
+                Some(guard) => guard,
+                None => {
+                    self_arc.autoclear_pending.store(true, Ordering::Release);
+                    return AutoclearOutcome::RetryLater;
+                }
+            },
+            RescanAcquireMode::Blocking | RescanAcquireMode::DirectTry => self_arc.ctl_lock.lock(),
+        };
         // Clear `autoclear_pending` BEFORE checking `open_count` and `state` so
         // any concurrent close (`open_count 1->0` -> `autoclear_pending = true`)
         // is either observed directly below or preserved for the next retry.
         self_arc.autoclear_pending.store(false, Ordering::SeqCst);
         if self_arc.open_count.load(Ordering::SeqCst) != 0 {
-            return false;
+            return AutoclearOutcome::Done;
         }
         let dev_key = Self::device_lease_key(self_arc);
         // Snapshot live child partition handles under brief `state.read()` so
@@ -467,17 +496,18 @@ impl LoopBlockDevice {
         let (has_autoclear, part_devs) = {
             let guard = self_arc.state.read();
             let Some(ref backing) = *guard else {
-                return false;
+                return AutoclearOutcome::Done;
             };
             if (backing.flags & LO_FLAGS_AUTOCLEAR) == 0 {
-                return false;
+                return AutoclearOutcome::Done;
             }
             (true, snapshot_partition_devices(&backing.partitions))
         };
         if !has_autoclear {
-            return false;
+            return AutoclearOutcome::Done;
         }
         let mut deferred_for_dm = false;
+        let mut oom_retry = false;
         let default_bs = *self_arc.default_block_size.lock();
         // Extract the full `LoopBacking` and drop it strictly AFTER releasing
         // `state.write()`, `ACTIVE_BLOCK_MOUNTS`, `ctl_lock`, and `BLOCK_RESCAN_LOCK`
@@ -487,16 +517,27 @@ impl LoopBlockDevice {
             if BlockMountLease::slots_contain_tree(slots, dev_key) {
                 return None;
             }
-            // Dekker publish BEFORE checking `loop_is_referenced_by_dm_devs`:
+            // Dekker publish BEFORE checking `loop_is_referenced_by_dm_devs_strict`:
             // pairs with `retry_pending_autoclears()` incrementing
             // `DM_RETIRE_EPOCH` (SeqCst) and reading `DM_DEFERRED_PENDING`
             // after DM table retirement.
             self_arc.autoclear_pending.store(true, Ordering::Release);
             DM_DEFERRED_PENDING.store(true, Ordering::Release);
             core::sync::atomic::fence(Ordering::SeqCst);
-            if loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs) {
-                deferred_for_dm = true;
-                return None;
+            match loop_is_referenced_by_dm_devs_strict(self_arc.name(), &part_devs) {
+                Ok(true) => {
+                    deferred_for_dm = true;
+                    return None;
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    // Transient allocation failure during stacked-DM dependency
+                    // traversal: fail closed against unsafe detachment, AND
+                    // arm an independent deferred retry so the loop is not
+                    // stranded if no actual DM reference exists.
+                    oom_retry = true;
+                    return None;
+                }
             }
             // Atomically close admission on all child partitions before
             // detaching; if any partition still has an open descriptor, defer
@@ -548,8 +589,19 @@ impl LoopBlockDevice {
             self_arc.bump_binding_gen();
             prev
         });
+        if oom_retry {
+            self_arc.autoclear_pending.store(true, Ordering::Release);
+            drop(ctl);
+            drop(raw_rescan);
+            drop(rescan_guard);
+            if mode != RescanAcquireMode::SoftProgressTry {
+                HAS_RESCAN_CONTENTION_RETRY.store(true, Ordering::SeqCst);
+                schedule_deferred_autoclear_handoff();
+            }
+            return AutoclearOutcome::RetryLater;
+        }
         if deferred_for_dm {
-            return true;
+            return AutoclearOutcome::DeferredForDm;
         }
         if let Some(backing) = detached {
             Self::unregister_partition_names(&backing.partitions);
@@ -558,7 +610,7 @@ impl LoopBlockDevice {
             drop(rescan_guard);
             drop(backing);
         }
-        false
+        AutoclearOutcome::Done
     }
 
     fn unregister_partition_names(part_names: &[String]) {
@@ -590,6 +642,29 @@ impl LoopBlockDevice {
 
     #[allow(clippy::too_many_arguments)]
     pub fn set_backing_with_handle(
+        self_arc: &Arc<Self>,
+        backing_inode: Arc<dyn crate::traits::Inode>,
+        backing_handle: Option<FileHandle>,
+        backing_writable: bool,
+        readonly: bool,
+        initial_info: Option<&LoopInfo64>,
+        requested_block_size: Option<u32>,
+    ) -> Result<(), FsError> {
+        Self::set_backing_with_handle_in(
+            &VFS,
+            self_arc,
+            backing_inode,
+            backing_handle,
+            backing_writable,
+            readonly,
+            initial_info,
+            requested_block_size,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_backing_with_handle_in(
+        vfs: &crate::manager::Vfs,
         self_arc: &Arc<Self>,
         backing_inode: Arc<dyn crate::traits::Inode>,
         backing_handle: Option<FileHandle>,
@@ -728,7 +803,7 @@ impl LoopBlockDevice {
                 capacity_sectors,
             };
             let parent_blk: Arc<dyn BlockDevice> = self_arc.clone();
-            match StagedLoopPartitions::prepare(&VFS, &parent_blk, &scan_view, &[]) {
+            match StagedLoopPartitions::prepare(vfs, &parent_blk, &scan_view, &[]) {
                 Ok(s) => Some(s),
                 Err(err) => {
                     drop(_ctl);
@@ -763,7 +838,7 @@ impl LoopBlockDevice {
         // exposed as bound.
         let mut backing = backing;
         if let Some(ref mut s) = staged {
-            if let Err(err) = s.swap_into_registries(&VFS) {
+            if let Err(err) = s.swap_into_registries(vfs) {
                 drop(_mount_guard);
                 drop(_ctl);
                 drop(_rescan);
@@ -900,6 +975,14 @@ impl LoopBlockDevice {
     }
 
     pub fn set_status64(self_arc: &Arc<Self>, info: &LoopInfo64) -> Result<(), FsError> {
+        Self::set_status64_in(&VFS, self_arc, info)
+    }
+
+    pub(crate) fn set_status64_in(
+        vfs: &crate::manager::Vfs,
+        self_arc: &Arc<Self>,
+        info: &LoopInfo64,
+    ) -> Result<(), FsError> {
         if info.lo_encrypt_type != 0 {
             return Err(FsError::Invalid);
         }
@@ -996,6 +1079,17 @@ impl LoopBlockDevice {
             });
         }
 
+        // Early eligibility check BEFORE performing partition scan I/O so
+        // mounted or DM-referenced loops fail fast with `Busy` instead of
+        // scanning a prospective image first (authoritative checks still run
+        // under `_mount_guard` / `state.write()` before commit).
+        if BlockMountLease::is_tree_mounted(dev_key)
+            || loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs)
+            || self_arc.dm_backing_leases.load(Ordering::Acquire) != 0
+        {
+            return Err(FsError::Busy);
+        }
+
         // Phase 1: scan and stage prospective partitions privately using
         // `LoopScanView` WITHOUT mutating `self_arc.state` or `cached_*`!
         let mut staged = if trigger_partscan {
@@ -1008,7 +1102,7 @@ impl LoopBlockDevice {
             };
             let parent_blk: Arc<dyn BlockDevice> = self_arc.clone();
             Some(StagedLoopPartitions::prepare(
-                &VFS,
+                vfs,
                 &parent_blk,
                 &scan_view,
                 &old_part_names,
@@ -1050,7 +1144,7 @@ impl LoopBlockDevice {
         // Phase 3: atomically swap block + devfs entries while staged partitions
         // remain retired and `self_arc.state` still exposes only the OLD geometry.
         if let Some(ref mut s) = staged {
-            if let Err(err) = s.swap_into_registries(&VFS) {
+            if let Err(err) = s.swap_into_registries(vfs) {
                 rollback_retired_partition_devs(&part_devs);
                 return Err(err);
             }
@@ -1100,6 +1194,13 @@ impl LoopBlockDevice {
     }
 
     pub fn refresh_capacity(self_arc: &Arc<Self>) -> Result<(), FsError> {
+        Self::refresh_capacity_in(&VFS, self_arc)
+    }
+
+    pub(crate) fn refresh_capacity_in(
+        vfs: &crate::manager::Vfs,
+        self_arc: &Arc<Self>,
+    ) -> Result<(), FsError> {
         let (inode, snap_gen) = {
             let guard = self_arc.state.read();
             let backing = guard.as_ref().ok_or(FsError::NoDevice)?;
@@ -1173,6 +1274,13 @@ impl LoopBlockDevice {
             });
         }
 
+        if BlockMountLease::is_tree_mounted(dev_key)
+            || loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs)
+            || self_arc.dm_backing_leases.load(Ordering::Acquire) != 0
+        {
+            return Err(FsError::Busy);
+        }
+
         let mut staged = if need_rescan {
             let scan_view = LoopScanView {
                 name: self_arc.name(),
@@ -1183,7 +1291,7 @@ impl LoopBlockDevice {
             };
             let parent_blk: Arc<dyn BlockDevice> = self_arc.clone();
             Some(StagedLoopPartitions::prepare(
-                &VFS,
+                vfs,
                 &parent_blk,
                 &scan_view,
                 &old_part_names,
@@ -1221,7 +1329,7 @@ impl LoopBlockDevice {
         };
 
         if let Some(ref mut s) = staged {
-            if let Err(err) = s.swap_into_registries(&VFS) {
+            if let Err(err) = s.swap_into_registries(vfs) {
                 rollback_retired_partition_devs(&part_devs);
                 return Err(err);
             }
@@ -1255,6 +1363,14 @@ impl LoopBlockDevice {
     }
 
     pub fn set_block_size(self_arc: &Arc<Self>, block_size: u32) -> Result<(), FsError> {
+        Self::set_block_size_in(&VFS, self_arc, block_size)
+    }
+
+    pub(crate) fn set_block_size_in(
+        vfs: &crate::manager::Vfs,
+        self_arc: &Arc<Self>,
+        block_size: u32,
+    ) -> Result<(), FsError> {
         if !(512..=4096).contains(&block_size) || !block_size.is_power_of_two() {
             return Err(FsError::Invalid);
         }
@@ -1334,6 +1450,13 @@ impl LoopBlockDevice {
             });
         }
 
+        if BlockMountLease::is_tree_mounted(dev_key)
+            || loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs)
+            || self_arc.dm_backing_leases.load(Ordering::Acquire) != 0
+        {
+            return Err(FsError::Busy);
+        }
+
         let mut staged = if need_rescan {
             let inode = inode_opt.as_ref().ok_or(FsError::Again)?;
             let scan_view = LoopScanView {
@@ -1345,7 +1468,7 @@ impl LoopBlockDevice {
             };
             let parent_blk: Arc<dyn BlockDevice> = self_arc.clone();
             Some(StagedLoopPartitions::prepare(
-                &VFS,
+                vfs,
                 &parent_blk,
                 &scan_view,
                 &old_part_names,
@@ -1384,7 +1507,7 @@ impl LoopBlockDevice {
         };
 
         if let Some(ref mut s) = staged {
-            if let Err(err) = s.swap_into_registries(&VFS) {
+            if let Err(err) = s.swap_into_registries(vfs) {
                 rollback_retired_partition_devs(&part_devs);
                 return Err(err);
             }
@@ -1432,13 +1555,13 @@ impl LoopBlockDevice {
     }
 
     pub fn rescan_partitions(self_arc: &Arc<Self>) -> Result<(), FsError> {
-        Self::rescan_partitions_in(&VFS, self_arc)
+        Self::rescan_partitions_in(&VFS, self_arc).map(|_| ())
     }
 
     pub(crate) fn rescan_partitions_in(
         vfs: &crate::manager::Vfs,
         self_arc: &Arc<Self>,
-    ) -> Result<(), FsError> {
+    ) -> Result<usize, FsError> {
         let _rescan = RescanAutoclearGuard::lock();
         let _ctl = self_arc.ctl_lock.lock();
         let dev_key = Self::device_lease_key(self_arc);
@@ -1468,6 +1591,13 @@ impl LoopBlockDevice {
                 old_part_names,
             )
         };
+
+        if BlockMountLease::is_tree_mounted(dev_key)
+            || loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs)
+            || self_arc.dm_backing_leases.load(Ordering::Acquire) != 0
+        {
+            return Err(FsError::Busy);
+        }
 
         let scan_view = LoopScanView {
             name: self_arc.name(),
@@ -1507,6 +1637,7 @@ impl LoopBlockDevice {
         }
 
         let new_names = staged.take_new_names();
+        let committed_count = new_names.len();
         {
             let mut guard = self_arc.state.write();
             if let Some(backing) = guard.as_mut() {
@@ -1515,7 +1646,98 @@ impl LoopBlockDevice {
             self_arc.configuring.store(false, Ordering::Release);
         }
         staged.publish();
-        Ok(())
+        Ok(committed_count)
+    }
+
+    fn snapshot_io(&self) -> Result<LoopIoSnapshot, BlockError> {
+        let guard = self.state.read();
+        let backing = guard.as_ref().ok_or(BlockError::Offline)?;
+        Ok(LoopIoSnapshot {
+            inode: backing.inode.clone(),
+            _backing_handle: backing.backing_handle.clone(),
+            block_size: backing.block_size,
+            capacity_sectors: backing.capacity_sectors,
+            lo_offset: backing.offset,
+            readonly: (backing.flags & LO_FLAGS_READ_ONLY) != 0,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RescanAcquireMode {
+    DirectTry,
+    Blocking,
+    SoftProgressTry,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AutoclearOutcome {
+    Done,
+    DeferredForDm,
+    RetryLater,
+}
+
+/// Request-scoped pinned snapshot of one committed loop binding, geometry, and
+/// backing mount lifetime so multi-vector BIOs and partial-sector RMW writes
+/// never split across concurrent loop reconfiguration or rebinding.
+struct LoopIoSnapshot {
+    inode: Arc<dyn crate::traits::Inode>,
+    _backing_handle: Option<Arc<FileHandle>>,
+    block_size: u32,
+    capacity_sectors: u64,
+    lo_offset: u64,
+    readonly: bool,
+}
+
+impl LoopIoSnapshot {
+    fn geometry(&self) -> Result<BlockGeometry, BlockError> {
+        BlockGeometry::from_logical(self.block_size, self.capacity_sectors)
+    }
+
+    fn read_sector_buf(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+        let geom = self.geometry()?;
+        let rel_byte = geom.request_start(sector, buf.len())?;
+        let file_off = self
+            .lo_offset
+            .checked_add(rel_byte)
+            .ok_or(BlockError::Invalid)?;
+        let mut done = 0usize;
+        while done < buf.len() {
+            match self.inode.read_at(file_off + done as u64, &mut buf[done..]) {
+                Ok(0) => {
+                    // Sparse / truncated backing file reads back zeroes.
+                    buf[done..].fill(0);
+                    done = buf.len();
+                }
+                Ok(n) => done += n,
+                Err(FsError::NoMem) => return Err(BlockError::NoMem),
+                Err(_) => return Err(BlockError::Io),
+            }
+        }
+        Ok(done)
+    }
+
+    fn write_sector_buf(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+        if self.readonly {
+            return Err(BlockError::ReadOnly);
+        }
+        let geom = self.geometry()?;
+        let rel_byte = geom.request_start(sector, buf.len())?;
+        let file_off = self
+            .lo_offset
+            .checked_add(rel_byte)
+            .ok_or(BlockError::Invalid)?;
+        let mut done = 0usize;
+        while done < buf.len() {
+            match self.inode.write_at(file_off + done as u64, &buf[done..]) {
+                Ok(0) => return Err(BlockError::Io),
+                Ok(n) => done += n,
+                Err(FsError::ReadOnly) if done == 0 => return Err(BlockError::ReadOnly),
+                Err(FsError::NoMem) if done == 0 => return Err(BlockError::NoMem),
+                Err(_) => return Err(BlockError::Io),
+            }
+        }
+        Ok(done)
     }
 }
 
@@ -1602,17 +1824,23 @@ impl StagedLoopPartitions {
         scan_view: &dyn BlockDevice,
         old_names_src: &[String],
     ) -> Result<Self, FsError> {
+        let geom = scan_view.geometry().map_err(|e| match e {
+            BlockError::NoMem => FsError::NoMem,
+            BlockError::Invalid => FsError::Invalid,
+            _ => FsError::Io,
+        })?;
         let descs = block::partition::scan_partitions_strict(scan_view).map_err(|e| match e {
             BlockError::NoMem => FsError::NoMem,
             BlockError::Invalid => FsError::Invalid,
             _ => FsError::Io,
         })?;
-        let staged_new = block::partition::build_staged_partition_devices(parent_blk, descs)
-            .map_err(|e| match e {
-                BlockError::NoMem => FsError::NoMem,
-                BlockError::Invalid => FsError::Invalid,
-                _ => FsError::Io,
-            })?;
+        let staged_new =
+            block::partition::build_staged_partition_devices_for_geometry(parent_blk, geom, descs)
+                .map_err(|e| match e {
+                    BlockError::NoMem => FsError::NoMem,
+                    BlockError::Invalid => FsError::Invalid,
+                    _ => FsError::Io,
+                })?;
 
         if old_names_src.is_empty() && staged_new.is_empty() {
             return Ok(Self {
@@ -1809,99 +2037,136 @@ impl BlockDevice for LoopBlockDevice {
                 if n_vecs == 0 {
                     Err(BlockError::Invalid)
                 } else {
-                    let mut total = 0usize;
-                    let mut cur_sector = bio.sector;
-                    let sec_sz = self.sector_size() as usize;
-                    let mut err = None;
-                    for i in 0..n_vecs {
-                        let Some(slice) = bio.vector_mut(i) else {
-                            err = Some(BlockError::Invalid);
-                            break;
-                        };
-                        if slice.is_empty() || (slice.len() % sec_sz) != 0 {
-                            err = Some(BlockError::Invalid);
-                            break;
-                        }
-                        match self.read_sync(cur_sector, slice) {
-                            Ok(n) => {
-                                total += n;
-                                cur_sector = cur_sector.saturating_add((n / sec_sz) as u64);
+                    match self.snapshot_io() {
+                        Err(e) => Err(e),
+                        Ok(snap) => {
+                            // Pre-validate every vector against the single pinned
+                            // binding geometry before reading vector 0.
+                            let sec_sz = snap.block_size as usize;
+                            let mut precheck = Ok(());
+                            let mut check_sector = bio.sector;
+                            for vec in bio.vectors().iter() {
+                                let len = vec.as_slice().len();
+                                if len == 0 || (len % sec_sz) != 0 {
+                                    precheck = Err(BlockError::Invalid);
+                                    break;
+                                }
+                                let seg_sectors = (len / sec_sz) as u64;
+                                let Some(end_sec) = check_sector.checked_add(seg_sectors) else {
+                                    precheck = Err(BlockError::Invalid);
+                                    break;
+                                };
+                                if end_sec > snap.capacity_sectors {
+                                    precheck = Err(BlockError::Invalid);
+                                    break;
+                                }
+                                check_sector = end_sec;
                             }
-                            Err(e) => {
-                                err = Some(e);
-                                break;
+                            if let Err(e) = precheck {
+                                Err(e)
+                            } else {
+                                let mut total = 0usize;
+                                let mut cur_sector = bio.sector;
+                                let mut err = None;
+                                for i in 0..n_vecs {
+                                    let Some(slice) = bio.vector_mut(i) else {
+                                        err = Some(BlockError::Invalid);
+                                        break;
+                                    };
+                                    match snap.read_sector_buf(cur_sector, slice) {
+                                        Ok(n) => {
+                                            total += n;
+                                            cur_sector =
+                                                cur_sector.saturating_add((n / sec_sz) as u64);
+                                        }
+                                        Err(e) => {
+                                            err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                                match err {
+                                    Some(e) => Err(e),
+                                    None => Ok(total),
+                                }
                             }
                         }
-                    }
-                    match err {
-                        Some(e) => Err(e),
-                        None => Ok(total),
                     }
                 }
             }
             BioOp::Write => {
                 if bio.vectors().is_empty() {
                     Err(BlockError::Invalid)
-                } else if self.is_read_only() {
-                    Err(BlockError::ReadOnly)
                 } else {
-                    // Pre-validate every vector's alignment and bounds BEFORE
-                    // submitting vector 0 so malformed multi-vector BIOs fail
-                    // cleanly with zero writes.
-                    let sec_sz = self.sector_size() as usize;
-                    let cap_sectors = self.capacity_sectors();
-                    let mut precheck = Ok(());
-                    let mut check_sector = bio.sector;
-                    for vec in bio.vectors().iter() {
-                        let len = vec.as_slice().len();
-                        if len == 0 || (len % sec_sz) != 0 {
-                            precheck = Err(BlockError::Invalid);
-                            break;
-                        }
-                        let seg_sectors = (len / sec_sz) as u64;
-                        let Some(end_sec) = check_sector.checked_add(seg_sectors) else {
-                            precheck = Err(BlockError::Invalid);
-                            break;
-                        };
-                        if end_sec > cap_sectors {
-                            precheck = Err(BlockError::Invalid);
-                            break;
-                        }
-                        check_sector = end_sec;
-                    }
-                    if let Err(e) = precheck {
-                        Err(e)
-                    } else {
-                        let mut total = 0usize;
-                        let mut cur_sector = bio.sector;
-                        let mut err = None;
-                        for vec in bio.vectors().iter() {
-                            let slice = vec.as_slice();
-                            match self.write_sync(cur_sector, slice) {
-                                Ok(n) => {
-                                    total += n;
-                                    cur_sector = cur_sector.saturating_add((n / sec_sz) as u64);
+                    match self.snapshot_io() {
+                        Err(e) => Err(e),
+                        Ok(snap) => {
+                            if snap.readonly {
+                                Err(BlockError::ReadOnly)
+                            } else {
+                                // Pre-validate every vector against the SINGLE pinned
+                                // binding/geometry before submitting vector 0 so
+                                // concurrent rebinding/offset changes can never split
+                                // a BIO across two backing mappings.
+                                let sec_sz = snap.block_size as usize;
+                                let mut precheck = Ok(());
+                                let mut check_sector = bio.sector;
+                                for vec in bio.vectors().iter() {
+                                    let len = vec.as_slice().len();
+                                    if len == 0 || (len % sec_sz) != 0 {
+                                        precheck = Err(BlockError::Invalid);
+                                        break;
+                                    }
+                                    let seg_sectors = (len / sec_sz) as u64;
+                                    let Some(end_sec) = check_sector.checked_add(seg_sectors)
+                                    else {
+                                        precheck = Err(BlockError::Invalid);
+                                        break;
+                                    };
+                                    if end_sec > snap.capacity_sectors {
+                                        precheck = Err(BlockError::Invalid);
+                                        break;
+                                    }
+                                    check_sector = end_sec;
                                 }
-                                Err(
-                                    BlockError::NoMem
-                                    | BlockError::Suspended
-                                    | BlockError::Offline
-                                    | BlockError::Busy,
-                                ) if total > 0 => {
-                                    // Earlier BIO vectors already modified backing
-                                    // storage: normalize to Io (never NoMem/Busy).
-                                    err = Some(BlockError::Io);
-                                    break;
-                                }
-                                Err(e) => {
-                                    err = Some(e);
-                                    break;
+                                if let Err(e) = precheck {
+                                    Err(e)
+                                } else {
+                                    let mut total = 0usize;
+                                    let mut cur_sector = bio.sector;
+                                    let mut err = None;
+                                    for vec in bio.vectors().iter() {
+                                        let slice = vec.as_slice();
+                                        match snap.write_sector_buf(cur_sector, slice) {
+                                            Ok(n) => {
+                                                total += n;
+                                                cur_sector =
+                                                    cur_sector.saturating_add((n / sec_sz) as u64);
+                                            }
+                                            Err(
+                                                BlockError::NoMem
+                                                | BlockError::ReadOnly
+                                                | BlockError::Suspended
+                                                | BlockError::Offline
+                                                | BlockError::Busy,
+                                            ) if total > 0 => {
+                                                // Earlier BIO vectors already modified backing
+                                                // storage: normalize to Io (never NoMem/ReadOnly/Busy).
+                                                err = Some(BlockError::Io);
+                                                break;
+                                            }
+                                            Err(e) => {
+                                                err = Some(e);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    match err {
+                                        Some(e) => Err(e),
+                                        None => Ok(total),
+                                    }
                                 }
                             }
-                        }
-                        match err {
-                            Some(e) => Err(e),
-                            None => Ok(total),
                         }
                     }
                 }
@@ -1914,68 +2179,145 @@ impl BlockDevice for LoopBlockDevice {
     }
 
     fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
-        let (inode, block_size, capacity_sectors, lo_offset) = {
-            let guard = self.state.read();
-            let backing = guard.as_ref().ok_or(BlockError::Offline)?;
-            (
-                backing.inode.clone(),
-                backing.block_size,
-                backing.capacity_sectors,
-                backing.offset,
-            )
-        };
-
-        let geom = BlockGeometry::from_logical(block_size, capacity_sectors)?;
-        let rel_byte = geom.request_start(sector, buf.len())?;
-        let file_off = lo_offset.checked_add(rel_byte).ok_or(BlockError::Invalid)?;
-
-        let mut done = 0usize;
-        while done < buf.len() {
-            match inode.read_at(file_off + done as u64, &mut buf[done..]) {
-                Ok(0) => {
-                    // Sparse / truncated backing file reads back zeroes.
-                    buf[done..].fill(0);
-                    done = buf.len();
-                }
-                Ok(n) => done += n,
-                Err(FsError::NoMem) => return Err(BlockError::NoMem),
-                Err(_) => return Err(BlockError::Io),
-            }
-        }
-        Ok(done)
+        let snap = self.snapshot_io()?;
+        snap.read_sector_buf(sector, buf)
     }
 
     fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
-        let (inode, block_size, capacity_sectors, lo_offset, readonly) = {
-            let guard = self.state.read();
-            let backing = guard.as_ref().ok_or(BlockError::Offline)?;
-            (
-                backing.inode.clone(),
-                backing.block_size,
-                backing.capacity_sectors,
-                backing.offset,
-                (backing.flags & LO_FLAGS_READ_ONLY) != 0,
-            )
-        };
-        if readonly {
-            return Err(BlockError::ReadOnly);
-        }
+        let snap = self.snapshot_io()?;
+        snap.write_sector_buf(sector, buf)
+    }
 
-        let geom = BlockGeometry::from_logical(block_size, capacity_sectors)?;
-        let rel_byte = geom.request_start(sector, buf.len())?;
-        let file_off = lo_offset.checked_add(rel_byte).ok_or(BlockError::Invalid)?;
-
-        let mut done = 0usize;
-        while done < buf.len() {
-            match inode.write_at(file_off + done as u64, &buf[done..]) {
-                Ok(0) => return Err(BlockError::Io),
-                Ok(n) => done += n,
-                Err(FsError::ReadOnly) if done == 0 => return Err(BlockError::ReadOnly),
-                Err(FsError::NoMem) if done == 0 => return Err(BlockError::NoMem),
-                Err(_) => return Err(BlockError::Io),
+    fn read_bytes_at(&self, offset: u64, buf: &mut [u8]) -> Option<Result<usize, BlockError>> {
+        let res = (|| -> Result<usize, BlockError> {
+            let snap = self.snapshot_io()?;
+            let capacity_bytes = snap.geometry()?.capacity_bytes();
+            if offset >= capacity_bytes || buf.is_empty() {
+                return Ok(0);
             }
-        }
-        Ok(done)
+            let limit = usize::try_from(capacity_bytes - offset).unwrap_or(usize::MAX);
+            let to_read = buf.len().min(limit);
+            let file_off = snap
+                .lo_offset
+                .checked_add(offset)
+                .ok_or(BlockError::Invalid)?;
+            let mut done = 0usize;
+            while done < to_read {
+                match snap
+                    .inode
+                    .read_at(file_off + done as u64, &mut buf[done..to_read])
+                {
+                    Ok(0) => {
+                        buf[done..to_read].fill(0);
+                        done = to_read;
+                    }
+                    Ok(n) => done += n,
+                    Err(FsError::NoMem) => return Err(BlockError::NoMem),
+                    Err(_) => return Err(BlockError::Io),
+                }
+            }
+            Ok(done)
+        })();
+        Some(res)
+    }
+
+    fn write_bytes_at(&self, offset: u64, data: &[u8]) -> Option<Result<usize, BlockError>> {
+        // Declare `_snap_pin` before `_rmw` so any pinned backing `FileHandle`
+        // drops strictly AFTER `self.rmw_lock` releases.
+        let mut _snap_pin: Option<LoopIoSnapshot> = None;
+        let res = (|| -> Result<usize, BlockError> {
+            let _rmw = self.rmw_lock.lock();
+            _snap_pin = Some(self.snapshot_io()?);
+            let snap = _snap_pin.as_ref().ok_or(BlockError::Offline)?;
+            if snap.readonly {
+                return Err(BlockError::ReadOnly);
+            }
+            let geom = snap.geometry()?;
+            let ssz = snap.block_size as usize;
+            let sector_size = u64::from(snap.block_size);
+            let capacity_bytes = geom.capacity_bytes();
+            if offset >= capacity_bytes {
+                return Err(BlockError::TooLarge);
+            }
+            let limit = usize::try_from(capacity_bytes - offset).unwrap_or(usize::MAX);
+            let to_write = data.len().min(limit);
+            if to_write == 0 {
+                return Ok(0);
+            }
+
+            // Stack buffer (loop `block_size` is strictly validated in `512..=4096`)
+            // avoids heap allocation on partial-sector RMW while pinning ONE
+            // `(inode, lo_offset, block_size, capacity_sectors)` across the entire
+            // read-modify-write sequence.
+            let mut sector_buf = [0u8; 4096];
+            let mut file_offset = offset;
+            let mut data_pos = 0usize;
+            while data_pos < to_write && file_offset < capacity_bytes {
+                let sector_idx = file_offset / sector_size;
+                let sector_off = (file_offset % sector_size) as usize;
+                let bytes_until_eof =
+                    usize::try_from(capacity_bytes - file_offset).unwrap_or(usize::MAX);
+                let available = (ssz - sector_off)
+                    .min(to_write - data_pos)
+                    .min(bytes_until_eof);
+
+                if sector_off == 0 && available == ssz && (to_write - data_pos) >= ssz {
+                    let max_full = (to_write - data_pos).min(bytes_until_eof);
+                    let full_len = max_full - (max_full % ssz);
+                    if full_len > 0 {
+                        let wn = match snap
+                            .write_sector_buf(sector_idx, &data[data_pos..data_pos + full_len])
+                        {
+                            Ok(n) => n,
+                            Err(
+                                BlockError::NoMem
+                                | BlockError::ReadOnly
+                                | BlockError::Suspended
+                                | BlockError::Offline
+                                | BlockError::Busy,
+                            ) if data_pos > 0 => return Err(BlockError::Io),
+                            Err(e) => return Err(e),
+                        };
+                        if wn != full_len {
+                            return Err(BlockError::Io);
+                        }
+                        data_pos += full_len;
+                        file_offset += full_len as u64;
+                        continue;
+                    }
+                }
+
+                let sb = &mut sector_buf[..ssz];
+                let rn = match snap.read_sector_buf(sector_idx, sb) {
+                    Ok(n) => n,
+                    Err(BlockError::NoMem) if data_pos > 0 => return Err(BlockError::Io),
+                    Err(e) => return Err(e),
+                };
+                if rn != ssz {
+                    return Err(BlockError::Io);
+                }
+                sb[sector_off..sector_off + available]
+                    .copy_from_slice(&data[data_pos..data_pos + available]);
+                let wn = match snap.write_sector_buf(sector_idx, sb) {
+                    Ok(n) => n,
+                    Err(
+                        BlockError::NoMem
+                        | BlockError::ReadOnly
+                        | BlockError::Suspended
+                        | BlockError::Offline
+                        | BlockError::Busy,
+                    ) if data_pos > 0 => return Err(BlockError::Io),
+                    Err(e) => return Err(e),
+                };
+                if wn != ssz {
+                    return Err(BlockError::Io);
+                }
+                data_pos += available;
+                file_offset += available as u64;
+            }
+            Ok(data_pos)
+        })();
+        Some(res)
     }
 
     fn flush(&self) -> Result<(), BlockError> {
@@ -2142,11 +2484,26 @@ fn rollback_retired_partition_devs(part_devs: &PartDevSnapshot) {
 /// or any of its registered partitions. Must NEVER be called while holding
 /// `LoopBlockDevice::state`.
 fn loop_is_referenced_by_dm_devs(loop_name: &str, part_devs: &PartDevSnapshot) -> bool {
+    loop_is_referenced_by_dm_devs_strict(loop_name, part_devs).unwrap_or(true)
+}
+
+/// Fallible variant of [`loop_is_referenced_by_dm_devs`] distinguishing
+/// `Err(BlockError::NoMem)` during stacked-DM traversal from an established DM
+/// reference.
+fn loop_is_referenced_by_dm_devs_strict(
+    loop_name: &str,
+    part_devs: &PartDevSnapshot,
+) -> Result<bool, BlockError> {
     let reg = block::dm::GLOBAL_DM_REGISTRY.lock();
-    if reg.is_device_referenced(loop_name) {
-        return true;
+    if reg.try_is_device_referenced(loop_name)? {
+        return Ok(true);
     }
-    part_devs.iter().any(|p| reg.is_device_referenced(p.name()))
+    for p in part_devs.iter() {
+        if reg.try_is_device_referenced(p.name())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Return `Ok(true)` iff `dev` transitively reaches a block device named
@@ -2318,51 +2675,104 @@ pub(crate) fn loop_binding_generation(target: &Arc<dyn BlockDevice>) -> Option<u
 }
 
 static AUTOCLEAR_WORK_QUEUED: AtomicBool = AtomicBool::new(false);
+static AUTOCLEAR_SOFT_PROGRESS_PENDING: AtomicBool = AtomicBool::new(false);
 
 fn autoclear_workqueue_fn(_arg: usize) {
     AUTOCLEAR_WORK_QUEUED.store(false, Ordering::SeqCst);
-    retry_pending_autoclears_inner(false);
+    retry_pending_autoclears_bounded(false, MAX_LOOP_DEVICES);
 }
 
-/// Attempt to hand off remaining deferred autoclear work to `system_wq`.
-/// Returns `true` iff a worker item is guaranteed to execute after our pending
-/// flags became visible (`SeqCst`); returns `false` if the workqueue is
-/// uninitialized or saturated so the caller can yield and continue draining
-/// directly without stranding pending work.
-fn schedule_deferred_autoclear_handoff() -> bool {
+/// Hand off remaining deferred autoclear work asynchronously while strictly
+/// preserving a finite synchronous budget on the caller's path.
+///
+/// 1. First attempts `kernel_core::workqueue::schedule_work(autoclear_workqueue_fn, 0)`.
+/// 2. If `system_wq` is temporarily saturated (`QueueFull`) or uninitialized,
+///    arms the lock-free, zero-allocation [`AUTOCLEAR_SOFT_PROGRESS_PENDING`]
+///    level and notifies `kernel_core::scheduler_hook::request_soft_progress_from_irq()`
+///    so [`drain_deferred_autoclears_soft_progress`] independently services or
+///    reschedules the pending work without ever starving the caller or dropping
+///    the progress obligation.
+fn schedule_deferred_autoclear_handoff() {
     if AUTOCLEAR_WORK_QUEUED.swap(true, Ordering::SeqCst) {
-        return true;
+        return;
     }
     if kernel_core::workqueue::schedule_work(autoclear_workqueue_fn, 0).is_ok() {
-        return true;
+        return;
     }
     AUTOCLEAR_WORK_QUEUED.store(false, Ordering::SeqCst);
-    false
+    AUTOCLEAR_SOFT_PROGRESS_PENDING.store(true, Ordering::SeqCst);
+    kernel_core::scheduler_hook::request_soft_progress_from_irq();
 }
 
-#[inline]
-fn autoclear_retry_yield() {
-    kernel_core::scheduler_hook::cond_resched();
-    #[cfg(test)]
-    {
-        extern crate std;
-        std::thread::yield_now();
+/// Independently serviced soft-progress fallback registered with
+/// `kernel_core::register_soft_progress_callback`.
+///
+/// Lock-free fast-path no-op when `AUTOCLEAR_SOFT_PROGRESS_PENDING` is clear.
+/// When armed (due to `system_wq` saturation, pre-init deferral, or transient
+/// dependency-traversal OOM), first tries to hand off to `system_wq`; if
+/// `system_wq` is still unavailable, performs at most ONE non-blocking pass
+/// (`SoftProgressTryLock`, never sleeping or spinning on `BLOCK_RESCAN_LOCK`)
+/// and re-arms soft progress if pending work remains.
+pub fn drain_deferred_autoclears_soft_progress() {
+    if !AUTOCLEAR_SOFT_PROGRESS_PENDING.swap(false, Ordering::SeqCst) {
+        return;
     }
-    #[cfg(not(test))]
+    if !AUTOCLEAR_WORK_QUEUED.swap(true, Ordering::SeqCst) {
+        if kernel_core::workqueue::schedule_work(autoclear_workqueue_fn, 0).is_ok() {
+            return;
+        }
+        AUTOCLEAR_WORK_QUEUED.store(false, Ordering::SeqCst);
+    } else {
+        return;
+    }
+
+    let start_epoch = DM_RETIRE_EPOCH.load(Ordering::SeqCst);
+    let _ = HAS_RESCAN_CONTENTION_RETRY.swap(false, Ordering::SeqCst);
+    let mut pending: [Option<Arc<LoopBlockDevice>>; MAX_LOOP_DEVICES] =
+        [const { None }; MAX_LOOP_DEVICES];
+    let mut count = 0usize;
     {
-        core::hint::spin_loop();
+        let Some(mgr) = LOOP_MANAGER.try_lock() else {
+            AUTOCLEAR_SOFT_PROGRESS_PENDING.store(true, Ordering::SeqCst);
+            kernel_core::scheduler_hook::request_soft_progress_from_irq();
+            return;
+        };
+        for dev in mgr.slots.iter().flatten() {
+            if dev.autoclear_pending.load(Ordering::Acquire) && count < pending.len() {
+                pending[count] = Some(Arc::clone(dev));
+                count += 1;
+            }
+        }
+    }
+    let mut any_retry_later = false;
+    for dev in pending[..count].iter().flatten() {
+        if LoopBlockDevice::try_autoclear_inner(dev, RescanAcquireMode::SoftProgressTry)
+            == AutoclearOutcome::RetryLater
+        {
+            any_retry_later = true;
+        }
+    }
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if any_retry_later
+        || HAS_RESCAN_CONTENTION_RETRY.load(Ordering::SeqCst)
+        || (DM_RETIRE_EPOCH.load(Ordering::SeqCst) != start_epoch
+            && DM_DEFERRED_PENDING.load(Ordering::SeqCst))
+    {
+        AUTOCLEAR_SOFT_PROGRESS_PENDING.store(true, Ordering::SeqCst);
+        kernel_core::scheduler_hook::request_soft_progress_from_irq();
     }
 }
 
 /// Drain `LO_FLAGS_AUTOCLEAR` retries that deferred due to `BLOCK_RESCAN_LOCK`
-/// contention. Performs up to `MAX_LOOP_DEVICES` synchronous passes before
-/// handing off to `system_wq`; if workqueue submission fails (queue full or
-/// uninitialized), yields cooperatively via [`autoclear_retry_yield`] and
-/// continues draining so pending autoclear work is never stranded.
+/// contention. Strictly bounded to `MAX_LOOP_DEVICES` synchronous passes,
+/// handing off any residual work to `system_wq` / soft-progress fallback.
 fn retry_rescan_contention_autoclears() {
-    const MAX_RETRY_PASSES: usize = MAX_LOOP_DEVICES;
-    let mut pass = 0usize;
-    loop {
+    retry_rescan_contention_autoclears_bounded(MAX_LOOP_DEVICES);
+}
+
+fn retry_rescan_contention_autoclears_bounded(max_passes: usize) {
+    let budget = max_passes.max(1);
+    for pass in 0..budget {
         if !HAS_RESCAN_CONTENTION_RETRY.swap(false, Ordering::SeqCst) {
             return;
         }
@@ -2379,22 +2789,16 @@ fn retry_rescan_contention_autoclears() {
             }
         }
         for dev in pending[..count].iter().flatten() {
-            let _ = LoopBlockDevice::try_autoclear_inner(dev, true);
+            let _ = LoopBlockDevice::try_autoclear_inner(dev, RescanAcquireMode::Blocking);
         }
         core::sync::atomic::fence(Ordering::SeqCst);
         if !HAS_RESCAN_CONTENTION_RETRY.load(Ordering::SeqCst) {
             return;
         }
-        pass += 1;
-        if pass >= MAX_RETRY_PASSES {
+        if pass + 1 == budget {
             HAS_RESCAN_CONTENTION_RETRY.store(true, Ordering::SeqCst);
-            if schedule_deferred_autoclear_handoff() {
-                return;
-            }
-            // Workqueue unavailable or saturated: yield cooperatively and
-            // continue draining so the final progress obligation is preserved.
-            autoclear_retry_yield();
-            pass = 0;
+            schedule_deferred_autoclear_handoff();
+            return;
         }
     }
 }
@@ -2404,10 +2808,10 @@ fn retry_rescan_contention_autoclears() {
 /// Must be called strictly OUTSIDE `BLOCK_RESCAN_LOCK`, `DM_GRAPH_LOCK`,
 /// `GLOBAL_DM_REGISTRY`, `LOOP_MANAGER`, and `ACTIVE_BLOCK_MOUNTS`.
 pub(crate) fn retry_pending_autoclears() {
-    retry_pending_autoclears_inner(true);
+    retry_pending_autoclears_bounded(true, MAX_LOOP_DEVICES);
 }
 
-fn retry_pending_autoclears_inner(advance_epoch: bool) {
+fn retry_pending_autoclears_bounded(advance_epoch: bool, max_passes: usize) {
     if advance_epoch {
         // Record this DM retirement BEFORE checking `DM_DEFERRED_PENDING` so any
         // concurrent `try_autoclear_inner` or in-flight retry scan observes either
@@ -2420,14 +2824,12 @@ fn retry_pending_autoclears_inner(advance_epoch: bool) {
     {
         return;
     }
-    // Bound synchronous retries per ioctl so sustained unrelated DM retirements
-    // or closes cannot starve this caller indefinitely. When the synchronous
-    // budget is exhausted with pending work, preserve flags and hand off to
-    // `system_wq`; if workqueue submission fails (saturated or uninitialized),
-    // yield cooperatively and continue draining so progress is never lost.
-    const MAX_RETRY_PASSES: usize = MAX_LOOP_DEVICES;
-    let mut pass = 0usize;
-    loop {
+    // Strictly bound synchronous retries per ioctl so sustained unrelated DM
+    // retirements or closes cannot starve this caller indefinitely. When the
+    // synchronous budget is exhausted with pending work, preserve flags and
+    // hand off asynchronously (`system_wq` with lock-free soft-progress fallback).
+    let budget = max_passes.max(1);
+    for pass in 0..budget {
         let start_epoch = DM_RETIRE_EPOCH.load(Ordering::SeqCst);
         let _ = HAS_RESCAN_CONTENTION_RETRY.swap(false, Ordering::SeqCst);
         let mut pending: [Option<Arc<LoopBlockDevice>>; MAX_LOOP_DEVICES] =
@@ -2444,20 +2846,22 @@ fn retry_pending_autoclears_inner(advance_epoch: bool) {
         }
         let mut any_still_dm_deferred = false;
         for dev in pending[..count].iter().flatten() {
-            if LoopBlockDevice::try_autoclear_inner(dev, true) {
-                any_still_dm_deferred = true;
+            match LoopBlockDevice::try_autoclear_inner(dev, RescanAcquireMode::Blocking) {
+                AutoclearOutcome::DeferredForDm | AutoclearOutcome::RetryLater => {
+                    any_still_dm_deferred = true;
+                }
+                AutoclearOutcome::Done => {}
             }
         }
         // Dekker StoreLoad barrier after releasing the raw `BLOCK_RESCAN_LOCK`
-        // inside `try_autoclear_inner(..., true)`: ensures any unlock store is
-        // globally visible before reading `HAS_RESCAN_CONTENTION_RETRY` and
+        // inside `try_autoclear_inner`: ensures any unlock store is globally
+        // visible before reading `HAS_RESCAN_CONTENTION_RETRY` and
         // `DM_RETIRE_EPOCH` (mirroring `RescanAutoclearGuard::drop`).
         core::sync::atomic::fence(Ordering::SeqCst);
         let epoch_changed = DM_RETIRE_EPOCH.load(Ordering::SeqCst) != start_epoch;
         let contention_retry = HAS_RESCAN_CONTENTION_RETRY.load(Ordering::SeqCst);
         if epoch_changed || contention_retry {
-            pass += 1;
-            if pass < MAX_RETRY_PASSES {
+            if pass + 1 < budget {
                 continue;
             }
             if epoch_changed {
@@ -2466,12 +2870,8 @@ fn retry_pending_autoclears_inner(advance_epoch: bool) {
             if contention_retry {
                 HAS_RESCAN_CONTENTION_RETRY.store(true, Ordering::SeqCst);
             }
-            if schedule_deferred_autoclear_handoff() {
-                break;
-            }
-            autoclear_retry_yield();
-            pass = 0;
-            continue;
+            schedule_deferred_autoclear_handoff();
+            break;
         }
         if !any_still_dm_deferred {
             // Only clear `DM_DEFERRED_PENDING` when no device remains deferred,
@@ -2488,16 +2888,10 @@ fn retry_pending_autoclears_inner(advance_epoch: bool) {
             if any_new_pending {
                 DM_DEFERRED_PENDING.store(true, Ordering::SeqCst);
                 if DM_RETIRE_EPOCH.load(Ordering::SeqCst) != start_epoch {
-                    pass += 1;
-                    if pass < MAX_RETRY_PASSES {
+                    if pass + 1 < budget {
                         continue;
                     }
-                    if schedule_deferred_autoclear_handoff() {
-                        break;
-                    }
-                    autoclear_retry_yield();
-                    pass = 0;
-                    continue;
+                    schedule_deferred_autoclear_handoff();
                 }
             }
         }
@@ -2830,13 +3224,7 @@ pub(crate) fn rescan_block_device_partitions_with_inode(
         let loop_dev = resolve_live_loop_device(blk_dev)
             .map_err(|_| FsError::NoDevice)?
             .ok_or(FsError::NoDevice)?;
-        LoopBlockDevice::rescan_partitions_in(vfs, &loop_dev)?;
-        let count = loop_dev
-            .state
-            .read()
-            .as_ref()
-            .map_or(0, |b| b.partitions.len());
-        return Ok(count);
+        return LoopBlockDevice::rescan_partitions_in(vfs, &loop_dev);
     }
     let disk_name = blk_dev.name();
     let live = block::get_device(disk_name).ok_or(FsError::NoDevice)?;
@@ -4819,33 +5207,38 @@ mod tests {
         let lo_guard = LoopSlotGuard::install(1);
         let lo = Arc::clone(&lo_guard.dev);
 
-        let lo_t = Arc::clone(&lo);
-        let ino_t: Arc<dyn crate::traits::Inode> = inode_a.clone();
-        let (tx_a, rx_a) = std::sync::mpsc::channel();
-        let t_a = std::thread::spawn(move || {
-            let mut info = LoopInfo64::default();
-            info.lo_flags = LO_FLAGS_PARTSCAN;
-            let res = LoopBlockDevice::set_backing(&lo_t, ino_t, false, Some(&info), Some(512));
-            let _ = tx_a.send(res);
-        });
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !inode_a.entered.load(Ordering::Acquire) {
-            assert!(std::time::Instant::now() < deadline, "scan A did not enter");
-            std::thread::yield_now();
+        {
+            let _release_a = GoReleaseGuard(&inode_a.release);
+            lo_guard.set_skip_clear_on_panic(true);
+            let lo_t = Arc::clone(&lo);
+            let ino_t: Arc<dyn crate::traits::Inode> = inode_a.clone();
+            let (tx_a, rx_a) = std::sync::mpsc::channel();
+            let t_a = std::thread::spawn(move || {
+                let mut info = LoopInfo64::default();
+                info.lo_flags = LO_FLAGS_PARTSCAN;
+                let res = LoopBlockDevice::set_backing(&lo_t, ino_t, false, Some(&info), Some(512));
+                let _ = tx_a.send(res);
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !inode_a.entered.load(Ordering::Acquire) {
+                assert!(std::time::Instant::now() < deadline, "scan A did not enter");
+                std::thread::yield_now();
+            }
+            assert!(
+                !lo.is_bound(),
+                "failed initial bind must never expose bound state during scan"
+            );
+            assert_eq!(lo.write_sync(0, &[0x11u8; 512]), Err(BlockError::Offline));
+            assert!(lo.try_acquire_dm_backing_lease().is_err());
+            drop(_release_a);
+            assert_eq!(
+                rx_a.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("bind A timeout"),
+                Err(FsError::Io)
+            );
+            t_a.join().expect("join A");
+            lo_guard.set_skip_clear_on_panic(false);
         }
-        assert!(
-            !lo.is_bound(),
-            "failed initial bind must never expose bound state during scan"
-        );
-        assert_eq!(lo.write_sync(0, &[0x11u8; 512]), Err(BlockError::Offline));
-        assert!(lo.try_acquire_dm_backing_lease().is_err());
-        inode_a.release.store(true, Ordering::Release);
-        assert_eq!(
-            rx_a.recv_timeout(std::time::Duration::from_secs(5))
-                .expect("bind A timeout"),
-            Err(FsError::Io)
-        );
-        t_a.join().expect("join A");
         assert!(!lo.is_bound());
 
         // Part B: failed `set_status64` offset change (0 -> 4096) with PARTSCAN
@@ -4861,33 +5254,38 @@ mod tests {
         LoopBlockDevice::set_backing(&lo, ino_b_dyn, false, None, Some(512))
             .expect("bind loop1 at offset 0");
 
-        let lo_t2 = Arc::clone(&lo);
-        let (tx_b, rx_b) = std::sync::mpsc::channel();
-        let t_b = std::thread::spawn(move || {
-            let mut info = LoopInfo64::default();
-            info.lo_offset = 4096;
-            info.lo_flags = LO_FLAGS_PARTSCAN;
-            let res = LoopBlockDevice::set_status64(&lo_t2, &info);
-            let _ = tx_b.send(res);
-        });
-        let deadline_b = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while !inode_b.entered.load(Ordering::Acquire) {
-            assert!(
-                std::time::Instant::now() < deadline_b,
-                "scan B did not enter"
+        {
+            let _release_b = GoReleaseGuard(&inode_b.release);
+            lo_guard.set_skip_clear_on_panic(true);
+            let lo_t2 = Arc::clone(&lo);
+            let (tx_b, rx_b) = std::sync::mpsc::channel();
+            let t_b = std::thread::spawn(move || {
+                let mut info = LoopInfo64::default();
+                info.lo_offset = 4096;
+                info.lo_flags = LO_FLAGS_PARTSCAN;
+                let res = LoopBlockDevice::set_status64(&lo_t2, &info);
+                let _ = tx_b.send(res);
+            });
+            let deadline_b = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !inode_b.entered.load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < deadline_b,
+                    "scan B did not enter"
+                );
+                std::thread::yield_now();
+            }
+            // Concurrent write while tentative offset=4096 is being scanned MUST
+            // target the committed offset 0, NEVER tentative offset 4096!
+            assert_eq!(lo.write_sync(0, &[0xABu8; 512]), Ok(512));
+            drop(_release_b);
+            assert_eq!(
+                rx_b.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("set_status64 timeout"),
+                Err(FsError::Io)
             );
-            std::thread::yield_now();
+            t_b.join().expect("join B");
+            lo_guard.set_skip_clear_on_panic(false);
         }
-        // Concurrent write while tentative offset=4096 is being scanned MUST
-        // target the committed offset 0, NEVER tentative offset 4096!
-        assert_eq!(lo.write_sync(0, &[0xABu8; 512]), Ok(512));
-        inode_b.release.store(true, Ordering::Release);
-        assert_eq!(
-            rx_b.recv_timeout(std::time::Duration::from_secs(5))
-                .expect("set_status64 timeout"),
-            Err(FsError::Io)
-        );
-        t_b.join().expect("join B");
 
         let data = inode_b.data.lock();
         assert!(
@@ -4904,7 +5302,6 @@ mod tests {
     #[test]
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
     fn loop_autoclear_retry_fallback_drains_when_workqueue_unavailable() {
-        extern crate std;
         let _lock = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -4931,60 +5328,55 @@ mod tests {
         info.lo_flags = LO_FLAGS_AUTOCLEAR;
         LoopBlockDevice::set_backing(&lo, img, false, Some(&info), Some(512)).expect("bind loop0");
 
-        // Hold a direct DM lease while closing loop0 so autoclear defers, then
-        // simulate sustained retry-pass exhaustion (`MAX_LOOP_DEVICES + 4`
-        // contention bumps) while `system_wq` is uninitialized (`schedule_work`
-        // returns Err) -> fallback yield-and-drain MUST detach loop0 once the
-        // DM lease drops!
-        let dm = block::dm::DmDevice::try_new(
-            "dm-wq-fallback",
-            512,
-            false,
-            alloc::vec![block::dm::DmTableEntry {
-                logical_start: 0,
-                sector_count: 16,
-                kind: block::dm::DmTargetKind::Linear {
-                    target: lo.clone(),
-                    start_sector: 0,
-                },
-            }],
-        )
-        .expect("create dm");
+        // Defer autoclear by closing while `BLOCK_RESCAN_LOCK` is held, then
+        // deterministically verify handoff when `system_wq` is uninitialized
+        // (`schedule_work` returns Err):
+        // - `schedule_deferred_autoclear_handoff()` MUST arm
+        //   `AUTOCLEAR_SOFT_PROGRESS_PENDING` instead of dropping work.
+        // - Contended `drain_deferred_autoclears_soft_progress()` MUST NOT
+        //   block and MUST re-arm `AUTOCLEAR_SOFT_PROGRESS_PENDING`.
+        // - Uncontended `drain_deferred_autoclears_soft_progress()` (with ZERO
+        //   manual `retry_pending_autoclears()` calls!) MUST detach `loop0` and
+        //   clear `AUTOCLEAR_SOFT_PROGRESS_PENDING`.
+        AUTOCLEAR_WORK_QUEUED.store(false, Ordering::SeqCst);
+        AUTOCLEAR_SOFT_PROGRESS_PENDING.store(false, Ordering::SeqCst);
+
         let open_guard = LoopBlockDevice::acquire_open_guard(&lo).expect("open loop0");
-        drop(open_guard);
-        assert!(lo.is_bound());
-        assert!(lo.autoclear_pending.load(Ordering::Acquire));
-
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_t = Arc::clone(&stop);
-        let (tx, rx) = std::sync::mpsc::channel();
-        let t = std::thread::spawn(move || {
-            for _ in 0..(MAX_LOOP_DEVICES + 4) {
-                HAS_RESCAN_CONTENTION_RETRY.store(true, Ordering::SeqCst);
-                // lint-fetch-add: allow
-                DM_RETIRE_EPOCH.fetch_add(1, Ordering::SeqCst);
-                std::thread::yield_now();
-            }
-            drop(dm);
-            stop_t.store(true, Ordering::Release);
-            let _ = tx.send(());
-        });
-
-        // Drive retry loop across repeated pass exhaustion; `schedule_work` is
-        // unavailable in hosted tests, so fallback MUST yield and drain.
-        while !stop.load(Ordering::Acquire) {
-            retry_pending_autoclears();
-            std::thread::yield_now();
+        {
+            let _raw_rescan = BLOCK_RESCAN_LOCK.lock();
+            drop(open_guard);
+            assert!(
+                lo.is_bound(),
+                "autoclear must defer under rescan contention"
+            );
+            assert!(lo.autoclear_pending.load(Ordering::Acquire));
+            assert!(HAS_RESCAN_CONTENTION_RETRY.load(Ordering::Acquire));
+            schedule_deferred_autoclear_handoff();
+            assert!(
+                !AUTOCLEAR_WORK_QUEUED.load(Ordering::Acquire),
+                "uninitialized system_wq must not leave AUTOCLEAR_WORK_QUEUED stuck true"
+            );
+            assert!(
+                AUTOCLEAR_SOFT_PROGRESS_PENDING.load(Ordering::Acquire),
+                "workqueue failure must arm independent soft-progress fallback"
+            );
+            drain_deferred_autoclears_soft_progress();
+            assert!(
+                lo.is_bound(),
+                "contended soft-progress pass must not block or detach prematurely"
+            );
+            assert!(
+                AUTOCLEAR_SOFT_PROGRESS_PENDING.load(Ordering::Acquire),
+                "contended soft-progress pass must re-arm fallback"
+            );
         }
-        rx.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("worker timeout");
-        t.join().expect("join worker");
-        retry_pending_autoclears();
 
+        drain_deferred_autoclears_soft_progress();
         assert!(
             !lo.is_bound(),
-            "workqueue-unavailable fallback must drain and detach deferred autoclear loop"
+            "independent soft-progress fallback must detach deferred autoclear loop"
         );
+        assert!(!AUTOCLEAR_SOFT_PROGRESS_PENDING.load(Ordering::Acquire));
     }
 
     #[test]
@@ -5034,5 +5426,336 @@ mod tests {
         assert_eq!(lo.submit_bio(bio), Err(BlockError::Io));
         assert_eq!(*completed.lock(), Some(Err(BlockError::Io)));
         let _ = LoopBlockDevice::clear_backing(&lo);
+    }
+
+    struct GatedFirstOpInode {
+        size: u64,
+        data: Mutex<Vec<u8>>,
+        stall_on_read: bool,
+        stall_on_write: bool,
+        stalled_once: AtomicBool,
+        entered: AtomicBool,
+        release: AtomicBool,
+    }
+
+    impl crate::traits::Inode for GatedFirstOpInode {
+        fn ino(&self) -> u64 {
+            9003
+        }
+        fn fs_id(&self) -> u64 {
+            9003
+        }
+        fn stat(&self) -> Result<crate::types::Stat, FsError> {
+            let mut st = crate::types::Stat::default();
+            st.ino = 9003;
+            st.mode = FileMode::regular(0o600);
+            st.size = self.size;
+            st.nlink = 1;
+            Ok(st)
+        }
+        fn open(
+            self: Arc<Self>,
+            flags: crate::types::OpenFlags,
+            prepared: crate::traits::PreparedFileHandle,
+        ) -> Result<kernel_core::FileDescriptor, FsError> {
+            let inode: Arc<dyn crate::traits::Inode> = self;
+            Ok(prepared.finalize(inode, flags, true))
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+            let out = {
+                let data = self.data.lock();
+                let start = offset as usize;
+                if start >= data.len() {
+                    return Ok(0);
+                }
+                let n = buf.len().min(data.len() - start);
+                buf[..n].copy_from_slice(&data[start..start + n]);
+                n
+            };
+            if self.stall_on_read && !self.stalled_once.swap(true, Ordering::AcqRel) {
+                self.entered.store(true, Ordering::Release);
+                while !self.release.load(Ordering::Acquire) {
+                    core::hint::spin_loop();
+                }
+            }
+            Ok(out)
+        }
+        fn write_at(&self, offset: u64, src: &[u8]) -> Result<usize, FsError> {
+            {
+                let mut data = self.data.lock();
+                let start = offset as usize;
+                if start.checked_add(src.len()).is_none_or(|e| e > data.len()) {
+                    return Err(FsError::NoSpace);
+                }
+                data[start..start + src.len()].copy_from_slice(src);
+            }
+            if self.stall_on_write && !self.stalled_once.swap(true, Ordering::AcqRel) {
+                self.entered.store(true, Ordering::Release);
+                while !self.release.load(Ordering::Acquire) {
+                    core::hint::spin_loop();
+                }
+            }
+            Ok(src.len())
+        }
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn loop_partscan_initial_bind_growth_and_sector_size_change_succeed_and_serve_io() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = crate::manager::Vfs::new();
+        let _devfs = vfs.install_test_devfs();
+
+        let ram = RamFs::try_new().expect("ramfs");
+        let root = ram.root_inode();
+        let img = {
+            let guard = topology::write();
+            let ctx = guard.setup(0, 0);
+            let f = ram
+                .create(
+                    &root,
+                    "loop-partscan-pos.img",
+                    FileMode::regular(0o600),
+                    &ctx,
+                )
+                .expect("create img");
+            // 200 sectors of 512B; MBR partition 1 = [64..164)
+            assert_eq!(f.truncate(200 * 512), Ok(()));
+            let mut mbr = [0u8; 512];
+            mbr[446 + 4] = 0x83;
+            mbr[446 + 8..446 + 12].copy_from_slice(&64u32.to_le_bytes());
+            mbr[446 + 12..446 + 16].copy_from_slice(&100u32.to_le_bytes());
+            mbr[510] = 0x55;
+            mbr[511] = 0xAA;
+            assert_eq!(f.write_at(0, &mbr), Ok(mbr.len()));
+            f
+        };
+
+        let _p1_cleanup = BlockRegCleanup("loop7p1");
+        let _p2_cleanup = BlockRegCleanup("loop7p2");
+        let _lo_cleanup = BlockRegCleanup("loop7");
+        let lo_guard = LoopSlotGuard::install(7);
+        let lo = Arc::clone(&lo_guard.dev);
+        let lo_blk: Arc<dyn BlockDevice> = lo.clone();
+        block::register_device(lo_blk.clone()).expect("register loop7");
+        vfs.register_block_device("loop7", lo_blk.clone())
+            .expect("devfs loop7");
+
+        // 1) Initial bind WITH `LO_FLAGS_PARTSCAN` on an unbound (0-capacity)
+        //    loop MUST validate staged partitions against prospective geometry
+        //    and publish `loop7p1` cleanly!
+        let mut info = LoopInfo64::default();
+        info.lo_flags = LO_FLAGS_PARTSCAN;
+        LoopBlockDevice::set_backing_with_handle_in(
+            &vfs,
+            &lo,
+            img.clone(),
+            None,
+            true,
+            false,
+            Some(&info),
+            Some(512),
+        )
+        .expect("initial PARTSCAN bind must succeed");
+        let p1 = block::get_device("loop7p1").expect("loop7p1 published");
+        assert_eq!(p1.sector_size(), 512);
+        assert_eq!(p1.capacity_sectors(), 100);
+        assert_eq!(p1.write_sync(0, &[0x3Au8; 512]), Ok(512));
+        let mut r512 = [0u8; 512];
+        assert_eq!(p1.read_sync(0, &mut r512), Ok(512));
+        assert!(r512.iter().all(|&b| b == 0x3A));
+
+        // 2) Grow backing file to 400 sectors and add partition 2 at [220..360)
+        //    (extending beyond old 200-sector capacity); `refresh_capacity_in`
+        //    with PARTSCAN MUST succeed and expose `loop7p2`!
+        assert_eq!(img.truncate(400 * 512), Ok(()));
+        let mut mbr2 = [0u8; 512];
+        mbr2[446 + 4] = 0x83;
+        mbr2[446 + 8..446 + 12].copy_from_slice(&64u32.to_le_bytes());
+        mbr2[446 + 12..446 + 16].copy_from_slice(&100u32.to_le_bytes());
+        mbr2[446 + 16 + 4] = 0x83;
+        mbr2[446 + 16 + 8..446 + 16 + 12].copy_from_slice(&220u32.to_le_bytes());
+        mbr2[446 + 16 + 12..446 + 16 + 16].copy_from_slice(&140u32.to_le_bytes());
+        mbr2[510] = 0x55;
+        mbr2[511] = 0xAA;
+        assert_eq!(img.write_at(0, &mbr2), Ok(mbr2.len()));
+        LoopBlockDevice::refresh_capacity_in(&vfs, &lo).expect("capacity growth PARTSCAN succeeds");
+        let p2 = block::get_device("loop7p2").expect("loop7p2 published after growth");
+        assert_eq!(p2.capacity_sectors(), 140);
+        assert_eq!(p2.write_sync(0, &[0x7Cu8; 512]), Ok(512));
+        assert_eq!(p2.read_sync(0, &mut r512), Ok(512));
+        assert!(r512.iter().all(|&b| b == 0x7C));
+
+        // 3) Change sector size 512 -> 4096 (50 sectors of 4096B; rewrite MBR
+        //    for 4096B sectors: p1 = [8..32)); `set_block_size_in` with PARTSCAN
+        //    MUST construct `loop7p1` with `sector_size() == 4096` and serve I/O!
+        let mut mbr4k = [0u8; 512];
+        mbr4k[446 + 4] = 0x83;
+        mbr4k[446 + 8..446 + 12].copy_from_slice(&8u32.to_le_bytes());
+        mbr4k[446 + 12..446 + 16].copy_from_slice(&24u32.to_le_bytes());
+        mbr4k[510] = 0x55;
+        mbr4k[511] = 0xAA;
+        assert_eq!(img.write_at(0, &mbr4k), Ok(mbr4k.len()));
+        LoopBlockDevice::set_block_size_in(&vfs, &lo, 4096)
+            .expect("sector-size change PARTSCAN succeeds");
+        assert_eq!(lo.sector_size(), 4096);
+        let p1_4k = block::get_device("loop7p1").expect("loop7p1 4k published");
+        assert_eq!(p1_4k.sector_size(), 4096);
+        assert_eq!(p1_4k.capacity_sectors(), 24);
+        assert!(p1_4k.as_partition_device().unwrap().fits_parent_geometry());
+        assert_eq!(p1_4k.write_sync(0, &[0x9Du8; 4096]), Ok(4096));
+        let mut r4k = [0u8; 4096];
+        assert_eq!(p1_4k.read_sync(0, &mut r4k), Ok(4096));
+        assert!(r4k.iter().all(|&b| b == 0x9D));
+
+        LoopBlockDevice::clear_backing(&lo).expect("clear loop7");
+        let _ = vfs.unregister_block_device("loop7");
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn loop_partial_sector_write_bytes_at_pins_offset_across_concurrent_reconfig() {
+        extern crate std;
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let mut init_data = alloc::vec![0u8; 16 * 512];
+        init_data[0..512].fill(0x11);
+        init_data[4096..4608].fill(0x22);
+        let inode = Arc::new(GatedFirstOpInode {
+            size: 16 * 512,
+            data: Mutex::new(init_data),
+            stall_on_read: true,
+            stall_on_write: false,
+            stalled_once: AtomicBool::new(false),
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        });
+        let lo_guard = LoopSlotGuard::install(6);
+        let lo = Arc::clone(&lo_guard.dev);
+        let ino_dyn: Arc<dyn crate::traits::Inode> = inode.clone();
+        LoopBlockDevice::set_backing(&lo, ino_dyn, false, None, Some(512))
+            .expect("bind loop6 at offset 0");
+
+        let _release_guard = GoReleaseGuard(&inode.release);
+        lo_guard.set_skip_clear_on_panic(true);
+
+        let lo_w = Arc::clone(&lo);
+        let (tx_w, rx_w) = std::sync::mpsc::channel();
+        let t_w = std::thread::spawn(move || {
+            let res = lo_w.write_bytes_at(10, &[0xFF]).expect("loop byte write");
+            let _ = tx_w.send(res);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !inode.entered.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "RMW read did not enter"
+            );
+            std::thread::yield_now();
+        }
+
+        // Concurrently commit a successful `set_status64` moving `lo_offset` 0 -> 4096!
+        let mut new_info = LoopInfo64::default();
+        new_info.lo_offset = 4096;
+        LoopBlockDevice::set_status64(&lo, &new_info).expect("offset change succeeds");
+        assert_eq!(lo.get_status64().expect("status").lo_offset, 4096);
+
+        // Release the stalled RMW write: it MUST write back to its pinned
+        // offset 0 and NEVER overwrite offset 4096!
+        drop(_release_guard);
+        assert_eq!(
+            rx_w.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("RMW write timeout"),
+            Ok(1)
+        );
+        t_w.join().expect("join RMW writer");
+        lo_guard.set_skip_clear_on_panic(false);
+
+        let data = inode.data.lock();
+        assert_eq!(data[10], 0xFF, "patched byte must land at pinned offset 0");
+        assert_eq!(data[0], 0x11, "adjacent bytes at offset 0 preserved");
+        assert!(
+            data[4096..4608].iter().all(|&b| b == 0x22),
+            "new offset 4096 must NEVER be corrupted by in-flight RMW from old offset 0"
+        );
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn loop_multi_vector_bio_pins_binding_across_concurrent_offset_change() {
+        extern crate std;
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let inode = Arc::new(GatedFirstOpInode {
+            size: 16 * 512,
+            data: Mutex::new(alloc::vec![0u8; 16 * 512]),
+            stall_on_read: false,
+            stall_on_write: true,
+            stalled_once: AtomicBool::new(false),
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        });
+        let lo_guard = LoopSlotGuard::install(5);
+        let lo = Arc::clone(&lo_guard.dev);
+        let ino_dyn: Arc<dyn crate::traits::Inode> = inode.clone();
+        LoopBlockDevice::set_backing(&lo, ino_dyn, false, None, Some(512))
+            .expect("bind loop5 at offset 0");
+
+        let _release_guard = GoReleaseGuard(&inode.release);
+        lo_guard.set_skip_clear_on_panic(true);
+
+        let lo_b = Arc::clone(&lo);
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        let t_b = std::thread::spawn(move || {
+            let mut bio = Bio::new(BioOp::Write, 0).expect("bio");
+            bio.push_vec(block::BioVec::from_slice(&[0xAAu8; 512]).expect("v0"))
+                .expect("push v0");
+            bio.push_vec(block::BioVec::from_slice(&[0xBBu8; 512]).expect("v1"))
+                .expect("push v1");
+            let _ = tx_b.send(lo_b.submit_bio(bio));
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !inode.entered.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "BIO vec0 did not enter"
+            );
+            std::thread::yield_now();
+        }
+
+        // Concurrently shift `lo_offset` 0 -> 4096 between vector 0 and vector 1!
+        let mut new_info = LoopInfo64::default();
+        new_info.lo_offset = 4096;
+        LoopBlockDevice::set_status64(&lo, &new_info).expect("offset change succeeds");
+
+        drop(_release_guard);
+        assert_eq!(
+            rx_b.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("BIO timeout"),
+            Ok(())
+        );
+        t_b.join().expect("join BIO");
+        lo_guard.set_skip_clear_on_panic(false);
+
+        let data = inode.data.lock();
+        assert!(data[0..512].iter().all(|&b| b == 0xAA), "vec0 at offset 0");
+        assert!(
+            data[512..1024].iter().all(|&b| b == 0xBB),
+            "vec1 must stay on pinned offset 0 mapping (offset 512), NOT split onto 4096"
+        );
+        assert!(
+            data[4096..5120].iter().all(|&b| b == 0),
+            "offset 4096 must remain untouched by pinned BIO"
+        );
     }
 }

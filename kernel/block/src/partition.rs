@@ -715,7 +715,19 @@ impl PartitionBlockDevice {
         parent: Arc<dyn BlockDevice>,
         desc: PartitionDescriptor,
     ) -> Result<Self, BlockError> {
-        Self::try_new_with_retired(parent, desc, true)
+        let geom = parent.geometry()?;
+        Self::try_new_with_geometry(parent, geom, desc, true)
+    }
+
+    /// Construct a staged partition wrapper validated against an explicit
+    /// prospective [`BlockGeometry`] (used by transactional loop configuration
+    /// before committing the new binding/geometry on the live parent device).
+    pub fn try_new_staged_for_geometry(
+        parent: Arc<dyn BlockDevice>,
+        geom: BlockGeometry,
+        desc: PartitionDescriptor,
+    ) -> Result<Self, BlockError> {
+        Self::try_new_with_geometry(parent, geom, desc, true)
     }
 
     fn try_new_with_retired(
@@ -724,6 +736,15 @@ impl PartitionBlockDevice {
         initial_retired: bool,
     ) -> Result<Self, BlockError> {
         let geom = parent.geometry()?;
+        Self::try_new_with_geometry(parent, geom, desc, initial_retired)
+    }
+
+    fn try_new_with_geometry(
+        parent: Arc<dyn BlockDevice>,
+        geom: BlockGeometry,
+        desc: PartitionDescriptor,
+        initial_retired: bool,
+    ) -> Result<Self, BlockError> {
         let end = desc
             .start_lba
             .checked_add(desc.sector_count)
@@ -1042,13 +1063,26 @@ pub fn build_staged_partition_devices(
     parent: &Arc<dyn BlockDevice>,
     descs: Vec<PartitionDescriptor>,
 ) -> Result<Vec<(String, Arc<dyn BlockDevice>)>, BlockError> {
+    let geom = parent.geometry()?;
+    build_staged_partition_devices_for_geometry(parent, geom, descs)
+}
+
+/// Variant of [`build_staged_partition_devices`] validating extents and
+/// capturing logical sector size from an explicit prospective [`BlockGeometry`]
+/// while binding the resulting partition handles to the live `parent` device.
+pub fn build_staged_partition_devices_for_geometry(
+    parent: &Arc<dyn BlockDevice>,
+    geom: BlockGeometry,
+    descs: Vec<PartitionDescriptor>,
+) -> Result<Vec<(String, Arc<dyn BlockDevice>)>, BlockError> {
     let mut built: Vec<(String, Arc<dyn BlockDevice>)> = Vec::new();
     built
         .try_reserve_exact(descs.len())
         .map_err(|_| BlockError::NoMem)?;
 
     for desc in descs {
-        let part_dev = PartitionBlockDevice::try_new_staged(Arc::clone(parent), desc)?;
+        let part_dev =
+            PartitionBlockDevice::try_new_staged_for_geometry(Arc::clone(parent), geom, desc)?;
         let mut name = String::new();
         name.try_reserve_exact(part_dev.name().len())
             .map_err(|_| BlockError::NoMem)?;
