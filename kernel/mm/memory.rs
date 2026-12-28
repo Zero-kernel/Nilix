@@ -2329,26 +2329,28 @@ pub fn cow_refcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::atom
     None
 }
 
-/// Publish a single hosted-test COW refcount zone covering
-/// `[zone_base, zone_base + pages * PAGE_SIZE)` if no boot zone exists yet.
+/// Hosted test helper: publish a heap-backed COW refcount zone covering
+/// `[zone_base, zone_base + pages * PAGE_SIZE)` once so `PAGE_REF_COUNT`
+/// works in `host_harness` unit tests alongside `init_buddy_allocator`.
 #[cfg(feature = "host_harness")]
 pub fn init_hosted_cow_refcount_zone_once(zone_base: u64, pages: usize) {
-    static INIT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
-    let _guard = INIT_LOCK.lock();
-    if COW_ZONE_COUNT.load(Ordering::Acquire) > 0 {
-        return;
-    }
-    let mut backing = alloc::vec::Vec::with_capacity(pages);
-    for _ in 0..pages {
-        backing.push(core::sync::atomic::AtomicU32::new(0));
-    }
-    let leaked: &'static [core::sync::atomic::AtomicU32] = backing.leak();
-    COW_ZONES[0].base.store(zone_base, Ordering::Relaxed);
-    COW_ZONES[0].pages.store(pages, Ordering::Relaxed);
-    COW_ZONES[0]
-        .virt
-        .store(leaked.as_ptr() as usize, Ordering::Relaxed);
-    COW_ZONE_COUNT.store(1, Ordering::Release);
+    static INIT: spin::Once<()> = spin::Once::new();
+    INIT.call_once(|| {
+        if COW_ZONE_COUNT.load(Ordering::Acquire) != 0 || pages == 0 {
+            return;
+        }
+        let mut vec = alloc::vec::Vec::with_capacity(pages);
+        for _ in 0..pages {
+            vec.push(core::sync::atomic::AtomicU32::new(0));
+        }
+        let boxed = alloc::boxed::Box::leak(vec.into_boxed_slice());
+        COW_ZONES[0].base.store(zone_base, Ordering::Relaxed);
+        COW_ZONES[0].pages.store(pages, Ordering::Relaxed);
+        COW_ZONES[0]
+            .virt
+            .store(boxed.as_ptr() as usize, Ordering::Relaxed);
+        COW_ZONE_COUNT.store(1, Ordering::Release);
+    });
 }
 
 /// Bounded accumulator for the buddy allocator's physical reservation
