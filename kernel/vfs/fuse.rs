@@ -601,15 +601,43 @@ impl FuseFs {
         forget: FuseForgetReservation<'_>,
         preallocated_forget_node: Option<FuseFinalForgetNode>,
     ) -> Result<Arc<FuseInode>, FsError> {
+        self.get_or_create_inode_with_reservation_deferred(
+            nodeid,
+            ftype,
+            forget,
+            preallocated_forget_node,
+            None,
+        )
+    }
+
+    fn get_or_create_inode_with_reservation_deferred(
+        &self,
+        nodeid: u64,
+        ftype: FileType,
+        forget: FuseForgetReservation<'_>,
+        preallocated_forget_node: Option<FuseFinalForgetNode>,
+        defer_context: Option<&MutationContext<'_>>,
+    ) -> Result<Arc<FuseInode>, FsError> {
         if nodeid == FUSE_ROOT_ID {
             return Err(FsError::Io);
         }
-        // The daemon has granted one lookup. If we cannot retain it,
-        // return it via the pre-reserved forget slot after leaving the cache lock.
+        // The daemon has granted one lookup. If we cannot retain it, either
+        // defer compensating `FUSE_FORGET` onto `defer_context` so VFS publishes
+        // the committed creation strictly BEFORE the daemon can reuse `nodeid`,
+        // or return it immediately when no VFS publication context is present.
         match self.cache_lookup(nodeid, ftype, preallocated_forget_node) {
             Ok(inode) => Ok(inode),
             Err(err) => {
-                forget.commit_forget(nodeid, 1);
+                if let Some(ctx) = defer_context {
+                    ctx.defer_post_publish_cleanup(
+                        crate::topology::PostPublishCleanup::FuseReservedForget {
+                            reservation: forget.into_owned(Arc::clone(&self.channel)),
+                            nodeid,
+                        },
+                    );
+                } else {
+                    forget.commit_forget(nodeid, 1);
+                }
                 Err(err)
             }
         }
@@ -817,7 +845,12 @@ impl FileSystem for FuseFs {
                             let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                             if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
                                 context.mark_create_committed(raw_nodeid);
-                                forget.commit_forget(raw_nodeid, 1);
+                                context.defer_post_publish_cleanup(
+                                    crate::topology::PostPublishCleanup::FuseReservedForget {
+                                        reservation: forget.into_owned(Arc::clone(&self.channel)),
+                                        nodeid: raw_nodeid,
+                                    },
+                                );
                             }
                         }
                         return Err(err);
@@ -826,10 +859,12 @@ impl FileSystem for FuseFs {
                 if nodeid != FUSE_ROOT_ID {
                     context.mark_create_committed(nodeid);
                 }
-                Ok(self.get_or_create_inode_with_reservation(
+                Ok(self.get_or_create_inode_with_reservation_deferred(
                     nodeid,
                     stat.mode.file_type,
                     forget,
+                    None,
+                    Some(context),
                 )?)
             }
             FileType::Regular => {
@@ -884,7 +919,12 @@ impl FileSystem for FuseFs {
                                         );
                                     }
                                     if raw_nodeid != FUSE_ROOT_ID {
-                                        cancel_forget.commit_forget(raw_nodeid, 1);
+                                        context.defer_post_publish_cleanup(
+                                            crate::topology::PostPublishCleanup::FuseOwnedForget {
+                                                node: cancel_forget,
+                                                nodeid: raw_nodeid,
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -914,7 +954,12 @@ impl FileSystem for FuseFs {
                                         pid,
                                     );
                                     if raw_nodeid != FUSE_ROOT_ID {
-                                        cancel_forget.commit_forget(raw_nodeid, 1);
+                                        context.defer_post_publish_cleanup(
+                                            crate::topology::PostPublishCleanup::FuseOwnedForget {
+                                                node: cancel_forget,
+                                                nodeid: raw_nodeid,
+                                            },
+                                        );
                                     }
                                 }
                                 return Err(err);
@@ -937,11 +982,12 @@ impl FileSystem for FuseFs {
                             context.gid,
                             pid,
                         );
-                        Ok(self.get_or_create_inode_with_reservation_and_node(
+                        Ok(self.get_or_create_inode_with_reservation_deferred(
                             nodeid,
                             stat.mode.file_type,
                             forget,
                             Some(cancel_forget),
+                            Some(context),
                         )?)
                     }
                     Err((FsError::NotSupported, returned_cb)) => {
@@ -1010,7 +1056,12 @@ impl FileSystem for FuseFs {
                             let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                             if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
                                 context.mark_create_committed(raw_nodeid);
-                                forget.commit_forget(raw_nodeid, 1);
+                                context.defer_post_publish_cleanup(
+                                    crate::topology::PostPublishCleanup::FuseReservedForget {
+                                        reservation: forget.into_owned(Arc::clone(&self.channel)),
+                                        nodeid: raw_nodeid,
+                                    },
+                                );
                             }
                         }
                         return Err(err);
@@ -1019,10 +1070,12 @@ impl FileSystem for FuseFs {
                 if nodeid != FUSE_ROOT_ID {
                     context.mark_create_committed(nodeid);
                 }
-                Ok(self.get_or_create_inode_with_reservation(
+                Ok(self.get_or_create_inode_with_reservation_deferred(
                     nodeid,
                     stat.mode.file_type,
                     forget,
+                    None,
+                    Some(context),
                 )?)
             }
         }
@@ -1290,7 +1343,12 @@ impl FileSystem for FuseFs {
                     let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                     if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
                         context.mark_create_committed(raw_nodeid);
-                        forget.commit_forget(raw_nodeid, 1);
+                        context.defer_post_publish_cleanup(
+                            crate::topology::PostPublishCleanup::FuseReservedForget {
+                                reservation: forget.into_owned(Arc::clone(&self.channel)),
+                                nodeid: raw_nodeid,
+                            },
+                        );
                     }
                 }
                 return Err(err);
@@ -1299,7 +1357,13 @@ impl FileSystem for FuseFs {
         if nodeid != FUSE_ROOT_ID {
             context.mark_create_committed(nodeid);
         }
-        Ok(self.get_or_create_inode_with_reservation(nodeid, stat.mode.file_type, forget)?)
+        Ok(self.get_or_create_inode_with_reservation_deferred(
+            nodeid,
+            stat.mode.file_type,
+            forget,
+            None,
+            Some(context),
+        )?)
     }
 
     fn link(
@@ -1337,7 +1401,12 @@ impl FileSystem for FuseFs {
                 if reply.len() >= 8 {
                     let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                     if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
-                        forget.commit_forget(raw_nodeid, 1);
+                        context.defer_post_publish_cleanup(
+                            crate::topology::PostPublishCleanup::FuseReservedForget {
+                                reservation: forget.into_owned(Arc::clone(&self.channel)),
+                                nodeid: raw_nodeid,
+                            },
+                        );
                     }
                 }
                 return Err(err);
@@ -1346,7 +1415,13 @@ impl FileSystem for FuseFs {
         if nodeid != FUSE_ROOT_ID {
             context.mark_create_committed(nodeid);
         }
-        let _ = self.get_or_create_inode_with_reservation(nodeid, stat.mode.file_type, forget)?;
+        let _ = self.get_or_create_inode_with_reservation_deferred(
+            nodeid,
+            stat.mode.file_type,
+            forget,
+            None,
+            Some(context),
+        )?;
         Ok(())
     }
 

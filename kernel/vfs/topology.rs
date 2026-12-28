@@ -298,6 +298,64 @@ trait DeferredDrain: Send + Sync {
 /// (FUSE) namespace mutations.
 pub(crate) type LateCompletionCallback = kernel_core::fuse_channel::FuseLateReplyCallback;
 
+/// Owned, zero-allocation post-publication cleanup action (e.g. compensating
+/// `FUSE_FORGET` after a synchronous post-RPC materialization failure) that
+/// MUST execute strictly AFTER `commit_unlocked_plan` publishes any committed
+/// creation event.
+pub(crate) enum PostPublishCleanup {
+    FuseReservedForget {
+        reservation: kernel_core::fuse_channel::OwnedFuseForgetReservation,
+        nodeid: u64,
+    },
+    FuseOwnedForget {
+        node: kernel_core::fuse_channel::FuseFinalForgetNode,
+        nodeid: u64,
+    },
+}
+
+impl PostPublishCleanup {
+    pub(crate) fn run(self) {
+        match self {
+            Self::FuseReservedForget {
+                reservation,
+                nodeid,
+            } => reservation.commit_forget(nodeid, 1),
+            Self::FuseOwnedForget { node, nodeid } => node.commit_forget(nodeid, 1),
+        }
+    }
+}
+
+struct DeferredPostPublishCleanup(Mutex<Option<PostPublishCleanup>>);
+
+impl DeferredPostPublishCleanup {
+    #[inline]
+    fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    #[inline]
+    fn replace(&self, cleanup: PostPublishCleanup) {
+        let prev = self.0.lock().replace(cleanup);
+        if let Some(old) = prev {
+            old.run();
+        }
+    }
+
+    #[inline]
+    fn run_pending(&self) {
+        let pending = self.0.lock().take();
+        if let Some(cleanup) = pending {
+            cleanup.run();
+        }
+    }
+}
+
+impl Drop for DeferredPostPublishCleanup {
+    fn drop(&mut self) {
+        self.run_pending();
+    }
+}
+
 /// Only a VFS write transaction can construct this token. Filesystem metadata
 /// mutators use its prepared host IDs; none reread ambient credentials.
 /// Carries backend partial/committed removal state for a single transaction.
@@ -329,6 +387,10 @@ pub struct MutationContext<'a> {
     /// namespace mutations so an interrupted in-flight RPC reconciles VFS
     /// state if the daemon eventually replies with success.
     late_completion: Mutex<Option<LateCompletionCallback>>,
+    /// Optional post-publication compensating cleanup (e.g. `FUSE_FORGET`
+    /// after a synchronous post-RPC local allocation/parse failure), drained
+    /// strictly AFTER `commit_unlocked_plan` finishes (or on field `Drop`).
+    post_publish_cleanup: DeferredPostPublishCleanup,
 }
 
 impl MutationContext<'_> {
@@ -390,6 +452,16 @@ impl MutationContext<'_> {
     pub(crate) fn take_late_completion(&self) -> Option<LateCompletionCallback> {
         self.late_completion.lock().take()
     }
+
+    #[inline]
+    pub(crate) fn defer_post_publish_cleanup(&self, cleanup: PostPublishCleanup) {
+        self.post_publish_cleanup.replace(cleanup);
+    }
+
+    #[inline]
+    pub(crate) fn run_post_publish_cleanup(&self) {
+        self.post_publish_cleanup.run_pending();
+    }
 }
 
 impl WriteGuard {
@@ -404,6 +476,7 @@ impl WriteGuard {
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
+            post_publish_cleanup: DeferredPostPublishCleanup::new(),
         }
     }
 
@@ -427,6 +500,7 @@ impl WriteGuard {
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
+            post_publish_cleanup: DeferredPostPublishCleanup::new(),
         })
     }
 
@@ -456,6 +530,7 @@ impl WriteGuard {
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
+            post_publish_cleanup: DeferredPostPublishCleanup::new(),
         })
     }
 
@@ -471,6 +546,7 @@ impl WriteGuard {
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
+            post_publish_cleanup: DeferredPostPublishCleanup::new(),
         }
     }
 

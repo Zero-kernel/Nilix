@@ -1528,6 +1528,57 @@ impl FuseForgetReservation<'_> {
     pub fn commit_lookup_forget(self, nodeid: u64, nlookup: u64) {
         self.commit_forget_inner(nodeid, nlookup, true);
     }
+
+    /// Convert this borrowed reservation into an owned reservation without
+    /// heap allocation so callers can defer compensating `FUSE_FORGET` across
+    /// VFS publication boundaries.
+    pub fn into_owned(mut self, channel: Arc<FuseChannel>) -> OwnedFuseForgetReservation {
+        debug_assert!(core::ptr::eq(
+            Arc::as_ptr(&channel),
+            self.channel as *const FuseChannel
+        ));
+        let active = self.active;
+        self.active = false;
+        OwnedFuseForgetReservation { channel, active }
+    }
+}
+
+/// Owned, zero-allocation counterpart to [`FuseForgetReservation`] for
+/// deferring compensating `FUSE_FORGET` until after VFS publication completes.
+pub struct OwnedFuseForgetReservation {
+    channel: Arc<FuseChannel>,
+    active: bool,
+}
+
+impl OwnedFuseForgetReservation {
+    pub fn commit_forget(mut self, nodeid: u64, nlookup: u64) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let should_notify = {
+            let mut st = self.channel.inner.lock();
+            st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+            if nodeid == 0 || nodeid == FUSE_ROOT_ID || nlookup == 0 || st.aborted || !st.mounted {
+                false
+            } else {
+                st.push_forget_coalesced(nodeid, nlookup, false, true)
+                    && !st.has_pending_release_for_node(nodeid)
+            }
+        };
+        if should_notify {
+            wait_key::notify_wait_key(WaitKey::FuseDev(self.channel.conn_id));
+        }
+    }
+}
+
+impl Drop for OwnedFuseForgetReservation {
+    fn drop(&mut self) {
+        if self.active {
+            let mut st = self.channel.inner.lock();
+            st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+        }
+    }
 }
 
 impl Drop for FuseForgetReservation<'_> {
