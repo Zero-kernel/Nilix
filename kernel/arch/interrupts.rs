@@ -2141,16 +2141,21 @@ extern "C" fn debug_handler(
         return;
     }
 
-    // Complete any pending Ring-3 uprobe single-step (`DR6.BS` bit 14) before
-    // ptrace `#DB` handling. Gated on `DR6.BS != 0` so a fault-class HW exec
-    // breakpoint (`BS == 0`) never prematurely consumes an unfinished uprobe step,
-    // and only returns early when no HW watchpoint bit (`DR6.B0..B3`) also fired.
-    if (raw_dr6 & (1u64 << 14)) != 0 && kernel_core::probes::has_active_int3_uprobes() {
+    // Complete any pending Ring-3 uprobe XOL step (`DR6.BS` bit 14 or trap-class
+    // data watchpoint `DR6.B0..B3`) before ptrace `#DB` handling so `PTRACE_SINGLESTEP`
+    // and data watchpoints observe the architectural continuation RIP (`user_va + insn_len`)
+    // instead of the internal XOL slot address. Fault-class HW exec breakpoints at `xol_va`
+    // do not match `xol_va + insn_len` and leave the step intact.
+    if (raw_dr6 & ((1u64 << 14) | 0x0f)) != 0 && kernel_core::probes::has_active_int3_uprobes() {
         if let Some(pid) = kernel_core::process::current_pid() {
+            let mut rip = stack_frame.instruction_pointer.as_u64();
             let mut rflags = stack_frame.cpu_flags.bits();
-            match kernel_core::probes::handle_uprobe_singlestep(pid as u64, &mut rflags) {
+            match kernel_core::probes::handle_uprobe_singlestep(pid as u64, &mut rip, &mut rflags) {
                 kernel_core::probes::UprobeStepOutcome::NotHandled => {}
                 kernel_core::probes::UprobeStepOutcome::Handled => {
+                    if rip < 0x0000_8000_0000_0000 {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                    }
                     stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
                         (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
                     );
@@ -2160,6 +2165,9 @@ extern "C" fn debug_handler(
                     }
                 }
                 kernel_core::probes::UprobeStepOutcome::HandledForwardToPtrace => {
+                    if rip < 0x0000_8000_0000_0000 {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                    }
                     stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
                         (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
                     );
