@@ -878,29 +878,40 @@ fn dispatch_drm_ioctl_inner(
             .ok_or(SyscallError::ENOENT)?;
             let cloexec = (flags & DRM_CLOEXEC) != 0;
             let rdwr = (flags & DRM_RDWR) != 0;
-            let desc = crate::devfs::create_dmabuf_file_descriptor(prime, rdwr, cloexec)
-                .map_err(|_| SyscallError::ENOMEM)?;
+            let mut desc = Some(
+                crate::devfs::create_dmabuf_file_descriptor(prime, rdwr, cloexec)
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            );
             let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
-            let alloc_res = kernel_core::process::with_process_ref(pid, |p| {
+            let new_fd = kernel_core::process::with_process_ref(pid, |p| {
                 let mut proc = p.lock();
-                proc.allocate_fd_with_cloexec(desc, cloexec)
+                proc.reserve_fd_with_cloexec(cloexec)
+                    .ok_or(SyscallError::EMFILE)
             })
-            .ok_or(SyscallError::ESRCH)?;
-            let new_fd = match alloc_res {
-                Ok(fd) => fd,
-                Err(rejected_desc) => {
-                    drop(rejected_desc);
-                    return Err(SyscallError::EMFILE);
-                }
-            };
+            .ok_or(SyscallError::ESRCH)??;
             put_u32(&mut raw, 8, new_fd as u32);
             if copy_to_user_safe(arg as *mut u8, &raw).is_err() {
-                let removed = kernel_core::process::with_process_ref(pid, |p| {
+                let _ = kernel_core::process::with_process_ref(pid, |p| {
                     let mut proc = p.lock();
-                    proc.remove_fd(new_fd)
+                    let _ = proc.cancel_fd_reservation(new_fd);
                 });
-                drop(removed);
+                drop(desc);
                 return Err(SyscallError::EFAULT);
+            }
+            let installed = kernel_core::process::with_process_ref(pid, |p| {
+                let mut proc = p.lock();
+                let d = desc.take().expect("dmabuf descriptor present");
+                if let Err(returned) = proc.install_reserved_fd(new_fd, d) {
+                    desc = Some(returned);
+                    false
+                } else {
+                    true
+                }
+            })
+            .unwrap_or(false);
+            if !installed {
+                drop(desc);
+                return Err(SyscallError::ESRCH);
             }
             Ok(0)
         }

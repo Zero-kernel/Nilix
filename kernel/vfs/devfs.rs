@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 use block::BlockDevice;
 use core::any::Any;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use drivers::drm_virtio_gpu::DrmPrimeBuffer;
 use kernel_core::FileDescriptor;
 use mm::fallible_map::FallibleOrderedMap;
 use mm::{arc_charge_bytes, try_reserve_heap, vec_charge_bytes, HeapCharge, HeapClass};
@@ -1619,73 +1620,230 @@ fn alloc_drm_owner_id() -> Result<u64, FsError> {
         .map_err(|_| FsError::NoSpace)
 }
 
-/// Overlay bytes from any resident uptodate `PAGE_CACHE` pages covering
-/// `[offset, offset + dst.len())` so `pread`/`read` sees live `MAP_SHARED` writes.
-fn overlay_drm_read_from_page_cache(offset: u64, dst: &mut [u8]) {
-    if dst.is_empty() {
-        return;
-    }
-    let mut cursor = offset;
-    let mut pos = 0usize;
-    while pos < dst.len() {
-        let page_index = cursor / mm::PAGE_SIZE as u64;
-        let page_off = (cursor % mm::PAGE_SIZE as u64) as usize;
-        let chunk = (dst.len() - pos).min(mm::PAGE_SIZE - page_off);
-        if let Some(page) = mm::PAGE_CACHE.find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index) {
-            if page.is_uptodate() {
-                #[cfg(not(any(test, feature = "host_harness")))]
-                {
-                    let virt = (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET)
-                        as *const u8;
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            virt.add(page_off),
-                            dst[pos..].as_mut_ptr(),
-                            chunk,
-                        );
-                    }
-                }
-            }
-            page.put();
+/// Copy bytes out of a resident `PageCacheEntry` frame using relaxed atomic
+/// loads so concurrent Ring-3 `MAP_SHARED` writes cannot create a Rust data race.
+fn drm_copy_from_page_frame(page: &mm::PageCacheEntry, page_off: usize, dst: &mut [u8]) {
+    debug_assert!(page_off.saturating_add(dst.len()) <= mm::PAGE_SIZE);
+    #[cfg(not(any(test, feature = "host_harness")))]
+    {
+        use core::sync::atomic::{AtomicU64, AtomicU8};
+        let base = (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
+        let mut i = 0usize;
+        let len = dst.len();
+        while i < len && ((page_off + i) & 7) != 0 {
+            // SAFETY: `page` pins a valid 4 KiB frame in the direct physical map.
+            dst[i] =
+                unsafe { (&*(base.add(page_off + i) as *const AtomicU8)).load(Ordering::Relaxed) };
+            i += 1;
         }
-        pos += chunk;
-        cursor = cursor.saturating_add(chunk as u64);
+        while i + 8 <= len {
+            // SAFETY: `page_off + i` is 8-byte aligned and within the 4 KiB frame.
+            let word =
+                unsafe { (&*(base.add(page_off + i) as *const AtomicU64)).load(Ordering::Relaxed) };
+            dst[i..i + 8].copy_from_slice(&word.to_ne_bytes());
+            i += 8;
+        }
+        while i < len {
+            // SAFETY: `page_off + i < mm::PAGE_SIZE`.
+            dst[i] =
+                unsafe { (&*(base.add(page_off + i) as *const AtomicU8)).load(Ordering::Relaxed) };
+            i += 1;
+        }
+    }
+    #[cfg(any(test, feature = "host_harness"))]
+    {
+        read_hosted_frame(page.pfn(), page_off, dst);
     }
 }
 
-/// Mirror bytes written via `pwrite`/`write` into any resident `PAGE_CACHE` pages covering
-/// `[offset, offset + data.len())` so `MAP_SHARED` mappings and `flush_drm_dumb_pages` stay
-/// coherent with direct file writes.
-fn publish_drm_write_to_page_cache(offset: u64, data: &[u8]) {
-    if data.is_empty() {
-        return;
+/// Copy bytes into a resident `PageCacheEntry` frame using relaxed atomic
+/// stores so concurrent Ring-3 `MAP_SHARED` accesses cannot create a Rust data race.
+fn drm_copy_to_page_frame(
+    page: &mm::PageCacheEntry,
+    page_off: usize,
+    src: &[u8],
+) -> Result<(), FsError> {
+    debug_assert!(page_off.saturating_add(src.len()) <= mm::PAGE_SIZE);
+    #[cfg(not(any(test, feature = "host_harness")))]
+    {
+        use core::sync::atomic::{AtomicU64, AtomicU8};
+        let base = (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *mut u8;
+        let mut i = 0usize;
+        let len = src.len();
+        while i < len && ((page_off + i) & 7) != 0 {
+            // SAFETY: `page` pins a valid 4 KiB frame in the direct physical map.
+            unsafe {
+                (&*(base.add(page_off + i) as *const AtomicU8)).store(src[i], Ordering::Relaxed);
+            }
+            i += 1;
+        }
+        while i + 8 <= len {
+            let mut bytes = [0u8; 8];
+            bytes.copy_from_slice(&src[i..i + 8]);
+            // SAFETY: `page_off + i` is 8-byte aligned and within the 4 KiB frame.
+            unsafe {
+                (&*(base.add(page_off + i) as *const AtomicU64))
+                    .store(u64::from_ne_bytes(bytes), Ordering::Relaxed);
+            }
+            i += 8;
+        }
+        while i < len {
+            // SAFETY: `page_off + i < mm::PAGE_SIZE`.
+            unsafe {
+                (&*(base.add(page_off + i) as *const AtomicU8)).store(src[i], Ordering::Relaxed);
+            }
+            i += 1;
+        }
+        Ok(())
     }
-    let mut cursor = offset;
+    #[cfg(any(test, feature = "host_harness"))]
+    {
+        write_hosted_frame(page.pfn(), page_off, src)
+    }
+}
+
+#[cfg(any(test, feature = "host_harness"))]
+static HOSTED_DRM_FRAMES: Mutex<alloc::vec::Vec<(u64, alloc::boxed::Box<[u8; mm::PAGE_SIZE]>)>> =
+    Mutex::new(alloc::vec::Vec::new());
+
+#[cfg(any(test, feature = "host_harness"))]
+fn read_hosted_frame(pfn: u64, page_off: usize, dst: &mut [u8]) {
+    let frames = HOSTED_DRM_FRAMES.lock();
+    if let Ok(idx) = frames.binary_search_by_key(&pfn, |&(k, _)| k) {
+        dst.copy_from_slice(&frames[idx].1[page_off..page_off + dst.len()]);
+    } else {
+        dst.fill(0);
+    }
+}
+
+#[cfg(any(test, feature = "host_harness"))]
+fn write_hosted_frame(pfn: u64, page_off: usize, src: &[u8]) -> Result<(), FsError> {
+    let mut frames = HOSTED_DRM_FRAMES.lock();
+    match frames.binary_search_by_key(&pfn, |&(k, _)| k) {
+        Ok(idx) => {
+            frames[idx].1[page_off..page_off + src.len()].copy_from_slice(src);
+            Ok(())
+        }
+        Err(pos) => {
+            let mut frame =
+                alloc::boxed::Box::try_new([0u8; mm::PAGE_SIZE]).map_err(|_| FsError::NoMem)?;
+            frames.try_reserve(1).map_err(|_| FsError::NoMem)?;
+            frame[page_off..page_off + src.len()].copy_from_slice(src);
+            frames.insert(pos, (pfn, frame));
+            Ok(())
+        }
+    }
+}
+
+#[cfg(feature = "host_harness")]
+pub(crate) fn zero_drm_hosted_page_frame(
+    page: &mm::PageCacheEntry,
+) -> Result<(), kernel_core::SyscallError> {
+    const ZERO_PAGE: [u8; mm::PAGE_SIZE] = [0u8; mm::PAGE_SIZE];
+    drm_copy_to_page_frame(page, 0, &ZERO_PAGE).map_err(kernel_core::SyscallError::from)
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+fn clear_hosted_frames() {
+    HOSTED_DRM_FRAMES.lock().clear();
+}
+
+/// Read bytes from a pinned DRM PRIME buffer coherently with resident
+/// `PAGE_CACHE` pages, preserving canonical `page.lock_io()` -> `pixels` lock
+/// order and releasing every temporary `PageCacheEntry` before returning so
+/// callers holding `CachedPrime` never orphan cache frames on last close.
+fn read_drm_prime_coherent(prime: &DrmPrimeBuffer, rel_off: u64, dst: &mut [u8]) -> usize {
+    let _backing_io = prime.lock_io();
+    let size = prime.size();
+    if rel_off >= size || dst.is_empty() {
+        return 0;
+    }
+    let avail = (size - rel_off).min(dst.len() as u64) as usize;
+    let base = prime.mmap_base_offset();
     let mut pos = 0usize;
-    while pos < data.len() {
-        let page_index = cursor / mm::PAGE_SIZE as u64;
-        let page_off = (cursor % mm::PAGE_SIZE as u64) as usize;
-        let chunk = (data.len() - pos).min(mm::PAGE_SIZE - page_off);
+    while pos < avail {
+        let cur_rel = rel_off.saturating_add(pos as u64);
+        let abs_off = base.saturating_add(cur_rel);
+        let page_index = abs_off / mm::PAGE_SIZE as u64;
+        let page_off = (abs_off % mm::PAGE_SIZE as u64) as usize;
+        let chunk = (avail - pos).min(mm::PAGE_SIZE - page_off);
         if let Some(page) = mm::PAGE_CACHE.find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index) {
-            if page.is_uptodate() {
-                #[cfg(not(any(test, feature = "host_harness")))]
-                {
-                    let virt = (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET)
-                        as *mut u8;
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(
-                            data[pos..].as_ptr(),
-                            virt.add(page_off),
-                            chunk,
-                        );
-                    }
+            {
+                let _io = page.lock_io();
+                if page.is_uptodate() {
+                    drm_copy_from_page_frame(&page, page_off, &mut dst[pos..pos + chunk]);
+                } else {
+                    let _ = prime.read_at(cur_rel as usize, &mut dst[pos..pos + chunk]);
                 }
             }
-            page.put();
+            drop(page);
+        } else {
+            let _ = prime.read_at(cur_rel as usize, &mut dst[pos..pos + chunk]);
         }
         pos += chunk;
-        cursor = cursor.saturating_add(chunk as u64);
     }
+    avail
+}
+
+/// Write bytes into a pinned DRM PRIME buffer coherently with resident
+/// `PAGE_CACHE` pages, serializing backing writes and page-cache updates under
+/// `page.lock_io()` (strictly `page.lock_io()` -> `pixels`) and rechecking
+/// page-cache residency under `pixels` before committing a cache-miss write.
+fn write_drm_prime_coherent(
+    prime: &DrmPrimeBuffer,
+    rel_off: u64,
+    data: &[u8],
+) -> Result<usize, FsError> {
+    let _backing_io = prime.lock_io();
+    let size = prime.size();
+    if rel_off >= size || data.is_empty() {
+        return Ok(0);
+    }
+    let avail = (size - rel_off).min(data.len() as u64) as usize;
+    let base = prime.mmap_base_offset();
+    let mut pos = 0usize;
+    while pos < avail {
+        let cur_rel = rel_off.saturating_add(pos as u64);
+        let abs_off = base.saturating_add(cur_rel);
+        let page_index = abs_off / mm::PAGE_SIZE as u64;
+        let page_off = (abs_off % mm::PAGE_SIZE as u64) as usize;
+        let chunk = (avail - pos).min(mm::PAGE_SIZE - page_off);
+        let slice = &data[pos..pos + chunk];
+        loop {
+            if let Some(page) = mm::PAGE_CACHE.find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index) {
+                let copy_res = {
+                    let _io = page.lock_io();
+                    if page.is_uptodate() {
+                        drm_copy_to_page_frame(&page, page_off, slice).map(|()| {
+                            let _ = prime.write_at(cur_rel as usize, slice);
+                        })
+                    } else {
+                        let _ = prime.write_at(cur_rel as usize, slice);
+                        Ok(())
+                    }
+                };
+                drop(page);
+                if let Err(err) = copy_res {
+                    return if pos > 0 { Ok(pos) } else { Err(err) };
+                }
+                break;
+            }
+            // Recheck cache residency under `pixels.lock()` before committing a
+            // cache-miss write so a concurrent `read_page` cannot snapshot old
+            // pixels and race past us to lose this write.
+            if prime
+                .write_at_if(cur_rel as usize, slice, || {
+                    !mm::PAGE_CACHE.contains_page(DRM_CARD_PAGE_CACHE_ID, page_index)
+                })
+                .is_some()
+            {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        pos += chunk;
+    }
+    Ok(avail)
 }
 
 /// `/dev/dri/card0` (226:0) Linux DRM/KMS & VirtIO-GPU display device directory entry.
@@ -1865,6 +2023,82 @@ impl Inode for DrmRenderInode {
 
 static NEXT_DMABUF_INO: AtomicU64 = AtomicU64::new(0x1_0000_0001);
 
+/// A PRIME reference that can outlive every GEM handle and framebuffer.
+/// Arm this before fallible fd setup and for temporary scanout flushes too.
+pub(crate) struct CachedPrime(Option<DrmPrimeBuffer>);
+
+impl CachedPrime {
+    pub(crate) fn new(prime: DrmPrimeBuffer) -> Self {
+        Self(Some(prime))
+    }
+
+    pub(crate) fn clone_ref(&self) -> Self {
+        Self(Some((**self).clone()))
+    }
+}
+
+impl core::ops::Deref for CachedPrime {
+    type Target = DrmPrimeBuffer;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("PRIME reference taken only on drop")
+    }
+}
+
+impl Drop for CachedPrime {
+    fn drop(&mut self) {
+        if let Some((offset, size)) = self.0.take().and_then(DrmPrimeBuffer::release) {
+            invalidate_drm_dumb_pages(offset, size);
+        }
+    }
+}
+
+/// Load a page from a pinned [`DrmPrimeBuffer`] into `DRM_CARD_PAGE_CACHE_ID`,
+/// populating the page frame directly from the backing's pixel store without
+/// re-acquiring `GLOBAL_DRM_DEVICE`.
+fn load_drm_prime_page(
+    prime: &DrmPrimeBuffer,
+    rel_off: u64,
+    abs_page_index: u64,
+) -> Result<Arc<mm::PageCacheEntry>, FsError> {
+    if rel_off >= prime.size() {
+        return Err(FsError::Invalid);
+    }
+    let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
+    let alloc_pfn = mm::page_cache::alloc_page_cache_pfn;
+    let page = mm::page_cache::read_page(
+        DRM_CARD_PAGE_CACHE_ID,
+        abs_page_index,
+        page_cache_owner,
+        |cgroup_id, bytes| kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok(),
+        kernel_core::cgroup::uncharge_memory,
+        alloc_pfn,
+        |page_entry: &mm::PageCacheEntry| {
+            let mut tmp = [0u8; mm::PAGE_SIZE];
+            let _ = prime.read_at(rel_off as usize, &mut tmp);
+            drm_copy_to_page_frame(page_entry, 0, &tmp).map_err(|_| ())
+        },
+    )
+    .ok_or(FsError::NoMem)?;
+    Ok(page)
+}
+
+/// Synchronize a single resident page-cache frame back to `prime` while holding
+/// `page.lock_io()`, skipping non-uptodate pages so uninitialized frames never
+/// overwrite valid backing pixels.
+fn sync_drm_prime_page(prime: &DrmPrimeBuffer, rel_off: u64, page: &mm::PageCacheEntry) {
+    if rel_off >= prime.size() {
+        return;
+    }
+    let _io = page.lock_io();
+    if !page.is_uptodate() {
+        return;
+    }
+    let mut tmp = [0u8; mm::PAGE_SIZE];
+    drm_copy_from_page_frame(page, 0, &mut tmp);
+    let _ = prime.write_at(rel_off as usize, &tmp);
+}
+
 /// Linux `dma-buf` anonymous file descriptor backing `DRM_IOCTL_PRIME_HANDLE_TO_FD`
 /// and `DRM_IOCTL_PRIME_FD_TO_HANDLE`. Maps the exact same page-cache pages in
 /// `DRM_CARD_PAGE_CACHE_ID` as `/dev/dri/card0` and `/dev/dri/renderD128` for
@@ -1872,15 +2106,7 @@ static NEXT_DMABUF_INO: AtomicU64 = AtomicU64::new(0x1_0000_0001);
 pub(crate) struct DmaBufInode {
     fs_id: u64,
     ino: u64,
-    prime: drivers::drm_virtio_gpu::DrmPrimeBuffer,
-}
-
-impl Drop for DmaBufInode {
-    fn drop(&mut self) {
-        if self.prime.strong_count() == 1 {
-            invalidate_drm_dumb_pages(self.prime.mmap_base_offset(), self.prime.size());
-        }
-    }
+    prime: CachedPrime,
 }
 
 impl Inode for DmaBufInode {
@@ -1906,38 +2132,7 @@ impl Inode for DmaBufInode {
             .checked_add(rel_off)
             .ok_or(FsError::Invalid)?;
         let abs_page_index = abs_off / mm::PAGE_SIZE as u64;
-        let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
-        let alloc_pfn = mm::page_cache::alloc_page_cache_pfn;
-        let prime = self.prime.clone();
-        let page = mm::page_cache::read_page(
-            DRM_CARD_PAGE_CACHE_ID,
-            abs_page_index,
-            page_cache_owner,
-            |cgroup_id, bytes| kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok(),
-            kernel_core::cgroup::uncharge_memory,
-            alloc_pfn,
-            |page_entry: &mm::PageCacheEntry| {
-                #[cfg(not(any(test, feature = "host_harness")))]
-                {
-                    let mut tmp = [0u8; mm::PAGE_SIZE];
-                    let _ = prime.read_at(rel_off as usize, &mut tmp);
-                    let virt = (page_entry.physical_address()
-                        + mm::page_table::PHYSICAL_MEMORY_OFFSET)
-                        as *mut u8;
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), virt, mm::PAGE_SIZE);
-                    }
-                }
-                #[cfg(any(test, feature = "host_harness"))]
-                {
-                    let _ = (page_entry, &prime);
-                }
-                Ok(())
-            },
-        )
-        .ok_or(FsError::NoMem)?;
-        page.put();
-        Ok(page)
+        load_drm_prime_page(&self.prime, rel_off, abs_page_index)
     }
     fn mmap_sync_page(
         &self,
@@ -1948,23 +2143,7 @@ impl Inode for DmaBufInode {
         let rel_off = rel_page_index
             .checked_mul(mm::PAGE_SIZE as u64)
             .ok_or(FsError::Invalid)?;
-        if rel_off >= self.prime.size() {
-            return Ok(());
-        }
-        let mut tmp = [0u8; mm::PAGE_SIZE];
-        #[cfg(not(any(test, feature = "host_harness")))]
-        {
-            let virt =
-                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
-            unsafe {
-                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
-            }
-        }
-        #[cfg(any(test, feature = "host_harness"))]
-        {
-            let _ = page;
-        }
-        let _ = self.prime.write_at(rel_off as usize, &tmp);
+        sync_drm_prime_page(&self.prime, rel_off, page);
         Ok(())
     }
     fn stat(&self) -> Result<Stat, FsError> {
@@ -1994,28 +2173,10 @@ impl Inode for DmaBufInode {
         Ok(prepared.finalize(inode, flags, true))
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let size = self.prime.size();
-        if offset >= size || buf.is_empty() {
-            return Ok(0);
-        }
-        let n = self.prime.read_at(offset as usize, buf);
-        if n > 0 {
-            let abs_off = self.prime.mmap_base_offset().saturating_add(offset);
-            overlay_drm_read_from_page_cache(abs_off, &mut buf[..n]);
-        }
-        Ok(n)
+        Ok(read_drm_prime_coherent(&self.prime, offset, buf))
     }
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        let size = self.prime.size();
-        if offset >= size || data.is_empty() {
-            return Ok(0);
-        }
-        let written = self.prime.write_at(offset as usize, data);
-        if written > 0 {
-            let abs_off = self.prime.mmap_base_offset().saturating_add(offset);
-            publish_drm_write_to_page_cache(abs_off, &data[..written]);
-        }
-        Ok(written)
+        write_drm_prime_coherent(&self.prime, offset, data)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -2026,10 +2187,11 @@ impl Inode for DmaBufInode {
 }
 
 pub(crate) fn create_dmabuf_file_descriptor(
-    prime: drivers::drm_virtio_gpu::DrmPrimeBuffer,
+    prime: DrmPrimeBuffer,
     rdwr: bool,
     _cloexec: bool,
 ) -> Result<FileDescriptor, FsError> {
+    let prime = CachedPrime(Some(prime));
     let devfs = crate::manager::VFS.devfs_arc().ok_or(FsError::NoDevice)?;
     let fs_id = devfs.fs_id();
     let ino = NEXT_DMABUF_INO
@@ -2052,18 +2214,20 @@ pub(crate) fn is_dmabuf_inode(inode: &dyn Inode) -> bool {
     inode.as_any().is::<DmaBufInode>()
 }
 
-pub(crate) fn extract_dmabuf_prime(
-    inode: &dyn Inode,
-) -> Option<drivers::drm_virtio_gpu::DrmPrimeBuffer> {
+pub(crate) fn is_drm_shared_backing(inode: &dyn Inode) -> bool {
+    inode.as_any().is::<DrmClientInode>() || inode.as_any().is::<DmaBufInode>()
+}
+
+pub(crate) fn extract_dmabuf_prime(inode: &dyn Inode) -> Option<CachedPrime> {
     inode
         .as_any()
         .downcast_ref::<DmaBufInode>()
-        .map(|d| d.prime.clone())
+        .map(|d| d.prime.clone_ref())
 }
 
-/// Synchronize any resident `MAP_SHARED` page-cache pages for a PRIME dma-buf
-/// back into its shared pixel backing store (`DMA_BUF_IOCTL_SYNC`).
-pub(crate) fn flush_drm_prime_pages(prime: &drivers::drm_virtio_gpu::DrmPrimeBuffer) {
+/// Synchronize any resident uptodate `MAP_SHARED` page-cache pages for a PRIME
+/// dma-buf back into its shared pixel backing store (`DMA_BUF_IOCTL_SYNC`).
+pub(crate) fn flush_drm_prime_pages(prime: &DrmPrimeBuffer) {
     let base = prime.mmap_base_offset();
     let size = prime.size();
     if size == 0 {
@@ -2074,20 +2238,23 @@ pub(crate) fn flush_drm_prime_pages(prime: &drivers::drm_virtio_gpu::DrmPrimeBuf
     let mut next = first_page;
     while let Some(page) = mm::PAGE_CACHE.next_inode_page(DRM_CARD_PAGE_CACHE_ID, next, last_page) {
         let page_index = page.index;
-        #[cfg(not(any(test, feature = "host_harness")))]
         {
-            let rel_off = page_index
-                .saturating_mul(mm::PAGE_SIZE as u64)
-                .saturating_sub(base) as usize;
-            let mut tmp = [0u8; mm::PAGE_SIZE];
-            let virt =
-                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
-            unsafe {
-                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
+            let _io = page.lock_io();
+            if page.is_uptodate() {
+                let dirty_gen = page.dirty_generation();
+                let off = page_index.saturating_mul(mm::PAGE_SIZE as u64);
+                if let Some(rel_off) = off.checked_sub(base) {
+                    if rel_off < size {
+                        let mut tmp = [0u8; mm::PAGE_SIZE];
+                        drm_copy_from_page_frame(&page, 0, &mut tmp);
+                        let _ = prime.write_at(rel_off as usize, &tmp);
+                    }
+                }
+                if let Some(gen) = dirty_gen {
+                    let _ = mm::PAGE_CACHE.clear_dirty_if_gen(&page, gen);
+                }
             }
-            let _ = prime.write_at(rel_off, &tmp);
         }
-        mm::PAGE_CACHE.clear_dirty(&page);
         drop(page);
         match page_index.checked_add(1) {
             Some(n) if n <= last_page => next = n,
@@ -2230,7 +2397,7 @@ impl Drop for DrmEventReservation {
 
 /// Per-open DRM client file handle instance scoping dumb buffers, framebuffers,
 /// former-master reacquisition state, queued vblank/flip events, and `mmap`/read/write access.
-struct DrmClientInode {
+pub(crate) struct DrmClientInode {
     fs_id: u64,
     ino: u64,
     owner_id: u64,
@@ -2240,6 +2407,281 @@ struct DrmClientInode {
     universal_planes: core::sync::atomic::AtomicBool,
     atomic_cap: core::sync::atomic::AtomicBool,
     events: Arc<DrmEventRing>,
+}
+
+/// Per-`SharedFilePages` DRM card backing pin set.
+///
+/// Associates each pinned [`CachedPrime`] with the exact lifetime of a
+/// populated `SharedFilePages` instance: failed `mmap`/`mprotect`/`mremap`
+/// population attempts drop the `SharedFilePages` (and this pin set)
+/// immediately, while surviving mappings keep the backing alive across GEM/FB
+/// close and drop the pins only after all `PageCacheEntry` references release.
+pub(crate) struct DrmClientMmapPinSet {
+    owner_id: u64,
+    pins: spin::Mutex<mm::AdmittedVec<CachedPrime>>,
+    // Declared last so `pins` drops its backing allocation and `CachedPrime`
+    // refs strictly BEFORE releasing this struct's whole-heap admission charge.
+    _self_charge: mm::HeapCharge,
+}
+
+impl DrmClientMmapPinSet {
+    pub(crate) fn try_new_for_inode(
+        inode: &dyn Inode,
+    ) -> Result<Option<Arc<dyn kernel_core::process::SharedFilePinSet>>, kernel_core::SyscallError>
+    {
+        let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() else {
+            return Ok(None);
+        };
+        let self_bytes = mm::heap_admission::arc_charge_bytes::<Self>()
+            .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
+        let self_reservation = mm::try_reserve_heap(mm::HeapClass::Device, self_bytes)
+            .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
+        let self_charge = self_reservation
+            .commit()
+            .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
+        let pin_set = Arc::try_new(Self {
+            owner_id: client.owner_id,
+            pins: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::Device)),
+            _self_charge: self_charge,
+        })
+        .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
+        Ok(Some(pin_set))
+    }
+}
+
+impl Drop for DrmClientMmapPinSet {
+    fn drop(&mut self) {
+        let pins = core::mem::replace(
+            self.pins.get_mut(),
+            mm::AdmittedVec::new(mm::HeapClass::Device),
+        );
+        drop(pins);
+    }
+}
+
+impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
+    fn get_or_load_page(
+        &self,
+        page_index: u64,
+    ) -> Result<Arc<mm::PageCacheEntry>, kernel_core::SyscallError> {
+        let off = page_index
+            .checked_mul(mm::PAGE_SIZE as u64)
+            .ok_or(kernel_core::SyscallError::EINVAL)?;
+        let existing = {
+            let guard = self.pins.lock();
+            guard
+                .iter()
+                .find(|p| {
+                    let base = p.mmap_base_offset();
+                    off >= base && off - base < p.size()
+                })
+                .map(CachedPrime::clone_ref)
+        };
+        if let Some(prime) = existing {
+            let rel_off = off
+                .checked_sub(prime.mmap_base_offset())
+                .ok_or(kernel_core::SyscallError::EINVAL)?;
+            return load_drm_prime_page(&prime, rel_off, page_index)
+                .map_err(kernel_core::SyscallError::from);
+        }
+        let raw = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.clone_mmap_prime_owned(self.owner_id, off)
+        })
+        .ok_or(kernel_core::SyscallError::EACCES)?;
+        let prime = CachedPrime::new(raw);
+        let rel_off = off
+            .checked_sub(prime.mmap_base_offset())
+            .ok_or(kernel_core::SyscallError::EINVAL)?;
+        // Load before committing the pin so failed loads never publish a pin.
+        let page = load_drm_prime_page(&prime, rel_off, page_index)
+            .map_err(kernel_core::SyscallError::from)?;
+        let mut redundant: Option<CachedPrime> = None;
+        let mut failed_prime: Option<CachedPrime> = None;
+        let pin_res = {
+            let mut guard = self.pins.lock();
+            if guard.iter().any(|p| p.backing_id() == prime.backing_id()) {
+                redundant = Some(prime);
+                Ok(())
+            } else {
+                match guard.try_push(prime) {
+                    Ok(()) => Ok(()),
+                    Err((_, prime)) => {
+                        failed_prime = Some(prime);
+                        Err(kernel_core::SyscallError::ENOMEM)
+                    }
+                }
+            }
+        };
+        drop(redundant);
+        if let Err(err) = pin_res {
+            // Drop `page` BEFORE `failed_prime` so final teardown can evict it.
+            drop(page);
+            drop(failed_prime);
+            return Err(err);
+        }
+        Ok(page)
+    }
+
+    fn sync_page(
+        &self,
+        page_index: u64,
+        page: &mm::PageCacheEntry,
+        _sync_to_disk: bool,
+    ) -> Result<(), kernel_core::SyscallError> {
+        let off = page_index
+            .checked_mul(mm::PAGE_SIZE as u64)
+            .ok_or(kernel_core::SyscallError::EINVAL)?;
+        let pinned = {
+            let guard = self.pins.lock();
+            guard
+                .iter()
+                .find(|p| {
+                    let base = p.mmap_base_offset();
+                    off >= base && off - base < p.size()
+                })
+                .map(CachedPrime::clone_ref)
+        };
+        let prime = match pinned {
+            Some(p) => p,
+            None => {
+                let Some(raw) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+                    drm.clone_prime_by_mmap_offset_owned(self.owner_id, off)
+                }) else {
+                    return Ok(());
+                };
+                CachedPrime::new(raw)
+            }
+        };
+        let Some(rel_off) = off.checked_sub(prime.mmap_base_offset()) else {
+            return Ok(());
+        };
+        sync_drm_prime_page(&prime, rel_off, page);
+        Ok(())
+    }
+
+    fn inherit_pins_for_range(
+        &self,
+        source: &dyn kernel_core::process::SharedFilePinSet,
+        start_page: u64,
+        end_page: u64,
+    ) -> Result<(), kernel_core::SyscallError> {
+        if start_page >= end_page {
+            return Ok(());
+        }
+        let Some(src) = source.as_any().downcast_ref::<Self>() else {
+            return Ok(());
+        };
+        if core::ptr::eq(self, src) {
+            return Ok(());
+        }
+        // Snapshot matching pins outside `self.pins` so two pin locks are never nested.
+        let mut staged: mm::AdmittedVec<CachedPrime> = mm::AdmittedVec::new(mm::HeapClass::Device);
+        {
+            let guard = src.pins.lock();
+            for pin in guard.iter() {
+                let base_page = pin.mmap_base_offset() / mm::PAGE_SIZE as u64;
+                let size_pages = pin.size().div_ceil(mm::PAGE_SIZE as u64);
+                let prime_end = base_page.saturating_add(size_pages);
+                if prime_end > start_page && base_page < end_page {
+                    staged
+                        .try_reserve(1)
+                        .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
+                    let _ = staged.push_reserved(pin.clone_ref());
+                }
+            }
+        }
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let mut redundant: mm::AdmittedVec<CachedPrime> =
+            mm::AdmittedVec::new(mm::HeapClass::Device);
+        redundant
+            .try_reserve_exact(staged.len())
+            .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
+        let res = {
+            let mut guard = self.pins.lock();
+            let mut err = Ok(());
+            while let Some(pin) = staged.pop() {
+                if guard.iter().any(|p| p.backing_id() == pin.backing_id()) {
+                    let _ = redundant.push_reserved(pin);
+                } else if let Err((_, pin)) = guard.try_push(pin) {
+                    let _ = redundant.push_reserved(pin);
+                    err = Err(kernel_core::SyscallError::ENOMEM);
+                    break;
+                }
+            }
+            err
+        };
+        drop(redundant);
+        drop(staged);
+        res
+    }
+
+    fn pin_range(
+        &self,
+        start_page: u64,
+        page_count: usize,
+    ) -> Result<(), kernel_core::SyscallError> {
+        if page_count == 0 {
+            return Ok(());
+        }
+        let start_off = start_page
+            .checked_mul(mm::PAGE_SIZE as u64)
+            .ok_or(kernel_core::SyscallError::EINVAL)?;
+        let byte_len = (page_count as u64)
+            .checked_mul(mm::PAGE_SIZE as u64)
+            .ok_or(kernel_core::SyscallError::EINVAL)?;
+        let end_off = start_off.saturating_add(byte_len);
+        let mut staged: mm::AdmittedVec<CachedPrime> = mm::AdmittedVec::new(mm::HeapClass::Device);
+        let collect_res = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.try_for_each_mmap_prime_in_range_owned(self.owner_id, start_off, end_off, |raw| {
+                if staged.iter().any(|p| p.backing_id() == raw.backing_id()) {
+                    // `drm.buffers` still owns a strong reference to `slot.backing`,
+                    // so dropping this duplicate handle cannot run final teardown.
+                    return Ok(());
+                }
+                staged
+                    .try_reserve(1)
+                    .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
+                let _ = staged.push_reserved(CachedPrime::new(raw));
+                Ok(())
+            })
+        });
+        if let Err(err) = collect_res {
+            // Drop any staged `CachedPrime` handles strictly outside `GLOBAL_DRM_DEVICE`.
+            drop(staged);
+            return Err(err);
+        }
+        if staged.is_empty() {
+            return Ok(());
+        }
+        let mut redundant: mm::AdmittedVec<CachedPrime> =
+            mm::AdmittedVec::new(mm::HeapClass::Device);
+        redundant
+            .try_reserve_exact(staged.len())
+            .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
+        let res = {
+            let mut guard = self.pins.lock();
+            let mut err = Ok(());
+            while let Some(pin) = staged.pop() {
+                if guard.iter().any(|p| p.backing_id() == pin.backing_id()) {
+                    let _ = redundant.push_reserved(pin);
+                } else if let Err((_, pin)) = guard.try_push(pin) {
+                    let _ = redundant.push_reserved(pin);
+                    err = Err(kernel_core::SyscallError::ENOMEM);
+                    break;
+                }
+            }
+            err
+        };
+        drop(redundant);
+        drop(staged);
+        res
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any {
+        self
+    }
 }
 
 impl Drop for DrmClientInode {
@@ -2273,76 +2715,28 @@ impl Inode for DrmClientInode {
     fn is_mmap_capable(&self) -> bool {
         true
     }
-    fn mmap_get_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, FsError> {
-        let off = page_index
-            .checked_mul(mm::PAGE_SIZE as u64)
-            .ok_or(FsError::Invalid)?;
-        let owned = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-            drm.owns_mmap_offset(self.owner_id, off)
-        });
-        if !owned {
-            return Err(FsError::PermDenied);
-        }
-        let owner_id = self.owner_id;
-        let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
-        let alloc_pfn = mm::page_cache::alloc_page_cache_pfn;
-        let page = mm::page_cache::read_page(
-            DRM_CARD_PAGE_CACHE_ID,
-            page_index,
-            page_cache_owner,
-            |cgroup_id, bytes| kernel_core::cgroup::try_charge_memory(cgroup_id, bytes).is_ok(),
-            kernel_core::cgroup::uncharge_memory,
-            alloc_pfn,
-            |page_entry: &mm::PageCacheEntry| {
-                #[cfg(not(any(test, feature = "host_harness")))]
-                {
-                    let mut tmp = [0u8; mm::PAGE_SIZE];
-                    let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-                        drm.read_dumb_at_owned(owner_id, off, &mut tmp)
-                    });
-                    let virt = (page_entry.physical_address()
-                        + mm::page_table::PHYSICAL_MEMORY_OFFSET)
-                        as *mut u8;
-                    unsafe {
-                        core::ptr::copy_nonoverlapping(tmp.as_ptr(), virt, mm::PAGE_SIZE);
-                    }
-                }
-                #[cfg(any(test, feature = "host_harness"))]
-                {
-                    let _ = (page_entry, owner_id);
-                }
-                Ok(())
-            },
-        )
-        .ok_or(FsError::NoMem)?;
-        page.put();
-        Ok(page)
-    }
+    // DRM card shared mappings MUST load pages through `DrmClientMmapPinSet` so
+    // the underlying PRIME backing stays pinned for the mapping's lifetime;
+    // direct unpinned `Inode::mmap_get_page` stays unsupported (`NotSupported`).
     fn mmap_sync_page(
         &self,
         page_index: u64,
         page: &mm::PageCacheEntry,
         _sync_to_disk: bool,
     ) -> Result<(), FsError> {
-        let mut tmp = [0u8; mm::PAGE_SIZE];
-        #[cfg(not(any(test, feature = "host_harness")))]
-        {
-            let virt =
-                (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
-            unsafe {
-                core::ptr::copy_nonoverlapping(virt, tmp.as_mut_ptr(), mm::PAGE_SIZE);
-            }
-        }
-        #[cfg(any(test, feature = "host_harness"))]
-        {
-            let _ = page;
-        }
         let off = page_index
             .checked_mul(mm::PAGE_SIZE as u64)
             .ok_or(FsError::Invalid)?;
-        let _ = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-            drm.write_dumb_at_owned(self.owner_id, off, &tmp)
-        });
+        let Some(raw) = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.clone_prime_by_mmap_offset_owned(self.owner_id, off)
+        }) else {
+            return Ok(());
+        };
+        let prime = CachedPrime::new(raw);
+        let Some(rel_off) = off.checked_sub(prime.mmap_base_offset()) else {
+            return Ok(());
+        };
+        sync_drm_prime_page(&prime, rel_off, page);
         Ok(())
     }
     fn stat(&self) -> Result<Stat, FsError> {
@@ -2377,24 +2771,22 @@ impl Inode for DrmClientInode {
         Ok(prepared.finalize(inode, flags, true))
     }
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
-        let n = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-            drm.read_dumb_at_owned(self.owner_id, offset, buf)
+        let raw = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.clone_prime_by_mmap_offset_owned(self.owner_id, offset)
         })
-        .map_err(|_| FsError::PermDenied)?;
-        if n > 0 {
-            overlay_drm_read_from_page_cache(offset, &mut buf[..n]);
-        }
-        Ok(n)
+        .ok_or(FsError::PermDenied)?;
+        let prime = CachedPrime::new(raw);
+        let rel = offset.saturating_sub(prime.mmap_base_offset());
+        Ok(read_drm_prime_coherent(&prime, rel, buf))
     }
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
-        let written = drivers::drm_virtio_gpu::with_drm_device(|drm| {
-            drm.write_dumb_at_owned(self.owner_id, offset, data)
+        let raw = drivers::drm_virtio_gpu::with_drm_device(|drm| {
+            drm.clone_prime_by_mmap_offset_owned(self.owner_id, offset)
         })
-        .map_err(|_| FsError::PermDenied)?;
-        if written > 0 {
-            publish_drm_write_to_page_cache(offset, &data[..written]);
-        }
-        Ok(written)
+        .ok_or(FsError::PermDenied)?;
+        let prime = CachedPrime::new(raw);
+        let rel = offset.saturating_sub(prime.mmap_base_offset());
+        write_drm_prime_coherent(&prime, rel, data)
     }
     fn as_any(&self) -> &dyn Any {
         self
@@ -2404,8 +2796,9 @@ impl Inode for DrmClientInode {
     }
 }
 
-/// Synchronize any resident `MAP_SHARED` page-cache pages covering `[offset, offset + size)`
-/// back into the owner's DRM dumb-buffer backing store before scanout (`PAGE_FLIP` / `SETCRTC`).
+/// Synchronize any resident uptodate `MAP_SHARED` page-cache pages covering
+/// `[offset, offset + size)` back into the owner's DRM dumb-buffer backing store
+/// before scanout (`PAGE_FLIP` / `SETCRTC`).
 pub(crate) fn flush_drm_dumb_pages(owner_id: u64, offset: u64, size: u64) {
     if size == 0 {
         return;
@@ -2415,27 +2808,30 @@ pub(crate) fn flush_drm_dumb_pages(owner_id: u64, offset: u64, size: u64) {
     }) else {
         return;
     };
+    let prime = CachedPrime::new(prime);
     let base_off = prime.mmap_base_offset();
+    let prime_size = prime.size();
     let first_page = offset / mm::PAGE_SIZE as u64;
     let last_page = offset.saturating_add(size).saturating_sub(1) / mm::PAGE_SIZE as u64;
     let mut next = first_page;
     while let Some(page) = mm::PAGE_CACHE.next_inode_page(DRM_CARD_PAGE_CACHE_ID, next, last_page) {
         let page_index = page.index;
-        #[cfg(not(any(test, feature = "host_harness")))]
         {
-            let off = page_index.saturating_mul(mm::PAGE_SIZE as u64);
-            if let Some(rel) = off.checked_sub(base_off) {
-                let virt =
-                    (page.physical_address() + mm::page_table::PHYSICAL_MEMORY_OFFSET) as *const u8;
-                // SAFETY: `page` is a pinned `Arc<PageCacheEntry>` backed by a valid 4 KiB frame
-                // mapped in the kernel direct physical memory window.
-                let slice = unsafe { core::slice::from_raw_parts(virt, mm::PAGE_SIZE) };
-                let _ = prime.write_at(rel as usize, slice);
-            }
-        }
-        if page.is_dirty() {
             let _io = page.lock_io();
-            mm::PAGE_CACHE.clear_dirty(&page);
+            if page.is_uptodate() {
+                let dirty_gen = page.dirty_generation();
+                let off = page_index.saturating_mul(mm::PAGE_SIZE as u64);
+                if let Some(rel) = off.checked_sub(base_off) {
+                    if rel < prime_size {
+                        let mut tmp = [0u8; mm::PAGE_SIZE];
+                        drm_copy_from_page_frame(&page, 0, &mut tmp);
+                        let _ = prime.write_at(rel as usize, &tmp);
+                    }
+                }
+                if let Some(gen) = dirty_gen {
+                    let _ = mm::PAGE_CACHE.clear_dirty_if_gen(&page, gen);
+                }
+            }
         }
         drop(page);
         match page_index.checked_add(1) {
@@ -2445,10 +2841,15 @@ pub(crate) fn flush_drm_dumb_pages(owner_id: u64, offset: u64, size: u64) {
     }
 }
 
-/// Drop cached pages covering a destroyed DRM dumb buffer so reused handles start clean.
-/// Mirrors `PageCache::retire_inode`: clears obsolete dirty state under the page I/O lock
-/// and drops our cloned `Arc` BEFORE `remove_from_cache` so the strong refcount reaches 2.
+/// Retire cached pages covering a destroyed DRM dumb buffer so reused handles
+/// never observe stale frames. Clears obsolete dirty state under `page.lock_io()`,
+/// drops our temporary `Arc`, and calls `retire_page_from_cache` to unindex each
+/// page immediately while deferring metadata-slot release to `PageCacheEntry::drop`
+/// whenever a transient external `Arc` is still alive.
 pub(crate) fn invalidate_drm_dumb_pages(offset: u64, size: u64) {
+    #[cfg(all(test, feature = "host_harness"))]
+    prime_close_tests::record_invalidation(offset, size);
+
     if size == 0 {
         return;
     }
@@ -2462,13 +2863,17 @@ pub(crate) fn invalidate_drm_dumb_pages(offset: u64, size: u64) {
             mm::PAGE_CACHE.clear_dirty(&page);
         }
         drop(page);
-        let _ = mm::PAGE_CACHE.remove_from_cache(DRM_CARD_PAGE_CACHE_ID, page_index);
+        let _ = mm::PAGE_CACHE.retire_page_from_cache(DRM_CARD_PAGE_CACHE_ID, page_index);
         match page_index.checked_add(1) {
             Some(n) if n <= last_page => next = n,
             _ => break,
         }
     }
 }
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "regression_tests/drm_prime_close.rs"]
+mod prime_close_tests;
 
 pub(crate) fn drm_card_client_info(inode: &dyn Inode) -> Option<(u64, u64, bool)> {
     inode
