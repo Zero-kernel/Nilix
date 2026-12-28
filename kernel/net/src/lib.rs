@@ -120,6 +120,12 @@ pub mod vlan;
 /// `RwLock`s. NEVER acquired on packet RX/TX fast paths.
 pub(crate) static VIRTUAL_IFACE_ADMIN_LOCK: Mutex<()> = Mutex::new(());
 
+/// Serializes hosted tests that allocate hundreds of KiB from the shared 1 MiB
+/// `HeapClass::SocketPayload` class ceiling (large FQ qdisc tables and deep TCP
+/// send/OOO queues) so default-parallel `cargo test` runs remain deterministic.
+#[cfg(test)]
+pub(crate) static SOCKET_PAYLOAD_HEAVY_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 /// Execute `f` while holding the virtual-interface control-plane admin lock.
 ///
 /// Used by control-plane publication paths (route insertion, XDP attachment,
@@ -682,10 +688,11 @@ pub use napi::{
 };
 pub use qdisc::{
     fq_drain_ready_tcp_v4, fq_enqueue_tcp_v4, fq_flow_hash_v4, fq_gc_idle_flows,
-    fq_tx_next_wakeup_ns, fq_tx_resched_pending, fq_tx_stats, register_net_tx_softirq_hook,
-    FqConfig, FqDequeueItem, FqEnqueueError, FqPacingQdisc, FqPacket, FqStats, FqTxTcpSegment,
-    FQ_DEFAULT_FLOW_PLIMIT, FQ_DEFAULT_HORIZON_NS, FQ_DEFAULT_INITIAL_QUANTUM, FQ_DEFAULT_PLIMIT,
-    FQ_DEFAULT_QUANTUM, FQ_MAX_FLOWS,
+    fq_purge_stale_device_tx, fq_tx_backpressured, fq_tx_next_wakeup_ns, fq_tx_resched_pending,
+    fq_tx_stats, register_net_tx_softirq_hook, FqConfig, FqDequeueItem, FqEnqueueError,
+    FqPacingQdisc, FqPacket, FqStats, FqTxTcpSegment, FQ_DEFAULT_FLOW_PLIMIT,
+    FQ_DEFAULT_HORIZON_NS, FQ_DEFAULT_INITIAL_QUANTUM, FQ_DEFAULT_PLIMIT, FQ_DEFAULT_QUANTUM,
+    FQ_MAX_FLOWS,
 };
 pub use route::{
     mask_v4_prefix, netmask_from_prefix_len, prefix_len_from_netmask, FibRcuTable, Ipv4RouteEntry,
@@ -1082,6 +1089,8 @@ pub fn device_index(name: &str) -> Option<usize> {
 /// Never exposes a raw `NetDeviceHandle` outside the `net` crate.
 pub fn quiesce_device_tx(device_idx: usize) {
     registry().quiesce_device_lock(device_idx);
+    let current_owner = crate::socket::netns_device_ownership(device_idx as u32);
+    let _ = crate::qdisc::fq_purge_stale_device_tx(device_idx as u32, current_owner);
 }
 
 /// One coherent TX-side stats snapshot of a registered device (numbers only,

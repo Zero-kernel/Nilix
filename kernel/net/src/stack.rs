@@ -10832,6 +10832,37 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
     out_ifindex_override: Option<u32>,
     tx_device_pin: Option<(u32, u64)>,
 ) -> Result<(), TxError> {
+    build_frame_and_transmit_with_gso_tos_if_pinned_inner(
+        proto,
+        src_ip_hint,
+        dst_ip,
+        payload,
+        net_ns_id,
+        tcp_binding,
+        ttl,
+        dscp_ecn,
+        gso_mss,
+        out_ifindex_override,
+        tx_device_pin,
+        true,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame_and_transmit_with_gso_tos_if_pinned_inner(
+    proto: Ipv4Proto,
+    src_ip_hint: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    payload: &[u8],
+    net_ns_id: u64,
+    tcp_binding: Option<TcpReplyBinding>,
+    ttl: u8,
+    dscp_ecn: u8,
+    gso_mss: Option<u16>,
+    out_ifindex_override: Option<u32>,
+    tx_device_pin: Option<(u32, u64)>,
+    allow_sw_gso: bool,
+) -> Result<(), TxError> {
     if payload.is_empty() || payload.len() > LOOPBACK_MAX_L4_PAYLOAD {
         return Err(TxError::InvalidBuffer);
     }
@@ -11274,6 +11305,13 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
             && dev_caps.tx_checksum
             && !crate::nat::has_nat_or_forward(net_ns_id));
         if sw_gso {
+            if !allow_sw_gso {
+                // Paced FQ drain disallows partial software-GSO segmentation so
+                // `QueueFull` can never duplicate already-sent MSS segments;
+                // return `InvalidBuffer` before touching conntrack or NIC rings
+                // so the caller cleanly falls back to individual segment sends.
+                return Err(TxError::InvalidBuffer);
+            }
             let ct_now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
             return transmit_sw_gso_segments_with_conntrack(
                 dev_caps,
@@ -11315,6 +11353,14 @@ fn build_frame_and_transmit_with_gso_tos_if_pinned(
                 {
                     return Err(TxError::FirewallDenied);
                 }
+            }
+            if effective_gso_mss.is_some()
+                && !allow_sw_gso
+                && !(proto == Ipv4Proto::Tcp
+                    && dev.capabilities().tso4
+                    && dev.capabilities().tx_checksum)
+            {
+                return Err(TxError::InvalidBuffer);
             }
             transmit_eth0_with_offload_on_accept(
                 &dev,
@@ -12566,22 +12612,104 @@ fn transmit_tcp_segment_opts_pinned(
     )
 }
 
-fn transmit_tcp_batch_opts_pinned(
+/// Extract `(src_port, dst_port)` from a serialized TCP header prefix and compute
+/// its namespace-qualified `sch_fq` flow hash.
+#[inline]
+fn tcp_v4_flow_hash(net_ns_id: u64, effective_src: Ipv4Addr, dst_ip: Ipv4Addr, seg: &[u8]) -> u64 {
+    let (src_port, dst_port) = if seg.len() >= 4 {
+        (
+            u16::from_be_bytes([seg[0], seg[1]]),
+            u16::from_be_bytes([seg[2], seg[3]]),
+        )
+    } else {
+        (0, 0)
+    };
+    crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port)
+}
+
+/// Outcome of a pinned TCP batch transmission pass so the FQ drainer can
+/// distinguish retryable TX ring backpressure (`TxError::QueueFull`) from
+/// terminal dispatch failures and requeue unsent segments in exact order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct BatchTxOutcome {
+    backpressured_from: Option<usize>,
+    /// Per-segment outcome for `0..settled_len` (when `backpressured_from` is
+    /// `Some(idx)`, entries `0..idx` record `true` for accepted TX and `false`
+    /// for terminal drop).
+    settled_ok: [bool; crate::qdisc::FQ_MAX_COALESCE_BATCH],
+    settled_len: usize,
+}
+
+impl Default for BatchTxOutcome {
+    fn default() -> Self {
+        Self {
+            backpressured_from: None,
+            settled_ok: [false; crate::qdisc::FQ_MAX_COALESCE_BATCH],
+            settled_len: 0,
+        }
+    }
+}
+
+impl BatchTxOutcome {
+    #[inline]
+    fn record_one(&mut self, ok: bool) {
+        if self.settled_len < crate::qdisc::FQ_MAX_COALESCE_BATCH {
+            self.settled_ok[self.settled_len] = ok;
+            self.settled_len += 1;
+        }
+    }
+
+    #[inline]
+    fn record_range(&mut self, count: usize, ok: bool) {
+        for _ in 0..count {
+            self.record_one(ok);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transmit_tcp_batch_opts_pinned_tracked<'a, F>(
     src_ip: Option<Ipv4Addr>,
     dst_ip: Ipv4Addr,
-    segments: &[WirePacket],
+    seg_count: usize,
+    seg_at: F,
     mss: u16,
     net_ns_id: u64,
     ttl: u8,
     tx_device_pin: Option<(u32, u64)>,
-) -> Result<(), TxError> {
-    if segments.is_empty() {
-        return Ok(());
+    stop_on_queue_full: bool,
+    allow_sw_gso: bool,
+) -> BatchTxOutcome
+where
+    F: Fn(usize) -> &'a [u8],
+{
+    let mut outcome = BatchTxOutcome::default();
+    if seg_count == 0 {
+        return outcome;
     }
     let eth0_mtu = crate::socket::netns_eth0_mtu(net_ns_id) as usize;
     let effective_mss = clamp_tcp_gso_mss_for_mtu(eth0_mtu, TCP_HEADER_MIN_LEN, mss).unwrap_or(0);
-    let can_gso_route = segments.len() >= 2
+    // On the paced FQ drain path (`allow_sw_gso == false`), only coalesce into
+    // a GSO super-segment when the target NIC supports atomic hardware TSO4
+    // (`caps.tso4 && caps.tx_checksum`) so `TxError::QueueFull` can never leave
+    // a partially transmitted software-GSO suffix duplicated on retry.
+    let gso_device_ok = allow_sw_gso
+        || (!crate::nat::has_nat_or_forward(net_ns_id)
+            && tx_net_config(net_ns_id).ok().is_some_and(|cfg| {
+                resolve_authorized_tx_device_for_src_mac(
+                    net_ns_id,
+                    (cfg.our_mac != EthAddr::ZERO).then_some(cfg.our_mac.0),
+                )
+                .ok()
+                .is_some_and(|dev| {
+                    let pin_ok = tx_device_pin.is_none_or(|p| dev.device_pin() == p);
+                    let caps = dev.capabilities();
+                    pin_ok && caps.tso4 && caps.tx_checksum
+                })
+            }));
+    let can_gso_route = seg_count >= 2
         && effective_mss >= 64
+        && gso_device_ok
         && !dst_ip.is_loopback()
         && !is_local_virtual_ip(net_ns_id, dst_ip)
         && tx_net_config(net_ns_id)
@@ -12599,33 +12727,47 @@ fn transmit_tcp_batch_opts_pinned(
             ) if crate::is_virtual_ifindex(ifindex)
         );
     if !can_gso_route {
-        for seg in segments {
-            let _ = transmit_tcp_segment_opts_pinned(
+        for idx in 0..seg_count {
+            match transmit_tcp_segment_opts_pinned(
                 src_ip,
                 dst_ip,
-                seg,
+                seg_at(idx),
                 net_ns_id,
                 ttl,
                 tx_device_pin,
-            );
+            ) {
+                Ok(()) => outcome.record_one(true),
+                Err(TxError::QueueFull) if stop_on_queue_full => {
+                    outcome.backpressured_from = Some(idx);
+                    return outcome;
+                }
+                Err(_) => outcome.record_one(false),
+            }
         }
-        return Ok(());
+        return outcome;
     }
 
     let max_gso_l4 = DMA_PAGE_SIZE
         .saturating_sub(crate::DEFAULT_HEADROOM + ETH_HEADER_SIZE + IPV4_HEADER_MIN_LEN);
     let mut idx = 0usize;
-    while idx < segments.len() {
-        let first = segments[idx].as_slice();
+    while idx < seg_count {
+        let first = seg_at(idx);
         let Ok(h0) = parse_tcp_header(first) else {
-            let _ = transmit_tcp_segment_opts_pinned(
+            match transmit_tcp_segment_opts_pinned(
                 src_ip,
                 dst_ip,
                 first,
                 net_ns_id,
                 ttl,
                 tx_device_pin,
-            );
+            ) {
+                Ok(()) => outcome.record_one(true),
+                Err(TxError::QueueFull) if stop_on_queue_full => {
+                    outcome.backpressured_from = Some(idx);
+                    return outcome;
+                }
+                Err(_) => outcome.record_one(false),
+            }
             idx += 1;
             continue;
         };
@@ -12635,15 +12777,22 @@ fn transmit_tcp_batch_opts_pinned(
         let coalesceable_first = hdr_len == TCP_HEADER_MIN_LEN
             && first_payload_len > 0
             && (h0.flags & (TCP_FLAG_SYN | TCP_FLAG_RST | TCP_FLAG_FIN)) == 0;
-        if !coalesceable_first || idx + 1 >= segments.len() {
-            let _ = transmit_tcp_segment_opts_pinned(
+        if !coalesceable_first || idx + 1 >= seg_count {
+            match transmit_tcp_segment_opts_pinned(
                 src_ip,
                 dst_ip,
                 first,
                 net_ns_id,
                 ttl,
                 tx_device_pin,
-            );
+            ) {
+                Ok(()) => outcome.record_one(true),
+                Err(TxError::QueueFull) if stop_on_queue_full => {
+                    outcome.backpressured_from = Some(idx);
+                    return outcome;
+                }
+                Err(_) => outcome.record_one(false),
+            }
             idx += 1;
             continue;
         }
@@ -12652,8 +12801,8 @@ fn transmit_tcp_batch_opts_pinned(
         let mut combined_l4_len = first.len();
         let mut expected_seq = h0.seq_num.wrapping_add(first_payload_len as u32);
         let mut final_flags = h0.flags;
-        while end < segments.len() {
-            let seg = segments[end].as_slice();
+        while end < seg_count {
+            let seg = seg_at(end);
             let Ok(hi) = parse_tcp_header(seg) else {
                 break;
             };
@@ -12681,29 +12830,43 @@ fn transmit_tcp_batch_opts_pinned(
         }
 
         if end == idx + 1 {
-            let _ = transmit_tcp_segment_opts_pinned(
+            match transmit_tcp_segment_opts_pinned(
                 src_ip,
                 dst_ip,
                 first,
                 net_ns_id,
                 ttl,
                 tx_device_pin,
-            );
+            ) {
+                Ok(()) => outcome.record_one(true),
+                Err(TxError::QueueFull) if stop_on_queue_full => {
+                    outcome.backpressured_from = Some(idx);
+                    return outcome;
+                }
+                Err(_) => outcome.record_one(false),
+            }
             idx += 1;
             continue;
         }
 
-        // Build one admitted GSO super-segment containing `segments[idx..end]`.
+        // Build one admitted GSO super-segment containing `idx..end`.
         let Ok(mut super_seg) = WirePacket::try_zeroed(combined_l4_len) else {
-            for seg in &segments[idx..end] {
-                let _ = transmit_tcp_segment_opts_pinned(
+            for k in idx..end {
+                match transmit_tcp_segment_opts_pinned(
                     src_ip,
                     dst_ip,
-                    seg,
+                    seg_at(k),
                     net_ns_id,
                     ttl,
                     tx_device_pin,
-                );
+                ) {
+                    Ok(()) => outcome.record_one(true),
+                    Err(TxError::QueueFull) if stop_on_queue_full => {
+                        outcome.backpressured_from = Some(k);
+                        return outcome;
+                    }
+                    Err(_) => outcome.record_one(false),
+                }
             }
             idx = end;
             continue;
@@ -12715,13 +12878,13 @@ fn transmit_tcp_batch_opts_pinned(
             dst_buf[16] = 0;
             dst_buf[17] = 0;
             let mut off = TCP_HEADER_MIN_LEN;
-            for seg in &segments[idx..end] {
-                let p = &seg.as_slice()[TCP_HEADER_MIN_LEN..];
+            for k in idx..end {
+                let p = &seg_at(k)[TCP_HEADER_MIN_LEN..];
                 dst_buf[off..off + p.len()].copy_from_slice(p);
                 off += p.len();
             }
         }
-        if let Err(TxError::InvalidBuffer) = build_frame_and_transmit_with_gso_tos_if_pinned(
+        match build_frame_and_transmit_with_gso_tos_if_pinned_inner(
             Ipv4Proto::Tcp,
             src_ip,
             dst_ip,
@@ -12733,101 +12896,307 @@ fn transmit_tcp_batch_opts_pinned(
             Some(effective_mss),
             None,
             tx_device_pin,
+            allow_sw_gso,
         ) {
-            // Fall back to transmitting the individual MSS segments if the coalesced
-            // frame cannot fit in the outgoing buffer or link MTU.
-            for seg in &segments[idx..end] {
-                let _ = transmit_tcp_segment_opts_pinned(
-                    src_ip,
-                    dst_ip,
-                    seg,
-                    net_ns_id,
-                    ttl,
-                    tx_device_pin,
-                );
+            Ok(()) => outcome.record_range(end - idx, true),
+            Err(TxError::QueueFull) if stop_on_queue_full => {
+                outcome.backpressured_from = Some(idx);
+                return outcome;
             }
+            Err(TxError::InvalidBuffer) => {
+                // Fall back to transmitting the individual MSS segments if the coalesced
+                // frame cannot fit in the outgoing buffer or link MTU.
+                for k in idx..end {
+                    match transmit_tcp_segment_opts_pinned(
+                        src_ip,
+                        dst_ip,
+                        seg_at(k),
+                        net_ns_id,
+                        ttl,
+                        tx_device_pin,
+                    ) {
+                        Ok(()) => outcome.record_one(true),
+                        Err(TxError::QueueFull) if stop_on_queue_full => {
+                            outcome.backpressured_from = Some(k);
+                            return outcome;
+                        }
+                        Err(_) => outcome.record_one(false),
+                    }
+                }
+            }
+            Err(_) => outcome.record_range(end - idx, false),
         }
         idx = end;
     }
+    outcome
+}
+
+fn transmit_tcp_batch_opts_pinned(
+    src_ip: Option<Ipv4Addr>,
+    dst_ip: Ipv4Addr,
+    segments: &[WirePacket],
+    mss: u16,
+    net_ns_id: u64,
+    ttl: u8,
+    tx_device_pin: Option<(u32, u64)>,
+) -> Result<(), TxError> {
+    let _ = transmit_tcp_batch_opts_pinned_tracked(
+        src_ip,
+        dst_ip,
+        segments.len(),
+        |i| segments[i].as_slice(),
+        mss,
+        net_ns_id,
+        ttl,
+        tx_device_pin,
+        false,
+        true,
+    );
     Ok(())
+}
+
+/// Compute the effective GSO MSS for a coalesced FQ batch, honoring the
+/// connection's requested `seg_mss` while clamping to the current interface MTU
+/// and `TCP_ETHERNET_MSS`.
+#[inline]
+fn effective_fq_batch_mss(seg_mss: u16, eth0_mtu: usize) -> u16 {
+    let mtu_mss = eth0_mtu
+        .saturating_sub(IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN)
+        .min(usize::from(crate::tcp::TCP_ETHERNET_MSS)) as u16;
+    if seg_mss > 0 {
+        seg_mss.min(mtu_mss)
+    } else {
+        mtu_mss
+    }
+}
+
+/// Pure decision predicate for whether an admission failure on `FQ_TX_QDISC`
+/// may safely fall back to direct unpaced TX without overtaking queued or
+/// actively flushing segments of the same flow.
+#[inline]
+fn should_fallback_direct_tx(
+    err: crate::qdisc::FqEnqueueError,
+    has_live_or_inflight: bool,
+) -> bool {
+    matches!(
+        err,
+        crate::qdisc::FqEnqueueError::FlowTableFull
+            | crate::qdisc::FqEnqueueError::GlobalLimit
+            | crate::qdisc::FqEnqueueError::NoMemory
+    ) && !has_live_or_inflight
+}
+
+/// Batch key for paced TCP TX coalescing. Includes `slot_idx` (per-flow identity)
+/// so distinct TCP flows sharing identical IP/TTL/MSS/device-pin never share a
+/// batch and per-flow conntrack `QueueFull` contention cannot defer sibling flows.
+type FqBatchKey = (
+    u32,
+    Option<Ipv4Addr>,
+    Ipv4Addr,
+    u64,
+    u8,
+    u16,
+    Option<(u32, u64)>,
+);
+
+/// Production decision predicate for whether an incoming `FqInflightItem` should
+/// receive backpressure deferral when a preceding batch flush returned `QueueFull`.
+/// Only segments belonging to the same backpressured flow (`slot_idx`) are deferred;
+/// unrelated sibling flows (even on the same device) roll back with zero delay.
+#[inline]
+fn should_defer_fq_single_requeue(
+    requeued_batch: &[crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>],
+    incoming: &crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>,
+) -> bool {
+    requeued_batch
+        .iter()
+        .any(|r| r.slot_idx == incoming.slot_idx)
+}
+
+/// Flush accumulated FQ in-flight batch items through `send_batch` (multi-packet)
+/// or `send_single` (single-packet), populating inline stack `settled` tokens
+/// and moving any backpressured suffix by ownership with zero extra allocation.
+fn flush_fq_batch_with_sender<FB, FS>(
+    key: &mut Option<FqBatchKey>,
+    items: &mut mm::AdmittedVec<crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>>,
+    send_batch: FB,
+    send_single: FS,
+) -> crate::qdisc::FqDrainStepOutcome
+where
+    FB: FnOnce(
+        FqBatchKey,
+        &[crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>],
+    ) -> BatchTxOutcome,
+    FS: FnOnce(
+        FqBatchKey,
+        &crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>,
+    ) -> Result<(), TxError>,
+{
+    let mut step = crate::qdisc::FqDrainStepOutcome::ok();
+    let Some(batch_key) = key.take() else {
+        return step;
+    };
+    if items.len() >= 2 {
+        let outcome = send_batch(batch_key, items.as_slice());
+        let settled_count = outcome
+            .backpressured_from
+            .unwrap_or(items.len())
+            .min(items.len());
+        for i in 0..settled_count {
+            let tok = &items.as_slice()[i];
+            let ok = i < outcome.settled_len && outcome.settled_ok[i];
+            step.push_settled(tok.slot_idx, tok.net_ns_id, ok);
+        }
+        if let Some(first_unsent) = outcome.backpressured_from {
+            step.backpressured = true;
+            for _ in 0..first_unsent.min(items.len()) {
+                let _ = items.remove(0);
+            }
+            core::mem::swap(&mut step.requeue, items);
+        } else {
+            items.clear();
+        }
+    } else if items.len() == 1 {
+        let first = &items.as_slice()[0];
+        let slot_idx = first.slot_idx;
+        let net_ns_id = first.net_ns_id;
+        match send_single(batch_key, first) {
+            Ok(()) => {
+                step.push_settled(slot_idx, net_ns_id, true);
+                items.clear();
+            }
+            Err(TxError::QueueFull) => {
+                step.backpressured = true;
+                core::mem::swap(&mut step.requeue, items);
+            }
+            Err(_) => {
+                step.push_settled(slot_idx, net_ns_id, false);
+                items.clear();
+            }
+        }
+    }
+    step
 }
 
 /// Drain up to `budget` ready paced TCP segments from the global `sch_fq` qdisc
 /// whose EDT (`edt_ns <= now_ns`) has matured, batching contiguous same-destination
-/// ready segments through `transmit_tcp_batch_opts_pinned` so hardware TSO4/software GSO
-/// remains active for ready bursts while honoring per-segment EDT and device-pin
-/// ownership boundaries.
+/// ready segments through `transmit_tcp_batch_opts_pinned_tracked` so atomic
+/// hardware TSO4 remains active for ready bursts while honoring per-segment
+/// EDT, effective connection MSS, device-pin ownership boundaries, and retryable
+/// TX ring backpressure (`TxError::QueueFull`).
 pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
-    type BatchKey = (Option<Ipv4Addr>, Ipv4Addr, u64, u8, Option<(u32, u64)>);
-    let mut batch_key: Option<BatchKey> = None;
-    let mut batch_segs: mm::AdmittedVec<WirePacket> =
-        mm::AdmittedVec::new(mm::HeapClass::SocketObject);
-    let flush_batch = |key: &mut Option<BatchKey>, segs: &mut mm::AdmittedVec<WirePacket>| {
-        if let Some((src_ip, dst_ip, net_ns_id, ttl, tx_device_pin)) = key.take() {
-            if segs.len() >= 2 {
-                let batch_mss = (crate::socket::netns_eth0_mtu(net_ns_id) as usize)
-                    .saturating_sub(IPV4_HEADER_MIN_LEN + TCP_HEADER_MIN_LEN)
-                    .min(usize::from(crate::tcp::TCP_ETHERNET_MSS))
-                    as u16;
-                let _ = transmit_tcp_batch_opts_pinned(
+    let mut batch_key: Option<FqBatchKey> = None;
+    let mut batch_items: mm::AdmittedVec<
+        crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>,
+    > = mm::AdmittedVec::new(mm::HeapClass::SocketObject);
+    let flush_batch = |key: &mut Option<FqBatchKey>,
+                       items: &mut mm::AdmittedVec<
+        crate::qdisc::FqInflightItem<crate::qdisc::FqTxTcpSegment>,
+    >|
+     -> crate::qdisc::FqDrainStepOutcome {
+        flush_fq_batch_with_sender(
+            key,
+            items,
+            |(_slot_idx, src_ip, dst_ip, net_ns_id, ttl, seg_mss, tx_device_pin), slice| {
+                let batch_mss = effective_fq_batch_mss(
+                    seg_mss,
+                    crate::socket::netns_eth0_mtu(net_ns_id) as usize,
+                );
+                transmit_tcp_batch_opts_pinned_tracked(
                     src_ip,
                     dst_ip,
-                    segs.as_slice(),
+                    slice.len(),
+                    |i| slice[i].item.payload.segment.as_slice(),
                     batch_mss,
                     net_ns_id,
                     ttl,
                     tx_device_pin,
-                );
-            } else if let Some(first) = segs.as_slice().first() {
-                let _ = transmit_tcp_segment_opts_pinned(
+                    true,
+                    false,
+                )
+            },
+            |(_slot_idx, src_ip, dst_ip, net_ns_id, ttl, _seg_mss, tx_device_pin), first| {
+                transmit_tcp_segment_opts_pinned(
                     src_ip,
                     dst_ip,
-                    first.as_slice(),
+                    first.item.payload.segment.as_slice(),
                     net_ns_id,
                     ttl,
                     tx_device_pin,
-                );
-            }
-            segs.clear();
-        }
+                )
+            },
+        )
     };
-    crate::qdisc::fq_drain_ready_tcp_v4_scoped(now_ns, budget, |ev| match ev {
-        Some(pkt) => {
+    crate::qdisc::fq_drain_ready_tcp_v4_with_backpressure(now_ns, budget, |ev| match ev {
+        Some(item) => {
             let key = (
-                pkt.src_ip,
-                pkt.dst_ip,
-                pkt.net_ns_id,
-                pkt.ttl,
-                pkt.tx_device_pin,
+                item.slot_idx,
+                item.item.payload.src_ip,
+                item.item.payload.dst_ip,
+                item.item.payload.net_ns_id,
+                item.item.payload.ttl,
+                item.item.payload.mss,
+                item.item.payload.tx_device_pin,
             );
+            let mut step = crate::qdisc::FqDrainStepOutcome::ok();
             if batch_key != Some(key) {
-                flush_batch(&mut batch_key, &mut batch_segs);
+                step = flush_batch(&mut batch_key, &mut batch_items);
+                if step.backpressured {
+                    let defer = should_defer_fq_single_requeue(step.requeue.as_slice(), &item);
+                    step.single_requeue = Some((item, defer));
+                    return step;
+                }
                 batch_key = Some(key);
             }
-            if batch_segs.try_reserve(1).is_ok() {
-                let _ = batch_segs.try_push(pkt.segment);
-                return;
+            if batch_items.try_reserve(1).is_ok() {
+                let _ = batch_items.try_push(item);
+                if batch_items.len() >= crate::qdisc::FQ_MAX_COALESCE_BATCH {
+                    return flush_batch(&mut batch_key, &mut batch_items);
+                }
+                return step;
             }
-            // Memory pressure on scratch batch: flush accumulated segments then send directly.
-            flush_batch(&mut batch_key, &mut batch_segs);
-            let _ = transmit_tcp_segment_opts_pinned(
-                pkt.src_ip,
-                pkt.dst_ip,
-                pkt.segment.as_slice(),
-                pkt.net_ns_id,
-                pkt.ttl,
-                pkt.tx_device_pin,
-            );
+            // Memory pressure on scratch batch: flush any accumulated same-key
+            // segments (note: `batch_items` is already empty if key just changed,
+            // so `step.settled` holds at most `FQ_MAX_COALESCE_BATCH - 1` entries).
+            if !batch_items.is_empty() {
+                let mut flush_step = flush_batch(&mut batch_key, &mut batch_items);
+                if flush_step.backpressured {
+                    let defer =
+                        should_defer_fq_single_requeue(flush_step.requeue.as_slice(), &item);
+                    flush_step.single_requeue = Some((item, defer));
+                    return flush_step;
+                }
+                for &(slot_idx, net_ns_id, ok_sent) in &flush_step.settled[..flush_step.settled_len]
+                {
+                    step.push_settled(slot_idx, net_ns_id, ok_sent);
+                }
+            }
+            match transmit_tcp_segment_opts_pinned(
+                item.item.payload.src_ip,
+                item.item.payload.dst_ip,
+                item.item.payload.segment.as_slice(),
+                item.item.payload.net_ns_id,
+                item.item.payload.ttl,
+                item.item.payload.tx_device_pin,
+            ) {
+                Ok(()) => step.push_settled(item.slot_idx, item.net_ns_id, true),
+                Err(TxError::QueueFull) => {
+                    step.backpressured = true;
+                    step.single_requeue = Some((item, true));
+                }
+                Err(_) => step.push_settled(item.slot_idx, item.net_ns_id, false),
+            }
+            step
         }
-        None => {
-            flush_batch(&mut batch_key, &mut batch_segs);
-        }
+        None => flush_batch(&mut batch_key, &mut batch_items),
     })
 }
 
 /// Transmit a batch of serialized TCP segments with BBR/CUBIC `sch_fq` EDT pacing
-/// on off-box `eth0` routes, falling back to `transmit_tcp_batch_opts` for loopback,
-/// local, virtual-interface, or unpaced (`pacing_rate_bps == 0`) traffic.
+/// on off-box `eth0` routes. Loopback, local, and virtual-interface routes transmit
+/// directly; unpaced (`pacing_rate_bps == 0`) off-box batches transmit directly
+/// unless any segment's flow currently has queued/cooling or actively flushing FQ
+/// state (preserving per-flow ordering and pacing debt across rate transitions).
 #[allow(clippy::too_many_arguments)]
 pub fn transmit_tcp_batch_paced_opts(
     src_ip: Option<Ipv4Addr>,
@@ -12868,17 +13237,7 @@ pub fn transmit_tcp_batch_paced_opts(
     if pacing_rate_bps == 0 {
         let mut any_live_or_inflight = false;
         for seg in segments.as_slice() {
-            let (src_port, dst_port) = if seg.len() >= 4 {
-                let s = seg.as_slice();
-                (
-                    u16::from_be_bytes([s[0], s[1]]),
-                    u16::from_be_bytes([s[2], s[3]]),
-                )
-            } else {
-                (0, 0)
-            };
-            let flow_hash =
-                crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port);
+            let flow_hash = tcp_v4_flow_hash(net_ns_id, effective_src, dst_ip, seg.as_slice());
             if crate::qdisc::fq_has_live_or_inflight_flow_v4(net_ns_id, flow_hash) {
                 any_live_or_inflight = true;
                 break;
@@ -12903,22 +13262,13 @@ pub fn transmit_tcp_batch_paced_opts(
     drop(dev_auth);
     let seg_count = segments.len();
     for seg in segments {
-        let (src_port, dst_port) = if seg.len() >= 4 {
-            let s = seg.as_slice();
-            (
-                u16::from_be_bytes([s[0], s[1]]),
-                u16::from_be_bytes([s[2], s[3]]),
-            )
-        } else {
-            (0, 0)
-        };
-        let flow_hash =
-            crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port);
+        let flow_hash = tcp_v4_flow_hash(net_ns_id, effective_src, dst_ip, seg.as_slice());
         let item = crate::qdisc::FqTxTcpSegment {
             src_ip,
             dst_ip,
             net_ns_id,
             ttl,
+            mss,
             tx_device_pin,
             segment: seg,
         };
@@ -12926,15 +13276,12 @@ pub fn transmit_tcp_batch_paced_opts(
             crate::qdisc::fq_enqueue_tcp_v4(flow_hash, item, pacing_rate_bps, now_ns)
         {
             // Fall back to direct unpaced TX when the shared qdisc flow table or
-            // global packet pool is saturated / under memory pressure so sibling
-            // namespaces never silently lose segments.
-            if matches!(
+            // global packet pool is saturated / under memory pressure AND this
+            // flow has no queued/flushing packets that direct TX would overtake.
+            if should_fallback_direct_tx(
                 err,
-                crate::qdisc::FqEnqueueError::FlowTableFull
-                    | crate::qdisc::FqEnqueueError::GlobalLimit
-                    | crate::qdisc::FqEnqueueError::NoMemory
-            ) && !crate::qdisc::fq_has_live_or_inflight_flow_v4(net_ns_id, flow_hash)
-            {
+                crate::qdisc::fq_has_live_or_inflight_flow_v4(net_ns_id, flow_hash),
+            ) {
                 let _ = transmit_tcp_segment_opts_pinned(
                     rejected.src_ip,
                     rejected.dst_ip,
@@ -12953,9 +13300,11 @@ pub fn transmit_tcp_batch_paced_opts(
 /// Transmit a serialized TCP segment paced through the `sch_fq` Fair Queueing
 /// EDT pacing qdisc using `pacing_rate_bps` (computed from BBR or CUBIC).
 ///
-/// Loopback and unpaced (`pacing_rate_bps == 0`) segments transmit immediately;
-/// paced off-box segments are stamped with an EDT and any ready packets
-/// (`edt_ns <= now_ns`) are drained immediately.
+/// Loopback, local, and virtual-interface routes transmit immediately; unpaced
+/// (`pacing_rate_bps == 0`) off-box segments transmit immediately unless the
+/// flow currently holds queued/cooling or actively flushing FQ state (in which
+/// case they pass through FQ to preserve per-flow ordering and pacing debt).
+/// Paced off-box segments are stamped with an EDT and ready packets are drained.
 pub fn transmit_tcp_paced_opts(
     src_ip: Option<Ipv4Addr>,
     dst_ip: Ipv4Addr,
@@ -12987,18 +13336,8 @@ pub fn transmit_tcp_paced_opts(
         return transmit_tcp_segment_opts(src_ip, dst_ip, segment.as_slice(), net_ns_id, ttl);
     }
     let cfg = tx_net_config(net_ns_id)?;
-    let (src_port, dst_port) = if segment.len() >= 4 {
-        let s = segment.as_slice();
-        (
-            u16::from_be_bytes([s[0], s[1]]),
-            u16::from_be_bytes([s[2], s[3]]),
-        )
-    } else {
-        (0, 0)
-    };
     let effective_src = src_ip.unwrap_or(cfg.our_ip);
-    let flow_hash =
-        crate::qdisc::fq_flow_hash_v4(net_ns_id, effective_src, dst_ip, src_port, dst_port);
+    let flow_hash = tcp_v4_flow_hash(net_ns_id, effective_src, dst_ip, segment.as_slice());
     if pacing_rate_bps == 0 && !crate::qdisc::fq_has_live_or_inflight_flow_v4(net_ns_id, flow_hash)
     {
         return transmit_tcp_segment_opts(src_ip, dst_ip, segment.as_slice(), net_ns_id, ttl);
@@ -13014,6 +13353,7 @@ pub fn transmit_tcp_paced_opts(
         dst_ip,
         net_ns_id,
         ttl,
+        mss: 0,
         tx_device_pin,
         segment,
     };
@@ -13024,15 +13364,12 @@ pub fn transmit_tcp_paced_opts(
         }
         Err((err, rejected)) => {
             // Preserve forward progress under qdisc flow-table/global/memory pressure
-            // by falling back to direct unpaced transmission, while honoring explicit
-            // per-flow limit / horizon pacing drops cleanly.
-            if matches!(
+            // by falling back to direct unpaced transmission when this flow has no
+            // queued/flushing packets, while honoring per-flow limit / horizon drops.
+            if should_fallback_direct_tx(
                 err,
-                crate::qdisc::FqEnqueueError::FlowTableFull
-                    | crate::qdisc::FqEnqueueError::GlobalLimit
-                    | crate::qdisc::FqEnqueueError::NoMemory
-            ) && !crate::qdisc::fq_has_live_or_inflight_flow_v4(net_ns_id, flow_hash)
-            {
+                crate::qdisc::fq_has_live_or_inflight_flow_v4(net_ns_id, flow_hash),
+            ) {
                 transmit_tcp_segment_opts_pinned(
                     rejected.src_ip,
                     rejected.dst_ip,
@@ -13041,6 +13378,8 @@ pub fn transmit_tcp_paced_opts(
                     rejected.ttl,
                     rejected.tx_device_pin,
                 )
+            } else if err == crate::qdisc::FqEnqueueError::DeviceStale {
+                Err(TxError::FirewallDenied)
             } else {
                 Err(TxError::QueueFull)
             }
@@ -17788,7 +18127,8 @@ pub fn rx_ingress_poll_throttled(now_ms: u64) -> usize {
 /// * `now_ms` - Current time in milliseconds
 ///
 /// # Returns
-/// Number of expired fragment queues + conntrack flows reclaimed
+/// Total expired fragment queues, conntrack flows, NAT bindings, and idle FQ
+/// flow buckets reclaimed during this tick.
 pub fn handle_timer_tick(now_ms: u64) -> usize {
     // Run the conntrack expiry sweep here too. `handle_timer_tick`
     // is the already-rate-driven per-tick netns garbage-reclaim entry; previously
@@ -21942,5 +22282,173 @@ mod tests {
             Err(TxError::InvalidBuffer)
         );
         let _ = crate::vlan::delete_vlan(0, vlan_if);
+    }
+
+    #[test]
+    fn fq_stack_mss_clamping_fallback_policy_and_flow_hash() {
+        // 1. Effective FQ batch MSS honors per-connection MSS and clamps to interface MTU.
+        assert_eq!(effective_fq_batch_mss(536, 1500), 536);
+        assert_eq!(effective_fq_batch_mss(0, 1500), 1460);
+        assert_eq!(effective_fq_batch_mss(1460, 900), 860);
+        assert_eq!(effective_fq_batch_mss(536, 900), 536);
+
+        // 2. Fallback policy permits direct TX ONLY for table/global/memory pressure
+        //    when the flow has no live/in-flight FQ packets; per-flow limit and
+        //    horizon errors never bypass FQ.
+        for err in [
+            crate::qdisc::FqEnqueueError::FlowTableFull,
+            crate::qdisc::FqEnqueueError::GlobalLimit,
+            crate::qdisc::FqEnqueueError::NoMemory,
+        ] {
+            assert!(should_fallback_direct_tx(err, false));
+            assert!(!should_fallback_direct_tx(err, true));
+        }
+        for err in [
+            crate::qdisc::FqEnqueueError::FlowLimit,
+            crate::qdisc::FqEnqueueError::HorizonExceeded,
+            crate::qdisc::FqEnqueueError::DeviceStale,
+        ] {
+            assert!(!should_fallback_direct_tx(err, false));
+            assert!(!should_fallback_direct_tx(err, true));
+        }
+
+        // 3. `tcp_v4_flow_hash` matches `fq_flow_hash_v4` with extracted TCP ports
+        //    and safely handles short slices.
+        let mut hdr = [0u8; 20];
+        hdr[0..2].copy_from_slice(&12345u16.to_be_bytes());
+        hdr[2..4].copy_from_slice(&443u16.to_be_bytes());
+        let src = Ipv4Addr([10, 0, 2, 15]);
+        let dst = Ipv4Addr([198, 51, 100, 1]);
+        assert_eq!(
+            tcp_v4_flow_hash(3, src, dst, &hdr),
+            crate::qdisc::fq_flow_hash_v4(3, src, dst, 12345, 443)
+        );
+        assert_eq!(
+            tcp_v4_flow_hash(3, src, dst, &[1, 2]),
+            crate::qdisc::fq_flow_hash_v4(3, src, dst, 0, 0)
+        );
+    }
+
+    #[test]
+    fn fq_batch_flush_helper_preserves_partial_settled_suffix_and_drops() {
+        mm::publish_heap_budgets();
+        let key: FqBatchKey = (
+            0,
+            Some(Ipv4Addr([10, 0, 2, 15])),
+            Ipv4Addr([198, 51, 100, 1]),
+            0,
+            64,
+            1460,
+            Some((0, 1)),
+        );
+        let mk_tok = |slot_idx: u32, tag: u8| crate::qdisc::FqInflightItem {
+            item: crate::qdisc::FqDequeueItem {
+                flow_hash: 0xabc,
+                edt_ns: 1_000,
+                pkt_len: 100,
+                payload: crate::qdisc::FqTxTcpSegment {
+                    src_ip: key.1,
+                    dst_ip: key.2,
+                    net_ns_id: key.3,
+                    ttl: key.4,
+                    mss: key.5,
+                    tx_device_pin: key.6,
+                    segment: WirePacket::try_copy_from_slice(&[tag; 20]).unwrap(),
+                },
+            },
+            net_ns_id: key.3,
+            slot_idx,
+            next_pkt_time_ns: 1_000,
+            credit_delta: -100,
+            prev_new_flow_streak: 0,
+        };
+
+        // 1. Multi-packet batch: pkt 0 OK, pkt 1 terminal drop, pkt 2..=3 backpressured!
+        let mut items = mm::AdmittedVec::new(mm::HeapClass::SocketObject);
+        for (i, tag) in [1u8, 2, 3, 4].into_iter().enumerate() {
+            items
+                .try_push(mk_tok(i as u32, tag))
+                .map_err(|(e, _)| e)
+                .expect("push batch item");
+        }
+        let mut active_key = Some(key);
+        let step = flush_fq_batch_with_sender(
+            &mut active_key,
+            &mut items,
+            |_k, slice| {
+                assert_eq!(slice.len(), 4);
+                let mut out = BatchTxOutcome::default();
+                out.record_one(true);
+                out.record_one(false);
+                out.backpressured_from = Some(2);
+                out
+            },
+            |_k, _first| panic!("multi-packet batch must call send_batch"),
+        );
+        assert!(active_key.is_none());
+        assert!(items.is_empty());
+        assert!(step.backpressured);
+        assert_eq!(step.settled_len, 2);
+        assert_eq!(step.settled[0], (0, 0, true));
+        assert_eq!(step.settled[1], (1, 0, false));
+        assert_eq!(step.requeue.len(), 2);
+        assert_eq!(
+            step.requeue.as_slice()[0].item.payload.segment.as_slice()[0],
+            3
+        );
+        assert_eq!(
+            step.requeue.as_slice()[1].item.payload.segment.as_slice()[0],
+            4
+        );
+
+        // 2. Single-packet backpressure moves item by ownership with zero extra alloc.
+        let mut single_items = mm::AdmittedVec::new(mm::HeapClass::SocketObject);
+        single_items
+            .try_push(mk_tok(7, 9))
+            .map_err(|(e, _)| e)
+            .expect("push single item");
+        let mut single_key = Some(key);
+        let single_step = flush_fq_batch_with_sender(
+            &mut single_key,
+            &mut single_items,
+            |_k, _slice| panic!("single-packet batch must call send_single"),
+            |_k, _first| Err(TxError::QueueFull),
+        );
+        assert!(single_step.backpressured);
+        assert_eq!(single_step.settled_len, 0);
+        assert_eq!(single_step.requeue.len(), 1);
+        assert_eq!(single_step.requeue.as_slice()[0].slot_idx, 7);
+
+        // 3. Single-packet terminal drop records settled_ok = false.
+        let mut drop_items = mm::AdmittedVec::new(mm::HeapClass::SocketObject);
+        drop_items
+            .try_push(mk_tok(8, 10))
+            .map_err(|(e, _)| e)
+            .expect("push drop item");
+        let mut drop_key = Some(key);
+        let drop_step = flush_fq_batch_with_sender(
+            &mut drop_key,
+            &mut drop_items,
+            |_k, _slice| panic!("single-packet batch must call send_single"),
+            |_k, _first| Err(TxError::FirewallDenied),
+        );
+        assert!(!drop_step.backpressured);
+        assert_eq!(drop_step.settled_len, 1);
+        assert_eq!(drop_step.settled[0], (8, 0, false));
+        assert!(drop_step.requeue.is_empty());
+
+        // 4. Production single-requeue defer predicate: defers ONLY same-flow
+        //    tokens (`slot_idx` match) while keeping unrelated sibling flows on
+        //    the identical `(src_ip, dst_ip, ns, ttl, mss, tx_device_pin)` immediate.
+        let same_flow_tok = mk_tok(7, 11);
+        let sibling_flow_tok = mk_tok(99, 12);
+        assert!(should_defer_fq_single_requeue(
+            single_step.requeue.as_slice(),
+            &same_flow_tok
+        ));
+        assert!(!should_defer_fq_single_requeue(
+            single_step.requeue.as_slice(),
+            &sibling_flow_tok
+        ));
     }
 }

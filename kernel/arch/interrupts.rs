@@ -5122,6 +5122,16 @@ extern "C" fn timer_irq_exit_user(
         }
     }
 
+    // If a paced `sch_fq` TX deadline matured while CPU-bound Ring-3 code was
+    // running without syscalls, drain or wake `SoftirqVec::NetTx` now on the
+    // task's own kernel stack (zero kernel locks held, `!in_irq()`) before
+    // returning to user mode.
+    if kernel_core::softirq::has_pending_net_tx_softirq() {
+        x86_interrupts::enable();
+        kernel_core::softirq::drain_or_wake_net_tx_on_user_irq_exit();
+        x86_interrupts::disable();
+    }
+
     // Check need_resched with IRQs off immediately before iretq.
     //
     // VULNERABILITY: The previous code only called request_resched_from_irq() which sets

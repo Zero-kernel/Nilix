@@ -6880,6 +6880,7 @@ mod tests {
 
     #[test]
     fn ooo_contiguous_tail_append_copies_linearly_and_preserves_timestamps() {
+        let _payload_guard = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let run_case = |count: usize, seg_len: usize| -> usize {
             let mut tcb = TcpControlBlock::new_client(
@@ -6951,6 +6952,7 @@ mod tests {
 
     #[test]
     fn ack_and_rack_visit_constant_segments_regardless_of_send_buffer_depth() {
+        let _payload_guard = crate::SOCKET_PAYLOAD_HEAVY_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let measure = |queue_len: usize| -> (usize, usize) {
             let mut tcb = TcpControlBlock::new_client(
