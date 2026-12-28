@@ -107,11 +107,13 @@ pub struct BridgeLinkSnapshot {
 #[derive(Debug, Clone, Copy)]
 pub struct BridgeForwardPlan {
     pub bridge_ifindex: u32,
+    pub bridge_link_gen: u64,
     pub bridge_mac: EthAddr,
     pub bridge_mtu: u32,
     pub bridge_up: bool,
     pub deliver_local: bool,
     pub egress_ports: [u32; MAX_BRIDGE_PORTS],
+    pub egress_port_gens: [u64; MAX_BRIDGE_PORTS],
     pub egress_count: usize,
 }
 
@@ -119,6 +121,11 @@ impl BridgeForwardPlan {
     #[inline]
     pub fn egress_slice(&self) -> &[u32] {
         &self.egress_ports[..self.egress_count]
+    }
+
+    #[inline]
+    pub fn egress_gens_slice(&self) -> &[u64] {
+        &self.egress_port_gens[..self.egress_count]
     }
 }
 
@@ -173,8 +180,9 @@ struct BridgeDevice {
 
 struct BridgeRegistry {
     bridges: AdmittedMap<u32, BridgeDevice>,
-    /// Reverse index: `port_ifindex -> (net_ns_id, bridge_ifindex)` for O(log N) master lookup.
-    port_master: AdmittedMap<u32, (u64, u32)>,
+    /// Reverse index: `port_ifindex -> (net_ns_id, bridge_ifindex, port_link_gen)`
+    /// for O(log N) master lookup and generation-pinned forwarding.
+    port_master: AdmittedMap<u32, (u64, u32, u64)>,
     next_ifindex_hint: u32,
 }
 
@@ -433,9 +441,11 @@ pub fn add_bridge_port(
     if !port_valid {
         return Err(BridgeError::InvalidPort);
     }
+    let port_link_gen =
+        crate::ifindex_link_generation(ns_id, port_ifindex).ok_or(BridgeError::InvalidPort)?;
 
     let mut reg = BRIDGE_REGISTRY.write();
-    if let Some(&(existing_ns, existing_br)) = reg.port_master.get(&port_ifindex) {
+    if let Some(&(existing_ns, existing_br, _)) = reg.port_master.get(&port_ifindex) {
         if existing_ns == ns_id && existing_br == bridge_ifindex {
             return Ok(());
         }
@@ -468,7 +478,7 @@ pub fn add_bridge_port(
     }
     if reg
         .port_master
-        .try_insert(port_ifindex, (ns_id, bridge_ifindex))
+        .try_insert(port_ifindex, (ns_id, bridge_ifindex, port_link_gen))
         .is_err()
     {
         if let Some(br) = reg.bridges.get_mut(&bridge_ifindex) {
@@ -494,7 +504,7 @@ pub(crate) fn preflight_reserve_bridge_port_admin_locked(
         return Err(BridgeError::InvalidPort);
     }
     let mut reg = BRIDGE_REGISTRY.write();
-    if let Some(&(existing_ns, existing_br)) = reg.port_master.get(&port_ifindex) {
+    if let Some(&(existing_ns, existing_br, _)) = reg.port_master.get(&port_ifindex) {
         if existing_ns == ns_id && existing_br == bridge_ifindex {
             return Ok(());
         }
@@ -536,20 +546,25 @@ pub(crate) fn commit_reserved_bridge_port_admin_locked(
     ns_id: u64,
     bridge_ifindex: u32,
     port_ifindex: u32,
+    port_link_gen: u64,
 ) {
     let mut reg = BRIDGE_REGISTRY.write();
     let old_bridge = if let Some(entry) = reg.port_master.get_mut(&port_ifindex) {
         if entry.0 == old_ns_id {
             let prev_br = entry.1;
-            *entry = (ns_id, bridge_ifindex);
+            *entry = (ns_id, bridge_ifindex, port_link_gen);
             Some(prev_br)
         } else {
             None
         }
     } else {
-        let _ = reg
+        let inserted = reg
             .port_master
-            .insert_unique_reserved(port_ifindex, (ns_id, bridge_ifindex));
+            .insert_unique_reserved(port_ifindex, (ns_id, bridge_ifindex, port_link_gen));
+        debug_assert!(
+            inserted.is_ok(),
+            "preflight_reserve_bridge_port_admin_locked must reserve port_master capacity"
+        );
         None
     };
     if let Some(prev_br) = old_bridge {
@@ -566,7 +581,11 @@ pub(crate) fn commit_reserved_bridge_port_admin_locked(
         .filter(|b| b.net_ns_id == ns_id)
     {
         if !br.ports.as_slice().contains(&port_ifindex) {
-            let _ = br.ports.push_reserved(port_ifindex);
+            let pushed = br.ports.push_reserved(port_ifindex);
+            debug_assert!(
+                pushed.is_ok(),
+                "preflight_reserve_bridge_port_admin_locked must reserve br.ports capacity"
+            );
         }
     }
 }
@@ -618,8 +637,9 @@ fn purge_port_learned_entries(br: &mut BridgeDevice, port_ifindex: u32) {
 /// Detach a port from its master bridge regardless of namespace (used on device destruction).
 /// Also purges all FDB and learned IP->MAC entries pointing to `port_ifindex`.
 pub fn detach_bridge_port(port_ifindex: u32) {
+    let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
     let mut reg = BRIDGE_REGISTRY.write();
-    let Some((_, bridge_ifindex)) = reg.port_master.remove(&port_ifindex) else {
+    let Some((_, bridge_ifindex, _)) = reg.port_master.remove(&port_ifindex) else {
         return;
     };
     if let Some(br) = reg.bridges.get_mut(&bridge_ifindex) {
@@ -631,18 +651,25 @@ pub fn detach_bridge_port(port_ifindex: u32) {
 }
 
 /// Detach a port from its master bridge ONLY if the port is currently enslaved inside `ns_id`.
-/// Prevents cross-namespace detachment when a netlink caller supplies a foreign `ifindex`
-/// or when a device is concurrently moved and re-enslaved in another namespace.
+/// Serialized under `VIRTUAL_IFACE_ADMIN_LOCK` so concurrent detaches cannot reclaim capacity
+/// reserved by an in-flight namespace migration preflight.
 pub fn detach_bridge_port_in_ns(ns_id: u64, port_ifindex: u32) {
+    let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+    detach_bridge_port_in_ns_admin_locked(ns_id, port_ifindex);
+}
+
+/// Internal variant of [`detach_bridge_port_in_ns`] for callers already holding
+/// `VIRTUAL_IFACE_ADMIN_LOCK`.
+pub(crate) fn detach_bridge_port_in_ns_admin_locked(ns_id: u64, port_ifindex: u32) {
     let mut reg = BRIDGE_REGISTRY.write();
     let matches_ns = reg
         .port_master
         .get(&port_ifindex)
-        .is_some_and(|&(owner_ns, _)| owner_ns == ns_id);
+        .is_some_and(|&(owner_ns, _, _)| owner_ns == ns_id);
     if !matches_ns {
         return;
     }
-    let Some((_, bridge_ifindex)) = reg.port_master.remove(&port_ifindex) else {
+    let Some((_, bridge_ifindex, _)) = reg.port_master.remove(&port_ifindex) else {
         return;
     };
     if let Some(br) = reg.bridges.get_mut(&bridge_ifindex) {
@@ -655,10 +682,23 @@ pub fn detach_bridge_port_in_ns(ns_id: u64, port_ifindex: u32) {
 
 /// Return the master bridge `ifindex` for `port_ifindex` inside `ns_id`, if enslaved.
 pub fn bridge_master_of(ns_id: u64, port_ifindex: u32) -> Option<u32> {
+    bridge_master_of_gen(ns_id, port_ifindex, None)
+}
+
+/// Return the master bridge `ifindex` for `port_ifindex` inside `ns_id`,
+/// optionally verifying the enslaved port's `link_gen`.
+pub fn bridge_master_of_gen(
+    ns_id: u64,
+    port_ifindex: u32,
+    expected_port_gen: Option<u64>,
+) -> Option<u32> {
     let reg = BRIDGE_REGISTRY.read();
     reg.port_master
         .get(&port_ifindex)
-        .and_then(|&(owner_ns, br_idx)| (owner_ns == ns_id).then_some(br_idx))
+        .and_then(|&(owner_ns, br_idx, port_gen)| {
+            (owner_ns == ns_id && expected_port_gen.map_or(true, |g| port_gen == g))
+                .then_some(br_idx)
+        })
 }
 
 /// Update administrative flags (`IFF_UP`) on a bridge device.
@@ -1095,8 +1135,12 @@ pub fn bridge_forward_decision_gen(
     now_ms: u64,
 ) -> Option<BridgeForwardPlan> {
     let mut reg = BRIDGE_REGISTRY.write();
-    let br = reg
-        .bridges
+    let BridgeRegistry {
+        bridges,
+        port_master,
+        ..
+    } = &mut *reg;
+    let br = bridges
         .get_mut(&bridge_ifindex)
         .filter(|b| b.net_ns_id == ns_id && expected_gen.map_or(true, |g| b.link_gen == g))?;
     if let Some(port) = ingress_port {
@@ -1109,11 +1153,13 @@ pub fn bridge_forward_decision_gen(
     if !bridge_up {
         return Some(BridgeForwardPlan {
             bridge_ifindex,
+            bridge_link_gen: br.link_gen,
             bridge_mac: br.mac,
             bridge_mtu: br.mtu,
             bridge_up: false,
             deliver_local: false,
             egress_ports: [0; MAX_BRIDGE_PORTS],
+            egress_port_gens: [0; MAX_BRIDGE_PORTS],
             egress_count: 0,
         });
     }
@@ -1124,11 +1170,13 @@ pub fn bridge_forward_decision_gen(
     if frame_bytes > max_frame_bytes {
         return Some(BridgeForwardPlan {
             bridge_ifindex,
+            bridge_link_gen: br.link_gen,
             bridge_mac: br.mac,
             bridge_mtu: br.mtu,
             bridge_up: true,
             deliver_local: false,
             egress_ports: [0; MAX_BRIDGE_PORTS],
+            egress_port_gens: [0; MAX_BRIDGE_PORTS],
             egress_count: 0,
         });
     }
@@ -1171,11 +1219,13 @@ pub fn bridge_forward_decision_gen(
 
     let mut plan = BridgeForwardPlan {
         bridge_ifindex,
+        bridge_link_gen: br.link_gen,
         bridge_mac: br.mac,
         bridge_mtu: br.mtu,
         bridge_up: true,
         deliver_local: false,
         egress_ports: [0; MAX_BRIDGE_PORTS],
+        egress_port_gens: [0; MAX_BRIDGE_PORTS],
         egress_count: 0,
     };
 
@@ -1194,6 +1244,9 @@ pub fn bridge_forward_decision_gen(
                 if br.ports.as_slice().contains(&entry.port_ifindex) {
                     if ingress_port != Some(entry.port_ifindex) {
                         plan.egress_ports[0] = entry.port_ifindex;
+                        plan.egress_port_gens[0] = port_master
+                            .get(&entry.port_ifindex)
+                            .map_or(0, |&(_, _, g)| g);
                         plan.egress_count = 1;
                     }
                     // Unicast hit on another port: no local delivery unless dst_mac == bridge_mac.
@@ -1219,6 +1272,8 @@ pub fn bridge_forward_decision_gen(
         }
         if plan.egress_count < MAX_BRIDGE_PORTS {
             plan.egress_ports[plan.egress_count] = port;
+            plan.egress_port_gens[plan.egress_count] =
+                port_master.get(&port).map_or(0, |&(_, _, g)| g);
             plan.egress_count += 1;
         }
     }
@@ -1248,7 +1303,7 @@ pub fn bridge_drain_ns(ns_id: u64) -> DrainedBridges {
     loop {
         let mut orphan_ports = [0u32; 32];
         let mut orphan_len = 0usize;
-        for (&port, &(owner_ns, _)) in reg.port_master.iter() {
+        for (&port, &(owner_ns, _, _)) in reg.port_master.iter() {
             if owner_ns == ns_id {
                 orphan_ports[orphan_len] = port;
                 orphan_len += 1;

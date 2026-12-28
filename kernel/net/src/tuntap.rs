@@ -627,7 +627,7 @@ pub fn detach_tuntap(
             }
         }
         if deleted {
-            crate::bridge::detach_bridge_port_in_ns(ns_id, ifindex);
+            crate::bridge::detach_bridge_port_in_ns_admin_locked(ns_id, ifindex);
             cascade_vlans = crate::vlan::remove_vlans_for_parent_locked(ns_id, ifindex);
         }
     }
@@ -656,6 +656,19 @@ pub fn enqueue_kernel_to_tuntap(
     payload: &[u8],
     ethertype: u16,
 ) -> Result<(), TunTapError> {
+    enqueue_kernel_to_tuntap_gen(ns_id, ifindex, None, payload, ethertype)
+}
+
+/// Enqueue a packet from the kernel network stack into a TUN/TAP device's RX
+/// queue, optionally verifying `expected_gen` under the same `TUNTAP_REGISTRY`
+/// write guard that commits the packet.
+pub fn enqueue_kernel_to_tuntap_gen(
+    ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
+    payload: &[u8],
+    ethertype: u16,
+) -> Result<(), TunTapError> {
     if payload.is_empty() || payload.len() > MAX_TUNTAP_PACKET_BYTES {
         return Err(TunTapError::InvalidPacket);
     }
@@ -665,7 +678,7 @@ pub fn enqueue_kernel_to_tuntap(
         let dev = reg
             .devices
             .get_mut(&ifindex)
-            .filter(|d| d.net_ns_id == ns_id)
+            .filter(|d| d.net_ns_id == ns_id && expected_gen.map_or(true, |g| d.link_gen == g))
             .ok_or(TunTapError::NotFound)?;
         if (dev.admin_flags & IFF_UP) == 0 || !dev.attached {
             return Err(TunTapError::LinkDown);
@@ -1108,7 +1121,7 @@ pub fn tuntap_drain_ns(ns_id: u64) {
         }
 
         for &ifindex in &removed_ifindices[..len] {
-            crate::bridge::detach_bridge_port_in_ns(ns_id, ifindex);
+            crate::bridge::detach_bridge_port_in_ns_admin_locked(ns_id, ifindex);
         }
     }
 

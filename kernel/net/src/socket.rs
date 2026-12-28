@@ -5004,38 +5004,44 @@ impl SocketState {
             .is_some_and(|ts| ts.cleanup_in_progress)
     }
 
-    /// Record the external link `(ifindex, peer_mac)` for an off-host IPv6 peer.
+    /// Record the external link `(ifindex, peer_mac, expected_gen)` for an off-host IPv6 peer.
     ///
-    /// For virtual links, revalidates live registry ownership while holding
-    /// `self.meta` (compatible with lock order `socket.meta -> virtual_registry.read()`,
-    /// since deletion drops virtual registry write locks before `purge_ifindex`
-    /// locks `socket.meta`) so concurrent RX cannot republish a purged route.
-    pub(crate) fn set_v6_egress_route(&self, ifindex: u32, peer_mac: [u8; 6]) {
+    /// Revalidates that `(self.net_ns_id, ifindex)` still belongs to the exact
+    /// link generation `expected_gen` while holding `self.meta` (compatible with
+    /// lock order `socket.meta -> virtual_registry.read()`, since deletion drops
+    /// virtual registry write locks before `purge_ifindex` locks `socket.meta`)
+    /// so stale/delayed RX cannot republish a route onto a recycled or moved-back link.
+    pub(crate) fn set_v6_egress_route(&self, ifindex: u32, peer_mac: [u8; 6], expected_gen: u64) {
         if ifindex != crate::route::IFINDEX_LO {
             let mut meta = self.meta.lock();
-            let Some(link_gen) = crate::ifindex_link_generation(self.net_ns_id.0, ifindex) else {
+            if crate::ifindex_link_generation(self.net_ns_id.0, ifindex) != Some(expected_gen) {
                 return;
-            };
-            meta.v6_egress_route = Some((ifindex, peer_mac, link_gen));
+            }
+            meta.v6_egress_route = Some((ifindex, peer_mac, expected_gen));
         }
     }
 
-    /// Populate the initial external link `(ifindex, peer_mac)` on a newly
+    /// Populate the initial external link `(ifindex, peer_mac, expected_gen)` on a newly
     /// published SYN-cookie child only if a subsequent RX segment has not
     /// already refreshed `v6_egress_route`.
     ///
-    /// Revalidates live virtual-interface ownership under `self.meta` just like
+    /// Revalidates exact link generation under `self.meta` just like
     /// [`Self::set_v6_egress_route`].
-    pub(crate) fn init_v6_egress_route_if_unset(&self, ifindex: u32, peer_mac: [u8; 6]) {
+    pub(crate) fn init_v6_egress_route_if_unset(
+        &self,
+        ifindex: u32,
+        peer_mac: [u8; 6],
+        expected_gen: u64,
+    ) {
         if ifindex != crate::route::IFINDEX_LO {
             let mut meta = self.meta.lock();
             if meta.v6_egress_route.is_some() {
                 return;
             }
-            let Some(link_gen) = crate::ifindex_link_generation(self.net_ns_id.0, ifindex) else {
+            if crate::ifindex_link_generation(self.net_ns_id.0, ifindex) != Some(expected_gen) {
                 return;
-            };
-            meta.v6_egress_route = Some((ifindex, peer_mac, link_gen));
+            }
+            meta.v6_egress_route = Some((ifindex, peer_mac, expected_gen));
         }
     }
 
@@ -23551,7 +23557,7 @@ impl SocketTable {
     }
 
     /// Process one incoming IPv6 TCP segment along with optional external link
-    /// provenance `(ingress_ifindex, peer_mac)` for off-host egress routing.
+    /// provenance `(ingress_ifindex, peer_mac, ingress_link_gen)` for off-host egress routing.
     pub fn handle_tcp_v6_segment_on_if(
         &self,
         net_ns_id: NamespaceId,
@@ -23559,7 +23565,7 @@ impl SocketTable {
         dst_ip6: crate::ipv6::Ipv6Addr,
         header: &TcpHeader,
         payload: &[u8],
-        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr, u64)>,
     ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
         let mut accepted = 0usize;
         self.handle_tcp_v6_segment_on_if_inner(
@@ -23583,7 +23589,7 @@ impl SocketTable {
         listener: &SocketArc,
         key: TcpV6ConnKey,
         header: &TcpHeader,
-        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr, u64)>,
         now: u64,
     ) -> bool {
         let single = [Some(listener.clone())];
@@ -23601,7 +23607,7 @@ impl SocketTable {
         key: TcpV6ConnKey,
         header: &TcpHeader,
         payload: &[u8],
-        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr, u64)>,
         now: u64,
     ) -> CookieCompleteV6 {
         if listeners.is_empty() {
@@ -23715,9 +23721,9 @@ impl SocketTable {
                 // in `self.sockets` so the registry check linearizes with
                 // `SocketTable::purge_ifindex`, and only if a newer RX segment
                 // has not already refreshed the child's learned route.
-                if let Some((ifindex, mac)) = ingress_link {
+                if let Some((ifindex, mac, link_gen)) = ingress_link {
                     if let Some(published_child) = self.get(child_id) {
-                        published_child.init_v6_egress_route_if_unset(ifindex, mac.0);
+                        published_child.init_v6_egress_route_if_unset(ifindex, mac.0, link_gen);
                     }
                 }
                 self.created.fetch_add(1, Ordering::Relaxed);
@@ -23786,7 +23792,7 @@ impl SocketTable {
         dst_ip6: crate::ipv6::Ipv6Addr,
         header: &TcpHeader,
         payload: &[u8],
-        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr, u64)>,
         accepted_out: &mut usize,
     ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
         let conn_key = (
@@ -24292,8 +24298,8 @@ impl SocketTable {
                 }
 
                 if refresh_egress_route {
-                    if let Some((ifindex, peer_mac)) = ingress_link {
-                        sock.set_v6_egress_route(ifindex, peer_mac.0);
+                    if let Some((ifindex, peer_mac, link_gen)) = ingress_link {
+                        sock.set_v6_egress_route(ifindex, peer_mac.0, link_gen);
                     }
                 }
 
@@ -24497,8 +24503,8 @@ impl SocketTable {
                                 }
                                 child.bind_local_v6(dst_ip6, header.dst_port, false);
                                 child.set_remote_v6(src_ip6, header.src_port);
-                                if let Some((ifindex, peer_mac)) = ingress_link {
-                                    child.set_v6_egress_route(ifindex, peer_mac.0);
+                                if let Some((ifindex, peer_mac, link_gen)) = ingress_link {
+                                    child.set_v6_egress_route(ifindex, peer_mac.0, link_gen);
                                 }
                                 let inserted_conn = self
                                     .try_insert_v6_tcp_conn_accounted(conn_key, &child, false)
@@ -31512,6 +31518,7 @@ mod tests {
             checksum: 0,
             urgent_ptr: 0,
         };
+        let va_gen = crate::ifindex_link_generation(ns_a, va).expect("va link_gen");
         let (_, _, syn_ack_ext_raw) = table
             .handle_tcp_v6_segment_on_if(
                 NamespaceId(ns_a),
@@ -31519,7 +31526,7 @@ mod tests {
                 server_ll6,
                 &syn_ext,
                 &[],
-                Some((va, vb_snap.mac)),
+                Some((va, vb_snap.mac, va_gen)),
             )
             .expect("off-host v6 SYN-ACK");
         let syn_ack_ext = crate::tcp::parse_tcp_header(&syn_ack_ext_raw).expect("parse SYN-ACK");
@@ -31541,7 +31548,7 @@ mod tests {
             server_ll6,
             &ack_ext,
             &[],
-            Some((va, vb_snap.mac)),
+            Some((va, vb_snap.mac, va_gen)),
         );
         let ext_child = table
             .poll_accept_ready(&ext_listener)

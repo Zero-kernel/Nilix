@@ -110,7 +110,9 @@ impl VlanSnapshot {
 #[derive(Debug, Clone, Copy)]
 pub struct VlanTxTarget {
     pub vlan_ifindex: u32,
+    pub link_gen: u64,
     pub parent_ifindex: u32,
+    pub parent_link_gen: u64,
     pub vlan_id: u16,
     pub mtu: u32,
     pub mac: EthAddr,
@@ -123,6 +125,7 @@ struct VlanEntry {
     quota_owner: Option<u32>,
     net_ns_id: u64,
     parent_ifindex: u32,
+    parent_link_gen: u64,
     vlan_id: u16,
     name: [u8; 16],
     name_len: usize,
@@ -312,6 +315,8 @@ pub fn create_vlan(
     if !parent_valid {
         return Err(VlanError::NotFound);
     }
+    let parent_link_gen =
+        crate::ifindex_link_generation(net_ns_id, parent_ifindex).ok_or(VlanError::NotFound)?;
 
     // Verify namespace-wide name uniqueness across sibling virtual registries
     // using zero-allocation checks (never bypassed by OOM) before locking VLAN_REGISTRY.
@@ -388,6 +393,7 @@ pub fn create_vlan(
         link_gen: crate::alloc_virtual_link_gen(),
         net_ns_id,
         parent_ifindex,
+        parent_link_gen,
         vlan_id,
         name: name_buf,
         name_len,
@@ -713,6 +719,14 @@ pub fn lookup_vlan_by_parent_and_vid(
     parent_ifindex: u32,
     vlan_id: u16,
 ) -> Option<u32> {
+    lookup_vlan_by_parent_and_vid_gen(net_ns_id, parent_ifindex, vlan_id).map(|(idx, _)| idx)
+}
+
+pub fn lookup_vlan_by_parent_and_vid_gen(
+    net_ns_id: u64,
+    parent_ifindex: u32,
+    vlan_id: u16,
+) -> Option<(u32, u64)> {
     let reg = VLAN_REGISTRY.read();
     for entry in reg.by_index.values() {
         if entry.net_ns_id == net_ns_id
@@ -720,7 +734,7 @@ pub fn lookup_vlan_by_parent_and_vid(
             && entry.vlan_id == vlan_id
             && (entry.flags & IFF_UP) != 0
         {
-            return Some(entry.ifindex);
+            return Some((entry.ifindex, entry.link_gen));
         }
     }
     None
@@ -757,7 +771,9 @@ pub fn resolve_vlan_tx_gen(
     }
     Some(VlanTxTarget {
         vlan_ifindex: entry.ifindex,
+        link_gen: entry.link_gen,
         parent_ifindex: entry.parent_ifindex,
+        parent_link_gen: entry.parent_link_gen,
         vlan_id: entry.vlan_id,
         mtu: entry.mtu,
         mac: entry.mac,
@@ -928,6 +944,7 @@ mod tests {
             quota_owner: None,
             net_ns_id: 903_001,
             parent_ifindex: crate::route::IFINDEX_ETH0,
+            parent_link_gen: 0,
             vlan_id: 10,
             name,
             name_len: 4,

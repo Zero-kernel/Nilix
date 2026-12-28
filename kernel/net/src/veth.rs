@@ -95,6 +95,7 @@ pub struct VethTxPeer {
     pub src_mac: EthAddr,
     pub src_ip: Option<Ipv4Addr>,
     pub peer_ifindex: u32,
+    pub peer_link_gen: u64,
     pub peer_ns_id: u64,
     pub peer_mac: EthAddr,
     pub mtu: u32,
@@ -489,8 +490,14 @@ pub fn delete_veth_link(ns_id: u64, ifindex: u32) -> Result<DeletedVethPair, Vet
         // Detach deleted veth endpoints from any master bridge and cascade-remove
         // any VLAN sub-interfaces under VIRTUAL_IFACE_ADMIN_LOCK
         // (after releasing VETH_REGISTRY, preserving strict admin -> leaf lock ordering).
-        crate::bridge::detach_bridge_port_in_ns(deleted.local_ns_id, deleted.local_ifindex);
-        crate::bridge::detach_bridge_port_in_ns(deleted.peer_ns_id, deleted.peer_ifindex);
+        crate::bridge::detach_bridge_port_in_ns_admin_locked(
+            deleted.local_ns_id,
+            deleted.local_ifindex,
+        );
+        crate::bridge::detach_bridge_port_in_ns_admin_locked(
+            deleted.peer_ns_id,
+            deleted.peer_ifindex,
+        );
         let mut deleted = deleted;
         deleted.local_vlans =
             crate::vlan::remove_vlans_for_parent_locked(deleted.local_ns_id, deleted.local_ifindex);
@@ -589,7 +596,7 @@ pub fn move_veth_to_ns_with_master(
             )
             .map_err(VethMoveError::Bridge)?;
         }
-        let guard = {
+        let (guard, new_link_gen) = {
             let mut reg = VETH_REGISTRY.write();
             let quota_owner = crate::socket::quota_owner(target_ns_id);
             let (retiring_tenants, retiring_counts) =
@@ -614,6 +621,7 @@ pub fn move_veth_to_ns_with_master(
             if !guard.try_reserve_move(cur_ns_id, ifindex) {
                 return Err(VethMoveError::Veth(VethError::Busy));
             }
+            let new_link_gen = crate::alloc_virtual_link_gen();
             if let Some(ep) = reg.endpoints.get_mut(&ifindex) {
                 for a in ep.addrs.as_slice() {
                     if old_ip_len < old_ips.len() {
@@ -622,7 +630,7 @@ pub fn move_veth_to_ns_with_master(
                     }
                 }
                 ep.net_ns_id = target_ns_id;
-                ep.link_gen = crate::alloc_virtual_link_gen();
+                ep.link_gen = new_link_gen;
                 ep.quota_owner = quota_owner;
                 ep.addrs.clear();
                 // Linux brings moved veth devices DOWN in the destination namespace
@@ -631,7 +639,7 @@ pub fn move_veth_to_ns_with_master(
             } else {
                 return Err(VethMoveError::Veth(VethError::NotFound));
             }
-            guard
+            (guard, new_link_gen)
         };
         // Detach from any bridge in `cur_ns_id` and infallibly commit any
         // reserved destination bridge enslavement under `_admin`.
@@ -641,9 +649,10 @@ pub fn move_veth_to_ns_with_master(
                 target_ns_id,
                 master_br,
                 ifindex,
+                new_link_gen,
             );
         } else {
-            crate::bridge::detach_bridge_port_in_ns(cur_ns_id, ifindex);
+            crate::bridge::detach_bridge_port_in_ns_admin_locked(cur_ns_id, ifindex);
         }
         let vlans = crate::vlan::remove_vlans_for_parent_locked(cur_ns_id, ifindex);
         (vlans, guard)
@@ -864,6 +873,7 @@ pub fn resolve_veth_tx_peer_gen(
         src_mac: src.mac,
         src_ip: src.addrs.as_slice().first().map(|a| a.addr),
         peer_ifindex: peer.ifindex,
+        peer_link_gen: peer.link_gen,
         peer_ns_id: peer.net_ns_id,
         peer_mac: peer.mac,
         mtu: src.mtu.min(peer.mtu),
@@ -968,7 +978,7 @@ where
             // Detach the peer port from any surviving bridge and cascade-remove
             // its VLANs under VIRTUAL_IFACE_ADMIN_LOCK before releasing the lock.
             if let Some((peer_ns_id, peer_ifindex)) = peer_info {
-                crate::bridge::detach_bridge_port_in_ns(peer_ns_id, peer_ifindex);
+                crate::bridge::detach_bridge_port_in_ns_admin_locked(peer_ns_id, peer_ifindex);
                 drained_vlans =
                     crate::vlan::remove_vlans_for_parent_locked(peer_ns_id, peer_ifindex);
             }
@@ -1217,14 +1227,28 @@ mod tests {
             Ok(())
         );
         // R14: Initial SYN-cookie route helper sets an unset route, does not
-        // overwrite a newer learned route, and rejects deleted virtual links.
+        // overwrite a newer learned route, and rejects deleted or stale-generation links.
         let mac_a = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xee];
         let mac_b = [0x02, 0xaa, 0xbb, 0xcc, 0xdd, 0xff];
-        sock_v6.init_v6_egress_route_if_unset(b_idx, mac_b);
+        let a_gen = crate::ifindex_link_generation(ns, a_idx).expect("a_idx gen");
+        let b_gen = crate::ifindex_link_generation(ns, b_idx).expect("b_idx gen");
+        sock_v6.init_v6_egress_route_if_unset(b_idx, mac_b, b_gen.wrapping_add(999));
+        assert_eq!(
+            sock_v6.v6_egress_route_snapshot(),
+            None,
+            "stale link_gen must not populate v6_egress_route"
+        );
+        sock_v6.init_v6_egress_route_if_unset(b_idx, mac_b, b_gen);
         assert_eq!(sock_v6.v6_egress_route_snapshot(), Some((b_idx, mac_b)));
-        sock_v6.set_v6_egress_route(a_idx, mac_a);
+        sock_v6.set_v6_egress_route(a_idx, mac_a, a_gen.wrapping_add(999));
+        assert_eq!(
+            sock_v6.v6_egress_route_snapshot(),
+            Some((b_idx, mac_b)),
+            "stale link_gen must not overwrite v6_egress_route"
+        );
+        sock_v6.set_v6_egress_route(a_idx, mac_a, a_gen);
         assert_eq!(sock_v6.v6_egress_route_snapshot(), Some((a_idx, mac_a)));
-        sock_v6.init_v6_egress_route_if_unset(b_idx, mac_b);
+        sock_v6.init_v6_egress_route_if_unset(b_idx, mac_b, b_gen);
         assert_eq!(
             sock_v6.v6_egress_route_snapshot(),
             Some((a_idx, mac_a)),
@@ -1286,9 +1310,9 @@ mod tests {
         // R2 + R14: Cached `v6_egress_route` is cleared AND cannot be republished
         // via either `set_v6_egress_route` or `init_v6_egress_route_if_unset`.
         assert_eq!(sock_v6.v6_egress_route_snapshot(), None);
-        sock_v6.set_v6_egress_route(a_idx, mac_a);
+        sock_v6.set_v6_egress_route(a_idx, mac_a, a_gen);
         assert_eq!(sock_v6.v6_egress_route_snapshot(), None);
-        sock_v6.init_v6_egress_route_if_unset(a_idx, mac_a);
+        sock_v6.init_v6_egress_route_if_unset(a_idx, mac_a, a_gen);
         assert_eq!(sock_v6.v6_egress_route_snapshot(), None);
 
         // R4: Loopback UDPv6 connection with unrelated scope `a_idx` stays valid.
