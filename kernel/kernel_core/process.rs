@@ -29375,6 +29375,19 @@ fn publish_zombie_locked(proc: &mut Process, exit_code: i32) {
 /// default signal, user fault, seccomp kill, bad signal frame) and end its
 /// whole thread group. Same contract as `terminate_self_and_halt`; plain
 /// `exit` keeps using that one and leaves sibling threads running.
+#[inline]
+fn prepare_group_fatal_termination(p: &mut Process, explicit_sig: Option<u8>) {
+    p.group_fatal = true;
+    if let Some(sig) = explicit_sig {
+        if sig != 0 && p.term_sig == 0 {
+            p.term_sig = sig;
+        }
+    }
+    if p.term_sig != 0 {
+        p.thread_group.record_term_sig_if_unset(p.term_sig as u32);
+    }
+}
+
 pub fn terminate_group_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
     // Enable interrupts BEFORE acquiring blocking PROCESS_TABLE/Process locks
     // so exception callers arriving with IF=0 never AB-BA deadlock against SMP
@@ -29382,22 +29395,29 @@ pub fn terminate_group_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
     x86_64::instructions::interrupts::enable();
     if let Some(process) = get_process(pid) {
         let mut p = process.lock();
-        p.group_fatal = true;
-        // Every `terminate_group_self_and_halt()` caller is a fatal signal /
-        // exception / seccomp-kill termination passing `128 + sig` (never a
-        // plain `SYS_exit` / `SYS_exit_group` numeric exit code). Populate
-        // both `p.term_sig` and `ThreadGroup::group_term_sig` unconditionally
-        // so `NotDeliverable` exception paths and `RLIMIT_CORE == 0` never
-        // lose fatal signal identity for a later last-live sibling.
-        if p.term_sig == 0 && exit_code > 128 && exit_code <= 128 + 64 {
-            p.term_sig = (exit_code - 128) as u8;
-        }
-        if p.term_sig != 0 {
-            p.thread_group.record_term_sig_if_unset(p.term_sig as u32);
-        }
+        // Publish `p.term_sig` to `ThreadGroup::group_term_sig` only when the
+        // caller already established signal death (never infer a signal from
+        // numeric `exit_code`, because ptrace fault-stop returns can carry a
+        // plain `exit_group(137..=192)` status).
+        prepare_group_fatal_termination(&mut p, None);
     }
     // Write ELF core dump (if signal is core-dumping, RLIMIT_CORE > 0, and dumpable)
     // with interrupts enabled and all L5 locks released before teardown destroys VMAs.
+    let _ = crate::coredump::maybe_write_coredump(pid, exit_code);
+    terminate_self_and_halt(pid, exit_code)
+}
+
+/// Terminate the current task and its whole thread group with an explicit fatal
+/// signal number (for `NotDeliverable` user exceptions, seccomp `KillProcess`,
+/// exec fatal failure, and `userfaultfd` signal kills whose callers have not
+/// already populated `Process::term_sig`).
+pub fn terminate_group_with_signal_and_halt(pid: ProcessId, sig: u8) -> ! {
+    x86_64::instructions::interrupts::enable();
+    if let Some(process) = get_process(pid) {
+        let mut p = process.lock();
+        prepare_group_fatal_termination(&mut p, Some(sig));
+    }
+    let exit_code = 128 + i32::from(sig);
     let _ = crate::coredump::maybe_write_coredump(pid, exit_code);
     terminate_self_and_halt(pid, exit_code)
 }
@@ -39337,26 +39357,60 @@ mod cap_clone_reconcile_tests {
         assert_eq!(compute_pid1_group_exit_code(0, 0, 11, Some(0)), 139);
 
         // 3b. Three-thread group with RLIMIT_CORE == 0: leader A exits 0,
-        // non-leader B dies of SIGSEGV (publishing `record_term_sig_if_unset`),
+        // non-leader B dies of genuine SIGSEGV via `prepare_group_fatal_termination(..., Some(11))`,
         // and sibling C becomes the last live member with `term_sig == 0`
         // (received via `pending_exit_code = 139`). Both `CI-EXIT` completion
         // code AND accounting exit status MUST reflect SIGSEGV (139 / 11).
-        let tg = ThreadGroup::new();
-        tg.record_acct_leader_exit(0, 0, 0);
-        tg.record_term_sig_if_unset(11);
-        let (grp_sig, grp_dumped) = tg.coredump_outcome();
+        let mut fatal_sibling = Process::new(103, 1, alloc::string::String::from("sigsegv"), 10);
+        fatal_sibling.thread_group.record_acct_leader_exit(0, 0, 0);
+        prepare_group_fatal_termination(&mut fatal_sibling, Some(11));
+        assert_eq!(fatal_sibling.term_sig, 11);
+        let (grp_sig, grp_dumped) = fatal_sibling.thread_group.coredump_outcome();
         assert_eq!(grp_sig, 11);
         assert!(!grp_dumped);
         assert_eq!(
-            compute_pid1_group_exit_code(139, 0, grp_sig, tg.acct_leader_raw_exit_code()),
+            compute_pid1_group_exit_code(
+                139,
+                0,
+                grp_sig,
+                fatal_sibling.thread_group.acct_leader_raw_exit_code()
+            ),
             139
         );
         let acct_exit_code = if grp_sig != 0 {
             (grp_sig as i32) | if grp_dumped { 0x80 } else { 0 }
         } else {
-            tg.acct_leader_wait_status().unwrap_or(0)
+            fatal_sibling
+                .thread_group
+                .acct_leader_wait_status()
+                .unwrap_or(0)
         };
         assert_eq!(acct_exit_code, 11);
+
+        // 3c. Ordinary `exit_group(139)` delivered to a ptrace-stopped sibling
+        // via `terminate_group_self_and_halt` (`explicit_sig = None`, `term_sig = 0`)
+        // MUST NOT be misclassified as SIGSEGV: `term_sig` and `group_term_sig`
+        // remain 0, preserving numeric wait status `0x8b00` and `AXSIG == 0`.
+        let mut ptrace_sibling = Process::new(104, 1, alloc::string::String::from("ptraced"), 10);
+        ptrace_sibling
+            .thread_group
+            .record_acct_leader_exit(0, (139 & 0xff) << 8, 139);
+        prepare_group_fatal_termination(&mut ptrace_sibling, None);
+        assert_eq!(ptrace_sibling.term_sig, 0);
+        assert_eq!(ptrace_sibling.thread_group.coredump_outcome(), (0, false));
+        assert_eq!(
+            ptrace_sibling.thread_group.acct_leader_wait_status(),
+            Some(0x8b00)
+        );
+        assert_eq!(
+            compute_pid1_group_exit_code(
+                139,
+                ptrace_sibling.term_sig,
+                0,
+                ptrace_sibling.thread_group.acct_leader_raw_exit_code()
+            ),
+            139
+        );
 
         // 4. `sample_acct_vsize_kb` sums pure virtual spans (ELF segments
         // including unfaulted BSS/demand pages, stack, vvar/vDSO, brk, and

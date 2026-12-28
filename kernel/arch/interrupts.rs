@@ -2079,7 +2079,7 @@ extern "C" fn divide_error_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 136);
+                    kernel_core::process::terminate_group_with_signal_and_halt(pid, 8);
                 }
             }
         }
@@ -2710,7 +2710,7 @@ extern "C" fn invalid_opcode_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 132);
+                    kernel_core::process::terminate_group_with_signal_and_halt(pid, 4);
                 }
             }
         }
@@ -3030,7 +3030,7 @@ extern "C" fn general_protection_fault_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 139);
+                    kernel_core::process::terminate_group_with_signal_and_halt(pid, 11);
                 }
             }
         }
@@ -3810,8 +3810,8 @@ extern "C" fn page_fault_handler(
                     let cur_cpu = cpu_local::try_current_cpu_id_gs_fast()
                         .unwrap_or_else(cpu_local::current_cpu_id);
                     trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cur_cpu);
-                    let exit_code = if user_file_sigbus { 135 } else { 139 };
-                    kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+                    let sig = if user_file_sigbus { 7 } else { 11 };
+                    kernel_core::process::terminate_group_with_signal_and_halt(pid, sig);
                 }
             }
         }
@@ -4013,7 +4013,7 @@ extern "C" fn x87_floating_point_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 136);
+                    kernel_core::process::terminate_group_with_signal_and_halt(pid, 8);
                 }
             }
         }
@@ -4087,7 +4087,7 @@ extern "C" fn alignment_check_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 135);
+                    kernel_core::process::terminate_group_with_signal_and_halt(pid, 7);
                 }
             }
         }
@@ -4175,7 +4175,7 @@ extern "C" fn simd_floating_point_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 136);
+                    kernel_core::process::terminate_group_with_signal_and_halt(pid, 8);
                 }
             }
         }

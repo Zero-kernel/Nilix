@@ -5612,7 +5612,17 @@ mod tests {
         drop(file);
         drop(root);
         drop(fs);
-        let remount = Fat32Fs::mount(dev.inner.clone()).expect("remount");
+        let remount_dev: Arc<dyn BlockDevice> = dev.inner.clone();
+        let remount_lease_key = Arc::as_ptr(&remount_dev) as *const () as usize;
+        let remount = Fat32Fs::mount_with_options(
+            remount_dev,
+            remount_lease_key,
+            Fat32MountOptions {
+                readonly: true,
+                ..Fat32MountOptions::default()
+            },
+        )
+        .expect("remount ro");
         let remount_root = remount.root_inode();
         let remount_empty = remount
             .lookup(&remount_root, "empty.log")

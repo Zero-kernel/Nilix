@@ -5118,6 +5118,9 @@ fn try_dispatch_tier1_leaf(
                         && target == suid
                         && fsuid_eq_euid
                     {
+                        if (cap_eff & (1u64 << crate::process::CAP_SETUID)) != 0 {
+                            crate::process::mark_current_acct_su();
+                        }
                         Ok(0)
                     } else {
                         sys_setuid(target)
@@ -5131,6 +5134,9 @@ fn try_dispatch_tier1_leaf(
                         && target == sgid
                         && fsgid_eq_egid
                     {
+                        if (cap_eff & (1u64 << crate::process::CAP_SETGID)) != 0 {
+                            crate::process::mark_current_acct_su();
+                        }
                         Ok(0)
                     } else {
                         sys_setgid(target)
@@ -5169,6 +5175,9 @@ fn try_dispatch_tier1_leaf(
                     let suid_unchanged =
                         (r_u == u32::MAX && (e_u == u32::MAX || e_u == ruid)) || suid == euid;
                     if root_ns && same_r && same_e && suid_unchanged && fsuid_eq_euid {
+                        if (cap_eff & (1u64 << crate::process::CAP_SETUID)) != 0 {
+                            crate::process::mark_current_acct_su();
+                        }
                         Ok(0)
                     } else {
                         sys_setreuid(r_u, e_u)
@@ -5182,6 +5191,9 @@ fn try_dispatch_tier1_leaf(
                     let sgid_unchanged =
                         (r_g == u32::MAX && (e_g == u32::MAX || e_g == rgid)) || sgid == egid;
                     if root_ns && same_r && same_e && sgid_unchanged && fsgid_eq_egid {
+                        if (cap_eff & (1u64 << crate::process::CAP_SETGID)) != 0 {
+                            crate::process::mark_current_acct_su();
+                        }
                         Ok(0)
                     } else {
                         sys_setregid(r_g, e_g)
@@ -5202,13 +5214,17 @@ fn try_dispatch_tier1_leaf(
                 117 => {
                     let (r_u, e_u, s_u) = (arg0 as u32, arg1 as u32, arg2 as u32);
                     let all_noop = r_u == u32::MAX && e_u == u32::MAX && s_u == u32::MAX;
-                    if all_noop
-                        || (root_ns
-                            && (r_u == u32::MAX || r_u == ruid)
-                            && (e_u == u32::MAX || e_u == euid)
-                            && (s_u == u32::MAX || s_u == suid)
-                            && fsuid_eq_euid)
+                    if all_noop {
+                        Ok(0)
+                    } else if root_ns
+                        && (r_u == u32::MAX || r_u == ruid)
+                        && (e_u == u32::MAX || e_u == euid)
+                        && (s_u == u32::MAX || s_u == suid)
+                        && fsuid_eq_euid
                     {
+                        if (cap_eff & (1u64 << crate::process::CAP_SETUID)) != 0 {
+                            crate::process::mark_current_acct_su();
+                        }
                         Ok(0)
                     } else {
                         sys_setresuid(r_u, e_u, s_u)
@@ -5217,13 +5233,17 @@ fn try_dispatch_tier1_leaf(
                 119 => {
                     let (r_g, e_g, s_g) = (arg0 as u32, arg1 as u32, arg2 as u32);
                     let all_noop = r_g == u32::MAX && e_g == u32::MAX && s_g == u32::MAX;
-                    if all_noop
-                        || (root_ns
-                            && (r_g == u32::MAX || r_g == rgid)
-                            && (e_g == u32::MAX || e_g == egid)
-                            && (s_g == u32::MAX || s_g == sgid)
-                            && fsgid_eq_egid)
+                    if all_noop {
+                        Ok(0)
+                    } else if root_ns
+                        && (r_g == u32::MAX || r_g == rgid)
+                        && (e_g == u32::MAX || e_g == egid)
+                        && (s_g == u32::MAX || s_g == sgid)
+                        && fsgid_eq_egid
                     {
+                        if (cap_eff & (1u64 << crate::process::CAP_SETGID)) != 0 {
+                            crate::process::mark_current_acct_su();
+                        }
                         Ok(0)
                     } else {
                         sys_setresgid(r_g, e_g, s_g)
@@ -6303,7 +6323,7 @@ fn syscall_dispatcher_full(
             // reaping can reclaim the PCB allocation and its admission slot.
             drop(entry_proc);
             if matches!(verdict.action, seccomp::SeccompAction::KillProcess) {
-                crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+                crate::process::terminate_group_with_signal_and_halt(pid, 31);
             } else {
                 terminate_self_and_halt(pid, 128 + 31);
             }

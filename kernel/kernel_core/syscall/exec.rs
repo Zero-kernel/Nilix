@@ -580,7 +580,7 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
         terminate_self_and_halt(pid, exit_code);
     }
     if result.is_err() {
-        crate::process::terminate_group_self_and_halt(pid, signal_exit_code(Signal::SIGSEGV));
+        crate::process::terminate_group_with_signal_and_halt(pid, Signal::SIGSEGV.as_u8());
     }
     result
 }

@@ -3828,7 +3828,7 @@ pub(super) fn deliver_seccomp_trap_signal(
     syscall_num: u64,
 ) -> i64 {
     let Some(proc_arc) = entry_proc.or_else(|| get_process(pid)) else {
-        crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+        crate::process::terminate_group_with_signal_and_halt(pid, 31);
     };
 
     let mut is_traced = false;
@@ -3840,13 +3840,13 @@ pub(super) fn deliver_seccomp_trap_signal(
             if let Some(code) = crate::process::take_pending_process_exit(pid) {
                 terminate_self_and_halt(pid, code);
             }
-            crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+            crate::process::terminate_group_with_signal_and_halt(pid, 31);
         }
         if proc.exec_in_progress {
             drop(proc);
             drop(proc_arc);
             let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
-            crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+            crate::process::terminate_group_with_signal_and_halt(pid, 31);
         }
 
         let (live_fp, live_owner) = current_syscall_frame_binding();
@@ -3858,7 +3858,7 @@ pub(super) fn deliver_seccomp_trap_signal(
             drop(proc);
             drop(proc_arc);
             let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
-            crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+            crate::process::terminate_group_with_signal_and_halt(pid, 31);
         }
         publish_syscall_frame_binding(proc.saved_frame_ptr, proc.saved_frame_owner);
         let saved_frame_ptr = proc.saved_frame_ptr;
@@ -3925,7 +3925,7 @@ pub(super) fn deliver_seccomp_trap_signal(
                     drop(proc);
                     drop(proc_arc);
                     let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
-                    crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+                    crate::process::terminate_group_with_signal_and_halt(pid, 31);
                 }
             }
         }
@@ -3938,7 +3938,7 @@ pub(super) fn deliver_seccomp_trap_signal(
     let installed = finish_signal_tail_step(pid, &mut result, &mut no_restart, proc_arc, step);
     if !installed && !is_traced {
         let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
-        crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+        crate::process::terminate_group_with_signal_and_halt(pid, 31);
     }
 
     if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {

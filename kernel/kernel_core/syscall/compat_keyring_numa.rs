@@ -527,17 +527,28 @@ pub(super) fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> SyscallResult
         IOPRIO_WHO_PROCESS => {
             let target_pid = resolve_user_pid_in_caller_ns(caller_pid, who, true)?;
             let target = get_process(target_pid).ok_or(SyscallError::ESRCH)?;
-            let mut tp = target.lock();
-            if target_pid != caller_pid && !is_nice_admin {
-                let tc_arc = tp.shared_credentials();
-                let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-                if tp.user_ns.id().raw() != caller_user_ns_id
-                    || (tc.uid != caller_euid && tc.euid != caller_euid)
-                {
-                    return Err(SyscallError::EPERM);
+            let mut used_priv = false;
+            {
+                let mut tp = target.lock();
+                if target_pid != caller_pid {
+                    let owned_by_caller = {
+                        let tc_arc = tp.shared_credentials();
+                        let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                        tp.user_ns.id().raw() == caller_user_ns_id
+                            && (tc.uid == caller_euid || tc.euid == caller_euid)
+                    };
+                    if !owned_by_caller {
+                        if !is_nice_admin {
+                            return Err(SyscallError::EPERM);
+                        }
+                        used_priv = true;
+                    }
                 }
+                tp.ioprio = ioprio as u16;
             }
-            tp.ioprio = ioprio as u16;
+            if used_priv {
+                crate::process::mark_current_acct_su();
+            }
             Ok(0)
         }
         IOPRIO_WHO_PGRP => {
@@ -555,44 +566,55 @@ pub(super) fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> SyscallResult
                     None => who as ProcessId,
                 }
             };
-            let table = crate::process::PROCESS_TABLE.lock();
-            let mut matched = 0usize;
-            for slot in table.iter() {
-                let Some(proc_arc) = slot else { continue };
-                let p = proc_arc.lock();
-                if let Some(ref ns) = caller_pid_ns {
-                    if ns.lookup_ns_pid(p.pid).is_none() {
+            let mut used_priv = false;
+            {
+                let table = crate::process::PROCESS_TABLE.lock();
+                let mut matched = 0usize;
+                for slot in table.iter() {
+                    let Some(proc_arc) = slot else { continue };
+                    let p = proc_arc.lock();
+                    if let Some(ref ns) = caller_pid_ns {
+                        if ns.lookup_ns_pid(p.pid).is_none() {
+                            continue;
+                        }
+                    }
+                    if p.thread_group.pgid() != target_pgid {
                         continue;
                     }
+                    matched += 1;
+                    if p.pid != caller_pid {
+                        let owned_by_caller = {
+                            let tc_arc = p.shared_credentials();
+                            let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                            p.user_ns.id().raw() == caller_user_ns_id
+                                && (tc.uid == caller_euid || tc.euid == caller_euid)
+                        };
+                        if !owned_by_caller {
+                            if !is_nice_admin {
+                                return Err(SyscallError::EPERM);
+                            }
+                            used_priv = true;
+                        }
+                    }
                 }
-                if p.thread_group.pgid() != target_pgid {
-                    continue;
+                if matched == 0 {
+                    return Err(SyscallError::ESRCH);
                 }
-                matched += 1;
-                if p.pid != caller_pid && !is_nice_admin {
-                    let tc_arc = p.shared_credentials();
-                    let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-                    if p.user_ns.id().raw() != caller_user_ns_id
-                        || (tc.uid != caller_euid && tc.euid != caller_euid)
-                    {
-                        return Err(SyscallError::EPERM);
+                for slot in table.iter() {
+                    let Some(proc_arc) = slot else { continue };
+                    let mut p = proc_arc.lock();
+                    if let Some(ref ns) = caller_pid_ns {
+                        if ns.lookup_ns_pid(p.pid).is_none() {
+                            continue;
+                        }
+                    }
+                    if p.thread_group.pgid() == target_pgid {
+                        p.ioprio = ioprio as u16;
                     }
                 }
             }
-            if matched == 0 {
-                return Err(SyscallError::ESRCH);
-            }
-            for slot in table.iter() {
-                let Some(proc_arc) = slot else { continue };
-                let mut p = proc_arc.lock();
-                if let Some(ref ns) = caller_pid_ns {
-                    if ns.lookup_ns_pid(p.pid).is_none() {
-                        continue;
-                    }
-                }
-                if p.thread_group.pgid() == target_pgid {
-                    p.ioprio = ioprio as u16;
-                }
+            if used_priv {
+                crate::process::mark_current_acct_su();
             }
             Ok(0)
         }
@@ -601,50 +623,56 @@ pub(super) fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> SyscallResult
                 return Err(SyscallError::ESRCH);
             }
             let target_uid = if who == 0 { caller_uid } else { who as u32 };
-            if !is_nice_admin && target_uid != caller_euid && target_uid != caller_uid {
+            let cross_user = target_uid != caller_euid && target_uid != caller_uid;
+            if cross_user && !is_nice_admin {
                 return Err(SyscallError::EPERM);
             }
-            let table = crate::process::PROCESS_TABLE.lock();
-            let mut matched = 0usize;
-            for slot in table.iter() {
-                let Some(proc_arc) = slot else { continue };
-                let p = proc_arc.lock();
-                if let Some(ref ns) = caller_pid_ns {
-                    if ns.lookup_ns_pid(p.pid).is_none() {
+            {
+                let table = crate::process::PROCESS_TABLE.lock();
+                let mut matched = 0usize;
+                for slot in table.iter() {
+                    let Some(proc_arc) = slot else { continue };
+                    let p = proc_arc.lock();
+                    if let Some(ref ns) = caller_pid_ns {
+                        if ns.lookup_ns_pid(p.pid).is_none() {
+                            continue;
+                        }
+                    }
+                    if p.user_ns.id().raw() != caller_user_ns_id {
                         continue;
                     }
-                }
-                if p.user_ns.id().raw() != caller_user_ns_id {
-                    continue;
-                }
-                let tc_arc = p.shared_credentials();
-                let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-                if tc.uid == target_uid {
-                    matched += 1;
-                }
-            }
-            if matched == 0 {
-                return Err(SyscallError::ESRCH);
-            }
-            for slot in table.iter() {
-                let Some(proc_arc) = slot else { continue };
-                let mut p = proc_arc.lock();
-                if let Some(ref ns) = caller_pid_ns {
-                    if ns.lookup_ns_pid(p.pid).is_none() {
-                        continue;
-                    }
-                }
-                if p.user_ns.id().raw() != caller_user_ns_id {
-                    continue;
-                }
-                let matches_uid = {
                     let tc_arc = p.shared_credentials();
                     let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-                    tc.uid == target_uid
-                };
-                if matches_uid {
-                    p.ioprio = ioprio as u16;
+                    if tc.uid == target_uid {
+                        matched += 1;
+                    }
                 }
+                if matched == 0 {
+                    return Err(SyscallError::ESRCH);
+                }
+                for slot in table.iter() {
+                    let Some(proc_arc) = slot else { continue };
+                    let mut p = proc_arc.lock();
+                    if let Some(ref ns) = caller_pid_ns {
+                        if ns.lookup_ns_pid(p.pid).is_none() {
+                            continue;
+                        }
+                    }
+                    if p.user_ns.id().raw() != caller_user_ns_id {
+                        continue;
+                    }
+                    let matches_uid = {
+                        let tc_arc = p.shared_credentials();
+                        let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+                        tc.uid == target_uid
+                    };
+                    if matches_uid {
+                        p.ioprio = ioprio as u16;
+                    }
+                }
+            }
+            if cross_user {
+                crate::process::mark_current_acct_su();
             }
             Ok(0)
         }

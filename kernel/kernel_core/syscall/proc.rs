@@ -17,22 +17,15 @@ pub(super) fn sys_exit(exit_code: i32) -> SyscallResult {
         // Removed duplicate hook_task_exit() call.
         // terminate_process() is the sole call site for the LSM exit hook,
         // preventing double-fire in audit logs.
-        // Keep PID 1 completion oracles and abnormal exits always
-        // logged; downgrade routine non-init clean exits to Debug to eliminate
-        // IRQ-masked global serial spinlock contention on thread-churn bursts.
-        // When thread group 1 has live sibling threads, do not emit the
-        // canonical `Process 1 exited with code <N>` line on an early leader
-        // `SYS_exit`, because a later sibling's fatal termination can change
-        // the final group completion code logged in `CI-EXIT`.
-        let early_pid1_leader_exit = pid == 1
-            && crate::process::with_process_ref(pid, |p| p.lock().thread_group.live() > 1)
-                .unwrap_or(false);
-        if early_pid1_leader_exit {
-            klog!(
-                Debug,
-                "Thread group 1 leader exited early with code {}",
-                exit_code
-            );
+        // Keep abnormal exits always logged; downgrade routine non-init clean
+        // exits to Debug to eliminate IRQ-masked global serial spinlock
+        // contention on thread-churn bursts.
+        // For PID 1, always use a non-canonical diagnostic here so
+        // `terminate_process()`'s last-live `is_pid1_group_exit` branch is the
+        // sole emitter of `Process 1 terminated with exit code <N>` matching
+        // `CI-EXIT pid=1 code=<N>` regardless of multithreaded SMP exit order.
+        if pid == 1 {
+            klog!(Debug, "Thread group 1 leader called exit({})", exit_code);
         } else if crate::process::should_klog_process_exit_always(pid, exit_code) {
             klog_always!("Process {} exited with code {}", pid, exit_code);
         } else {

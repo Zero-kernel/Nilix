@@ -876,7 +876,7 @@ pub fn handle_userfault_block(
             drop(_cleanup);
             drop(guard);
             drop(uffd);
-            crate::process::terminate_group_self_and_halt(pid, 128 + sig as i32);
+            crate::process::terminate_group_with_signal_and_halt(pid, sig as u8);
         }
         if let Some(ref g) = guard {
             let _ = g.wait_with_timeout(Some(50_000_000));
