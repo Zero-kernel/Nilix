@@ -52,6 +52,7 @@ const FATTR_SIZE: u32 = 1 << 3;
 const FATTR_ATIME: u32 = 1 << 4;
 const FATTR_MTIME: u32 = 1 << 5;
 const RENAME_NOREPLACE: u32 = 1 << 0;
+const RENAME_EXCHANGE: u32 = 1 << 1;
 const RENAME_WHITEOUT: u32 = 1 << 2;
 
 const FUSE_ATTR_LEN: usize = 88;
@@ -312,6 +313,10 @@ pub struct FuseInode {
     /// inode so `Drop` never loses a `FORGET` behind `FUSE_RELEASE` barriers
     /// and never allocates heap on drop.
     final_forget: Option<FuseFinalForgetNode>,
+    /// Set when VFS confirms final removal (unlink of last link, rmdir, or
+    /// overwrite), so `Drop` retires inode-scoped `inotify`/`fanotify` watches
+    /// at actual final reclamation even if an open FD survived publication.
+    unlinked: AtomicBool,
 }
 
 impl FuseFs {
@@ -350,6 +355,7 @@ impl FuseFs {
             file_type: FileType::Directory,
             nlookup: AtomicU64::new(1),
             final_forget: None,
+            unlinked: AtomicBool::new(false),
         })
         .map_err(|_| FsError::NoMem)?;
 
@@ -437,6 +443,22 @@ impl FuseFs {
             .map_err(map_fuse_errno)
     }
 
+    fn call_daemon_with_creds_and_late_callback(
+        &self,
+        opcode: u32,
+        nodeid: u64,
+        uid: u32,
+        gid: u32,
+        payload: &[u8],
+        late_cb: Option<crate::topology::LateCompletionCallback>,
+    ) -> Result<Vec<u8>, FsError> {
+        self.check_caller_access(uid)?;
+        let pid = current_pid().unwrap_or(0) as u32;
+        self.channel
+            .call_with_late_callback(opcode, nodeid, uid, gid, pid, payload, late_cb)
+            .map_err(map_fuse_errno)
+    }
+
     fn reserve_forget_slot(&self) -> Result<FuseForgetReservation<'_>, FsError> {
         self.channel.reserve_forget_slot().map_err(|e| match e {
             SyscallError::EAGAIN => FsError::Again,
@@ -461,6 +483,7 @@ impl FuseFs {
         })
     }
 
+    #[allow(clippy::type_complexity)]
     fn call_daemon_create_with_creds(
         &self,
         parent_id: u64,
@@ -469,11 +492,17 @@ impl FuseFs {
         payload: &[u8],
         release_res: FuseReleaseReservation,
         forget_node: FuseFinalForgetNode,
-    ) -> Result<(Vec<u8>, FuseReleaseReservation, FuseFinalForgetNode), FsError> {
-        self.check_caller_access(uid)?;
+        late_cb: Option<crate::topology::LateCompletionCallback>,
+    ) -> Result<
+        (Vec<u8>, FuseReleaseReservation, FuseFinalForgetNode),
+        (FsError, Option<crate::topology::LateCompletionCallback>),
+    > {
+        if let Err(e) = self.check_caller_access(uid) {
+            return Err((e, late_cb));
+        }
         let pid = current_pid().unwrap_or(0) as u32;
         self.channel
-            .call_create(
+            .call_create_with_late_callback(
                 parent_id,
                 uid,
                 gid,
@@ -482,8 +511,9 @@ impl FuseFs {
                 FUSE_ENTRY_OUT_LEN,
                 release_res,
                 forget_node,
+                late_cb,
             )
-            .map_err(map_fuse_errno)
+            .map_err(|(e, cb)| (map_fuse_errno(e), cb))
     }
 
     fn call_daemon_entry<'a>(
@@ -496,9 +526,26 @@ impl FuseFs {
         payload: &[u8],
         forget: FuseForgetReservation<'a>,
     ) -> Result<(Vec<u8>, FuseForgetReservation<'a>), FsError> {
+        self.call_daemon_entry_with_late_callback(
+            opcode, nodeid, uid, gid, pid, payload, forget, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_daemon_entry_with_late_callback<'a>(
+        &'a self,
+        opcode: u32,
+        nodeid: u64,
+        uid: u32,
+        gid: u32,
+        pid: u32,
+        payload: &[u8],
+        forget: FuseForgetReservation<'a>,
+        late_cb: Option<crate::topology::LateCompletionCallback>,
+    ) -> Result<(Vec<u8>, FuseForgetReservation<'a>), FsError> {
         self.check_caller_access(uid)?;
         self.channel
-            .call_entry(opcode, nodeid, uid, gid, pid, payload, forget)
+            .call_entry_with_late_callback(opcode, nodeid, uid, gid, pid, payload, forget, late_cb)
             .map_err(map_fuse_errno)
     }
 
@@ -554,15 +601,43 @@ impl FuseFs {
         forget: FuseForgetReservation<'_>,
         preallocated_forget_node: Option<FuseFinalForgetNode>,
     ) -> Result<Arc<FuseInode>, FsError> {
+        self.get_or_create_inode_with_reservation_deferred(
+            nodeid,
+            ftype,
+            forget,
+            preallocated_forget_node,
+            None,
+        )
+    }
+
+    fn get_or_create_inode_with_reservation_deferred(
+        &self,
+        nodeid: u64,
+        ftype: FileType,
+        forget: FuseForgetReservation<'_>,
+        preallocated_forget_node: Option<FuseFinalForgetNode>,
+        defer_context: Option<&MutationContext<'_>>,
+    ) -> Result<Arc<FuseInode>, FsError> {
         if nodeid == FUSE_ROOT_ID {
             return Err(FsError::Io);
         }
-        // The daemon has granted one lookup. If we cannot retain it,
-        // return it via the pre-reserved forget slot after leaving the cache lock.
+        // The daemon has granted one lookup. If we cannot retain it, either
+        // defer compensating `FUSE_FORGET` onto `defer_context` so VFS publishes
+        // the committed creation strictly BEFORE the daemon can reuse `nodeid`,
+        // or return it immediately when no VFS publication context is present.
         match self.cache_lookup(nodeid, ftype, preallocated_forget_node) {
             Ok(inode) => Ok(inode),
             Err(err) => {
-                forget.commit_forget(nodeid, 1);
+                if let Some(ctx) = defer_context {
+                    ctx.defer_post_publish_cleanup(
+                        crate::topology::PostPublishCleanup::FuseReservedForget {
+                            reservation: forget.into_owned(Arc::clone(&self.channel)),
+                            nodeid,
+                        },
+                    );
+                } else {
+                    forget.commit_forget(nodeid, 1);
+                }
                 Err(err)
             }
         }
@@ -620,6 +695,7 @@ impl FuseFs {
             // map lock. Only published inodes own lookup references.
             nlookup: AtomicU64::new(0),
             final_forget: Some(final_forget),
+            unlinked: AtomicBool::new(false),
         })
         .map_err(|_| FsError::NoMem)?;
         map.try_insert(nodeid, Arc::downgrade(&inode))
@@ -751,7 +827,7 @@ impl FileSystem for FuseFs {
                 let payload = Self::make_cstr_payload(&hdr, name)?;
                 let pid = current_pid().unwrap_or(0) as u32;
                 let forget = self.reserve_forget_slot()?;
-                let (reply, forget) = self.call_daemon_entry(
+                let (reply, forget) = self.call_daemon_entry_with_late_callback(
                     FUSE_MKDIR,
                     parent_id,
                     context.uid,
@@ -759,23 +835,36 @@ impl FileSystem for FuseFs {
                     pid,
                     &payload,
                     forget,
+                    context.take_late_completion(),
                 )?;
+                context.mark_create_succeeded();
                 let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
                     Ok(parsed) => parsed,
                     Err(err) => {
                         if reply.len() >= 8 {
                             let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                             if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
-                                forget.commit_forget(raw_nodeid, 1);
+                                context.mark_create_committed(raw_nodeid);
+                                context.defer_post_publish_cleanup(
+                                    crate::topology::PostPublishCleanup::FuseReservedForget {
+                                        reservation: forget.into_owned(Arc::clone(&self.channel)),
+                                        nodeid: raw_nodeid,
+                                    },
+                                );
                             }
                         }
                         return Err(err);
                     }
                 };
-                Ok(self.get_or_create_inode_with_reservation(
+                if nodeid != FUSE_ROOT_ID {
+                    context.mark_create_committed(nodeid);
+                }
+                Ok(self.get_or_create_inode_with_reservation_deferred(
                     nodeid,
                     stat.mode.file_type,
                     forget,
+                    None,
+                    Some(context),
                 )?)
             }
             FileType::Regular => {
@@ -796,8 +885,10 @@ impl FileSystem for FuseFs {
                     &payload,
                     release_res,
                     cancel_forget,
+                    context.take_late_completion(),
                 ) {
                     Ok((reply, release_res, cancel_forget)) => {
+                        context.mark_create_succeeded();
                         let pid = current_pid().unwrap_or(0) as u32;
                         if reply.len() < FUSE_ENTRY_OUT_LEN + FUSE_OPEN_OUT_LEN {
                             // Even on a truncated successful FUSE_CREATE reply,
@@ -808,6 +899,9 @@ impl FileSystem for FuseFs {
                                 let raw_nodeid =
                                     u64::from_le_bytes(reply[0..8].try_into().unwrap());
                                 if raw_nodeid != 0 {
+                                    if raw_nodeid != FUSE_ROOT_ID {
+                                        context.mark_create_committed(raw_nodeid);
+                                    }
                                     if reply.len() >= FUSE_ENTRY_OUT_LEN + 8 {
                                         let fh = u64::from_le_bytes(
                                             reply[FUSE_ENTRY_OUT_LEN..FUSE_ENTRY_OUT_LEN + 8]
@@ -825,7 +919,12 @@ impl FileSystem for FuseFs {
                                         );
                                     }
                                     if raw_nodeid != FUSE_ROOT_ID {
-                                        cancel_forget.commit_forget(raw_nodeid, 1);
+                                        context.defer_post_publish_cleanup(
+                                            crate::topology::PostPublishCleanup::FuseOwnedForget {
+                                                node: cancel_forget,
+                                                nodeid: raw_nodeid,
+                                            },
+                                        );
                                     }
                                 }
                             }
@@ -842,6 +941,9 @@ impl FileSystem for FuseFs {
                                 let raw_nodeid =
                                     u64::from_le_bytes(reply[0..8].try_into().unwrap());
                                 if raw_nodeid != 0 {
+                                    if raw_nodeid != FUSE_ROOT_ID {
+                                        context.mark_create_committed(raw_nodeid);
+                                    }
                                     release_res.commit_release_with_creds(
                                         FUSE_RELEASE,
                                         raw_nodeid,
@@ -852,7 +954,12 @@ impl FileSystem for FuseFs {
                                         pid,
                                     );
                                     if raw_nodeid != FUSE_ROOT_ID {
-                                        cancel_forget.commit_forget(raw_nodeid, 1);
+                                        context.defer_post_publish_cleanup(
+                                            crate::topology::PostPublishCleanup::FuseOwnedForget {
+                                                node: cancel_forget,
+                                                nodeid: raw_nodeid,
+                                            },
+                                        );
                                     }
                                 }
                                 return Err(err);
@@ -863,6 +970,9 @@ impl FileSystem for FuseFs {
                         // (preserving the initiating caller's uid/gid/pid) so
                         // FUSE_FORGET for `nodeid` can never overtake
                         // FUSE_RELEASE and queue saturation never drops it.
+                        if nodeid != FUSE_ROOT_ID {
+                            context.mark_create_committed(nodeid);
+                        }
                         release_res.commit_release_with_creds(
                             FUSE_RELEASE,
                             nodeid,
@@ -872,32 +982,62 @@ impl FileSystem for FuseFs {
                             context.gid,
                             pid,
                         );
-                        Ok(self.get_or_create_inode_with_reservation_and_node(
+                        Ok(self.get_or_create_inode_with_reservation_deferred(
                             nodeid,
                             stat.mode.file_type,
                             forget,
                             Some(cancel_forget),
+                            Some(context),
                         )?)
                     }
-                    Err(FsError::NotSupported) => {
+                    Err((FsError::NotSupported, returned_cb)) => {
                         let mut mhdr = [0u8; 16];
                         mhdr[0..4].copy_from_slice(&raw_mode.to_le_bytes());
                         let mpayload = Self::make_cstr_payload(&mhdr, name)?;
-                        let reply = self.call_daemon_with_creds(
+                        let pid = current_pid().unwrap_or(0) as u32;
+                        let (reply, forget) = self.call_daemon_entry_with_late_callback(
                             FUSE_MKNOD,
                             parent_id,
                             context.uid,
                             context.gid,
+                            pid,
                             &mpayload,
+                            forget,
+                            returned_cb,
                         )?;
-                        let (nodeid, stat) = parse_fuse_entry_out(self.fs_id, &reply)?;
-                        Ok(self.get_or_create_inode_with_reservation(
+                        context.mark_create_succeeded();
+                        let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
+                            Ok(parsed) => parsed,
+                            Err(err) => {
+                                if reply.len() >= 8 {
+                                    let raw_nodeid =
+                                        u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                                    if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
+                                        context.mark_create_committed(raw_nodeid);
+                                        context.defer_post_publish_cleanup(
+                                            crate::topology::PostPublishCleanup::FuseReservedForget {
+                                                reservation: forget
+                                                    .into_owned(Arc::clone(&self.channel)),
+                                                nodeid: raw_nodeid,
+                                            },
+                                        );
+                                    }
+                                }
+                                return Err(err);
+                            }
+                        };
+                        if nodeid != FUSE_ROOT_ID {
+                            context.mark_create_committed(nodeid);
+                        }
+                        Ok(self.get_or_create_inode_with_reservation_deferred(
                             nodeid,
                             stat.mode.file_type,
                             forget,
+                            None,
+                            Some(context),
                         )?)
                     }
-                    Err(e) => Err(e),
+                    Err((e, _)) => Err(e),
                 }
             }
             _ => {
@@ -906,7 +1046,7 @@ impl FileSystem for FuseFs {
                 let mpayload = Self::make_cstr_payload(&mhdr, name)?;
                 let pid = current_pid().unwrap_or(0) as u32;
                 let forget = self.reserve_forget_slot()?;
-                let (reply, forget) = self.call_daemon_entry(
+                let (reply, forget) = self.call_daemon_entry_with_late_callback(
                     FUSE_MKNOD,
                     parent_id,
                     context.uid,
@@ -914,23 +1054,36 @@ impl FileSystem for FuseFs {
                     pid,
                     &mpayload,
                     forget,
+                    context.take_late_completion(),
                 )?;
+                context.mark_create_succeeded();
                 let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
                     Ok(parsed) => parsed,
                     Err(err) => {
                         if reply.len() >= 8 {
                             let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                             if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
-                                forget.commit_forget(raw_nodeid, 1);
+                                context.mark_create_committed(raw_nodeid);
+                                context.defer_post_publish_cleanup(
+                                    crate::topology::PostPublishCleanup::FuseReservedForget {
+                                        reservation: forget.into_owned(Arc::clone(&self.channel)),
+                                        nodeid: raw_nodeid,
+                                    },
+                                );
                             }
                         }
                         return Err(err);
                     }
                 };
-                Ok(self.get_or_create_inode_with_reservation(
+                if nodeid != FUSE_ROOT_ID {
+                    context.mark_create_committed(nodeid);
+                }
+                Ok(self.get_or_create_inode_with_reservation_deferred(
                     nodeid,
                     stat.mode.file_type,
                     forget,
+                    None,
+                    Some(context),
                 )?)
             }
         }
@@ -958,8 +1111,14 @@ impl FileSystem for FuseFs {
                 Err(e) => return Err(e),
             },
         };
-        let _ =
-            self.call_daemon_with_creds(opcode, parent_id, context.uid, context.gid, &payload)?;
+        let _ = self.call_daemon_with_creds_and_late_callback(
+            opcode,
+            parent_id,
+            context.uid,
+            context.gid,
+            &payload,
+            context.take_late_completion(),
+        )?;
         Ok(())
     }
 
@@ -1007,12 +1166,13 @@ impl FileSystem for FuseFs {
             payload.extend_from_slice(new_name.as_bytes());
             payload.push(0);
             let _ = self
-                .call_daemon_with_creds(
+                .call_daemon_with_creds_and_late_callback(
                     FUSE_RENAME2,
                     old_dir_id,
                     context.uid,
                     context.gid,
                     &payload,
+                    context.take_late_completion(),
                 )
                 .map_err(|err| match err {
                     FsError::NotSupported => FsError::Invalid,
@@ -1032,12 +1192,13 @@ impl FileSystem for FuseFs {
         payload.extend_from_slice(new_name.as_bytes());
         payload.push(0);
 
-        let _ = self.call_daemon_with_creds(
+        let _ = self.call_daemon_with_creds_and_late_callback(
             FUSE_RENAME,
             old_dir_id,
             context.uid,
             context.gid,
             &payload,
+            context.take_late_completion(),
         )?;
         Ok(())
     }
@@ -1084,12 +1245,68 @@ impl FileSystem for FuseFs {
         payload.extend_from_slice(new_name.as_bytes());
         payload.push(0);
         let _ = self
-            .call_daemon_with_creds(FUSE_RENAME2, old_dir_id, context.uid, context.gid, &payload)
+            .call_daemon_with_creds_and_late_callback(
+                FUSE_RENAME2,
+                old_dir_id,
+                context.uid,
+                context.gid,
+                &payload,
+                context.take_late_completion(),
+            )
             .map_err(|err| match err {
                 FsError::NotSupported => FsError::Invalid,
                 other => other,
             })?;
         Ok(None)
+    }
+
+    fn rename_exchange(
+        &self,
+        old_parent: &Arc<dyn Inode>,
+        old_name: &str,
+        new_parent: &Arc<dyn Inode>,
+        new_name: &str,
+        _expected_src_ino: u64,
+        _expected_dest_ino: u64,
+        context: &MutationContext<'_>,
+    ) -> Result<(), FsError> {
+        if self.opts.readonly {
+            return Err(FsError::ReadOnly);
+        }
+        let old_dir_id = self.require_nodeid(old_parent)?;
+        let new_dir_id = self.require_nodeid(new_parent)?;
+        if old_name.is_empty()
+            || new_name.is_empty()
+            || old_name.contains('\0')
+            || new_name.contains('\0')
+        {
+            return Err(FsError::Invalid);
+        }
+        let mut payload = Vec::new();
+        payload
+            .try_reserve_exact(16 + old_name.len() + 1 + new_name.len() + 1)
+            .map_err(|_| FsError::NoMem)?;
+        payload.extend_from_slice(&new_dir_id.to_le_bytes());
+        payload.extend_from_slice(&RENAME_EXCHANGE.to_le_bytes());
+        payload.extend_from_slice(&0u32.to_le_bytes());
+        payload.extend_from_slice(old_name.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(new_name.as_bytes());
+        payload.push(0);
+        let _ = self
+            .call_daemon_with_creds_and_late_callback(
+                FUSE_RENAME2,
+                old_dir_id,
+                context.uid,
+                context.gid,
+                &payload,
+                context.take_late_completion(),
+            )
+            .map_err(|err| match err {
+                FsError::NotSupported => FsError::Invalid,
+                other => other,
+            })?;
+        Ok(())
     }
 
     fn symlink(
@@ -1116,7 +1333,7 @@ impl FileSystem for FuseFs {
         payload.push(0);
         let pid = current_pid().unwrap_or(0) as u32;
         let forget = self.reserve_forget_slot()?;
-        let (reply, forget) = self.call_daemon_entry(
+        let (reply, forget) = self.call_daemon_entry_with_late_callback(
             FUSE_SYMLINK,
             parent_id,
             context.uid,
@@ -1124,20 +1341,37 @@ impl FileSystem for FuseFs {
             pid,
             &payload,
             forget,
+            context.take_late_completion(),
         )?;
+        context.mark_create_succeeded();
         let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
             Ok(parsed) => parsed,
             Err(err) => {
                 if reply.len() >= 8 {
                     let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                     if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
-                        forget.commit_forget(raw_nodeid, 1);
+                        context.mark_create_committed(raw_nodeid);
+                        context.defer_post_publish_cleanup(
+                            crate::topology::PostPublishCleanup::FuseReservedForget {
+                                reservation: forget.into_owned(Arc::clone(&self.channel)),
+                                nodeid: raw_nodeid,
+                            },
+                        );
                     }
                 }
                 return Err(err);
             }
         };
-        Ok(self.get_or_create_inode_with_reservation(nodeid, stat.mode.file_type, forget)?)
+        if nodeid != FUSE_ROOT_ID {
+            context.mark_create_committed(nodeid);
+        }
+        Ok(self.get_or_create_inode_with_reservation_deferred(
+            nodeid,
+            stat.mode.file_type,
+            forget,
+            None,
+            Some(context),
+        )?)
     }
 
     fn link(
@@ -1155,7 +1389,7 @@ impl FileSystem for FuseFs {
         let payload = Self::make_cstr_payload(&oldnodeid.to_le_bytes(), name)?;
         let pid = current_pid().unwrap_or(0) as u32;
         let forget = self.reserve_forget_slot()?;
-        let (reply, forget) = self.call_daemon_entry(
+        let (reply, forget) = self.call_daemon_entry_with_late_callback(
             FUSE_LINK,
             parent_id,
             context.uid,
@@ -1163,20 +1397,39 @@ impl FileSystem for FuseFs {
             pid,
             &payload,
             forget,
+            context.take_late_completion(),
         )?;
+        context.mark_create_succeeded();
         let (nodeid, stat) = match parse_fuse_entry_out(self.fs_id, &reply) {
             Ok(parsed) => parsed,
             Err(err) => {
+                if oldnodeid != FUSE_ROOT_ID {
+                    context.mark_create_committed(oldnodeid);
+                }
                 if reply.len() >= 8 {
                     let raw_nodeid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                     if raw_nodeid != 0 && raw_nodeid != FUSE_ROOT_ID {
-                        forget.commit_forget(raw_nodeid, 1);
+                        context.defer_post_publish_cleanup(
+                            crate::topology::PostPublishCleanup::FuseReservedForget {
+                                reservation: forget.into_owned(Arc::clone(&self.channel)),
+                                nodeid: raw_nodeid,
+                            },
+                        );
                     }
                 }
                 return Err(err);
             }
         };
-        let _ = self.get_or_create_inode_with_reservation(nodeid, stat.mode.file_type, forget)?;
+        if nodeid != FUSE_ROOT_ID {
+            context.mark_create_committed(nodeid);
+        }
+        let _ = self.get_or_create_inode_with_reservation_deferred(
+            nodeid,
+            stat.mode.file_type,
+            forget,
+            None,
+            Some(context),
+        )?;
         Ok(())
     }
 
@@ -1263,6 +1516,12 @@ impl Drop for FuseInode {
         if nlookup == 0 {
             // Failed construction or insertion. No map entry to retire.
             return;
+        }
+        // Retire inotify/fanotify watches strictly BEFORE queuing the final
+        // FUSE_FORGET so the daemon can never reuse `self.nodeid` before
+        // destruction notification completes.
+        if self.unlinked.swap(false, Ordering::AcqRel) {
+            kernel_core::fs_notify::notify_inode_destroyed(self.fs_id, self.nodeid);
         }
         if let Some(fs) = self.fs.upgrade() {
             {
@@ -2134,6 +2393,14 @@ impl Inode for FuseInode {
 
     fn is_dir(&self) -> bool {
         self.file_type == FileType::Directory
+    }
+
+    fn mark_unlinked_for_watch_retire(&self) -> bool {
+        if self.nodeid == FUSE_ROOT_ID {
+            return false;
+        }
+        self.unlinked.store(true, Ordering::Release);
+        true
     }
 
     fn is_file(&self) -> bool {

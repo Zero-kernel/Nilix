@@ -19840,9 +19840,9 @@ impl FileSystem for Ext2Fs {
         name: &str,
         expected_ino: u64,
         must_be_dir: Option<bool>,
-        _context: &crate::topology::MutationContext<'_>,
+        context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
-        self.unlink_namespace(parent, name, expected_ino, must_be_dir)
+        self.unlink_namespace(parent, name, expected_ino, must_be_dir, Some(context), None)
     }
 
     fn symlink(
@@ -19889,7 +19889,7 @@ impl FileSystem for Ext2Fs {
         target: &Arc<dyn Inode>,
         _context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
-        self.link_namespace(parent, name, target)
+        self.link_namespace(parent, name, target, None)
     }
 
     /// Transactional rename for regular files and symlinks (POSIX `rename(2)`
@@ -19917,7 +19917,7 @@ impl FileSystem for Ext2Fs {
         noreplace: bool,
         expected_src_ino: u64,
         expected_dest_ino: Option<u64>,
-        _context: &crate::topology::MutationContext<'_>,
+        context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
         self.ensure_io_healthy()?;
         // Name validation for both ends (including rejecting "." and "..").
@@ -20072,12 +20072,12 @@ impl FileSystem for Ext2Fs {
                 // `new_name` never disappears on crash or to concurrent readers, and
                 // any `new_name` length is supported (both non-dirs and empty dirs).
                 return self.rename_overwrite_namespace(
-                    old_parent, old_name, new_name, source_ino, dest_ino,
+                    old_parent, old_name, new_name, source_ino, dest_ino, context,
                 );
             }
             if src_mode == EXT2_S_IFDIR && dest_mode == EXT2_S_IFDIR {
                 return self.rename_dir_overwrite_cross_namespace(
-                    old_parent, old_name, new_parent, new_name, source_ino, dest_ino,
+                    old_parent, old_name, new_parent, new_name, source_ino, dest_ino, context,
                 );
             }
             if matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK)
@@ -20133,15 +20133,53 @@ impl FileSystem for Ext2Fs {
                     return Err(FsError::Again);
                 }
                 let src_dyn: Arc<dyn Inode> = src_inode.clone();
-                self.unlink_namespace(new_parent, new_name, dest_ino_u64, Some(false))?;
-                self.link_namespace(new_parent, new_name, &src_dyn)?;
+                self.unlink_namespace(
+                    new_parent,
+                    new_name,
+                    dest_ino_u64,
+                    Some(false),
+                    Some(context),
+                    None,
+                )?;
+                let link_committed = AtomicBool::new(false);
                 if let Err(err) =
-                    self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false))
+                    self.link_namespace(new_parent, new_name, &src_dyn, Some(&link_committed))
                 {
-                    let _ =
-                        self.unlink_namespace(new_parent, new_name, expected_src_ino, Some(false));
+                    if link_committed.load(Ordering::Acquire) {
+                        context.mark_create_committed(expected_src_ino);
+                    }
                     return Err(err);
                 }
+                let src_removed = AtomicBool::new(false);
+                if let Err(err) = self.unlink_namespace(
+                    old_parent,
+                    old_name,
+                    expected_src_ino,
+                    Some(false),
+                    None,
+                    Some(&src_removed),
+                ) {
+                    if src_removed.load(Ordering::Acquire) {
+                        context.mark_source_removed();
+                        context.mark_rename_committed();
+                    } else {
+                        let rb_removed = AtomicBool::new(false);
+                        let rb_res = self.unlink_namespace(
+                            new_parent,
+                            new_name,
+                            expected_src_ino,
+                            Some(false),
+                            None,
+                            Some(&rb_removed),
+                        );
+                        if rb_res.is_err() && !rb_removed.load(Ordering::Acquire) {
+                            context.mark_create_committed(expected_src_ino);
+                        }
+                    }
+                    return Err(err);
+                }
+                context.mark_source_removed();
+                context.mark_rename_committed();
                 return Ok(());
             }
             return Err(FsError::NotSupported);
@@ -20341,6 +20379,8 @@ impl FileSystem for Ext2Fs {
                     ) {
                         Ok(()) => {}
                         Err(failure) if failure.committed => {
+                            context.mark_source_removed();
+                            context.mark_rename_committed();
                             *raw_guard = new_parent_inode;
                             if failure.poison {
                                 fs.io_faulted.store(true, Ordering::Release);
@@ -20356,6 +20396,8 @@ impl FileSystem for Ext2Fs {
                     }
                     // Publish the in-memory parent state recovery will reconstruct.
                     *raw_guard = new_parent_inode;
+                    context.mark_source_removed();
+                    context.mark_rename_committed();
                     return Ok(());
                 }
             }
@@ -20365,8 +20407,14 @@ impl FileSystem for Ext2Fs {
         // journaled `RENAME_DIR`; files/symlinks/sockets use journaled
         // `link_namespace` + `unlink_namespace`.
         if src_mode == EXT2_S_IFDIR {
-            return self
-                .rename_dir_namespace(old_parent, old_name, new_parent, new_name, source_ino);
+            return self.rename_dir_namespace(
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+                source_ino,
+                Some(context),
+            );
         }
         if !matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK) {
             return Err(FsError::NotSupported);
@@ -20379,12 +20427,44 @@ impl FileSystem for Ext2Fs {
         // require the immutable mount proof. Check before publishing either.
         self.require_verified_links()?;
         let src_dyn: Arc<dyn Inode> = src_inode.clone();
-        self.link_namespace(new_parent, new_name, &src_dyn)?;
-        if let Err(err) = self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false))
+        let link_committed = AtomicBool::new(false);
+        if let Err(err) = self.link_namespace(new_parent, new_name, &src_dyn, Some(&link_committed))
         {
-            let _ = self.unlink_namespace(new_parent, new_name, expected_src_ino, Some(false));
+            if link_committed.load(Ordering::Acquire) {
+                context.mark_create_committed(expected_src_ino);
+            }
             return Err(err);
         }
+        let src_removed = AtomicBool::new(false);
+        if let Err(err) = self.unlink_namespace(
+            old_parent,
+            old_name,
+            expected_src_ino,
+            Some(false),
+            None,
+            Some(&src_removed),
+        ) {
+            if src_removed.load(Ordering::Acquire) {
+                context.mark_source_removed();
+                context.mark_rename_committed();
+            } else {
+                let rb_removed = AtomicBool::new(false);
+                let rb_res = self.unlink_namespace(
+                    new_parent,
+                    new_name,
+                    expected_src_ino,
+                    Some(false),
+                    None,
+                    Some(&rb_removed),
+                );
+                if rb_res.is_err() && !rb_removed.load(Ordering::Acquire) {
+                    context.mark_create_committed(expected_src_ino);
+                }
+            }
+            return Err(err);
+        }
+        context.mark_source_removed();
+        context.mark_rename_committed();
         Ok(())
     }
 }

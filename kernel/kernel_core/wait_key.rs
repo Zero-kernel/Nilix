@@ -113,6 +113,8 @@ pub enum WaitKey {
     DiskMeta(u64),
     /// Cgroup v2 PSI trigger readiness (`cpu.pressure`, `memory.pressure`, `io.pressure`).
     CgroupPsi(u64),
+    /// Per-entry sleepable userspace-blocking VFS mutation serialization wait key.
+    VfsUnlockedEntry(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -159,6 +161,7 @@ impl WaitKey {
             Self::FilePos(id) => (35, id),
             Self::DiskMeta(id) => (36, id),
             Self::CgroupPsi(id) => (37, id),
+            Self::VfsUnlockedEntry(id) => (38, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };
