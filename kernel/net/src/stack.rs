@@ -1625,20 +1625,6 @@ fn xdp_execute_redirect_pinned_gen(
 /// Execute an Ethernet-level XDP verdict (`XDP_DROP`/`XDP_ABORTED`/`XDP_TX`/`XDP_REDIRECT`).
 /// Returns `true` if XDP consumed the frame (caller must stop local RX delivery),
 /// or `false` if `XDP_PASS` should proceed up the stack.
-fn handle_xdp_eth_verdict(
-    net_ns_id: NamespaceId,
-    rx_ifindex: u32,
-    our_mac: EthAddr,
-    our_ip: Ipv4Addr,
-    frame: &[u8],
-    now_ms: u64,
-    verdict: crate::socket::XdpVerdict,
-) -> bool {
-    handle_xdp_eth_verdict_pinned(
-        net_ns_id, rx_ifindex, our_mac, our_ip, frame, now_ms, verdict, None,
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 fn handle_xdp_eth_verdict_gen(
     net_ns_id: NamespaceId,
@@ -1660,30 +1646,6 @@ fn handle_xdp_eth_verdict_gen(
         now_ms,
         verdict,
         None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn handle_xdp_eth_verdict_pinned(
-    net_ns_id: NamespaceId,
-    rx_ifindex: u32,
-    our_mac: EthAddr,
-    our_ip: Ipv4Addr,
-    frame: &[u8],
-    now_ms: u64,
-    verdict: crate::socket::XdpVerdict,
-    ingress_pin: Option<(u32, u64)>,
-) -> bool {
-    handle_xdp_eth_verdict_pinned_gen(
-        net_ns_id,
-        rx_ifindex,
-        None,
-        our_mac,
-        our_ip,
-        frame,
-        now_ms,
-        verdict,
-        ingress_pin,
     )
 }
 
@@ -13589,11 +13551,16 @@ fn drain_ipv6_virtual_hops(queue: &mut Ipv6VirtualHopQueue, now_ms: u64) {
         );
 
         if let Some((peer_vlan_idx, peer_vlan_gen)) = peer_vlan_opt {
-            let peer_mac =
+            let Some(vlan_tx) =
                 crate::vlan::resolve_vlan_tx_gen(hop.ns_id, peer_vlan_idx, Some(peer_vlan_gen))
-                    .map(|v| v.mac)
-                    .filter(|m| *m != EthAddr::ZERO)
-                    .unwrap_or(hop.rx_mac);
+            else {
+                continue;
+            };
+            let peer_mac = if vlan_tx.mac != EthAddr::ZERO {
+                vlan_tx.mac
+            } else {
+                hop.rx_mac
+            };
             let vlan_pkttype = classify_eth_rx_pkttype(eth_hdr.dst, peer_mac);
             crate::vlan::record_vlan_rx(hop.ns_id, peer_vlan_idx, hop.frame.len());
             if crate::packet_sock::has_active_packet_sockets() {
@@ -14627,29 +14594,35 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
         if ip6_hdr.src.is_loopback() || ip6_hdr.dst.is_loopback() {
             return Ok(());
         }
-        let br_master = crate::bridge::bridge_master_of(ns_id, in_ifindex);
-        let (rx_ifindex, matched_vlan) = if let Some(tag) = vlan_tag {
-            if let Some(vlan_idx) =
-                crate::vlan::lookup_vlan_by_parent_and_vid(ns_id, in_ifindex, tag.vid)
-            {
-                (vlan_idx, true)
+        let in_port_gen = crate::ifindex_link_generation(ns_id, in_ifindex);
+        let br_master = crate::bridge::bridge_master_of_gen(ns_id, in_ifindex, in_port_gen);
+        let (rx_ifindex, rx_link_gen, matched_vlan) = if let Some(tag) = vlan_tag {
+            if let Some((vlan_idx, vlan_gen)) = crate::vlan::lookup_vlan_by_parent_and_vid_checked(
+                ns_id,
+                in_ifindex,
+                in_port_gen,
+                tag.vid,
+                None,
+            ) {
+                (vlan_idx, Some(vlan_gen), true)
             } else if br_master.is_some() {
-                (in_ifindex, false)
+                (in_ifindex, in_port_gen, false)
             } else {
                 return Ok(());
             }
         } else {
-            (in_ifindex, false)
+            (in_ifindex, in_port_gen, false)
         };
         if let Some(hooks) = crate::socket::bpf_net_hooks() {
             if hooks.has_active_xdp() {
-                let tap_mac = resolve_ipv6_link_identity(ns_id, rx_ifindex)
+                let tap_mac = resolve_ipv6_link_identity_gen(ns_id, rx_ifindex, rx_link_gen)
                     .map(|(m, _)| m)
                     .unwrap_or(eth_hdr.dst);
                 let parent_verdict = hooks.run_xdp_verdict(ns_id, in_ifindex, frame);
-                if handle_xdp_eth_verdict(
+                if handle_xdp_eth_verdict_gen(
                     NamespaceId::new(ns_id),
                     in_ifindex,
+                    in_port_gen,
                     tap_mac,
                     Ipv4Addr::UNSPECIFIED,
                     frame,
@@ -14660,9 +14633,10 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
                 }
                 if matched_vlan {
                     let vlan_verdict = hooks.run_xdp_verdict(ns_id, rx_ifindex, frame);
-                    if handle_xdp_eth_verdict(
+                    if handle_xdp_eth_verdict_gen(
                         NamespaceId::new(ns_id),
                         rx_ifindex,
+                        rx_link_gen,
                         tap_mac,
                         Ipv4Addr::UNSPECIFIED,
                         frame,
@@ -14685,8 +14659,6 @@ pub fn inject_tuntap_ethernet(ns_id: u64, in_ifindex: u32, frame: &[u8]) -> Resu
             crate::packet_sock::PACKET_HOST
         };
         tap_packet_frame_logical(ns_id, rx_ifindex, pkttype, &eth_hdr, eth_payload, frame);
-        let in_port_gen = crate::ifindex_link_generation(ns_id, in_ifindex);
-        let rx_link_gen = crate::ifindex_link_generation(ns_id, rx_ifindex);
         let bridged = forward_ipv6_via_bridge(
             ns_id,
             in_ifindex,
@@ -15451,26 +15423,35 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
                     peer.peer_ifindex,
                     Some(peer.peer_link_gen),
                 );
-                let peer_vlan = crate::vlan::lookup_vlan_by_parent_and_vid(
+                let peer_vlan = crate::vlan::lookup_vlan_by_parent_and_vid_checked(
                     peer.peer_ns_id,
                     peer.peer_ifindex,
+                    Some(peer.peer_link_gen),
                     target.vlan_id,
+                    None,
                 );
-                if let Some(peer_vlan_idx) = peer_vlan {
-                    let peer_mac = crate::vlan::resolve_vlan_tx(peer.peer_ns_id, peer_vlan_idx)
-                        .map(|v| v.mac)
-                        .filter(|m| *m != EthAddr::ZERO)
-                        .unwrap_or(peer.peer_mac);
-                    let pkttype = classify_eth_rx_pkttype(eth_hdr.dst, peer_mac);
-                    crate::vlan::record_vlan_rx(peer.peer_ns_id, peer_vlan_idx, tagged_len);
-                    if let Some(ref untagged) = untagged_opt {
-                        crate::packet_sock::tap_packet_frame(
-                            peer.peer_ns_id,
-                            peer_vlan_idx,
-                            crate::packet_sock::ARPHRD_ETHER,
-                            pkttype,
-                            untagged.as_slice(),
-                        );
+                if let Some((peer_vlan_idx, peer_vlan_gen)) = peer_vlan {
+                    if let Some(vlan_tx) = crate::vlan::resolve_vlan_tx_gen(
+                        peer.peer_ns_id,
+                        peer_vlan_idx,
+                        Some(peer_vlan_gen),
+                    ) {
+                        let peer_mac = if vlan_tx.mac != EthAddr::ZERO {
+                            vlan_tx.mac
+                        } else {
+                            peer.peer_mac
+                        };
+                        let pkttype = classify_eth_rx_pkttype(eth_hdr.dst, peer_mac);
+                        crate::vlan::record_vlan_rx(peer.peer_ns_id, peer_vlan_idx, tagged_len);
+                        if let Some(ref untagged) = untagged_opt {
+                            crate::packet_sock::tap_packet_frame(
+                                peer.peer_ns_id,
+                                peer_vlan_idx,
+                                crate::packet_sock::ARPHRD_ETHER,
+                                pkttype,
+                                untagged.as_slice(),
+                            );
+                        }
                     }
                 } else if peer_br.is_some() {
                     let pkttype = classify_eth_rx_pkttype(eth_hdr.dst, peer.peer_mac);
