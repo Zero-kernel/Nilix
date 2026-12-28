@@ -1799,7 +1799,7 @@ impl FanotifyReader {
 }
 
 #[derive(Clone, Copy)]
-struct FanotifyEmitter {
+pub struct FanotifyEmitter {
     tgid: ProcessId,
     group_id: u64,
     ns_ids: [u64; FANOTIFY_PID_PATH_SLOTS],
@@ -1818,7 +1818,7 @@ impl FanotifyEmitter {
     }
 
     #[inline(never)]
-    fn current() -> Option<Self> {
+    pub fn current() -> Option<Self> {
         let tid = current_pid()?;
         let task = try_get_process_bounded(tid, FANOTIFY_EMITTER_LOCK_SPINS)??;
         Self::from_process(&task, tid)
@@ -2678,7 +2678,7 @@ pub fn emit_vfs_event(
         return;
     }
     emit_vfs_event_slow(
-        fs_id, 0, target_ino, parent_ino, in_mask, cookie, name, None,
+        fs_id, 0, target_ino, parent_ino, in_mask, cookie, name, None, None,
     );
 }
 
@@ -2709,6 +2709,40 @@ pub fn emit_vfs_event_with_object(
         cookie,
         name,
         object.as_ref(),
+        None,
+    );
+}
+
+/// Broadcast a VFS filesystem event using a previously captured
+/// [`FanotifyEmitter`] (e.g. when a late FUSE daemon completion runs on the
+/// daemon's reply-writing thread and must attribute events to the original
+/// mutating caller rather than the daemon).
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub fn emit_vfs_event_with_object_and_emitter(
+    fs_id: u64,
+    mount_id: u64,
+    target_ino: u64,
+    parent_ino: Option<u64>,
+    in_mask: u32,
+    cookie: u32,
+    name: Option<&str>,
+    object: Option<Arc<dyn Any + Send + Sync>>,
+    emitter: Option<FanotifyEmitter>,
+) {
+    if FS_NOTIFY_ACTIVE_WATCHES.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    emit_vfs_event_slow(
+        fs_id,
+        mount_id,
+        target_ino,
+        parent_ino,
+        in_mask,
+        cookie,
+        name,
+        object.as_ref(),
+        Some(emitter),
     );
 }
 
@@ -2743,13 +2777,14 @@ fn emit_vfs_event_slow(
     cookie: u32,
     name: Option<&str>,
     object: Option<&Arc<dyn Any + Send + Sync>>,
+    emitter_override: Option<Option<FanotifyEmitter>>,
 ) {
     let fan_mask = (in_mask & IN_ALL_EVENTS) as u64;
     for_each_inotify_target(fs_id, target_ino, parent_ino, |inst| {
         let _ = inst.handle_fs_event(fs_id, target_ino, parent_ino, in_mask, cookie, name);
     });
     if fan_mask != 0 {
-        let mut emitter = None;
+        let mut emitter = emitter_override;
         for_each_fanotify_target(fs_id, mount_id, target_ino, true, |inst| {
             let emitter = *emitter.get_or_insert_with(FanotifyEmitter::current);
             let _ = inst.handle_fs_event(fs_id, mount_id, target_ino, fan_mask, emitter, object);

@@ -2709,6 +2709,8 @@ impl Ext2Fs {
         name: &str,
         expected_ino: u64,
         must_be_dir: Option<bool>,
+        context: Option<&crate::topology::MutationContext<'_>>,
+        committed_out: Option<&AtomicBool>,
     ) -> Result<(), FsError> {
         valid_name(name)?;
         self.ensure_io_healthy()?;
@@ -2862,6 +2864,12 @@ impl Ext2Fs {
                 return Err(failure.error);
             }
         }
+        if let Some(ctx) = context {
+            ctx.mark_target_removed();
+        }
+        if let Some(committed) = committed_out {
+            committed.store(true, Ordering::Release);
+        }
         *parent_raw = next_parent;
         *child_raw = next_child;
         if use_unlink_free {
@@ -2914,6 +2922,7 @@ impl Ext2Fs {
         new_name: &str,
         source_ino: u32,
         dest_ino: u32,
+        context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
         valid_name(old_name)?;
         valid_name(new_name)?;
@@ -3125,6 +3134,8 @@ impl Ext2Fs {
                 return Err(failure.error);
             }
         }
+        context.mark_target_removed();
+        context.mark_rename_committed();
         *parent_raw = next_parent;
         *dest_raw = next_dest;
         let became_orphan = next_dest.links_count == 0;
@@ -3195,6 +3206,7 @@ impl Ext2Fs {
         new_parent: &Arc<dyn Inode>,
         new_name: &str,
         source_ino: u32,
+        context: Option<&crate::topology::MutationContext<'_>>,
     ) -> Result<(), FsError> {
         valid_name(old_name)?;
         valid_name(new_name)?;
@@ -3367,6 +3379,9 @@ impl Ext2Fs {
                 if !failure.committed {
                     return Err(failure.error);
                 }
+            }
+            if let Some(ctx) = context {
+                ctx.mark_rename_committed();
             }
             *parent_raw = next_parent;
             drop(src_raw);
@@ -3576,6 +3591,9 @@ impl Ext2Fs {
                 return Err(failure.error);
             }
         }
+        if let Some(ctx) = context {
+            ctx.mark_rename_committed();
+        }
         *old_parent_raw = next_old_parent;
         *new_parent_raw = next_new_parent;
         drop(src_raw);
@@ -3601,6 +3619,7 @@ impl Ext2Fs {
         new_name: &str,
         source_ino: u32,
         dest_ino: u32,
+        context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
         valid_name(old_name)?;
         valid_name(new_name)?;
@@ -3810,6 +3829,8 @@ impl Ext2Fs {
                 return Err(failure.error);
             }
         }
+        context.mark_target_removed();
+        context.mark_rename_committed();
         *old_p_raw = next_old_parent;
         new_p_raw.mtime = now;
         new_p_raw.ctime = now;
@@ -3839,6 +3860,7 @@ impl Ext2Fs {
         parent: &Arc<dyn Inode>,
         name: &str,
         target: &Arc<dyn Inode>,
+        committed_out: Option<&AtomicBool>,
     ) -> Result<(), FsError> {
         valid_name(name)?;
         self.ensure_io_healthy()?;
@@ -3975,6 +3997,9 @@ impl Ext2Fs {
         *parent_raw = next_parent;
         *child_raw = next_child;
         target.sync_dirty_ts_after_metadata_change(next_child.ctime);
+        if let Some(flag) = committed_out {
+            flag.store(true, Ordering::Release);
+        }
         match result {
             Ok(()) => Ok(()),
             Err(failure) => Err(failure.error),

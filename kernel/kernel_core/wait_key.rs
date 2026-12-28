@@ -111,6 +111,8 @@ pub enum WaitKey {
     FilePos(u64),
     /// Striped sleepable disk-inode metadata lock contention wait key.
     DiskMeta(u64),
+    /// Per-entry sleepable userspace-blocking VFS mutation serialization wait key.
+    VfsUnlockedEntry(u64),
     /// Linux `perf_event_open(2)` FD readiness (sample available or retirement `POLLHUP`).
     PerfEvent(u64),
     /// Physical console / stdin input readiness.
@@ -161,7 +163,8 @@ impl WaitKey {
             Self::DrmClient(id) => (34, id),
             Self::FilePos(id) => (35, id),
             Self::DiskMeta(id) => (36, id),
-            Self::PerfEvent(id) => (37, id),
+            Self::VfsUnlockedEntry(id) => (37, id),
+            Self::PerfEvent(id) => (38, id),
         }
     }
 
@@ -205,7 +208,8 @@ impl WaitKey {
             34 => Some(Self::DrmClient(id)),
             35 => Some(Self::FilePos(id)),
             36 => Some(Self::DiskMeta(id)),
-            37 => Some(Self::PerfEvent(id)),
+            37 => Some(Self::VfsUnlockedEntry(id)),
+            38 => Some(Self::PerfEvent(id)),
             _ => None,
         }
     }
