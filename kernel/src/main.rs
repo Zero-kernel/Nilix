@@ -1494,6 +1494,9 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
             kernel_core::softirq::SoftirqVec::NetRx,
         );
     });
+    net::register_net_tx_softirq_hook(|| {
+        kernel_core::softirq::raise_softirq(kernel_core::softirq::SoftirqVec::NetTx);
+    });
 
     match iommu::init(rsdp_phys) {
         Ok(units) => {
