@@ -156,6 +156,7 @@ fn wake_tuntap_waiters(dev_id: u64) {
 struct TunTapDevice {
     dev_id: u64,
     ifindex: u32,
+    link_gen: u64,
     net_ns_id: u64,
     name: AdmittedString,
     mode: TunTapMode,
@@ -523,6 +524,7 @@ pub fn attach_or_create_tuntap(
     let dev = TunTapDevice {
         dev_id,
         ifindex,
+        link_gen: crate::alloc_virtual_link_gen(),
         net_ns_id: ns_id,
         name: admitted_name,
         mode,
@@ -987,11 +989,18 @@ pub fn list_tuntap_links(ns_id: u64) -> Result<Vec<TunTapLinkSnapshot>, TunTapEr
 /// Allocation-free check whether TUN/TAP `ifindex` currently exists in `ns_id`.
 #[inline]
 pub fn tuntap_exists_in_ns(ns_id: u64, ifindex: u32) -> bool {
+    tuntap_link_gen_in_ns(ns_id, ifindex).is_some()
+}
+
+/// Allocation-free lookup of the live monotonic link generation for TUN/TAP `ifindex` in `ns_id`.
+#[inline]
+pub fn tuntap_link_gen_in_ns(ns_id: u64, ifindex: u32) -> Option<u64> {
     TUNTAP_REGISTRY
         .read()
         .devices
         .get(&ifindex)
-        .is_some_and(|d| d.net_ns_id == ns_id)
+        .filter(|d| d.net_ns_id == ns_id)
+        .map(|d| d.link_gen)
 }
 
 /// Look up a TUN/TAP snapshot in `ns_id` by `ifindex`.
@@ -1050,8 +1059,21 @@ pub fn resolve_tuntap_tx(
     ns_id: u64,
     ifindex: u32,
 ) -> Option<(TunTapMode, u32, EthAddr, Option<Ipv4Addr>)> {
+    resolve_tuntap_tx_gen(ns_id, ifindex, None)
+}
+
+/// Resolve TX metadata for TUN/TAP `ifindex` in `ns_id`, optionally verifying
+/// `expected_gen` under the same `TUNTAP_REGISTRY` read guard.
+pub fn resolve_tuntap_tx_gen(
+    ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
+) -> Option<(TunTapMode, u32, EthAddr, Option<Ipv4Addr>)> {
     let reg = TUNTAP_REGISTRY.read();
-    let dev = reg.devices.get(&ifindex).filter(|d| d.net_ns_id == ns_id)?;
+    let dev = reg
+        .devices
+        .get(&ifindex)
+        .filter(|d| d.net_ns_id == ns_id && expected_gen.map_or(true, |g| d.link_gen == g))?;
     if (dev.admin_flags & IFF_UP) == 0 || !dev.attached {
         return None;
     }
@@ -1170,6 +1192,7 @@ mod tests {
         let dev = TunTapDevice {
             dev_id: 999,
             ifindex: occupied,
+            link_gen: crate::alloc_virtual_link_gen(),
             net_ns_id: 904_001,
             name: AdmittedString::try_from_str(HeapClass::NetnsConfig, "tunkeep").unwrap(),
             mode: TunTapMode::Tun,

@@ -10271,7 +10271,7 @@ pub(super) fn sys_setsockopt(
                 } else {
                     0
                 };
-                let (first_join, eff_if) = socket
+                let (first_join, eff_if, link_gen) = socket
                     .join_ipv6_multicast_group(group, ifindex)
                     .map_err(|e| match e {
                         net::SocketError::InvalidState => SyscallError::EINVAL,
@@ -10280,12 +10280,12 @@ pub(super) fn sys_setsockopt(
                         other => socket_error_to_syscall(other),
                     })?;
                 if first_join {
-                    net::transmit_mld_report(ns_id, eff_if, group, false);
+                    net::transmit_mld_report_gen(ns_id, eff_if, link_gen, group, false);
                 }
             } else {
                 // Match stored membership even if `raw_ifindex` disappeared
                 // (e.g. physical NIC moved out or virtual link deleted).
-                let (last_leave, eff_if) = socket
+                let (last_leave, eff_if, link_gen) = socket
                     .leave_ipv6_multicast_group(group, raw_ifindex)
                     .map_err(|e| match e {
                         net::SocketError::InvalidState => SyscallError::EINVAL,
@@ -10293,7 +10293,7 @@ pub(super) fn sys_setsockopt(
                         other => socket_error_to_syscall(other),
                     })?;
                 if last_leave {
-                    net::transmit_mld_report(ns_id, eff_if, group, true);
+                    net::transmit_mld_report_gen(ns_id, eff_if, link_gen, group, true);
                 }
             }
             Ok(0)
@@ -11165,9 +11165,12 @@ pub(super) fn send_connected_udp_writev(
     }
     match socket.domain {
         net::SocketDomain::Inet6 => {
-            let (Some(rip6), Some(rport)) = (socket.remote_ip6(), socket.remote_port()) else {
+            let Some((rip6, rport, rscope, rscope_stale)) = socket.remote_v6_for_send() else {
                 return Err(SyscallError::EDESTADDRREQ);
             };
+            if rscope_stale {
+                return Err(SyscallError::ENODEV);
+            }
             let dst_ip6 = net::Ipv6Addr(rip6);
             if let Some(v4) = dst_ip6.to_ipv4_mapped() {
                 if socket.ipv6_v6only() {
@@ -11176,7 +11179,19 @@ pub(super) fn send_connected_udp_writev(
                 return send_udp_payload(socket, ctx, cap_id, v4, rport, &data);
             }
             net::socket_table()
-                .send_udp_v6_loopback(socket, ctx, cap_id, dst_ip6, rport, &data)
+                .send_udp_v6_loopback_opts(
+                    socket,
+                    ctx,
+                    cap_id,
+                    dst_ip6,
+                    rport,
+                    net::UdpV6SendOpts {
+                        scope_id: Some(rscope),
+                        connected_scope: true,
+                        ..net::UdpV6SendOpts::default()
+                    },
+                    &data,
+                )
                 .map_err(socket_error_to_syscall)
         }
         net::SocketDomain::Inet4 => {

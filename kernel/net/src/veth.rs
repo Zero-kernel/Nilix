@@ -131,6 +131,7 @@ impl DeletedVethPair {
 /// Internal per-endpoint state stored inside `VETH_REGISTRY`.
 struct VethEndpoint {
     ifindex: u32,
+    link_gen: u64,
     peer_ifindex: u32,
     quota_owner: Option<u32>,
     net_ns_id: u64,
@@ -264,11 +265,18 @@ pub fn veth_name_exists_in_ns(ns_id: u64, name: &str) -> bool {
 
 /// Returns `true` iff `ifindex` is an existing `veth` endpoint in `ns_id`.
 pub fn veth_exists_in_ns(ns_id: u64, ifindex: u32) -> bool {
+    veth_link_gen_in_ns(ns_id, ifindex).is_some()
+}
+
+/// Allocation-free lookup of the live monotonic link generation for veth `ifindex` in `ns_id`.
+#[inline]
+pub fn veth_link_gen_in_ns(ns_id: u64, ifindex: u32) -> Option<u64> {
     VETH_REGISTRY
         .read()
         .endpoints
         .get(&ifindex)
-        .is_some_and(|ep| ep.net_ns_id == ns_id)
+        .filter(|ep| ep.net_ns_id == ns_id)
+        .map(|ep| ep.link_gen)
 }
 
 /// Derive a deterministic locally-administered unicast MAC address (`02:00:5e:..`)
@@ -367,6 +375,7 @@ pub fn create_veth_pair(
     let ep_a = VethEndpoint {
         quota_owner: owner_a,
         ifindex: idx_a,
+        link_gen: crate::alloc_virtual_link_gen(),
         peer_ifindex: idx_b,
         net_ns_id: ns_a,
         name: admitted_a,
@@ -382,6 +391,7 @@ pub fn create_veth_pair(
     let ep_b = VethEndpoint {
         quota_owner: owner_b,
         ifindex: idx_b,
+        link_gen: crate::alloc_virtual_link_gen(),
         peer_ifindex: idx_a,
         net_ns_id: ns_b,
         name: admitted_b,
@@ -501,6 +511,13 @@ pub fn delete_veth_link(ns_id: u64, ifindex: u32) -> Result<DeletedVethPair, Vet
     Ok(deleted)
 }
 
+/// Error returned by [`move_veth_to_ns_with_master`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VethMoveError {
+    Veth(VethError),
+    Bridge(crate::bridge::BridgeError),
+}
+
 /// Move a `veth` endpoint from `cur_ns_id` into `target_ns_id`.
 ///
 /// Mirrors Linux `dev_change_net_namespace`: rejects name collision in
@@ -513,6 +530,23 @@ pub fn move_veth_to_ns(
     ifindex: u32,
     target_ns_id: u64,
 ) -> Result<(crate::vlan::DrainedVlans, crate::IfindexRetireGuard), VethError> {
+    move_veth_to_ns_with_master(cur_ns_id, ifindex, target_ns_id, None).map_err(|err| match err {
+        VethMoveError::Veth(v) => v,
+        VethMoveError::Bridge(_) => VethError::NotFound,
+    })
+}
+
+/// Atomically move a `veth` endpoint from `cur_ns_id` into `target_ns_id` and,
+/// when `target_master_bridge` is `Some(br)`, preflight-reserve and commit its
+/// destination bridge enslavement under the same `VIRTUAL_IFACE_ADMIN_LOCK`
+/// critical section so bridge validation/OOM/table-full failures never leave
+/// the veth stranded in `target_ns_id`.
+pub fn move_veth_to_ns_with_master(
+    cur_ns_id: u64,
+    ifindex: u32,
+    target_ns_id: u64,
+    target_master_bridge: Option<u32>,
+) -> Result<(crate::vlan::DrainedVlans, crate::IfindexRetireGuard), VethMoveError> {
     let mut old_ips = [Ipv4Addr::UNSPECIFIED; MAX_VETH_ADDRS_PER_LINK];
     let mut old_ip_len = 0usize;
     let (cascade_vlans, guard) = {
@@ -534,18 +568,26 @@ pub fn move_veth_to_ns(
                     name_buf[..n].copy_from_slice(&bytes[..n]);
                     n
                 }
-                _ => return Err(VethError::NotFound),
+                _ => return Err(VethMoveError::Veth(VethError::NotFound)),
             }
         };
         if crate::is_move_retiring_in_ns(target_ns_id, ifindex) {
-            return Err(VethError::Busy);
+            return Err(VethMoveError::Veth(VethError::Busy));
         }
         let name_str = core::str::from_utf8(&name_buf[..name_len]).unwrap_or("");
         if crate::bridge::bridge_name_exists_in_ns(target_ns_id, name_str)
             || crate::tuntap::tuntap_name_exists_in_ns(target_ns_id, name_str)
             || crate::vlan::vlan_name_exists_in_ns(target_ns_id, name_str)
         {
-            return Err(VethError::NameExists);
+            return Err(VethMoveError::Veth(VethError::NameExists));
+        }
+        if let Some(master_br) = target_master_bridge {
+            crate::bridge::preflight_reserve_bridge_port_admin_locked(
+                target_ns_id,
+                master_br,
+                ifindex,
+            )
+            .map_err(VethMoveError::Bridge)?;
         }
         let guard = {
             let mut reg = VETH_REGISTRY.write();
@@ -563,14 +605,14 @@ pub fn move_veth_to_ns(
                 retiring_tenants,
                 retiring_counts,
             ) {
-                return Err(VethError::TableFull);
+                return Err(VethMoveError::Veth(VethError::TableFull));
             }
             if reg.has_name_in_ns(target_ns_id, name_str) {
-                return Err(VethError::NameExists);
+                return Err(VethMoveError::Veth(VethError::NameExists));
             }
             let guard = crate::IfindexRetireGuard::new_token();
             if !guard.try_reserve_move(cur_ns_id, ifindex) {
-                return Err(VethError::Busy);
+                return Err(VethMoveError::Veth(VethError::Busy));
             }
             if let Some(ep) = reg.endpoints.get_mut(&ifindex) {
                 for a in ep.addrs.as_slice() {
@@ -580,18 +622,29 @@ pub fn move_veth_to_ns(
                     }
                 }
                 ep.net_ns_id = target_ns_id;
+                ep.link_gen = crate::alloc_virtual_link_gen();
                 ep.quota_owner = quota_owner;
                 ep.addrs.clear();
                 // Linux brings moved veth devices DOWN in the destination namespace
                 // until explicitly configured there; keep admin_flags clear of IFF_UP.
                 ep.admin_flags &= !IFF_UP;
             } else {
-                return Err(VethError::NotFound);
+                return Err(VethMoveError::Veth(VethError::NotFound));
             }
             guard
         };
-        // Detach from any bridge and cascade-remove VLAN sub-interfaces in `cur_ns_id`.
-        crate::bridge::detach_bridge_port_in_ns(cur_ns_id, ifindex);
+        // Detach from any bridge in `cur_ns_id` and infallibly commit any
+        // reserved destination bridge enslavement under `_admin`.
+        if let Some(master_br) = target_master_bridge {
+            crate::bridge::commit_reserved_bridge_port_admin_locked(
+                cur_ns_id,
+                target_ns_id,
+                master_br,
+                ifindex,
+            );
+        } else {
+            crate::bridge::detach_bridge_port_in_ns(cur_ns_id, ifindex);
+        }
         let vlans = crate::vlan::remove_vlans_for_parent_locked(cur_ns_id, ifindex);
         (vlans, guard)
     };
@@ -784,9 +837,22 @@ pub fn veth_mac(ns_id: u64, ifindex: u32) -> Option<EthAddr> {
 /// Returns `None` if the endpoint does not exist in `ns_id`, if its peer is
 /// missing, or if either endpoint is administratively DOWN (`!IFF_UP`).
 pub fn resolve_veth_tx_peer(ns_id: u64, ifindex: u32) -> Option<VethTxPeer> {
+    resolve_veth_tx_peer_gen(ns_id, ifindex, None)
+}
+
+/// Resolve peer delivery info for `(ns_id, ifindex)`, optionally verifying
+/// `expected_gen` under the same `VETH_REGISTRY` read guard.
+pub fn resolve_veth_tx_peer_gen(
+    ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
+) -> Option<VethTxPeer> {
     let reg = VETH_REGISTRY.read();
     let src = reg.endpoints.get(&ifindex)?;
-    if src.net_ns_id != ns_id || (src.admin_flags & IFF_UP) == 0 {
+    if src.net_ns_id != ns_id
+        || (src.admin_flags & IFF_UP) == 0
+        || expected_gen.is_some_and(|g| src.link_gen != g)
+    {
         return None;
     }
     let peer = reg.endpoints.get(&src.peer_ifindex)?;
@@ -984,7 +1050,7 @@ mod tests {
         );
 
         // Move veth1 into ns_b.
-        move_veth_to_ns(ns_a, b_idx, ns_b).expect("move peer to ns_b");
+        let _ = move_veth_to_ns(ns_a, b_idx, ns_b).expect("move peer to ns_b");
         assert!(lookup_veth_by_name(ns_a, "veth1").is_err());
         let b_snap = lookup_veth_by_name(ns_b, "veth1").expect("veth1 in ns_b");
         assert_eq!(b_snap.ifindex, b_idx);
@@ -1038,6 +1104,7 @@ mod tests {
         let ep = VethEndpoint {
             quota_owner: None,
             ifindex: occupied,
+            link_gen: crate::alloc_virtual_link_gen(),
             peer_ifindex: first,
             net_ns_id: 901_001,
             name: AdmittedString::try_from_str(HeapClass::NetnsConfig, "keep0").unwrap(),
@@ -1133,10 +1200,10 @@ mod tests {
             sock_keep.join_multicast_group(mcast_keep, crate::route::IFINDEX_LO),
             Ok(true)
         );
-        assert_eq!(
+        assert!(matches!(
             sock_v6.join_ipv6_multicast_group(mcast_v6, a_idx),
-            Ok((true, a_idx))
-        );
+            Ok((true, idx, g)) if idx == a_idx && g > 0
+        ));
         assert_eq!(sock_v6.try_set_ipv6_multicast_if(a_idx), Ok(()));
         assert_eq!(
             crate::socket::socket_table().connect_udp_v6_scoped(
@@ -1447,6 +1514,7 @@ mod tests {
         let mk_ep = |idx: u32| VethEndpoint {
             quota_owner: None,
             ifindex: idx,
+            link_gen: crate::alloc_virtual_link_gen(),
             peer_ifindex: idx,
             net_ns_id: 905_200,
             name: AdmittedString::try_from_str(HeapClass::NetnsConfig, "wrap0").unwrap(),

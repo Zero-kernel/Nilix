@@ -1302,10 +1302,33 @@ fn xdp_transmit_eth_frame_pinned(
     now_ms: u64,
     tx_device_pin: Option<(u32, u64)>,
 ) -> Result<(), TxError> {
+    xdp_transmit_eth_frame_pinned_gen(net_ns_id, dst_ifindex, None, frame, now_ms, tx_device_pin)
+}
+
+fn xdp_transmit_eth_frame_pinned_gen(
+    net_ns_id: u64,
+    dst_ifindex: u32,
+    expected_gen: Option<u64>,
+    frame: &[u8],
+    now_ms: u64,
+    tx_device_pin: Option<(u32, u64)>,
+) -> Result<(), TxError> {
     if frame.len() < ETH_HEADER_SIZE {
         return Err(TxError::InvalidBuffer);
     }
-    let vlan_meta = crate::vlan::lookup_vlan_by_index(net_ns_id, dst_ifindex).ok();
+    let vlan_meta = if crate::vlan::is_vlan_ifindex(dst_ifindex) {
+        Some(
+            crate::vlan::resolve_vlan_tx_gen(net_ns_id, dst_ifindex, expected_gen)
+                .ok_or(TxError::Unreachable)?,
+        )
+    } else {
+        None
+    };
+    let leaf_gen = if vlan_meta.is_some() {
+        None
+    } else {
+        expected_gen
+    };
     let target_ifindex = vlan_meta
         .as_ref()
         .map(|v| v.parent_ifindex)
@@ -1329,6 +1352,9 @@ fn xdp_transmit_eth_frame_pinned(
     let tx_frame = tagged_buf.as_deref().unwrap_or(frame);
 
     let res = if target_ifindex == crate::route::IFINDEX_ETH0 {
+        if leaf_gen.is_some_and(|g| g != 0) {
+            return Err(TxError::Unreachable);
+        }
         if let Some((pin_idx, pin_gen)) = tx_device_pin {
             if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id, pin_gen) {
                 return Err(TxError::FirewallDenied);
@@ -1354,7 +1380,9 @@ fn xdp_transmit_eth_frame_pinned(
             buf.data(),
         );
         dev.transmit(buf).map_err(|(err, _)| err)
-    } else if let Some(peer) = crate::veth::resolve_veth_tx_peer(net_ns_id, target_ifindex) {
+    } else if let Some(peer) =
+        crate::veth::resolve_veth_tx_peer_gen(net_ns_id, target_ifindex, leaf_gen)
+    {
         let (eth_hdr, vlan_tag, eth_payload) =
             crate::ethernet::parse_ethernet_vlan(tx_frame).map_err(|_| TxError::InvalidBuffer)?;
         crate::veth::record_veth_transfer(target_ifindex, peer.peer_ifindex, tx_frame.len());
@@ -1409,7 +1437,7 @@ fn xdp_transmit_eth_frame_pinned(
             Ok(())
         }
     } else if let Some((mode, _mtu, _, _)) =
-        crate::tuntap::resolve_tuntap_tx(net_ns_id, target_ifindex)
+        crate::tuntap::resolve_tuntap_tx_gen(net_ns_id, target_ifindex, leaf_gen)
     {
         if mode == crate::tuntap::TunTapMode::Tap {
             let outer_ethertype = u16::from_be_bytes([tx_frame[12], tx_frame[13]]);
@@ -1484,9 +1512,19 @@ fn xdp_execute_redirect_pinned(
     }
 
     match target {
-        crate::socket::XdpRedirectTarget::Dev(dst_ifindex) => {
-            if xdp_transmit_eth_frame_pinned(net_ns_id.0, dst_ifindex, frame, now_ms, ingress_pin)
-                .is_ok()
+        crate::socket::XdpRedirectTarget::Dev {
+            ifindex: dst_ifindex,
+            link_gen,
+        } => {
+            if xdp_transmit_eth_frame_pinned_gen(
+                net_ns_id.0,
+                dst_ifindex,
+                link_gen,
+                frame,
+                now_ms,
+                ingress_pin,
+            )
+            .is_ok()
             {
                 // lint-fetch-add: allow (monotonic XDP devmap redirect telemetry counter)
                 XDP_REDIRECT_STATS.dev_ok.fetch_add(1, Ordering::Relaxed);
@@ -1508,9 +1546,20 @@ fn xdp_execute_redirect_pinned(
                 XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
                 return false;
             };
+            let virtual_link_gen = if crate::is_virtual_ifindex(rx_ifindex) {
+                let Some(vgen) = crate::virtual_ifindex_generation(net_ns_id.0, rx_ifindex) else {
+                    // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+                    XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                };
+                Some(vgen)
+            } else {
+                None
+            };
             let item = LoopbackBacklogItem::XdpRedirectFrame {
                 net_ns_id,
                 rx_ifindex,
+                virtual_link_gen,
                 our_mac,
                 our_ip,
                 now_ms,
@@ -7577,6 +7626,7 @@ enum LoopbackBacklogItem {
     Ipv6Packet {
         net_ns_id: u64,
         ingress_ifindex: u32,
+        link_gen: u64,
         now_ms: u64,
         hop: u8,
         pkt: WirePacket,
@@ -7587,6 +7637,7 @@ enum LoopbackBacklogItem {
     XdpRedirectFrame {
         net_ns_id: NamespaceId,
         rx_ifindex: u32,
+        virtual_link_gen: Option<u64>,
         our_mac: EthAddr,
         our_ip: Ipv4Addr,
         now_ms: u64,
@@ -8289,10 +8340,14 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
         LoopbackBacklogItem::Ipv6Packet {
             net_ns_id,
             ingress_ifindex,
+            link_gen,
             now_ms,
             hop,
             pkt,
         } => {
+            if crate::ifindex_link_generation(net_ns_id, ingress_ifindex) != Some(link_gen) {
+                return;
+            }
             stats.inc_rx_packets();
             stats.inc_ipv6_rx();
             let Ok((hdr, payload)) = parse_ipv6(&pkt) else {
@@ -8383,6 +8438,7 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                                     LoopbackBacklogItem::Ipv6Packet {
                                         net_ns_id,
                                         ingress_ifindex,
+                                        link_gen,
                                         now_ms,
                                         hop: next_hop,
                                         pkt: next_pkt,
@@ -8400,6 +8456,7 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
         LoopbackBacklogItem::XdpRedirectFrame {
             net_ns_id,
             rx_ifindex,
+            virtual_link_gen,
             our_mac,
             our_ip,
             now_ms,
@@ -8410,6 +8467,13 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
                 if !crate::socket::netns_device_ownership_matches(pin_idx, net_ns_id.0, pin_gen)
                     || !crate::socket::netns_device_tx_gate_open(pin_idx)
                 {
+                    // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
+                    XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
+                    return;
+                }
+            }
+            if let Some(vgen) = virtual_link_gen {
+                if crate::virtual_ifindex_generation(net_ns_id.0, rx_ifindex) != Some(vgen) {
                     // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
                     XDP_REDIRECT_STATS.drops.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -8850,6 +8914,9 @@ fn deliver_loopback_v6_chain_on_if_inner(
     } else {
         (0, 0)
     };
+    let Some(link_gen) = crate::ifindex_link_generation(net_ns_id, ingress_ifindex) else {
+        return Err(TxError::LinkDown);
+    };
     let flow_hash = compute_l3_flow_hash_v6(src, dst, next_header, sport, dport);
     let cpu = rps_select_cpu(flow_hash, current_softnet_cpu());
     if !enqueue_loopback_item(
@@ -8857,6 +8924,7 @@ fn deliver_loopback_v6_chain_on_if_inner(
         LoopbackBacklogItem::Ipv6Packet {
             net_ns_id,
             ingress_ifindex,
+            link_gen,
             now_ms,
             hop: 0,
             pkt: initial_pkt,
@@ -12781,7 +12849,20 @@ pub fn resolve_ipv6_link_local_for_if(net_ns_id: u64, ifindex: u32) -> Option<Ip
 
 /// Resolve the local Ethernet MAC and link-local IPv6 address for `(net_ns_id, ifindex)`.
 fn resolve_ipv6_link_identity(net_ns_id: u64, ifindex: u32) -> Option<(EthAddr, Ipv6Addr)> {
+    resolve_ipv6_link_identity_gen(net_ns_id, ifindex, None)
+}
+
+/// Resolve the local Ethernet MAC and link-local IPv6 address for `(net_ns_id, ifindex)`,
+/// enforcing `expected_gen` under the same link registry lock.
+fn resolve_ipv6_link_identity_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
+) -> Option<(EthAddr, Ipv6Addr)> {
     if ifindex == crate::route::IFINDEX_ETH0 {
+        if expected_gen.is_some_and(|g| g != 0) {
+            return None;
+        }
         if !crate::socket::netns_eth0_is_up(net_ns_id) {
             return None;
         }
@@ -12790,12 +12871,13 @@ fn resolve_ipv6_link_identity(net_ns_id: u64, ifindex: u32) -> Option<(EthAddr, 
         return Some((cfg.our_mac, ll6));
     }
     if crate::veth::is_veth_ifindex(ifindex) {
-        let peer = crate::veth::resolve_veth_tx_peer(net_ns_id, ifindex)?;
+        let peer = crate::veth::resolve_veth_tx_peer_gen(net_ns_id, ifindex, expected_gen)?;
         let ll6 = Ipv6Addr::from_eui64(peer.src_mac)?;
         return Some((peer.src_mac, ll6));
     }
     if crate::tuntap::is_tuntap_ifindex(ifindex) {
-        let (mode, _, mac, _) = crate::tuntap::resolve_tuntap_tx(net_ns_id, ifindex)?;
+        let (mode, _, mac, _) =
+            crate::tuntap::resolve_tuntap_tx_gen(net_ns_id, ifindex, expected_gen)?;
         if mode != crate::tuntap::TunTapMode::Tap {
             return None;
         }
@@ -12803,13 +12885,14 @@ fn resolve_ipv6_link_identity(net_ns_id: u64, ifindex: u32) -> Option<(EthAddr, 
         return Some((mac, ll6));
     }
     if crate::bridge::is_bridge_ifindex(ifindex) {
-        let mac = crate::bridge::bridge_mac(net_ns_id, ifindex)?;
+        let mac = crate::bridge::bridge_mac_gen(net_ns_id, ifindex, expected_gen)?;
         let ll6 = Ipv6Addr::from_eui64(mac)?;
         return Some((mac, ll6));
     }
     if crate::vlan::is_vlan_ifindex(ifindex) {
-        let target = crate::vlan::resolve_vlan_tx(net_ns_id, ifindex)?;
-        let (parent_mac, _) = resolve_ipv6_link_identity(net_ns_id, target.parent_ifindex)?;
+        let target = crate::vlan::resolve_vlan_tx_gen(net_ns_id, ifindex, expected_gen)?;
+        let (parent_mac, _) =
+            resolve_ipv6_link_identity_gen(net_ns_id, target.parent_ifindex, None)?;
         let mac = if target.mac == EthAddr::ZERO {
             parent_mac
         } else {
@@ -13213,6 +13296,29 @@ fn transmit_ipv6_eth_frame_step(
     out_hops: &mut Ipv6VirtualHopQueue,
     nft_checked: bool,
 ) -> Result<(), TxError> {
+    transmit_ipv6_eth_frame_step_gen(
+        net_ns_id,
+        ifindex,
+        None,
+        frame,
+        now_ms,
+        depth,
+        out_hops,
+        nft_checked,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn transmit_ipv6_eth_frame_step_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
+    frame: WirePacket,
+    now_ms: u64,
+    depth: u8,
+    out_hops: &mut Ipv6VirtualHopQueue,
+    nft_checked: bool,
+) -> Result<(), TxError> {
     if !nft_checked && nft_has_active_hooks() {
         let (eth, _vlan_tag, ip6_bytes) = crate::ethernet::parse_ethernet_vlan(frame.as_slice())
             .map_err(|_| TxError::InvalidBuffer)?;
@@ -13248,6 +13354,9 @@ fn transmit_ipv6_eth_frame_step(
         }
     }
     if ifindex == crate::route::IFINDEX_ETH0 {
+        if expected_gen.is_some_and(|g| g != 0) {
+            return Err(TxError::LinkDown);
+        }
         if !crate::socket::netns_eth0_is_up(net_ns_id) {
             return Err(TxError::LinkDown);
         }
@@ -13372,7 +13481,8 @@ fn transmit_ipv6_eth_frame_step(
     }
     if crate::tuntap::is_tuntap_ifindex(ifindex) {
         let (mode, mtu, _, _) =
-            crate::tuntap::resolve_tuntap_tx(net_ns_id, ifindex).ok_or(TxError::LinkDown)?;
+            crate::tuntap::resolve_tuntap_tx_gen(net_ns_id, ifindex, expected_gen)
+                .ok_or(TxError::LinkDown)?;
         if mode != crate::tuntap::TunTapMode::Tap {
             return Err(TxError::LinkDown);
         }
@@ -13398,8 +13508,8 @@ fn transmit_ipv6_eth_frame_step(
         return Ok(());
     }
     if crate::veth::is_veth_ifindex(ifindex) {
-        let peer =
-            crate::veth::resolve_veth_tx_peer(net_ns_id, ifindex).ok_or(TxError::LinkDown)?;
+        let peer = crate::veth::resolve_veth_tx_peer_gen(net_ns_id, ifindex, expected_gen)
+            .ok_or(TxError::LinkDown)?;
         let (_eth_hdr, ip6_bytes) = crate::ethernet::parse_ethernet(frame.as_slice())
             .map_err(|_| TxError::InvalidBuffer)?;
         if ip6_bytes.len() > peer.mtu as usize {
@@ -13427,9 +13537,10 @@ fn transmit_ipv6_eth_frame_step(
     if crate::bridge::is_bridge_ifindex(ifindex) {
         let (eth_hdr, ip6_bytes) = crate::ethernet::parse_ethernet(frame.as_slice())
             .map_err(|_| TxError::InvalidBuffer)?;
-        let plan = crate::bridge::bridge_forward_decision(
+        let plan = crate::bridge::bridge_forward_decision_gen(
             net_ns_id,
             ifindex,
+            expected_gen,
             None,
             eth_hdr.src,
             eth_hdr.dst,
@@ -13463,7 +13574,8 @@ fn transmit_ipv6_eth_frame_step(
         return Ok(());
     }
     if crate::vlan::is_vlan_ifindex(ifindex) {
-        let target = crate::vlan::resolve_vlan_tx(net_ns_id, ifindex).ok_or(TxError::LinkDown)?;
+        let target = crate::vlan::resolve_vlan_tx_gen(net_ns_id, ifindex, expected_gen)
+            .ok_or(TxError::LinkDown)?;
         let (eth_hdr, ip6_bytes) = crate::ethernet::parse_ethernet(frame.as_slice())
             .map_err(|_| TxError::InvalidBuffer)?;
         if ip6_bytes.len() > target.mtu as usize {
@@ -13556,8 +13668,27 @@ fn transmit_ipv6_eth_frame_on_if(
     frame: WirePacket,
     now_ms: u64,
 ) -> Result<(), TxError> {
+    transmit_ipv6_eth_frame_on_if_gen(net_ns_id, ifindex, None, frame, now_ms)
+}
+
+fn transmit_ipv6_eth_frame_on_if_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
+    frame: WirePacket,
+    now_ms: u64,
+) -> Result<(), TxError> {
     let mut queue = Ipv6VirtualHopQueue::new();
-    let res = transmit_ipv6_eth_frame_step(net_ns_id, ifindex, frame, now_ms, 0, &mut queue, false);
+    let res = transmit_ipv6_eth_frame_step_gen(
+        net_ns_id,
+        ifindex,
+        expected_gen,
+        frame,
+        now_ms,
+        0,
+        &mut queue,
+        false,
+    );
     drain_ipv6_virtual_hops(&mut queue, now_ms);
     res
 }
@@ -13571,13 +13702,15 @@ static MLD_STATE_CHANGE_EMIT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 fn emit_current_mld_state_change(
     net_ns_id: u64,
     ifindex: u32,
+    link_gen: u64,
     group: Ipv6Addr,
     is_leave: bool,
     now_ms: u64,
 ) {
     let _emit_guard = MLD_STATE_CHANGE_EMIT_LOCK.lock();
-    if crate::mld::mld_state_change_still_current(net_ns_id, ifindex, group, is_leave) {
-        emit_single_mld_state_change(net_ns_id, ifindex, group, is_leave, now_ms);
+    if crate::mld::mld_state_change_still_current_gen(net_ns_id, ifindex, link_gen, group, is_leave)
+    {
+        emit_single_mld_state_change(net_ns_id, ifindex, Some(link_gen), group, is_leave, now_ms);
     }
 }
 
@@ -13588,6 +13721,7 @@ pub fn poll_mld_timers(now_ms: u64) {
     let mut due_sc = [crate::mld::PendingMldStateChange {
         net_ns_id: 0,
         ifindex: 0,
+        link_gen: 0,
         group: Ipv6Addr::UNSPECIFIED,
         is_leave: false,
     }; 16];
@@ -13597,7 +13731,14 @@ pub fn poll_mld_timers(now_ms: u64) {
             break;
         }
         for sc in due_sc.iter().take(n_sc) {
-            emit_current_mld_state_change(sc.net_ns_id, sc.ifindex, sc.group, sc.is_leave, now_ms);
+            emit_current_mld_state_change(
+                sc.net_ns_id,
+                sc.ifindex,
+                sc.link_gen,
+                sc.group,
+                sc.is_leave,
+                now_ms,
+            );
         }
         if n_sc < due_sc.len() {
             break;
@@ -13608,7 +13749,10 @@ pub fn poll_mld_timers(now_ms: u64) {
         let Some(item) = crate::mld::drain_next_due_mld_report(now_ms) else {
             break;
         };
-        let Some((our_mac, ll6)) = resolve_ipv6_link_identity(item.net_ns_id, item.ifindex) else {
+        let expected_gen = Some(item.link_gen);
+        let Some((our_mac, ll6)) =
+            resolve_ipv6_link_identity_gen(item.net_ns_id, item.ifindex, expected_gen)
+        else {
             continue;
         };
         let mut groups = [Ipv6Addr::UNSPECIFIED; 32];
@@ -13639,7 +13783,13 @@ pub fn poll_mld_timers(now_ms: u64) {
                     crate::mld::IPV6_ALL_MLD_V2_ROUTERS,
                     rep.as_slice(),
                 ) {
-                    transmit_mld_frame_on_if(item.net_ns_id, item.ifindex, frame, now_ms);
+                    transmit_mld_frame_on_if_gen(
+                        item.net_ns_id,
+                        item.ifindex,
+                        expected_gen,
+                        frame,
+                        now_ms,
+                    );
                 }
             }
             continue;
@@ -13658,14 +13808,26 @@ pub fn poll_mld_timers(now_ms: u64) {
                         crate::mld::IPV6_ALL_MLD_V2_ROUTERS,
                         rep.as_slice(),
                     ) {
-                        transmit_mld_frame_on_if(item.net_ns_id, item.ifindex, frame, now_ms);
+                        transmit_mld_frame_on_if_gen(
+                            item.net_ns_id,
+                            item.ifindex,
+                            expected_gen,
+                            frame,
+                            now_ms,
+                        );
                     }
                 }
             } else {
                 for &g in &groups[..count] {
                     let rep = crate::mld::build_mld_v1_report(ll6, g);
                     if let Some(frame) = build_mld_eth_ipv6_frame(our_mac, ll6, g, &rep) {
-                        transmit_mld_frame_on_if(item.net_ns_id, item.ifindex, frame, now_ms);
+                        transmit_mld_frame_on_if_gen(
+                            item.net_ns_id,
+                            item.ifindex,
+                            expected_gen,
+                            frame,
+                            now_ms,
+                        );
                     }
                 }
             }
@@ -13690,10 +13852,20 @@ pub fn poll_mld_timers(now_ms: u64) {
 
 /// Best-effort transmit of a pre-built MLD Ethernet+IPv6 frame out `ifindex`.
 fn transmit_mld_frame_on_if(net_ns_id: u64, ifindex: u32, frame: WirePacket, now_ms: u64) {
+    transmit_mld_frame_on_if_gen(net_ns_id, ifindex, None, frame, now_ms);
+}
+
+fn transmit_mld_frame_on_if_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
+    frame: WirePacket,
+    now_ms: u64,
+) {
     if ifindex == crate::route::IFINDEX_LO {
         return;
     }
-    let _ = transmit_ipv6_eth_frame_on_if(net_ns_id, ifindex, frame, now_ms);
+    let _ = transmit_ipv6_eth_frame_on_if_gen(net_ns_id, ifindex, expected_gen, frame, now_ms);
 }
 
 /// Transmit a unicast IPv6 TCP segment out `ifindex` (`eth0`, `veth`, `tap`,
@@ -13702,6 +13874,33 @@ fn transmit_mld_frame_on_if(net_ns_id: u64, ifindex: u32, frame: WirePacket, now
 pub fn transmit_ipv6_unicast_tcp(
     net_ns_id: u64,
     ifindex: u32,
+    dst_mac: EthAddr,
+    src_ip6: Ipv6Addr,
+    dst_ip6: Ipv6Addr,
+    hop_limit: u8,
+    traffic_class: u8,
+    tcp_pkt: &[u8],
+) -> Result<(), TxError> {
+    transmit_ipv6_unicast_tcp_gen(
+        net_ns_id,
+        ifindex,
+        None,
+        dst_mac,
+        src_ip6,
+        dst_ip6,
+        hop_limit,
+        traffic_class,
+        tcp_pkt,
+    )
+}
+
+/// Transmit a unicast IPv6 TCP segment out `ifindex`, verifying `expected_gen`
+/// under the destination link registry lock before emitting the frame.
+#[allow(clippy::too_many_arguments)]
+pub fn transmit_ipv6_unicast_tcp_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
     dst_mac: EthAddr,
     src_ip6: Ipv6Addr,
     dst_ip6: Ipv6Addr,
@@ -13719,7 +13918,8 @@ pub fn transmit_ipv6_unicast_tcp(
     {
         return Err(TxError::InvalidBuffer);
     }
-    let (src_mac, _) = resolve_ipv6_link_identity(net_ns_id, ifindex).ok_or(TxError::LinkDown)?;
+    let (src_mac, _) = resolve_ipv6_link_identity_gen(net_ns_id, ifindex, expected_gen)
+        .ok_or(TxError::LinkDown)?;
     let ip6_hdr = build_ipv6_header(
         src_ip6,
         dst_ip6,
@@ -13733,7 +13933,7 @@ pub fn transmit_ipv6_unicast_tcp(
         try_build_ethernet_frame_from_parts(dst_mac, src_mac, ETHERTYPE_IPV6, &[&ip6_hdr, tcp_pkt])
             .map_err(|_| TxError::NoMemory)?;
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
-    transmit_ipv6_eth_frame_on_if(net_ns_id, ifindex, frame, now_ms)
+    transmit_ipv6_eth_frame_on_if_gen(net_ns_id, ifindex, expected_gen, frame, now_ms)
 }
 
 /// Transmit an IPv6 multicast UDP datagram on the selected outgoing link `ifindex`
@@ -13853,6 +14053,7 @@ pub fn transmit_ipv6_multicast_udp_gso(
 fn emit_single_mld_state_change(
     net_ns_id: u64,
     ifindex: u32,
+    expected_gen: Option<u64>,
     group: Ipv6Addr,
     is_leave: bool,
     now_ms: u64,
@@ -13864,7 +14065,8 @@ fn emit_single_mld_state_change(
     {
         return;
     }
-    let Some((our_mac, src_ll6)) = resolve_ipv6_link_identity(net_ns_id, ifindex) else {
+    let Some((our_mac, src_ll6)) = resolve_ipv6_link_identity_gen(net_ns_id, ifindex, expected_gen)
+    else {
         return;
     };
     let frame = if crate::mld::is_mld_v1_compat(net_ns_id, ifindex, now_ms) {
@@ -13894,13 +14096,20 @@ fn emit_single_mld_state_change(
         )
     };
     if let Some(frame) = frame {
-        transmit_mld_frame_on_if(net_ns_id, ifindex, frame, now_ms);
+        transmit_mld_frame_on_if_gen(net_ns_id, ifindex, expected_gen, frame, now_ms);
     }
 }
 
-/// Best-effort transmit of an unsolicited MLD state-change report on `(net_ns_id, ifindex)`
-/// plus scheduling the remaining RFC 3810 §6.1 Robustness Variable retransmissions.
-pub fn transmit_mld_report(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, is_leave: bool) {
+/// Best-effort transmit of an unsolicited MLD state-change report on
+/// `(net_ns_id, ifindex)` bound to the exact link instance `link_gen`, plus
+/// scheduling the remaining RFC 3810 §6.1 Robustness Variable retransmissions.
+pub fn transmit_mld_report_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    link_gen: u64,
+    group: Ipv6Addr,
+    is_leave: bool,
+) {
     if ifindex == crate::route::IFINDEX_LO
         || !group.is_multicast()
         || group == Ipv6Addr::ALL_NODES_LINK_LOCAL
@@ -13909,13 +14118,24 @@ pub fn transmit_mld_report(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, is_lea
         return;
     }
     let now_ms = crate::socket::socket_wait_hooks_get_ticks().unwrap_or(0);
-    // Atomically verify this state-change announcement has not been superseded
-    // by a newer join/leave transition and arm its RFC 3810 §6.1 retransmission
-    // under the membership lock before transmitting.
-    if !crate::mld::begin_mld_state_change_announce(net_ns_id, ifindex, group, is_leave, now_ms) {
+    // Atomically verify this state-change announcement still matches both the
+    // original link instance and current membership state, and arm its RFC 3810
+    // §6.1 retransmission under the membership lock before transmitting.
+    if !crate::mld::begin_mld_state_change_announce_gen(
+        net_ns_id, ifindex, link_gen, group, is_leave, now_ms,
+    ) {
         return;
     }
-    emit_current_mld_state_change(net_ns_id, ifindex, group, is_leave, now_ms);
+    emit_current_mld_state_change(net_ns_id, ifindex, link_gen, group, is_leave, now_ms);
+}
+
+/// Best-effort transmit of an unsolicited MLD state-change report on `(net_ns_id, ifindex)`
+/// plus scheduling the remaining RFC 3810 §6.1 Robustness Variable retransmissions.
+pub fn transmit_mld_report(net_ns_id: u64, ifindex: u32, group: Ipv6Addr, is_leave: bool) {
+    let Some(link_gen) = crate::ifindex_link_generation(net_ns_id, ifindex) else {
+        return;
+    };
+    transmit_mld_report_gen(net_ns_id, ifindex, link_gen, group, is_leave);
 }
 
 /// Compatibility wrapper forwarding to [`transmit_mld_report`] on `eth0`.
@@ -14607,6 +14827,161 @@ pub fn transmit_packet_frame(ns_id: u64, ifindex: u32, frame: &[u8]) -> Result<(
             deliver_veth_chain_queue(&mut queue, now_ms);
         }
         return Ok(());
+    }
+
+    if crate::vlan::is_vlan_ifindex(ifindex) {
+        let target = crate::vlan::resolve_vlan_tx(ns_id, ifindex).ok_or(TxError::LinkDown)?;
+        if eth_payload.len() > target.mtu as usize {
+            return Err(TxError::InvalidBuffer);
+        }
+        let filtered_v4 = if eth_hdr.ethertype == ETHERTYPE_IPV4 {
+            Some(filter_and_nat_packet_ipv4(
+                ns_id,
+                ifindex,
+                target.src_ip,
+                eth_payload,
+                false,
+                now_ms,
+            )?)
+        } else {
+            None
+        };
+        let l3_payload = filtered_v4.as_deref().unwrap_or(eth_payload);
+        let tagged = crate::ethernet::try_build_vlan_ethernet_frame_from_parts(
+            eth_hdr.dst,
+            eth_hdr.src,
+            crate::ethernet::VlanTag::new(target.vlan_id),
+            eth_hdr.ethertype,
+            &[l3_payload],
+        )
+        .map_err(|_| TxError::NoMemory)?;
+        let res = if target.parent_ifindex == crate::route::IFINDEX_ETH0 {
+            if !crate::socket::netns_eth0_is_up(ns_id) {
+                return Err(TxError::LinkDown);
+            }
+            if l3_payload.len() > crate::socket::netns_eth0_mtu(ns_id) as usize {
+                return Err(TxError::InvalidBuffer);
+            }
+            let dev = resolve_authorized_tx_device(ns_id)?;
+            let dma = alloc_dma_buffer(DMA_PAGE_SIZE).map_err(|_| TxError::NoBuffers)?;
+            let mut buf = NetBuf::with_defaults(dma).ok_or(TxError::NoBuffers)?;
+            let data = buf.push_tail(tagged.len()).ok_or(TxError::InvalidBuffer)?;
+            data.copy_from_slice(tagged.as_slice());
+            crate::packet_sock::tap_packet_frame(
+                ns_id,
+                target.vlan_ifindex,
+                crate::packet_sock::ARPHRD_ETHER,
+                crate::packet_sock::PACKET_OUTGOING,
+                tagged.as_slice(),
+            );
+            crate::packet_sock::tap_packet_frame(
+                ns_id,
+                crate::route::IFINDEX_ETH0,
+                crate::packet_sock::ARPHRD_ETHER,
+                crate::packet_sock::PACKET_OUTGOING,
+                buf.data(),
+            );
+            dev.transmit(buf).map_err(|(err, _)| err)
+        } else if crate::veth::is_veth_ifindex(target.parent_ifindex) {
+            let peer = crate::veth::resolve_veth_tx_peer(ns_id, target.parent_ifindex)
+                .ok_or(TxError::LinkDown)?;
+            if l3_payload.len() > peer.mtu as usize {
+                return Err(TxError::InvalidBuffer);
+            }
+            crate::packet_sock::tap_packet_frame(
+                ns_id,
+                target.vlan_ifindex,
+                crate::packet_sock::ARPHRD_ETHER,
+                crate::packet_sock::PACKET_OUTGOING,
+                tagged.as_slice(),
+            );
+            crate::packet_sock::tap_packet_frame(
+                ns_id,
+                target.parent_ifindex,
+                crate::packet_sock::ARPHRD_ETHER,
+                crate::packet_sock::PACKET_OUTGOING,
+                tagged.as_slice(),
+            );
+            crate::veth::record_veth_transfer(
+                target.parent_ifindex,
+                peer.peer_ifindex,
+                tagged.len(),
+            );
+            if let Some(ip_pkt) = filtered_v4 {
+                deliver_veth_chain(
+                    VethHop {
+                        dst_ns_id: peer.peer_ns_id,
+                        in_ifindex: peer.peer_ifindex,
+                        src_mac: eth_hdr.src,
+                        dst_mac: eth_hdr.dst,
+                        vlan_id: Some(target.vlan_id),
+                        ip_pkt,
+                    },
+                    now_ms,
+                );
+            } else if eth_hdr.ethertype == ETHERTYPE_IPV6 {
+                let mut queue = Ipv6VirtualHopQueue::new();
+                queue.push(Ipv6VirtualHop {
+                    ns_id: peer.peer_ns_id,
+                    ifindex: peer.peer_ifindex,
+                    egress: false,
+                    vlan_id: Some(target.vlan_id),
+                    rx_mac: peer.peer_mac,
+                    depth: 0,
+                    frame: WirePacket::try_copy_from_slice(tagged.as_slice())
+                        .map_err(|_| TxError::NoMemory)?,
+                });
+                drain_ipv6_virtual_hops(&mut queue, now_ms);
+            } else {
+                let pkttype = classify_eth_rx_pkttype(eth_hdr.dst, peer.peer_mac);
+                crate::packet_sock::tap_packet_frame(
+                    peer.peer_ns_id,
+                    peer.peer_ifindex,
+                    crate::packet_sock::ARPHRD_ETHER,
+                    pkttype,
+                    tagged.as_slice(),
+                );
+            }
+            Ok(())
+        } else if crate::tuntap::is_tuntap_ifindex(target.parent_ifindex) {
+            let (mode, parent_mtu, _, _) =
+                crate::tuntap::resolve_tuntap_tx(ns_id, target.parent_ifindex)
+                    .ok_or(TxError::LinkDown)?;
+            if mode != crate::tuntap::TunTapMode::Tap {
+                return Err(TxError::LinkDown);
+            }
+            if l3_payload.len() > parent_mtu as usize {
+                return Err(TxError::InvalidBuffer);
+            }
+            crate::tuntap::enqueue_kernel_to_tuntap(
+                ns_id,
+                target.parent_ifindex,
+                tagged.as_slice(),
+                crate::ethernet::ETHERTYPE_VLAN,
+            )
+            .map_err(|_| TxError::NoBuffers)?;
+            crate::packet_sock::tap_packet_frame(
+                ns_id,
+                target.vlan_ifindex,
+                crate::packet_sock::ARPHRD_ETHER,
+                crate::packet_sock::PACKET_OUTGOING,
+                tagged.as_slice(),
+            );
+            crate::packet_sock::tap_packet_frame(
+                ns_id,
+                target.parent_ifindex,
+                crate::packet_sock::ARPHRD_ETHER,
+                crate::packet_sock::PACKET_OUTGOING,
+                tagged.as_slice(),
+            );
+            Ok(())
+        } else {
+            Err(TxError::LinkDown)
+        };
+        if res.is_ok() {
+            crate::vlan::record_vlan_tx(ns_id, target.vlan_ifindex, tagged.len());
+        }
+        return res;
     }
 
     if ifindex == crate::route::IFINDEX_ETH0 {
@@ -17432,15 +17807,15 @@ mod tests {
         // s1 and s2 join on eth0 (IFINDEX_ETH0); s_lo joins ONLY on lo (IFINDEX_LO).
         assert_eq!(
             s1.join_ipv6_multicast_group(group, crate::route::IFINDEX_ETH0),
-            Ok((true, crate::route::IFINDEX_ETH0))
+            Ok((true, crate::route::IFINDEX_ETH0, 0))
         );
         assert_eq!(
             s2.join_ipv6_multicast_group(group, crate::route::IFINDEX_ETH0),
-            Ok((false, crate::route::IFINDEX_ETH0))
+            Ok((false, crate::route::IFINDEX_ETH0, 0))
         );
         assert_eq!(
             s_lo.join_ipv6_multicast_group(group, crate::route::IFINDEX_LO),
-            Ok((true, crate::route::IFINDEX_LO))
+            Ok((true, crate::route::IFINDEX_LO, 0))
         );
 
         // 1. Send an MLDv2 General Query wrapped in Hop-by-Hop Router Alert with Hop Limit 1 on eth0.
@@ -17565,14 +17940,14 @@ mod tests {
                 false,
             )
             .expect("bind local");
-        assert_eq!(
+        assert!(matches!(
             rx_remote.join_ipv6_multicast_group(group, v_rx),
-            Ok((true, v_rx))
-        );
-        assert_eq!(
+            Ok((true, idx, g)) if idx == v_rx && g > 0
+        ));
+        assert!(matches!(
             rx_local.join_ipv6_multicast_group(group, v_tx),
-            Ok((true, v_tx))
-        );
+            Ok((true, idx, g)) if idx == v_tx && g > 0
+        ));
         crate::firewall::firewall_table_for_ns(ns_rx)
             .apply_control_command(&alloc::format!("allow udp dport {}", mport))
             .expect("allow udp6 veth mcast port");
@@ -18401,7 +18776,10 @@ mod tests {
         ));
         // 3. Unknown DEVMAP ifindex fails closed and increments drops.
         assert!(!xdp_execute_redirect(
-            crate::socket::XdpRedirectTarget::Dev(9999),
+            crate::socket::XdpRedirectTarget::Dev {
+                ifindex: 9999,
+                link_gen: None,
+            },
             NamespaceId::new(1),
             crate::route::IFINDEX_ETH0,
             mac,
@@ -18416,7 +18794,10 @@ mod tests {
         //    softirq drain before reaching process_frame_inner / ARP.
         let drops_before_stale = xdp_redirect_stats().drops.load(Ordering::Relaxed);
         assert!(!xdp_execute_redirect_pinned(
-            crate::socket::XdpRedirectTarget::Dev(crate::route::IFINDEX_ETH0),
+            crate::socket::XdpRedirectTarget::Dev {
+                ifindex: crate::route::IFINDEX_ETH0,
+                link_gen: Some(0),
+            },
             NamespaceId::new(0),
             crate::route::IFINDEX_ETH0,
             mac,
@@ -18440,6 +18821,7 @@ mod tests {
         let stale_item = LoopbackBacklogItem::XdpRedirectFrame {
             net_ns_id: NamespaceId::new(0),
             rx_ifindex: crate::route::IFINDEX_ETH0,
+            virtual_link_gen: None,
             our_mac: mac,
             our_ip: Ipv4Addr([10, 0, 2, 15]),
             now_ms: 100,

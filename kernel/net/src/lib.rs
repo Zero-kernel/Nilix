@@ -145,21 +145,63 @@ pub const fn is_virtual_ifindex(ifindex: u32) -> bool {
         || vlan::is_vlan_ifindex(ifindex)
 }
 
+/// Monotonic non-zero generation counter assigned to every newly created
+/// virtual interface (and bumped whenever a veth endpoint moves across
+/// namespaces) so deferred MLD/loopback/XDP/keepalive/DEVMAP work can verify
+/// that a recycled numeric `ifindex` still refers to the original link instance.
+static NEXT_VIRTUAL_LINK_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// Allocate a fresh non-zero monotonic virtual-link generation token.
+#[inline]
+pub(crate) fn alloc_virtual_link_gen() -> u64 {
+    let prev = NEXT_VIRTUAL_LINK_GEN
+        .fetch_update(
+            core::sync::atomic::Ordering::AcqRel,
+            core::sync::atomic::Ordering::Acquire,
+            |cur| cur.checked_add(1),
+        )
+        .unwrap_or(u64::MAX);
+    prev.max(1)
+}
+
+/// Allocation-free lookup of the live monotonic link generation for a virtual
+/// interface `ifindex` inside `ns_id`, or `None` if absent or non-virtual.
+#[inline]
+pub fn virtual_ifindex_generation(ns_id: u64, ifindex: u32) -> Option<u64> {
+    if veth::is_veth_ifindex(ifindex) {
+        veth::veth_link_gen_in_ns(ns_id, ifindex)
+    } else if bridge::is_bridge_ifindex(ifindex) {
+        bridge::bridge_link_gen_in_ns(ns_id, ifindex)
+    } else if tuntap::is_tuntap_ifindex(ifindex) {
+        tuntap::tuntap_link_gen_in_ns(ns_id, ifindex)
+    } else if vlan::is_vlan_ifindex(ifindex) {
+        vlan::vlan_link_gen_in_ns(ns_id, ifindex)
+    } else {
+        None
+    }
+}
+
+/// Allocation-free link-instance generation token for `(ns_id, ifindex)`:
+/// - `None` if `ifindex == 0` or a virtual interface does not currently exist in `ns_id`;
+/// - `Some(gen)` (`gen > 0`) for a live virtual interface owned by `ns_id`;
+/// - `Some(0)` for a non-zero physical/static interface (`lo`, `eth0`, etc.).
+#[inline]
+pub fn ifindex_link_generation(ns_id: u64, ifindex: u32) -> Option<u64> {
+    if ifindex == 0 {
+        return None;
+    }
+    if is_virtual_ifindex(ifindex) {
+        virtual_ifindex_generation(ns_id, ifindex)
+    } else {
+        Some(0)
+    }
+}
+
 /// Allocation-free check whether virtual interface `ifindex` currently exists
 /// inside `ns_id` (regardless of administrative `IFF_UP` state).
 #[inline]
 pub fn virtual_ifindex_exists_in_ns(ns_id: u64, ifindex: u32) -> bool {
-    if veth::is_veth_ifindex(ifindex) {
-        veth::veth_exists_in_ns(ns_id, ifindex)
-    } else if bridge::is_bridge_ifindex(ifindex) {
-        bridge::bridge_exists_in_ns(ns_id, ifindex)
-    } else if tuntap::is_tuntap_ifindex(ifindex) {
-        tuntap::tuntap_exists_in_ns(ns_id, ifindex)
-    } else if vlan::is_vlan_ifindex(ifindex) {
-        vlan::vlan_exists_in_ns(ns_id, ifindex)
-    } else {
-        false
-    }
+    virtual_ifindex_generation(ns_id, ifindex).is_some()
 }
 
 /// Virtual-link registry category for two-phase `ifindex` retirement tracking.
@@ -686,9 +728,9 @@ pub use stack::{
     rx_ingress_poll_throttled, rx_ingress_pool_stats, rx_napi_resched_pending, select_source_ip,
     set_root_eth0_flags, set_root_eth0_mtu, set_root_ipv4, set_root_ipv4_and_prefix,
     set_root_lo_mtu, set_root_prefix_len, transmit_igmp_v2, transmit_ipv6_multicast_udp,
-    transmit_ipv6_multicast_udp_gso, transmit_mld_report, transmit_mld_v1, transmit_prepared_reply,
-    transmit_tcp_batch_opts, transmit_tcp_batch_paced_opts, transmit_tcp_connect,
-    transmit_tcp_connect_opts, transmit_tcp_paced_opts, transmit_tcp_segment,
+    transmit_ipv6_multicast_udp_gso, transmit_mld_report, transmit_mld_report_gen, transmit_mld_v1,
+    transmit_prepared_reply, transmit_tcp_batch_opts, transmit_tcp_batch_paced_opts,
+    transmit_tcp_connect, transmit_tcp_connect_opts, transmit_tcp_paced_opts, transmit_tcp_segment,
     transmit_tcp_segment_opts, transmit_udp_datagram, transmit_udp_datagram_gso_opts,
     transmit_udp_datagram_gso_tos_opts, transmit_udp_datagram_gso_tos_opts_if,
     transmit_udp_datagram_opts, transmit_udp_datagram_tos_opts, transmit_udp_datagram_tos_opts_if,

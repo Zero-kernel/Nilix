@@ -119,6 +119,7 @@ pub struct VlanTxTarget {
 
 struct VlanEntry {
     ifindex: u32,
+    link_gen: u64,
     quota_owner: Option<u32>,
     net_ns_id: u64,
     parent_ifindex: u32,
@@ -235,12 +236,18 @@ pub fn vlan_name_exists_in_ns(net_ns_id: u64, name: &str) -> bool {
 
 /// Zero-allocation check whether VLAN `ifindex` currently exists in `net_ns_id`.
 pub fn vlan_exists_in_ns(net_ns_id: u64, ifindex: u32) -> bool {
-    let reg = VLAN_REGISTRY.read();
-    let found = reg
+    vlan_link_gen_in_ns(net_ns_id, ifindex).is_some()
+}
+
+/// Allocation-free lookup of the live monotonic link generation for VLAN `ifindex` in `net_ns_id`.
+#[inline]
+pub fn vlan_link_gen_in_ns(net_ns_id: u64, ifindex: u32) -> Option<u64> {
+    VLAN_REGISTRY
+        .read()
         .by_index
         .get(&ifindex)
-        .is_some_and(|e| e.net_ns_id == net_ns_id);
-    found
+        .filter(|e| e.net_ns_id == net_ns_id)
+        .map(|e| e.link_gen)
 }
 
 /// Update the inherited hardware MAC address on all VLAN interfaces in
@@ -378,6 +385,7 @@ pub fn create_vlan(
     let entry = VlanEntry {
         quota_owner,
         ifindex,
+        link_gen: crate::alloc_virtual_link_gen(),
         net_ns_id,
         parent_ifindex,
         vlan_id,
@@ -719,10 +727,32 @@ pub fn lookup_vlan_by_parent_and_vid(
 }
 
 /// Fast-path TX lookup: resolve parent, VLAN ID, MTU, MAC, and primary IP for an UP VLAN.
+/// Allocation-free lookup of `(mac, parent_ifindex)` for VLAN `ifindex` in `net_ns_id`.
+pub fn vlan_mac_and_parent(net_ns_id: u64, ifindex: u32) -> Option<(EthAddr, u32)> {
+    let reg = VLAN_REGISTRY.read();
+    reg.by_index
+        .get(&ifindex)
+        .filter(|e| e.net_ns_id == net_ns_id)
+        .map(|e| (e.mac, e.parent_ifindex))
+}
+
 pub fn resolve_vlan_tx(net_ns_id: u64, ifindex: u32) -> Option<VlanTxTarget> {
+    resolve_vlan_tx_gen(net_ns_id, ifindex, None)
+}
+
+/// Resolve TX metadata for VLAN `ifindex` in `net_ns_id`, optionally verifying
+/// `expected_gen` under the same `VLAN_REGISTRY` read guard.
+pub fn resolve_vlan_tx_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
+) -> Option<VlanTxTarget> {
     let reg = VLAN_REGISTRY.read();
     let entry = reg.by_index.get(&ifindex)?;
-    if entry.net_ns_id != net_ns_id || (entry.flags & IFF_UP) == 0 {
+    if entry.net_ns_id != net_ns_id
+        || (entry.flags & IFF_UP) == 0
+        || expected_gen.is_some_and(|g| entry.link_gen != g)
+    {
         return None;
     }
     Some(VlanTxTarget {
@@ -894,6 +924,7 @@ mod tests {
         name[..4].copy_from_slice(b"vlk0");
         let entry = VlanEntry {
             ifindex: occupied,
+            link_gen: crate::alloc_virtual_link_gen(),
             quota_owner: None,
             net_ns_id: 903_001,
             parent_ifindex: crate::route::IFINDEX_ETH0,

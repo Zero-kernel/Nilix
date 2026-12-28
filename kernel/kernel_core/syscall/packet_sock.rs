@@ -254,14 +254,8 @@ fn verify_ifindex_in_ns(ns: &crate::net_namespace::NetNamespace, ifindex: u32) -
     if ifindex == net::IFINDEX_ETH0 {
         return ns.has_physical_eth0();
     }
-    if net::veth::is_veth_ifindex(ifindex) {
-        return net::veth::lookup_veth_by_index(ns_id, ifindex).is_ok();
-    }
-    if net::bridge::is_bridge_ifindex(ifindex) {
-        return net::bridge::lookup_bridge_by_index(ns_id, ifindex).is_ok();
-    }
-    if net::tuntap::is_tuntap_ifindex(ifindex) {
-        return net::tuntap::lookup_tuntap_by_index(ns_id, ifindex).is_ok();
+    if net::is_virtual_ifindex(ifindex) {
+        return net::virtual_ifindex_exists_in_ns(ns_id, ifindex);
     }
     false
 }
@@ -279,6 +273,20 @@ fn interface_mac_in_ns(ns: &crate::net_namespace::NetNamespace, ifindex: u32) ->
         return net::tuntap::lookup_tuntap_by_index(ns_id, ifindex)
             .map(|s| s.mac)
             .unwrap_or(net::EthAddr::ZERO);
+    }
+    if net::vlan::is_vlan_ifindex(ifindex) {
+        if let Some((mac, parent_ifindex)) = net::vlan::vlan_mac_and_parent(ns_id, ifindex) {
+            if mac != net::EthAddr::ZERO {
+                return mac;
+            }
+            if parent_ifindex != 0
+                && parent_ifindex != ifindex
+                && !net::vlan::is_vlan_ifindex(parent_ifindex)
+            {
+                return interface_mac_in_ns(ns, parent_ifindex);
+            }
+        }
+        return net::EthAddr::ZERO;
     }
     if ifindex == net::IFINDEX_ETH0 {
         return net::EthAddr(ns.physical_eth0_mac());

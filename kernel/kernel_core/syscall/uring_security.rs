@@ -15265,6 +15265,21 @@ static BPF_PROG_REGISTRY: spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<Bp
 static BPF_LINK_REGISTRY: spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<BpfLinkState>)>> =
     spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess));
 
+fn unregister_weak_bpf_obj<T>(
+    registry: &spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<T>)>>,
+    id: u32,
+) {
+    let removed = {
+        let mut reg = registry.lock();
+        if let Some(pos) = reg.as_slice().iter().position(|(eid, _)| *eid == id) {
+            reg.remove(pos)
+        } else {
+            None
+        }
+    };
+    drop(removed);
+}
+
 fn register_weak_bpf_obj<T>(
     registry: &spin::Mutex<mm::AdmittedVec<(u32, alloc::sync::Weak<T>)>>,
     id: u32,
@@ -15910,6 +15925,9 @@ fn bpf_hash_key(seed: [u64; 2], key: &[u8]) -> u64 {
 pub struct BpfMapEntry {
     pub key: mm::AdmittedVec<u8>,
     pub val: mm::AdmittedVec<u8>,
+    /// Monotonic virtual-link generation pinned when inserting a `DEVMAP` entry
+    /// (`0` for physical interfaces and non-`DEVMAP` maps).
+    pub link_gen: u64,
     pub seq: u32,
     pub lru_prev: u32,
     pub lru_next: u32,
@@ -15923,6 +15941,7 @@ impl BpfMapEntry {
         Self {
             key,
             val,
+            link_gen: 0,
             seq: 0,
             lru_prev: BPF_HASH_EMPTY,
             lru_next: BPF_HASH_EMPTY,
@@ -17013,6 +17032,17 @@ impl BpfMapState {
         flags: u64,
         check_frozen: bool,
     ) -> Result<(), SyscallError> {
+        self.update_owned_with_link_gen(key_owned, val_owned, flags, check_frozen, 0)
+    }
+
+    fn update_owned_with_link_gen(
+        &self,
+        key_owned: mm::AdmittedVec<u8>,
+        val_owned: mm::AdmittedVec<u8>,
+        flags: u64,
+        check_frozen: bool,
+        link_gen: u64,
+    ) -> Result<(), SyscallError> {
         if flags > BPF_EXIST
             || key_owned.len() != self.key_size as usize
             || val_owned.len() != self.storage_val_size()
@@ -17065,10 +17095,9 @@ impl BpfMapState {
                             Some(Err(SyscallError::EEXIST))
                         } else {
                             let new_val = val_opt.take().unwrap();
-                            drop_val = Some(core::mem::replace(
-                                &mut entries.items.as_mut_slice()[pos].val,
-                                new_val,
-                            ));
+                            let slot = &mut entries.items.as_mut_slice()[pos];
+                            drop_val = Some(core::mem::replace(&mut slot.val, new_val));
+                            slot.link_gen = link_gen;
                             if is_lru {
                                 entries.lru_move_to_tail(pos);
                             }
@@ -17175,6 +17204,7 @@ impl BpfMapState {
                                 let k = key_opt.take().unwrap();
                                 let v = val_opt.take().unwrap();
                                 let mut entry = BpfMapEntry::new(k, v);
+                                entry.link_gen = link_gen;
                                 entry.seq = new_seq;
                                 let _ = entries.items.push_reserved(entry);
                                 if is_hash {
@@ -17652,6 +17682,13 @@ impl crate::ebpf::BpfMapRuntime for RestrictedBpfMapRuntime {
         self.inner.lookup_copy_cpu_irq(key, cpu_id, out)
     }
 
+    fn lookup_devmap_target_irq(&self, key: &[u8]) -> Option<(u32, u64)> {
+        if !self.can_read {
+            return None;
+        }
+        self.inner.lookup_devmap_target_irq(key)
+    }
+
     fn update_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, val: &[u8], flags: u64) -> i64 {
         if !self.can_write {
             return SyscallError::EPERM as i64;
@@ -18118,6 +18155,27 @@ impl crate::ebpf::BpfMapRuntime for BpfMapState {
         self.ringbuf.get().map_or(0, |rb| rb.query(flags))
     }
 
+    fn lookup_devmap_target_irq(&self, key: &[u8]) -> Option<(u32, u64)> {
+        if self.map_type != BPF_MAP_TYPE_DEVMAP
+            || key.len() != self.key_size as usize
+            || self.value_size < 4
+        {
+            return None;
+        }
+        let idx = u32::from_ne_bytes([key[0], key[1], key[2], key[3]]);
+        if idx >= self.max_entries {
+            return None;
+        }
+        let entries = self.entries.try_lock()?;
+        let pos = entries.find_pos(true, false, key)?;
+        let item = &entries.items.as_slice()[pos];
+        let v = item.val.as_slice();
+        if v.len() < 4 {
+            return None;
+        }
+        Some((u32::from_ne_bytes([v[0], v[1], v[2], v[3]]), item.link_gen))
+    }
+
     fn lookup_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, out: &mut [u8]) -> bool {
         if key.len() != self.key_size as usize
             || out.len() != self.value_size as usize
@@ -18343,13 +18401,24 @@ impl BpfProgState {
         if action == net::XDP_REDIRECT {
             match env.xdp_redirect() {
                 (crate::ebpf::BPF_XDP_REDIRECT_DEV, ifindex) => {
-                    // N-26: Enforce owner netns isolation on every XDP_REDIRECT device target.
+                    // N-26: Enforce owner netns isolation on every XDP_REDIRECT device target,
+                    // and reject retired/recycled virtual links pinned by a DEVMAP entry.
                     if !xdp_ifindex_valid_in_netns(self.owner_net_ns_id, ifindex) {
                         return net::XdpVerdict::simple(net::XDP_ABORTED);
                     }
+                    if let Some(expected_gen) = env.xdp_redirect_link_gen() {
+                        if net::ifindex_link_generation(self.owner_net_ns_id, ifindex)
+                            != Some(expected_gen)
+                        {
+                            return net::XdpVerdict::simple(net::XDP_ABORTED);
+                        }
+                    }
                     net::XdpVerdict {
                         action,
-                        redirect: net::XdpRedirectTarget::Dev(ifindex),
+                        redirect: net::XdpRedirectTarget::Dev {
+                            ifindex,
+                            link_gen: env.xdp_redirect_link_gen(),
+                        },
                     }
                 }
                 (crate::ebpf::BPF_XDP_REDIRECT_CPU, cpu) => net::XdpVerdict {
@@ -18865,6 +18934,41 @@ fn detach_bpf_by_target(target: BpfAttachTarget, prog_id: Option<u32>) -> Result
     Ok(())
 }
 
+/// Atomically roll back a failed `BPF_LINK_CREATE` after `attach_bpf_entry_returning_displaced`:
+/// restores `displaced` in-place (zero allocation) if `link_id` is still installed,
+/// otherwise drops `displaced` cleanly (e.g. if a concurrent link delete already purged it).
+fn rollback_bpf_link_attach(
+    link_id: u32,
+    target: BpfAttachTarget,
+    mut displaced: DetachedBpfEntry,
+) {
+    let removed = {
+        let mut reg = BPF_ATTACHMENTS.write();
+        let list = match target {
+            BpfAttachTarget::Xdp { .. } => &mut reg.xdp,
+            BpfAttachTarget::CgroupInet { .. } => &mut reg.cgroup,
+            BpfAttachTarget::Tracing { .. } => &mut reg.tracing,
+        };
+        if let Some(pos) = list
+            .as_slice()
+            .iter()
+            .position(|e| e.link_id == Some(link_id))
+        {
+            let item = if let Some(prev) = displaced.0.take() {
+                core::mem::replace(&mut list.as_mut_slice()[pos], prev)
+            } else {
+                list.remove(pos).unwrap()
+            };
+            sync_bpf_active_counts(&reg);
+            Some(item)
+        } else {
+            None
+        }
+    };
+    drop(removed);
+    drop(displaced);
+}
+
 fn detach_bpf_link(link_id: u32, target: BpfAttachTarget) -> bool {
     let removed = {
         let mut reg = BPF_ATTACHMENTS.write();
@@ -19006,6 +19110,7 @@ pub struct BpfLinkState {
     target: BpfAttachTarget,
     prog: spin::RwLock<Arc<BpfProgState>>,
     detached: AtomicBool,
+    published: AtomicBool,
 }
 
 impl BpfLinkState {
@@ -19151,8 +19256,17 @@ impl net::BpfNetHooks for KernelBpfNetHooks {
                 } else {
                     let v = prog.execute_packet_verdict(frame, &[0, 0, ifindex], 0);
                     if v.action == net::XDP_REDIRECT {
-                        if let net::XdpRedirectTarget::Dev(dst_ifindex) = v.redirect {
-                            if !xdp_ifindex_valid_in_netns(prog.owner_net_ns_id, dst_ifindex) {
+                        if let net::XdpRedirectTarget::Dev {
+                            ifindex: dst_ifindex,
+                            link_gen,
+                        } = v.redirect
+                        {
+                            if !xdp_ifindex_valid_in_netns(prog.owner_net_ns_id, dst_ifindex)
+                                || link_gen.is_some_and(|expected_gen| {
+                                    net::ifindex_link_generation(prog.owner_net_ns_id, dst_ifindex)
+                                        != Some(expected_gen)
+                                })
+                            {
                                 net::XdpVerdict::simple(net::XDP_ABORTED)
                             } else {
                                 v
@@ -19296,6 +19410,50 @@ fn validate_xdp_ifindex_in_caller_netns(ifindex: u32) -> Result<u64, SyscallErro
         return Ok(ns_id);
     }
     Err(SyscallError::ENODEV)
+}
+
+/// Atomically validate a `BPF_MAP_TYPE_DEVMAP` target interface and publish
+/// `(ifindex, link_gen)` into `st`, serializing virtual-interface validation +
+/// publication under `VIRTUAL_IFACE_ADMIN_LOCK` so concurrent deletion/recycling
+/// cannot race a DEVMAP update (single or batch).
+fn update_devmap_elem_validated(
+    st: &BpfMapState,
+    key: mm::AdmittedVec<u8>,
+    val: mm::AdmittedVec<u8>,
+    flags: u64,
+) -> Result<(), SyscallError> {
+    if !current_has_root_cap(CAP_NET_ADMIN)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
+        return Err(SyscallError::EPERM);
+    }
+    let caller_ns = crate::net_namespace::current_or_root_net_ns();
+    let caller_ns_id = caller_ns.id().raw();
+    if caller_ns_id != st.owner_net_ns_id {
+        return Err(SyscallError::EPERM);
+    }
+    let target_ifindex = u32::from_ne_bytes(val.as_slice()[0..4].try_into().unwrap());
+    if target_ifindex == 0 {
+        return st.update_owned_with_link_gen(key, val, flags, true, 0);
+    }
+    if net::is_virtual_ifindex(target_ifindex) {
+        net::with_virtual_iface_admin_lock(|| {
+            let link_gen = net::virtual_ifindex_generation(caller_ns_id, target_ifindex)
+                .ok_or(SyscallError::ENODEV)?;
+            if !xdp_ifindex_valid_in_netns(caller_ns_id, target_ifindex) {
+                return Err(SyscallError::ENODEV);
+            }
+            st.update_owned_with_link_gen(key, val, flags, true, link_gen)
+        })
+    } else if target_ifindex == net::route::IFINDEX_ETH0 {
+        caller_ns.with_eth0_config_lock(|| {
+            if !caller_ns.has_physical_eth0() {
+                return Err(SyscallError::ENODEV);
+            }
+            st.update_owned_with_link_gen(key, val, flags, true, 0)
+        })
+    } else {
+        let _ = validate_xdp_ifindex_in_caller_netns(target_ifindex)?;
+        st.update_owned_with_link_gen(key, val, flags, true, 0)
+    }
 }
 
 pub struct BpfProgFile {
@@ -19685,17 +19843,8 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             copy_from_user(key.as_mut_slice(), key_ptr)?;
             copy_from_user(val.as_mut_slice(), val_ptr)?;
             if st.map_type == BPF_MAP_TYPE_DEVMAP {
-                if !current_has_root_cap(CAP_NET_ADMIN)? && !current_has_root_cap(CAP_SYS_ADMIN)? {
-                    return Err(SyscallError::EPERM);
-                }
-                let caller_ns_id = crate::net_namespace::current_or_root_net_ns().id().raw();
-                if caller_ns_id != st.owner_net_ns_id {
-                    return Err(SyscallError::EPERM);
-                }
-                let target_ifindex = u32::from_ne_bytes(val.as_slice()[0..4].try_into().unwrap());
-                if target_ifindex != 0 {
-                    let _ = validate_xdp_ifindex_in_caller_netns(target_ifindex)?;
-                }
+                update_devmap_elem_validated(&st, key, val, flags)?;
+                return Ok(0);
             } else if st.map_type == BPF_MAP_TYPE_CPUMAP {
                 let cpu_idx = u32::from_ne_bytes(key.as_slice()[0..4].try_into().unwrap());
                 let qsize = u32::from_ne_bytes(val.as_slice()[0..4].try_into().unwrap());
@@ -20442,15 +20591,29 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 }
                 _ => return Err(SyscallError::EINVAL),
             };
+            let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+            let proc_arc = get_process(pid).ok_or(SyscallError::ESRCH)?;
+            let descriptor =
+                crate::process::FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            let reservation = FdPublicationReservation::try_new(proc_arc, true)?;
             let link_id = next_bpf_id()?;
-            match target {
+            let state = Arc::try_new(BpfLinkState {
+                id: link_id,
+                link_type,
+                target,
+                prog: spin::RwLock::new(Arc::clone(&prog)),
+                detached: AtomicBool::new(false),
+                published: AtomicBool::new(false),
+            })
+            .map_err(|_| SyscallError::ENOMEM)?;
+            register_weak_bpf_obj(&BPF_LINK_REGISTRY, link_id, &state)?;
+            let attach_res = match target {
                 BpfAttachTarget::Xdp {
                     net_ns_id,
                     ifindex: net::route::IFINDEX_ETH0,
-                } => {
-                    let net_ns = crate::net_namespace::lookup_net_ns(net_ns_id)
-                        .ok_or(SyscallError::ENODEV)?;
-                    let displaced = net_ns.with_eth0_config_lock(|| {
+                } => match crate::net_namespace::lookup_net_ns(net_ns_id) {
+                    Some(net_ns) => net_ns.with_eth0_config_lock(|| {
                         if !net_ns.has_physical_eth0() {
                             return Err(SyscallError::ENODEV);
                         }
@@ -20460,31 +20623,31 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                             Some(link_id),
                             link_flags,
                         )
-                    })?;
-                    drop(displaced);
-                }
+                    }),
+                    None => Err(SyscallError::ENODEV),
+                },
                 BpfAttachTarget::Xdp { net_ns_id, ifindex }
                     if net::vlan::is_vlan_ifindex(ifindex) =>
                 {
-                    let net_ns = crate::net_namespace::lookup_net_ns(net_ns_id)
-                        .ok_or(SyscallError::ENODEV)?;
-                    let displaced = net_ns.with_eth0_config_lock(|| {
-                        net::with_virtual_iface_admin_lock(|| {
-                            if !net::vlan::vlan_exists_in_ns(net_ns_id, ifindex) {
-                                return Err(SyscallError::ENODEV);
-                            }
-                            attach_bpf_entry_returning_displaced(
-                                target,
-                                Arc::clone(&prog),
-                                Some(link_id),
-                                link_flags,
-                            )
-                        })
-                    })?;
-                    drop(displaced);
+                    match crate::net_namespace::lookup_net_ns(net_ns_id) {
+                        Some(net_ns) => net_ns.with_eth0_config_lock(|| {
+                            net::with_virtual_iface_admin_lock(|| {
+                                if !net::vlan::vlan_exists_in_ns(net_ns_id, ifindex) {
+                                    return Err(SyscallError::ENODEV);
+                                }
+                                attach_bpf_entry_returning_displaced(
+                                    target,
+                                    Arc::clone(&prog),
+                                    Some(link_id),
+                                    link_flags,
+                                )
+                            })
+                        }),
+                        None => Err(SyscallError::ENODEV),
+                    }
                 }
                 BpfAttachTarget::Xdp { net_ns_id, ifindex } if net::is_virtual_ifindex(ifindex) => {
-                    let displaced = net::with_virtual_iface_admin_lock(|| {
+                    net::with_virtual_iface_admin_lock(|| {
                         if !net::virtual_ifindex_exists_in_ns(net_ns_id, ifindex) {
                             return Err(SyscallError::ENODEV);
                         }
@@ -20494,29 +20657,40 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                             Some(link_id),
                             link_flags,
                         )
-                    })?;
-                    drop(displaced);
+                    })
                 }
-                _ => attach_bpf_entry(target, Arc::clone(&prog), Some(link_id), link_flags)?,
-            }
-            let state = match Arc::try_new(BpfLinkState {
-                id: link_id,
-                link_type,
-                target,
-                prog: spin::RwLock::new(prog),
-                detached: AtomicBool::new(false),
-            }) {
-                Ok(s) => s,
-                Err(_) => {
-                    let _ = detach_bpf_link(link_id, target);
-                    return Err(SyscallError::ENOMEM);
+                _ => attach_bpf_entry_returning_displaced(
+                    target,
+                    Arc::clone(&prog),
+                    Some(link_id),
+                    link_flags,
+                ),
+            };
+            let displaced = match attach_res {
+                Ok(d) => d,
+                Err(err) => {
+                    state.detached.store(true, Ordering::Release);
+                    unregister_weak_bpf_obj(&BPF_LINK_REGISTRY, link_id);
+                    return Err(err);
                 }
             };
-            if let Err(err) = register_weak_bpf_obj(&BPF_LINK_REGISTRY, link_id, &state) {
-                state.detach();
-                return Err(err);
+            let desc = descriptor.finalize(BpfLinkFile {
+                state: Arc::clone(&state),
+            });
+            match reservation.install(desc) {
+                Ok(fd) => {
+                    state.published.store(true, Ordering::Release);
+                    drop(displaced);
+                    Ok(fd as usize)
+                }
+                Err(desc) => {
+                    state.detached.store(true, Ordering::Release);
+                    rollback_bpf_link_attach(link_id, target, displaced);
+                    unregister_weak_bpf_obj(&BPF_LINK_REGISTRY, link_id);
+                    drop(desc);
+                    Err(SyscallError::EMFILE)
+                }
             }
-            install_anon_security_fd(BpfLinkFile { state }, true)
         }
         BPF_LINK_UPDATE => {
             let link_fd = attr.u32_at(0) as i32;
@@ -20829,9 +21003,20 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             if size < 8 {
                 return Err(SyscallError::EINVAL);
             }
-            let start_id = attr.u32_at(0);
-            let next_id =
-                next_weak_bpf_id(&BPF_LINK_REGISTRY, start_id).ok_or(SyscallError::ENOENT)?;
+            let mut cursor = attr.u32_at(0);
+            let next_id = loop {
+                let id =
+                    next_weak_bpf_id(&BPF_LINK_REGISTRY, cursor).ok_or(SyscallError::ENOENT)?;
+                if let Some(state) = lookup_weak_bpf_obj(&BPF_LINK_REGISTRY, id) {
+                    if state.published.load(Ordering::Acquire) {
+                        break id;
+                    }
+                }
+                if id == u32::MAX {
+                    return Err(SyscallError::ENOENT);
+                }
+                cursor = id;
+            };
             let out_ptr = (attr_ptr as usize)
                 .checked_add(4)
                 .ok_or(SyscallError::EFAULT)? as *mut u8;
@@ -20872,6 +21057,9 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
             let link_id = attr.u32_at(0);
             let state =
                 lookup_weak_bpf_obj(&BPF_LINK_REGISTRY, link_id).ok_or(SyscallError::ENOENT)?;
+            if !state.published.load(Ordering::Acquire) {
+                return Err(SyscallError::ENOENT);
+            }
             install_anon_security_fd(BpfLinkFile { state }, true)
         }
         BPF_BTF_GET_NEXT_ID => {
@@ -21204,21 +21392,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                         copy_from_user(key.as_mut_slice(), ksrc)?;
                         copy_from_user(val.as_mut_slice(), vsrc)?;
                         if st.map_type == BPF_MAP_TYPE_DEVMAP {
-                            if !current_has_root_cap(CAP_NET_ADMIN)?
-                                && !current_has_root_cap(CAP_SYS_ADMIN)?
-                            {
-                                return Err(SyscallError::EPERM);
-                            }
-                            let caller_ns_id =
-                                crate::net_namespace::current_or_root_net_ns().id().raw();
-                            if caller_ns_id != st.owner_net_ns_id {
-                                return Err(SyscallError::EPERM);
-                            }
-                            let target_ifindex =
-                                u32::from_ne_bytes(val.as_slice()[0..4].try_into().unwrap());
-                            if target_ifindex != 0 {
-                                let _ = validate_xdp_ifindex_in_caller_netns(target_ifindex)?;
-                            }
+                            update_devmap_elem_validated(&st, key, val, elem_flags)?;
                         } else if st.map_type == BPF_MAP_TYPE_CPUMAP {
                             let cpu_idx =
                                 u32::from_ne_bytes(key.as_slice()[0..4].try_into().unwrap());
@@ -21230,8 +21404,10 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                             {
                                 return Err(SyscallError::EINVAL);
                             }
+                            st.update_owned(key, val, elem_flags, true)?;
+                        } else {
+                            st.update_owned(key, val, elem_flags, true)?;
                         }
-                        st.update_owned(key, val, elem_flags, true)?;
                     }
                     done += 1;
                 }
@@ -24512,7 +24688,10 @@ mod uring_wave4_tests {
             v_hit,
             net::XdpVerdict {
                 action: net::XDP_REDIRECT,
-                redirect: net::XdpRedirectTarget::Dev(net::route::IFINDEX_ETH0),
+                redirect: net::XdpRedirectTarget::Dev {
+                    ifindex: net::route::IFINDEX_ETH0,
+                    link_gen: Some(0),
+                },
             }
         );
         // N-26: DEVMAP redirect to an ifindex absent from owner's netns must be aborted.
@@ -24768,6 +24947,7 @@ mod uring_wave4_tests {
             target: old_target,
             prog: spin::RwLock::new(Arc::clone(&prog_a)),
             detached: AtomicBool::new(false),
+            published: AtomicBool::new(true),
         })
         .expect("old link state");
         let link_info_ifindex = |link: &BpfLinkState| -> u32 {
@@ -24809,6 +24989,7 @@ mod uring_wave4_tests {
             target: old_target,
             prog: spin::RwLock::new(Arc::clone(&prog_a)),
             detached: AtomicBool::new(false),
+            published: AtomicBool::new(true),
         })
         .expect("new link state");
         assert_eq!(link_info_ifindex(&old_link), 0);

@@ -145,6 +145,7 @@ impl DrainedBridges {
 
 struct BridgeDevice {
     ifindex: u32,
+    link_gen: u64,
     quota_owner: Option<u32>,
     net_ns_id: u64,
     name: AdmittedString,
@@ -343,6 +344,7 @@ pub fn create_bridge(ns_id: u64, name: &str) -> Result<u32, BridgeError> {
     let br = BridgeDevice {
         quota_owner,
         ifindex,
+        link_gen: crate::alloc_virtual_link_gen(),
         net_ns_id: ns_id,
         name: admitted_name,
         mac: mac_for_bridge_ifindex(ifindex),
@@ -420,9 +422,9 @@ pub fn add_bridge_port(
 
     let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
 
-    // Verify the port exists in `ns_id` and is L2-capable (veth or TAP).
+    // Verify the port exists in `ns_id` and is L2-capable (veth or TAP), allocation-free.
     let port_valid = if crate::veth::is_veth_ifindex(port_ifindex) {
-        crate::veth::lookup_veth_by_index(ns_id, port_ifindex).is_ok()
+        crate::veth::veth_exists_in_ns(ns_id, port_ifindex)
     } else if crate::tuntap::is_tuntap_ifindex(port_ifindex) {
         crate::tuntap::is_tuntap_tap_in_ns(ns_id, port_ifindex)
     } else {
@@ -477,6 +479,96 @@ pub fn add_bridge_port(
         return Err(BridgeError::NoMemory);
     }
     Ok(())
+}
+
+/// Preflight and reserve destination bridge capacity for enslaving `port_ifindex`
+/// into `bridge_ifindex` in `ns_id`. Caller MUST hold `VIRTUAL_IFACE_ADMIN_LOCK`
+/// across both this call and the matching [`commit_reserved_bridge_port_admin_locked`]
+/// call so no concurrent operation can delete the bridge or consume its reserved slot.
+pub(crate) fn preflight_reserve_bridge_port_admin_locked(
+    ns_id: u64,
+    bridge_ifindex: u32,
+    port_ifindex: u32,
+) -> Result<(), BridgeError> {
+    if !is_bridge_ifindex(bridge_ifindex) || is_bridge_ifindex(port_ifindex) {
+        return Err(BridgeError::InvalidPort);
+    }
+    let mut reg = BRIDGE_REGISTRY.write();
+    if let Some(&(existing_ns, existing_br)) = reg.port_master.get(&port_ifindex) {
+        if existing_ns == ns_id && existing_br == bridge_ifindex {
+            return Ok(());
+        }
+        if existing_ns == ns_id {
+            return Err(BridgeError::AlreadyEnslaved);
+        }
+    }
+    let port_already_present = {
+        let br = reg
+            .bridges
+            .get(&bridge_ifindex)
+            .filter(|b| b.net_ns_id == ns_id)
+            .ok_or(BridgeError::NotFound)?;
+        let present = br.ports.as_slice().contains(&port_ifindex);
+        if !present && br.ports.len() >= MAX_BRIDGE_PORTS {
+            return Err(BridgeError::TableFull);
+        }
+        present
+    };
+    reg.port_master
+        .ensure_capacity_for(1)
+        .map_err(|_| BridgeError::NoMemory)?;
+    if !port_already_present {
+        let br = reg
+            .bridges
+            .get_mut(&bridge_ifindex)
+            .ok_or(BridgeError::NotFound)?;
+        br.ports.try_reserve(1).map_err(|_| BridgeError::NoMemory)?;
+    }
+    Ok(())
+}
+
+/// Infallibly detach any bridge enslavement in `old_ns_id` and commit the
+/// destination bridge port enslavement previously reserved by
+/// [`preflight_reserve_bridge_port_admin_locked`] under the same
+/// `VIRTUAL_IFACE_ADMIN_LOCK` critical section.
+pub(crate) fn commit_reserved_bridge_port_admin_locked(
+    old_ns_id: u64,
+    ns_id: u64,
+    bridge_ifindex: u32,
+    port_ifindex: u32,
+) {
+    let mut reg = BRIDGE_REGISTRY.write();
+    let old_bridge = if let Some(entry) = reg.port_master.get_mut(&port_ifindex) {
+        if entry.0 == old_ns_id {
+            let prev_br = entry.1;
+            *entry = (ns_id, bridge_ifindex);
+            Some(prev_br)
+        } else {
+            None
+        }
+    } else {
+        let _ = reg
+            .port_master
+            .insert_unique_reserved(port_ifindex, (ns_id, bridge_ifindex));
+        None
+    };
+    if let Some(prev_br) = old_bridge {
+        if let Some(br) = reg.bridges.get_mut(&prev_br) {
+            if let Some(pos) = br.ports.as_slice().iter().position(|&p| p == port_ifindex) {
+                br.ports.remove(pos);
+            }
+            purge_port_learned_entries(br, port_ifindex);
+        }
+    }
+    if let Some(br) = reg
+        .bridges
+        .get_mut(&bridge_ifindex)
+        .filter(|b| b.net_ns_id == ns_id)
+    {
+        if !br.ports.as_slice().contains(&port_ifindex) {
+            let _ = br.ports.push_reserved(port_ifindex);
+        }
+    }
 }
 
 /// Purge FDB and IP->MAC entries referencing `port_ifindex` using small fixed
@@ -736,19 +828,32 @@ pub fn bridge_primary_ip(ns_id: u64, ifindex: u32) -> Option<Ipv4Addr> {
 /// Allocation-free check whether bridge `ifindex` currently exists in `ns_id`.
 #[inline]
 pub fn bridge_exists_in_ns(ns_id: u64, ifindex: u32) -> bool {
+    bridge_link_gen_in_ns(ns_id, ifindex).is_some()
+}
+
+/// Allocation-free lookup of the live monotonic link generation for bridge `ifindex` in `ns_id`.
+#[inline]
+pub fn bridge_link_gen_in_ns(ns_id: u64, ifindex: u32) -> Option<u64> {
     BRIDGE_REGISTRY
         .read()
         .bridges
         .get(&ifindex)
-        .is_some_and(|b| b.net_ns_id == ns_id)
+        .filter(|b| b.net_ns_id == ns_id)
+        .map(|b| b.link_gen)
 }
 
 /// Return the MAC address of bridge `ifindex` in `ns_id`.
 pub fn bridge_mac(ns_id: u64, ifindex: u32) -> Option<EthAddr> {
+    bridge_mac_gen(ns_id, ifindex, None)
+}
+
+/// Return the MAC address of bridge `ifindex` in `ns_id`, optionally pinning
+/// `expected_gen` under the same `BRIDGE_REGISTRY` read guard.
+pub fn bridge_mac_gen(ns_id: u64, ifindex: u32, expected_gen: Option<u64>) -> Option<EthAddr> {
     let reg = BRIDGE_REGISTRY.read();
     reg.bridges
         .get(&ifindex)
-        .filter(|b| b.net_ns_id == ns_id)
+        .filter(|b| b.net_ns_id == ns_id && expected_gen.map_or(true, |g| b.link_gen == g))
         .map(|b| b.mac)
 }
 
@@ -966,11 +1071,34 @@ pub fn bridge_forward_decision(
     frame_bytes: usize,
     now_ms: u64,
 ) -> Option<BridgeForwardPlan> {
+    bridge_forward_decision_gen(
+        ns_id,
+        bridge_ifindex,
+        None,
+        ingress_port,
+        src_mac,
+        dst_mac,
+        frame_bytes,
+        now_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bridge_forward_decision_gen(
+    ns_id: u64,
+    bridge_ifindex: u32,
+    expected_gen: Option<u64>,
+    ingress_port: Option<u32>,
+    src_mac: EthAddr,
+    dst_mac: EthAddr,
+    frame_bytes: usize,
+    now_ms: u64,
+) -> Option<BridgeForwardPlan> {
     let mut reg = BRIDGE_REGISTRY.write();
     let br = reg
         .bridges
         .get_mut(&bridge_ifindex)
-        .filter(|b| b.net_ns_id == ns_id)?;
+        .filter(|b| b.net_ns_id == ns_id && expected_gen.map_or(true, |g| b.link_gen == g))?;
     if let Some(port) = ingress_port {
         if !br.ports.as_slice().contains(&port) {
             return None;
@@ -1236,6 +1364,7 @@ mod tests {
         let br = BridgeDevice {
             quota_owner: None,
             ifindex: occupied,
+            link_gen: crate::alloc_virtual_link_gen(),
             net_ns_id: 902_001,
             name: AdmittedString::try_from_str(HeapClass::NetnsConfig, "brkeep").unwrap(),
             mac: mac_for_bridge_ifindex(occupied),

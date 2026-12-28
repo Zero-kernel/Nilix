@@ -25,8 +25,6 @@
 
 use alloc::string::String;
 use core::fmt::Write;
-#[cfg(test)]
-use core::sync::atomic::AtomicUsize;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use mm::{AdmittedMap, AdmittedVec, HeapClass};
 use spin::RwLock;
@@ -1202,12 +1200,22 @@ fn is_valid_nat_host_ip(ip: Ipv4Addr) -> bool {
 static NAT_ANY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static NAT_STATE: RwLock<NatState> = RwLock::new(NatState::new());
 #[cfg(test)]
-static NAT_WRITE_LOCK_ACQUIRES: AtomicUsize = AtomicUsize::new(0);
+extern crate std;
+#[cfg(test)]
+std::thread_local! {
+    static NAT_WRITE_LOCK_ACQUIRES: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[inline]
+fn nat_write_lock_acquires() -> usize {
+    NAT_WRITE_LOCK_ACQUIRES.with(|c| c.get())
+}
 
 #[inline]
 fn lock_nat_write() -> spin::RwLockWriteGuard<'static, NatState> {
     #[cfg(test)]
-    NAT_WRITE_LOCK_ACQUIRES.fetch_add(1, Ordering::Relaxed);
+    NAT_WRITE_LOCK_ACQUIRES.with(|c| c.set(c.get().wrapping_add(1)));
     NAT_STATE.write()
 }
 
@@ -1321,11 +1329,13 @@ pub fn nat_add_rule(ns_id: u64, rule: NatRule) -> Result<(), NatError> {
         let mut state = lock_nat_write();
         let cfg = state.ensure_ns_config(ns_id)?;
         if cfg.rules.len() >= MAX_NAT_RULES_PER_NS {
+            state.prune_empty_ns_config(ns_id);
             return Err(NatError::TableFull);
         }
-        cfg.rules
-            .try_push(validated)
-            .map_err(|_| NatError::NoMemory)?;
+        if cfg.rules.try_push(validated).is_err() {
+            state.prune_empty_ns_config(ns_id);
+            return Err(NatError::NoMemory);
+        }
         NAT_ANY_ACTIVE.store(true, Ordering::Release);
         Ok(())
     };
@@ -1366,6 +1376,22 @@ pub fn nat_purge_ip(ns_id: u64, ip: Ipv4Addr) {
     if !NAT_ANY_ACTIVE.load(Ordering::Acquire) {
         return;
     }
+    // Fast read-only precheck so link/address teardown in namespaces with no
+    // active NAT bindings never contends on the global `NAT_STATE` write lock.
+    {
+        let state = NAT_STATE.read();
+        let has_binding = state
+            .by_orig
+            .range((
+                core::ops::Bound::Included(NatTuple::ns_min(ns_id)),
+                core::ops::Bound::Included(NatTuple::ns_max(ns_id)),
+            ))
+            .next()
+            .is_some();
+        if !has_binding {
+            return;
+        }
+    }
     let ip_bytes = ip.0;
     let mut state = lock_nat_write();
     drain_bindings_in_range(
@@ -1388,6 +1414,14 @@ pub fn nat_purge_ip(ns_id: u64, ip: Ipv4Addr) {
 pub fn nat_purge_ifindex(ns_id: u64, ifindex: u32) {
     if ifindex == 0 || !NAT_ANY_ACTIVE.load(Ordering::Acquire) {
         return;
+    }
+    // Fast read-only precheck so link teardown in namespaces without NAT config
+    // never contends on the global `NAT_STATE` write lock.
+    {
+        let state = NAT_STATE.read();
+        if !state.ns_configs.contains_key(&ns_id) {
+            return;
+        }
     }
     let mut state = lock_nat_write();
     if let Some(cfg) = state.ns_configs.get_mut(&ns_id) {
@@ -2927,13 +2961,13 @@ mod tests {
         let mut bad_pkt = make_udp_ipv4_packet(client_ip, server_ip, 51000, 8080, b"corrupt");
         let last = bad_pkt.len() - 1;
         bad_pkt[last] ^= 0xff;
-        let writes_before = NAT_WRITE_LOCK_ACQUIRES.load(Ordering::Relaxed);
+        let writes_before = nat_write_lock_acquires();
         assert_eq!(
             apply_postrouting_nat(ns_id, oif, Some(ext_ip), &mut bad_pkt, 1_000),
             NatPostroutingOutcome::Drop
         );
         assert_eq!(
-            NAT_WRITE_LOCK_ACQUIRES.load(Ordering::Relaxed),
+            nat_write_lock_acquires(),
             writes_before,
             "corrupt packet must not acquire NAT_STATE write lock"
         );
@@ -2946,7 +2980,7 @@ mod tests {
         );
 
         // Subsequent forward & reply hits must take ZERO write locks.
-        let writes_after_create = NAT_WRITE_LOCK_ACQUIRES.load(Ordering::Relaxed);
+        let writes_after_create = nat_write_lock_acquires();
         let mut p2 = make_udp_ipv4_packet(client_ip, server_ip, 51001, 8080, b"second");
         assert_eq!(
             apply_postrouting_nat(ns_id, oif, Some(ext_ip), &mut p2, 2_000),
@@ -2955,7 +2989,7 @@ mod tests {
         let mut r1 = make_udp_ipv4_packet(server_ip, ext_ip, 8080, 51001, b"reply");
         assert!(apply_prerouting_nat(ns_id, &mut r1, 2_500).is_reverse_reply());
         assert_eq!(
-            NAT_WRITE_LOCK_ACQUIRES.load(Ordering::Relaxed),
+            nat_write_lock_acquires(),
             writes_after_create,
             "existing binding forward and reply hits must use read lock only"
         );

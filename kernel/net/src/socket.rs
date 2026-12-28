@@ -557,8 +557,9 @@ pub const XDP_REDIRECT: u32 = 4;
 pub enum XdpRedirectTarget {
     /// No redirect target recorded.
     None,
-    /// Redirect Ethernet frame out netdevice `ifindex` (`bpf_redirect` / `DEVMAP`).
-    Dev(u32),
+    /// Redirect Ethernet frame out netdevice `ifindex` (`bpf_redirect` / `DEVMAP`),
+    /// optionally pinned to monotonic virtual-link generation `link_gen`.
+    Dev { ifindex: u32, link_gen: Option<u64> },
     /// Redirect Ethernet frame onto `SOFTNET_DATA[cpu]` (`CPUMAP`).
     Cpu(usize),
 }
@@ -768,6 +769,7 @@ pub(crate) fn quota_owner(ns: u64) -> Option<u32> {
 /// Project non-root usage under the link registry write lock. For a move
 /// omit the old endpoint. A pair in sibling namespaces spends two slots
 /// against one UID. Callers separately enforce the global table size.
+#[cfg(test)]
 pub(crate) fn link_share_fits(
     current: impl Iterator<Item = Option<u32>>,
     additions: [Option<u32>; 2],
@@ -2654,7 +2656,7 @@ enum KeepaliveTarget {
         dst: crate::ipv6::Ipv6Addr,
         hops: u8,
         tc: u8,
-        egress_route: Option<(u32, [u8; 6])>,
+        egress_route: Option<(u32, [u8; 6], u64)>,
     },
 }
 
@@ -2722,8 +2724,8 @@ struct SocketMeta {
     /// left the socket's namespace (preserves `remote_scope_id` for `getpeername()`
     /// while preventing traffic from matching a recycled `ifindex`).
     remote_scope_stale: bool,
-    /// Learned external IPv6 egress link `(ifindex, peer_mac)` for off-host peers.
-    v6_egress_route: Option<(u32, [u8; 6])>,
+    /// Learned external IPv6 egress link `(ifindex, peer_mac, link_gen)` for off-host peers.
+    v6_egress_route: Option<(u32, [u8; 6], u64)>,
     /// True when a dual-stack `AF_INET6` socket also registered in IPv4 binding table
     ipv6_bound_v4: bool,
 }
@@ -3123,7 +3125,7 @@ pub struct SocketState {
     opt_ipv6_multicast_if: AtomicU32,
     /// Joined IPv6 multicast groups `(group, ifindex)` owned by this socket.
     /// Allocates 0 heap bytes unless `IPV6_ADD_MEMBERSHIP` is invoked.
-    ipv6_multicast_groups: Mutex<AdmittedVec<(crate::ipv6::Ipv6Addr, u32)>>,
+    ipv6_multicast_groups: Mutex<AdmittedVec<(crate::ipv6::Ipv6Addr, u32, u64)>>,
     /// Creator's cgroup ID captured at socket creation (used by `BPF_CGROUP_INET_*`
     /// hooks without acquiring Level-5 `CGROUP_REGISTRY` inside Level-8 net paths).
     pub cgroup_id: u64,
@@ -4259,12 +4261,12 @@ impl SocketState {
     /// Join an IPv6 multicast group on this socket (`IPV6_ADD_MEMBERSHIP`).
     /// `ifindex == 0` resolves to the namespace's default multicast link (`eth0` if up, else `lo`).
     ///
-    /// Returns `Ok((first_join, effective_ifindex))`.
+    /// Returns `Ok((first_join, effective_ifindex, link_gen))`.
     pub fn join_ipv6_multicast_group(
         &self,
         group: crate::ipv6::Ipv6Addr,
         ifindex: u32,
-    ) -> Result<(bool, u32), SocketError> {
+    ) -> Result<(bool, u32, u64), SocketError> {
         if !group.is_multicast() {
             return Err(SocketError::InvalidState);
         }
@@ -4273,12 +4275,15 @@ impl SocketState {
         } else {
             ifindex
         };
-        let commit = || {
+        let commit = |link_gen: u64| {
             let mut groups = self.ipv6_multicast_groups.lock();
             if self.is_closed() {
                 return Err(SocketError::Closed);
             }
-            if groups.iter().any(|&(g, idx)| g == group && idx == eff_if) {
+            if groups
+                .iter()
+                .any(|&(g, idx, _)| g == group && idx == eff_if)
+            {
                 return Err(SocketError::PortInUse);
             }
             if groups.len() >= crate::mld::IPV6_MAX_MEMBERSHIPS {
@@ -4293,69 +4298,73 @@ impl SocketState {
                     crate::mld::MldMulticastError::NoMemory => SocketError::NoMemory,
                 },
             )?;
-            let _ = groups.push_reserved((group, eff_if));
-            Ok((first_join, eff_if))
+            let _ = groups.push_reserved((group, eff_if, link_gen));
+            Ok((first_join, eff_if, link_gen))
         };
         if eff_if != 0 && crate::is_virtual_ifindex(eff_if) {
             let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
-            if !crate::virtual_ifindex_exists_in_ns(self.net_ns_id.0, eff_if) {
+            let Some(link_gen) = crate::virtual_ifindex_generation(self.net_ns_id.0, eff_if) else {
                 return Err(SocketError::DeviceNotFound);
-            }
-            commit()
+            };
+            commit(link_gen)
         } else {
-            commit()
+            let link_gen = crate::ifindex_link_generation(self.net_ns_id.0, eff_if)
+                .ok_or(SocketError::DeviceNotFound)?;
+            commit(link_gen)
         }
     }
 
     /// Leave an IPv6 multicast group on this socket (`IPV6_DROP_MEMBERSHIP`).
     ///
-    /// Returns `Ok((last_leave, effective_ifindex))`.
+    /// Returns `Ok((last_leave, effective_ifindex, link_gen))`.
     pub fn leave_ipv6_multicast_group(
         &self,
         group: crate::ipv6::Ipv6Addr,
         ifindex: u32,
-    ) -> Result<(bool, u32), SocketError> {
+    ) -> Result<(bool, u32, u64), SocketError> {
         if !group.is_multicast() {
             return Err(SocketError::InvalidState);
         }
         let mut groups = self.ipv6_multicast_groups.lock();
         let pos = groups
             .iter()
-            .position(|&(g, idx)| g == group && (ifindex == 0 || idx == ifindex))
+            .position(|&(g, idx, _)| g == group && (ifindex == 0 || idx == ifindex))
             .ok_or(SocketError::NotFound)?;
-        let (removed_group, removed_idx) = match groups.remove(pos) {
+        let (removed_group, removed_idx, removed_gen) = match groups.remove(pos) {
             Some(entry) => entry,
             None => return Err(SocketError::NotFound),
         };
         let last_leave = crate::mld::leave_group_v6(self.net_ns_id.0, removed_group, removed_idx);
-        Ok((last_leave, removed_idx))
+        Ok((last_leave, removed_idx, removed_gen))
     }
 
     /// Check whether this socket has joined IPv6 multicast `group` on `ifindex`.
     pub fn is_joined_ipv6_multicast(&self, group: crate::ipv6::Ipv6Addr, ifindex: u32) -> bool {
         let groups = self.ipv6_multicast_groups.lock();
-        let found = groups.iter().any(|&(g, idx)| g == group && idx == ifindex);
+        let found = groups
+            .iter()
+            .any(|&(g, idx, _)| g == group && idx == ifindex);
         found
     }
 
     /// Leave all IPv6 multicast groups held by this socket (idempotent).
-    /// Returns `([(group, ifindex); IPV6_MAX_MEMBERSHIPS], count)` for groups whose
+    /// Returns `([(group, ifindex, link_gen); IPV6_MAX_MEMBERSHIPS], count)` for groups whose
     /// last host membership on that interface was removed.
     pub fn leave_all_ipv6_multicast_groups(
         &self,
     ) -> (
-        [(crate::ipv6::Ipv6Addr, u32); crate::mld::IPV6_MAX_MEMBERSHIPS],
+        [(crate::ipv6::Ipv6Addr, u32, u64); crate::mld::IPV6_MAX_MEMBERSHIPS],
         usize,
     ) {
         let mut last_leaves =
-            [(crate::ipv6::Ipv6Addr::UNSPECIFIED, 0u32); crate::mld::IPV6_MAX_MEMBERSHIPS];
+            [(crate::ipv6::Ipv6Addr::UNSPECIFIED, 0u32, 0u64); crate::mld::IPV6_MAX_MEMBERSHIPS];
         let mut count = 0usize;
         let mut groups = self.ipv6_multicast_groups.lock();
-        while let Some((group, ifindex)) = groups.pop() {
+        while let Some((group, ifindex, link_gen)) = groups.pop() {
             if crate::mld::leave_group_v6(self.net_ns_id.0, group, ifindex)
                 && count < crate::mld::IPV6_MAX_MEMBERSHIPS
             {
-                last_leaves[count] = (group, ifindex);
+                last_leaves[count] = (group, ifindex, link_gen);
                 count += 1;
             }
         }
@@ -5004,12 +5013,10 @@ impl SocketState {
     pub(crate) fn set_v6_egress_route(&self, ifindex: u32, peer_mac: [u8; 6]) {
         if ifindex != crate::route::IFINDEX_LO {
             let mut meta = self.meta.lock();
-            if crate::is_virtual_ifindex(ifindex)
-                && !crate::virtual_ifindex_exists_in_ns(self.net_ns_id.0, ifindex)
-            {
+            let Some(link_gen) = crate::ifindex_link_generation(self.net_ns_id.0, ifindex) else {
                 return;
-            }
-            meta.v6_egress_route = Some((ifindex, peer_mac));
+            };
+            meta.v6_egress_route = Some((ifindex, peer_mac, link_gen));
         }
     }
 
@@ -5025,18 +5032,19 @@ impl SocketState {
             if meta.v6_egress_route.is_some() {
                 return;
             }
-            if crate::is_virtual_ifindex(ifindex)
-                && !crate::virtual_ifindex_exists_in_ns(self.net_ns_id.0, ifindex)
-            {
+            let Some(link_gen) = crate::ifindex_link_generation(self.net_ns_id.0, ifindex) else {
                 return;
-            }
-            meta.v6_egress_route = Some((ifindex, peer_mac));
+            };
+            meta.v6_egress_route = Some((ifindex, peer_mac, link_gen));
         }
     }
 
     #[cfg(test)]
     pub(crate) fn v6_egress_route_snapshot(&self) -> Option<(u32, [u8; 6])> {
-        self.meta.lock().v6_egress_route
+        self.meta
+            .lock()
+            .v6_egress_route
+            .map(|(ifindex, peer_mac, _)| (ifindex, peer_mac))
     }
 
     #[inline]
@@ -7924,7 +7932,7 @@ impl SocketTable {
                     }
                     {
                         let mut groups6 = sock.ipv6_multicast_groups.lock();
-                        groups6.retain(|&(_, idx)| idx != ifindex);
+                        groups6.retain(|&(_, idx, _)| idx != ifindex);
                     }
                     let _ = sock.opt_ipv6_multicast_if.compare_exchange(
                         ifindex,
@@ -7942,7 +7950,10 @@ impl SocketTable {
                         {
                             meta.remote_scope_stale = true;
                         }
-                        if meta.v6_egress_route.is_some_and(|(idx, _)| idx == ifindex) {
+                        if meta
+                            .v6_egress_route
+                            .is_some_and(|(idx, _, _)| idx == ifindex)
+                        {
                             meta.v6_egress_route = None;
                         }
                     }
@@ -13933,8 +13944,8 @@ impl SocketTable {
             crate::stack::transmit_igmp_v2(sock.net_ns_id.0, group, true);
         }
         let (last_v6_leaves, v6_leave_count) = sock.leave_all_ipv6_multicast_groups();
-        for &(group, ifindex) in last_v6_leaves.iter().take(v6_leave_count) {
-            crate::stack::transmit_mld_report(sock.net_ns_id.0, ifindex, group, true);
+        for &(group, ifindex, link_gen) in last_v6_leaves.iter().take(v6_leave_count) {
+            crate::stack::transmit_mld_report_gen(sock.net_ns_id.0, ifindex, link_gen, group, true);
         }
         let socket_id = sock.id;
 
@@ -19969,10 +19980,11 @@ impl SocketTable {
                             tc,
                             packet.as_slice(),
                         )
-                    } else if let Some((ifindex, peer_mac)) = egress_route {
-                        crate::stack::transmit_ipv6_unicast_tcp(
+                    } else if let Some((ifindex, peer_mac, link_gen)) = egress_route {
+                        crate::stack::transmit_ipv6_unicast_tcp_gen(
                             net_ns_id,
                             ifindex,
+                            Some(link_gen),
                             crate::ethernet::EthAddr(peer_mac),
                             src,
                             dst,
@@ -31536,7 +31548,7 @@ mod tests {
             .expect("poll off-host accept")
             .expect("off-host v6 child");
         assert_eq!(
-            ext_child.meta_snapshot().v6_egress_route,
+            ext_child.v6_egress_route_snapshot(),
             Some((va, vb_snap.mac.0))
         );
 
