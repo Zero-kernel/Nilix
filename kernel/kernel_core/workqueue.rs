@@ -2659,6 +2659,7 @@ pub fn init_system_workqueues() -> Result<(), WorkqueueError> {
         },
         true,
     )?;
+    let _ = sys.try_preallocate_pending(8);
     let _ = SYSTEM_WQ.call_once(|| sys);
 
     let highpri = Workqueue::try_new_inner(
@@ -2687,6 +2688,7 @@ pub fn init_system_workqueues() -> Result<(), WorkqueueError> {
         },
         true,
     )?;
+    let _ = unbound.try_preallocate_pending(8);
     let _ = SYSTEM_UNBOUND_WQ.call_once(|| unbound);
 
     Ok(())

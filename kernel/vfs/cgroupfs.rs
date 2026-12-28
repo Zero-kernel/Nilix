@@ -2421,6 +2421,7 @@ impl CgroupCtrlInode {
                 CgroupError::OutOfMemory => FsError::NoMem,
                 CgroupError::Busy => FsError::Busy,
                 CgroupError::WouldBlock => FsError::Again,
+                CgroupError::NotFound => FsError::NotFound,
                 _ => FsError::Invalid,
             })
     }
