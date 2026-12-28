@@ -24,7 +24,8 @@
 //! - **Balanced**: `Error` + `Warn` only
 //! - **Performance**: all levels
 //!
-//! The hot path is a single `Relaxed` atomic load + integer compare.
+//! The profile sets the ring threshold and the initial console threshold.
+//! Syslog console controls subsequently affect only the console.
 //!
 //! # Pointer Safety
 //!
@@ -44,7 +45,7 @@
 
 use core::cell::UnsafeCell;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 // ============================================================================
 // Log Levels
@@ -76,9 +77,9 @@ pub enum Level {
 /// Sentinel: all output suppressed.
 const LEVEL_DISABLED: u8 = u8::MAX;
 
-/// Runtime minimum level.  Messages with `level >= LOG_MIN_LEVEL` are emitted.
-/// Initialised to DISABLED; the boot path must call [`set_profile`].
-static LOG_MIN_LEVEL: AtomicU8 = AtomicU8::new(LEVEL_DISABLED);
+/// Both sinks start disabled until the boot path calls [`set_profile`].
+static RING_MIN_LEVEL: AtomicU8 = AtomicU8::new(LEVEL_DISABLED);
+static CONSOLE_MIN_LEVEL: AtomicU8 = AtomicU8::new(LEVEL_DISABLED);
 
 /// Runtime gate for [`klog_always!`].
 ///
@@ -123,8 +124,12 @@ pub fn set_profile(profile: KlogProfile) {
         KlogProfile::Balanced => Level::Warn as u8,
         KlogProfile::Performance => Level::Trace as u8,
     };
-    SECURE_PROFILE_LOCKED.store(profile == KlogProfile::Secure, Ordering::Release);
-    LOG_MIN_LEVEL.store(min, Ordering::Release);
+    KLOG_RING.with_lock(|inner| {
+        inner.saved_console_level = None;
+        SECURE_PROFILE_LOCKED.store(profile == KlogProfile::Secure, Ordering::Release);
+        RING_MIN_LEVEL.store(min, Ordering::Release);
+        CONSOLE_MIN_LEVEL.store(min, Ordering::Release);
+    });
     // Secure profile suppresses klog_always! to minimize info leakage.
     LOG_ALWAYS_ENABLED.store(profile != KlogProfile::Secure, Ordering::Release);
 }
@@ -132,15 +137,28 @@ pub fn set_profile(profile: KlogProfile) {
 /// Disable all klog output.  Does **not** affect [`klog_always!`].
 #[inline]
 pub fn disable() {
-    LOG_MIN_LEVEL.store(LEVEL_DISABLED, Ordering::Release);
+    RING_MIN_LEVEL.store(LEVEL_DISABLED, Ordering::Release);
+    CONSOLE_MIN_LEVEL.store(LEVEL_DISABLED, Ordering::Release);
 }
 
-/// Returns `true` if a message at `level` would currently be emitted.
-///
-/// Hot path: single `Relaxed` atomic load + integer compare.
+/// Returns `true` if either sink would accept a message at `level`.
 #[inline(always)]
 pub fn enabled(level: Level) -> bool {
-    level as u8 >= LOG_MIN_LEVEL.load(Ordering::Relaxed)
+    _klog_output(level).is_some()
+}
+
+/// Select both destinations before evaluating any formatting arguments.
+#[doc(hidden)]
+#[inline(always)]
+pub fn _klog_output(level: Level) -> Option<OutputMode> {
+    let ring = level as u8 >= RING_MIN_LEVEL.load(Ordering::Relaxed);
+    let console = level as u8 >= CONSOLE_MIN_LEVEL.load(Ordering::Relaxed);
+    match (ring, console) {
+        (true, true) => Some(OutputMode::NonBlocking),
+        (true, false) => Some(OutputMode::RingOnly),
+        (false, true) => Some(OutputMode::ConsoleOnly),
+        (false, false) => None,
+    }
 }
 
 /// Returns `true` if [`klog_always!`] output is currently enabled.
@@ -168,7 +186,7 @@ struct KlogRingInner {
     read_pos: u64,
     /// Monotonic snapshot clear position for `SYSLOG_ACTION_READ_ALL` / `READ_CLEAR` / `CLEAR`.
     clear_pos: u64,
-    /// Saved `LOG_MIN_LEVEL` before `SYSLOG_ACTION_CONSOLE_OFF`.
+    /// Saved `CONSOLE_MIN_LEVEL` before `SYSLOG_ACTION_CONSOLE_OFF`.
     saved_console_level: Option<u8>,
 }
 
@@ -352,9 +370,33 @@ impl KlogRingInner {
     }
 }
 
+/// Ring writes lost to contention since the last notice.
+static PENDING_DROPS: AtomicU64 = AtomicU64::new(0);
+
+// Format the notice directly into the locked ring without re-entering klog.
+impl core::fmt::Write for KlogRingInner {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.push_bytes(s.as_bytes());
+        Ok(())
+    }
+}
+
 /// Append raw bytes directly to the kernel log ring buffer.
 pub fn ring_write_bytes(bytes: &[u8]) {
-    let _ = KLOG_RING.try_with(|inner| inner.push_bytes(bytes));
+    if bytes.is_empty() {
+        return;
+    }
+    let written = KLOG_RING.try_with(|inner| {
+        let dropped = PENDING_DROPS.swap(0, Ordering::Relaxed);
+        if dropped != 0 {
+            let _ = writeln!(inner, "[klog] {dropped} records dropped");
+        }
+        inner.push_bytes(bytes);
+    });
+    if written.is_none() {
+        // lint-fetch-add: allow (diagnostic count of dropped ring writes)
+        PENDING_DROPS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Number of unread bytes currently in the kernel log ring (`SYSLOG_ACTION_SIZE_UNREAD`).
@@ -405,11 +447,11 @@ pub fn syslog_clear() {
 /// Suppress console klog output (`SYSLOG_ACTION_CONSOLE_OFF`).
 pub fn syslog_console_off() {
     KLOG_RING.with_lock(|inner| {
-        let cur = LOG_MIN_LEVEL.load(Ordering::Acquire);
+        let cur = CONSOLE_MIN_LEVEL.load(Ordering::Acquire);
         if inner.saved_console_level.is_none() {
             inner.saved_console_level = Some(cur);
         }
-        LOG_MIN_LEVEL.store(LEVEL_DISABLED, Ordering::Release);
+        CONSOLE_MIN_LEVEL.store(LEVEL_DISABLED, Ordering::Release);
     });
 }
 
@@ -417,12 +459,12 @@ pub fn syslog_console_off() {
 ///
 /// Refuses to re-enable console logging when `KlogProfile::Secure` is active.
 pub fn syslog_console_on() {
-    if SECURE_PROFILE_LOCKED.load(Ordering::Acquire) {
-        return;
-    }
     KLOG_RING.with_lock(|inner| {
+        if SECURE_PROFILE_LOCKED.load(Ordering::Acquire) {
+            return;
+        }
         if let Some(prev) = inner.saved_console_level.take() {
-            LOG_MIN_LEVEL.store(prev, Ordering::Release);
+            CONSOLE_MIN_LEVEL.store(prev, Ordering::Release);
         }
     });
 }
@@ -431,7 +473,7 @@ pub fn syslog_console_on() {
 ///
 /// Returns `false` if `linux_level` is out of range or `KlogProfile::Secure` is locked.
 pub fn syslog_set_console_level(linux_level: i32) -> bool {
-    if !(1..=8).contains(&linux_level) || SECURE_PROFILE_LOCKED.load(Ordering::Acquire) {
+    if !(1..=8).contains(&linux_level) {
         return false;
     }
     let min = match linux_level {
@@ -442,10 +484,13 @@ pub fn syslog_set_console_level(linux_level: i32) -> bool {
         _ => Level::Trace as u8,
     };
     KLOG_RING.with_lock(|inner| {
+        if SECURE_PROFILE_LOCKED.load(Ordering::Acquire) {
+            return false;
+        }
         inner.saved_console_level = None;
-        LOG_MIN_LEVEL.store(min, Ordering::Release);
-    });
-    true
+        CONSOLE_MIN_LEVEL.store(min, Ordering::Release);
+        true
+    })
 }
 
 /// Stack-buffered ring writer that coalesces all `core::fmt` fragments of a
@@ -455,23 +500,25 @@ pub fn syslog_set_console_level(linux_level: i32) -> bool {
 struct RingLineBuffer {
     buf: [u8; 512],
     len: usize,
-    console_mode: ConsoleEmitMode,
+    mode: OutputMode,
 }
 
+#[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum ConsoleEmitMode {
+pub enum OutputMode {
     RingOnly,
+    ConsoleOnly,
     NonBlocking,
     Forced,
 }
 
 impl RingLineBuffer {
     #[inline]
-    fn new(console_mode: ConsoleEmitMode) -> Self {
+    fn new(mode: OutputMode) -> Self {
         Self {
             buf: [0u8; 512],
             len: 0,
-            console_mode,
+            mode,
         }
     }
 
@@ -479,18 +526,20 @@ impl RingLineBuffer {
     fn flush(&mut self) {
         if self.len > 0 {
             let slice = &self.buf[..self.len];
-            ring_write_bytes(slice);
-            if self.console_mode != ConsoleEmitMode::RingOnly {
+            if self.mode != OutputMode::ConsoleOnly {
+                ring_write_bytes(slice);
+            }
+            if self.mode != OutputMode::RingOnly {
                 if let Ok(text) = core::str::from_utf8(slice) {
                     #[cfg(not(test))]
-                    match self.console_mode {
-                        ConsoleEmitMode::NonBlocking => {
+                    match self.mode {
+                        OutputMode::NonBlocking | OutputMode::ConsoleOnly => {
                             drivers::vga_buffer::_print_preformatted_nonblocking(text);
                         }
-                        ConsoleEmitMode::Forced => {
+                        OutputMode::Forced => {
                             drivers::vga_buffer::_print_preformatted(text);
                         }
-                        ConsoleEmitMode::RingOnly => {}
+                        OutputMode::RingOnly => {}
                     }
                     #[cfg(test)]
                     {
@@ -674,8 +723,8 @@ impl RateLimitState {
 
 #[doc(hidden)]
 #[inline(never)]
-pub fn _klog_print(args: core::fmt::Arguments) {
-    let mut line = RingLineBuffer::new(ConsoleEmitMode::NonBlocking);
+pub fn _klog_print(mode: OutputMode, args: core::fmt::Arguments) {
+    let mut line = RingLineBuffer::new(mode);
     let _ = line.write_fmt(args);
     line.flush();
 }
@@ -683,36 +732,20 @@ pub fn _klog_print(args: core::fmt::Arguments) {
 #[doc(hidden)]
 #[inline(never)]
 pub fn _klog_print_forced(args: core::fmt::Arguments) {
-    let mut line = RingLineBuffer::new(ConsoleEmitMode::Forced);
-    let _ = line.write_fmt(args);
-    line.flush();
+    _klog_print(OutputMode::Forced, args);
 }
 
 #[doc(hidden)]
 #[inline(never)]
-pub fn _klog_print_ratelimited(rl: &RateLimitState, forced: bool, args: core::fmt::Arguments) {
-    match rl.check() {
-        RateLimitDecision::Suppress => {}
-        RateLimitDecision::Allow { suppressed_prev } => {
-            if suppressed_prev > 0 {
-                if forced {
-                    _klog_print_forced(format_args!(
-                        "[klog] {} messages suppressed\n",
-                        suppressed_prev
-                    ));
-                } else {
-                    _klog_print(format_args!(
-                        "[klog] {} messages suppressed\n",
-                        suppressed_prev
-                    ));
-                }
-            }
-            if forced {
-                _klog_print_forced(args);
-            } else {
-                _klog_print(args);
-            }
+pub fn _klog_print_ratelimited(rl: &RateLimitState, mode: OutputMode, args: core::fmt::Arguments) {
+    if let RateLimitDecision::Allow { suppressed_prev } = rl.check() {
+        if suppressed_prev > 0 {
+            _klog_print(
+                mode,
+                format_args!("[klog] {} messages suppressed\n", suppressed_prev),
+            );
         }
+        _klog_print(mode, args);
     }
 }
 
@@ -722,9 +755,18 @@ pub fn _klog_print_ratelimited(rl: &RateLimitState, forced: bool, args: core::fm
 /// wait loops) where spinning on `DISPLAY_OWNER_CPU` / `SERIAL_OWNER_CPU` could AB-BA deadlock.
 #[inline(never)]
 pub fn ring_only_print(args: core::fmt::Arguments) {
-    let mut line = RingLineBuffer::new(ConsoleEmitMode::RingOnly);
-    let _ = line.write_fmt(args);
-    line.flush();
+    _klog_print(OutputMode::RingOnly, args);
+}
+
+/// Unconditional non-blocking log writer for both the dmesg ring buffer and console sink.
+///
+/// Serial output uses the non-blocking path that drops bytes on UART TX backpressure
+/// instead of spinning. Callers that manage their own rate limiting or IRQ state
+/// (such as user page-fault diagnostics) should call this public entry point rather
+/// than reaching into `#[doc(hidden)]` macro helpers.
+#[inline(never)]
+pub fn nonblocking_print(args: core::fmt::Arguments) {
+    _klog_print(OutputMode::NonBlocking, args);
 }
 
 // ============================================================================
@@ -777,7 +819,11 @@ macro_rules! klog_force {
 macro_rules! klog_force_ratelimited {
     ($($arg:tt)+) => {{
         static __KLOG_RL: $crate::RateLimitState = $crate::RateLimitState::default_new();
-        $crate::_klog_print_ratelimited(&__KLOG_RL, true, format_args!("{}\n", format_args!($($arg)+)));
+        $crate::_klog_print_ratelimited(
+            &__KLOG_RL,
+            $crate::OutputMode::Forced,
+            format_args!("{}\n", format_args!($($arg)+)),
+        );
     }};
 }
 
@@ -814,34 +860,34 @@ macro_rules! kprintln {
 macro_rules! klog {
     // ---- Error (always compiled in, runtime-filtered) ----
     (Error, $($arg:tt)+) => {{
-        if $crate::enabled($crate::Level::Error) {
-            $crate::_klog_print(format_args!("{}\n", format_args!($($arg)+)));
+        if let Some(mode) = $crate::_klog_output($crate::Level::Error) {
+            $crate::_klog_print(mode, format_args!("{}\n", format_args!($($arg)+)));
         }
     }};
     // ---- Warn (always compiled in, runtime-filtered) ----
     (Warn, $($arg:tt)+) => {{
-        if $crate::enabled($crate::Level::Warn) {
-            $crate::_klog_print(format_args!("{}\n", format_args!($($arg)+)));
+        if let Some(mode) = $crate::_klog_output($crate::Level::Warn) {
+            $crate::_klog_print(mode, format_args!("{}\n", format_args!($($arg)+)));
         }
     }};
     // ---- Info (always compiled in, runtime-filtered) ----
     (Info, $($arg:tt)+) => {{
-        if $crate::enabled($crate::Level::Info) {
-            $crate::_klog_print(format_args!("{}\n", format_args!($($arg)+)));
+        if let Some(mode) = $crate::_klog_output($crate::Level::Info) {
+            $crate::_klog_print(mode, format_args!("{}\n", format_args!($($arg)+)));
         }
     }};
     // ---- Debug (compiled out in release) ----
     (Debug, $($arg:tt)+) => {{
         #[cfg(debug_assertions)]
-        if $crate::enabled($crate::Level::Debug) {
-            $crate::_klog_print(format_args!("{}\n", format_args!($($arg)+)));
+        if let Some(mode) = $crate::_klog_output($crate::Level::Debug) {
+            $crate::_klog_print(mode, format_args!("{}\n", format_args!($($arg)+)));
         }
     }};
     // ---- Trace (compiled out in release) ----
     (Trace, $($arg:tt)+) => {{
         #[cfg(debug_assertions)]
-        if $crate::enabled($crate::Level::Trace) {
-            $crate::_klog_print(format_args!("{}\n", format_args!($($arg)+)));
+        if let Some(mode) = $crate::_klog_output($crate::Level::Trace) {
+            $crate::_klog_print(mode, format_args!("{}\n", format_args!($($arg)+)));
         }
     }};
 }
@@ -856,53 +902,53 @@ macro_rules! klog {
 #[macro_export]
 macro_rules! klog_ratelimited {
     (Error, $($arg:tt)+) => {{
-        if $crate::enabled($crate::Level::Error) {
+        if let Some(mode) = $crate::_klog_output($crate::Level::Error) {
             static __KLOG_RL: $crate::RateLimitState = $crate::RateLimitState::default_new();
             $crate::_klog_print_ratelimited(
                 &__KLOG_RL,
-                false,
+                mode,
                 format_args!("{}\n", format_args!($($arg)+)),
             );
         }
     }};
     (Warn, $($arg:tt)+) => {{
-        if $crate::enabled($crate::Level::Warn) {
+        if let Some(mode) = $crate::_klog_output($crate::Level::Warn) {
             static __KLOG_RL: $crate::RateLimitState = $crate::RateLimitState::default_new();
             $crate::_klog_print_ratelimited(
                 &__KLOG_RL,
-                false,
+                mode,
                 format_args!("{}\n", format_args!($($arg)+)),
             );
         }
     }};
     (Info, $($arg:tt)+) => {{
-        if $crate::enabled($crate::Level::Info) {
+        if let Some(mode) = $crate::_klog_output($crate::Level::Info) {
             static __KLOG_RL: $crate::RateLimitState = $crate::RateLimitState::default_new();
             $crate::_klog_print_ratelimited(
                 &__KLOG_RL,
-                false,
+                mode,
                 format_args!("{}\n", format_args!($($arg)+)),
             );
         }
     }};
     (Debug, $($arg:tt)+) => {{
         #[cfg(debug_assertions)]
-        if $crate::enabled($crate::Level::Debug) {
+        if let Some(mode) = $crate::_klog_output($crate::Level::Debug) {
             static __KLOG_RL: $crate::RateLimitState = $crate::RateLimitState::default_new();
             $crate::_klog_print_ratelimited(
                 &__KLOG_RL,
-                false,
+                mode,
                 format_args!("{}\n", format_args!($($arg)+)),
             );
         }
     }};
     (Trace, $($arg:tt)+) => {{
         #[cfg(debug_assertions)]
-        if $crate::enabled($crate::Level::Trace) {
+        if let Some(mode) = $crate::_klog_output($crate::Level::Trace) {
             static __KLOG_RL: $crate::RateLimitState = $crate::RateLimitState::default_new();
             $crate::_klog_print_ratelimited(
                 &__KLOG_RL,
-                false,
+                mode,
                 format_args!("{}\n", format_args!($($arg)+)),
             );
         }
@@ -915,7 +961,107 @@ static TEST_CONSOLE_EMIT_BYTES: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 mod tests {
     use super::*;
-    use core::sync::atomic::AtomicU64;
+    extern crate std;
+    use std::sync::{Mutex, MutexGuard};
+
+    // The profile, ring, and hosted console sink are shared by all tests.
+    fn setup() -> MutexGuard<'static, ()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        let guard = LOCK.lock().unwrap();
+        set_profile(KlogProfile::Balanced);
+        syslog_clear();
+        TEST_CONSOLE_EMIT_BYTES.store(0, Ordering::Relaxed);
+        guard
+    }
+
+    fn assert_ring(expected: &[u8]) {
+        let mut buf = [0u8; 256];
+        let n = syslog_read_all(&mut buf, false);
+        assert_eq!(&buf[..n], expected);
+    }
+
+    #[test]
+    fn console_off_preserves_errors_in_dmesg() {
+        let _guard = setup();
+        syslog_console_off();
+        klog!(Error, "muted error");
+        assert_ring(b"muted error\n");
+        assert_eq!(TEST_CONSOLE_EMIT_BYTES.load(Ordering::Relaxed), 0);
+
+        syslog_console_on();
+        klog!(Warn, "restored");
+        assert_eq!(
+            TEST_CONSOLE_EMIT_BYTES.load(Ordering::Relaxed),
+            b"restored\n".len()
+        );
+    }
+
+    #[test]
+    fn console_level_filters_only_the_console() {
+        let _guard = setup();
+        assert!(syslog_set_console_level(1));
+        klog!(Warn, "warning");
+        klog_ratelimited!(Warn, "limited warning");
+        assert_eq!(TEST_CONSOLE_EMIT_BYTES.load(Ordering::Relaxed), 0);
+        klog!(Error, "error");
+        assert_eq!(
+            TEST_CONSOLE_EMIT_BYTES.load(Ordering::Relaxed),
+            b"error\n".len()
+        );
+        assert_ring(b"warning\nlimited warning\nerror\n");
+
+        // Raising console verbosity must not expand the Balanced ring filter.
+        assert!(syslog_set_console_level(6));
+        klog!(Info, "info");
+        assert_eq!(
+            TEST_CONSOLE_EMIT_BYTES.load(Ordering::Relaxed),
+            b"error\ninfo\n".len()
+        );
+        assert_ring(b"warning\nlimited warning\nerror\n");
+    }
+
+    #[test]
+    fn secure_profile_keeps_both_sinks_disabled() {
+        let _guard = setup();
+        syslog_console_off();
+        set_profile(KlogProfile::Secure);
+        syslog_console_on();
+        assert!(!syslog_set_console_level(8));
+        klog!(Error, "hidden");
+        assert_ring(b"");
+        assert_eq!(TEST_CONSOLE_EMIT_BYTES.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn nonblocking_print_writes_ring_and_console() {
+        let _guard = setup();
+        syslog_console_off();
+        set_profile(KlogProfile::Secure);
+
+        nonblocking_print(format_args!("user fault\n"));
+        assert_ring(b"user fault\n");
+        assert_eq!(
+            TEST_CONSOLE_EMIT_BYTES.load(Ordering::Relaxed),
+            b"user fault\n".len()
+        );
+    }
+
+    #[test]
+    fn ring_contention_reports_drops_once_on_next_write() {
+        let _guard = setup();
+        KLOG_RING.with_lock(|_| {
+            ring_write_bytes(b"lost first\n");
+            ring_write_bytes(b"lost second\n");
+        });
+        assert_eq!(PENDING_DROPS.load(Ordering::Relaxed), 2);
+        assert_ring(b"");
+
+        ring_write_bytes(b"next\n");
+        assert_eq!(PENDING_DROPS.load(Ordering::Relaxed), 0);
+        assert_ring(b"[klog] 2 records dropped\nnext\n");
+        ring_write_bytes(b"later\n");
+        assert_ring(b"[klog] 2 records dropped\nnext\nlater\n");
+    }
 
     #[test]
     fn trace_klog1_ratelimit_bounds_dmesg_ring_and_reports_suppressed() {
@@ -924,11 +1070,9 @@ mod tests {
             MOCK_MS.load(Ordering::Acquire)
         }
 
+        let _guard = setup();
         MOCK_MS.store(10_000, Ordering::Release);
-        TEST_CONSOLE_EMIT_BYTES.store(0, Ordering::Relaxed);
         register_monotonic_ms(mock_clock);
-        set_profile(KlogProfile::Balanced);
-        syslog_clear();
 
         // Shared callsite helper so the flood and post-window call exercise the
         // same per-callsite `RateLimitState`.
@@ -971,7 +1115,7 @@ mod tests {
         let n2 = syslog_read_all(&mut snap, false);
         let text2 = core::str::from_utf8(&snap[..n2]).expect("valid utf8");
         let expected_suppressed = 10_000 - DEFAULT_RATELIMIT_BURST;
-        let mut expected_msg = RingLineBuffer::new(ConsoleEmitMode::RingOnly);
+        let mut expected_msg = RingLineBuffer::new(OutputMode::RingOnly);
         let _ = write!(
             expected_msg,
             "[klog] {} messages suppressed",
