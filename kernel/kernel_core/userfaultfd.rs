@@ -536,6 +536,21 @@ impl UserfaultfdState {
         nowait: bool,
         commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
     ) -> Result<usize, SyscallError> {
+        self.read_events_mode_with_wait(buf, nowait, commit, |g| {
+            g.wait_with_timeout(Some(50_000_000))
+        })
+    }
+
+    fn read_events_mode_with_wait<W>(
+        &self,
+        buf: &mut [u8],
+        nowait: bool,
+        commit: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+        mut wait_fn: W,
+    ) -> Result<usize, SyscallError>
+    where
+        W: FnMut(&PollWaitGuard) -> net::WaitOutcome,
+    {
         if buf.len() < 32 || !self.api_initialized.load(Ordering::Acquire) {
             return Err(SyscallError::EINVAL);
         }
@@ -585,7 +600,7 @@ impl UserfaultfdState {
                 {
                     return Err(SyscallError::EINTR);
                 }
-                match g.wait_with_timeout(Some(50_000_000)) {
+                match wait_fn(g) {
                     net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
                     net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => {}
                     net::WaitOutcome::Closed | net::WaitOutcome::NoProcess => {
@@ -3448,9 +3463,11 @@ mod tests {
             );
         }
 
-        // 8. Blocking empty-queue `read_events` must abort with `EINTR` on both
-        //    `pending_kill` (`cgroup.kill`) and sibling `exec_handoff` without
-        //    stalling teardown or exec drain.
+        // 8. Blocking empty-queue `read_events_mode_with_wait` must abort with
+        //    `EINTR` deterministically once parked in wait for:
+        //    (a) `pending_kill` (`cgroup.kill`),
+        //    (b) sibling `exec_handoff`, and
+        //    (c) `WaitOutcome::Interrupted` directly.
         {
             struct CurrentPidRestore(Option<ProcessId>);
             impl Drop for CurrentPidRestore {
@@ -3466,105 +3483,56 @@ mod tests {
             st_blk.api_initialized.store(true, Ordering::Release);
             let (_, sibling_pid) = fixture.pids();
 
-            for use_exec_handoff in [false, true] {
+            #[derive(Clone, Copy, Debug)]
+            enum ReaderAbortKind {
+                PendingKill,
+                ExecHandoff,
+                DirectInterrupted,
+            }
+
+            for kind in [
+                ReaderAbortKind::PendingKill,
+                ReaderAbortKind::ExecHandoff,
+                ReaderAbortKind::DirectInterrupted,
+            ] {
                 assert!(!fixture.parent.lock().pending_kill.load(Ordering::Acquire));
                 assert!(fixture.parent.lock().exec_handoff.is_none());
-                let started = Arc::new(AtomicBool::new(false));
-                let cancel = Arc::new(AtomicBool::new(false));
-                let started_w = Arc::clone(&started);
-                let cancel_w = Arc::clone(&cancel);
-                let st_w = Arc::clone(&st_blk);
-                let parent_w = Arc::clone(&fixture.parent);
-                let handle = std::thread::spawn(move || -> bool {
-                    struct ReaderUnblockOnDrop {
-                        uffd: Arc<UserfaultfdState>,
-                        parent: ProcessArc,
-                        disarmed: bool,
-                    }
-                    impl Drop for ReaderUnblockOnDrop {
-                        fn drop(&mut self) {
-                            if !self.disarmed {
-                                self.parent
+                let mut buf = [0u8; 32];
+                let mut wait_calls = 0usize;
+                let res =
+                    st_blk.read_events_mode_with_wait(&mut buf, false, &mut |_| Ok(()), |_g| {
+                        wait_calls += 1;
+                        assert_eq!(
+                            wait_calls, 1,
+                            "blocking UFFD reader looped past abort ({kind:?})"
+                        );
+                        match kind {
+                            ReaderAbortKind::PendingKill => {
+                                fixture
+                                    .parent
                                     .lock()
                                     .pending_kill
                                     .store(true, Ordering::Release);
-                                notify_wait_key(WaitKey::Userfaultfd(self.uffd.id));
+                                net::WaitOutcome::Woken
                             }
+                            ReaderAbortKind::ExecHandoff => {
+                                fixture.parent.lock().exec_handoff =
+                                    Some(crate::process::ExecHandoff::test_dummy_for_wait_abort(
+                                        sibling_pid,
+                                    ));
+                                net::WaitOutcome::Woken
+                            }
+                            ReaderAbortKind::DirectInterrupted => net::WaitOutcome::Interrupted,
                         }
-                    }
-                    let mut guard = ReaderUnblockOnDrop {
-                        uffd: Arc::clone(&st_w),
-                        parent: Arc::clone(&parent_w),
-                        disarmed: false,
-                    };
-                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-                    while !started_w.load(Ordering::Acquire) {
-                        if cancel_w.load(Ordering::Acquire) || std::time::Instant::now() >= deadline
-                        {
-                            return false;
-                        }
-                        std::thread::yield_now();
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                    if use_exec_handoff {
-                        parent_w.lock().exec_handoff = Some(
-                            crate::process::ExecHandoff::test_dummy_for_wait_abort(sibling_pid),
-                        );
-                    } else {
-                        parent_w.lock().pending_kill.store(true, Ordering::Release);
-                    }
-                    notify_wait_key(WaitKey::Userfaultfd(st_w.id));
-                    guard.disarmed = true;
-                    true
-                });
-
-                struct ReaderWorkerJoin {
-                    cancel: Arc<AtomicBool>,
-                    uffd: Arc<UserfaultfdState>,
-                    parent: ProcessArc,
-                    handle: Option<std::thread::JoinHandle<bool>>,
-                    finished: bool,
-                }
-                impl Drop for ReaderWorkerJoin {
-                    fn drop(&mut self) {
-                        if self.finished {
-                            return;
-                        }
-                        self.cancel.store(true, Ordering::Release);
-                        self.parent
-                            .lock()
-                            .pending_kill
-                            .store(true, Ordering::Release);
-                        notify_wait_key(WaitKey::Userfaultfd(self.uffd.id));
-                        if let Some(h) = self.handle.take() {
-                            let _ = h.join();
-                        }
-                    }
-                }
-                let mut worker = ReaderWorkerJoin {
-                    cancel,
-                    uffd: Arc::clone(&st_blk),
-                    parent: Arc::clone(&fixture.parent),
-                    handle: Some(handle),
-                    finished: false,
-                };
-
-                let mut buf = [0u8; 32];
-                started.store(true, Ordering::Release);
-                let res = st_blk.read_events(&mut buf, &mut |_| Ok(()));
-                worker.finished = true;
-                worker.cancel.store(true, Ordering::Release);
-                let ran = worker
-                    .handle
-                    .take()
-                    .expect("reader worker handle")
-                    .join()
-                    .expect("reader worker join");
-                assert!(ran, "reader abort worker must execute before timeout");
+                    });
+                assert_eq!(
+                    wait_calls, 1,
+                    "reader must have actually reached wait ({kind:?})"
+                );
                 assert_eq!(
                     res,
                     Err(SyscallError::EINTR),
-                    "blocking empty-queue UFFD reader (use_exec_handoff={use_exec_handoff}) must abort with EINTR"
+                    "blocking empty-queue UFFD reader ({kind:?}) must abort with EINTR"
                 );
                 fixture
                     .parent
