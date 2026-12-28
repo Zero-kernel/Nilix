@@ -1300,12 +1300,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
                     Some(target_cgroup_id),
                     rolled_back_tracer_group,
                 );
-                return Err(match err {
-                    crate::syscall::SyscallError::EAGAIN => ForkError::MmapTransientState,
-                    crate::syscall::SyscallError::ENOMEM => ForkError::MemoryAllocationFailed,
-                    crate::syscall::SyscallError::EINTR => ForkError::ParentKilled,
-                    _ => ForkError::InvalidChildTid,
-                });
+                return Err(map_prepared_parent_output_err(err));
             }
         };
 
@@ -1669,6 +1664,46 @@ mod credential_preparation_tests {
         );
         assert!(!mm.lock().fork_in_progress);
         mm.lock().vvar_va = 0;
+
+        // 5. Shared-file demand fault OOM classification and non-CLONE_VM
+        //    PreparedUserWordWrites error mapping preserve ENOMEM / EINTR / EAGAIN
+        //    instead of collapsing them into EFAULT.
+        assert_eq!(
+            classify_shared_file_fault_err(crate::syscall::SyscallError::ENOMEM),
+            ElfDemandFaultError::OutOfMemory
+        );
+        assert_eq!(
+            classify_shared_file_fault_err(crate::syscall::SyscallError::EAGAIN),
+            ElfDemandFaultError::Retry
+        );
+        assert_eq!(
+            classify_shared_file_fault_err(crate::syscall::SyscallError::EIO),
+            ElfDemandFaultError::Bus
+        );
+        assert_eq!(
+            classify_shared_file_map_err(mm::page_table::MapError::FrameAllocationFailed),
+            ElfDemandFaultError::OutOfMemory
+        );
+        assert_eq!(
+            classify_shared_file_map_err(mm::page_table::MapError::PageAlreadyMapped),
+            ElfDemandFaultError::Fatal
+        );
+        assert!(matches!(
+            map_prepared_parent_output_err(crate::syscall::SyscallError::ENOMEM),
+            ForkError::MemoryAllocationFailed
+        ));
+        assert!(matches!(
+            map_prepared_parent_output_err(crate::syscall::SyscallError::EINTR),
+            ForkError::ParentKilled
+        ));
+        assert!(matches!(
+            map_prepared_parent_output_err(crate::syscall::SyscallError::EAGAIN),
+            ForkError::MmapTransientState
+        ));
+        assert!(matches!(
+            map_prepared_parent_output_err(crate::syscall::SyscallError::EFAULT),
+            ForkError::InvalidChildTid
+        ));
     }
 }
 
@@ -2444,6 +2479,13 @@ impl PreparedUserWordWrites {
         const MAX_PIN_RETRIES: usize = 32;
         #[cfg(target_os = "none")]
         let mut saw_transient = false;
+        #[cfg(target_os = "none")]
+        let mut reclaim_tracked = [0usize; 6];
+        #[cfg(target_os = "none")]
+        let mut reclaim_tracked_len = 0usize;
+        #[cfg(target_os = "none")]
+        let current_pid =
+            crate::process::current_pid().ok_or(crate::syscall::SyscallError::EFAULT)?;
         for _ in 0..MAX_PIN_RETRIES {
             // Phase 1: Acquire `ForkMmReservation` to check exclusions and
             // inspect leaf PTEs against a stable VMA layout.
@@ -2555,6 +2597,12 @@ impl PreparedUserWordWrites {
                 // Fast path: all destinations are already mapped writable
                 // non-MMIO/non-vDSO/non-secret under `mm_pin`.
                 if unresolved_len == 0 {
+                    // Clear any bounded reclaim streak recorded on earlier
+                    // retry iterations even when a sibling resolved the page
+                    // before our re-inspection.
+                    for &reclaimed_va in &reclaim_tracked[..reclaim_tracked_len] {
+                        clear_pf_reclaim_streak(current_pid, reclaimed_va);
+                    }
                     return Ok(Self {
                         root_phys,
                         words,
@@ -2572,15 +2620,20 @@ impl PreparedUserWordWrites {
                 // (e.g., UFFD unprotecting multiple pages during a blocking
                 // wait) is observed live rather than acting on a stale snapshot.
                 drop(mm_pin);
-                let pid =
-                    crate::process::current_pid().ok_or(crate::syscall::SyscallError::EFAULT)?;
                 let (page_va, kind) = unresolved[0];
-                match resolve_unresolved_page_sw(mm, root_phys, pid, page_va, kind) {
+                match resolve_unresolved_page_sw(mm, root_phys, current_pid, page_va, kind) {
                     SwPageResolve::Progressed => {
-                        clear_pf_reclaim_streak(pid, page_va);
+                        clear_pf_reclaim_streak(current_pid, page_va);
                         saw_transient = true;
                     }
                     SwPageResolve::Retry => {
+                        let page_base = page_va & !0xfff;
+                        if reclaim_tracked_len < reclaim_tracked.len()
+                            && !reclaim_tracked[..reclaim_tracked_len].contains(&page_base)
+                        {
+                            reclaim_tracked[reclaim_tracked_len] = page_base;
+                            reclaim_tracked_len += 1;
+                        }
                         saw_transient = true;
                     }
                     SwPageResolve::Failed(err) => {
@@ -6051,6 +6104,33 @@ pub(crate) fn populate_locked_shared_file(
     Ok(())
 }
 
+#[inline]
+fn map_prepared_parent_output_err(err: crate::syscall::SyscallError) -> ForkError {
+    match err {
+        crate::syscall::SyscallError::EAGAIN => ForkError::MmapTransientState,
+        crate::syscall::SyscallError::ENOMEM => ForkError::MemoryAllocationFailed,
+        crate::syscall::SyscallError::EINTR => ForkError::ParentKilled,
+        _ => ForkError::InvalidChildTid,
+    }
+}
+
+#[inline]
+fn classify_shared_file_fault_err(err: crate::syscall::SyscallError) -> ElfDemandFaultError {
+    match err {
+        crate::syscall::SyscallError::ENOMEM => ElfDemandFaultError::OutOfMemory,
+        crate::syscall::SyscallError::EAGAIN => ElfDemandFaultError::Retry,
+        _ => ElfDemandFaultError::Bus,
+    }
+}
+
+#[inline]
+fn classify_shared_file_map_err(err: mm::page_table::MapError) -> ElfDemandFaultError {
+    match err {
+        mm::page_table::MapError::FrameAllocationFailed => ElfDemandFaultError::OutOfMemory,
+        _ => ElfDemandFaultError::Fatal,
+    }
+}
+
 /// Resolve a shared cache fault. The caller owns a snapshot of the mapping,
 /// never a process or MM guard. Loading the page can enter reclaim or swap I/O.
 fn fault_shared_file_page(
@@ -6062,7 +6142,7 @@ fn fault_shared_file_page(
     cgroup: u64,
     access: SharedCacheAccess,
 ) -> Result<bool, ElfDemandFaultError> {
-    use ElfDemandFaultError::{Bus, Fatal, Retry};
+    use ElfDemandFaultError::{Bus, Fatal, OutOfMemory, Retry};
     let slot_idx = index
         .checked_sub(pages.base_file_page)
         .map(|i| i as usize)
@@ -6075,7 +6155,9 @@ fn fault_shared_file_page(
             if index >= backing.file_size().map_err(|_| Bus)?.div_ceil(4096) {
                 return Err(Bus);
             }
-            pages.get_or_load_page(index).map_err(|_| Bus)?
+            pages
+                .get_or_load_page(index)
+                .map_err(classify_shared_file_fault_err)?
         }
     };
     let _guard = backing
@@ -6083,14 +6165,11 @@ fn fault_shared_file_page(
         .ok_or(Fatal)?
         .try_lock()
         .ok_or(Retry)?;
-    register_fault_shared_pages(pages, candidate.inode_id).map_err(|_| Fatal)?;
+    register_fault_shared_pages(pages, candidate.inode_id).map_err(|_| OutOfMemory)?;
     // Even a populated slot may have lost its storage to a hole punch.
     let newly_allocated = backing
         .prepare_shared_fault(index)
-        .map_err(|err| match err {
-            crate::syscall::SyscallError::EAGAIN => Retry,
-            _ => Bus,
-        })?;
+        .map_err(classify_shared_file_fault_err)?;
 
     let outcome: Result<bool, ElfDemandFaultError> = (|| {
         let proc = process.try_lock().ok_or(Retry)?;
@@ -6156,18 +6235,15 @@ fn fault_shared_file_page(
                     if PAGE_REF_COUNT.acquire_shared_mapping(phys).is_err() {
                         return (Err(Fatal), false);
                     }
-                    if mgr
-                        .map_page_with_rmap_flags(
-                            Page::<Size4KiB>::containing_address(virt),
-                            PhysFrame::containing_address(PhysAddr::new(phys as u64)),
-                            flags,
-                            mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
-                            &mut pt,
-                        )
-                        .is_err()
-                    {
+                    if let Err(err) = mgr.map_page_with_rmap_flags(
+                        Page::<Size4KiB>::containing_address(virt),
+                        PhysFrame::containing_address(PhysAddr::new(phys as u64)),
+                        flags,
+                        mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
+                        &mut pt,
+                    ) {
                         let _ = PAGE_REF_COUNT.release(phys);
-                        return (Err(Fatal), false);
+                        return (Err(classify_shared_file_map_err(err)), false);
                     }
                     (Ok(true), true)
                 },

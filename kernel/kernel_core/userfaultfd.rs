@@ -242,8 +242,16 @@ struct UffdFaultWaiter {
     aborted: bool,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct QueuedUffdMsg {
+    /// Owning waiter ID for fault messages so cancelled interruptible waits
+    /// can withdraw their unread event; `0` for requeued raw messages.
+    waiter_id: u64,
+    msg: UffdMsg,
+}
+
 struct UffdInner {
-    queue: mm::AdmittedVec<UffdMsg>,
+    queue: mm::AdmittedVec<QueuedUffdMsg>,
     waiters: mm::AdmittedVec<UffdFaultWaiter>,
     next_waiter_id: u64,
 }
@@ -370,16 +378,20 @@ impl UserfaultfdState {
         if max_msgs == 0 {
             return 0;
         }
-        let mut inner = self.inner.lock();
-        let mut written = 0usize;
-        for _ in 0..max_msgs {
-            let Some(msg) = inner.queue.remove(0) else {
-                break;
-            };
-            let bytes = msg.to_bytes();
-            out[written..written + 32].copy_from_slice(&bytes);
-            written += 32;
-        }
+        let (written, retired_queue) = {
+            let mut inner = self.inner.lock();
+            let mut written = 0usize;
+            for _ in 0..max_msgs {
+                let Some(entry) = inner.queue.remove_retaining_capacity(0) else {
+                    break;
+                };
+                let bytes = entry.msg.to_bytes();
+                out[written..written + 32].copy_from_slice(&bytes);
+                written += 32;
+            }
+            (written, inner.queue.take_empty_capacity())
+        };
+        drop(retired_queue);
         written
     }
 
@@ -404,7 +416,10 @@ impl UserfaultfdState {
                 raw.copy_from_slice(&bytes[i * 32..(i + 1) * 32]);
                 // SAFETY: `UffdMsg` is `#[repr(C)]`, 32 bytes, all bit patterns valid.
                 let msg: UffdMsg = unsafe { core::mem::transmute(raw) };
-                if rebuilt.try_push(msg).is_err() {
+                if rebuilt
+                    .try_push(QueuedUffdMsg { waiter_id: 0, msg })
+                    .is_err()
+                {
                     return;
                 }
             }
@@ -765,17 +780,23 @@ pub unsafe fn probe_uffd_wp_fault(pid: ProcessId, fault_addr: usize) -> UffdWpPr
     }
 }
 
+#[inline]
+fn interruptible_uffd_should_abort(pid: ProcessId) -> bool {
+    crate::process::wait_should_abort(pid) || crate::signal::pending_fatal_signal(pid).is_some()
+}
+
 /// Syscall-safe, interruptible variant of [`handle_userfault_block`] for
 /// Ring-0 syscall paths holding staged resources (e.g. `clone`/`fork` TID
-/// output preparation) that must unwind cleanly on fatal signals / `cgroup.kill`
-/// instead of calling the non-returning `terminate_group_self_and_halt`.
+/// output preparation) that must unwind cleanly on fatal signals, `cgroup.kill`,
+/// or sibling `exec_handoff` instead of calling the non-returning
+/// `terminate_group_self_and_halt`.
 ///
 /// Registers the waiter and arms `PollWaitGuard` *before* invoking
 /// `still_faulting` (with `uffd.inner` dropped so the caller can safely acquire
 /// `MmState -> PT_LOCK`), eliminating lost wakeups when a handler unprotects or
-/// resolves the page concurrently. If `still_faulting()` returns `false` or the
-/// waiter is already marked resolved, returns `Ok(())` without enqueuing a
-/// stale `UffdMsg`.
+/// resolves the page concurrently. All admitted-vector capacity allocation and
+/// empty-backing reclamation execute strictly outside `uffd.inner`, and any
+/// unread fault message is withdrawn on cancellation.
 ///
 /// # Safety / Caller Contract
 ///
@@ -794,7 +815,7 @@ where
     if uffd.is_closed() {
         return Err(SyscallError::EFAULT);
     }
-    if crate::signal::pending_fatal_signal(pid).is_some() {
+    if interruptible_uffd_should_abort(pid) {
         return Err(SyscallError::EINTR);
     }
     let page_base = page_va & !0xfff;
@@ -819,74 +840,166 @@ where
     let wait_keys = [WaitKey::UserfaultPage(uffd.id)];
     let guard = PollWaitGuard::try_acquire(&wait_keys);
 
-    let waiter_id = {
-        let mut inner = uffd.inner.lock();
-        if uffd.is_closed() || inner.queue.len() >= MAX_PENDING_UFFD_MSGS {
-            return Err(SyscallError::EFAULT);
+    // Prepare waiter-vector backing strictly outside `uffd.inner` so neither
+    // allocation nor retired-backing deallocation ever runs under the spinlock.
+    let mut prepared_waiters: Option<(usize, mm::PreparedAdmittedVecCapacity<UffdFaultWaiter>)> =
+        None;
+    let waiter_id = loop {
+        let mut retired_waiters = None;
+        let step = {
+            let mut inner = uffd.inner.lock();
+            if uffd.is_closed() || inner.queue.len() >= MAX_PENDING_UFFD_MSGS {
+                Err(None)
+            } else {
+                if let Some((cap, prep)) = prepared_waiters.take() {
+                    if cap > inner.waiters.capacity() {
+                        if let Ok(retired) = inner.waiters.install_prepared_deferred(prep) {
+                            retired_waiters = Some(retired);
+                        }
+                    } else {
+                        prepared_waiters = Some((cap, prep));
+                    }
+                }
+                if inner.waiters.len() < inner.waiters.capacity() {
+                    let wid = inner.next_waiter_id;
+                    inner.next_waiter_id = inner.next_waiter_id.wrapping_add(1).max(1);
+                    let pushed = inner.waiters.push_reserved(UffdFaultWaiter {
+                        id: wid,
+                        page_va: page_base,
+                        is_wp,
+                        resolved: false,
+                        aborted: false,
+                    });
+                    debug_assert!(pushed.is_ok(), "push_reserved with verified spare capacity");
+                    Ok(wid)
+                } else {
+                    let target = inner.waiters.len().saturating_add(1).max(4);
+                    Err(Some(target))
+                }
+            }
+        };
+        drop(retired_waiters);
+        drop(prepared_waiters.take());
+        match step {
+            Ok(wid) => break wid,
+            Err(None) => return Err(SyscallError::EFAULT),
+            Err(Some(target)) => {
+                let prep =
+                    mm::PreparedAdmittedVecCapacity::try_new(mm::HeapClass::CoreProcess, target)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                prepared_waiters = Some((target, prep));
+            }
         }
-        let wid = inner.next_waiter_id;
-        inner.next_waiter_id = inner.next_waiter_id.wrapping_add(1).max(1);
-        if inner
-            .waiters
-            .try_push(UffdFaultWaiter {
-                id: wid,
-                page_va: page_base,
-                is_wp,
-                resolved: false,
-                aborted: false,
-            })
-            .is_err()
-        {
-            return Err(SyscallError::ENOMEM);
-        }
-        wid
     };
 
     struct WaiterCleanup<'a> {
         uffd: &'a UserfaultfdState,
         waiter_id: u64,
+        withdraw_unread_msg: bool,
     }
     impl Drop for WaiterCleanup<'_> {
         fn drop(&mut self) {
-            let mut inner = self.uffd.inner.lock();
-            inner.waiters.retain(|w| w.id != self.waiter_id);
+            let (retired_waiters, retired_queue) = {
+                let mut inner = self.uffd.inner.lock();
+                inner.waiters.retain_capacity(|w| w.id != self.waiter_id);
+                if self.withdraw_unread_msg {
+                    inner
+                        .queue
+                        .retain_capacity(|entry| entry.waiter_id != self.waiter_id);
+                }
+                (
+                    inner.waiters.take_empty_capacity(),
+                    inner.queue.take_empty_capacity(),
+                )
+            };
+            drop(retired_waiters);
+            drop(retired_queue);
         }
     }
-    let _cleanup = WaiterCleanup {
+    let mut cleanup = WaiterCleanup {
         uffd: &uffd,
         waiter_id,
+        withdraw_unread_msg: true,
     };
 
     // Re-check live registration + PTE strictly outside `uffd.inner` so lock
     // ordering (`MmState -> PT_LOCK`) is preserved without inversion.
     let faulting = still_faulting();
 
-    {
-        let mut inner = uffd.inner.lock();
-        let state = inner
-            .waiters
-            .as_slice()
-            .iter()
-            .find(|w| w.id == waiter_id)
-            .map(|w| (w.resolved, w.aborted));
-        match state {
-            Some((true, _)) | None => return Ok(()),
-            Some((_, true)) => return Err(SyscallError::EFAULT),
-            Some((false, false)) => {}
+    if interruptible_uffd_should_abort(pid) {
+        return Err(SyscallError::EINTR);
+    }
+
+    // Prepare event-queue backing strictly outside `uffd.inner` and publish
+    // the fault message tagged with `waiter_id` so cancellation withdraws it.
+    let mut prepared_queue: Option<(usize, mm::PreparedAdmittedVecCapacity<QueuedUffdMsg>)> = None;
+    loop {
+        enum EnqueueStep {
+            Enqueued,
+            Resolved,
+            NeedCap(usize),
+            Err(SyscallError),
         }
-        if uffd.is_closed() {
-            return Err(SyscallError::EFAULT);
-        }
-        if !faulting {
-            // Fault already cleared concurrently before we enqueued a message;
-            // let the caller restart PTE inspection immediately.
-            return Ok(());
-        }
-        if inner.queue.len() >= MAX_PENDING_UFFD_MSGS {
-            return Err(SyscallError::EFAULT);
-        }
-        if inner.queue.try_push(msg).is_err() {
-            return Err(SyscallError::ENOMEM);
+        let mut retired_queue = None;
+        let step = {
+            let mut inner = uffd.inner.lock();
+            let state = inner
+                .waiters
+                .as_slice()
+                .iter()
+                .find(|w| w.id == waiter_id)
+                .map(|w| (w.resolved, w.aborted));
+            match state {
+                Some((true, _)) | None => EnqueueStep::Resolved,
+                Some((_, true)) => EnqueueStep::Err(SyscallError::EFAULT),
+                Some((false, false)) if uffd.is_closed() => EnqueueStep::Err(SyscallError::EFAULT),
+                Some((false, false)) if !faulting => EnqueueStep::Resolved,
+                Some((false, false)) if inner.queue.len() >= MAX_PENDING_UFFD_MSGS => {
+                    EnqueueStep::Err(SyscallError::EFAULT)
+                }
+                Some((false, false)) => {
+                    if let Some((cap, prep)) = prepared_queue.take() {
+                        if cap > inner.queue.capacity() {
+                            if let Ok(retired) = inner.queue.install_prepared_deferred(prep) {
+                                retired_queue = Some(retired);
+                            }
+                        } else {
+                            prepared_queue = Some((cap, prep));
+                        }
+                    }
+                    if inner.queue.len() < inner.queue.capacity() {
+                        let pushed = inner.queue.push_reserved(QueuedUffdMsg { waiter_id, msg });
+                        debug_assert!(pushed.is_ok(), "push_reserved with verified spare capacity");
+                        EnqueueStep::Enqueued
+                    } else {
+                        let target = inner
+                            .queue
+                            .len()
+                            .saturating_add(1)
+                            .clamp(4, MAX_PENDING_UFFD_MSGS);
+                        EnqueueStep::NeedCap(target)
+                    }
+                }
+            }
+        };
+        drop(retired_queue);
+        drop(prepared_queue.take());
+        match step {
+            EnqueueStep::Enqueued => break,
+            EnqueueStep::Resolved => {
+                cleanup.withdraw_unread_msg = false;
+                return Ok(());
+            }
+            EnqueueStep::Err(err) => return Err(err),
+            EnqueueStep::NeedCap(target) => {
+                if interruptible_uffd_should_abort(pid) {
+                    return Err(SyscallError::EINTR);
+                }
+                let prep =
+                    mm::PreparedAdmittedVecCapacity::try_new(mm::HeapClass::CoreProcess, target)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                prepared_queue = Some((target, prep));
+            }
         }
     }
 
@@ -901,20 +1014,39 @@ where
             let inner = uffd.inner.lock();
             if let Some(w) = inner.waiters.as_slice().iter().find(|w| w.id == waiter_id) {
                 if w.resolved {
+                    cleanup.withdraw_unread_msg = false;
                     return Ok(());
                 }
                 if w.aborted || uffd.is_closed() {
                     return Err(SyscallError::EFAULT);
                 }
             } else {
+                cleanup.withdraw_unread_msg = false;
                 return Ok(());
             }
         }
-        if crate::signal::pending_fatal_signal(pid).is_some() {
+        if interruptible_uffd_should_abort(pid) {
             return Err(SyscallError::EINTR);
         }
         if let Some(ref g) = guard {
-            let _ = g.wait_with_timeout(Some(50_000_000));
+            match g.wait_with_timeout(Some(50_000_000)) {
+                net::WaitOutcome::Interrupted => {
+                    if interruptible_uffd_should_abort(pid) {
+                        return Err(SyscallError::EINTR);
+                    }
+                    // Catchable signal interrupted `wait_with_timeout` early:
+                    // yield explicitly instead of busy-spinning while waiting
+                    // for the UFFD handler to resolve the page.
+                    #[cfg(target_os = "none")]
+                    crate::scheduler_hook::drain_and_force_reschedule();
+                    #[cfg(not(target_os = "none"))]
+                    crate::scheduler_hook::force_reschedule();
+                }
+                net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => {}
+                net::WaitOutcome::Closed | net::WaitOutcome::NoProcess => {
+                    crate::scheduler_hook::force_reschedule();
+                }
+            }
         } else {
             crate::scheduler_hook::force_reschedule();
         }
@@ -981,7 +1113,14 @@ pub fn handle_userfault_block(
         {
             return Err(());
         }
-        if inner.queue.try_push(msg).is_err() {
+        if inner
+            .queue
+            .try_push(QueuedUffdMsg {
+                waiter_id: wid,
+                msg,
+            })
+            .is_err()
+        {
             inner.waiters.retain(|w| w.id != wid);
             return Err(());
         }
@@ -2748,11 +2887,10 @@ mod tests {
             let mut inner = st.inner.lock();
             inner
                 .queue
-                .try_push(UffdMsg::pagefault(
-                    0x4000_0000,
-                    UFFD_PAGEFAULT_FLAG_WRITE,
-                    0,
-                ))
+                .try_push(QueuedUffdMsg {
+                    waiter_id: 1,
+                    msg: UffdMsg::pagefault(0x4000_0000, UFFD_PAGEFAULT_FLAG_WRITE, 0),
+                })
                 .unwrap();
             inner
                 .waiters
@@ -2782,9 +2920,12 @@ mod tests {
         assert!(UserfaultfdFile::try_pin(&st).is_err());
     }
 
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
     #[test]
     fn uffd_interruptible_block_returns_eintr_on_fatal_signal_and_skips_stale_fault() {
+        extern crate std;
         mm::publish_heap_budgets();
+        let _wk_guard = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _ctx_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let fixture = crate::process::child_creation_test_support::Fixture::new();
         let (pid, _) = fixture.pids();
@@ -2829,26 +2970,83 @@ mod tests {
         assert!(!st.has_pending_events());
         assert!(st.inner.lock().waiters.is_empty());
 
-        // 3. Fatal signal (`pending_kill`, as set by `cgroup.kill`) must return
-        //    `Err(SyscallError::EINTR)` so callers unwind staged guards instead
-        //    of diverging via `terminate_group_self_and_halt`.
-        fixture
-            .parent
-            .lock()
-            .pending_kill
-            .store(true, Ordering::Release);
-        assert_eq!(
-            handle_userfault_block_interruptible(
-                pid,
-                Arc::clone(&st),
-                0x5000_2000,
-                true,
-                true,
-                || true,
-            ),
-            Err(SyscallError::EINTR)
-        );
-        assert!(!st.has_pending_events());
-        assert!(st.inner.lock().waiters.is_empty());
+        // 3. Post-enqueue `pending_kill` (as set by `cgroup.kill` while blocked
+        //    in the wait loop): must return `Err(SyscallError::EINTR)`, remove
+        //    the waiter, AND withdraw the unread UffdMsg from `queue`.
+        {
+            let st_killer = Arc::clone(&st);
+            let parent_killer = Arc::clone(&fixture.parent);
+            let killer = std::thread::spawn(move || {
+                while !st_killer.has_pending_events() {
+                    std::thread::yield_now();
+                }
+                parent_killer
+                    .lock()
+                    .pending_kill
+                    .store(true, Ordering::Release);
+                notify_wait_key(WaitKey::UserfaultPage(st_killer.id));
+            });
+            assert_eq!(
+                handle_userfault_block_interruptible(
+                    pid,
+                    Arc::clone(&st),
+                    0x5000_2000,
+                    true,
+                    true,
+                    || true,
+                ),
+                Err(SyscallError::EINTR)
+            );
+            killer.join().expect("killer thread join");
+            assert!(
+                !st.has_pending_events(),
+                "cancelled UFFD wait must withdraw its unread UffdMsg"
+            );
+            assert!(st.inner.lock().waiters.is_empty());
+            assert_eq!(st.inner.lock().waiters.capacity(), 0);
+            assert_eq!(st.inner.lock().queue.capacity(), 0);
+            fixture
+                .parent
+                .lock()
+                .pending_kill
+                .store(false, Ordering::Release);
+        }
+
+        // 4. Post-enqueue sibling `exec_handoff` (while blocked in the wait
+        //    loop): must abort via `wait_should_abort(pid)` with `EINTR`,
+        //    remove the waiter, and withdraw its unread UffdMsg so the leader
+        //    never deadlocks an exec drain.
+        {
+            let st_exec = Arc::clone(&st);
+            let parent_exec = Arc::clone(&fixture.parent);
+            let (_, sibling_pid) = fixture.pids();
+            let exec_thread = std::thread::spawn(move || {
+                while !st_exec.has_pending_events() {
+                    std::thread::yield_now();
+                }
+                parent_exec.lock().exec_handoff = Some(
+                    crate::process::ExecHandoff::test_dummy_for_wait_abort(sibling_pid),
+                );
+                notify_wait_key(WaitKey::UserfaultPage(st_exec.id));
+            });
+            assert_eq!(
+                handle_userfault_block_interruptible(
+                    pid,
+                    Arc::clone(&st),
+                    0x5000_3000,
+                    true,
+                    true,
+                    || true,
+                ),
+                Err(SyscallError::EINTR)
+            );
+            exec_thread.join().expect("exec handoff thread join");
+            assert!(
+                !st.has_pending_events(),
+                "exec_handoff-aborted UFFD wait must withdraw its unread UffdMsg"
+            );
+            assert!(st.inner.lock().waiters.is_empty());
+            fixture.parent.lock().exec_handoff = None;
+        }
     }
 }

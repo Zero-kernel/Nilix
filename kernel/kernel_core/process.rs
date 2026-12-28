@@ -19397,6 +19397,43 @@ pub struct HandoffThreadState {
 }
 
 impl ExecHandoff {
+    #[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+    pub(crate) fn test_dummy_for_wait_abort(former_tid: ProcessId) -> Box<Self> {
+        Self::try_new(
+            crate::elf_loader::ExecImage::new(),
+            None,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            None,
+            Vec::new(),
+            HandoffThreadState {
+                blocked: 0,
+                pending: 0,
+                rt_sigqueue: crate::signal::RtSigQueue::default(),
+                rlimits: default_rlimits(),
+                nproc_observed_epoch: 0,
+                nproc_exceeded: false,
+                allowed_cpus: u64::MAX,
+                seccomp_state: seccomp::SeccompState::new(),
+                seccomp_generation: 0,
+                pledge_state: None,
+                landlock_domain: None,
+                lsm_attrs: None,
+                spec_ctrl_flags: 0,
+                pid_ns_for_children: crate::pid_namespace::ROOT_PID_NAMESPACE.clone(),
+                files: None,
+                fs: None,
+                exec_former_tid: former_tid,
+                exec_former_tid_in_tracer_ns: None,
+                ptrace_transfer: None,
+            },
+            None,
+            0,
+        )
+        .expect("alloc dummy ExecHandoff")
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn try_new(
         elf_data: crate::elf_loader::ExecImage,
