@@ -727,12 +727,27 @@ pub fn lookup_vlan_by_parent_and_vid_gen(
     parent_ifindex: u32,
     vlan_id: u16,
 ) -> Option<(u32, u64)> {
+    lookup_vlan_by_parent_and_vid_checked(net_ns_id, parent_ifindex, None, vlan_id, None)
+}
+
+/// Look up an UP VLAN sub-interface by `(net_ns_id, parent_ifindex, vlan_id)`,
+/// optionally verifying `expected_parent_gen` and `expected_vlan` (`(vlan_ifindex, vlan_link_gen)`)
+/// under the same `VLAN_REGISTRY` read guard.
+pub fn lookup_vlan_by_parent_and_vid_checked(
+    net_ns_id: u64,
+    parent_ifindex: u32,
+    expected_parent_gen: Option<u64>,
+    vlan_id: u16,
+    expected_vlan: Option<(u32, u64)>,
+) -> Option<(u32, u64)> {
     let reg = VLAN_REGISTRY.read();
     for entry in reg.by_index.values() {
         if entry.net_ns_id == net_ns_id
             && entry.parent_ifindex == parent_ifindex
             && entry.vlan_id == vlan_id
             && (entry.flags & IFF_UP) != 0
+            && expected_parent_gen.map_or(true, |pg| entry.parent_link_gen == pg)
+            && expected_vlan.map_or(true, |(vi, vg)| entry.ifindex == vi && entry.link_gen == vg)
         {
             return Some((entry.ifindex, entry.link_gen));
         }
