@@ -1910,6 +1910,14 @@ impl CqOverflowQueue {
         self.bit_head = ((idx + 1) & (IORING_MAX_CQ_OVERFLOW - 1)) as u16;
         Some((ud, res, flags, is_timeout_cqe))
     }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.entries.clear_retaining_capacity();
+        self.entries.reclaim_empty_capacity();
+        self.bit_head = 0;
+        self.bit_tail = 0;
+    }
 }
 
 struct PendingDeferredChains {
@@ -2183,8 +2191,11 @@ impl Drop for DeferredChainSlotGuard {
     }
 }
 
-/// Linked SQE successors deferred until their asynchronous predecessor completes.
-struct DeferredLinkChain {
+/// Heap-backed inner state of [`DeferredLinkChain`] so `Option<DeferredLinkChain>`
+/// is pointer-sized (8 bytes) inside `PendingNodropQueue`, `AsyncReqEntry`, and
+/// stack-bounded exec/cancel sweep batches (preventing 32 KiB kernel stack
+/// double-faults).
+struct DeferredLinkChainInner {
     sqes: mm::AdmittedVec<IoUringSqe>,
     /// Pre-imported `(base, len)` iovecs parallel to `sqes` so deferred
     /// `READV`/`WRITEV` requests honor `IORING_FEAT_SUBMIT_STABLE`.
@@ -2199,6 +2210,36 @@ struct DeferredLinkChain {
     hardlink: bool,
     owner: Option<IoUringOwnerCtx>,
     slot_counter: Option<DeferredChainSlotGuard>,
+}
+
+/// Linked SQE successors deferred until their asynchronous predecessor completes.
+struct DeferredLinkChain(alloc::boxed::Box<DeferredLinkChainInner>);
+
+const _: () = assert!(core::mem::size_of::<DeferredLinkChain>() == core::mem::size_of::<usize>());
+const _: () =
+    assert!(core::mem::size_of::<Option<DeferredLinkChain>>() == core::mem::size_of::<usize>());
+
+impl core::ops::Deref for DeferredLinkChain {
+    type Target = DeferredLinkChainInner;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for DeferredLinkChain {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+#[cfg(test)]
+impl DeferredLinkChain {
+    fn new_for_test(inner: DeferredLinkChainInner) -> Self {
+        Self(alloc::boxed::Box::try_new(inner).expect("test DeferredLinkChain alloc"))
+    }
 }
 
 struct AsyncReqEntry {
@@ -4777,6 +4818,8 @@ pub struct IoUringState {
     sqpoll_handle: spin::Mutex<Option<crate::kthread::KthreadHandle>>,
 }
 
+const _: () = assert!(core::mem::size_of::<IoUringState>() <= 4096);
+
 impl Drop for IoUringState {
     fn drop(&mut self) {
         self.closing.store(true, Ordering::Release);
@@ -4801,17 +4844,17 @@ impl Drop for IoUringState {
         }
         self.pending_iowq.lock().clear();
         self.pending_deferred_chains.lock().clear();
-        let drained_nodrop = {
-            let mut q = self.pending_nodrop_cqes.lock();
-            self.pending_nodrop_count.store(0, Ordering::Release);
-            core::mem::replace(&mut *q, PendingNodropQueue::new())
-        };
-        drop(drained_nodrop);
-        let drained_overflow = {
-            let mut overflow = self.cq_overflow.lock();
-            core::mem::replace(&mut *overflow, CqOverflowQueue::new())
-        };
-        drop(drained_overflow);
+        // Drain emergency nodrop CQEs one-by-one outside the lock instead of
+        // `core::mem::replace`ing the entire queue on the kernel stack.
+        self.pending_nodrop_count.store(0, Ordering::Release);
+        loop {
+            let item = self.pending_nodrop_cqes.lock().pop();
+            let Some(item) = item else {
+                break;
+            };
+            drop(item);
+        }
+        self.cq_overflow.lock().clear();
         let drained = {
             let mut reqs = self.async_reqs.lock();
             core::mem::replace(&mut *reqs, mm::AdmittedVec::new(mm::HeapClass::CoreProcess))
@@ -6463,9 +6506,10 @@ fn execute_deferred_chain(
         return false;
     }
     let repark = {
-        let sqes_slice = &chain.sqes.as_slice()[start..];
-        let iovecs_slice = &mut chain.iovecs.as_mut_slice()[start..];
-        let meta_slice = &mut chain.meta.as_mut_slice()[start..];
+        let inner = &mut *chain.0;
+        let sqes_slice = &inner.sqes.as_slice()[start..];
+        let iovecs_slice = &mut inner.iovecs.as_mut_slice()[start..];
+        let meta_slice = &mut inner.meta.as_mut_slice()[start..];
         submit_sqe_batch_inner(
             state,
             sqes_slice,
@@ -6473,7 +6517,7 @@ fn execute_deferred_chain(
             Some(meta_slice),
             true,
             true,
-            chain.owner.as_ref(),
+            inner.owner.as_ref(),
             None,
         )
         .repark
@@ -13934,8 +13978,9 @@ fn restore_deferred_chain_snapshots(
     let Some(chain) = deferred else {
         return;
     };
+    let inner = *chain.0;
     if let Some(dst) = preimported_iovecs {
-        for (rel, slot) in chain.iovecs.into_iter().enumerate() {
+        for (rel, slot) in inner.iovecs.into_iter().enumerate() {
             if let Some(target) = dst.get_mut(start_idx + rel) {
                 if target.is_none() {
                     *target = slot;
@@ -13944,7 +13989,7 @@ fn restore_deferred_chain_snapshots(
         }
     }
     if let Some(dst) = preimported_meta {
-        for (rel, slot) in chain.meta.into_iter().enumerate() {
+        for (rel, slot) in inner.meta.into_iter().enumerate() {
             if let Some(target) = dst.get_mut(start_idx + rel) {
                 if target.is_none() {
                     *target = slot;
@@ -14026,26 +14071,10 @@ fn build_deferred_chain(
         let _ = meta.push_reserved(fresh_meta);
         let _ = iovecs.push_reserved(fresh_iov);
     }
-    // Pass 2 (infallible): all capacities and fallible snapshots are secured,
-    // so moving existing snapshots cannot fail or lose submission stability.
-    for (rel, sqe) in batch[start_idx..].iter().enumerate() {
-        if let Some(prev) = preimported
-            .as_deref_mut()
-            .and_then(|s| s.get_mut(start_idx + rel))
-            .and_then(|slot| slot.take())
-        {
-            iovecs.as_mut_slice()[rel] = Some(prev);
-        }
-        if let Some(prev_meta) = preimported_meta
-            .as_deref_mut()
-            .and_then(|s| s.get_mut(start_idx + rel))
-            .and_then(|slot| slot.take())
-        {
-            meta.as_mut_slice()[rel] = Some(prev_meta);
-        }
-        let _ = sqes.push_reserved(*sqe);
-    }
-    Ok(Some(DeferredLinkChain {
+    // Allocate the heap box BEFORE Pass 2 moves any pre-imported snapshots so
+    // OOM here leaves `preimported` / `preimported_meta` untouched and drops
+    // `slot_guard` cleanly.
+    let mut boxed = alloc::boxed::Box::try_new(DeferredLinkChainInner {
         sqes,
         iovecs,
         meta,
@@ -14053,7 +14082,29 @@ fn build_deferred_chain(
         hardlink,
         owner: owner.cloned(),
         slot_counter: Some(slot_guard),
-    }))
+    })
+    .map_err(|_| SyscallError::ENOMEM)?;
+    // Pass 2 (infallible): all capacities, heap storage, and fallible
+    // snapshots are secured, so moving existing snapshots cannot fail or lose
+    // submission stability.
+    for (rel, sqe) in batch[start_idx..].iter().enumerate() {
+        if let Some(prev) = preimported
+            .as_deref_mut()
+            .and_then(|s| s.get_mut(start_idx + rel))
+            .and_then(|slot| slot.take())
+        {
+            boxed.iovecs.as_mut_slice()[rel] = Some(prev);
+        }
+        if let Some(prev_meta) = preimported_meta
+            .as_deref_mut()
+            .and_then(|s| s.get_mut(start_idx + rel))
+            .and_then(|slot| slot.take())
+        {
+            boxed.meta.as_mut_slice()[rel] = Some(prev_meta);
+        }
+        let _ = boxed.sqes.push_reserved(*sqe);
+    }
+    Ok(Some(DeferredLinkChain(boxed)))
 }
 
 struct BatchExecOutcome {
@@ -23544,11 +23595,8 @@ impl PerfEventState {
         // Under heavy concurrent enable/disable/reset contention, serialize
         // against the group operation lock so we ALWAYS capture a validated
         // live interval and NEVER regress an enabled event to frozen-only.
-        let (res, batch) = self.with_group_lock(|_| {
-            let mut batch = RetireCleanupBatch::new();
-            let res = self.current_value_locked_group(&mut batch);
-            (res, batch)
-        });
+        let mut batch = RetireCleanupBatch::new();
+        let res = self.with_group_lock(|_| self.current_value_locked_group(&mut batch));
         batch.finish();
         res
     }
@@ -23759,8 +23807,8 @@ impl PerfEventState {
     }
 
     fn enable(self: &Arc<Self>) {
-        let batch = self.with_group_lock(|leader_opt| {
-            let mut batch = RetireCleanupBatch::new();
+        let mut batch = RetireCleanupBatch::new();
+        self.with_group_lock(|leader_opt| {
             if let Some(leader) = leader_opt {
                 let leader_active = leader.is_effectively_enabled();
                 self.set_enable_flags_nonblocking(Some(true), Some(leader_active), &mut batch);
@@ -23772,14 +23820,13 @@ impl PerfEventState {
                     member.set_enable_flags_nonblocking(None, Some(leader_active), &mut batch);
                 }
             }
-            batch
         });
         batch.finish();
     }
 
     fn disable(self: &Arc<Self>) {
-        let batch = self.with_group_lock(|leader_opt| {
-            let mut batch = RetireCleanupBatch::new();
+        let mut batch = RetireCleanupBatch::new();
+        self.with_group_lock(|leader_opt| {
             if leader_opt.is_some() {
                 self.set_enable_flags_nonblocking(Some(false), None, &mut batch);
             } else {
@@ -23789,14 +23836,13 @@ impl PerfEventState {
                     member.set_enable_flags_nonblocking(None, Some(false), &mut batch);
                 }
             }
-            batch
         });
         batch.finish();
     }
 
     fn enable_group(self: &Arc<Self>) {
-        let batch = self.with_group_lock(|leader_opt| {
-            let mut batch = RetireCleanupBatch::new();
+        let mut batch = RetireCleanupBatch::new();
+        self.with_group_lock(|leader_opt| {
             let leader: &Arc<PerfEventState> = leader_opt.unwrap_or(self);
             leader.set_enable_flags_nonblocking(Some(true), Some(true), &mut batch);
             let leader_active = leader.is_effectively_enabled();
@@ -23804,35 +23850,32 @@ impl PerfEventState {
             for member in members.iter().take(count).flatten() {
                 member.set_enable_flags_nonblocking(Some(true), Some(leader_active), &mut batch);
             }
-            batch
         });
         batch.finish();
     }
 
     fn disable_group(self: &Arc<Self>) {
-        let batch = self.with_group_lock(|leader_opt| {
-            let mut batch = RetireCleanupBatch::new();
+        let mut batch = RetireCleanupBatch::new();
+        self.with_group_lock(|leader_opt| {
             let leader: &Arc<PerfEventState> = leader_opt.unwrap_or(self);
             leader.set_enable_flags_nonblocking(Some(false), Some(true), &mut batch);
             let (members, count) = leader.live_group_members();
             for member in members.iter().take(count).flatten() {
                 member.set_enable_flags_nonblocking(Some(false), Some(false), &mut batch);
             }
-            batch
         });
         batch.finish();
     }
 
     fn reset_group(self: &Arc<Self>) {
-        let batch = self.with_group_lock(|leader_opt| {
-            let mut batch = RetireCleanupBatch::new();
+        let mut batch = RetireCleanupBatch::new();
+        self.with_group_lock(|leader_opt| {
             let leader: &Arc<PerfEventState> = leader_opt.unwrap_or(self);
             leader.reset_self_nonblocking(&mut batch);
             let (members, count) = leader.live_group_members();
             for member in members.iter().take(count).flatten() {
                 member.reset_self_nonblocking(&mut batch);
             }
-            batch
         });
         batch.finish();
     }
@@ -24404,9 +24447,9 @@ impl crate::process::FileOps for PerfEventFile {
                 // never produces a torn mix of pre-reset and post-reset values,
                 // then drop the lock BEFORE any deferred cleanup or copyout.
                 let mut out = [0u8; (3 + (1 + MAX_PERF_GROUP_MEMBERS) * 2) * 8];
-                let (off, batch) = st.with_group_lock(|leader_opt| {
+                let mut batch = RetireCleanupBatch::new();
+                let off = st.with_group_lock(|leader_opt| {
                     let leader: &Arc<PerfEventState> = leader_opt.unwrap_or(st);
-                    let mut batch = RetireCleanupBatch::new();
                     let (val, elapsed) = leader.current_value_locked_group(&mut batch);
                     let (members, member_cnt) = leader.live_group_members();
                     // Linux `PERF_FORMAT_GROUP`: nr, [time_enabled], [time_running],
@@ -24434,7 +24477,7 @@ impl crate::process::FileOps for PerfEventFile {
                             push_u64(member.id);
                         }
                     }
-                    (off, batch)
+                    off
                 });
                 batch.finish();
                 if buf.len() < off {
@@ -35520,7 +35563,7 @@ mod uring_wave4_tests {
                 meta.install_prepared(prepared).unwrap();
             }
             assert!(meta.try_push(None).is_ok());
-            let chain = DeferredLinkChain {
+            let chain = DeferredLinkChain::new_for_test(DeferredLinkChainInner {
                 sqes,
                 iovecs,
                 meta,
@@ -35528,7 +35571,7 @@ mod uring_wave4_tests {
                 hardlink: false,
                 owner: None,
                 slot_counter: None,
-            };
+            });
             let req_id = next_async_req_id().unwrap();
             // lint-fetch-add: allow
             state.inflight_sqes.fetch_add(1, Ordering::AcqRel);
@@ -50613,7 +50656,7 @@ mod uring_wave4_tests {
         }
         enqueue_deferred_chain(
             &r_a1,
-            DeferredLinkChain {
+            DeferredLinkChain::new_for_test(DeferredLinkChainInner {
                 sqes: chain36_sqes,
                 iovecs: chain36_iovs,
                 meta: chain36_meta,
@@ -50621,7 +50664,7 @@ mod uring_wave4_tests {
                 hardlink: false,
                 owner: None,
                 slot_counter: None,
-            },
+            }),
             SyscallError::EINVAL as i32,
         );
         drain_ring_completions(&r_a1);
@@ -51212,7 +51255,7 @@ mod uring_wave4_tests {
                 poll_arm_gen: 0,
                 linked_timeout_id: None,
                 work_id: None,
-                deferred_chain: Some(DeferredLinkChain {
+                deferred_chain: Some(DeferredLinkChain::new_for_test(DeferredLinkChainInner {
                     sqes: hl_sqes,
                     iovecs: hl_iovs,
                     meta: hl_meta,
@@ -51220,7 +51263,7 @@ mod uring_wave4_tests {
                     hardlink: true,
                     owner: r_g.owner.clone(),
                     slot_counter: None,
-                }),
+                })),
             })
             .expect("push g req");
         cancel_io_uring_for_exec(888, 200, 0, 0);
@@ -51362,7 +51405,7 @@ mod uring_wave4_tests {
                 assert!(iovs.try_push(None).is_ok());
                 assert!(meta.try_push(None).is_ok());
             }
-            DeferredLinkChain {
+            DeferredLinkChain::new_for_test(DeferredLinkChainInner {
                 sqes,
                 iovecs: iovs,
                 meta,
@@ -51370,7 +51413,7 @@ mod uring_wave4_tests {
                 hardlink: false,
                 owner: None,
                 slot_counter: None,
-            }
+            })
         };
         enqueue_deferred_chain(
             &r_a,
@@ -52203,7 +52246,7 @@ mod uring_wave4_tests {
         *TEST_DEFERRED_CHAIN_BEFORE_PROVIDE_HOOK.lock() = Some(h14_pause_mid_chain);
         *TEST_EXEC_WAIT_MATCHING_CLAIM_HOOK.lock() = Some(h14_on_exec_wait);
         let _h14_guard = H14HookGuard;
-        let h_chain = DeferredLinkChain {
+        let h_chain = DeferredLinkChain::new_for_test(DeferredLinkChainInner {
             sqes: h_sqes,
             iovecs: h_iovs,
             meta: h_meta,
@@ -52211,7 +52254,7 @@ mod uring_wave4_tests {
             hardlink: true,
             owner: Some(owner_h),
             slot_counter: None,
-        };
+        });
         std::thread::scope(|s| {
             let r_h_ref = &r_h;
             let worker = s.spawn(move || {
@@ -52442,7 +52485,7 @@ mod uring_wave4_tests {
                     assert!(iovs.try_push(None).is_ok());
                     assert!(meta.try_push(None).is_ok());
                 }
-                DeferredLinkChain {
+                DeferredLinkChain::new_for_test(DeferredLinkChainInner {
                     sqes,
                     iovecs: iovs,
                     meta,
@@ -52450,7 +52493,7 @@ mod uring_wave4_tests {
                     hardlink,
                     owner,
                     slot_counter: None,
-                }
+                })
             };
 
         // Part A (`A15-B1 / B15-M3 / C-M4`):
@@ -53290,7 +53333,7 @@ mod uring_wave4_tests {
             assert!(i_iovs.try_push(None).is_ok());
             assert!(i_meta.try_push(None).is_ok());
         }
-        let i_chain = DeferredLinkChain {
+        let i_chain = DeferredLinkChain::new_for_test(DeferredLinkChainInner {
             sqes: i_sqes,
             iovecs: i_iovs,
             meta: i_meta,
@@ -53298,7 +53341,7 @@ mod uring_wave4_tests {
             hardlink: true,
             owner: Some(owner_i),
             slot_counter: None,
-        };
+        });
         extern crate std;
         static I_WORKER_PAUSED: AtomicBool = AtomicBool::new(false);
         static I_RELEASE_WORKER: AtomicBool = AtomicBool::new(false);
@@ -53741,7 +53784,7 @@ mod uring_wave4_tests {
                     assert!(iovs.try_push(None).is_ok());
                     assert!(meta.try_push(None).is_ok());
                 }
-                DeferredLinkChain {
+                DeferredLinkChain::new_for_test(DeferredLinkChainInner {
                     sqes,
                     iovecs: iovs,
                     meta,
@@ -53749,7 +53792,7 @@ mod uring_wave4_tests {
                     hardlink,
                     owner,
                     slot_counter: None,
-                }
+                })
             };
 
         // Part A (`A16-B1`):
@@ -54492,7 +54535,7 @@ mod uring_wave4_tests {
                     assert!(iovs.try_push(None).is_ok());
                     assert!(meta.try_push(None).is_ok());
                 }
-                DeferredLinkChain {
+                DeferredLinkChain::new_for_test(DeferredLinkChainInner {
                     sqes,
                     iovecs: iovs,
                     meta,
@@ -54500,7 +54543,7 @@ mod uring_wave4_tests {
                     hardlink,
                     owner,
                     slot_counter: None,
-                }
+                })
             };
 
         // Part A (`A17-B1 / C16-B1`):
