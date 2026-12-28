@@ -6922,15 +6922,18 @@ fn deliver_veth_chain_queue(queue: &mut VirtualHopQueue, now_ms: u64) {
         //    bridge ports before deciding whether to deliver to L3 in `ns_id`.
         if !is_lo_in {
             if let Some(br_ifindex) = crate::bridge::bridge_master_of(ns_id, hop.in_ifindex) {
-                // Record `(src_ip -> src_mac)` on the bridge for unicast FDB resolution.
-                crate::bridge::bridge_learn_ipv4_mac(
+                // Record `(src_ip -> src_mac)` on the bridge for unicast FDB resolution;
+                // drop frames whose source IP violates an explicit per-port allowlist.
+                if !crate::bridge::bridge_learn_ipv4_mac(
                     ns_id,
                     br_ifindex,
                     hop.in_ifindex,
                     initial_hdr.src,
                     hop.src_mac,
                     now_ms,
-                );
+                ) {
+                    continue;
+                }
                 let eth0_ip_br = tx_net_config(ns_id).ok().map(|c| c.our_ip);
                 let dst_for_host_or_routed = is_local_virtual_ip(ns_id, initial_hdr.dst)
                     || eth0_ip_br == Some(initial_hdr.dst)
@@ -11518,6 +11521,15 @@ where
     let queued = queue();
     match queued {
         Ok(()) => {
+            if reply.stat == PreparedReplyStat::ArpProbe && eth.ethertype == ETHERTYPE_ARP {
+                if let Ok(arp_pkt) = crate::arp::parse_arp(ip_bytes) {
+                    if let Some(cache) = crate::socket::netns_arp_cache(net_ns_id) {
+                        cache
+                            .lock()
+                            .record_solicited_request(arp_pkt.target_ip, now_ms);
+                    }
+                }
+            }
             reply.commit_stat(stats);
             Ok(())
         }

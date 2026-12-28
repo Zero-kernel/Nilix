@@ -599,6 +599,17 @@ impl SysFsInode {
         )
     }
 
+    #[inline]
+    fn attr_file_perm(&self) -> u16 {
+        if matches!(self.kind, SysFsKind::KernelAttrFile(KernelAttr::AuditSink)) {
+            0o400
+        } else if self.is_writable_attr() {
+            0o644
+        } else {
+            0o444
+        }
+    }
+
     fn render_file(&self, out: &mut StackBuf) -> Result<(), FsError> {
         match &self.kind {
             SysFsKind::BlockAttrFile { dev_name, attr } => {
@@ -714,6 +725,9 @@ impl SysFsInode {
                         let _ = writeln!(out, "#1 SMP PREEMPT_DYNAMIC Nilix 1.6.0");
                     }
                     KernelAttr::AuditSink => {
+                        if !caller_can_read_audit_sink() {
+                            return Err(FsError::PermDenied);
+                        }
                         if let Some(st) = kernel_core::durable_audit_sink_stats() {
                             let _ = writeln!(
                                 out,
@@ -2269,6 +2283,38 @@ fn dir_entry(name: &str, ino: u64, file_type: FileType) -> Result<DirEntry, FsEr
     })
 }
 
+/// Authorize reading `/sys/kernel/audit_sink` (audit volume and loss counters).
+///
+/// Mirrors `audit::stats()` / `HostOperation::ReadAudit`: requires the caller
+/// to belong to the initial root user namespace and hold `CAP_AUDIT_READ` (or
+/// `CapRights::AUDIT_READ`), failing closed when credentials are unavailable.
+fn process_has_root_audit_read_cap(proc: &kernel_core::process::Process) -> bool {
+    proc.user_ns.is_root()
+        && proc
+            .try_credentials_read()
+            .is_some_and(|creds| creds.has_cap(kernel_core::process::CAP_AUDIT_READ))
+}
+
+fn caller_can_read_audit_sink() -> bool {
+    let Some(pid) = kernel_core::current_pid() else {
+        return false;
+    };
+    let (in_root_ns, has_cap) = {
+        let Some(proc_arc) = kernel_core::process::get_process(pid) else {
+            return false;
+        };
+        let proc = proc_arc.lock();
+        (
+            proc.user_ns.is_root(),
+            process_has_root_audit_read_cap(&proc),
+        )
+    };
+    if !in_root_ns {
+        return false;
+    }
+    has_cap || kernel_core::process::current_has_cap_rights(cap::CapRights::AUDIT_READ)
+}
+
 impl Inode for SysFsInode {
     fn ino(&self) -> u64 {
         self.ino
@@ -2296,10 +2342,8 @@ impl Inode for SysFsInode {
                 0o777
             } else if self.is_dir_kind() {
                 0o755
-            } else if self.is_writable_attr() {
-                0o644
             } else {
-                0o444
+                self.attr_file_perm()
             },
             uid: 0,
             gid: 0,
@@ -2324,10 +2368,8 @@ impl Inode for SysFsInode {
                     0o777
                 } else if is_dir {
                     0o755
-                } else if self.is_writable_attr() {
-                    0o644
                 } else {
-                    0o444
+                    self.attr_file_perm()
                 },
                 uid: 0,
                 gid: 0,
@@ -2351,12 +2393,7 @@ impl Inode for SysFsInode {
                 Err(FsError::NoMem) => return Err(FsError::NoMem),
                 Err(_) => 0,
             };
-            let perm = if self.is_writable_attr() {
-                0o644
-            } else {
-                0o444
-            };
-            (FileMode::regular(perm), sz, 1u32)
+            (FileMode::regular(self.attr_file_perm()), sz, 1u32)
         };
         let now = TimeSpec::now();
         Ok(Stat {
@@ -3472,9 +3509,23 @@ mod tests {
 
         // /sys/kernel/{audit_sink,cet_status,security/ima/*}
         let kernel_dir = fs.lookup(&root, "kernel").expect("kernel");
-        assert!(
-            read_to_string(&fs.lookup(&kernel_dir, "audit_sink").expect("audit_sink"))
-                .contains("enabled=")
+        let audit_sink = fs.lookup(&kernel_dir, "audit_sink").expect("audit_sink");
+        assert_eq!(audit_sink.dac_meta().expect("audit_sink dac").perm, 0o400);
+        assert_eq!(
+            audit_sink
+                .open_stat()
+                .expect("audit_sink open_stat")
+                .dac
+                .perm,
+            0o400
+        );
+        let audit_stat = audit_sink.stat().expect("audit_sink stat");
+        assert_eq!(audit_stat.mode.perm, 0o400);
+        assert_eq!(audit_stat.size, 0);
+        let mut sink_buf = [0u8; 64];
+        assert_eq!(
+            audit_sink.read_at(0, &mut sink_buf),
+            Err(FsError::PermDenied)
         );
         assert!(
             read_to_string(&fs.lookup(&kernel_dir, "cet_status").expect("cet_status"))
@@ -3613,5 +3664,79 @@ mod tests {
         assert_eq!(read_to_string(&enabled), "[always] madvise never\n");
         assert_eq!(app_fh.write(b"madvise\n"), Ok(8));
         assert_eq!(read_to_string(&enabled), "always [madvise] never\n");
+    }
+
+    #[test]
+    fn sysfs_audit_sink_requires_cap_audit_read_and_mode_0400() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = SysFs::try_new().expect("create sysfs");
+        let root = fs.root_inode();
+        let kernel_dir = fs.lookup(&root, "kernel").expect("kernel dir");
+        let audit_sink = fs.lookup(&kernel_dir, "audit_sink").expect("audit_sink");
+
+        // Mode must be 0400 (root read-only) across dac_meta, open_stat, and stat.
+        assert_eq!(audit_sink.dac_meta().expect("dac_meta").perm, 0o400);
+        assert_eq!(audit_sink.dac_meta().expect("dac_meta").uid, 0);
+        assert_eq!(audit_sink.open_stat().expect("open_stat").dac.perm, 0o400);
+        let st = audit_sink.stat().expect("stat");
+        assert_eq!(st.mode.perm, 0o400);
+        assert_eq!(st.size, 0, "unprivileged stat must not leak counter length");
+
+        // Without CAP_AUDIT_READ, reading fails closed with PermDenied (EACCES).
+        let mut buf = [0u8; 64];
+        assert_eq!(audit_sink.read_at(0, &mut buf), Err(FsError::PermDenied));
+
+        #[cfg(feature = "host_harness")]
+        {
+            use kernel_core::process::{Process, ProcessNameSnapshot, CAP_AUDIT_READ};
+            use kernel_core::user_namespace::{UserNamespace, ROOT_USER_NAMESPACE};
+
+            let pcb = Process::try_new_pcb(
+                9001,
+                0,
+                ProcessNameSnapshot::from_parts("audit-sink-test", ""),
+                120,
+            )
+            .expect("create test pcb");
+
+            // Unprivileged user (uid 1000, no caps) -> denied.
+            pcb.lock()
+                .shared_credentials()
+                .hosted_mutate_credentials(|c| {
+                    c.uid = 1000;
+                    c.euid = 1000;
+                    c.cap_effective = 0;
+                });
+            assert!(!process_has_root_audit_read_cap(&pcb.lock()));
+
+            // Bare uid 0 without CAP_AUDIT_READ -> denied.
+            pcb.lock()
+                .shared_credentials()
+                .hosted_mutate_credentials(|c| {
+                    c.uid = 0;
+                    c.euid = 0;
+                    c.cap_effective = 0;
+                });
+            assert!(!process_has_root_audit_read_cap(&pcb.lock()));
+
+            // Root user namespace with CAP_AUDIT_READ -> allowed.
+            pcb.lock()
+                .shared_credentials()
+                .hosted_mutate_credentials(|c| {
+                    c.cap_effective = 1u64 << CAP_AUDIT_READ;
+                });
+            assert!(process_has_root_audit_read_cap(&pcb.lock()));
+
+            // Child user namespace even with CAP_AUDIT_READ -> denied (host-only audit sink).
+            {
+                let mut proc = pcb.lock();
+                proc.user_ns =
+                    UserNamespace::new_child(ROOT_USER_NAMESPACE.clone()).expect("child user_ns");
+                assert!(!process_has_root_audit_read_cap(&proc));
+                proc.user_ns = ROOT_USER_NAMESPACE.clone();
+            }
+            assert!(process_has_root_audit_read_cap(&pcb.lock()));
+        }
     }
 }

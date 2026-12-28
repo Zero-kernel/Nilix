@@ -12,8 +12,9 @@
 //!   every key is cryptographically validated at compile time to lie on NIST P-256
 //!   (`y^2 == x^3 - 3x + b mod p`, non-zero coordinates, no duplicates) and
 //!   embedded into read-only `.rodata`.
-//! - Optional `NILIX_LIVEPATCH_BUILD_ID` (64 hex chars = 32 bytes) binds `ZLP3`
-//!   patches to a specific kernel build.
+//! - `NILIX_LIVEPATCH_BUILD_ID` (64 hex chars = 32 non-zero bytes) is REQUIRED
+//!   whenever `NILIX_LIVEPATCH_PUBKEYS_FILE` is set so every signed `ZLP3`
+//!   patch is cryptographically bound to a specific kernel build.
 
 use std::env;
 use std::fs;
@@ -52,13 +53,26 @@ fn main() {
     let out_path = Path::new(&out_dir).join("trusted_p256_keys.rs");
 
     let build_id = match env::var("NILIX_LIVEPATCH_BUILD_ID") {
-        Ok(raw) if !raw.trim().is_empty() => parse_hex_32(raw.trim())
-            .unwrap_or_else(|e| panic!("livepatch: invalid NILIX_LIVEPATCH_BUILD_ID: {e}")),
+        Ok(raw) if !raw.trim().is_empty() => {
+            let parsed = parse_hex_32(raw.trim())
+                .unwrap_or_else(|e| panic!("livepatch: invalid NILIX_LIVEPATCH_BUILD_ID: {e}"));
+            if parsed.iter().all(|&b| b == 0) {
+                panic!("livepatch: NILIX_LIVEPATCH_BUILD_ID must be non-zero");
+            }
+            parsed
+        }
         _ => [0u8; 32],
     };
 
     let (provisioned, keys) = match env::var("NILIX_LIVEPATCH_PUBKEYS_FILE") {
         Ok(path_str) if !path_str.trim().is_empty() => {
+            if build_id.iter().all(|&b| b == 0) {
+                panic!(
+                    "livepatch: NILIX_LIVEPATCH_PUBKEYS_FILE is set without a non-zero \
+                     NILIX_LIVEPATCH_BUILD_ID (refusing to build trust-provisioned kernel \
+                     without build-ID binding)"
+                );
+            }
             let trimmed = path_str.trim();
             println!("cargo:rerun-if-changed={trimmed}");
             let content = fs::read_to_string(trimmed).unwrap_or_else(|e| {

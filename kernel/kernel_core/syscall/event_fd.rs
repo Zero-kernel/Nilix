@@ -134,7 +134,8 @@ pub(super) fn install_cap_fd_fast_on_cpu<F>(
     files_ptr: usize,
     cap_ptr: usize,
     rlim_nofile_cur: u32,
-    euid_egid: u64,
+    audit_host_euid_egid: u64,
+    audit_user_ns_id: u64,
     cloexec: bool,
     cap_entry: cap::CapEntry,
     make_desc: F,
@@ -149,8 +150,13 @@ where
         })
     }?;
     if audit::is_active() {
-        let subject =
-            audit::AuditSubject::new(pid as u32, euid_egid as u32, (euid_egid >> 32) as u32, None);
+        let subject = audit::AuditSubject::new_in_user_ns(
+            pid as u32,
+            audit_host_euid_egid as u32,
+            (audit_host_euid_egid >> 32) as u32,
+            None,
+            audit_user_ns_id,
+        );
         let _ = audit::emit_capability_event(
             audit::AuditOutcome::Success,
             subject,
@@ -175,7 +181,8 @@ pub(super) fn sys_eventfd2_fast_on_cpu(
     files_ptr: usize,
     cap_ptr: usize,
     rlim_nofile_cur: u32,
-    euid_egid: u64,
+    audit_host_euid_egid: u64,
+    audit_user_ns_id: u64,
     cgroup_id: u64,
 ) -> Option<SyscallResult> {
     if (flags & !EFD_VALID_FLAGS) != 0 {
@@ -206,7 +213,8 @@ pub(super) fn sys_eventfd2_fast_on_cpu(
         files_ptr,
         cap_ptr,
         rlim_nofile_cur,
-        euid_egid,
+        audit_host_euid_egid,
+        audit_user_ns_id,
         cloexec,
         cap_entry,
         |cap_id| descriptor.finalize(EventFdFile::new_with_cached(cap_id, efd_id, Some(efd))),
@@ -230,7 +238,8 @@ pub(super) fn sys_timerfd_create_fast_on_cpu(
     files_ptr: usize,
     cap_ptr: usize,
     rlim_nofile_cur: u32,
-    euid_egid: u64,
+    audit_host_euid_egid: u64,
+    audit_user_ns_id: u64,
     cgroup_id: u64,
 ) -> Option<SyscallResult> {
     if (flags & !TFD_VALID_CREATE_FLAGS) != 0 {
@@ -268,7 +277,8 @@ pub(super) fn sys_timerfd_create_fast_on_cpu(
         files_ptr,
         cap_ptr,
         rlim_nofile_cur,
-        euid_egid,
+        audit_host_euid_egid,
+        audit_user_ns_id,
         cloexec,
         cap_entry,
         |cap_id| descriptor.finalize(TimerFdFile::new_with_cached(cap_id, tfd_id, tfd_weak)),
@@ -295,7 +305,8 @@ pub(super) fn sys_signalfd4_fast_on_cpu(
     files_ptr: usize,
     cap_ptr: usize,
     rlim_nofile_cur: u32,
-    euid_egid: u64,
+    audit_host_euid_egid: u64,
+    audit_user_ns_id: u64,
     cgroup_id: u64,
 ) -> Option<SyscallResult> {
     if (flags & !SFD_VALID_FLAGS) != 0 || sigsetsize != SIGSET_WIRE_SIZE {
@@ -333,7 +344,8 @@ pub(super) fn sys_signalfd4_fast_on_cpu(
         files_ptr,
         cap_ptr,
         rlim_nofile_cur,
-        euid_egid,
+        audit_host_euid_egid,
+        audit_user_ns_id,
         cloexec,
         cap_entry,
         |cap_id| descriptor.finalize(SignalFdFile::new_with_cached(cap_id, sfd_id, Some(sfd))),
@@ -359,7 +371,8 @@ pub(super) fn sys_pidfd_open_fast_on_cpu(
     files_ptr: usize,
     cap_ptr: usize,
     rlim_nofile_cur: u32,
-    euid_egid: u64,
+    audit_host_euid_egid: u64,
+    audit_user_ns_id: u64,
     cgroup_id: u64,
 ) -> Option<SyscallResult> {
     if (flags & !event_fd::PIDFD_VALID_FLAGS) != 0 || target_pid <= 0 {
@@ -401,7 +414,8 @@ pub(super) fn sys_pidfd_open_fast_on_cpu(
         files_ptr,
         cap_ptr,
         rlim_nofile_cur,
-        euid_egid,
+        audit_host_euid_egid,
+        audit_user_ns_id,
         true,
         cap_entry,
         |cap_id| descriptor.finalize(PidFdFile::new(cap_id, pfd_id, target_tgid)),

@@ -768,6 +768,9 @@ pub fn run_ext2_mutation_scratch_self_test() {
             orphan_retry_epoch: AtomicU64::new(0),
             orphan_scan_epoch: AtomicU64::new(0),
             orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
+            next_export_gen: AtomicU64::new(1),
+            has_exported_handles: AtomicBool::new(false),
+            exported_ino_gens: Mutex::new(mm::AdmittedMap::new(mm::HeapClass::Vfs)),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
@@ -776,6 +779,8 @@ pub fn run_ext2_mutation_scratch_self_test() {
             io_faulted: AtomicBool::new(false),
             namespace_links_verified: AtomicBool::new(false),
             mapping_bytes: AtomicUsize::new(0),
+            reserved_blocks: AtomicUsize::new(0),
+            reserved_mapping_bytes: AtomicUsize::new(0),
             self_ref: Mutex::new(None),
             meta_cache: Mutex::new(MetadataBlockCache::new()),
             meta_cache_enabled: AtomicBool::new(false),
@@ -5107,8 +5112,82 @@ const MAX_DIRTY_INODES_PER_FS: usize = 4096;
 /// Stack-allocated batch size per dirty-inode flush pass (keeps stack frames tiny).
 const DIRTY_INODE_FLUSH_BATCH: usize = 32;
 
+// #465 vfs-ext2-10: a dirty hole owns space for its data and every
+// missing indirect block. A weak reference avoids a cycle via dirty_inodes.
+struct BufferedBlockReservation {
+    owner: Weak<Ext2Fs>,
+    mapping_blocks: usize,
+    held: bool,
+}
+
+impl BufferedBlockReservation {
+    fn try_new(
+        fs: &Arc<Ext2Fs>,
+        raw: &Ext2InodeRaw,
+        logical: u32,
+        scratch: &mut Ext2MutationScratch,
+    ) -> Result<Self, FsError> {
+        let _meta = fs.meta_lock.lock();
+        fs.ensure_io_healthy()?;
+        if logical >= EXT2_NDIR_BLOCKS as u32 {
+            // A direct allocation fits even on the smallest supported journal.
+            // Attaching data to an indirect parent needs one more home block.
+            let guard = fs.journal.lock();
+            let journal = guard.as_ref().ok_or(FsError::ReadOnly)?;
+            if journal
+                .first
+                .checked_add(INDIRECT_DATA_METADATA_BLOCKS as u32 + 2)
+                .is_none_or(|end| end > journal.max_len)
+            {
+                return Err(FsError::NoSpace);
+            }
+        }
+        let mapping_blocks = fs.check_tree_allocation_budget(raw, logical, scratch)?;
+        let mut reservation = Self {
+            owner: Arc::downgrade(fs),
+            mapping_blocks,
+            held: false,
+        };
+        reservation.charge(fs);
+        Ok(reservation)
+    }
+
+    fn charge(&mut self, fs: &Ext2Fs) {
+        debug_assert!(!self.held);
+        fs.reserved_blocks
+            .fetch_add(self.mapping_blocks + 1, Ordering::AcqRel);
+        fs.reserved_mapping_bytes.fetch_add(
+            self.mapping_blocks * fs.block_size as usize,
+            Ordering::AcqRel,
+        );
+        self.held = true;
+    }
+
+    fn release(&mut self, fs: &Ext2Fs) {
+        debug_assert!(self.held);
+        fs.reserved_mapping_bytes.fetch_sub(
+            self.mapping_blocks * fs.block_size as usize,
+            Ordering::AcqRel,
+        );
+        fs.reserved_blocks
+            .fetch_sub(self.mapping_blocks + 1, Ordering::AcqRel);
+        self.held = false;
+    }
+}
+
+impl Drop for BufferedBlockReservation {
+    fn drop(&mut self) {
+        if self.held {
+            if let Some(fs) = self.owner.upgrade() {
+                self.release(&fs);
+            }
+        }
+    }
+}
+
 struct Ext2DirtyPage {
     block_index: u32,
+    reservation: Option<BufferedBlockReservation>,
     frame: Ext2PageFrame,
     /// `true` while this buffered page is accounted in `mm::page_cache`'s
     /// external dirty counter (because it is not currently marked dirty in
@@ -6603,6 +6682,9 @@ pub fn run_ext2_inode_cache_self_test() {
         orphan_retry_epoch: AtomicU64::new(0),
         orphan_scan_epoch: AtomicU64::new(0),
         orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
+        next_export_gen: AtomicU64::new(1),
+        has_exported_handles: AtomicBool::new(false),
+        exported_ino_gens: Mutex::new(mm::AdmittedMap::new(mm::HeapClass::Vfs)),
         meta_lock: Mutex::new(()),
         journal: Mutex::new(None),
         has_journal: AtomicBool::new(false),
@@ -6611,6 +6693,8 @@ pub fn run_ext2_inode_cache_self_test() {
         io_faulted: AtomicBool::new(false),
         namespace_links_verified: AtomicBool::new(false),
         mapping_bytes: AtomicUsize::new(0),
+        reserved_blocks: AtomicUsize::new(0),
+        reserved_mapping_bytes: AtomicUsize::new(0),
         self_ref: Mutex::new(None),
         meta_cache: Mutex::new(MetadataBlockCache::new()),
         meta_cache_enabled: AtomicBool::new(false),
@@ -8851,6 +8935,19 @@ pub struct Ext2Fs {
     /// Resumable scan cursor across `orphan_lock` links when searching for a
     /// closed orphan behind open chain heads.
     orphan_scan_cursor: core::sync::atomic::AtomicU32,
+    /// Monotonic 64-bit per-mount export generation counter paired with
+    /// `exported_ino_gens` so recycled inode numbers fail stale handles without
+    /// altering on-disk `Ext2InodeRaw.generation` journal-validation layouts.
+    next_export_gen: AtomicU64,
+    /// Lock-free fast-path indicator that at least one inode on this mount has
+    /// an active entry in `exported_ino_gens`.
+    has_exported_handles: AtomicBool,
+    /// Bounded `(ino -> Weak<AtomicU64>)` table tracking live exported Ext2 inodes.
+    /// Strong references live exclusively inside `EXPORTED_FILE_HANDLES` tokens,
+    /// so dead entries auto-reclaim without ever evicting a live retained handle.
+    /// Cleared (and the live atomic zeroed) on unlink-to-zero, rename-overwrite,
+    /// orphan reap, and new inode creation so recycled inodes fail decode.
+    exported_ino_gens: Mutex<mm::AdmittedMap<u32, alloc::sync::Weak<AtomicU64>>>,
     /// Serialize metadata updates requiring read-modify-write
     meta_lock: Mutex<()>,
     /// Validated internal JBD2 journal. `None` is rigorously read-only: no
@@ -8881,6 +8978,10 @@ pub struct Ext2Fs {
     /// meta_lock serializes checks and committed updates; replay initializes it
     /// from the proved post-image rather than applying a second delta.
     mapping_bytes: AtomicUsize,
+    /// Promised to buffered holes. Admission and conversion hold meta_lock.
+    /// An abandoned page can release its reservation without taking that lock.
+    reserved_blocks: AtomicUsize,
+    reserved_mapping_bytes: AtomicUsize,
     self_ref: Mutex<Option<Weak<Ext2Fs>>>,
     /// Post-mount write-through metadata block cache (4 KiB coalescing devices).
     meta_cache: Mutex<MetadataBlockCache>,
@@ -9066,6 +9167,9 @@ impl Ext2Fs {
             orphan_retry_epoch: AtomicU64::new(0),
             orphan_scan_epoch: AtomicU64::new(0),
             orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
+            next_export_gen: AtomicU64::new(1),
+            has_exported_handles: AtomicBool::new(false),
+            exported_ino_gens: Mutex::new(mm::AdmittedMap::new(mm::HeapClass::Vfs)),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
@@ -9074,6 +9178,8 @@ impl Ext2Fs {
             io_faulted: AtomicBool::new(false),
             namespace_links_verified: AtomicBool::new(false),
             mapping_bytes: AtomicUsize::new(0),
+            reserved_blocks: AtomicUsize::new(0),
+            reserved_mapping_bytes: AtomicUsize::new(0),
             self_ref: Mutex::new(None),
             meta_cache: Mutex::new(MetadataBlockCache::new()),
             meta_cache_enabled: AtomicBool::new(false),
@@ -19183,6 +19289,7 @@ impl Ext2Fs {
         let new_inode = fs.inode_cache.get_or_try_insert_with(new_ino, || {
             fs.new_inode_from_raw(new_ino, new_inode_raw_for_publish)
         })?;
+        fs.invalidate_exported_inode_handle(new_ino);
         if let Some(failure) = transaction_failure {
             if failure.poison {
                 fs.io_faulted.store(true, Ordering::Release);
@@ -19193,12 +19300,51 @@ impl Ext2Fs {
     }
 }
 
+/// Upper bound on tracked `(ino -> Weak<AtomicU64>)` entries per Ext2 mount.
+/// Strictly matches `2 * MAX_EXPORTED_FILE_HANDLES` (target + parent tokens) so
+/// pruning dead `Weak` entries guarantees live retained handles are never evicted.
+const MAX_EXT2_EXPORTED_INOS: usize = 16384;
+
+struct Ext2ExportHandle {
+    ino: u32,
+    on_disk_gen: u32,
+    mount_gen: u64,
+    live_gen: Arc<AtomicU64>,
+}
+
+impl Ext2Fs {
+    /// Invalidate any exported file handle tracking for `ino` on unlink-to-zero,
+    /// rename overwrite, orphan reap, or new inode creation so recycled inode
+    /// numbers never reopen under a stale handle.
+    #[inline]
+    pub(super) fn invalidate_exported_inode_handle(&self, ino: u32) {
+        if !self.has_exported_handles.load(Ordering::Acquire) {
+            return;
+        }
+        let removed = {
+            let mut map = self.exported_ino_gens.lock();
+            let entry = map.remove(&ino);
+            if map.is_empty() {
+                self.has_exported_handles.store(false, Ordering::Release);
+            }
+            entry
+        };
+        if let Some(weak) = removed {
+            if let Some(live) = weak.upgrade() {
+                live.store(0, Ordering::Release);
+            }
+        }
+    }
+}
+
 impl FileSystem for Ext2Fs {
     fn supports_idmap(&self) -> bool {
         true
     }
 
     fn statfs(&self) -> Result<crate::types::FsStat, FsError> {
+        // Read the superblock and reservations outside any writeback conversion.
+        let _meta = self.meta_lock.lock();
         self.ensure_io_healthy()?;
         let sb = self.superblock.read();
         let block_size = self.block_size as i64;
@@ -19212,7 +19358,8 @@ impl FileSystem for Ext2Fs {
         } else {
             u64::from(sb.free_blocks_count)
         }
-        .min(blocks);
+        .min(blocks)
+        .saturating_sub(self.reserved_blocks.load(Ordering::Acquire) as u64);
         let r_blocks = if sb.has_64bit() {
             (u64::from(sb.r_blocks_count_hi()) << 32) | u64::from(sb.r_blocks_count)
         } else {
@@ -19244,6 +19391,159 @@ impl FileSystem for Ext2Fs {
                     .dev
                     .parent_name()
                     .is_some_and(|p| p.starts_with("loop"))
+    }
+
+    fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
+        true
+    }
+
+    fn is_inode_unlinked(&self, inode: &Arc<dyn Inode>) -> bool {
+        inode
+            .as_any()
+            .downcast_ref::<Ext2Inode>()
+            .is_some_and(|e| e.unlinked.load(Ordering::Acquire))
+    }
+
+    fn encode_file_handle(
+        &self,
+        inode: &Arc<dyn Inode>,
+    ) -> Result<Option<crate::traits::ExportHandleToken>, FsError> {
+        if inode.fs_id() != self.fs_id {
+            return Ok(None);
+        }
+        let Some(ext2) = inode.as_any().downcast_ref::<Ext2Inode>() else {
+            return Ok(None);
+        };
+        // Pre-allocate the candidate `Arc<AtomicU64>` outside all locks so no
+        // heap allocation occurs under `ext2.raw` or `exported_ino_gens`.
+        // Monotonic 64-bit export generation (never wraps in practice).
+        // lint-fetch-add: allow
+        let candidate_gen = self.next_export_gen.fetch_add(1, Ordering::Relaxed);
+        let candidate_live =
+            Arc::try_new(AtomicU64::new(candidate_gen)).map_err(|_| FsError::NoMem)?;
+
+        // Follow the canonical `inode.raw -> exported_ino_gens` lock order
+        // (matching `unlink`, `rename`, and `reap`) without taking `meta_lock`.
+        let mut evicted_dead: Option<alloc::sync::Weak<AtomicU64>> = None;
+        let result = {
+            let raw = ext2.raw.read();
+            if ext2.unlinked.load(Ordering::Acquire) || raw.links_count == 0 {
+                None
+            } else {
+                let on_disk_gen = raw.generation;
+                let mut map = self.exported_ino_gens.lock();
+                let mut existing_live = None;
+                if let Some(weak) = map.get(&ext2.ino) {
+                    if let Some(live) = weak.upgrade() {
+                        let g = live.load(Ordering::Acquire);
+                        if g != 0 {
+                            existing_live = Some((g, live));
+                        }
+                    }
+                }
+                if let Some((mount_gen, live_gen)) = existing_live {
+                    Some(Ok((on_disk_gen, mount_gen, live_gen)))
+                } else {
+                    let insert_res = if map.contains_key(&ext2.ino) {
+                        evicted_dead = map.remove(&ext2.ino);
+                        map.try_insert(ext2.ino, Arc::downgrade(&candidate_live))
+                            .map_err(|_| FsError::NoMem)
+                    } else if map.len() >= MAX_EXT2_EXPORTED_INOS {
+                        let dead_key = map
+                            .iter()
+                            .find_map(|(&k, w)| (w.strong_count() == 0).then_some(k));
+                        if let Some(k) = dead_key {
+                            evicted_dead = map.remove(&k);
+                            map.try_insert(ext2.ino, Arc::downgrade(&candidate_live))
+                                .map_err(|_| FsError::NoMem)
+                        } else {
+                            // Strictly enforce the 16384 bound when every tracked
+                            // generation is still referenced by a live handle.
+                            Err(FsError::NoMem)
+                        }
+                    } else {
+                        // Reclaim a dead Weak entry before growing the admitted map so
+                        // repeated exports never fail with ENOMEM under tight VFS heap
+                        // budgets while reclaimable dead slots remain.
+                        if map.len() == map.capacity() && map.capacity() > 0 {
+                            let dead_key = map
+                                .iter()
+                                .find_map(|(&k, w)| (w.strong_count() == 0).then_some(k));
+                            if let Some(k) = dead_key {
+                                evicted_dead = map.remove(&k);
+                            }
+                        }
+                        map.try_insert(ext2.ino, Arc::downgrade(&candidate_live))
+                            .map_err(|_| FsError::NoMem)
+                    };
+                    match insert_res {
+                        Ok(_) => {
+                            self.has_exported_handles.store(true, Ordering::Release);
+                            Some(Ok((
+                                on_disk_gen,
+                                candidate_gen,
+                                Arc::clone(&candidate_live),
+                            )))
+                        }
+                        Err(err) => Some(Err(err)),
+                    }
+                }
+            }
+        };
+        drop(candidate_live);
+        drop(evicted_dead);
+
+        let Some(res) = result else {
+            return Ok(None);
+        };
+        let (on_disk_gen, mount_gen, live_gen) = res?;
+        let payload: Arc<dyn Any + Send + Sync> = Arc::try_new(Ext2ExportHandle {
+            ino: ext2.ino,
+            on_disk_gen,
+            mount_gen,
+            live_gen,
+        })
+        .map_err(|_| FsError::NoMem)?;
+        Ok(Some(crate::traits::ExportHandleToken {
+            inode_gen: mount_gen,
+            payload,
+        }))
+    }
+
+    fn decode_file_handle(
+        &self,
+        ino: u64,
+        token: &(dyn Any + Send + Sync),
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        let Some(tok) = token.downcast_ref::<Ext2ExportHandle>() else {
+            return Ok(None);
+        };
+        if u64::from(tok.ino) != ino || tok.ino == 0 {
+            return Ok(None);
+        }
+        if tok.live_gen.load(Ordering::Acquire) != tok.mount_gen {
+            return Ok(None);
+        }
+        let fs = {
+            let root = self.root.read();
+            root.as_ref().and_then(|r| r.fs.upgrade())
+        }
+        .ok_or(FsError::Invalid)?;
+        match fs.load_inode(tok.ino) {
+            Ok(loaded) => {
+                // Re-validate `live_gen` after `load_inode` so a concurrent
+                // unlink+recreate during disk reload cannot slip through.
+                if tok.live_gen.load(Ordering::Acquire) != tok.mount_gen
+                    || loaded.unlinked.load(Ordering::Acquire)
+                    || loaded.raw.read().generation != tok.on_disk_gen
+                {
+                    return Ok(None);
+                }
+                Ok(Some(loaded as Arc<dyn Inode>))
+            }
+            Err(FsError::NotFound) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// `Ok` means the mount is healthy, every buffered dirty write has
@@ -22072,13 +22372,14 @@ impl Ext2Inode {
         let block_size = u64::from(fs.block_size);
         let disk_size =
             ((raw_guard.size_high_or_dir_acl as u64) << 32) | u64::from(raw_guard.size_lo);
-        let punch_end = end.min(disk_size);
-        if offset >= punch_end {
-            return Ok(());
-        }
         let now = ext2_now_timestamp();
 
         if (raw_guard.flags & EXT4_EXTENTS_FL) != 0 {
+            let max_extent_end = (u64::from(u32::MAX) + 1).saturating_mul(block_size);
+            let punch_end = end.min(max_extent_end);
+            if offset >= punch_end {
+                return Ok(());
+            }
             let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
             return fs.extent_punch_hole_locked(
                 self,
@@ -22091,6 +22392,11 @@ impl Ext2Inode {
                 now,
                 slice,
             );
+        }
+
+        let punch_end = end.min(disk_size);
+        if offset >= punch_end {
+            return Ok(());
         }
 
         let stamped = |base: &Ext2InodeRaw| {
@@ -22439,6 +22745,11 @@ impl Ext2Inode {
         };
         let total_pages = pages.len();
         for p in &mut pages {
+            // Only this flush can allocate under meta_lock. Convert its own
+            // reservations through the normal single and batch allocators.
+            if let Some(reservation) = &mut p.reservation {
+                reservation.release(fs);
+            }
             p.flush_dirty_gen =
                 PAGE_CACHE.page_dirty_generation(self.cache_id, u64::from(p.block_index));
         }
@@ -22735,6 +23046,31 @@ impl Ext2Inode {
             }
         }
 
+        // A failed data attachment may have already committed some ancestors.
+        // Recount just the failed path. If it cannot be read, keep the safe
+        // upper bound until the next flush or discard.
+        if recoverable && page_idx == flushed_count && page_idx < pages.len() {
+            let page = &mut pages[page_idx];
+            if let Some(reservation) = &mut page.reservation {
+                if reservation.mapping_blocks != 0 {
+                    if let Ok((_, missing)) =
+                        fs.tree_allocation_need(&raw_guard, page.block_index, scratch)
+                    {
+                        reservation.mapping_blocks = missing;
+                    }
+                }
+            }
+        }
+        // Restore the unflushed tail before unlocking, including pages past
+        // a truncate boundary. A partially flushed boundary now has a block.
+        for page in &mut pages[flushed_count..] {
+            if let Some(reservation) = &mut page.reservation {
+                reservation.charge(fs);
+            }
+        }
+        if flushed_count > drain_count {
+            pages[drain_count].reservation = None;
+        }
         if completed_pages > 0 {
             mm::page_cache::record_pages_written(completed_pages as u64);
         }
@@ -22931,10 +23267,13 @@ impl Ext2Inode {
         fs: &Ext2Fs,
         start_offset: u64,
         written: usize,
-        cursor: u64,
         remaining: &[u8],
         preserve_mapped_cache: bool,
+        scratch: Option<Ext2MutationScratch>,
     ) -> Result<(usize, u64), FsError> {
+        let cursor = start_offset
+            .checked_add(written as u64)
+            .ok_or(FsError::Invalid)?;
         let finish_err = |error: FsError| -> Result<(usize, u64), FsError> {
             if written == 0 {
                 Err(error)
@@ -22942,9 +23281,16 @@ impl Ext2Inode {
                 Ok((written, cursor))
             }
         };
-        let mut scratch = match Ext2MutationScratch::try_new_admitted(fs.block_size) {
+        let mut scratch = match scratch
+            .map_or_else(|| Ext2MutationScratch::try_new_admitted(fs.block_size), Ok)
+        {
             Ok(scratch) => scratch,
-            Err(error) => return finish_err(error),
+            Err(error) => {
+                if self.dirty.read().is_empty() {
+                    fs.unregister_dirty_inode(self.cache_id);
+                }
+                return finish_err(error);
+            }
         };
         let mut committed_end = start_offset;
         if let Err(error) = self.flush_dirty_holding_write_lock_with_scratch(
@@ -23214,46 +23560,36 @@ impl Ext2Inode {
             };
 
             if !already_present {
-                if fs.inc_dirty_pages_total().is_err() {
-                    // Hit global dirty cap mid-write: flush and finish remaining
-                    // bytes synchronously while STILL holding `inode_guard`.
-                    drop(raw_guard);
+                // All spills must preserve the write lock and reuse an admitted
+                // scratch buffer. Only retire a mapped snapshot on full success.
+                let finish = |scratch| {
                     let result = self.finish_buffered_write_synchronously(
                         &fs,
                         offset,
                         written,
-                        cursor,
                         &data[written..],
                         preserve_mapped_cache,
+                        scratch,
                     );
-                    if result.is_ok() {
-                        if let (Some(src_page), Some(g)) = (mapped_source, snap_gen) {
+                    if let (Ok((count, _)), Some(src_page), Some(g)) =
+                        (&result, mapped_source, snap_gen)
+                    {
+                        if *count == data.len() {
                             let _ = PAGE_CACHE.clear_dirty_if_gen(src_page, g);
                         }
                     }
-                    drop(inode_guard);
-                    return result;
+                    result
+                };
+                if fs.inc_dirty_pages_total().is_err() {
+                    drop(raw_guard);
+                    return finish(scratch_opt);
                 }
                 let mut frame = match Ext2PageFrame::try_new() {
                     Ok(frame) => frame,
                     Err(_) => {
                         fs.dec_dirty_pages_total(1);
                         drop(raw_guard);
-                        let result = self.finish_buffered_write_synchronously(
-                            &fs,
-                            offset,
-                            written,
-                            cursor,
-                            &data[written..],
-                            preserve_mapped_cache,
-                        );
-                        if result.is_ok() {
-                            if let (Some(src_page), Some(g)) = (mapped_source, snap_gen) {
-                                let _ = PAGE_CACHE.clear_dirty_if_gen(src_page, g);
-                            }
-                        }
-                        drop(inode_guard);
-                        return result;
+                        return finish(scratch_opt);
                     }
                 };
                 let rollback_page = |error: FsError| -> Result<(usize, u64), FsError> {
@@ -23267,31 +23603,41 @@ impl Ext2Inode {
                         Ok((written, cursor))
                     }
                 };
-                if to_copy != PAGE_SIZE {
-                    let scratch = match scratch_opt.as_mut() {
-                        Some(s) => s,
-                        None => match Ext2MutationScratch::try_new_admitted(fs.block_size) {
-                            Ok(s) => {
-                                scratch_opt = Some(s);
-                                match scratch_opt.as_mut() {
-                                    Some(s) => s,
-                                    None => return rollback_page(FsError::NoMem),
+                // Full page writes need the same hole check as partial writes.
+                // A page already present in the dirty set owns its reservation.
+                let scratch = match scratch_opt.as_mut() {
+                    Some(scratch) => scratch,
+                    None => match Ext2MutationScratch::try_new_admitted(fs.block_size) {
+                        Ok(scratch) => scratch_opt.insert(scratch),
+                        Err(error) => return rollback_page(error),
+                    },
+                };
+                let reservation =
+                    match fs.map_file_block_with_scratch(&raw_guard, block_idx, scratch) {
+                        Ok(Some(phys)) => {
+                            if to_copy != PAGE_SIZE {
+                                if let Err(error) = fs.read_block(phys, frame.as_mut_slice()) {
+                                    return rollback_page(error);
                                 }
                             }
+                            None
+                        }
+                        Ok(None) if raw_guard.flags & EXT4_EXTENTS_FL != 0 => {
+                            // Extent splits and unwritten conversions depend on leaf
+                            // capacity. Commit them before acknowledging this write.
+                            fs.dec_dirty_pages_total(1);
+                            drop(frame);
+                            drop(raw_guard);
+                            return finish(scratch_opt);
+                        }
+                        Ok(None) => match BufferedBlockReservation::try_new(
+                            &fs, &raw_guard, block_idx, scratch,
+                        ) {
+                            Ok(reservation) => Some(reservation),
                             Err(error) => return rollback_page(error),
                         },
+                        Err(error) => return rollback_page(error),
                     };
-                    let phys_opt =
-                        match fs.map_file_block_with_scratch(&raw_guard, block_idx, scratch) {
-                            Ok(phys_opt) => phys_opt,
-                            Err(error) => return rollback_page(error),
-                        };
-                    if let Some(phys) = phys_opt {
-                        if let Err(error) = fs.read_block(phys, frame.as_mut_slice()) {
-                            return rollback_page(error);
-                        }
-                    }
-                }
                 frame.as_mut_slice()[off_in_page..off_in_page + to_copy]
                     .copy_from_slice(&data[written..written + to_copy]);
 
@@ -23315,6 +23661,7 @@ impl Ext2Inode {
                             pos,
                             Ext2DirtyPage {
                                 block_index: block_idx,
+                                reservation,
                                 frame,
                                 counted_external: false,
                                 flush_dirty_gen: None,
@@ -23535,7 +23882,18 @@ impl Ext2Inode {
                         .map_err(|_| FsError::Invalid)?,
                     &mut scratch,
                 )?;
-            } else {
+            } else if matches!(
+                fs.lookup_extent_virtual(
+                    &preflight_raw,
+                    u32::try_from(offset / u64::from(fs.block_size))
+                        .map_err(|_| FsError::Invalid)?,
+                    &[],
+                    &[],
+                    &mut scratch
+                )?,
+                extents::ExtentLookup::Hole
+            ) {
+                // A KEEP_SIZE extent beyond EOF already owns its data block.
                 fs.check_allocation_budget(1)?;
             }
         }
@@ -24528,20 +24886,22 @@ impl Ext2Inode {
                 let published_size = on_disk_size.max(chunk_end);
                 let ts = timestamp_override.unwrap_or_else(ext2_now_timestamp);
                 let journal = journal_guard.as_mut().ok_or(FsError::ReadOnly)?;
-                if let Err(error) = fs.extent_write_chunk_locked(
+                if let Err(error) = fs.extent_mutate_block_locked(
                     self,
                     raw_guard,
                     journal,
                     inode_target,
                     scratch,
-                    cursor,
                     file_block,
-                    offset_in_block,
-                    &data[written..written + to_copy],
-                    published_size,
                     ts,
-                    preserve_mapped_cache,
-                    expected_dirty_gen,
+                    Some(extents::ExtentWrite {
+                        cursor,
+                        offset_in_block,
+                        chunk: &data[written..written + to_copy],
+                        published_size,
+                        preserve_mapped_cache,
+                        expected_dirty_gen,
+                    }),
                 ) {
                     return fail(error, written);
                 }
@@ -25615,6 +25975,19 @@ impl Inode for Ext2Inode {
             fs.check_tree_size(&raw_guard, check_end)?;
         }
 
+        if !punch_hole && !zero_range {
+            // A sparse size change alone cannot promise future space.
+            if self.raw.read().flags & EXT4_EXTENTS_FL == 0 {
+                return Err(FsError::OpNotSupp);
+            }
+            return self
+                .preallocate_extents(&fs, offset, end, keep_size)
+                .map_err(|err| match err {
+                    FsError::NotSupported => FsError::OpNotSupp,
+                    other => other,
+                });
+        }
+
         // Grow-only extension serialized under `self.write_lock` (never truncates
         // downward and never overwrites concurrent writers' bytes).
         if !keep_size && end > 0 {
@@ -25925,6 +26298,9 @@ mod barrier_tests {
             orphan_retry_epoch: AtomicU64::new(0),
             orphan_scan_epoch: AtomicU64::new(0),
             orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
+            next_export_gen: AtomicU64::new(1),
+            has_exported_handles: AtomicBool::new(false),
+            exported_ino_gens: Mutex::new(mm::AdmittedMap::new(mm::HeapClass::Vfs)),
             meta_lock: Mutex::new(()),
             journal: Mutex::new(None),
             has_journal: AtomicBool::new(false),
@@ -25933,6 +26309,8 @@ mod barrier_tests {
             io_faulted: AtomicBool::new(false),
             namespace_links_verified: AtomicBool::new(false),
             mapping_bytes: AtomicUsize::new(0),
+            reserved_blocks: AtomicUsize::new(0),
+            reserved_mapping_bytes: AtomicUsize::new(0),
             self_ref: Mutex::new(None),
             meta_cache: Mutex::new(MetadataBlockCache::new()),
             meta_cache_enabled: AtomicBool::new(false),
@@ -26762,6 +27140,158 @@ mod ext2_fastpath_tests {
     }
 
     #[test]
+    fn buffered_writes_reserve_last_blocks_before_returning_success() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).unwrap();
+        let root = fs.root_inode();
+        let topo = crate::topology::write();
+        let creds = topo.setup(0, 0);
+        for (name, blocks) in [("a", 12), ("b", 12), ("c", 12), ("d", 6)] {
+            let f = fs
+                .create(&root, name, FileMode::regular(0o600), &creds)
+                .unwrap();
+            for b in 0..blocks {
+                assert_eq!(f.write_buffered_at((b * BLK) as u64, &[0x11; BLK]), Ok(BLK));
+            }
+            FileSystem::sync(&*fs).unwrap();
+        }
+        let other = fs
+            .create(&root, "other", FileMode::regular(0o600), &creds)
+            .unwrap();
+        let file = fs.load_inode(FILE_INO).unwrap();
+        assert_eq!(fs.superblock.read().free_blocks_count, 4);
+        for b in 0..4 {
+            assert_eq!(
+                file.write_buffered_at((b * BLK) as u64, &[0x41 + b as u8; BLK]),
+                Ok(BLK)
+            );
+        }
+        assert_eq!(
+            file.write_buffered_at((4 * BLK) as u64, b"x"),
+            Err(FsError::NoSpace)
+        );
+        assert_eq!(file.write_buffered_at((4 * BLK - 1) as u64, b"DE"), Ok(1));
+        assert_eq!(file.stat().unwrap().size, (4 * BLK) as u64);
+        assert_eq!(other.write_at(0, b"x"), Err(FsError::NoSpace));
+        assert_eq!(other.write_buffered_at(0, b"x"), Err(FsError::NoSpace));
+        assert_eq!(FileSystem::statfs(&*fs).unwrap().f_bfree, 0);
+        assert_eq!(file.write_buffered_at(0, b"A"), Ok(1));
+        FileSystem::sync(&*fs).unwrap();
+        assert_eq!(fs.superblock.read().free_blocks_count, 0);
+        let recovered = Ext2Fs::mount(
+            Arc::try_new(CoalescingCrashDevice::new(dev.durable_snapshot())).unwrap(),
+        )
+        .unwrap();
+        let reread = recovered.load_inode(FILE_INO).unwrap();
+        let mut buf = [0u8; BLK];
+        for b in 0..4 {
+            assert_eq!(reread.read_at((b * BLK) as u64, &mut buf), Ok(BLK));
+            assert_eq!(buf, [0x41 + b as u8; BLK]);
+        }
+    }
+
+    #[test]
+    fn buffered_indirect_admission_and_discard_balance_both_budgets() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev).unwrap();
+        let file = fs.load_inode(FILE_INO).unwrap();
+        let offset = (EXT2_NDIR_BLOCKS * BLK) as u64;
+        file.truncate(offset).unwrap();
+        let free = fs.statfs().unwrap().f_bfree;
+        fs.mapping_bytes
+            .store(MAX_OWNERSHIP_MAPPING_BYTES, Ordering::Release);
+        assert_eq!(file.write_buffered_at(offset, b"x"), Err(FsError::NoSpace));
+        assert_eq!(file.stat().unwrap().size, offset);
+        assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 0);
+        fs.mapping_bytes.store(0, Ordering::Release);
+        assert_eq!(file.write_buffered_at(offset, b"x"), Ok(1));
+        assert_eq!(file.write_buffered_at(offset, b"y"), Ok(1));
+        assert_eq!(fs.statfs().unwrap().f_bfree, free - 2);
+        assert_eq!(fs.reserved_mapping_bytes.load(Ordering::Acquire), BLK);
+        file.truncate(0).unwrap();
+        assert_eq!(fs.statfs().unwrap().f_bfree, free);
+        assert_eq!(fs.reserved_mapping_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(fs.reserved_blocks.load(Ordering::Acquire), 0);
+
+        file.truncate(offset).unwrap();
+        assert_eq!(file.write_buffered_at(offset, b"z"), Ok(1));
+        fs.sync().unwrap();
+        assert_eq!(fs.statfs().unwrap().f_bfree, free - 2);
+        assert_eq!(fs.mapping_bytes.load(Ordering::Acquire), BLK);
+        assert_eq!(fs.reserved_mapping_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(fs.reserved_blocks.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn buffered_indirect_checks_journal_before_accepting_data() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = Ext2Fs::mount(
+            Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap(),
+        )
+        .unwrap();
+        let file = fs.load_inode(FILE_INO).unwrap();
+        let offset = (EXT2_NDIR_BLOCKS * BLK) as u64;
+        file.truncate(offset).unwrap();
+        fs.journal.lock().as_mut().unwrap().max_len = 7;
+        assert_eq!(file.write_buffered_at(offset, b"x"), Err(FsError::NoSpace));
+        assert_eq!(file.stat().unwrap().size, offset);
+        assert_eq!(fs.reserved_blocks.load(Ordering::Acquire), 0);
+        assert_eq!(file.write_buffered_at(0, b"d"), Ok(1));
+        file.flush_buffered().unwrap();
+        assert_eq!(fs.reserved_blocks.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn buffered_indirect_retries_after_committing_only_the_root() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs = Ext2Fs::mount(
+            Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap(),
+        )
+        .unwrap();
+        let file = fs.load_inode(FILE_INO).unwrap();
+        let offset = (EXT2_NDIR_BLOCKS * BLK) as u64;
+        file.truncate(offset).unwrap();
+        let free = fs.statfs().unwrap().f_bfree;
+        assert_eq!(file.write_buffered_at(offset, b"x"), Ok(1));
+        let original = {
+            let mut guard = fs.journal.lock();
+            core::mem::replace(&mut guard.as_mut().unwrap().max_len, 7)
+        };
+        // Inject a failure after the root transaction, before data attachment.
+        assert_eq!(file.flush_buffered(), Err(FsError::NoSpace));
+        assert_eq!(fs.mapping_bytes.load(Ordering::Acquire), BLK);
+        assert_eq!(fs.reserved_mapping_bytes.load(Ordering::Acquire), 0);
+        assert_eq!(fs.reserved_blocks.load(Ordering::Acquire), 1);
+        assert_eq!(fs.statfs().unwrap().f_bfree, free - 2);
+        fs.journal.lock().as_mut().unwrap().max_len = original;
+        file.flush_buffered().unwrap();
+        assert_eq!(fs.statfs().unwrap().f_bfree, free - 2);
+        assert_eq!(fs.reserved_blocks.load(Ordering::Acquire), 0);
+        let mut b = [0u8];
+        assert_eq!(file.read_at(offset, &mut b), Ok(1));
+        assert_eq!(&b, b"x");
+    }
+
+    #[test]
+    fn indirect_fallocate_cannot_promise_unallocated_space() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev).unwrap();
+        let file = fs.load_inode(FILE_INO).unwrap();
+        for mode in [0, 1] {
+            assert_eq!(file.fallocate(mode, 0, BLK as u64), Err(FsError::OpNotSupp));
+            assert_eq!(file.stat().unwrap().size, 0);
+        }
+    }
+
+    #[test]
     fn buffered_flush_enospc_preserves_dirty_pages_and_mount_health() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
@@ -26794,12 +27324,18 @@ mod ext2_fastpath_tests {
         }
         assert_eq!(fs.superblock.read().free_blocks_count, 0);
 
-        // Buffer 2 pages into FILE_INO on a full filesystem.
         let file = fs.load_inode(FILE_INO).unwrap();
         let p0 = [0xA5u8; BLK];
         let p1 = [0x5Au8; BLK];
+        // Force the existing late-ENOSPC recovery path: simulate loss of
+        // two promised blocks after admission, before writeback. Ordinary
+        // full-disk writes are rejected at admission by the test above.
+        assert_eq!(fs.superblock.read().free_blocks_count, 0);
+        fs.superblock.write().free_blocks_count = 2;
         assert_eq!(file.write_buffered_at(0, &p0), Ok(BLK));
         assert_eq!(file.write_buffered_at(BLK as u64, &p1), Ok(BLK));
+        fs.superblock.write().free_blocks_count = 0;
+        assert_eq!(fs.reserved_blocks.load(Ordering::Acquire), 2);
         assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 2);
 
         // An overwrite of an already allocated block behind the failed inode
@@ -26823,6 +27359,7 @@ mod ext2_fastpath_tests {
         // Sync must return NoSpace WITHOUT poisoning the mount or discarding dirty pages.
         assert_eq!(FileSystem::sync(&*fs), Err(FsError::NoSpace));
         assert!(!fs.io_faulted.load(Ordering::Acquire));
+        assert_eq!(fs.reserved_blocks.load(Ordering::Acquire), 2);
         assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 2);
         let mut rbuf = [0u8; BLK];
         assert_eq!(file.read_at(0, &mut rbuf), Ok(BLK));
@@ -26834,6 +27371,7 @@ mod ext2_fastpath_tests {
         assert_eq!(last_filler.unwrap().truncate(0), Ok(()));
         assert_eq!(FileSystem::sync(&*fs), Ok(()));
         assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 0);
+        assert_eq!(fs.reserved_blocks.load(Ordering::Acquire), 0);
 
         let snap = dev.durable_snapshot();
         let rec_dev = Arc::try_new(CoalescingCrashDevice::new(snap)).unwrap();
@@ -26881,13 +27419,21 @@ mod ext2_fastpath_tests {
         let file = fs.load_inode(FILE_INO).unwrap();
         let p0 = [0xC1u8; BLK];
         let p1 = [0xD2u8; BLK];
+        // Force the existing late-ENOSPC recovery path: simulate loss of
+        // two promised blocks after admission, before writeback. Ordinary
+        // full-disk writes are rejected at admission by the test above.
+        assert_eq!(fs.superblock.read().free_blocks_count, 0);
+        fs.superblock.write().free_blocks_count = 2;
         assert_eq!(file.write_buffered_at(0, &p0), Ok(BLK));
         assert_eq!(file.write_buffered_at(BLK as u64, &p1), Ok(BLK));
+        fs.superblock.write().free_blocks_count = 0;
+        assert_eq!(fs.reserved_blocks.load(Ordering::Acquire), 2);
 
         // Partial truncate hits ENOSPC flushing block 0: must NOT drop block 1
         // or poison the mount, and must keep logical size at 8 KiB.
         assert_eq!(file.truncate(BLK as u64), Err(FsError::NoSpace));
         assert!(!fs.io_faulted.load(Ordering::Acquire));
+        assert_eq!(fs.reserved_blocks.load(Ordering::Acquire), 2);
         assert_eq!(file.stat().unwrap().size, (2 * BLK) as u64);
         assert_eq!(fs.dirty_pages_total.load(Ordering::Acquire), 2);
         let mut rbuf = [0u8; BLK];
@@ -29174,15 +29720,7 @@ mod ext2_fastpath_tests {
             fs.create(&root, name, FileMode::socket(0o700), &topology.setup(0, 0))
                 .unwrap()
         };
-        let task = |pid| lsm::ProcessCtx {
-            pid,
-            tgid: pid,
-            uid: 1000,
-            gid: 1000,
-            euid: 1000,
-            egid: 1000,
-            cap: None,
-        };
+        let task = |pid| lsm::ProcessCtx::new(pid, pid, 1000, 1000, 1000, 1000);
         let cred = |pid| UnixPeerCred {
             host_tgid: pid,
             host_uid: Some(1000),

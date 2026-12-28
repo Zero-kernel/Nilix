@@ -201,6 +201,10 @@ pub(crate) struct MountState {
     /// of active writable file descriptions and writable `MAP_SHARED` mappings
     /// pinned to this mount (gates `MS_REMOUNT | MS_BIND | MS_RDONLY` lock-free).
     pub writer_gate: AtomicU64,
+    /// Direct `MS_MOVE` relocation generation counter for this mount instance
+    /// (incremented when this mount is relocated via `MS_MOVE`, left unchanged
+    /// when an ancestor subtree is rebuilt by `move_mount`).
+    pub move_generation: AtomicU64,
     /// Superblock-wide read-only and writer gate shared across bind aliases.
     pub fs_state: Arc<FsWriteState>,
     /// Optional mount source name supplied to `mount(2)` (`None` falls back to `fs_type`).
@@ -259,6 +263,7 @@ impl MountState {
             owner_ns_id: AtomicU64::new(0),
             owner_table: spin::Once::new(),
             writer_gate: AtomicU64::new(initial_gate),
+            move_generation: AtomicU64::new(0),
             fs_state,
             source,
             idmap,
@@ -279,6 +284,64 @@ impl MountState {
     }
 }
 
+/// Weak identity handle to a namespace mount that remains valid across
+/// ancestor `move_mount` / `pivot_root` subtree rebuilds (which replace
+/// `Arc<Mount>` while sharing `Arc<MountState>` and `id`), while still
+/// detecting detachment (`detached`) and direct `MS_MOVE` relocations
+/// (`move_generation`).
+#[derive(Clone)]
+pub(crate) struct MountIdentityRef {
+    pub(crate) id: u64,
+    pub(crate) state: Weak<MountState>,
+    pub(crate) move_generation: u64,
+}
+
+impl MountIdentityRef {
+    #[inline]
+    pub(crate) fn from_mount(mount: &Mount) -> Self {
+        Self {
+            id: mount.id,
+            state: Arc::downgrade(&mount.state),
+            move_generation: mount.move_generation,
+        }
+    }
+
+    /// Upgrade the owning `MountState` and namespace mount table, failing closed
+    /// if the mount was unmounted or detached.
+    #[inline]
+    pub(crate) fn upgrade_table(&self) -> Option<(Arc<MountState>, Arc<NamespaceMountTable>)> {
+        let state = self.state.upgrade()?;
+        if state.detached.load(Ordering::Acquire) {
+            return None;
+        }
+        let table = state.owner_table()?;
+        Some((state, table))
+    }
+
+    /// Resolve the live `Arc<Mount>` in `view`, requiring exact `MountState`
+    /// identity, non-detached state, and (when `check_move_gen` is true)
+    /// unchanged `move_generation`.
+    #[inline]
+    pub(crate) fn resolve_live(
+        &self,
+        view: &MountView,
+        check_move_gen: bool,
+    ) -> Option<Arc<Mount>> {
+        let state = self.state.upgrade()?;
+        if state.detached.load(Ordering::Acquire) {
+            return None;
+        }
+        view.mounts
+            .get(&self.id)
+            .filter(|m| {
+                Arc::ptr_eq(&m.state, &state)
+                    && !m.is_detached()
+                    && (!check_move_gen || m.move_generation == self.move_generation)
+            })
+            .cloned()
+    }
+}
+
 pub(crate) struct Mount {
     pub id: u64,
     pub fs: Arc<dyn FileSystem>,
@@ -292,6 +355,12 @@ pub(crate) struct Mount {
     pub parent_id: u64,
     pub covered_fs_id: u64,
     pub covered_ino: u64,
+    /// Snapshot of `state.move_generation` when this `Mount` placement was
+    /// created, distinguishing direct `MS_MOVE` from ancestor subtree rebuilds.
+    pub move_generation: u64,
+    /// Live leaf tracker for `covered` inside its parent directory on
+    /// single-file bind mounts (`None` for directory mounts).
+    covered_leaf_track: spin::Once<crate::devpts::ExternalPtmxLeafTrack>,
     /// Live per-namespace mount policy and writer/busy refcount state.
     pub state: Arc<MountState>,
     _charge: HeapCharge,
@@ -512,6 +581,27 @@ impl Mount {
         state: Arc<MountState>,
         retirement: &Arc<Retirement<Mount>>,
     ) -> Result<Arc<Self>, FsError> {
+        let move_generation = state.move_generation.load(Ordering::Acquire);
+        Self::try_represent_with_root_state_and_move_gen(
+            id,
+            fs,
+            root,
+            covered,
+            state,
+            move_generation,
+            retirement,
+        )
+    }
+
+    pub(crate) fn try_represent_with_root_state_and_move_gen(
+        id: u64,
+        fs: Arc<dyn FileSystem>,
+        root: Arc<dyn Inode>,
+        covered: Option<&ResolvedPath>,
+        state: Arc<MountState>,
+        move_generation: u64,
+        retirement: &Arc<Retirement<Mount>>,
+    ) -> Result<Arc<Self>, FsError> {
         let (parent_id, covered_fs_id, covered_ino) = match covered {
             Some(path) => (path.mount.id, path.inode.fs_id(), path.inode.ino()),
             None => (0, 0, 0),
@@ -529,10 +619,22 @@ impl Mount {
             parent_id,
             covered_fs_id,
             covered_ino,
+            move_generation,
+            covered_leaf_track: spin::Once::new(),
             state,
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)
+    }
+
+    #[inline]
+    pub(crate) fn set_covered_leaf_track(&self, track: crate::devpts::ExternalPtmxLeafTrack) {
+        self.covered_leaf_track.call_once(|| track);
+    }
+
+    #[inline]
+    pub(crate) fn covered_leaf_track(&self) -> Option<crate::devpts::ExternalPtmxLeafTrack> {
+        self.covered_leaf_track.get().cloned()
     }
 
     #[inline]
@@ -1187,6 +1289,11 @@ impl MountView {
                     Arc::clone(&source.state),
                     retirement,
                 )?;
+                if child_id != old_root.mount.id {
+                    if let Some(track) = source.covered_leaf_track() {
+                        replacement.set_covered_leaf_track(track);
+                    }
+                }
                 next.mounts
                     .try_insert(child_id, replacement)
                     .map_err(|_| FsError::NoMem)?;
@@ -1335,6 +1442,9 @@ impl NamespaceMountTable {
                 }
                 if lock_inherited || src_mount.is_locked() {
                     cloned.mark_locked();
+                }
+                if let Some(track) = src_mount.covered_leaf_track() {
+                    cloned.set_covered_leaf_track(track);
                 }
                 view.mounts
                     .try_insert(cur_id, cloned)
@@ -3025,6 +3135,56 @@ pub(crate) fn parent(
     )))
 }
 
+/// Walk up through stacked non-directory (single-file) bind mounts starting at
+/// `mount`, returning the bottom-most single-file bind mount whose parent in
+/// `view.mounts` is a directory mount (or `None` if detached, missing, or cyclic).
+pub(crate) fn base_single_file_bind_mount(
+    view: &MountView,
+    mount: &Arc<Mount>,
+) -> Option<Arc<Mount>> {
+    if mount.root_inode().is_dir() || mount.is_detached() {
+        return None;
+    }
+    let mut cur = view
+        .mounts
+        .get(&mount.id)
+        .filter(|m| Arc::ptr_eq(&m.state, &mount.state))
+        .cloned()?;
+    for _ in 0..crate::mount_namespace::MAX_MOUNTS_PER_NS {
+        let parent = view.mounts.get(&cur.parent_id)?;
+        if parent.is_detached() {
+            return None;
+        }
+        if parent.root_inode().is_dir() {
+            return Some(cur);
+        }
+        cur = parent.clone();
+    }
+    None
+}
+
+/// Like [`base_single_file_bind_mount`], falling back to `mount.owner_table()`
+/// when `mount` belongs to a different mount namespace than `view` (e.g. a
+/// retained `O_PATH` descriptor reopened across mount namespaces).
+pub(crate) fn base_single_file_bind_mount_with_parent(
+    view: &MountView,
+    mount: &Arc<Mount>,
+) -> Option<(Arc<Mount>, Arc<Mount>)> {
+    if let Some(base_bm) = base_single_file_bind_mount(view, mount) {
+        let parent_mount = view.mounts.get(&base_bm.parent_id)?.clone();
+        return Some((base_bm, parent_mount));
+    }
+    if mount.owner_ns_id() != view.ns_id && !mount.is_detached() {
+        if let Some(owner_table) = mount.owner_table() {
+            let owner_view = owner_table.view.read();
+            let base_bm = base_single_file_bind_mount(&owner_view, mount)?;
+            let parent_mount = owner_view.mounts.get(&base_bm.parent_id)?.clone();
+            return Some((base_bm, parent_mount));
+        }
+    }
+    None
+}
+
 /// Revalidate under the held VFS topology lock that `parent_dir` still contains a
 /// directory entry resolving to `child` (preventing stale pre-rename parent grants
 /// in Landlock when reopening a regular file through an existing fd).
@@ -3044,11 +3204,18 @@ pub(crate) fn parent_still_contains_child(
     if parent_dir.fs_id() != child_fs_id {
         return false;
     }
+    if let Some(found) = parent_dir.contains_child_ino(child_ino) {
+        return found;
+    }
+    let Ok(scan_dir) = parent_dir.open_dir_scan(parent_dir) else {
+        return false;
+    };
     let mut offset = 0usize;
+    let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
     loop {
-        match parent_dir.readdir(offset) {
+        match scan_dir.readdir(offset) {
             Ok(Some((next_off, entry))) => {
-                if next_off <= offset {
+                if !cycle.step(offset, next_off) {
                     break;
                 }
                 offset = next_off;
@@ -3069,11 +3236,95 @@ pub(crate) fn parent_still_contains_child(
     false
 }
 
+/// Find a verified directory entry name (excluding `.` and `..`) in `parent_dir`
+/// that resolves to `child`. Propagates operational errors (`NoMem`, `Io`,
+/// `PermDenied`) and returns `Ok(None)` for blocking filesystems, cycles, or
+/// when no matching entry exists.
+pub(crate) fn find_child_leaf_in_parent(
+    mount: &Arc<Mount>,
+    parent_dir: &Arc<dyn Inode>,
+    child: &Arc<dyn Inode>,
+) -> Result<Option<crate::traits::PinnedLeafName>, FsError> {
+    if mount.fs.is_userspace_blocking() {
+        return Ok(None);
+    }
+    find_child_leaf_in_parent_unlocked(mount, parent_dir, child)
+}
+
+/// Find a verified directory entry name (excluding `.` and `..`) in `parent_dir`
+/// that resolves to `child`, permitting blocking filesystems when the caller has
+/// already released all VFS topology/mount locks.
+pub(crate) fn find_child_leaf_in_parent_unlocked(
+    mount: &Arc<Mount>,
+    parent_dir: &Arc<dyn Inode>,
+    child: &Arc<dyn Inode>,
+) -> Result<Option<crate::traits::PinnedLeafName>, FsError> {
+    if !parent_dir.is_dir() {
+        return Ok(None);
+    }
+    let child_fs_id = child.fs_id();
+    let child_ino = child.ino();
+    if parent_dir.fs_id() != child_fs_id {
+        return Ok(None);
+    }
+    let blocking = mount.fs.is_userspace_blocking();
+    let scan_dir = match parent_dir.open_dir_scan(parent_dir) {
+        Ok(dir) => dir,
+        Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => return Err(err),
+        Err(_) => return Ok(None),
+    };
+    let mut offset = 0usize;
+    let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
+    loop {
+        match scan_dir.readdir(offset) {
+            Ok(Some((next_off, entry))) => {
+                if !cycle.step(offset, next_off) {
+                    return Ok(None);
+                }
+                offset = next_off;
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                if blocking || entry.ino == child_ino || entry.ino == 0 || entry.ino == u64::MAX {
+                    match mount.fs.lookup(parent_dir, &entry.name) {
+                        Ok(resolved) => {
+                            if resolved.fs_id() == child_fs_id && resolved.ino() == child_ino {
+                                return Ok(crate::traits::PinnedLeafName::from_path(&entry.name));
+                            }
+                        }
+                        Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => {
+                            return Err(err);
+                        }
+                        Err(FsError::NotFound) => continue,
+                        Err(_) => return Ok(None),
+                    }
+                }
+            }
+            Ok(None) => return Ok(None),
+            Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => return Err(err),
+            Err(_) => return Ok(None),
+        }
+    }
+}
+
 pub(crate) fn walk_landlock_ancestors(
     target: &ResolvedPath,
     target_parent: Option<&ResolvedPath>,
     view: &MountView,
     eval: &mut kernel_core::syscall::LandlockFsEvaluator<'_>,
+) {
+    walk_landlock_ancestors_until(target, target_parent, view, eval, 0);
+}
+
+/// Walk the Landlock ancestor chain from `target` up through mounts and parent
+/// directories, stopping early as soon as `stop_when_access != 0` is granted in
+/// every active layer.
+pub(crate) fn walk_landlock_ancestors_until(
+    target: &ResolvedPath,
+    target_parent: Option<&ResolvedPath>,
+    view: &MountView,
+    eval: &mut kernel_core::syscall::LandlockFsEvaluator<'_>,
+    stop_when_access: u64,
 ) {
     let mut last_seen = (
         target.inode.fs_id(),
@@ -3082,6 +3333,9 @@ pub(crate) fn walk_landlock_ancestors(
     );
     if let Some(gen) = last_seen.2 {
         eval.visit_ancestor(last_seen.0, last_seen.1, gen);
+        if stop_when_access != 0 && eval.permits(stop_when_access) {
+            return;
+        }
     }
 
     let mut cur = if target.inode.is_dir() {
@@ -3102,6 +3356,9 @@ pub(crate) fn walk_landlock_ancestors(
         if key != last_seen {
             if let Some(gen) = key.2 {
                 eval.visit_ancestor(key.0, key.1, gen);
+                if stop_when_access != 0 && eval.permits(stop_when_access) {
+                    return;
+                }
             }
             last_seen = key;
         }
@@ -3145,6 +3402,9 @@ pub(crate) fn walk_landlock_ancestors(
             if key != last_seen {
                 if let Some(gen) = key.2 {
                     eval.visit_ancestor(key.0, key.1, gen);
+                    if stop_when_access != 0 && eval.permits(stop_when_access) {
+                        return;
+                    }
                 }
                 last_seen = key;
             }
@@ -3174,6 +3434,9 @@ pub(crate) fn walk_landlock_ancestors(
         if key != last_seen {
             if let Some(gen) = key.2 {
                 eval.visit_ancestor(key.0, key.1, gen);
+                if stop_when_access != 0 && eval.permits(stop_when_access) {
+                    return;
+                }
             }
             last_seen = key;
         }
@@ -4096,7 +4359,7 @@ pub(crate) fn resolve_with_expire_policy_locks(
         clear_expire,
         false,
     )
-    .map(|(res, _, _, _, _)| res)
+    .map(|(res, _, _, _, _, _)| res)
 }
 
 /// N4: How a resolved executable maps to an [`ExecFileHandle`].
@@ -4123,7 +4386,7 @@ pub(crate) fn resolve_with_canonical_path(
     final_link: FinalLink,
 ) -> Result<(ResolvedPath, Option<String>, ExecBinding), FsError> {
     let mut locks = ViewLock::Borrowed(view);
-    let (res, canonical, binding, _, _) = resolve_at_inner(
+    let (res, canonical, binding, _, _, _) = resolve_at_inner(
         context, &mut locks, None, input, flags, final_link, false, true, true, false,
     )?;
     Ok((res.found()?, canonical, binding))
@@ -4140,7 +4403,7 @@ pub(crate) fn resolve_at_with_canonical_path(
     final_link: FinalLink,
 ) -> Result<(ResolvedPath, Option<String>, ExecBinding), FsError> {
     let mut locks = ViewLock::Borrowed(view);
-    let (res, canonical, binding, _, _) = resolve_at_inner(
+    let (res, canonical, binding, _, _, _) = resolve_at_inner(
         context, &mut locks, base, input, flags, final_link, false, true, true, false,
     )?;
     Ok((res.found()?, canonical, binding))
@@ -4186,7 +4449,7 @@ pub(crate) fn resolve_at_with_canonical_path_and_parent_locks(
     ),
     FsError,
 > {
-    let (res, canonical, binding, _, parent_dir) = resolve_at_inner(
+    let (res, canonical, binding, _, parent_dir, _) = resolve_at_inner(
         context, locks, base, input, flags, final_link, false, true, true, false,
     )?;
     Ok((res.found()?, canonical, binding, parent_dir))
@@ -4243,7 +4506,7 @@ pub(crate) fn resolve_at_locks(
         true,
         false,
     )
-    .map(|(res, _, _, _, _)| res)
+    .map(|(res, _, _, _, _, _)| res)
 }
 
 /// Like [`resolve_at`], additionally returning the final parent directory stepped
@@ -4290,7 +4553,7 @@ pub(crate) fn resolve_at_with_parent_locks(
         true,
         false,
     )
-    .map(|(res, _, _, _, parent_dir)| (res, parent_dir))
+    .map(|(res, _, _, _, parent_dir, _)| (res, parent_dir))
 }
 
 /// Like [`resolve_at_with_parent`], allowing callers (such as `O_PATH` opens)
@@ -4342,7 +4605,42 @@ pub(crate) fn resolve_at_with_parent_opt_locks(
         true,
         force_parent,
     )
-    .map(|(res, _, _, _, parent_dir)| (res, parent_dir))
+    .map(|(res, _, _, _, parent_dir, _)| (res, parent_dir))
+}
+
+/// Like [`resolve_at_with_parent_opt_locks`], also returning the final resolved
+/// component name stepped from `parent_dir` (even after symlink expansion).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_at_with_parent_and_leaf_locks(
+    context: &OperationContext,
+    locks: &mut ViewLock<'_>,
+    base: Option<&ResolvedPath>,
+    input: &str,
+    flags: ResolveFlags,
+    final_link: FinalLink,
+    allow_missing: bool,
+    force_parent: bool,
+) -> Result<
+    (
+        Resolution,
+        Option<ResolvedPath>,
+        Option<crate::traits::PinnedLeafName>,
+    ),
+    FsError,
+> {
+    resolve_at_inner(
+        context,
+        locks,
+        base,
+        input,
+        flags,
+        final_link,
+        allow_missing,
+        false,
+        true,
+        force_parent,
+    )
+    .map(|(res, _, _, _, parent_dir, leaf)| (res, parent_dir, leaf))
 }
 
 /// Like [`resolve_at`], additionally returning `true` iff zero symlinks were
@@ -4391,7 +4689,7 @@ pub(crate) fn resolve_at_tracked_locks(
         true,
         false,
     )
-    .map(|(res, _, _, stable, _)| (res, stable))
+    .map(|(res, _, _, stable, _, _)| (res, stable))
 }
 
 /// Like [`resolve_at_tracked`], also returning the final parent directory stepped
@@ -4418,6 +4716,7 @@ pub(crate) fn resolve_at_tracked_with_parent(
         allow_missing,
         force_parent,
     )
+    .map(|(res, stable, parent_dir, _)| (res, stable, parent_dir))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4430,7 +4729,15 @@ pub(crate) fn resolve_at_tracked_with_parent_locks(
     final_link: FinalLink,
     allow_missing: bool,
     force_parent: bool,
-) -> Result<(Resolution, bool, Option<ResolvedPath>), FsError> {
+) -> Result<
+    (
+        Resolution,
+        bool,
+        Option<ResolvedPath>,
+        Option<crate::traits::PinnedLeafName>,
+    ),
+    FsError,
+> {
     resolve_at_inner(
         context,
         locks,
@@ -4443,7 +4750,7 @@ pub(crate) fn resolve_at_tracked_with_parent_locks(
         true,
         force_parent,
     )
-    .map(|(res, _, _, stable, parent_dir)| (res, stable, parent_dir))
+    .map(|(res, _, _, stable, parent_dir, leaf)| (res, stable, parent_dir, leaf))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4465,6 +4772,7 @@ fn resolve_at_inner(
         ExecBinding,
         bool,
         Option<ResolvedPath>,
+        Option<crate::traits::PinnedLeafName>,
     ),
     FsError,
 > {
@@ -4537,6 +4845,7 @@ fn resolve_at_inner(
             .as_deref()
             .is_some_and(|d| d.has_fs_restrictions());
     let mut last_parent_dir: Option<ResolvedPath> = None;
+    let mut last_leaf: Option<crate::traits::PinnedLeafName> = None;
     let mut last_step: Option<(ResolvedPath, ExecEntryName)> = None;
     let mut carried_exec: Option<(Arc<ExecFileHandle>, String)> = None;
     loop {
@@ -4575,6 +4884,7 @@ fn resolve_at_inner(
                         ExecBinding::ReusedHandle(orig_handle),
                         false,
                         last_parent_dir,
+                        last_leaf,
                     ));
                 }
             }
@@ -4608,6 +4918,7 @@ fn resolve_at_inner(
                 binding,
                 all_static_fs && symlinks == 0,
                 last_parent_dir,
+                last_leaf,
             ));
         }
         let end = pending[cursor..]
@@ -4634,6 +4945,7 @@ fn resolve_at_inner(
         if component == "." {
             last_step = None;
             last_parent_dir = None;
+            last_leaf = None;
             carried_exec = None;
             cursor = end;
             continue;
@@ -4641,6 +4953,7 @@ fn resolve_at_inner(
         if component == ".." {
             last_step = None;
             last_parent_dir = None;
+            last_leaf = None;
             carried_exec = None;
             if current.same(&boundary) {
                 if flags.beneath() {
@@ -4708,6 +5021,7 @@ fn resolve_at_inner(
                     ExecBinding::NewLocation(None),
                     false,
                     None,
+                    None,
                 ));
             }
             Err(error) => return Err(error),
@@ -4765,12 +5079,18 @@ fn resolve_at_inner(
                             ExecBinding::NewLocation(None)
                         };
                         let parent_out = if track_parent { Some(current) } else { None };
+                        let leaf_out = if track_parent {
+                            crate::traits::PinnedLeafName::from_path(component)
+                        } else {
+                            None
+                        };
                         return Ok((
                             Resolution::Found(next),
                             canonical,
                             binding,
                             false,
                             parent_out,
+                            leaf_out,
                         ));
                     }
                     FinalLink::Reject => return Err(FsError::SymlinkLoop),
@@ -4837,6 +5157,7 @@ fn resolve_at_inner(
                 } else {
                     None
                 };
+                last_leaf = None;
                 carried_exec = if want_canonical {
                     Some((magic_handle, magic_fallback))
                 } else {
@@ -4858,6 +5179,7 @@ fn resolve_at_inner(
                 let target_inode = proc_ns.resolve_target_inode()?;
                 if track_parent {
                     last_parent_dir = Some(current);
+                    last_leaf = None;
                 }
                 current = ResolvedPath {
                     mount: Arc::clone(&next.mount),
@@ -4895,6 +5217,7 @@ fn resolve_at_inner(
                 all_static_fs = false;
                 last_step = None;
                 last_parent_dir = None;
+                last_leaf = None;
                 carried_exec = None;
                 cursor = end;
                 continue;
@@ -4904,6 +5227,32 @@ fn resolve_at_inner(
             // directory traversal, releasable target `stat`, and reopening regular/
             // FIFO/device targets) or a non-symlink special/anonymous inode (e.g.
             // `memfd_create` for `runc` `execve("/proc/self/fd/N")`, pipes, PTYs).
+            // Unwrap any per-open directory wrapper (e.g. FUSE/VirtIO-FS)
+            // strictly INSIDE the lock-free `with_released_if` closure so
+            // dropping the last strong reference to the wrapper can never
+            // issue a blocking `FUSE_RELEASEDIR` while topology or mount-view
+            // locks are held.
+            let unwrap_magic_target = |target: crate::devfs::DevFdMagicTarget| match target {
+                crate::devfs::DevFdMagicTarget::VfsPath {
+                    mount,
+                    inode,
+                    parent_dir,
+                    parent_leaf,
+                } => {
+                    let inode = inode.persistent_inode().unwrap_or(inode);
+                    let parent_dir = parent_dir.map(|p| p.persistent_inode().unwrap_or(p));
+                    crate::devfs::DevFdMagicTarget::VfsPath {
+                        mount,
+                        inode,
+                        parent_dir,
+                        parent_leaf,
+                    }
+                }
+                crate::devfs::DevFdMagicTarget::Special(special) => {
+                    let special = special.persistent_inode().unwrap_or(special);
+                    crate::devfs::DevFdMagicTarget::Special(special)
+                }
+            };
             let magic_fd_target = if let Some(dev_fd) =
                 next.inode
                     .as_any()
@@ -4912,7 +5261,9 @@ fn resolve_at_inner(
                 if flags.beneath() || flags.in_root() {
                     return Err(FsError::CrossDev);
                 }
-                Some(locks.with_released_if(true, || dev_fd.resolve_magic_target())?)
+                Some(locks.with_released_if(true, || {
+                    dev_fd.resolve_magic_target().map(unwrap_magic_target)
+                })?)
             } else if let Some(proc_fd) = next
                 .inode
                 .as_any()
@@ -4921,7 +5272,9 @@ fn resolve_at_inner(
                 if flags.beneath() || flags.in_root() {
                     return Err(FsError::CrossDev);
                 }
-                Some(locks.with_released_if(true, || proc_fd.resolve_magic_target())?)
+                Some(locks.with_released_if(true, || {
+                    proc_fd.resolve_magic_target().map(unwrap_magic_target)
+                })?)
             } else {
                 None
             };
@@ -4931,6 +5284,7 @@ fn resolve_at_inner(
                         mount,
                         inode: target_inode,
                         parent_dir,
+                        parent_leaf,
                     } => {
                         if flags.no_xdev() && mount.id != next.mount.id {
                             return Err(FsError::CrossDev);
@@ -4946,21 +5300,87 @@ fn resolve_at_inner(
                         }
                         all_static_fs = false;
                         last_step = None;
-                        last_parent_dir = if track_parent {
-                            parent_dir.and_then(|p| {
-                                if parent_still_contains_child(&current.mount, &p, &current.inode) {
-                                    Some(ResolvedPath {
-                                        mount: current.mount.clone(),
-                                        inode: p,
-                                        epoch: current.epoch,
-                                    })
+                        let (resolved_parent, resolved_leaf) = if track_parent {
+                            if let Some(p) = parent_dir {
+                                if !current.mount.root_inode().is_dir() {
+                                    let resolved_bind = base_single_file_bind_mount_with_parent(
+                                        locks.view(),
+                                        &current.mount,
+                                    )
+                                    .and_then(|(base_bm, parent_mount)| {
+                                        let cov = base_bm.covered.as_ref()?;
+                                        let valid = if parent_mount.fs.is_userspace_blocking() {
+                                            p.is_dir() && p.fs_id() == cov.fs_id()
+                                        } else {
+                                            parent_still_contains_child(&parent_mount, &p, cov)
+                                        };
+                                        valid.then_some(ResolvedPath {
+                                            mount: parent_mount,
+                                            inode: p,
+                                            epoch: current.epoch,
+                                        })
+                                    });
+                                    (resolved_bind, None)
                                 } else {
-                                    None
+                                    let blocking = current.mount.fs.is_userspace_blocking();
+                                    let matched_leaf = parent_leaf
+                                        .as_ref()
+                                        .and_then(|l| l.as_str())
+                                        .is_some_and(|leaf_str| {
+                                            locks
+                                                .with_released_if(blocking, || {
+                                                    current.mount.fs.lookup(&p, leaf_str)
+                                                })
+                                                .is_ok_and(|cur| {
+                                                    cur.ino() == current.inode.ino()
+                                                        && cur.fs_id() == current.inode.fs_id()
+                                                })
+                                        });
+                                    if matched_leaf {
+                                        (
+                                            Some(ResolvedPath {
+                                                mount: current.mount.clone(),
+                                                inode: p,
+                                                epoch: current.epoch,
+                                            }),
+                                            parent_leaf,
+                                        )
+                                    } else {
+                                        // If a pinned leaf name no longer resolves to `current.inode`,
+                                        // only retain `p` when `nlink == 1` (same-directory rename);
+                                        // a surviving hard link (`nlink > 1`) must never pin a stale parent.
+                                        let allow_inode_fallback = parent_leaf.is_none()
+                                            || locks
+                                                .with_released_if(blocking, || current.inode.stat())
+                                                .is_ok_and(|st| st.nlink == 1);
+                                        if allow_inode_fallback
+                                            && parent_still_contains_child(
+                                                &current.mount,
+                                                &p,
+                                                &current.inode,
+                                            )
+                                        {
+                                            (
+                                                Some(ResolvedPath {
+                                                    mount: current.mount.clone(),
+                                                    inode: p,
+                                                    epoch: current.epoch,
+                                                }),
+                                                None,
+                                            )
+                                        } else {
+                                            (None, None)
+                                        }
+                                    }
                                 }
-                            })
+                            } else {
+                                (None, None)
+                            }
                         } else {
-                            None
+                            (None, None)
                         };
+                        last_parent_dir = resolved_parent;
+                        last_leaf = resolved_leaf;
                         carried_exec = None;
                         cursor = end;
                         continue;
@@ -5033,6 +5453,7 @@ fn resolve_at_inner(
             }
             last_step = None;
             last_parent_dir = None;
+            last_leaf = None;
             carried_exec = None;
             pending_owned = Some(expanded);
             cursor = 0;
@@ -5042,6 +5463,7 @@ fn resolve_at_inner(
             }
             if track_parent {
                 last_parent_dir = Some(current);
+                last_leaf = crate::traits::PinnedLeafName::from_path(component);
             }
             carried_exec = None;
             current = next;
