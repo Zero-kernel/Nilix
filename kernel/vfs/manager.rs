@@ -49,33 +49,44 @@ pub(crate) fn is_userspace_backed_inode(inode: &dyn Inode) -> bool {
 
 /// Validate that an already-opened [`crate::traits::FileHandle`] is a writable
 /// regular file on a kernel-backed (non-userspace-blocking) storage filesystem
-/// suitable for BSD process accounting (`acct(2)`), aligned to 64-byte
-/// `struct acct_v3` record boundaries.
-pub(crate) fn validate_acct_file_handle(
+/// suitable for BSD process accounting (`acct(2)`), appendable, and aligned to
+/// 64-byte `struct acct_v3` record boundaries.
+pub(crate) fn validate_acct_file_handle_fs_err(
     handle: &crate::traits::FileHandle,
-) -> Result<(), SyscallError> {
+) -> Result<(), FsError> {
     if !handle.filesystem().supports_acct_target()
         || handle.filesystem().is_userspace_blocking()
         || is_userspace_backed_inode(handle.inode().as_ref())
     {
-        return Err(SyscallError::EACCES);
+        return Err(FsError::PermDenied);
     }
-    let st = handle.inode().stat().map_err(fs_error_to_syscall)?;
+    let st = handle.inode().stat()?;
     if st.mode.is_dir() {
-        return Err(SyscallError::EISDIR);
+        return Err(FsError::IsDir);
     }
     if !st.mode.is_file() {
-        return Err(SyscallError::EACCES);
+        return Err(FsError::PermDenied);
     }
+    if crate::traits::inode_is_write_blocked(handle.inode().as_ref()) {
+        return Err(FsError::Busy);
+    }
+    handle.inode().check_acct_appendable()?;
     if !st.size.is_multiple_of(64) {
-        return Err(SyscallError::EIO);
+        return Err(FsError::Io);
     }
     Ok(())
 }
 
-/// Append one 64-byte `acct_v3` record to `handle`, refusing to extend a file
-/// whose current length is not aligned to `buf.len()` (e.g. after a prior
-/// partial write on the same inode from an earlier session).
+/// Syscall-error wrapper around [`validate_acct_file_handle_fs_err`].
+pub(crate) fn validate_acct_file_handle(
+    handle: &crate::traits::FileHandle,
+) -> Result<(), SyscallError> {
+    validate_acct_file_handle_fs_err(handle).map_err(fs_error_to_syscall)
+}
+
+/// Atomically append one 64-byte `acct_v3` record to `handle`, verifying EOF
+/// alignment under the inode's append serialization lock (zero TOCTOU with
+/// concurrent writers or truncations).
 pub(crate) fn append_acct_record_to_handle(
     handle: &crate::traits::FileHandle,
     buf: &[u8],
@@ -83,11 +94,9 @@ pub(crate) fn append_acct_record_to_handle(
     if buf.is_empty() {
         return Ok(0);
     }
-    let st = handle.inode().stat().map_err(fs_error_to_syscall)?;
-    if !st.size.is_multiple_of(buf.len() as u64) {
-        return Err(SyscallError::EIO);
-    }
-    handle.write(buf).map_err(fs_error_to_syscall)
+    handle
+        .append_aligned(buf, buf.len() as u64)
+        .map_err(fs_error_to_syscall)
 }
 
 /// Cryptographic path identifier for LSM contexts.  Policy decisions must not
@@ -1401,19 +1410,7 @@ pub fn register_syscall_callbacks() {
         cgroup_id_from_fd: |fd| VFS.cgroup_id_from_fd(fd).map_err(fs_error_to_syscall),
     });
     kernel_core::acct::register_vfs_acct_callbacks(kernel_core::acct::VfsAcctCallbacks {
-        open_existing_regular: |path| {
-            // Include `O_NONBLOCK` matching Linux `acct_on()` so opening a
-            // readerless FIFO fails immediately instead of hanging `sys_acct`.
-            let flags =
-                OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_APPEND | OpenFlags::O_NONBLOCK);
-            let fd = VFS.open(path, flags, 0).map_err(fs_error_to_syscall)?;
-            let handle = fd
-                .as_any()
-                .downcast_ref::<crate::traits::FileHandle>()
-                .ok_or(SyscallError::EACCES)?;
-            validate_acct_file_handle(handle)?;
-            Ok(fd)
-        },
+        open_existing_regular: |path| VFS.open_acct_target(path).map_err(fs_error_to_syscall),
         append: |fd, buf| {
             let handle = fd
                 .as_any()

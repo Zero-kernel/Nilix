@@ -28,7 +28,11 @@ fn current_has_root_cap(cap_bit: u32) -> Result<bool, SyscallError> {
         let proc = process.lock();
         let creds_arc = proc.shared_credentials();
         let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-        Ok(proc.user_ns.is_root() && creds.has_cap(cap_bit))
+        let ok = proc.user_ns.is_root() && creds.has_cap(cap_bit);
+        if ok {
+            proc.thread_group.mark_acct_su();
+        }
+        Ok(ok)
     })
     .ok_or(SyscallError::ESRCH)?
 }
@@ -360,8 +364,28 @@ pub(super) fn sys_clock_adjtime(clk_id: i32, txc_ptr: *mut u8) -> SyscallResult 
 }
 
 /// acct(163) - enable or disable BSD process accounting.
+///
+/// Scoped to the initial user and PID namespaces (per-child-PID-namespace
+/// accounting sessions are not yet implemented; callers inside a non-initial
+/// PID namespace receive `EPERM` so they cannot perturb host accounting).
+/// Pathnames follow the kernel-wide UTF-8 `with_user_path_str` contract
+/// (`EINVAL` on non-UTF-8 byte sequences).
 pub(super) fn sys_acct(filename: *const u8) -> SyscallResult {
-    if !current_has_root_cap(CAP_SYS_PACCT)? {
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let allowed = crate::process::with_process_ref(pid, |process| -> Result<bool, SyscallError> {
+        let proc = process.lock();
+        let in_root_pid_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
+            .is_none_or(|ns| ns.is_root());
+        let creds_arc = proc.shared_credentials();
+        let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
+        let ok = proc.user_ns.is_root() && in_root_pid_ns && creds.has_cap(CAP_SYS_PACCT);
+        if ok {
+            proc.thread_group.mark_acct_su();
+        }
+        Ok(ok)
+    })
+    .ok_or(SyscallError::ESRCH)??;
+    if !allowed {
         return Err(SyscallError::EPERM);
     }
     if filename.is_null() {

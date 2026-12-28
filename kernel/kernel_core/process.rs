@@ -8345,6 +8345,17 @@ pub struct ThreadGroup {
     children_maxrss_kb: core::sync::atomic::AtomicU32,
     /// Peak resident memory (KiB) captured for this thread group before teardown.
     exit_maxrss_kb: core::sync::atomic::AtomicU32,
+    /// BSD process accounting (`acct(2)`) thread-group accumulators synchronized
+    /// via `leave_live()` (`AcqRel`) so the last live member observes complete
+    /// group CPU time, leader birth time, flags, and exit status.
+    acct_start_time_ms: AtomicU64,
+    acct_utime_ticks: AtomicU64,
+    acct_stime_ticks: AtomicU64,
+    acct_leader_ppid: core::sync::atomic::AtomicU32,
+    /// Bit 31 marks valid leader wait status; low 16 bits store wait status.
+    acct_leader_wait_status: core::sync::atomic::AtomicU32,
+    acct_flags: core::sync::atomic::AtomicU8,
+    acct_forked: AtomicBool,
     /// Owner-bound deferred CPU-itimer tick debt (milliseconds) accumulated when
     /// an IRQ tick contended on `CPU_ITIMER_SLOTS[slot].state`:
     /// low 16 bits = `ITIMER_VIRTUAL` ms, high 16 bits = `ITIMER_PROF` ms.
@@ -8416,6 +8427,13 @@ impl ThreadGroup {
             children_stime_ticks: core::sync::atomic::AtomicU32::new(0),
             children_maxrss_kb: core::sync::atomic::AtomicU32::new(0),
             exit_maxrss_kb: core::sync::atomic::AtomicU32::new(0),
+            acct_start_time_ms: AtomicU64::new(time::current_timestamp_ms()),
+            acct_utime_ticks: AtomicU64::new(0),
+            acct_stime_ticks: AtomicU64::new(0),
+            acct_leader_ppid: core::sync::atomic::AtomicU32::new(0),
+            acct_leader_wait_status: core::sync::atomic::AtomicU32::new(0),
+            acct_flags: core::sync::atomic::AtomicU8::new(0),
+            acct_forked: AtomicBool::new(false),
             itimer_debt_ms: core::sync::atomic::AtomicU32::new(0),
             cpu_itimer_slot: core::sync::atomic::AtomicU8::new(CPU_ITIMER_SLOT_NONE),
             itimer_pending_sigs: core::sync::atomic::AtomicU8::new(0),
@@ -8458,6 +8476,14 @@ impl ThreadGroup {
         self.children_stime_ticks.store(0, Ordering::Release);
         self.children_maxrss_kb.store(0, Ordering::Release);
         self.exit_maxrss_kb.store(0, Ordering::Release);
+        self.acct_start_time_ms
+            .store(time::current_timestamp_ms(), Ordering::Release);
+        self.acct_utime_ticks.store(0, Ordering::Release);
+        self.acct_stime_ticks.store(0, Ordering::Release);
+        self.acct_leader_ppid.store(0, Ordering::Release);
+        self.acct_leader_wait_status.store(0, Ordering::Release);
+        self.acct_flags.store(0, Ordering::Release);
+        self.acct_forked.store(false, Ordering::Release);
         self.disarm_cpu_itimers();
     }
 
@@ -8916,7 +8942,11 @@ impl ThreadGroup {
         let inherited = parent.job();
         self.job.with_job(|job| *job = inherited);
         self.ctty.store(parent.ctty_raw(), Ordering::Release);
-        self.has_execed.store(false, Ordering::Release);
+        if !core::ptr::eq(self, parent) {
+            self.has_execed.store(false, Ordering::Release);
+            self.acct_forked.store(true, Ordering::Release);
+            self.acct_flags.store(0, Ordering::Release);
+        }
         self.job_wait_state.store(0, Ordering::Release);
     }
 
@@ -8958,6 +8988,87 @@ impl ThreadGroup {
     #[inline]
     pub fn mark_execed(&self) {
         self.has_execed.store(true, Ordering::Release);
+        self.acct_forked.store(false, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn set_acct_start_time_ms(&self, created_ms: u64) {
+        self.acct_start_time_ms.store(created_ms, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn acct_start_time_ms(&self) -> u64 {
+        self.acct_start_time_ms.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn mark_acct_su(&self) {
+        self.acct_flags.fetch_or(crate::acct::ASU, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub fn record_acct_flags(&self, bits: u8) {
+        self.acct_flags.fetch_or(bits, Ordering::AcqRel);
+    }
+
+    #[inline]
+    pub fn acct_flags(&self) -> u8 {
+        self.acct_flags.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn is_acct_forked(&self) -> bool {
+        self.acct_forked.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn record_acct_member_ticks(&self, user_ticks: u64, sys_ticks: u64) {
+        if user_ticks != 0 {
+            let _ = self
+                .acct_utime_ticks
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_add(user_ticks))
+                });
+        }
+        if sys_ticks != 0 {
+            let _ = self
+                .acct_stime_ticks
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_add(sys_ticks))
+                });
+        }
+    }
+
+    #[inline]
+    pub fn acct_ticks(&self) -> (u64, u64) {
+        (
+            self.acct_utime_ticks.load(Ordering::Acquire),
+            self.acct_stime_ticks.load(Ordering::Acquire),
+        )
+    }
+
+    #[inline]
+    pub fn record_acct_leader_exit(&self, ppid: ProcessId, wait_status: i32) {
+        self.acct_leader_ppid
+            .store(ppid.min(u32::MAX as usize) as u32, Ordering::Release);
+        let encoded = (1u32 << 31) | ((wait_status as u32) & 0xffff);
+        self.acct_leader_wait_status
+            .store(encoded, Ordering::Release);
+    }
+
+    #[inline]
+    pub fn acct_leader_ppid(&self) -> ProcessId {
+        self.acct_leader_ppid.load(Ordering::Acquire) as ProcessId
+    }
+
+    #[inline]
+    pub fn acct_leader_wait_status(&self) -> Option<i32> {
+        let raw = self.acct_leader_wait_status.load(Ordering::Acquire);
+        if (raw & (1u32 << 31)) != 0 {
+            Some((raw & 0xffff) as i32)
+        } else {
+            None
+        }
     }
 
     /// Controlling terminal binding token (`0` = none, `1` = console, `>= 2` = PTY generation).
@@ -11688,7 +11799,9 @@ impl Process {
         addr_of_mut!((*dst).wait_age_tick).write(crate::get_ticks());
         addr_of_mut!((*dst).allowed_cpus).write(0xFFFFFFFFFFFFFFFF); // SMP: Allow on all CPUs
         addr_of_mut!((*dst).cpuset_id).write(0); // Root cpuset (all CPUs)
-        addr_of_mut!((*dst).created_at).write(time::current_timestamp_ms());
+        let created_ms = time::current_timestamp_ms();
+        addr_of_mut!((*dst).created_at).write(created_ms);
+        (*dst).thread_group.set_acct_start_time_ms(created_ms);
         // Default to unprivileged nobody (uid=65534) credentials.
         addr_of_mut!((*dst).credentials).write(credentials);
         addr_of_mut!((*dst).fs).write(fs);
@@ -15516,7 +15629,9 @@ fn try_pop_recycled_pcb_for_fork(
         proc.wait_age_tick = crate::get_ticks();
         proc.allowed_cpus = 0xFFFFFFFFFFFFFFFF;
         proc.cpuset_id = 0;
-        proc.created_at = time::current_timestamp_ms();
+        let created_ms = time::current_timestamp_ms();
+        proc.created_at = created_ms;
+        proc.thread_group.set_acct_start_time_ms(created_ms);
         proc.nice = 0;
         proc.sched_policy = 0;
         proc.sched_rt_priority = 0;
@@ -28577,7 +28692,17 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let exit_rt_sigqueue: crate::signal::RtSigQueue;
         let mut exit_shared_rt_sigqueue: Option<crate::signal::RtSigQueue> = None;
         let vfork_parent: Option<ProcessId>;
-        let acct_exit_info: Option<crate::acct::AcctExitInfo>;
+        let acct_snapshot: Option<(
+            Option<(u32, u32)>,
+            Option<(
+                Arc<SharedCredentials>,
+                Arc<crate::user_namespace::UserNamespace>,
+            )>,
+            bool,
+            i32,
+            ProcessId,
+            [u8; 16],
+        )>;
         let detached_tracer: Option<(
             ProcessId,
             u64,
@@ -28655,6 +28780,47 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let returned = proc.return_claimed_signals(u64::MAX);
             let chosen = core::mem::take(&mut proc.shared_chosen);
             let released = returned | chosen;
+            // Fold per-thread CPU ticks, signal/core flags, and leader exit
+            // metadata into `ThreadGroup` strictly BEFORE `leave_live()`
+            // (`AcqRel`) so whichever sibling observes `last_live == true`
+            // sees complete group-level accounting data.
+            {
+                let self_s = proc.sys_ticks as u64;
+                let self_u = proc.cpu_time.saturating_sub(self_s);
+                proc.thread_group.record_acct_member_ticks(self_u, self_s);
+                let mut acct_bits = 0u8;
+                if proc.core_dumped {
+                    acct_bits |= crate::acct::ACORE;
+                }
+                if proc.term_sig != 0 {
+                    acct_bits |= crate::acct::AXSIG;
+                }
+                if proc.tgid == pid {
+                    let (grp_sig, grp_dumped) = proc.thread_group.coredump_outcome();
+                    let eff_sig = if proc.term_sig != 0 {
+                        proc.term_sig as i32
+                    } else {
+                        grp_sig as i32
+                    };
+                    let eff_dumped = proc.core_dumped || (proc.term_sig == 0 && grp_dumped);
+                    if eff_dumped {
+                        acct_bits |= crate::acct::ACORE;
+                    }
+                    if eff_sig != 0 {
+                        acct_bits |= crate::acct::AXSIG;
+                    }
+                    let leader_wait_status = if eff_sig != 0 {
+                        eff_sig | if eff_dumped { 0x80 } else { 0 }
+                    } else {
+                        (exit_code & 0xff) << 8
+                    };
+                    proc.thread_group
+                        .record_acct_leader_exit(proc.ppid, leader_wait_status);
+                }
+                if acct_bits != 0 {
+                    proc.thread_group.record_acct_flags(acct_bits);
+                }
+            }
             // G8: leave the live set exactly once. A leader that exits
             // before its last thread keeps its PID-namespace identity (its tgid
             // stays resolvable for kill(2), a namespace init stays the init);
@@ -28754,6 +28920,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 proc.clear_child_tid = 0;
             }
             // Capture credentials from shared structure
+            let mut acct_host_ids: Option<(u32, u32)> = None;
             {
                 if let Some(creds) = proc.credentials.try_read() {
                     lsm_uid = creds.uid;
@@ -28761,6 +28928,10 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     lsm_euid = creds.euid;
                     lsm_egid = creds.egid;
                     captured_exit_uid = Some(creds.uid);
+                    if crate::acct::is_active() {
+                        let (h_uid, h_gid) = creds.host_real_ids(&proc.user_ns);
+                        acct_host_ids = Some((h_uid.unwrap_or(65534), h_gid.unwrap_or(65534)));
+                    }
                 } else {
                     // Teardown cannot wait while holding the PCB. An in-flight
                     // credential writer makes the subject unavailable, so use
@@ -28796,41 +28967,29 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // for wait4/waitid rusage and RUSAGE_CHILDREN.
             let maxrss_kb = proc.mm.lock().sample_hiwater_rss();
             proc.thread_group.record_exit_maxrss_kb(maxrss_kb);
-            acct_exit_info = if crate::acct::is_active() {
+            acct_snapshot = if last_live && crate::acct::is_active() {
                 let mut comm = [0u8; 16];
                 let name_bytes = proc.name.as_bytes();
                 let copy_len = name_bytes.len().min(15);
                 comm[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
-                let mut ac_flag = 0u8;
-                if lsm_euid == 0 {
-                    ac_flag |= crate::acct::ASU;
-                }
-                if proc.core_dumped {
-                    ac_flag |= crate::acct::ACORE;
-                }
-                if proc.term_sig != 0 {
-                    ac_flag |= crate::acct::AXSIG;
-                }
-                let wait_status = if proc.term_sig != 0 {
+                let fallback_wait_status = if proc.term_sig != 0 {
                     (proc.term_sig as i32) | if proc.core_dumped { 0x80 } else { 0 }
                 } else {
                     (exit_code & 0xff) << 8
                 };
-                Some(crate::acct::AcctExitInfo {
-                    pid: proc.tgid,
-                    ppid: proc.ppid,
-                    uid: lsm_uid,
-                    gid: lsm_gid,
-                    exit_code: wait_status,
-                    flags: ac_flag,
-                    start_time_ns: proc.created_at.saturating_mul(1_000_000),
-                    user_time_ns: proc
-                        .cpu_time
-                        .saturating_sub(proc.sys_ticks as u64)
-                        .saturating_mul(1_000_000),
-                    sys_time_ns: (proc.sys_ticks as u64).saturating_mul(1_000_000),
+                let creds_ns_for_acct = if acct_host_ids.is_none() {
+                    Some((Arc::clone(&proc.credentials), Arc::clone(&proc.user_ns)))
+                } else {
+                    None
+                };
+                Some((
+                    acct_host_ids,
+                    creds_ns_for_acct,
+                    lsm_euid == 0,
+                    fallback_wait_status,
+                    proc.ppid,
                     comm,
-                })
+                ))
             } else {
                 None
             };
@@ -29056,6 +29215,101 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             own_group.disarm_cpu_itimers();
             crate::time::cleanup_all_timers_for_process(tgid);
             crate::ipc_sysv::cleanup_mq_notify_for_process(tgid, own_group.id());
+            // Capture controlling terminal BEFORE session hangup detaches it,
+            // then emit the single thread-group accounting record using
+            // group-accumulated CPU time, leader birth/parent/status metadata,
+            // and stable host real UID/GID resolved outside the PCB lock.
+            if let Some((
+                host_ids_opt,
+                creds_ns_opt,
+                euid_zero,
+                fallback_wait_status,
+                fallback_ppid,
+                fallback_comm,
+            )) = acct_snapshot
+            {
+                let ctty_raw = own_group.ctty_raw();
+                let ac_tty = if ctty_raw == ThreadGroup::CTTY_NONE {
+                    0u16
+                } else if ctty_raw == ThreadGroup::CTTY_CONSOLE {
+                    (5u16 << 8) | 1u16
+                } else {
+                    crate::pty::get_pty_by_generation(ctty_raw)
+                        .map_or(0u16, |pair| (136u16 << 8) | ((pair.index() as u16) & 0xff))
+                };
+                let (acct_uid, acct_gid, acct_euid_zero) = if let Some(ids) = host_ids_opt {
+                    (ids.0, ids.1, euid_zero)
+                } else if let Some((creds_arc, user_ns)) = creds_ns_opt.as_ref() {
+                    let creds = creds_arc.credentials.read();
+                    let (h_uid, h_gid) = creds.host_real_ids(user_ns);
+                    (
+                        h_uid.unwrap_or(65534),
+                        h_gid.unwrap_or(65534),
+                        euid_zero || creds.euid == 0,
+                    )
+                } else {
+                    (lsm_uid, lsm_gid, euid_zero)
+                };
+                let (acct_ppid, acct_comm) = if pid != tgid {
+                    if let Some(leader_arc) = get_process(tgid) {
+                        let leader = leader_arc.lock();
+                        let mut comm = [0u8; 16];
+                        let name_bytes = leader.name.as_bytes();
+                        let copy_len = name_bytes.len().min(15);
+                        comm[..copy_len].copy_from_slice(&name_bytes[..copy_len]);
+                        (leader.ppid, comm)
+                    } else {
+                        let stored_ppid = own_group.acct_leader_ppid();
+                        (
+                            if stored_ppid != 0 {
+                                stored_ppid
+                            } else {
+                                fallback_ppid
+                            },
+                            fallback_comm,
+                        )
+                    }
+                } else {
+                    (fallback_ppid, fallback_comm)
+                };
+                let (grp_sig, grp_dumped) = own_group.coredump_outcome();
+                let acct_exit_code = own_group.acct_leader_wait_status().unwrap_or_else(|| {
+                    if grp_sig != 0 {
+                        (grp_sig as i32) | if grp_dumped { 0x80 } else { 0 }
+                    } else {
+                        fallback_wait_status
+                    }
+                });
+                let mut ac_flag = own_group.acct_flags();
+                if own_group.is_acct_forked() && !own_group.has_execed() {
+                    ac_flag |= crate::acct::AFORK;
+                }
+                if acct_euid_zero {
+                    ac_flag |= crate::acct::ASU;
+                }
+                if grp_sig != 0 {
+                    ac_flag |= crate::acct::AXSIG;
+                }
+                if grp_dumped {
+                    ac_flag |= crate::acct::ACORE;
+                }
+                let (grp_u_ticks, grp_s_ticks) = own_group.acct_ticks();
+                let info = crate::acct::AcctExitInfo {
+                    pid: tgid,
+                    ppid: acct_ppid,
+                    uid: acct_uid,
+                    gid: acct_gid,
+                    exit_code: acct_exit_code,
+                    flags: ac_flag,
+                    tty: ac_tty,
+                    mem_kb: own_group.exit_maxrss_kb().max(0) as u64,
+                    start_time_ns: own_group.acct_start_time_ms().saturating_mul(1_000_000),
+                    user_time_ns: grp_u_ticks.saturating_mul(1_000_000),
+                    sys_time_ns: grp_s_ticks.saturating_mul(1_000_000),
+                    comm: acct_comm,
+                };
+                crate::acct::record_process_exit(&info);
+            }
             // Clear unreported stop/continue events and release console ctty
             // if the exiting process was the controlling session leader.
             own_group.clear_job_wait_events();
@@ -29074,9 +29328,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     crate::tty::deliver_latched_signals_after_hangup(old_fg, drained_bits);
                 }
                 crate::pty::release_session_ctty(own_group.job());
-            }
-            if let Some(info) = acct_exit_info.as_ref() {
-                crate::acct::record_process_exit(info);
             }
             if tgid == pid {
                 handle_namespace_init_death(pid, &pid_ns_chain);
@@ -29527,16 +29778,22 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
     // local guard/Arc drops. This is not a scheduler-retirement or global
     // quiescence claim; the host retains a tail window and final diagnostics.
     if pid == 1 {
-        // Flush any buffered filesystem writes (e.g. ext2 writeback cache)
-        // before emitting CI-EXIT so clean guest shutdown persists all writes
-        // to durable media before the host terminates QEMU or inspects disk.
-        crate::syscall::invoke_vfs_shutdown_sync();
-        if teardown_completed {
-            klog_always!("CI-EXIT pid=1 code={} stage=teardown-complete", exit_code);
+        // When `kacctd` is active, hand off final accounting drain, VFS
+        // shutdown sync, `CI-EXIT`, and serial flush to the live sleepable
+        // worker so PID 1's own exit record reaches the filesystem before
+        // shutdown sync and without blocking in Zombie context.
+        if !crate::acct::request_pid1_shutdown_handoff(exit_code, teardown_completed) {
+            // Flush any buffered filesystem writes (e.g. ext2 writeback cache)
+            // before emitting CI-EXIT so clean guest shutdown persists all writes
+            // to durable media before the host terminates QEMU or inspects disk.
+            crate::syscall::invoke_vfs_shutdown_sync();
+            if teardown_completed {
+                klog_always!("CI-EXIT pid=1 code={} stage=teardown-complete", exit_code);
+            }
+            // Drain any IRQ-buffered serial output synchronously before PID 1
+            // retires so exit markers and TD-SERIAL-1 diagnostics are never lost.
+            drivers::vga_buffer::flush_serial_sync();
         }
-        // Drain any IRQ-buffered serial output synchronously before PID 1
-        // retires so exit markers and TD-SERIAL-1 diagnostics are never lost.
-        drivers::vga_buffer::flush_serial_sync();
     }
 }
 

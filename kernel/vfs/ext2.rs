@@ -524,6 +524,7 @@ impl Ext2MutationScratch {
 enum Ext2WriteMode {
     Positioned(u64),
     Append,
+    AppendAligned(u64),
 }
 
 #[derive(Clone, Copy)]
@@ -23417,7 +23418,9 @@ impl Ext2Inode {
         if mapped_source.is_none() && data.is_empty() {
             let offset = match mode {
                 Ext2WriteMode::Positioned(offset) => offset,
-                Ext2WriteMode::Append => self.size.load(Ordering::Acquire),
+                Ext2WriteMode::Append | Ext2WriteMode::AppendAligned(_) => {
+                    self.size.load(Ordering::Acquire)
+                }
             };
             return Ok((0, offset));
         }
@@ -23453,6 +23456,15 @@ impl Ext2Inode {
             let offset = match mode {
                 Ext2WriteMode::Positioned(offset) => offset,
                 Ext2WriteMode::Append => current_size,
+                Ext2WriteMode::AppendAligned(align) => {
+                    if align == 0 {
+                        return Err(FsError::Invalid);
+                    }
+                    if !data.is_empty() && !current_size.is_multiple_of(align) {
+                        return Err(FsError::Io);
+                    }
+                    current_size
+                }
             };
             if (raw_guard.flags & EXT2_IMMUTABLE_FL) != 0 {
                 return Err(FsError::PermDenied);
@@ -23772,7 +23784,9 @@ impl Ext2Inode {
         if mapped_source.is_none() && data.is_empty() {
             let offset = match mode {
                 Ext2WriteMode::Positioned(offset) => offset,
-                Ext2WriteMode::Append => self.size.load(Ordering::Acquire),
+                Ext2WriteMode::Append | Ext2WriteMode::AppendAligned(_) => {
+                    self.size.load(Ordering::Acquire)
+                }
             };
             return Ok((0, offset));
         }
@@ -23802,6 +23816,15 @@ impl Ext2Inode {
         let offset = match mode {
             Ext2WriteMode::Positioned(offset) => offset,
             Ext2WriteMode::Append => current_size,
+            Ext2WriteMode::AppendAligned(align) => {
+                if align == 0 {
+                    return Err(FsError::Invalid);
+                }
+                if !data.is_empty() && !current_size.is_multiple_of(align) {
+                    return Err(FsError::Io);
+                }
+                current_size
+            }
         };
         let mut snap_buf = [0u8; PAGE_SIZE];
         let (data, snap_gen) = if let Some(src_page) = mapped_source {
@@ -25509,6 +25532,34 @@ impl Inode for Ext2Inode {
 
     fn append_write_buffered(&self, data: &[u8]) -> Result<(usize, u64), FsError> {
         self.write_buffered_mutation(Ext2WriteMode::Append, data)
+    }
+
+    fn append_write_aligned(&self, data: &[u8], align: u64) -> Result<(usize, u64), FsError> {
+        self.write_mutation(Ext2WriteMode::AppendAligned(align), data)
+    }
+
+    fn append_write_buffered_aligned(
+        &self,
+        data: &[u8],
+        align: u64,
+    ) -> Result<(usize, u64), FsError> {
+        self.write_buffered_mutation(Ext2WriteMode::AppendAligned(align), data)
+    }
+
+    fn check_acct_appendable(&self) -> Result<(), FsError> {
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        fs.ensure_io_healthy()?;
+        if fs.dev.is_read_only() {
+            return Err(FsError::ReadOnly);
+        }
+        let flags = self.raw.read().flags;
+        if (flags & EXT2_IMMUTABLE_FL) != 0 {
+            return Err(FsError::PermDenied);
+        }
+        if (flags & EXT2_UNSUPPORTED_WRITE_LAYOUT_FL) != 0 {
+            return Err(FsError::NotSupported);
+        }
+        Ok(())
     }
 
     fn direct_io_align(&self) -> Option<usize> {

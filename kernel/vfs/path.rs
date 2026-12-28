@@ -2666,6 +2666,10 @@ fn cross_down_in_view(
 /// any userspace-blocking filesystem RPC (FUSE) to prevent deadlocks.
 pub(crate) enum ViewLock<'a> {
     Borrowed(&'a MountView),
+    /// Borrowed view that immediately rejects any userspace-blocking filesystem
+    /// (`FUSE`, `virtiofs`, userspace-backed `OverlayFS`) with
+    /// `FsError::PermDenied` before issuing any blocking lookup/getattr RPC.
+    BorrowedRejectBlocking(&'a MountView),
     Releasable {
         table: &'a NamespaceMountTable,
         topo: Option<spin::RwLockReadGuard<'static, ()>>,
@@ -2693,7 +2697,7 @@ impl<'a> ViewLock<'a> {
     #[inline]
     pub(crate) fn touched_blocking(&self) -> bool {
         match self {
-            Self::Borrowed(_) => false,
+            Self::Borrowed(_) | Self::BorrowedRejectBlocking(_) => false,
             Self::Releasable {
                 touched_blocking, ..
             } => *touched_blocking,
@@ -2703,7 +2707,7 @@ impl<'a> ViewLock<'a> {
     #[inline]
     pub(crate) fn view(&self) -> &MountView {
         match self {
-            Self::Borrowed(v) => v,
+            Self::Borrowed(v) | Self::BorrowedRejectBlocking(v) => v,
             Self::Releasable { view, .. } => view
                 .as_ref()
                 .expect("ViewLock::view called while locks released"),
@@ -2712,10 +2716,13 @@ impl<'a> ViewLock<'a> {
 
     #[inline]
     pub(crate) fn reject_blocking_if_borrowed(&self, blocking: bool) -> Result<(), FsError> {
-        if blocking && matches!(self, Self::Borrowed(_)) {
-            Err(FsError::Again)
-        } else {
-            Ok(())
+        if !blocking {
+            return Ok(());
+        }
+        match self {
+            Self::Borrowed(_) => Err(FsError::Again),
+            Self::BorrowedRejectBlocking(_) => Err(FsError::PermDenied),
+            Self::Releasable { .. } => Ok(()),
         }
     }
 
@@ -2733,6 +2740,7 @@ impl<'a> ViewLock<'a> {
             // userspace-blocking filesystem (e.g., symlink swap or concurrent mount
             // TOCTOU), forcing the caller to retry on the releasable lock path.
             Self::Borrowed(_) => Err(FsError::Again),
+            Self::BorrowedRejectBlocking(_) => Err(FsError::PermDenied),
             Self::Releasable {
                 table,
                 topo,

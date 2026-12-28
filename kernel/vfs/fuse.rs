@@ -2949,8 +2949,8 @@ mod tests {
             crate::manager::validate_acct_file_handle(ram_handle2),
             Err(SyscallError::EIO)
         );
-        // Even an already-validated handle (racing same-inode rotation) refuses
-        // to append onto a misaligned file.
+        // Even an already-validated handle refuses to append onto a misaligned
+        // file because alignment is checked atomically under the inode lock.
         assert_eq!(
             crate::manager::append_acct_record_to_handle(ram_handle, &[0x55; 64]),
             Err(SyscallError::EIO)
@@ -2968,6 +2968,199 @@ mod tests {
             Ok(64)
         );
         assert_eq!(ram_file.stat().expect("stat after append").size, 64);
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying non-blocking hung-FUSE rejection, zero-copyup OverlayFS validation, and atomic aligned append)
+    fn test_acct_open_rejects_hung_fuse_avoids_overlay_copyup_and_appends_atomically() {
+        extern crate std;
+        use std::sync::Arc as StdArc;
+
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = crate::manager::Vfs::new();
+        let root_ns = &*kernel_core::ROOT_MNT_NAMESPACE;
+        let root_fs = crate::ramfs::RamFs::try_new().expect("root ramfs");
+        let root_dir = root_fs.root_inode();
+        vfs.mount_in_namespace(root_ns, "/", root_fs.clone())
+            .expect("mount root");
+
+        let _ = root_fs
+            .create(
+                &root_dir,
+                "fuse",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir /fuse");
+        let _ = root_fs
+            .create(
+                &root_dir,
+                "ovl",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir /ovl");
+
+        // 1. Mount a FUSE filesystem whose daemon NEVER replies. `open_acct_target`
+        // must fail immediately with `PermDenied` without issuing blocking RPCs.
+        let hung_dev = FuseDevEndpoint::open_new().expect("open hung /dev/fuse");
+        let hung_fuse = FuseFs::mount(hung_dev.channel(), FuseMountOptions::default())
+            .expect("mount hung fuse");
+        vfs.mount_in_namespace(root_ns, "/fuse", hung_fuse)
+            .expect("mount /fuse");
+        let ctx = vfs.trusted_context(root_ns).expect("trusted ctx");
+        assert_eq!(
+            vfs.open_acct_target_with_context("/fuse/pacct", ctx).err(),
+            Some(FsError::PermDenied)
+        );
+
+        // 2. Kernel-backed OverlayFS: a lower-only misaligned file must be
+        // rejected with `FsError::Io` WITHOUT copying up to the upper layer.
+        let upper_fs = crate::ramfs::RamFs::try_new().expect("ovl upper ramfs");
+        let lower_fs = crate::ramfs::RamFs::try_new().expect("ovl lower ramfs");
+        let lower_root = lower_fs.root_inode();
+        let lower_misaligned = lower_fs
+            .create(
+                &lower_root,
+                "misaligned",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("lower misaligned");
+        lower_misaligned
+            .write_at(0, &[0x11; 32])
+            .expect("write misaligned lower");
+        let lower_aligned = lower_fs
+            .create(
+                &lower_root,
+                "aligned",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("lower aligned");
+        lower_aligned
+            .write_at(0, &[0x22; 64])
+            .expect("write aligned lower");
+
+        let mut lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        lowers
+            .try_push(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&lower_fs) as Arc<dyn FileSystem>,
+                lower_root,
+            ))
+            .ok()
+            .expect("push lower");
+        let upper_root = upper_fs.root_inode();
+        let upper_dir = upper_fs
+            .create(
+                &upper_root,
+                "upper",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir upper");
+        let work_dir = upper_fs
+            .create(
+                &upper_root,
+                "work",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir work");
+        let ovl_fs = crate::overlayfs::OverlayFs::try_new(
+            lowers,
+            Some(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&upper_fs) as Arc<dyn FileSystem>,
+                Arc::clone(&upper_dir),
+            )),
+            Some(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&upper_fs) as Arc<dyn FileSystem>,
+                work_dir,
+            )),
+        )
+        .expect("overlayfs");
+        vfs.mount_in_namespace(root_ns, "/ovl", ovl_fs)
+            .expect("mount /ovl");
+
+        let ctx_ovl_bad = vfs.trusted_context(root_ns).expect("trusted ctx");
+        assert_eq!(
+            vfs.open_acct_target_with_context("/ovl/misaligned", ctx_ovl_bad)
+                .err(),
+            Some(FsError::Io)
+        );
+        // Upper layer must remain untouched (no persistent copy-up on rejection).
+        assert!(matches!(
+            upper_fs.lookup(&upper_dir, "misaligned"),
+            Err(FsError::NotFound)
+        ));
+
+        // Aligned lower-only file opens cleanly and appends atomically to 128 bytes.
+        let ctx_ovl_ok = vfs.trusted_context(root_ns).expect("trusted ctx");
+        let ovl_fd = vfs
+            .open_acct_target_with_context("/ovl/aligned", ctx_ovl_ok)
+            .expect("open aligned overlay acct target");
+        let ovl_handle = ovl_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("ovl handle");
+        assert_eq!(
+            crate::manager::append_acct_record_to_handle(ovl_handle, &[0x33; 64]),
+            Ok(64)
+        );
+        assert_eq!(ovl_handle.inode().stat().expect("ovl stat").size, 128);
+
+        // 3. Concurrent truncate/misalign vs atomic aligned append: whenever
+        // `append_write_aligned` succeeds, the record MUST land strictly on a
+        // 64-byte boundary (never at an unaligned offset).
+        let race_inode = root_fs
+            .create(
+                &root_dir,
+                "race_pacct",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("race file");
+        let stop = StdArc::new(core::sync::atomic::AtomicBool::new(false));
+        let stop_t = StdArc::clone(&stop);
+        let inode_t = Arc::clone(&race_inode);
+        let mutator = std::thread::spawn(move || {
+            let mut i = 0u32;
+            while !stop_t.load(Ordering::Acquire) {
+                if (i & 1) == 0 {
+                    let _ = inode_t.truncate(33);
+                } else {
+                    let _ = inode_t.truncate(64);
+                }
+                i = i.wrapping_add(1);
+                std::thread::yield_now();
+            }
+        });
+        let mut ok_count = 0usize;
+        let mut eio_count = 0usize;
+        for _ in 0..400 {
+            match race_inode.append_write_aligned(&[0x99; 64], 64) {
+                Ok((n, end_off)) => {
+                    assert_eq!(n, 64);
+                    assert_eq!(
+                        end_off % 64,
+                        0,
+                        "atomic aligned append landed at misaligned end_off={}",
+                        end_off
+                    );
+                    ok_count += 1;
+                }
+                Err(FsError::Io) => {
+                    eio_count += 1;
+                }
+                Err(other) => panic!("unexpected aligned append error: {:?}", other),
+            }
+            std::thread::yield_now();
+        }
+        stop.store(true, Ordering::Release);
+        mutator.join().expect("mutator join");
+        assert!(ok_count + eio_count == 400);
     }
 
     #[test]

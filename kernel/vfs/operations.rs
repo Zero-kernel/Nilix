@@ -1346,7 +1346,7 @@ impl Vfs {
         self.remove_namespace_id(ns.id());
     }
 
-    pub(super) fn trusted_context(
+    pub(crate) fn trusted_context(
         &self,
         ns: &Arc<MountNamespace>,
     ) -> Result<OperationContext, FsError> {
@@ -7485,6 +7485,130 @@ impl Vfs {
 
     pub fn open(&self, name: &str, flags: OpenFlags, mode: u16) -> Result<FileDescriptor, FsError> {
         self.open_with_resolve(name, flags, mode, ResolveFlags::empty())
+    }
+
+    /// Open an existing regular file suitable for BSD process accounting
+    /// (`acct(2)`), rejecting userspace-blocking mounts (`FUSE`, `virtiofs`,
+    /// userspace-backed `OverlayFS`) during path resolution BEFORE issuing any
+    /// blocking RPC, and verifying filesystem eligibility, regular-file type,
+    /// read-only mount state, DAC/Landlock/LSM permissions, deterministic
+    /// appendability (swap/immutable/sealed), and 64-byte record alignment
+    /// BEFORE requesting writable `inode.open()` (preventing persistent
+    /// OverlayFS copy-up on rejected candidates).
+    pub fn open_acct_target(&self, name: &str) -> Result<FileDescriptor, FsError> {
+        let context = OperationContext::current()?;
+        self.open_acct_target_with_context(name, context)
+    }
+
+    pub(crate) fn open_acct_target_with_context(
+        &self,
+        name: &str,
+        context: OperationContext,
+    ) -> Result<FileDescriptor, FsError> {
+        if name.is_empty() {
+            return Err(FsError::NotFound);
+        }
+        // Include `O_NONBLOCK` as a local FIFO safety guard (Linux `acct_on()`
+        // uses `O_WRONLY | O_APPEND | O_LARGEFILE`) so a raced FIFO replacement
+        // fails immediately instead of hanging `sys_acct`.
+        let flags = OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_APPEND | OpenFlags::O_NONBLOCK);
+        let prepared = PreparedFileHandle::try_new()?;
+        let table = self.resolve_namespace_table(&context)?;
+        const MAX_ACCT_OPEN_RETRIES: usize = 16;
+
+        let (resolved, writer_guard) = 'resolve: {
+            for _ in 0..MAX_ACCT_OPEN_RETRIES {
+                let _topo = crate::topology::read();
+                let view = table.view.read();
+                context.revalidate()?;
+                let mut locks = path::ViewLock::BorrowedRejectBlocking(&view);
+                let res = path::resolve_at_with_parent_opt_locks(
+                    &context,
+                    &mut locks,
+                    None,
+                    name,
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    false,
+                    false,
+                );
+                let (resolution, parent_opt) = match res {
+                    Ok(pair) => pair,
+                    Err(FsError::Again) => {
+                        drop(locks);
+                        drop(view);
+                        drop(_topo);
+                        continue;
+                    }
+                    Err(err) => return Err(err),
+                };
+                let resolved = match resolution {
+                    Resolution::Found(r) => r,
+                    Resolution::Missing { .. } => return Err(FsError::NotFound),
+                };
+                // Enforce Landlock open policy before inspecting target metadata.
+                let _ = Self::landlock_check_path_with_truncate(
+                    &context,
+                    locks.view(),
+                    &resolved,
+                    parent_opt.as_ref(),
+                    Self::landlock_open_access(flags, resolved.inode.is_dir()),
+                    false,
+                )?;
+                // Reject unsupported / userspace-blocking filesystems BEFORE
+                // any writable open or OverlayFS copy-up.
+                if !resolved.mount.fs.supports_acct_target()
+                    || resolved.mount.fs.is_userspace_blocking()
+                    || crate::manager::is_userspace_backed_inode(resolved.inode.as_ref())
+                {
+                    return Err(FsError::PermDenied);
+                }
+                let stat = resolved.inode.stat()?;
+                if stat.mode.is_dir() {
+                    return Err(FsError::IsDir);
+                }
+                if !stat.mode.is_file() {
+                    return Err(FsError::PermDenied);
+                }
+                if resolved.mount.is_readonly() {
+                    return Err(FsError::ReadOnly);
+                }
+                if !context.permits_on_mount(&resolved.mount, &stat, false, true, false) {
+                    return Err(FsError::PermDenied);
+                }
+                if !lsm::is_permissive_noop() {
+                    lsm::hook_file_open(
+                        &context.subject,
+                        stat.ino,
+                        LsmOpenFlags(flags.0),
+                        &LsmFileCtx::new(stat.ino, stat.mode.to_raw(), hash_path(name)),
+                    )
+                    .map_err(|_| FsError::PermDenied)?;
+                }
+                if crate::traits::inode_is_write_blocked(resolved.inode.as_ref()) {
+                    return Err(FsError::Busy);
+                }
+                resolved.inode.check_acct_appendable()?;
+                if !stat.size.is_multiple_of(64) {
+                    return Err(FsError::Io);
+                }
+                let writer_guard = crate::path::MountWriterGuard::try_acquire(&resolved.mount)?;
+                resolved.mount.clear_expire_mark();
+                break 'resolve (resolved, writer_guard);
+            }
+            return Err(FsError::Again);
+        };
+
+        let prepared = prepared
+            .with_writer_guard(Some(writer_guard))
+            .bind_mount_only_owned(resolved.mount);
+        let fd = resolved.inode.open(flags, prepared)?;
+        let handle = fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .ok_or(FsError::PermDenied)?;
+        crate::manager::validate_acct_file_handle_fs_err(handle)?;
+        Ok(fd)
     }
     pub fn open_trusted(
         &self,

@@ -4,8 +4,10 @@
 //! exit when enabled via `acct(const char *filename)`.
 //!
 //! # Performance, Context & Lock Discipline
-//! - `ACCT_ACTIVE` atomic fast-path guarantees zero lock acquisition and zero
-//!   overhead on process exit when accounting is disabled.
+//! - `ACCT_ACTIVE` atomic fast-path keeps disabled accounting to a single
+//!   relaxed/acquire load and branch on process exit with no lock acquisition.
+//! - Accounting control is scoped to the initial user and PID namespaces
+//!   (per-child-PID-namespace sessions are not yet supported).
 //! - Process exit (`record_process_exit`) never performs VFS I/O, never
 //!   allocates, never spawns kernel threads, never sleeps, and never drops an
 //!   `Arc<FileDescriptor>` on overflow: it builds the 64-byte record up front,
@@ -58,6 +60,8 @@ pub const AXSIG: u8 = 0x10;
 
 /// Linux `AHZ` accounting clock frequency (100 Hz = 10 ms ticks).
 pub const AHZ: u64 = 100;
+/// Nanoseconds per Linux `AHZ` accounting clock tick, derived from [`AHZ`].
+const ACCT_NS_PER_TICK: u64 = 1_000_000_000 / AHZ;
 
 /// VFS callbacks registered by `vfs` for opening and appending to the
 /// process accounting backing file without touching process FD tables.
@@ -99,15 +103,46 @@ enum AppendOutcome {
     PoisonedSkip,
 }
 
+/// Heap-admitted wrapper around an active BSD accounting backing descriptor.
+///
+/// `fd` is declared before `_charge` so descriptor cleanup precedes uncharging
+/// `HeapClass::Vfs` from the whole-heap admission ledger when the last
+/// `Arc<AcctTarget>` drops outside `ACCT_STATE`.
+struct AcctTarget {
+    fd: FileDescriptor,
+    _charge: mm::HeapCharge,
+}
+
+impl AcctTarget {
+    fn try_new(fd: FileDescriptor) -> Result<Arc<Self>, SyscallError> {
+        let bytes = mm::arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
+        let charge = mm::try_reserve_heap(mm::HeapClass::Vfs, bytes)
+            .map_err(|_| SyscallError::ENOMEM)?
+            .commit()
+            .map_err(|_| SyscallError::ENOMEM)?;
+        Arc::try_new(Self {
+            fd,
+            _charge: charge,
+        })
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pid1ShutdownRequest {
+    exit_code: i32,
+    teardown_completed: bool,
+}
+
 struct AcctPendingEntry {
     seq: u64,
     session_id: u64,
-    target: Arc<FileDescriptor>,
+    target: Arc<AcctTarget>,
     record: [u8; 64],
 }
 
 struct AcctState {
-    target: Option<Arc<FileDescriptor>>,
+    target: Option<Arc<AcctTarget>>,
     session_id: u64,
     /// If an append to a session writes a partial/oversized record (`n != 64`),
     /// record that session ID so remaining queued entries for that session are
@@ -116,6 +151,14 @@ struct AcctState {
     /// Terminal shutdown latch: once `shutdown_acct()` runs, no new accounting
     /// session may be installed.
     shutdown: bool,
+    /// Deferred PID 1 completion handoff executed by live sleepable `kacctd`
+    /// strictly after every admitted accounting record has drained.
+    pid1_shutdown: Option<Pid1ShutdownRequest>,
+    /// Set by BSP idle-loop shutdown (ACPI power button / Ring-0 shell) so
+    /// `kacctd` performs VFS shutdown sync in live sleepable context after
+    /// draining all records and releasing the accounting target descriptor.
+    idle_vfs_sync_requested: bool,
+    idle_vfs_sync_done: bool,
     entries: [Option<AcctPendingEntry>; ACCT_RING_CAP],
     head: usize,
     len: usize,
@@ -142,6 +185,9 @@ impl AcctState {
             session_id: 0,
             poisoned_session: None,
             shutdown: false,
+            pid1_shutdown: None,
+            idle_vfs_sync_requested: false,
+            idle_vfs_sync_done: false,
             entries: [const { None }; ACCT_RING_CAP],
             head: 0,
             len: 0,
@@ -263,16 +309,34 @@ pub fn is_active() -> bool {
     ACCT_ACTIVE.load(Ordering::Acquire)
 }
 
-/// Number of accounting records dropped due to ring saturation.
+/// Observability accessor: number of accounting records dropped due to ring
+/// saturation (for kernel diagnostics and unit tests).
 #[inline]
 pub fn dropped_records() -> u64 {
     ACCT_STATE.lock().stats.dropped
 }
 
-/// Snapshot accounting queue and writeback counters.
+/// Observability accessor: snapshot accounting queue and writeback counters
+/// (for kernel diagnostics and unit tests).
 #[inline]
 pub fn stats() -> AcctStats {
     ACCT_STATE.lock().stats
+}
+
+/// Linux `kernel/acct.c::encode_float` IEEE 754 binary32 bit encoder with
+/// truncating mantissa shift, matching Linux `acct_v3.ac_etime` bit-for-bit.
+#[inline]
+pub fn encode_float(mut value: u64) -> u32 {
+    if value == 0 {
+        return 0;
+    }
+    let mut exp: u32 = 190;
+    while (value as i64) > 0 {
+        value <<= 1;
+        exp -= 1;
+    }
+    let u = ((value >> 40) as u32) & 0x007f_ffff;
+    u | (exp << 23)
 }
 
 /// Linux `comp_t` 16-bit base-8 floating-point encoder (3-bit exponent, 13-bit mantissa).
@@ -469,21 +533,46 @@ fn acct_worker_main(gen_raw: usize) -> i32 {
 
     while !crate::kthread::kthread_should_stop() {
         let epoch = ACCT_WORKER_WAITQ.wake_epoch();
-        let (gen_still_current, claimed) = {
+        let (gen_still_current, retired_target, claimed, do_idle_sync, pid1_req) = {
             let mut state = ACCT_STATE.lock();
             let current = matches!(
                 state.worker,
                 WorkerState::Running { generation: g, .. } if g == generation
             );
             if !current {
-                (false, false)
-            } else if state.len > 0 && !state.drainer_active {
-                state.drainer_active = true;
-                (true, true)
+                (false, None, false, false, None)
             } else {
-                (true, false)
+                let retired = if state.shutdown {
+                    state.target.take()
+                } else {
+                    None
+                };
+                if state.len > 0 && !state.drainer_active {
+                    state.drainer_active = true;
+                    (true, retired, true, false, None)
+                } else if state.len == 0
+                    && !state.drainer_active
+                    && state.in_flight_seq.is_none()
+                    && state.target.is_none()
+                {
+                    let idle_sync = state.idle_vfs_sync_requested && !state.idle_vfs_sync_done;
+                    let pid1 = if idle_sync {
+                        None
+                    } else {
+                        state.pid1_shutdown.take()
+                    };
+                    (true, retired, false, idle_sync, pid1)
+                } else {
+                    (true, retired, false, false, None)
+                }
             }
         };
+
+        if retired_target.is_some() {
+            // Release retired accounting FD strictly outside `ACCT_STATE`.
+            drop(retired_target);
+            ACCT_FLUSH_WAITQ.wake_all();
+        }
 
         if !gen_still_current {
             break;
@@ -493,6 +582,27 @@ fn acct_worker_main(gen_raw: usize) -> i32 {
             if has_more {
                 crate::scheduler_hook::cond_resched();
             }
+            continue;
+        }
+        if do_idle_sync {
+            crate::syscall::invoke_vfs_shutdown_sync();
+            ACCT_STATE.lock().idle_vfs_sync_done = true;
+            ACCT_FLUSH_WAITQ.wake_all();
+            continue;
+        }
+        if let Some(req) = pid1_req {
+            // All admitted accounting records (including PID 1's own exit
+            // record) have finished appending and released their descriptors.
+            // Run VFS shutdown sync and emit CI-EXIT from live sleepable
+            // kthread context.
+            crate::syscall::invoke_vfs_shutdown_sync();
+            if req.teardown_completed {
+                klog_always!(
+                    "CI-EXIT pid=1 code={} stage=teardown-complete",
+                    req.exit_code
+                );
+            }
+            drivers::vga_buffer::flush_serial_sync();
             continue;
         }
 
@@ -523,12 +633,12 @@ pub fn enable_acct(path: &str) -> Result<(), SyscallError> {
     let cbs = VFS_ACCT_CALLBACKS.get().ok_or(SyscallError::EOPNOTSUPP)?;
     // Open candidate strictly outside `AcctCtrlGuard` and `ACCT_STATE`.
     let fd = (cbs.open_existing_regular)(path)?;
-    let arc_fd = Arc::try_new(fd).map_err(|_| SyscallError::ENOMEM)?;
-    install_target_and_flush_previous(arc_fd, default_append)
+    let arc_target = AcctTarget::try_new(fd)?;
+    install_target_and_flush_previous(arc_target, default_append)
 }
 
 fn install_target_and_flush_previous<F>(
-    arc_fd: Arc<FileDescriptor>,
+    arc_target: Arc<AcctTarget>,
     append_fn: F,
 ) -> Result<(), SyscallError>
 where
@@ -536,21 +646,18 @@ where
 {
     let _ctrl = AcctCtrlGuard::acquire();
     if ACCT_STATE.lock().shutdown {
-        drop(arc_fd);
+        drop(arc_target);
         return Err(SyscallError::EACCES);
     }
     ensure_worker_started()?;
 
-    let install_result: Result<
-        (Option<Arc<FileDescriptor>>, u64),
-        (Arc<FileDescriptor>, SyscallError),
-    > = {
+    let install_result: Result<(Option<Arc<AcctTarget>>, u64), (Arc<AcctTarget>, SyscallError)> = {
         let mut state = ACCT_STATE.lock();
         if state.shutdown {
-            Err((arc_fd, SyscallError::EACCES))
+            Err((arc_target, SyscallError::EACCES))
         } else if let Some(next_session) = state.session_id.checked_add(1) {
             state.session_id = next_session;
-            let prev = state.target.replace(arc_fd);
+            let prev = state.target.replace(arc_target);
             ACCT_ACTIVE.store(true, Ordering::Release);
             let prev_seq = if prev.is_some() {
                 state.enqueued_seq
@@ -559,7 +666,7 @@ where
             };
             Ok((prev, prev_seq))
         } else {
-            Err((arc_fd, SyscallError::EOVERFLOW))
+            Err((arc_target, SyscallError::EOVERFLOW))
         }
     };
 
@@ -626,6 +733,106 @@ where
     flush_to_seq_with(target_seq, append_fn);
 }
 
+/// Hand off PID 1 final accounting drain, VFS shutdown sync, and `CI-EXIT`
+/// emission to the live sleepable `kacctd` worker when accounting was ever
+/// activated.
+///
+/// Safe to call from PID 1's already-Zombie exit teardown: acquires only the
+/// leaf `ACCT_STATE` spinlock, performs zero heap allocation, zero VFS I/O,
+/// zero `FileDescriptor` drops, and never sleeps.
+///
+/// Returns `true` when `kacctd` owns the final drain + VFS sync + `CI-EXIT`
+/// sequence, or `false` when no worker is running (caller proceeds with
+/// immediate fallback sync + `CI-EXIT`).
+pub fn request_pid1_shutdown_handoff(exit_code: i32, teardown_completed: bool) -> bool {
+    let handed_off = {
+        let mut state = ACCT_STATE.lock();
+        state.shutdown = true;
+        ACCT_ACTIVE.store(false, Ordering::Release);
+        if matches!(
+            state.worker,
+            WorkerState::Starting { .. } | WorkerState::Running { .. }
+        ) {
+            state.pid1_shutdown = Some(Pid1ShutdownRequest {
+                exit_code,
+                teardown_completed,
+            });
+            true
+        } else {
+            false
+        }
+    };
+    if handed_off {
+        ACCT_WORKER_WAITQ.wake_one();
+    }
+    handed_off
+}
+
+/// Orderly shutdown coordinator for non-process BSP idle-loop callers (ACPI
+/// power-button handlers and Ring-0 shell `reboot`/`poweroff` commands).
+///
+/// Closes accounting admission immediately without sleeping via
+/// `wait_queue_uninterruptible_since`. When `kacctd` is active, wakes it to
+/// drop the accounting target FD, drain every admitted record, and execute
+/// `invoke_vfs_shutdown_sync()` in live sleepable kthread context while this
+/// idle caller yields cooperatively via `reschedule_if_needed()`. When no
+/// worker is active, drains any pending entries inline and synchronizes VFS
+/// directly.
+pub fn shutdown_acct_and_vfs_from_idle_context() {
+    let (worker_active, target_seq, fallback_old) = {
+        let mut state = ACCT_STATE.lock();
+        state.shutdown = true;
+        ACCT_ACTIVE.store(false, Ordering::Release);
+        if matches!(
+            state.worker,
+            WorkerState::Starting { .. } | WorkerState::Running { .. }
+        ) {
+            state.idle_vfs_sync_requested = true;
+            (true, state.enqueued_seq, None)
+        } else {
+            let old = state.target.take();
+            (false, state.enqueued_seq, old)
+        }
+    };
+
+    if !worker_active {
+        drop(fallback_old);
+        flush_to_seq_with(target_seq, default_append);
+        crate::syscall::invoke_vfs_shutdown_sync();
+        return;
+    }
+
+    loop {
+        let (done, worker_stopped, fallback_old) = {
+            let mut state = ACCT_STATE.lock();
+            if state.completed_seq >= target_seq
+                && state.target.is_none()
+                && state.in_flight_seq.is_none()
+                && state.idle_vfs_sync_done
+            {
+                (true, false, None)
+            } else if matches!(state.worker, WorkerState::Stopped) {
+                let old = state.target.take();
+                (false, true, old)
+            } else {
+                (false, false, None)
+            }
+        };
+        if done {
+            return;
+        }
+        if worker_stopped {
+            drop(fallback_old);
+            flush_to_seq_with(target_seq, default_append);
+            crate::syscall::invoke_vfs_shutdown_sync();
+            return;
+        }
+        ACCT_WORKER_WAITQ.wake_one();
+        crate::reschedule_if_needed();
+        core::hint::spin_loop();
+    }
+}
+
 /// Drain up to `max_batch` queued accounting records while the caller already
 /// holds logical ownership of `drainer_active == true`. No accounting spinlock
 /// is held across `append_fn` or `FileDescriptor` destruction, and
@@ -684,7 +891,7 @@ where
         let outcome = if is_poisoned {
             AppendOutcome::PoisonedSkip
         } else {
-            match append_fn(&entry.target, &entry.record) {
+            match append_fn(&entry.target.fd, &entry.record) {
                 Ok(64) => AppendOutcome::Ok,
                 Ok(0) | Err(_) => AppendOutcome::ZeroOrError,
                 Ok(_) => AppendOutcome::ShortOrOversized,
@@ -784,13 +991,6 @@ where
     }
 }
 
-/// Flush all accounting records admitted up to the moment of this call from
-/// normal sleepable process context (never called from the Zombie exit path).
-pub fn flush_pending() {
-    let target_seq = ACCT_STATE.lock().enqueued_seq;
-    flush_to_seq_with(target_seq, default_append);
-}
-
 /// Snapshot metadata needed to emit a 64-byte `acct_v3` record on process exit.
 pub struct AcctExitInfo {
     pub pid: ProcessId,
@@ -799,6 +999,10 @@ pub struct AcctExitInfo {
     pub gid: u32,
     pub exit_code: i32,
     pub flags: u8,
+    /// Linux `old_encode_dev` controlling-terminal number (`0` if none).
+    pub tty: u16,
+    /// Peak resident memory in KiB for the thread group.
+    pub mem_kb: u64,
     /// Monotonic creation timestamp in nanoseconds (`created_at_ms * 1_000_000`).
     pub start_time_ns: u64,
     pub user_time_ns: u64,
@@ -809,36 +1013,44 @@ pub struct AcctExitInfo {
 /// Construct an `AcctV3` record from exit metadata and explicit clock samples.
 ///
 /// Computes elapsed time strictly within the serviced-tick monotonic clock
-/// domain (`monotonic_coarse_ns`, matching `Process::created_at`) and derives
-/// `ac_btime` (Unix epoch seconds) by subtracting elapsed time from
-/// `realtime_now_ns`, so both nonzero wall-clock epochs and tick-vs-HPET skew
-/// never corrupt `ac_btime` or `ac_etime`.
+/// domain (`monotonic_coarse_ns`, matching `Process::created_at`) so hardware
+/// clock skew does not mix clock domains when computing `ac_etime`. Derives
+/// `ac_btime` by truncating `realtime_now_ns` and `elapsed_ns` to whole seconds
+/// separately before subtracting, and encodes `ac_etime` via Linux's integer
+/// [`encode_float`] helper.
+///
+/// `ac_io`, `ac_rw`, `ac_minflt`, `ac_majflt`, and `ac_swaps` are currently
+/// emitted as `0` because the kernel does not yet maintain per-process fault or
+/// block-I/O counters.
 pub fn build_acct_v3_record(
     info: &AcctExitInfo,
     mono_coarse_now_ns: u64,
     realtime_now_ns: u64,
 ) -> AcctV3 {
     let elapsed_ns = mono_coarse_now_ns.saturating_sub(info.start_time_ns);
-    let btime_sec =
-        (realtime_now_ns.saturating_sub(elapsed_ns) / 1_000_000_000).min(u32::MAX as u64) as u32;
-    let etime_ticks = (elapsed_ns / 10_000_000) as f32; // AHZ = 100 Hz
-    let utime_ticks = info.user_time_ns / 10_000_000;
-    let stime_ticks = info.sys_time_ns / 10_000_000;
+    let realtime_sec = realtime_now_ns / 1_000_000_000;
+    let elapsed_sec = elapsed_ns / 1_000_000_000;
+    let btime_sec = realtime_sec
+        .saturating_sub(elapsed_sec)
+        .min(u32::MAX as u64) as u32;
+    let etime_ticks = elapsed_ns / ACCT_NS_PER_TICK;
+    let utime_ticks = info.user_time_ns / ACCT_NS_PER_TICK;
+    let stime_ticks = info.sys_time_ns / ACCT_NS_PER_TICK;
 
     AcctV3 {
         ac_flag: info.flags,
         ac_version: ACCT_VERSION_V3,
-        ac_tty: 0,
+        ac_tty: info.tty,
         ac_exitcode: info.exit_code as u32,
         ac_uid: info.uid,
         ac_gid: info.gid,
         ac_pid: info.pid as u32,
         ac_ppid: info.ppid as u32,
         ac_btime: btime_sec,
-        ac_etime: etime_ticks,
+        ac_etime: f32::from_bits(encode_float(etime_ticks)),
         ac_utime: encode_comp_t(utime_ticks),
         ac_stime: encode_comp_t(stime_ticks),
-        ac_mem: 0,
+        ac_mem: encode_comp_t(info.mem_kb),
         ac_io: 0,
         ac_rw: 0,
         ac_minflt: 0,
@@ -919,10 +1131,11 @@ mod tests {
         }
     }
 
-    fn make_dummy_target(tag: u32, drops: Option<Arc<AtomicUsize>>) -> Arc<FileDescriptor> {
+    fn make_dummy_target(tag: u32, drops: Option<Arc<AtomicUsize>>) -> Arc<AcctTarget> {
+        mm::publish_heap_budgets();
         let fd = FileDescriptor::try_new(DummyAcctFile { tag, drops }, mm::HeapClass::Vfs)
             .expect("dummy fd");
-        Arc::new(fd)
+        AcctTarget::try_new(fd).expect("admitted dummy acct target")
     }
 
     fn fd_tag(fd: &FileDescriptor) -> u32 {
@@ -944,6 +1157,9 @@ mod tests {
             state.session_id = 0;
             state.poisoned_session = None;
             state.shutdown = false;
+            state.pid1_shutdown = None;
+            state.idle_vfs_sync_requested = false;
+            state.idle_vfs_sync_done = false;
             state.head = 0;
             state.len = 0;
             state.enqueued_seq = 0;
@@ -960,6 +1176,26 @@ mod tests {
         drop(drained_entries);
     }
 
+    /// RAII fixture that serializes stateful accounting tests and resets global
+    /// accounting state both on entry AND on drop (including panic unwind).
+    struct AcctTestGuard {
+        _lock: spin::MutexGuard<'static, ()>,
+    }
+
+    impl AcctTestGuard {
+        fn new() -> Self {
+            let lock = ACCT_TEST_LOCK.lock();
+            reset_test_state();
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for AcctTestGuard {
+        fn drop(&mut self) {
+            reset_test_state();
+        }
+    }
+
     fn admit_test_record(pid: u32) -> Option<bool> {
         let mut raw = [0u8; 64];
         raw[1] = ACCT_VERSION_V3;
@@ -968,7 +1204,7 @@ mod tests {
     }
 
     #[test]
-    fn comp_t_and_acct_v3_layout_and_clock_domains() {
+    fn comp_t_and_acct_v3_layout() {
         assert_eq!(core::mem::size_of::<AcctV3>(), 64);
         assert_eq!(core::mem::align_of::<AcctV3>(), 4);
         assert_eq!(encode_comp_t(0), 0);
@@ -976,6 +1212,13 @@ mod tests {
         // 8192 = 1024 * 8^1 -> exp=1, mant=1024 -> (1 << 13) | 1024 = 9216
         assert_eq!(encode_comp_t(8192), (1 << 13) | 1024);
         assert_eq!(encode_comp_t(u64::MAX), 0xffff);
+
+        // Linux `encode_float()` truncates excess mantissa bits rather than
+        // rounding to nearest-even: 16_777_219 encodes as 16_777_218.0f32.
+        assert_eq!(encode_float(0), 0);
+        assert_eq!(encode_float(1), 1.0f32.to_bits());
+        assert_eq!(encode_float(550), 550.0f32.to_bits());
+        assert_eq!(encode_float(16_777_219), 16_777_218.0f32.to_bits());
 
         let mut comm = [0u8; 16];
         comm[..4].copy_from_slice(b"init");
@@ -985,17 +1228,20 @@ mod tests {
             uid: 1000,
             gid: 2000,
             exit_code: 0x0100,
-            flags: ASU | AXSIG,
+            flags: AFORK | ASU | AXSIG,
+            tty: (136u16 << 8) | 3u16,
+            mem_kb: 4096,
             // Process started 120s after boot, exited at 125.5s after boot.
             start_time_ns: 120 * 1_000_000_000,
             user_time_ns: 50_000_000, // 5 ticks
             sys_time_ns: 30_000_000,  // 3 ticks
             comm,
         };
-        // Simulate 2s of hardware-vs-serviced-tick skew: `realtime_now_ns` is
-        // 2s ahead of `boot_epoch + mono_coarse_now_ns`, while `ac_etime` must
-        // stay strictly 5.5s (550 AHZ ticks) and `ac_btime` must be
-        // `realtime_now_ns - 5.5s`.
+        // Simulate 2s of hardware-vs-serviced-tick offset: `realtime_now_ns` is
+        // 2s ahead of `boot_epoch + mono_coarse_now_ns`, while `ac_etime` stays
+        // strictly 5.5s (550 AHZ ticks) in the coarse-monotonic domain and
+        // `ac_btime` truncates realtime and elapsed seconds separately before
+        // subtracting (matching Linux `kernel/acct.c`).
         let mono_coarse_now_ns = 125_500_000_000u64;
         let realtime_now_ns = 1_700_000_127_500_000_000u64;
         let rec = build_acct_v3_record(&info, mono_coarse_now_ns, realtime_now_ns);
@@ -1003,28 +1249,38 @@ mod tests {
 
         // Full 64-byte golden vector check.
         let mut expected = [0u8; 64];
-        expected[0] = ASU | AXSIG;
+        expected[0] = AFORK | ASU | AXSIG;
         expected[1] = ACCT_VERSION_V3;
-        expected[2..4].copy_from_slice(&0u16.to_le_bytes());
+        expected[2..4].copy_from_slice(&((136u16 << 8) | 3u16).to_le_bytes());
         expected[4..8].copy_from_slice(&0x0100u32.to_le_bytes());
         expected[8..12].copy_from_slice(&1000u32.to_le_bytes());
         expected[12..16].copy_from_slice(&2000u32.to_le_bytes());
         expected[16..20].copy_from_slice(&42u32.to_le_bytes());
         expected[20..24].copy_from_slice(&1u32.to_le_bytes());
-        // ac_btime = floor((1_700_000_127.5s - 5.5s)) = 1_700_000_122
+        // ac_btime = floor(1_700_000_127.5s) - floor(5.5s) = 1_700_000_122
         expected[24..28].copy_from_slice(&1_700_000_122u32.to_le_bytes());
         // ac_etime = 5.5s = 550 AHZ ticks (strictly coarse-monotonic domain)
-        expected[28..32].copy_from_slice(&550.0f32.to_bits().to_le_bytes());
+        expected[28..32].copy_from_slice(&encode_float(550).to_le_bytes());
         expected[32..34].copy_from_slice(&encode_comp_t(5).to_le_bytes());
         expected[34..36].copy_from_slice(&encode_comp_t(3).to_le_bytes());
+        expected[36..38].copy_from_slice(&encode_comp_t(4096).to_le_bytes());
         expected[48..52].copy_from_slice(b"init");
         assert_eq!(bytes, expected);
+
+        // Fractional-second boundary check matching Linux seconds-truncation
+        // order: realtime 1000.1s, elapsed 0.9s -> floor(1000.1) - floor(0.9) = 1000.
+        let frac_info = AcctExitInfo {
+            start_time_ns: 10_000_000_000,
+            ..info
+        };
+        let frac_rec = build_acct_v3_record(&frac_info, 10_900_000_000, 1_000_100_000_000);
+        assert_eq!(frac_rec.ac_btime, 1000);
+        assert_eq!(frac_rec.ac_etime.to_bits(), encode_float(90));
     }
 
     #[test]
     fn acct_queue_drains_without_holding_locks_and_allows_concurrent_enqueue() {
-        let _guard = ACCT_TEST_LOCK.lock();
-        reset_test_state();
+        let _guard = AcctTestGuard::new();
 
         let target = make_dummy_target(1, None);
         install_target_and_flush_previous(target, |_, _| Ok(64)).expect("install target");
@@ -1063,8 +1319,7 @@ mod tests {
 
     #[test]
     fn acct_queue_enforces_fixed_ring_bound_counts_drops_and_never_drops_fd_on_overflow() {
-        let _guard = ACCT_TEST_LOCK.lock();
-        reset_test_state();
+        let _guard = AcctTestGuard::new();
 
         let drop_count = Arc::new(AtomicUsize::new(0));
         let target = make_dummy_target(7, Some(Arc::clone(&drop_count)));
@@ -1099,8 +1354,7 @@ mod tests {
 
     #[test]
     fn acct_switch_flushes_old_target_releases_fd_and_retains_original_destination() {
-        let _guard = ACCT_TEST_LOCK.lock();
-        reset_test_state();
+        let _guard = AcctTestGuard::new();
 
         let old_drops = Arc::new(AtomicUsize::new(0));
         let new_drops = Arc::new(AtomicUsize::new(0));
@@ -1139,8 +1393,7 @@ mod tests {
 
     #[test]
     fn acct_short_write_poisons_session_and_counts_errors_without_misaligning() {
-        let _guard = ACCT_TEST_LOCK.lock();
-        reset_test_state();
+        let _guard = AcctTestGuard::new();
 
         let target_a = make_dummy_target(1, None);
         install_target_and_flush_previous(target_a, |_, _| Ok(64)).expect("enable A");
@@ -1180,13 +1433,14 @@ mod tests {
 
     #[test]
     fn acct_ring_wraparound_batch_boundaries_and_terminal_shutdown() {
-        let _guard = ACCT_TEST_LOCK.lock();
-        reset_test_state();
+        let _guard = AcctTestGuard::new();
 
         let target = make_dummy_target(5, None);
         install_target_and_flush_previous(target, |_, _| Ok(64)).expect("enable");
 
-        // Exercise ring wraparound + batch boundaries (32 per batch across 65 items).
+        // Exercise ring wraparound across 281 total admitted records: enqueue 40,
+        // drain one `ACCT_WORKER_BATCH` (32), then refill 241 more across the
+        // `ACCT_RING_CAP` (256) boundary before draining the rest via shutdown.
         for i in 0..40u32 {
             assert!(admit_test_record(i).is_some());
         }
@@ -1221,5 +1475,39 @@ mod tests {
             Err(SyscallError::EACCES)
         );
         assert_eq!(post_shutdown_drops.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn acct_pid1_shutdown_handoff_preserves_target_for_worker_and_rejects_new_admission() {
+        let _guard = AcctTestGuard::new();
+
+        let drops = Arc::new(AtomicUsize::new(0));
+        let target = make_dummy_target(42, Some(Arc::clone(&drops)));
+        install_target_and_flush_previous(target, |_, _| Ok(64)).expect("enable");
+        assert!(admit_test_record(1).is_some());
+
+        // Simulate a live `kacctd` worker: PID 1 Zombie exit must latch
+        // shutdown, hand off the completion request without dropping the target
+        // descriptor inline, and prevent any further record admission.
+        ACCT_STATE.lock().worker = WorkerState::Running {
+            generation: 1,
+            pid: 99,
+        };
+        assert!(request_pid1_shutdown_handoff(0, true));
+        assert!(!is_active());
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+        assert!(admit_test_record(2).is_none());
+        {
+            let st = ACCT_STATE.lock();
+            assert!(st.shutdown);
+            assert!(st.target.is_some());
+            assert_eq!(
+                st.pid1_shutdown,
+                Some(Pid1ShutdownRequest {
+                    exit_code: 0,
+                    teardown_completed: true,
+                })
+            );
+        }
     }
 }

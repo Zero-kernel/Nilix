@@ -1176,6 +1176,33 @@ pub trait Inode: Send + Sync {
         self.append_write(data)
     }
 
+    /// Atomic record-aligned append write primitive for BSD process accounting
+    /// (`acct(2)`): checks `eof % align == 0` and appends `data` under the same
+    /// inode-level serialization lock as ordinary append and truncate,
+    /// returning `Err(FsError::Io)` if EOF is misaligned.
+    fn append_write_aligned(&self, data: &[u8], align: u64) -> Result<(usize, u64), FsError> {
+        let _ = (data, align);
+        Err(FsError::NotSupported)
+    }
+
+    /// Buffered variant of [`Self::append_write_aligned`]; defaults to
+    /// [`Self::append_write_aligned`].
+    fn append_write_buffered_aligned(
+        &self,
+        data: &[u8],
+        align: u64,
+    ) -> Result<(usize, u64), FsError> {
+        self.append_write_aligned(data, align)
+    }
+
+    /// Non-mutating pre-check for BSD process accounting (`acct(2)`): rejects
+    /// deterministic append failures (such as immutable flags, unsupported
+    /// write layouts, or memfd write seals) before installing a new target or
+    /// performing OverlayFS copy-up.
+    fn check_acct_appendable(&self) -> Result<(), FsError> {
+        Ok(())
+    }
+
     /// Flush any in-memory buffered writes belonging to this inode to its
     /// backing store without issuing a separate filesystem-wide barrier.
     fn flush_buffered(&self) -> Result<(), FsError> {
@@ -3580,6 +3607,51 @@ impl FileHandle {
 
     pub fn write_nonatomic(&self, data: &[u8]) -> Result<usize, FsError> {
         self.write_with_atomicity(data, false)
+    }
+
+    /// Atomically verify `eof % align == 0` and append `data` under the
+    /// inode's append serialization lock (no TOCTOU between size check and
+    /// write). Used by BSD process accounting (`acct(2)`).
+    pub fn append_aligned(&self, data: &[u8], align: u64) -> Result<usize, FsError> {
+        let flags = self.flags();
+        if !flags.is_writable() {
+            return Err(FsError::BadFd);
+        }
+        if !self.is_special_cached() && self.pinned_mount().is_some_and(|m| m.is_readonly()) {
+            return Err(FsError::ReadOnly);
+        }
+        if self.is_active_swap_inode() {
+            return Err(FsError::Busy);
+        }
+        if !flags.is_append() || !self.seekable || self.fuse_open_handle().is_some() {
+            return Err(FsError::PermDenied);
+        }
+        if align == 0 {
+            return Err(FsError::Invalid);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let sync = flags.is_sync();
+        let _pos_guard = self.offset.lock_pos();
+        let (n, final_offset) = if sync {
+            self.inode.append_write_aligned(data, align)?
+        } else {
+            self.inode.append_write_buffered_aligned(data, align)?
+        };
+        *self.offset.lock() = final_offset;
+        drop(_pos_guard);
+        if n > 0 {
+            maybe_clear_setid_on_modify(&self.inode);
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+            emit_file_io_notify(
+                &self.inode,
+                &self.offset,
+                self.flags,
+                kernel_core::fs_notify::IN_MODIFY,
+            );
+        }
+        Ok(n)
     }
 
     fn write_with_atomicity(&self, data: &[u8], atomic_small: bool) -> Result<usize, FsError> {

@@ -5575,6 +5575,45 @@ impl Inode for OverlayInode {
         upper.append_write_buffered(data)
     }
 
+    fn append_write_aligned(&self, data: &[u8], align: u64) -> Result<(usize, u64), FsError> {
+        if self.file_type == FileType::Directory {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.upgrade_fs()?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
+        upper.append_write_aligned(data, align)
+    }
+
+    fn append_write_buffered_aligned(
+        &self,
+        data: &[u8],
+        align: u64,
+    ) -> Result<(usize, u64), FsError> {
+        if self.file_type == FileType::Directory {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.upgrade_fs()?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
+        upper.append_write_buffered_aligned(data, align)
+    }
+
+    fn check_acct_appendable(&self) -> Result<(), FsError> {
+        let fs = self.upgrade_fs()?;
+        if !fs.supports_acct_target() {
+            return Err(FsError::PermDenied);
+        }
+        // Inspect the active upper inode (if already copied up) without
+        // mutating or triggering copy-up for a lower-only file.
+        let upper = self.inner.read().upper.clone();
+        if let Some(up) = upper {
+            if crate::traits::inode_is_write_blocked(up.as_ref()) {
+                return Err(FsError::Busy);
+            }
+            up.check_acct_appendable()?;
+        }
+        Ok(())
+    }
+
     fn truncate(&self, len: u64) -> Result<(), FsError> {
         if self.file_type == FileType::Directory {
             return Err(FsError::IsDir);

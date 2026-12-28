@@ -169,7 +169,7 @@ const MAX_CLUSTER_IO_BATCH: usize = 256 * 1024;
 struct FatCacheSlot {
     fat_sector: u64,
     last_use: u64,
-    data: Vec<u8>,
+    data: mm::AdmittedVec<u8>,
 }
 
 /// Bounded per-mount LRU cache of FAT0 sectors (write-through on FAT updates).
@@ -486,11 +486,8 @@ fn write_u32_le(buf: &mut [u8], off: usize, val: u32) {
     buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
-fn alloc_zero_vec(len: usize) -> Result<Vec<u8>, FsError> {
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(len).map_err(|_| FsError::NoMem)?;
-    buf.resize(len, 0);
-    Ok(buf)
+fn alloc_zero_vec(len: usize) -> Result<mm::AdmittedVec<u8>, FsError> {
+    mm::AdmittedVec::try_zeroed(mm::HeapClass::FilesystemIo, len).map_err(|_| FsError::NoMem)
 }
 
 fn try_clone_str(s: &str) -> Result<String, FsError> {
@@ -522,7 +519,7 @@ fn read_raw_bytes(
     let mut cur_off = byte_off;
     let mut written = 0usize;
 
-    let mut scratch: Option<Vec<u8>> = None;
+    let mut scratch: Option<mm::AdmittedVec<u8>> = None;
 
     // 1. Unaligned leading partial sector (at most one sector read).
     let lead_in_sec = (cur_off % dev_sector_size) as usize;
@@ -599,7 +596,7 @@ fn write_raw_bytes(
     let mut cur_off = byte_off;
     let mut consumed = 0usize;
     let needs_scratch = (byte_off % dev_sector_size) != 0 || (end % dev_sector_size) != 0;
-    let mut scratch: Option<Vec<u8>> = if needs_scratch {
+    let mut scratch: Option<mm::AdmittedVec<u8>> = if needs_scratch {
         Some(alloc_zero_vec(sec_sz)?)
     } else {
         None
@@ -1538,8 +1535,8 @@ impl Fat32Fs {
         cursor: Option<ClusterCursor>,
         start_ci: usize,
         count: usize,
-    ) -> Result<(Vec<u32>, Option<ClusterCursor>), FsError> {
-        let mut out = Vec::new();
+    ) -> Result<(mm::AdmittedVec<u32>, Option<ClusterCursor>), FsError> {
+        let mut out = mm::AdmittedVec::new(mm::HeapClass::FilesystemIo);
         if first_cluster == 0 || count == 0 {
             return Ok((out, cursor));
         }
@@ -1566,7 +1563,7 @@ impl Fat32Fs {
                 return Err(FsError::Io);
             }
             if cur_idx >= start_ci {
-                out.push(cur);
+                let _ = out.push_reserved(cur);
                 if out.len() >= count {
                     return Ok((
                         out,
@@ -2603,8 +2600,8 @@ impl Fat32Fs {
         &self,
         st: &mut Fat32State,
         extra: usize,
-    ) -> Result<Vec<u32>, FsError> {
-        let mut newly_allocated = Vec::new();
+    ) -> Result<mm::AdmittedVec<u32>, FsError> {
+        let mut newly_allocated = mm::AdmittedVec::new(mm::HeapClass::FilesystemIo);
         if extra == 0 {
             return Ok(newly_allocated);
         }
@@ -2629,7 +2626,7 @@ impl Fat32Fs {
                 }
             }
             prev = Some(new_c);
-            newly_allocated.push(new_c);
+            let _ = newly_allocated.push_reserved(new_c);
         }
         Ok(newly_allocated)
     }
@@ -2801,8 +2798,8 @@ impl Fat32Fs {
             (u64::from(new_size).div_ceil(cs as u64)) as usize
         };
 
-        let mut new_clusters = Vec::new();
-        let mut existing_zero_clusters = Vec::new();
+        let mut new_clusters = mm::AdmittedVec::new(mm::HeapClass::FilesystemIo);
+        let mut existing_zero_clusters = mm::AdmittedVec::new(mm::HeapClass::FilesystemIo);
         let mut attach_tail: Option<(usize, u32)> = None;
         let mut partial_zero: Option<(u32, usize, usize)> = None;
         let mut shrink_done = false;
@@ -3099,10 +3096,16 @@ impl Fat32Fs {
         &self,
         ino: u64,
         offset: Option<u64>,
+        eof_align: Option<u64>,
         data: &[u8],
     ) -> Result<(usize, u64), FsError> {
         if self.is_inherently_readonly() {
             return Err(FsError::ReadOnly);
+        }
+        if let Some(align) = eof_align {
+            if align == 0 {
+                return Err(FsError::Invalid);
+            }
         }
         let cs = self.geom.cluster_size;
 
@@ -3138,6 +3141,11 @@ impl Fat32Fs {
             if data.is_empty() {
                 return Ok((0, start_off));
             }
+            if let Some(align) = eof_align {
+                if !start_off.is_multiple_of(align) {
+                    return Err(FsError::Io);
+                }
+            }
             let end_u64 = start_off
                 .checked_add(data.len() as u64)
                 .ok_or(FsError::Invalid)?;
@@ -3150,7 +3158,7 @@ impl Fat32Fs {
 
             // Pre-reserve `write_clusters` BEFORE allocating any FAT clusters so
             // allocation failure cannot leak newly allocated clusters.
-            let mut write_clusters = Vec::new();
+            let mut write_clusters = mm::AdmittedVec::new(mm::HeapClass::FilesystemIo);
             write_clusters
                 .try_reserve_exact(count)
                 .map_err(|_| FsError::NoMem)?;
@@ -3184,11 +3192,13 @@ impl Fat32Fs {
                     start_ci,
                     existing_count,
                 )?;
-                write_clusters.extend_from_slice(&existing);
+                write_clusters
+                    .try_extend_from_slice(&existing)
+                    .map_err(|_| FsError::NoMem)?;
                 existing_cursor = next_cur;
             }
 
-            let mut existing_zero_clusters = Vec::new();
+            let mut existing_zero_clusters = mm::AdmittedVec::new(mm::HeapClass::FilesystemIo);
             let old_data_clusters = if old_size == 0 {
                 0usize
             } else {
@@ -3235,7 +3245,11 @@ impl Fat32Fs {
                     return Err(FsError::Io);
                 }
                 write_clusters
-                    .extend_from_slice(&new_clusters[new_start_rel..new_start_rel + new_needed]);
+                    .try_extend_from_slice(&new_clusters[new_start_rel..new_start_rel + new_needed])
+                    .map_err(|_| {
+                        let _ = self.free_chain_slice(&mut st, &new_clusters);
+                        FsError::NoMem
+                    })?;
             }
 
             (
@@ -4299,7 +4313,7 @@ impl Inode for Fat32Inode {
         }
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
         let _io = self.io_lock.write();
-        let (written, _) = fs.write_at_with_io_lock(self.ino, Some(offset), data)?;
+        let (written, _) = fs.write_at_with_io_lock(self.ino, Some(offset), None, data)?;
         Ok(written)
     }
 
@@ -4309,7 +4323,27 @@ impl Inode for Fat32Inode {
         }
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
         let _io = self.io_lock.write();
-        fs.write_at_with_io_lock(self.ino, None, data)
+        fs.write_at_with_io_lock(self.ino, None, None, data)
+    }
+
+    fn append_write_aligned(&self, data: &[u8], align: u64) -> Result<(usize, u64), FsError> {
+        if self.is_dir {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        let _io = self.io_lock.write();
+        fs.write_at_with_io_lock(self.ino, None, Some(align), data)
+    }
+
+    fn check_acct_appendable(&self) -> Result<(), FsError> {
+        if self.is_dir {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.fs.upgrade().ok_or(FsError::Io)?;
+        if fs.is_inherently_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        Ok(())
     }
 
     fn truncate(&self, len: u64) -> Result<(), FsError> {
