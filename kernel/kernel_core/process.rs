@@ -29485,7 +29485,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let mut creds_for_exit_uid: Option<Arc<SharedCredentials>> = None;
         let mut captured_exit_uid: Option<u32> = None;
         let had_ptrace_attachments: bool;
-        let has_robust_list: bool;
         let exit_user_ns_id: u64;
         let exit_session_keyring: i32;
         // Removed mmap_snapshot (allocation-free validation)
@@ -29683,7 +29682,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 core::mem::replace(&mut proc.children, AdmittedVec::new(HeapClass::CoreProcess));
             // 获取 clear_child_tid 信息用于线程退出通知
             clear_child_tid = proc.clear_child_tid;
-            has_robust_list = proc.robust_list_head != 0;
             exit_user_ns_id = proc.user_ns.id().raw();
             exit_session_keyring = core::mem::replace(&mut proc.session_keyring, 0);
             generation = proc.generation;
@@ -29851,17 +29849,20 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let _ = request_exit_group_atomic(pid, &group, exit_code);
         }
 
-        // Walk and release userspace robust futexes while the
-        // dying task's address space is still retained. This callback is
-        // deliberately before deferred reaping/free_process_resources(); the
-        // post-reap IPC callback cannot safely dereference the user list.
-        if has_robust_list {
-            notify_robust_futex_cleanup(pid, tgid, generation, robust_owner_tid);
-            process
-                .lock()
-                .futex_cleanup_done
-                .store(true, Ordering::Release);
-        }
+        // Walk and release userspace robust futexes AND PI-futex ownership while
+        // the dying task's address space is still retained, unconditionally on
+        // every exit that did not already complete pre-Zombie futex cleanup
+        // (including PI-only owners with `robust_list_head == 0`). This callback
+        // is deliberately before deferred reaping / `teardown_done` so an
+        // unreaped zombie can never retain PI ownership.
+        run_post_zombie_futex_cleanup_if_needed(
+            &process,
+            pid,
+            tgid,
+            generation,
+            robust_owner_tid,
+            notify_robust_futex_cleanup,
+        );
 
         // N-8: Reclaim thread, process, and unshared session keyrings on exit.
         crate::syscall::cleanup_process_keyrings(
@@ -34426,6 +34427,31 @@ fn run_last_live_pre_zombie_acct_with(
     if let Some(info) = stage_acct_exit_info(process, pid, exit_code) {
         on_acct(&info);
     }
+}
+
+/// Run post-Zombie robust-futex and PI-futex ownership cleanup if pre-Zombie
+/// cleanup did not already complete (`!futex_cleanup_done`), unconditionally
+/// regardless of `robust_list_head` so PI-only non-init non-accounting zombies
+/// always release PI ownership before `teardown_done` (never stranding queued
+/// waiters until reaping).
+fn run_post_zombie_futex_cleanup_if_needed(
+    process: &ProcessArc,
+    pid: ProcessId,
+    tgid: ProcessId,
+    generation: u64,
+    owner_tid: ProcessId,
+    mut on_robust: impl FnMut(ProcessId, ProcessId, u64, ProcessId),
+) -> bool {
+    if process.lock().futex_cleanup_done.load(Ordering::Acquire) {
+        return false;
+    }
+    on_robust(pid, tgid, generation, owner_tid);
+    {
+        let mut proc = process.lock();
+        proc.robust_list_head = 0;
+        proc.futex_cleanup_done.store(true, Ordering::Release);
+    }
+    true
 }
 
 /// Clear `clear_child_tid` in `process`'s address space and wake one futex
@@ -39453,6 +39479,68 @@ mod cap_clone_reconcile_tests {
                 },
             );
             assert_eq!(acct_stages.lock().as_slice(), expected_stages);
+        }
+
+        // A-R12-MAJOR-1: Ordinary non-init, accounting-disabled PI-only exit
+        // (`robust_list_head == 0`, `futex_cleanup_done == false`) MUST still
+        // invoke post-Zombie robust/PI cleanup and publish `futex_cleanup_done`
+        // strictly BEFORE `teardown_done`, and MUST NOT invoke a second cleanup
+        // once `futex_cleanup_done` is already true.
+        {
+            let pi_only = Process::try_new_pcb(
+                43,
+                1,
+                ProcessNameSnapshot::from_parts("pi-only-exit", ""),
+                120,
+            )
+            .expect("alloc pi-only test pcb");
+            let gen = {
+                let mut p = pi_only.lock();
+                p.state = ProcessState::Zombie;
+                p.teardown_claimed.store(true, Ordering::Release);
+                p.robust_list_head = 0;
+                p.generation
+            };
+            let calls = core::sync::atomic::AtomicUsize::new(0);
+            let ran = run_post_zombie_futex_cleanup_if_needed(
+                &pi_only,
+                43,
+                43,
+                gen,
+                43,
+                |pid, tgid, g, tid| {
+                    assert_eq!((pid, tgid, g, tid), (43, 43, gen, 43));
+                    assert!(
+                        !pi_only.lock().teardown_done.load(Ordering::Acquire),
+                        "PI-only cleanup must run strictly before teardown_done"
+                    );
+                    // lint-fetch-add: allow
+                    calls.fetch_add(1, Ordering::AcqRel);
+                },
+            );
+            assert!(
+                ran,
+                "PI-only exit with zero robust_list_head must run post-Zombie cleanup"
+            );
+            assert_eq!(calls.load(Ordering::Acquire), 1);
+            assert!(
+                pi_only.lock().futex_cleanup_done.load(Ordering::Acquire),
+                "post-Zombie PI-only cleanup must publish futex_cleanup_done"
+            );
+            assert!(
+                !pi_only.lock().teardown_done.load(Ordering::Acquire),
+                "futex_cleanup_done is published before teardown_done"
+            );
+            let ran_again =
+                run_post_zombie_futex_cleanup_if_needed(&pi_only, 43, 43, gen, 43, |_, _, _, _| {
+                    // lint-fetch-add: allow
+                    calls.fetch_add(1, Ordering::AcqRel);
+                });
+            assert!(
+                !ran_again,
+                "post-Zombie cleanup must skip when futex_cleanup_done is already set"
+            );
+            assert_eq!(calls.load(Ordering::Acquire), 1);
         }
 
         // A-MAJOR-4: PID 1 CI-EXIT marker coordinator must wait for BOTH

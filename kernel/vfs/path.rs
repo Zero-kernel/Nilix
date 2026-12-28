@@ -797,8 +797,16 @@ pub(crate) struct MountState {
     pub flags: AtomicU64,
     /// Persistent mount propagation mode (`MOUNT_PROP_PRIVATE`, `UNBINDABLE`, `SLAVE`, or `SHARED`).
     pub propagation: AtomicU32,
-    /// Shared/slave propagation peer-group ID (`0` when private/unbindable).
+    /// Shared propagation peer-group ID (`0` when not `SHARED`).
     pub peer_group: AtomicU64,
+    /// Upstream master peer-group ID for slave and Linux shared+slave mounts
+    /// (`0` when this mount does not receive propagation from a master group).
+    pub master_group: AtomicU64,
+    /// Set while a mount is provisionally inserted during a multi-namespace
+    /// mount/bind propagation transaction before commit succeeds; excluded from
+    /// filesystem visibility snapshots (`visible_filesystems`,
+    /// `all_mounted_filesystems`, `try_all_mounted_filesystems`) until cleared.
+    pub tx_unpublished: AtomicBool,
     /// Two-step `MNT_EXPIRE` probe latch (cleared whenever a non-umount operation uses the mount).
     pub expire_marked: AtomicBool,
     /// Set when this mount is lazily detached (`MNT_DETACH`) or unmounted so `..`
@@ -910,6 +918,8 @@ impl MountState {
             flags: AtomicU64::new(flags),
             propagation: AtomicU32::new(propagation),
             peer_group: AtomicU64::new(peer_group),
+            master_group: AtomicU64::new(0),
+            tx_unpublished: AtomicBool::new(false),
             expire_marked: AtomicBool::new(false),
             detached: AtomicBool::new(false),
             unlinked_from_ns: AtomicBool::new(false),
@@ -1485,10 +1495,17 @@ impl Mount {
                     .store(MOUNT_PROP_SHARED, Ordering::Release);
             }
             MOUNT_PROP_SLAVE => {
-                // Linux `do_change_type(MS_SLAVE)`: if the mount has an active
-                // peer group (was shared or slave), become slave of that group;
+                // Linux `do_change_type(MS_SLAVE)`: if the mount belongs to a
+                // shared peer group, demote it to slave of that peer group; if
+                // already slave of a master group, keep that master group;
                 // otherwise an already-private mount remains private.
-                if self.state.peer_group.load(Ordering::Acquire) != 0 {
+                let pg = self.state.peer_group.swap(0, Ordering::AcqRel);
+                if pg != 0 {
+                    self.state.master_group.store(pg, Ordering::Release);
+                    self.state
+                        .propagation
+                        .store(MOUNT_PROP_SLAVE, Ordering::Release);
+                } else if self.state.master_group.load(Ordering::Acquire) != 0 {
                     self.state
                         .propagation
                         .store(MOUNT_PROP_SLAVE, Ordering::Release);
@@ -1500,12 +1517,14 @@ impl Mount {
             }
             MOUNT_PROP_UNBINDABLE => {
                 self.state.peer_group.store(0, Ordering::Release);
+                self.state.master_group.store(0, Ordering::Release);
                 self.state
                     .propagation
                     .store(MOUNT_PROP_UNBINDABLE, Ordering::Release);
             }
             _ => {
                 self.state.peer_group.store(0, Ordering::Release);
+                self.state.master_group.store(0, Ordering::Release);
                 self.state
                     .propagation
                     .store(MOUNT_PROP_PRIVATE, Ordering::Release);
@@ -1516,6 +1535,11 @@ impl Mount {
     #[inline]
     pub(crate) fn peer_group(&self) -> u64 {
         self.state.peer_group.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn master_group(&self) -> u64 {
+        self.state.master_group.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -2073,6 +2097,10 @@ impl NamespaceMountTable {
                 let src_pg = src_mount.peer_group();
                 if src_pg != 0 {
                     cloned.state.peer_group.store(src_pg, Ordering::Release);
+                }
+                let src_mg = src_mount.master_group();
+                if src_mg != 0 {
+                    cloned.state.master_group.store(src_mg, Ordering::Release);
                 }
                 if lock_inherited || src_mount.is_locked() {
                     cloned.mark_locked();
@@ -5266,6 +5294,7 @@ pub(crate) fn render_mountinfo_locks(
         flags: u64,
         propagation: u32,
         peer_group: u64,
+        master_group: u64,
     }
     let mut entries: AdmittedVec<MountInfoRow> = AdmittedVec::new(HeapClass::Procfs);
     entries
@@ -5335,6 +5364,7 @@ pub(crate) fn render_mountinfo_locks(
                     flags: mount.flags(),
                     propagation: mount.propagation(),
                     peer_group: mount.peer_group(),
+                    master_group: mount.master_group(),
                 })
                 .map_err(|_| FsError::NoMem)?;
         }
@@ -5390,11 +5420,16 @@ pub(crate) fn render_mountinfo_locks(
         out.write_str(" ").map_err(|_| FsError::NoMem)?;
         write_mount_opts(&mut out, row.readonly, row.flags)?;
         match row.propagation {
-            MOUNT_PROP_SHARED if row.peer_group != 0 => {
-                write!(&mut out, " shared:{}", row.peer_group).map_err(|_| FsError::NoMem)?;
+            MOUNT_PROP_SHARED => {
+                if row.peer_group != 0 {
+                    write!(&mut out, " shared:{}", row.peer_group).map_err(|_| FsError::NoMem)?;
+                }
+                if row.master_group != 0 {
+                    write!(&mut out, " master:{}", row.master_group).map_err(|_| FsError::NoMem)?;
+                }
             }
-            MOUNT_PROP_SLAVE if row.peer_group != 0 => {
-                write!(&mut out, " master:{}", row.peer_group).map_err(|_| FsError::NoMem)?;
+            MOUNT_PROP_SLAVE if row.master_group != 0 => {
+                write!(&mut out, " master:{}", row.master_group).map_err(|_| FsError::NoMem)?;
             }
             MOUNT_PROP_UNBINDABLE => {
                 out.write_str(" unbindable").map_err(|_| FsError::NoMem)?;

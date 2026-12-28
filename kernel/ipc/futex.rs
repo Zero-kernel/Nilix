@@ -4518,8 +4518,9 @@ enum PiOwnerLiveness {
     /// ([`pi_owner_in_space`]).
     Foreign,
     /// Exiting (`teardown_claimed` before `Zombie`, or `Zombie`/`Terminated`
-    /// before `teardown_done`): futex exit work (robust walk and PI hand-off)
-    /// is in progress or not yet complete.
+    /// while both `futex_cleanup_done` and `teardown_done` remain false):
+    /// futex exit work (robust walk and PI hand-off) is in progress or not yet
+    /// complete.
     Exiting,
     /// Gone, recycled, or its exit work is done.
     Dead,
@@ -11169,12 +11170,13 @@ mod tests {
             .futex_cleanup_done
             .store(false, Ordering::Release);
 
-        // 3) Transitioning to Zombie before `teardown_done` remains `Exiting`.
+        // 3) Transitioning to Zombie while both `futex_cleanup_done` and
+        //    `teardown_done` remain false stays `Exiting`.
         pcb.lock().state = process::ProcessState::Zombie;
         assert_eq!(
             pi_owner_liveness(pid, gen, key, None),
             PiOwnerLiveness::Exiting,
-            "Zombie before teardown_done must remain Exiting"
+            "Zombie with both futex_cleanup_done and teardown_done false must remain Exiting"
         );
 
         // 4) Publishing `teardown_done` transitions liveness to `Dead`.
@@ -11249,6 +11251,27 @@ mod tests {
             {
                 let p = pcb.lock();
                 p.teardown_claimed.store(false, Ordering::Release);
+                p.futex_cleanup_done.store(false, Ordering::Release);
+                p.teardown_done.store(false, Ordering::Release);
+            }
+            let pcb_hook = Arc::clone(&pcb);
+            *TEST_PI_SHARED_REVALIDATE_HOOK.lock() = Some(alloc::boxed::Box::new(move || {
+                let p = pcb_hook.lock();
+                p.teardown_claimed.store(true, Ordering::Release);
+                p.futex_cleanup_done.store(true, Ordering::Release);
+            }));
+            assert_eq!(
+                pi_owner_liveness(pid, gen, shared_key, shared_backing),
+                PiOwnerLiveness::Dead,
+                "shared-backing second PCB revalidation must classify futex_cleanup_done (with teardown_done=false) as Dead"
+            );
+        }
+        {
+            let _clear = ClearHook;
+            {
+                let p = pcb.lock();
+                p.teardown_claimed.store(false, Ordering::Release);
+                p.futex_cleanup_done.store(false, Ordering::Release);
                 p.teardown_done.store(false, Ordering::Release);
             }
             let pcb_hook = Arc::clone(&pcb);
