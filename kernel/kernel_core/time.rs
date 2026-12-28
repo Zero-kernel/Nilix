@@ -2111,6 +2111,8 @@ mod tsc_timekeeper_tests {
             443,
         );
         let mk_seg = || net::FqTxTcpSegment {
+            sock_id: None,
+            conn_gen: 0,
             src_ip: Some(net::Ipv4Addr([10, 0, 7, 1])),
             dst_ip: net::Ipv4Addr([10, 0, 7, 2]),
             net_ns_id: 0,

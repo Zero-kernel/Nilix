@@ -323,6 +323,8 @@ impl TunTapEndpoint {
 
         inject_res.map_err(|e| match e {
             net::TxError::InvalidBuffer => SyscallError::EINVAL,
+            net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
+            net::TxError::QueueFull => SyscallError::EAGAIN,
             net::TxError::NoMemory | net::TxError::NoBuffers => SyscallError::ENOMEM,
             net::TxError::LinkDown => SyscallError::ENETDOWN,
             _ => SyscallError::EIO,

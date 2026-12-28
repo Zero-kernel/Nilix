@@ -435,6 +435,12 @@ impl PollWaitGuard {
         POLL_WAIT_QUEUES[self.slot].drain_wakeups();
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn try_consume_wakeup_for_test(&self) -> bool {
+        POLL_WAIT_QUEUES[self.slot].try_consume_wakeup()
+    }
+
     /// Block until a watched `WaitKey` notifies, `timeout_ns` expires, or a
     /// deliverable signal / kill interrupts the task.
     #[inline]

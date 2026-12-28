@@ -102,6 +102,11 @@ impl WirePacket {
         Ok(packet)
     }
 
+    #[cfg(any(test, not(target_os = "none")))]
+    pub fn try_copy_from_slice_for_test(source: &[u8]) -> Option<Self> {
+        Self::try_copy_from_slice(source).ok()
+    }
+
     /// Allocate one exact packet and copy all parts into it without any later
     /// heap growth. Arithmetic overflow and admission failure both fail closed.
     pub(crate) fn try_from_slices(parts: &[&[u8]]) -> Result<Self, AdmittedAllocError> {
