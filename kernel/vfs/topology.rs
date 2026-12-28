@@ -137,6 +137,17 @@ impl WriteGuard {
     }
 }
 
+// Deferred global-VFS namespace peer-group retirement latch: set only when
+// `VFS.remove_namespace_id()` runs while `TOPOLOGY` is already locked so
+// `WriteGuard::drop()` drains pending retired namespace tables immediately
+// before releasing the exclusive topology write lock.
+static PENDING_GLOBAL_NS_RETIREMENT: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+pub(crate) fn mark_pending_global_ns_retirement() {
+    PENDING_GLOBAL_NS_RETIREMENT.store(true, Ordering::Release);
+}
+
 pub(crate) fn write() -> WriteGuard {
     let lock = acquire_write();
     // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
@@ -160,6 +171,27 @@ pub(crate) fn write() -> WriteGuard {
         prev_structural_seq,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
+}
+
+pub(crate) fn try_write() -> Option<WriteGuard> {
+    let lock = TOPOLOGY.try_write()?;
+    // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
+    TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
+    // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
+    let prev_structural_seq = STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
+    // Monotonic directory DAC generation counter, never an identity. lint-fetch-add: allow
+    DIR_META_GEN.fetch_add(1, Ordering::Release);
+    UNTARGETED_WRITE_ACTIVE.store(true, Ordering::Release);
+    crate::manager::operations::clear_open_path_cache();
+    crate::cache::invalidate_all();
+    Some(WriteGuard {
+        lock: Some(lock),
+        structural: true,
+        untargeted_cache_flush: true,
+        tracks_unlocked_mutation: false,
+        prev_structural_seq,
+        deferred: Mutex::new(core::array::from_fn(|_| None)),
+    })
 }
 
 /// Exclusive VFS structural write transaction for callers that perform explicit
@@ -393,6 +425,9 @@ impl WriteGuard {
 impl Drop for WriteGuard {
     fn drop(&mut self) {
         if let Some(lock) = self.lock.take() {
+            if PENDING_GLOBAL_NS_RETIREMENT.swap(false, Ordering::AcqRel) {
+                crate::manager::VFS.drain_pending_retired_ns_tables_under_write();
+            }
             if self.untargeted_cache_flush {
                 crate::cache::invalidate_all();
                 UNTARGETED_WRITE_ACTIVE.store(false, Ordering::Release);

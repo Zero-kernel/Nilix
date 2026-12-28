@@ -361,12 +361,17 @@ pub struct Vfs {
     /// excluded from filesystem visibility snapshots until a single Release
     /// store publishes the entire transaction atomically across all namespaces.
     tx_committed_seq: core::sync::atomic::AtomicU64,
-    /// Redirect map (`retired_peer_group -> upstream_master_group`, or `0` if
-    /// masterless) recorded whenever the last surviving `SHARED` mount leaves a
-    /// peer group via propagation change, ordinary unmount, or lazy detach.
-    /// Allows detached `open_tree` clones to resolve vacated master groups
-    /// accurately at `mount_setattr` / `move_mount` time. Strictly a leaf lock.
-    retired_peer_groups: RwLock<mm::AdmittedMap<u64, u64>>,
+    /// Weak registry of live detached `PinnedMountTree`s (created by
+    /// `open_tree(OPEN_TREE_CLONE)` or materialized `fsmount` descriptors).
+    /// When the last live `SHARED` mount leaves a peer group, surviving
+    /// detached nodes are updated directly in place (zero allocation at commit
+    /// time, zero unbounded redirect retention when detached trees drop).
+    /// Lock order: `mt_state -> topology -> mount_tables -> table.view -> detached_trees -> tree.nodes`.
+    detached_trees: RwLock<mm::AdmittedVec<alloc::sync::Weak<operations::PinnedMountTree>>>,
+    /// Namespace mount tables removed while `topology` was contended/re-entered;
+    /// drained allocation-free under `topology::write()` on guard drop and
+    /// before subsequent propagation transactions.
+    pending_retired_ns_tables: spin::Mutex<mm::AdmittedVec<Arc<crate::path::NamespaceMountTable>>>,
 }
 
 impl Vfs {

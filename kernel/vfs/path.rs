@@ -1479,20 +1479,36 @@ impl Mount {
 
     /// Promote this mount to `MOUNT_PROP_SHARED`, allocating a fresh peer group
     /// if it does not already belong to one while preserving any existing
-    /// upstream `master_group` (for Linux shared+slave mounts). Demotion and
-    /// privatization (`MS_SLAVE`, `MS_PRIVATE`, `MS_UNBINDABLE`) are handled
-    /// centrally in `Vfs::apply_propagation_change_under_write`.
+    /// upstream `master_group` (for Linux shared+slave mounts). Fails closed
+    /// without publishing `MOUNT_PROP_SHARED` if peer-group ID allocation fails.
+    /// Demotion and privatization (`MS_SLAVE`, `MS_PRIVATE`, `MS_UNBINDABLE`)
+    /// are handled centrally in `Vfs::apply_propagation_change_under_write`.
     #[inline]
-    pub(crate) fn promote_shared(&self) {
+    pub(crate) fn promote_shared(&self) -> Result<(), FsError> {
         if self.state.peer_group.load(Ordering::Acquire) == 0 {
-            if let Ok(pg) = allocate_peer_group_id() {
-                let _ = self.state.peer_group.compare_exchange(
-                    0,
-                    pg,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                );
-            }
+            let pg = allocate_peer_group_id()?;
+            let _ =
+                self.state
+                    .peer_group
+                    .compare_exchange(0, pg, Ordering::AcqRel, Ordering::Acquire);
+        }
+        self.state
+            .propagation
+            .store(MOUNT_PROP_SHARED, Ordering::Release);
+        Ok(())
+    }
+
+    /// Promote this mount to `MOUNT_PROP_SHARED` using a caller-preallocated
+    /// peer-group ID when `peer_group == 0` (infallible once preallocated).
+    #[inline]
+    pub(crate) fn promote_shared_with_pg(&self, preallocated_pg: u64) {
+        if self.state.peer_group.load(Ordering::Acquire) == 0 {
+            let _ = self.state.peer_group.compare_exchange(
+                0,
+                preallocated_pg,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
         }
         self.state
             .propagation
