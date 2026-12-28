@@ -4721,6 +4721,7 @@ impl Inode for WritableBlockDevInode {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
         let _io_guard = self.io_lock.lock();
         self.inner.write_at(offset, data)
     }
@@ -4814,6 +4815,7 @@ impl Inode for ExclBlockDevInode {
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         if self.whole_disk {
+            let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
             let _io_guard = self.io_lock.lock();
             self.inner
                 .write_at_inner(offset, data, Some(&self.dirty_since_rescan))
@@ -5008,7 +5010,9 @@ impl BlockDevInode {
             return Ok(0);
         }
 
-        // Serialize RMW operations to prevent data corruption
+        // Serialize RMW operations with voluntary preemption disabled so
+        // stacked backing swap-in cannot schedule while `rw_lock` is held.
+        let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
         let _guard = self.rw_lock.lock();
         let mut file_offset = offset;
         let mut data_pos = 0usize;

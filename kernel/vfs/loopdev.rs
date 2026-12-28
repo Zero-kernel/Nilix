@@ -730,10 +730,17 @@ impl LoopBlockDevice {
             init = info.lo_init;
         }
 
-        // Fast-reject already-bound loops before scanning partitions.
-        if self_arc.state.read().is_some() {
-            return Err(FsError::Busy);
-        }
+        // Fast-reject already-bound loops and capture `binding_gen` BEFORE
+        // scanning partitions so an intervening bind/write/detach cycle during
+        // the unlocked scan is rejected with `FsError::Again` instead of
+        // publishing stale staged partitions.
+        let snap_gen = {
+            let guard = self_arc.state.read();
+            if guard.is_some() {
+                return Err(FsError::Busy);
+            }
+            self_arc.binding_gen.load(Ordering::Acquire)
+        };
 
         let capacity_sectors = LoopBacking::compute_sectors(st.size, offset, sizelimit, block_size);
 
@@ -823,6 +830,12 @@ impl LoopBlockDevice {
             drop(backing);
             return Err(FsError::Busy);
         }
+        if self_arc.binding_gen.load(Ordering::Acquire) != snap_gen {
+            drop(_ctl);
+            drop(_rescan);
+            drop(backing);
+            return Err(FsError::Again);
+        }
         if used_default_bs && *self_arc.default_block_size.lock() != block_size {
             drop(_ctl);
             drop(_rescan);
@@ -845,6 +858,13 @@ impl LoopBlockDevice {
             drop(_rescan);
             drop(backing);
             return Err(FsError::Busy);
+        }
+        if self_arc.binding_gen.load(Ordering::Acquire) != snap_gen {
+            drop(_mount_guard);
+            drop(_ctl);
+            drop(_rescan);
+            drop(backing);
+            return Err(FsError::Again);
         }
 
         // Swap staged (still retired) partitions into `block` + `devfs` BEFORE
@@ -1112,11 +1132,13 @@ impl LoopBlockDevice {
             None
         };
 
-        // Phase 2: serialize against DM/loop transitions and re-validate snapshot
-        // generation before excluding mounts, DM references, and open partitions.
+        // Phase 2: serialize against DM/loop transitions, re-validate snapshot
+        // generation, and rebuild the authoritative live partition-handle
+        // snapshot under `_rescan` + `_ctl` (excluding any transient window from
+        // a concurrent failed registry swap/rollback).
         let _rescan = RescanAutoclearGuard::lock();
         let _ctl = self_arc.ctl_lock.lock();
-        {
+        let part_devs = {
             let guard = self_arc.state.read();
             let backing = guard.as_ref().ok_or(FsError::NoDevice)?;
             if self_arc.binding_gen.load(Ordering::Acquire) != snap_gen
@@ -1124,7 +1146,8 @@ impl LoopBlockDevice {
             {
                 return Err(FsError::Again);
             }
-        }
+            snapshot_partition_devices(&backing.partitions)
+        };
         let _mount_guard = BlockMountLease::acquire_for_loop_transition(dev_key)?;
         if loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs) {
             return Err(FsError::Busy);
@@ -1259,6 +1282,16 @@ impl LoopBlockDevice {
         if !changed {
             let _rescan = RescanAutoclearGuard::lock();
             let _ctl = self_arc.ctl_lock.lock();
+            let part_devs = {
+                let guard = self_arc.state.read();
+                let backing = guard.as_ref().ok_or(FsError::NoDevice)?;
+                if self_arc.binding_gen.load(Ordering::Acquire) != snap_gen
+                    || !Arc::ptr_eq(&backing.inode, &inode)
+                {
+                    return Err(FsError::Again);
+                }
+                snapshot_partition_devices(&backing.partitions)
+            };
             return BlockMountLease::with_table_lock(|slots| {
                 if BlockMountLease::slots_contain_tree(slots, dev_key)
                     || loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs)
@@ -1309,7 +1342,7 @@ impl LoopBlockDevice {
 
         let _rescan = RescanAutoclearGuard::lock();
         let _ctl = self_arc.ctl_lock.lock();
-        {
+        let part_devs = {
             let guard = self_arc.state.read();
             let backing = guard.as_ref().ok_or(FsError::NoDevice)?;
             if self_arc.binding_gen.load(Ordering::Acquire) != snap_gen
@@ -1317,7 +1350,8 @@ impl LoopBlockDevice {
             {
                 return Err(FsError::Again);
             }
-        }
+            snapshot_partition_devices(&backing.partitions)
+        };
         let _mount_guard = BlockMountLease::acquire_for_loop_transition(dev_key)?;
         if loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs) {
             return Err(FsError::Busy);
@@ -1506,16 +1540,18 @@ impl LoopBlockDevice {
 
         let _rescan = RescanAutoclearGuard::lock();
         let _ctl = self_arc.ctl_lock.lock();
-        {
+        let part_devs = {
             let guard = self_arc.state.read();
             if self_arc.binding_gen.load(Ordering::Acquire) != snap_gen {
                 return Err(FsError::Again);
             }
             match (guard.as_ref(), inode_opt.as_ref()) {
-                (Some(backing), Some(inode)) if Arc::ptr_eq(&backing.inode, inode) => {}
+                (Some(backing), Some(inode)) if Arc::ptr_eq(&backing.inode, inode) => {
+                    snapshot_partition_devices(&backing.partitions)
+                }
                 _ => return Err(FsError::Again),
             }
-        }
+        };
         let _mount_guard = BlockMountLease::acquire_for_loop_transition(dev_key)?;
         if loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs) {
             return Err(FsError::Busy);
@@ -1653,7 +1689,7 @@ impl LoopBlockDevice {
 
         let _rescan = RescanAutoclearGuard::lock();
         let _ctl = self_arc.ctl_lock.lock();
-        {
+        let part_devs = {
             let guard = self_arc.state.read();
             let backing = guard.as_ref().ok_or(FsError::NoDevice)?;
             if self_arc.binding_gen.load(Ordering::Acquire) != snap_gen
@@ -1661,7 +1697,8 @@ impl LoopBlockDevice {
             {
                 return Err(FsError::Again);
             }
-        }
+            snapshot_partition_devices(&backing.partitions)
+        };
         let _mount_guard = BlockMountLease::acquire_for_loop_transition(dev_key)?;
         if loop_is_referenced_by_dm_devs(self_arc.name(), &part_devs) {
             return Err(FsError::Busy);
@@ -1738,7 +1775,7 @@ enum AutoclearOutcome {
 }
 
 /// Request-scoped pinned snapshot of one committed loop binding, geometry, and
-/// backing mount lifetime so multi-vector BIOs and partial-sector RMW writes
+/// backing mount lifetime so multi-vector BIOs and direct byte-range writes
 /// never split across concurrent loop reconfiguration or rebinding.
 struct LoopIoSnapshot {
     inode: Arc<dyn crate::traits::Inode>,
@@ -2851,7 +2888,7 @@ fn retry_pending_autoclears_bounded(advance_epoch: bool, force_scan: bool, max_p
     // Strictly bound synchronous retries per ioctl so sustained unrelated DM
     // retirements or closes cannot starve this caller indefinitely. When the
     // synchronous budget is exhausted with pending work, preserve flags and
-    // hand off asynchronously (`system_wq` with lock-free soft-progress fallback).
+    // hand off asynchronously (`system_wq` with process-context deferred dispatch).
     let budget = max_passes.max(1);
     for pass in 0..budget {
         let start_epoch = DM_RETIRE_EPOCH.load(Ordering::SeqCst);
@@ -5986,5 +6023,405 @@ mod tests {
             data[4096..5120].iter().all(|&b| b == 0),
             "offset 4096 must remain untouched by pinned BIO"
         );
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn loop_set_backing_rejects_intervening_bind_write_detach_cycle() {
+        extern crate std;
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = Arc::new(crate::manager::Vfs::new());
+        let _devfs = vfs.install_test_devfs();
+
+        // Build an image with MBR partition 1 at [64..164).
+        let mut img_bytes = alloc::vec![0u8; 200 * 512];
+        img_bytes[446 + 4] = 0x83;
+        img_bytes[446 + 8..446 + 12].copy_from_slice(&64u32.to_le_bytes());
+        img_bytes[446 + 12..446 + 16].copy_from_slice(&100u32.to_le_bytes());
+        img_bytes[510] = 0x55;
+        img_bytes[511] = 0xAA;
+
+        let inode = Arc::new(GatedFirstOpInode {
+            size: (200 * 512) as u64,
+            data: Mutex::new(img_bytes),
+            stall_on_read: true,
+            stall_on_write: false,
+            stall_before_write: false,
+            short_first_write: false,
+            stalled_once: AtomicBool::new(false),
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        });
+
+        let _p1_cleanup = BlockRegCleanup("loop8p1");
+        let _lo_cleanup = BlockRegCleanup("loop8");
+        let lo_guard = LoopSlotGuard::install(8);
+        let lo = Arc::clone(&lo_guard.dev);
+        let lo_blk: Arc<dyn BlockDevice> = lo.clone();
+        block::register_device(lo_blk.clone()).expect("register loop8");
+        vfs.register_block_device("loop8", lo_blk.clone())
+            .expect("devfs loop8");
+
+        let _release_guard = GoReleaseGuard(&inode.release);
+        lo_guard.set_skip_clear_on_panic(true);
+
+        // Thread 1 begins `set_backing_with_handle_in` with `LO_FLAGS_PARTSCAN`,
+        // scanning the MBR at LBA 0 and stalling before acquiring `BLOCK_RESCAN_LOCK`.
+        let vfs_t = Arc::clone(&vfs);
+        let lo_t = Arc::clone(&lo);
+        let ino_t: Arc<dyn crate::traits::Inode> = inode.clone();
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let t_a = std::thread::spawn(move || {
+            let mut info = LoopInfo64::default();
+            info.lo_flags = LO_FLAGS_PARTSCAN;
+            let res = LoopBlockDevice::set_backing_with_handle_in(
+                &vfs_t,
+                &lo_t,
+                ino_t,
+                None,
+                true,
+                false,
+                Some(&info),
+                Some(512),
+            );
+            let _ = tx_a.send(res);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !inode.entered.load(Ordering::Acquire) {
+            assert!(std::time::Instant::now() < deadline, "scan did not enter");
+            std::thread::yield_now();
+        }
+
+        // While Thread 1 is paused mid-scan, Thread 2 performs a full bind ->
+        // MBR rewrite -> detach cycle on the same loop device, bumping `binding_gen`
+        // twice and returning the device to unbound state.
+        let lo_b = Arc::clone(&lo);
+        let ino_b: Arc<dyn crate::traits::Inode> = inode.clone();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        let t_b = std::thread::spawn(move || {
+            let bind_res = LoopBlockDevice::set_backing(&lo_b, ino_b, false, None, Some(512));
+            let clear_res = LoopBlockDevice::clear_backing(&lo_b);
+            let _ = tx_b.send((bind_res, clear_res));
+        });
+        let (bind_res, clear_res) = rx_b
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("watchdog: intervening bind/clear cycle timed out");
+        t_b.join().expect("join B");
+        assert_eq!(bind_res, Ok(()));
+        assert_eq!(clear_res, Ok(()));
+        assert!(!lo.is_bound());
+
+        // Release Thread 1: it MUST detect the changed `binding_gen`, return
+        // `Err(FsError::Again)`, and NEVER publish stale `loop8p1`!
+        drop(_release_guard);
+        assert_eq!(
+            rx_a.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("Thread 1 bind timeout"),
+            Err(FsError::Again)
+        );
+        t_a.join().expect("join A");
+        lo_guard.set_skip_clear_on_panic(false);
+        assert!(!lo.is_bound());
+        assert!(
+            block::get_device("loop8p1").is_none(),
+            "stale partition must never be published after intervening bind/detach"
+        );
+        let _ = vfs.unregister_block_device("loop8");
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn loop_partition_partial_byte_write_and_inflight_io_block_retirement_and_preserve_bytes() {
+        extern crate std;
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = crate::manager::Vfs::new();
+        let devfs = vfs.install_test_devfs();
+
+        // Image: 200 sectors of 512B; MBR partition 1 at [64..164); sector 64 filled with 0x11.
+        let mut img_bytes = alloc::vec![0u8; 200 * 512];
+        img_bytes[446 + 4] = 0x83;
+        img_bytes[446 + 8..446 + 12].copy_from_slice(&64u32.to_le_bytes());
+        img_bytes[446 + 12..446 + 16].copy_from_slice(&100u32.to_le_bytes());
+        img_bytes[510] = 0x55;
+        img_bytes[511] = 0xAA;
+        img_bytes[64 * 512..65 * 512].fill(0x11);
+
+        let inode = Arc::new(GatedFirstOpInode {
+            size: (200 * 512) as u64,
+            data: Mutex::new(img_bytes),
+            stall_on_read: false,
+            stall_on_write: true,
+            stall_before_write: true,
+            short_first_write: false,
+            stalled_once: AtomicBool::new(false),
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        });
+
+        let _p1_cleanup = BlockRegCleanup("loop9p1");
+        let _lo_cleanup = BlockRegCleanup("loop9");
+        let lo_guard = LoopSlotGuard::install(9);
+        let lo = Arc::clone(&lo_guard.dev);
+        let lo_blk: Arc<dyn BlockDevice> = lo.clone();
+        block::register_device(lo_blk.clone()).expect("register loop9");
+        vfs.register_block_device("loop9", lo_blk.clone())
+            .expect("devfs loop9");
+
+        let mut info = LoopInfo64::default();
+        info.lo_flags = LO_FLAGS_PARTSCAN;
+        let ino_dyn: Arc<dyn crate::traits::Inode> = inode.clone();
+        LoopBlockDevice::set_backing_with_handle_in(
+            &vfs,
+            &lo,
+            ino_dyn,
+            None,
+            true,
+            false,
+            Some(&info),
+            Some(512),
+        )
+        .expect("bind loop9 with PARTSCAN");
+
+        let p1 = block::get_device("loop9p1").expect("loop9p1 registered");
+        let p1_inode = devfs
+            .lookup(&devfs.root_inode(), "loop9p1")
+            .expect("lookup /dev/loop9p1");
+
+        // Part 1: 1-byte write through `/dev/loop9p1` stalls before writing;
+        // concurrent full-sector `write_sync` through whole-loop `loop9` writes
+        // 512 bytes of `0x22` to sector 64 AND concurrent `clear_backing` MUST
+        // fail with `Busy` because in-flight partition I/O holds `inflight_io`!
+        {
+            let _release_guard = GoReleaseGuard(&inode.release);
+            lo_guard.set_skip_clear_on_panic(true);
+
+            let p1_ino_t = Arc::clone(&p1_inode);
+            let (tx_p, rx_p) = std::sync::mpsc::channel();
+            let t_p = std::thread::spawn(move || {
+                let _ = tx_p.send(p1_ino_t.write_at(10, &[0xFF]));
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !inode.entered.load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "partition byte write did not enter"
+                );
+                std::thread::yield_now();
+            }
+
+            // Watchdog-bounded concurrent whole-loop sector write + `clear_backing` probe.
+            let lo_w = Arc::clone(&lo);
+            let (tx_w, rx_w) = std::sync::mpsc::channel();
+            let t_w = std::thread::spawn(move || {
+                let w_res = lo_w.write_sync(64, &[0x22u8; 512]);
+                let clr_res = LoopBlockDevice::clear_backing(&lo_w);
+                let _ = tx_w.send((w_res, clr_res));
+            });
+            let (w_res, clr_res) = rx_w
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("watchdog: concurrent whole-loop write + clear probe timed out");
+            t_w.join().expect("join whole-loop probe");
+            assert_eq!(w_res, Ok(512));
+            assert_eq!(
+                clr_res,
+                Err(FsError::Busy),
+                "in-flight partition I/O must block concurrent retirement / clear_backing"
+            );
+
+            drop(_release_guard);
+            assert_eq!(
+                rx_p.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("partition byte write timeout"),
+                Ok(1)
+            );
+            t_p.join().expect("join partition writer");
+            lo_guard.set_skip_clear_on_panic(false);
+        }
+
+        // Verify byte 10 of sector 64 is `0xFF` and ALL other 511 bytes remain
+        // `0x22` (NEVER reverted to stale `0x11` by a partition-side RMW!).
+        {
+            let data = inode.data.lock();
+            let s64 = &data[64 * 512..65 * 512];
+            assert_eq!(
+                s64[10], 0xFF,
+                "partition 1-byte write landed at sector 64 + 10"
+            );
+            assert!(
+                s64[0..10].iter().all(|&b| b == 0x22) && s64[11..512].iter().all(|&b| b == 0x22),
+                "whole-loop sector write must NEVER be overwritten by stale partition RMW"
+            );
+        }
+
+        // Part 2: Direct Rust `p1.write_sync(0, ...)` (with ZERO open descriptors)
+        // also blocks concurrent `clear_backing` via `inflight_io` so retirement
+        // cannot rebind the loop beneath an admitted partition write!
+        inode.stalled_once.store(false, Ordering::Release);
+        inode.entered.store(false, Ordering::Release);
+        inode.release.store(false, Ordering::Release);
+        {
+            let _release_guard = GoReleaseGuard(&inode.release);
+            lo_guard.set_skip_clear_on_panic(true);
+
+            let p1_t = Arc::clone(&p1);
+            let (tx_d, rx_d) = std::sync::mpsc::channel();
+            let t_d = std::thread::spawn(move || {
+                let _ = tx_d.send(p1_t.write_sync(0, &[0x44u8; 512]));
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !inode.entered.load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "direct partition write_sync did not enter"
+                );
+                std::thread::yield_now();
+            }
+
+            let lo_c = Arc::clone(&lo);
+            let (tx_c, rx_c) = std::sync::mpsc::channel();
+            let t_c = std::thread::spawn(move || {
+                let _ = tx_c.send(LoopBlockDevice::clear_backing(&lo_c));
+            });
+            assert_eq!(
+                rx_c.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("watchdog: clear_backing timed out"),
+                Err(FsError::Busy),
+                "direct Rust partition write_sync must block clear_backing until completion"
+            );
+            t_c.join().expect("join clear probe");
+
+            drop(_release_guard);
+            assert_eq!(
+                rx_d.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("direct partition write_sync timeout"),
+                Ok(512)
+            );
+            t_d.join().expect("join direct writer");
+            lo_guard.set_skip_clear_on_panic(false);
+        }
+
+        LoopBlockDevice::clear_backing(&lo).expect("clear loop9 after in-flight I/O drains");
+        assert!(p1.as_partition_device().unwrap().is_retired());
+        let _ = vfs.unregister_block_device("loop9");
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn loop_rebuilds_authoritative_partition_snapshot_after_concurrent_rollback() {
+        extern crate std;
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = Arc::new(crate::manager::Vfs::new());
+        let _devfs = vfs.install_test_devfs();
+
+        // Image: 200 sectors of 512B; MBR partition 1 at [64..164).
+        let mut img_bytes = alloc::vec![0u8; 200 * 512];
+        img_bytes[446 + 4] = 0x83;
+        img_bytes[446 + 8..446 + 12].copy_from_slice(&64u32.to_le_bytes());
+        img_bytes[446 + 12..446 + 16].copy_from_slice(&100u32.to_le_bytes());
+        img_bytes[510] = 0x55;
+        img_bytes[511] = 0xAA;
+
+        let inode = Arc::new(GatedFirstOpInode {
+            size: (200 * 512) as u64,
+            data: Mutex::new(img_bytes),
+            stall_on_read: true,
+            stall_on_write: false,
+            stall_before_write: false,
+            short_first_write: false,
+            // Pre-arm `stalled_once = true` so initial bind completes without stalling.
+            stalled_once: AtomicBool::new(true),
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        });
+
+        let _p1_cleanup = BlockRegCleanup("loop10p1");
+        let _lo_cleanup = BlockRegCleanup("loop10");
+        let lo_guard = LoopSlotGuard::install(10);
+        let lo = Arc::clone(&lo_guard.dev);
+        let lo_blk: Arc<dyn BlockDevice> = lo.clone();
+        block::register_device(lo_blk.clone()).expect("register loop10");
+        vfs.register_block_device("loop10", lo_blk.clone())
+            .expect("devfs loop10");
+
+        let mut info = LoopInfo64::default();
+        info.lo_flags = LO_FLAGS_PARTSCAN;
+        let ino_dyn: Arc<dyn crate::traits::Inode> = inode.clone();
+        LoopBlockDevice::set_backing_with_handle_in(
+            &vfs,
+            &lo,
+            ino_dyn,
+            None,
+            true,
+            false,
+            Some(&info),
+            Some(512),
+        )
+        .expect("bind loop10 with PARTSCAN");
+
+        let p1 = block::get_device("loop10p1").expect("loop10p1 registered");
+        let p1_part = p1.as_partition_device().expect("partition device");
+
+        // Deterministically simulate the transient rollback window:
+        // 1) Temporarily remove `loop10p1` from `BLOCK_REGISTRY` (matching the
+        //    window during another transaction's `swap_into_registries` before
+        //    a devfs failure rolls `BLOCK_REGISTRY` back).
+        // 2) Start `set_status64_in` (takes unlocked early `part_devs` while
+        //    `loop10p1` is absent, then stalls deterministically in `read_at`).
+        // 3) Once `inode.entered` signals the unlocked snapshot is done,
+        //    restore `loop10p1` into `BLOCK_REGISTRY` and claim an open holder.
+        // 4) Release the scan: the authoritative rebuild under `_rescan` + `_ctl`
+        //    MUST observe restored `loop10p1` and fail with `FsError::Busy`!
+        block::unregister_device("loop10p1").expect("temporarily hide loop10p1");
+        inode.stalled_once.store(false, Ordering::Release);
+        inode.entered.store(false, Ordering::Release);
+        inode.release.store(false, Ordering::Release);
+        {
+            let _release_guard = GoReleaseGuard(&inode.release);
+            lo_guard.set_skip_clear_on_panic(true);
+
+            let vfs_r = Arc::clone(&vfs);
+            let lo_r = Arc::clone(&lo);
+            let (tx_r, rx_r) = std::sync::mpsc::channel();
+            let t_r = std::thread::spawn(move || {
+                let mut next = LoopInfo64::default();
+                next.lo_offset = 512;
+                let _ = tx_r.send(LoopBlockDevice::set_status64_in(&vfs_r, &lo_r, &next));
+            });
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !inode.entered.load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "set_status64 scan did not enter"
+                );
+                std::thread::yield_now();
+            }
+
+            block::register_device(Arc::clone(&p1)).expect("restore loop10p1 after rollback");
+            let holder = PartHolderGuard::acquire(p1_part);
+            drop(_release_guard);
+
+            assert_eq!(
+                rx_r.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("watchdog: set_status64 timed out"),
+                Err(FsError::Busy),
+                "rebuilt authoritative partition snapshot must detect restored held partition"
+            );
+            t_r.join().expect("join rescan thread");
+            assert!(!p1_part.is_retired());
+            assert_eq!(lo.get_status64().expect("status").lo_offset, 0);
+            holder.release();
+            lo_guard.set_skip_clear_on_panic(false);
+        }
+
+        LoopBlockDevice::clear_backing(&lo).expect("clear loop10");
+        assert!(p1_part.is_retired());
+        let _ = vfs.unregister_block_device("loop10");
     }
 }

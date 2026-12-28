@@ -169,6 +169,36 @@ pub use x86_64::structures::paging::PhysFrame;
 #[cfg(feature = "host_harness")]
 pub mod test_harness;
 
+/// RAII guard disabling voluntary kernel preemption (`cond_resched()`) while a
+/// non-IRQ spinlock is held across paths that may reach backing filesystem I/O.
+pub struct PreemptDisableGuard {
+    _not_send: core::marker::PhantomData<*const ()>,
+}
+
+impl PreemptDisableGuard {
+    #[inline]
+    pub fn new() -> Self {
+        cpu_local::current_cpu().preempt_disable();
+        Self {
+            _not_send: core::marker::PhantomData,
+        }
+    }
+}
+
+impl Default for PreemptDisableGuard {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for PreemptDisableGuard {
+    #[inline]
+    fn drop(&mut self) {
+        cpu_local::current_cpu().preempt_enable();
+    }
+}
+
 pub fn init() {
     klog_always!("Memory management module initialized");
 }

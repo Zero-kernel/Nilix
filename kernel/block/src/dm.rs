@@ -1001,7 +1001,7 @@ impl DmTable {
     /// scratch in place through any stacked child `DmDevice`).
     fn write_aligned_unlocked(
         &self,
-        rmw_lock: &Mutex<()>,
+        rmw_lock: &PreemptMutex,
         sector: u64,
         buf: &[u8],
         mut scratch: Option<&mut ZeroizingAdmittedBuf>,
@@ -1296,6 +1296,31 @@ impl Drop for DmInflightGuard {
     }
 }
 
+/// Non-preemptible spinlock disabling voluntary `cond_resched()` before
+/// acquiring the inner lock and re-enabling preemption strictly after unlock,
+/// preventing same-CPU spinlock deadlock if stacked backing I/O enters tmpfs
+/// swap-in retry paths.
+struct PreemptMutex(Mutex<()>);
+
+struct PreemptMutexGuard<'a> {
+    // Field order is load-bearing: `_lock` drops first (unlocking the spinlock),
+    // then `_preempt` drops (re-enabling preemption).
+    _lock: spin::MutexGuard<'a, ()>,
+    _preempt: mm::PreemptDisableGuard,
+}
+
+impl PreemptMutex {
+    const fn new() -> Self {
+        Self(Mutex::new(()))
+    }
+
+    fn lock(&self) -> PreemptMutexGuard<'_> {
+        let _preempt = mm::PreemptDisableGuard::new();
+        let _lock = self.0.lock();
+        PreemptMutexGuard { _lock, _preempt }
+    }
+}
+
 /// Device-mapper virtual block device with atomic live table reload (`active`/`inactive`).
 pub struct DmDevice {
     name: String,
@@ -1306,9 +1331,10 @@ pub struct DmDevice {
     /// Atomic phase hint published strictly inside `state.lock()` so incoming I/O
     /// avoids contending on `state` while draining or suspended.
     phase_hint: AtomicU32,
-    /// Serializes partial-sector byte RMW writes and final write submission.
+    /// Serializes partial-sector byte RMW writes and final write submission
+    /// with voluntary preemption disabled across the critical section.
     /// Always acquired strictly AFTER `begin_io()` on all write paths.
-    rmw_lock: Mutex<()>,
+    rmw_lock: PreemptMutex,
 }
 
 // ============================================================================
@@ -2275,7 +2301,7 @@ impl DmDevice {
             minor: Some(minor),
             state: TicketMutex::new(Self::new_state_unlocked(None)),
             phase_hint: AtomicU32::new(HINT_OPEN),
-            rmw_lock: Mutex::new(()),
+            rmw_lock: PreemptMutex::new(),
         })
         .map_err(|_| BlockError::NoMem)
     }
@@ -2296,7 +2322,7 @@ impl DmDevice {
             minor: None,
             state: TicketMutex::new(Self::new_state_unlocked(None)),
             phase_hint: AtomicU32::new(HINT_OPEN),
-            rmw_lock: Mutex::new(()),
+            rmw_lock: PreemptMutex::new(),
         })
         .map_err(|_| BlockError::NoMem)
     }
@@ -2350,7 +2376,7 @@ impl DmDevice {
             minor: None,
             state: TicketMutex::new(Self::new_state_unlocked(Some(table))),
             phase_hint: AtomicU32::new(HINT_OPEN),
-            rmw_lock: Mutex::new(()),
+            rmw_lock: PreemptMutex::new(),
         })
         .map_err(|_| BlockError::NoMem)
     }

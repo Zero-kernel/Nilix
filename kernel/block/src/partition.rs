@@ -683,7 +683,21 @@ pub fn is_unpartitioned_disk_strict(device: &dyn BlockDevice) -> Result<bool, Bl
 #[derive(Debug, Default)]
 struct PartitionHolderGate {
     open_holders: u32,
+    inflight_io: usize,
     retired: bool,
+}
+
+/// RAII guard pinning one live in-flight I/O against concurrent partition
+/// retirement/rebinding without holding `holder_gate` across backing I/O.
+struct PartitionIoGuard<'a> {
+    part: &'a PartitionBlockDevice,
+}
+
+impl Drop for PartitionIoGuard<'_> {
+    fn drop(&mut self) {
+        let mut g = self.part.holder_gate.lock();
+        g.inflight_io = g.inflight_io.saturating_sub(1);
+    }
 }
 
 /// Block device wrapper representing a bounded slice `[start_lba, start_lba + sector_count)`
@@ -775,6 +789,7 @@ impl PartitionBlockDevice {
             },
             holder_gate: spin::Mutex::new(PartitionHolderGate {
                 open_holders: 0,
+                inflight_io: 0,
                 retired: initial_retired,
             }),
         })
@@ -824,10 +839,11 @@ impl PartitionBlockDevice {
     }
 
     /// Atomically mark this partition as retired when zero open/mount holders
-    /// exist, preventing subsequent opens, mounts, or I/O through stale handles.
+    /// and zero in-flight I/O requests exist, preventing subsequent opens,
+    /// mounts, or I/O through stale handles.
     pub fn try_begin_retire(&self) -> Result<(), BlockError> {
         let mut g = self.holder_gate.lock();
-        if g.retired || g.open_holders > 0 {
+        if g.retired || g.open_holders > 0 || g.inflight_io > 0 {
             return Err(BlockError::Busy);
         }
         g.retired = true;
@@ -841,10 +857,24 @@ impl PartitionBlockDevice {
     }
 
     /// Return `true` iff this partition currently has at least one active open,
-    /// mount, or DM holder reference (non-mutating eligibility probe; callers
-    /// must still call [`Self::try_begin_retire`] before committing teardown).
+    /// mount, DM holder, or in-flight I/O reference (non-mutating eligibility
+    /// probe; callers must still call [`Self::try_begin_retire`] before
+    /// committing teardown).
     pub fn has_open_holders(&self) -> bool {
-        self.holder_gate.lock().open_holders > 0
+        let g = self.holder_gate.lock();
+        g.open_holders > 0 || g.inflight_io > 0
+    }
+
+    /// Admit one in-flight I/O request against `holder_gate`, failing closed
+    /// with `Offline` once retirement has begun and blocking retirement until
+    /// the returned guard drops after parent submission completes.
+    fn try_begin_io(&self) -> Result<PartitionIoGuard<'_>, BlockError> {
+        let mut g = self.holder_gate.lock();
+        if g.retired {
+            return Err(BlockError::Offline);
+        }
+        g.inflight_io = g.inflight_io.checked_add(1).ok_or(BlockError::Busy)?;
+        Ok(PartitionIoGuard { part: self })
     }
 
     /// Return `true` iff this partition has been retired by a live rescan.
@@ -946,12 +976,15 @@ impl BlockDevice for PartitionBlockDevice {
     }
 
     fn submit_bio(&self, mut bio: Bio) -> Result<(), BlockError> {
+        let _io_guard = match self.try_begin_io() {
+            Ok(g) => g,
+            Err(e) => {
+                bio.complete(Err(e));
+                return Err(e);
+            }
+        };
         match bio.op {
             BioOp::Flush => {
-                if self.is_retired() {
-                    bio.complete(Err(BlockError::Offline));
-                    return Err(BlockError::Offline);
-                }
                 return self.parent.submit_bio(bio);
             }
             BioOp::Read | BioOp::Write => {
@@ -999,6 +1032,7 @@ impl BlockDevice for PartitionBlockDevice {
     }
 
     fn read_sync(&self, sector: u64, buf: &mut [u8]) -> Result<usize, BlockError> {
+        let _io_guard = self.try_begin_io()?;
         let ss = self.sector_size as usize;
         if buf.is_empty() || ss == 0 || (buf.len() % ss) != 0 {
             return Err(BlockError::Invalid);
@@ -1009,6 +1043,7 @@ impl BlockDevice for PartitionBlockDevice {
     }
 
     fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+        let _io_guard = self.try_begin_io()?;
         if self.is_read_only() {
             return Err(BlockError::ReadOnly);
         }
@@ -1021,7 +1056,84 @@ impl BlockDevice for PartitionBlockDevice {
         self.parent.write_sync(phys_sector, buf)
     }
 
+    fn read_bytes_at(&self, offset: u64, buf: &mut [u8]) -> Option<Result<usize, BlockError>> {
+        let _io_guard = match self.try_begin_io() {
+            Ok(g) => g,
+            Err(e) => return Some(Err(e)),
+        };
+        if self.parent.sector_size() != self.sector_size {
+            return Some(Err(BlockError::Invalid));
+        }
+        let part_bytes = match self.geometry().map(|g| g.capacity_bytes()) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        if self
+            .start_lba
+            .checked_add(self.sector_count)
+            .is_none_or(|end| end > self.parent.capacity_sectors())
+        {
+            return Some(Err(BlockError::Invalid));
+        }
+        if offset >= part_bytes || buf.is_empty() {
+            return Some(Ok(0));
+        }
+        let limit = usize::try_from(part_bytes - offset).unwrap_or(usize::MAX);
+        let to_read = buf.len().min(limit);
+        let part_base = match self.start_lba.checked_mul(u64::from(self.sector_size)) {
+            Some(b) => b,
+            None => return Some(Err(BlockError::Invalid)),
+        };
+        let parent_off = match part_base.checked_add(offset) {
+            Some(off) => off,
+            None => return Some(Err(BlockError::Invalid)),
+        };
+        self.parent.read_bytes_at(parent_off, &mut buf[..to_read])
+    }
+
+    fn write_bytes_at(&self, offset: u64, data: &[u8]) -> Option<Result<usize, BlockError>> {
+        let _io_guard = match self.try_begin_io() {
+            Ok(g) => g,
+            Err(e) => return Some(Err(e)),
+        };
+        if self.is_read_only() {
+            return Some(Err(BlockError::ReadOnly));
+        }
+        if self.parent.sector_size() != self.sector_size {
+            return Some(Err(BlockError::Invalid));
+        }
+        let part_bytes = match self.geometry().map(|g| g.capacity_bytes()) {
+            Ok(b) => b,
+            Err(e) => return Some(Err(e)),
+        };
+        if self
+            .start_lba
+            .checked_add(self.sector_count)
+            .is_none_or(|end| end > self.parent.capacity_sectors())
+        {
+            return Some(Err(BlockError::Invalid));
+        }
+        if offset >= part_bytes {
+            return Some(Err(BlockError::TooLarge));
+        }
+        let limit = usize::try_from(part_bytes - offset).unwrap_or(usize::MAX);
+        let to_write = data.len().min(limit);
+        if to_write == 0 {
+            return Some(Ok(0));
+        }
+        let part_base = match self.start_lba.checked_mul(u64::from(self.sector_size)) {
+            Some(b) => b,
+            None => return Some(Err(BlockError::Invalid)),
+        };
+        let parent_off = match part_base.checked_add(offset) {
+            Some(off) => off,
+            None => return Some(Err(BlockError::Invalid)),
+        };
+        self.parent.write_bytes_at(parent_off, &data[..to_write])
+    }
+
     fn write_batch_sync(&self, writes: &[(u64, &[u8])]) -> Result<(), BlockError> {
+        let _io_guard = self.try_begin_io()?;
         if self.is_read_only() {
             return Err(BlockError::ReadOnly);
         }
@@ -1047,9 +1159,7 @@ impl BlockDevice for PartitionBlockDevice {
     }
 
     fn flush(&self) -> Result<(), BlockError> {
-        if self.is_retired() {
-            return Err(BlockError::Offline);
-        }
+        let _io_guard = self.try_begin_io()?;
         self.parent.flush()
     }
 
