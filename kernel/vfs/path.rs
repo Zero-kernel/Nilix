@@ -258,8 +258,46 @@ pub(crate) enum RebootSyncClaim {
 /// diagnostics) never suppress final `shutdown_sync()`.
 pub(crate) struct FsLifecycle {
     state: AtomicU64,
+    /// Number of active `MNT_DETACH` finalizers currently finalizing detached
+    /// descendants of this filesystem before releasing this ancestor for
+    /// deferred `PENDING(0)` finalization (A-R25-2 / B-R25-2). Unlike logical
+    /// owners, this barrier does NOT inflate `owners` and is only acquired once
+    /// `attached_owners == 0` (via a `SeqCst` Dekker handshake with
+    /// [`Self::try_acquire_owner`]), guaranteeing zero live mounts or attachable
+    /// trees can concurrently reference this lifecycle while the hold is active.
+    detach_defer_count: core::sync::atomic::AtomicU32,
+    /// Number of live attached/attachable [`FsOwnerGuard`] tokens (mounted in a
+    /// `NamespaceMountTable` or held in a `PinnedMountTree`). Decremented under
+    /// `topology::write()` when a mount is detached or disarmed; dropping an
+    /// already-detached mount's FD never mutates this counter.
+    attached_owners: AtomicU64,
+    #[cfg(test)]
+    reboot_wait_count: core::sync::atomic::AtomicUsize,
     pending_counter: Option<Arc<PendingShutdownCounter>>,
     _charge: HeapCharge,
+}
+
+/// RAII barrier preventing background `drain_pending_fs_shutdowns()`, reboot
+/// `ClaimedPending`, or a competing `MNT_DETACH` from claiming a `PENDING(0)`
+/// ancestor lifecycle while the holding `MNT_DETACH` is still finalizing its
+/// detached descendants (A-R25-2 / B-R25-2).
+pub(crate) struct DetachOrderHoldGuard {
+    lifecycle: Arc<FsLifecycle>,
+}
+
+impl Drop for DetachOrderHoldGuard {
+    fn drop(&mut self) {
+        let prev = self
+            .lifecycle
+            .detach_defer_count
+            .fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
+            self.lifecycle.notify_waiters();
+            if self.lifecycle.is_pending() {
+                kernel_core::bdi_flush::note_pending_fs_shutdown();
+            }
+        }
+    }
 }
 
 impl FsLifecycle {
@@ -272,6 +310,10 @@ impl FsLifecycle {
     ) -> Result<(Arc<Self>, FsOwnerGuard), FsError> {
         let lc = Arc::try_new(Self {
             state: AtomicU64::new(LIFECYCLE_PHASE_ACTIVE | 1),
+            detach_defer_count: core::sync::atomic::AtomicU32::new(0),
+            attached_owners: AtomicU64::new(0),
+            #[cfg(test)]
+            reboot_wait_count: core::sync::atomic::AtomicUsize::new(0),
             pending_counter,
             _charge: charge_arc::<Self>()?,
         })
@@ -344,6 +386,51 @@ impl FsLifecycle {
         (self.state.load(Ordering::Acquire) & LIFECYCLE_REBOOT_BIT) != 0
     }
 
+    #[inline]
+    pub(crate) fn has_detach_order_hold(&self) -> bool {
+        self.detach_defer_count.load(Ordering::Acquire) != 0
+    }
+
+    /// Acquire a zero-owner-impact ancestor ordering barrier iff this lifecycle
+    /// has zero remaining attached/attachable mounts (`attached_owners == 0`).
+    ///
+    /// Uses a `SeqCst` Dekker handshake paired with [`Self::try_acquire_owner`]
+    /// so no concurrent mount acquisition and ancestor order-hold can both
+    /// succeed: while a returned [`DetachOrderHoldGuard`] is live, zero mount
+    /// tables or `PinnedMountTree`s can reference this lifecycle generation,
+    /// structurally ruling out AB-BA deadlocks across concurrent `MNT_DETACH`
+    /// calls on cross-mounted bind aliases.
+    pub(crate) fn try_acquire_detach_order_hold_if_unattached(
+        self: &Arc<Self>,
+    ) -> Option<DetachOrderHoldGuard> {
+        if self.attached_owners.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        // lint-fetch-add: allow
+        self.detach_defer_count.fetch_add(1, Ordering::SeqCst);
+        let guard = DetachOrderHoldGuard {
+            lifecycle: Arc::clone(self),
+        };
+        if self.attached_owners.load(Ordering::SeqCst) != 0 {
+            drop(guard);
+            return None;
+        }
+        Some(guard)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn note_reboot_wait_for_test(&self) {
+        // lint-fetch-add: allow
+        self.reboot_wait_count.fetch_add(1, Ordering::AcqRel);
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn reboot_wait_count_for_test(&self) -> usize {
+        self.reboot_wait_count.load(Ordering::Acquire)
+    }
+
     #[cfg(test)]
     #[inline]
     pub(crate) fn owner_count_for_test(&self) -> u64 {
@@ -381,12 +468,20 @@ impl FsLifecycle {
     }
 
     pub(crate) fn wait_until_not_finalizing_or_rebooting(&self) {
-        self.wait_while(|lc| lc.is_finalizing() || lc.is_reboot_syncing());
+        self.wait_while(|lc| {
+            lc.is_finalizing()
+                || lc.is_reboot_syncing()
+                || (lc.is_pending() && lc.has_detach_order_hold())
+        });
     }
 
     /// Acquire one additional logical owner (`MountState` or `PinnedMountNode`).
-    /// Fails with `FsError::Busy` if the lifecycle is unpublished or no longer `ACTIVE`.
+    /// Fails with `FsError::Busy` if the lifecycle is unpublished, no longer
+    /// `ACTIVE`, or actively held under an unattached ancestor detach barrier.
     pub(crate) fn try_acquire_owner(self: &Arc<Self>) -> Result<FsOwnerGuard, FsError> {
+        if self.detach_defer_count.load(Ordering::Acquire) != 0 {
+            return Err(FsError::Busy);
+        }
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
             let phase = cur & LIFECYCLE_PHASE_MASK;
@@ -405,7 +500,14 @@ impl FsLifecycle {
                 .state
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => return Ok(FsOwnerGuard::new(Arc::clone(self))),
+                Ok(_) => {
+                    let guard = FsOwnerGuard::new(Arc::clone(self));
+                    if self.detach_defer_count.load(Ordering::SeqCst) != 0 {
+                        drop(guard);
+                        return Err(FsError::Busy);
+                    }
+                    return Ok(guard);
+                }
                 Err(actual) => cur = actual,
             }
         }
@@ -599,9 +701,16 @@ impl FsLifecycle {
                 }
             } else {
                 // Sole remaining logical owners belong to this idle detach
-                // batch. Transition directly to `FINALIZING(0) | reboot_bit`
-                // so neither `drain_pending_fs_shutdowns()` nor a finishing
-                // reboot sweep can steal finalization out of topological order.
+                // batch. If another `MNT_DETACH` holds an ancestor ordering
+                // barrier on this lifecycle while finalizing its descendants,
+                // defer to drop (`PENDING(0)`) so we wait until that barrier
+                // releases. Otherwise transition directly to
+                // `FINALIZING(0) | reboot_bit` so neither
+                // `drain_pending_fs_shutdowns()` nor a finishing reboot sweep
+                // can steal finalization out of topological order.
+                if self.has_detach_order_hold() {
+                    return DetachBatchClaim::DeferToDrop;
+                }
                 let next = LIFECYCLE_PHASE_FINALIZING | reboot_bit | published_bit;
                 match self.state.compare_exchange_weak(
                     cur,
@@ -631,7 +740,7 @@ impl FsLifecycle {
             let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
             match phase {
                 LIFECYCLE_PHASE_PENDING => {
-                    if reboot_bit != 0 {
+                    if reboot_bit != 0 || self.has_detach_order_hold() {
                         return PendingClaim::WaitBusy;
                     }
                     match self.state.compare_exchange_weak(
@@ -672,6 +781,9 @@ impl FsLifecycle {
                 return RebootSyncClaim::Wait;
             }
             if phase == LIFECYCLE_PHASE_PENDING {
+                if self.has_detach_order_hold() {
+                    return RebootSyncClaim::Wait;
+                }
                 match self.state.compare_exchange_weak(
                     cur,
                     LIFECYCLE_PHASE_FINALIZING | LIFECYCLE_PUBLISHED_BIT,
@@ -839,20 +951,26 @@ impl FsLifecycle {
     }
 }
 
+const OWNER_GUARD_DISARMED: u8 = 0;
+const OWNER_GUARD_ATTACHED: u8 = 1;
+const OWNER_GUARD_DETACHED: u8 = 2;
+
 /// RAII logical ownership token attached 1-to-1 to each [`MountState`] and each
 /// `PinnedMountNode`. Never implements infallible `Clone`; acquiring another
 /// logical owner must go through [`FsLifecycle::try_acquire_owner`].
 pub(crate) struct FsOwnerGuard {
     lifecycle: Arc<FsLifecycle>,
-    released: AtomicBool,
+    state: core::sync::atomic::AtomicU8,
 }
 
 impl FsOwnerGuard {
     #[inline]
     fn new(lifecycle: Arc<FsLifecycle>) -> Self {
+        // lint-fetch-add: allow
+        lifecycle.attached_owners.fetch_add(1, Ordering::SeqCst);
         Self {
             lifecycle,
-            released: AtomicBool::new(false),
+            state: core::sync::atomic::AtomicU8::new(OWNER_GUARD_ATTACHED),
         }
     }
 
@@ -861,11 +979,37 @@ impl FsOwnerGuard {
         &self.lifecycle
     }
 
+    /// Transition an armed attached mount token to detached state once removed
+    /// from its `NamespaceMountTable` under `topology::write()`, decrementing
+    /// `attached_owners` immediately while keeping its logical owner armed
+    /// until the final `Arc<Mount>` drops.
+    #[inline]
+    pub(crate) fn mark_detached(&self) {
+        if self
+            .state
+            .compare_exchange(
+                OWNER_GUARD_ATTACHED,
+                OWNER_GUARD_DETACHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            self.lifecycle
+                .attached_owners
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
     /// Disarm this token WITHOUT decrementing `lifecycle` — used only after an
     /// atomic batch transition already accounted for this owner.
     #[inline]
     pub(crate) fn disarm(&self) {
-        self.released.store(true, Ordering::Release);
+        if self.state.swap(OWNER_GUARD_DISARMED, Ordering::AcqRel) == OWNER_GUARD_ATTACHED {
+            self.lifecycle
+                .attached_owners
+                .fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     /// Cancel an unpublished owner acquired before mount publication failed.
@@ -873,8 +1017,13 @@ impl FsOwnerGuard {
     /// unpublished singleton entry from `Vfs::fs_registry`.
     #[inline]
     pub(crate) fn cancel_unpublished(self) -> (Arc<FsLifecycle>, bool) {
-        let was_armed = !self.released.swap(true, Ordering::AcqRel);
-        let sole = if was_armed {
+        let prev = self.state.swap(OWNER_GUARD_DISARMED, Ordering::AcqRel);
+        if prev == OWNER_GUARD_ATTACHED {
+            self.lifecycle
+                .attached_owners
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+        let sole = if prev != OWNER_GUARD_DISARMED {
             self.lifecycle.cancel_unpublished_owner()
         } else {
             false
@@ -885,7 +1034,13 @@ impl FsOwnerGuard {
 
 impl Drop for FsOwnerGuard {
     fn drop(&mut self) {
-        if !self.released.swap(true, Ordering::AcqRel) {
+        let prev = self.state.swap(OWNER_GUARD_DISARMED, Ordering::AcqRel);
+        if prev == OWNER_GUARD_ATTACHED {
+            self.lifecycle
+                .attached_owners
+                .fetch_sub(1, Ordering::SeqCst);
+        }
+        if prev != OWNER_GUARD_DISARMED {
             self.lifecycle.release_owner_on_drop();
         }
     }

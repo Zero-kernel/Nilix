@@ -159,6 +159,16 @@ impl OverlayLayer {
     }
 }
 
+/// Backing mount pins and writer guards held while an [`OverlayFs`] mount is
+/// live, released deterministically in [`FileSystem::on_finalized`] so
+/// transient `Arc<dyn FileSystem>` snapshots never keep backing mounts busy or
+/// suppress final `shutdown_sync()` errors on backing bind aliases (B-R25-1).
+struct OverlayBackingPins {
+    _mounts: AdmittedVec<Arc<crate::path::Mount>>,
+    _upper_writer_guard: Option<crate::path::MountWriterGuard>,
+    _work_writer_guard: Option<crate::path::MountWriterGuard>,
+}
+
 /// OverlayFS mount instance implementing `FileSystem`.
 pub struct OverlayFs {
     fs_id: u64,
@@ -186,10 +196,9 @@ pub struct OverlayFs {
     live_upper_inodes: RwLock<AdmittedMap<u64, Weak<OverlayInode>>>,
     root: Arc<OverlayInode>,
     self_weak: spin::Once<Weak<OverlayFs>>,
-    /// Active writer guards on `upper` (and `work` when on a distinct bind mount)
-    /// so backing mounts cannot be remounted `MS_RDONLY` while mounted writable.
-    _upper_writer_guard: Option<crate::path::MountWriterGuard>,
-    _work_writer_guard: Option<crate::path::MountWriterGuard>,
+    /// Pinned backing mounts and writer guards, cleared on terminal
+    /// [`FileSystem::on_finalized`] outside all VFS locks.
+    backing_pins: spin::Mutex<Option<OverlayBackingPins>>,
     /// Whether this OverlayFS instance was mounted inside a non-root user
     /// namespace. When true, copy-up strips setuid/setgid bits and assigns the
     /// mounter's mapped UID/GID rather than preserving arbitrary lower ownership.
@@ -1042,6 +1051,44 @@ impl OverlayFs {
             || work.as_ref().is_some_and(layer_is_userspace_blocking)
             || lowers.as_slice().iter().any(layer_is_userspace_blocking);
 
+        let mut lowers = lowers;
+        let mut upper = upper;
+        let mut work = work;
+        let mut pinned_mounts: AdmittedVec<Arc<crate::path::Mount>> =
+            AdmittedVec::new(HeapClass::Vfs);
+        let pin_count = lowers
+            .as_slice()
+            .iter()
+            .filter(|l| l.mount.is_some())
+            .count()
+            + usize::from(upper.as_ref().is_some_and(|l| l.mount.is_some()))
+            + usize::from(work.as_ref().is_some_and(|l| l.mount.is_some()));
+        if pin_count > 0 {
+            pinned_mounts
+                .try_reserve_exact(pin_count)
+                .map_err(|_| FsError::NoMem)?;
+            if let Some(ref mut u) = upper {
+                if let Some(m) = u.mount.take() {
+                    pinned_mounts.push_reserved(m).map_err(|_| FsError::NoMem)?;
+                }
+            }
+            if let Some(ref mut w) = work {
+                if let Some(m) = w.mount.take() {
+                    pinned_mounts.push_reserved(m).map_err(|_| FsError::NoMem)?;
+                }
+            }
+            for l in lowers.as_mut_slice() {
+                if let Some(m) = l.mount.take() {
+                    pinned_mounts.push_reserved(m).map_err(|_| FsError::NoMem)?;
+                }
+            }
+        }
+        let backing_pins = spin::Mutex::new(Some(OverlayBackingPins {
+            _mounts: pinned_mounts,
+            _upper_writer_guard: upper_writer_guard,
+            _work_writer_guard: work_writer_guard,
+        }));
+
         let fs = Arc::try_new(Self {
             fs_id,
             stack_depth,
@@ -1059,8 +1106,7 @@ impl OverlayFs {
             live_upper_inodes: RwLock::new(AdmittedMap::new(HeapClass::Vfs)),
             root,
             self_weak: spin::Once::new(),
-            _upper_writer_guard: upper_writer_guard,
-            _work_writer_guard: work_writer_guard,
+            backing_pins,
             unpriv_userns: AtomicBool::new(false),
             mounter_uid: AtomicU32::new(0),
             mounter_gid: AtomicU32::new(0),
@@ -4646,6 +4692,11 @@ impl FileSystem for OverlayFs {
         } else {
             Ok(())
         }
+    }
+
+    fn on_finalized(&self) {
+        let pins = self.backing_pins.lock().take();
+        drop(pins);
     }
 
     fn check_io_health(&self) -> Result<(), FsError> {
