@@ -2912,6 +2912,7 @@ fn fork_prepare_child_state(
                 .map(Arc::clone)
                 .unwrap_or_else(|| Arc::clone(&parent_mm.user_ns)),
             elf_charged_bytes: parent_mm.elf_charged_bytes,
+            elf_unfaulted_pages: parent_mm.elf_unfaulted_pages,
             // Inherit the page-table-frame kmem charge. The child
             // builds its OWN page tables (so the value, like elf, is a copy of
             // the parent's) and its last-exit uncharges this; the matching
@@ -5608,6 +5609,38 @@ pub fn handle_elf_demand_page_fault(
     is_write: bool,
     is_exec: bool,
 ) -> Result<bool, ElfDemandFaultError> {
+    handle_elf_demand_page_fault_inner(pid, None, page_base, expected_exec_gen, is_write, is_exec)
+}
+
+/// Generation-pinned variant of [`handle_elf_demand_page_fault`] for remote
+/// callers (`ptrace`, `process_vm_readv`/`writev`) so PID recycling cannot
+/// fault into an unrelated process.
+pub fn handle_elf_demand_page_fault_checked(
+    pid: ProcessId,
+    expected_target_gen: u64,
+    page_base: usize,
+    expected_exec_gen: u64,
+    is_write: bool,
+    is_exec: bool,
+) -> Result<bool, ElfDemandFaultError> {
+    handle_elf_demand_page_fault_inner(
+        pid,
+        Some(expected_target_gen),
+        page_base,
+        expected_exec_gen,
+        is_write,
+        is_exec,
+    )
+}
+
+fn handle_elf_demand_page_fault_inner(
+    pid: ProcessId,
+    expected_target_gen: Option<u64>,
+    page_base: usize,
+    expected_exec_gen: u64,
+    is_write: bool,
+    is_exec: bool,
+) -> Result<bool, ElfDemandFaultError> {
     let page_base = page_base & !0xfff;
     let virt = VirtAddr::new(page_base as u64);
     let process = get_process(pid).ok_or(ElfDemandFaultError::Fatal)?;
@@ -5621,7 +5654,10 @@ pub fn handle_elf_demand_page_fault(
     }
     let (demand_source, backing, seg_vaddr, file_offset, filesz, prot_write, prot_exec, cgroup_id) = {
         let proc = process.lock();
-        if proc.state == crate::process::ProcessState::Terminated || proc.memory_space == 0 {
+        if proc.state == crate::process::ProcessState::Terminated
+            || proc.memory_space == 0
+            || expected_target_gen.is_some_and(|g| proc.generation != g)
+        {
             return Err(ElfDemandFaultError::Fatal);
         }
         let root_phys = proc.memory_space as u64;
@@ -5826,27 +5862,14 @@ pub fn handle_elf_demand_page_fault(
     // VMA length upfront into `mm.vm_charged_bytes` during `sys_mmap` / `mprotect`
     // Path A (matching `LAZY_ANON`), so they must not double-charge per faulted page.
     let needs_per_page_charge = !matches!(demand_source, DemandSource::PrivateFile { .. });
-    if needs_per_page_charge && crate::cgroup::try_charge_memory(cgroup_id, 4096).is_err() {
-        frame_alloc.deallocate_frame(frame);
-        return Err(ElfDemandFaultError::Fatal);
-    }
-
-    // Demand-paged read-only `MAP_SHARED` file frames are classified as shared
-    // leaves during `fork()` (`stage_shared_slot` requires `PAGE_REF_COUNT >= 1`).
-    // Admit the initial refcount `0 -> 1` before publishing the PTE so concurrent
-    // `fork()` increments it cleanly (`1 -> 2`) and teardown frees the frame only
-    // when the final process unmaps it.
     let frame_phys = frame.start_address().as_u64() as usize;
     let tracked_shared = matches!(demand_source, DemandSource::SharedFile { .. });
-    if tracked_shared && PAGE_REF_COUNT.track_shared_frame(frame_phys).is_err() {
-        if needs_per_page_charge {
-            crate::cgroup::uncharge_memory(cgroup_id, 4096);
-        }
-        frame_alloc.deallocate_frame(frame);
-        return Err(ElfDemandFaultError::Fatal);
-    }
 
     // Step 3: Re-lock Process -> MmState -> AS_PT_LOCK and install the leaf PTE.
+    // Charge admission and shared-frame tracking run inside Step 3 *after*
+    // confirming the page is still absent so concurrent first faults on the
+    // same page at the exact cgroup limit serialize into `AlreadyMapped`
+    // instead of returning a spurious `Fatal`.
     enum InstallOutcome {
         Mapped(bool),
         AlreadyMapped,
@@ -5855,8 +5878,13 @@ pub fn handle_elf_demand_page_fault(
         Fatal,
     }
     let outcome = {
+        let mut charged_data = false;
+        let mut tracked_shared_ref = false;
         let proc = process.lock();
-        if proc.state == crate::process::ProcessState::Terminated || proc.memory_space == 0 {
+        if proc.state == crate::process::ProcessState::Terminated
+            || proc.memory_space == 0
+            || expected_target_gen.is_some_and(|g| proc.generation != g)
+        {
             InstallOutcome::Fatal
         } else if proc.cgroup_id != cgroup_id {
             InstallOutcome::Retry
@@ -5935,92 +5963,141 @@ pub fn handle_elf_demand_page_fault(
                     }
                 }
             };
-            if !still_valid {
+            let res = if !still_valid {
                 InstallOutcome::Retry
             } else {
-                // Clear UNFAULTED before installing any demand-file PTE while
-                // `mm` is held so munmap/mprotect/IMA always observe resident pages.
-                if matches!(
-                    demand_source,
-                    DemandSource::PrivateFile { .. } | DemandSource::SharedFile { .. }
-                ) {
-                    let mut cleared_unfaulted = false;
-                    if let Some((&mb, slot)) = mm.mmap_regions.range_mut(..=page_base).next_back() {
-                        if page_base < mb.saturating_add(slot.len()) && slot.is_unfaulted() {
-                            slot.clear_unfaulted();
-                            cleared_unfaulted = true;
-                        }
-                    }
-                    if cleared_unfaulted {
-                        mm.mark_vma_dirty();
-                    }
-                }
-                let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-                if prot_write {
-                    flags |= PageTableFlags::WRITABLE;
-                }
-                if !prot_exec {
-                    flags |= PageTableFlags::NO_EXECUTE;
-                }
-                let page = Page::<Size4KiB>::containing_address(virt);
-                let mut pt_rec = ElfDemandPtRecorder::new();
-                enum MapStep {
-                    Ok,
-                    AlreadyMapped,
-                    OutOfMemory,
-                    Failed,
-                }
-                let rmap_flags = match demand_source {
-                    DemandSource::SharedFile { .. } => mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED,
-                    // Demand-loaded ELF and private file frames are private buddy copies
-                    // (matching eager `populate_file_private_pages`), not shared file pages.
-                    DemandSource::Elf | DemandSource::PrivateFile { .. } => mm::RMAP_FLAG_ANON,
+                let already_mapped = unsafe {
+                    mm::page_table::with_user_root_manager_sync(root_phys, user_root_phys, |mgr| {
+                        (mgr.translate_with_flags(virt).is_some(), false)
+                    })
                 };
-                let map_res = unsafe {
-                    mm::page_table::with_user_root_manager_sync(
-                        root_phys,
-                        user_root_phys,
-                        |mgr| -> (MapStep, bool) {
-                            if mgr.translate_with_flags(virt).is_some() {
-                                return (MapStep::AlreadyMapped, false);
-                            }
-                            match mgr.map_page_with_rmap_flags(
-                                page,
-                                frame,
-                                flags,
-                                rmap_flags,
-                                &mut pt_rec,
-                            ) {
-                                Ok(()) => (MapStep::Ok, true),
-                                Err(mm::page_table::MapError::FrameAllocationFailed) => {
-                                    (MapStep::OutOfMemory, false)
+                if already_mapped == Some(true) {
+                    InstallOutcome::AlreadyMapped
+                } else if already_mapped.is_none() {
+                    InstallOutcome::Retry
+                } else if needs_per_page_charge
+                    && crate::cgroup::try_charge_memory(cgroup_id, 4096).is_err()
+                {
+                    InstallOutcome::Fatal
+                } else {
+                    charged_data = needs_per_page_charge;
+                    // Demand-paged read-only `MAP_SHARED` file frames are classified as shared
+                    // leaves during `fork()` (`stage_shared_slot` requires `PAGE_REF_COUNT >= 1`).
+                    // Admit the initial refcount `0 -> 1` before publishing the PTE so concurrent
+                    // `fork()` increments it cleanly (`1 -> 2`) and teardown frees the frame only
+                    // when the final process unmaps it.
+                    if tracked_shared && PAGE_REF_COUNT.track_shared_frame(frame_phys).is_err() {
+                        InstallOutcome::Fatal
+                    } else {
+                        tracked_shared_ref = tracked_shared;
+                        // Clear UNFAULTED before installing any demand-file PTE while
+                        // `mm` is held so munmap/mprotect/IMA always observe resident pages.
+                        if matches!(
+                            demand_source,
+                            DemandSource::PrivateFile { .. } | DemandSource::SharedFile { .. }
+                        ) {
+                            let mut cleared_unfaulted = false;
+                            if let Some((&mb, slot)) =
+                                mm.mmap_regions.range_mut(..=page_base).next_back()
+                            {
+                                if page_base < mb.saturating_add(slot.len()) && slot.is_unfaulted()
+                                {
+                                    slot.clear_unfaulted();
+                                    cleared_unfaulted = true;
                                 }
-                                Err(_) => (MapStep::Failed, false),
                             }
-                        },
-                    )
-                };
-                if pt_rec.count > 0 {
-                    let pt_bytes = (pt_rec.count as u64).saturating_mul(4096);
-                    crate::cgroup::charge_memory_forced(cgroup_id, pt_bytes);
-                    mm.record_shared_fault_pt_charge(&pt_rec.used, pt_bytes);
-                }
-                match map_res {
-                    Some(MapStep::Ok) => {
-                        if needs_per_page_charge {
-                            mm.elf_charged_bytes = mm.elf_charged_bytes.saturating_add(4096);
-                        } else if matches!(demand_source, DemandSource::PrivateFile { .. }) {
-                            mm.private_file_resident_pages =
-                                mm.private_file_resident_pages.saturating_add(1);
+                            if cleared_unfaulted {
+                                mm.mark_vma_dirty();
+                            }
                         }
-                        InstallOutcome::Mapped(is_current_as)
+                        let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+                        if prot_write {
+                            flags |= PageTableFlags::WRITABLE;
+                        }
+                        if !prot_exec {
+                            flags |= PageTableFlags::NO_EXECUTE;
+                        }
+                        let page = Page::<Size4KiB>::containing_address(virt);
+                        let mut pt_rec = ElfDemandPtRecorder::new();
+                        enum MapStep {
+                            Ok,
+                            AlreadyMapped,
+                            OutOfMemory,
+                            Failed,
+                        }
+                        let rmap_flags = match demand_source {
+                            DemandSource::SharedFile { .. } => {
+                                mm::RMAP_FLAG_FILE | mm::RMAP_FLAG_SHARED
+                            }
+                            // Demand-loaded ELF and private file frames are private buddy copies
+                            // (matching eager `populate_file_private_pages`), not shared file pages.
+                            DemandSource::Elf | DemandSource::PrivateFile { .. } => {
+                                mm::RMAP_FLAG_ANON
+                            }
+                        };
+                        let map_res = unsafe {
+                            mm::page_table::with_user_root_manager_sync(
+                                root_phys,
+                                user_root_phys,
+                                |mgr| -> (MapStep, bool) {
+                                    if mgr.translate_with_flags(virt).is_some() {
+                                        return (MapStep::AlreadyMapped, false);
+                                    }
+                                    match mgr.map_page_with_rmap_flags(
+                                        page,
+                                        frame,
+                                        flags,
+                                        rmap_flags,
+                                        &mut pt_rec,
+                                    ) {
+                                        Ok(()) => (MapStep::Ok, true),
+                                        Err(mm::page_table::MapError::FrameAllocationFailed) => {
+                                            (MapStep::OutOfMemory, false)
+                                        }
+                                        Err(_) => (MapStep::Failed, false),
+                                    }
+                                },
+                            )
+                        };
+                        if pt_rec.count > 0 {
+                            let pt_bytes = (pt_rec.count as u64).saturating_mul(4096);
+                            crate::cgroup::charge_memory_forced(cgroup_id, pt_bytes);
+                            mm.record_shared_fault_pt_charge(&pt_rec.used, pt_bytes);
+                        }
+                        match map_res {
+                            Some(MapStep::Ok) => {
+                                if needs_per_page_charge {
+                                    mm.commit_elf_demand_page_charge(matches!(
+                                        demand_source,
+                                        DemandSource::Elf
+                                    ));
+                                } else if matches!(demand_source, DemandSource::PrivateFile { .. })
+                                {
+                                    mm.private_file_resident_pages =
+                                        mm.private_file_resident_pages.saturating_add(1);
+                                }
+                                InstallOutcome::Mapped(is_current_as)
+                            }
+                            Some(MapStep::AlreadyMapped) => InstallOutcome::AlreadyMapped,
+                            Some(MapStep::OutOfMemory) => InstallOutcome::NeedsReclaim,
+                            Some(MapStep::Failed) => InstallOutcome::Fatal,
+                            None => InstallOutcome::Retry,
+                        }
                     }
-                    Some(MapStep::AlreadyMapped) => InstallOutcome::AlreadyMapped,
-                    Some(MapStep::OutOfMemory) => InstallOutcome::NeedsReclaim,
-                    Some(MapStep::Failed) => InstallOutcome::Fatal,
-                    None => InstallOutcome::Retry,
+                }
+            };
+            // Roll back any provisional refcount / cgroup data charge BEFORE
+            // releasing `mm` so a racing fault cannot observe an absent PTE
+            // while this failed attempt's charge is still outstanding.
+            if !matches!(res, InstallOutcome::Mapped(_)) {
+                if tracked_shared_ref {
+                    let _ = PAGE_REF_COUNT.release(frame_phys);
+                }
+                if charged_data {
+                    crate::cgroup::uncharge_memory(cgroup_id, 4096);
                 }
             }
+            res
         }
     };
 
@@ -6032,32 +6109,14 @@ pub fn handle_elf_demand_page_fault(
             Ok(true)
         }
         InstallOutcome::AlreadyMapped => {
-            if tracked_shared {
-                let _ = PAGE_REF_COUNT.release(frame_phys);
-            }
-            if needs_per_page_charge {
-                crate::cgroup::uncharge_memory(cgroup_id, 4096);
-            }
             frame_alloc.deallocate_frame(frame);
             Ok(false)
         }
         InstallOutcome::Retry => {
-            if tracked_shared {
-                let _ = PAGE_REF_COUNT.release(frame_phys);
-            }
-            if needs_per_page_charge {
-                crate::cgroup::uncharge_memory(cgroup_id, 4096);
-            }
             frame_alloc.deallocate_frame(frame);
             Err(ElfDemandFaultError::Retry)
         }
         InstallOutcome::NeedsReclaim => {
-            if tracked_shared {
-                let _ = PAGE_REF_COUNT.release(frame_phys);
-            }
-            if needs_per_page_charge {
-                crate::cgroup::uncharge_memory(cgroup_id, 4096);
-            }
             frame_alloc.deallocate_frame(frame);
             if reclaim_for_page_fault() {
                 Err(ElfDemandFaultError::Retry)
@@ -6066,12 +6125,6 @@ pub fn handle_elf_demand_page_fault(
             }
         }
         InstallOutcome::Fatal => {
-            if tracked_shared {
-                let _ = PAGE_REF_COUNT.release(frame_phys);
-            }
-            if needs_per_page_charge {
-                crate::cgroup::uncharge_memory(cgroup_id, 4096);
-            }
             frame_alloc.deallocate_frame(frame);
             Err(ElfDemandFaultError::Fatal)
         }

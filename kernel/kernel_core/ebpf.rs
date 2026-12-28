@@ -2602,6 +2602,15 @@ pub trait BpfMapRuntime: Send + Sync {
     fn lookup_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, out: &mut [u8]) -> bool {
         self.lookup_copy_cpu(key, cpu_id, out)
     }
+    /// Non-blocking IRQ-safe `DEVMAP` target lookup returning `(ifindex, link_gen)`.
+    fn lookup_devmap_target_irq(&self, key: &[u8]) -> Option<(u32, u64)> {
+        let mut out = [0u8; 4];
+        if self.lookup_copy_cpu_irq(key, 0, &mut out) {
+            Some((u32::from_ne_bytes(out), 0))
+        } else {
+            None
+        }
+    }
     /// Non-blocking, zero-allocation IRQ/trap-safe per-CPU map update (`try_lock`-only).
     fn update_copy_cpu_irq(&self, key: &[u8], cpu_id: u32, val: &[u8], flags: u64) -> i64 {
         self.update_copy_cpu(key, cpu_id, val, flags)
@@ -2815,6 +2824,9 @@ pub struct BpfExecEnv<'a> {
     /// Packed `(kind: u32 << 32) | (target: u32)` populated by `bpf_redirect`
     /// and `bpf_redirect_map` (`0` = none, `1` = dev ifindex, `2` = cpu index).
     xdp_redirect: core::sync::atomic::AtomicU64,
+    /// Optional monotonic virtual-link generation pinned by `BPF_MAP_TYPE_DEVMAP`
+    /// (`u64::MAX` means unpinned direct `bpf_redirect`).
+    xdp_redirect_link_gen: core::sync::atomic::AtomicU64,
 }
 
 const _: () = assert!(core::mem::offset_of!(BpfExecEnv<'_>, tail_active) == 0);
@@ -2850,13 +2862,26 @@ impl<'a> BpfExecEnv<'a> {
             pending_tail_ctx: [0u8; BPF_STATIC_CTX_SIZE],
             irq_scratch: core::ptr::null_mut(),
             xdp_redirect: core::sync::atomic::AtomicU64::new(0),
+            xdp_redirect_link_gen: core::sync::atomic::AtomicU64::new(u64::MAX),
         }
     }
 
     /// Record an `XDP_REDIRECT` target (`BPF_XDP_REDIRECT_{NONE,DEV,CPU}`).
     #[inline]
     pub fn set_xdp_redirect(&self, kind: u32, target: u32) {
+        self.xdp_redirect_link_gen
+            .store(u64::MAX, core::sync::atomic::Ordering::Release);
         let packed = (u64::from(kind) << 32) | u64::from(target);
+        self.xdp_redirect
+            .store(packed, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Record a `DEVMAP` `XDP_REDIRECT` target pinned to monotonic `link_gen`.
+    #[inline]
+    pub fn set_xdp_redirect_dev_gen(&self, target: u32, link_gen: u64) {
+        self.xdp_redirect_link_gen
+            .store(link_gen, core::sync::atomic::Ordering::Release);
+        let packed = (u64::from(BPF_XDP_REDIRECT_DEV) << 32) | u64::from(target);
         self.xdp_redirect
             .store(packed, core::sync::atomic::Ordering::Release);
     }
@@ -2868,6 +2893,19 @@ impl<'a> BpfExecEnv<'a> {
             .xdp_redirect
             .load(core::sync::atomic::Ordering::Acquire);
         ((packed >> 32) as u32, packed as u32)
+    }
+
+    /// Read the optional `DEVMAP` link generation pinned for the current redirect.
+    #[inline]
+    pub fn xdp_redirect_link_gen(&self) -> Option<u64> {
+        let gen = self
+            .xdp_redirect_link_gen
+            .load(core::sync::atomic::Ordering::Acquire);
+        if gen == u64::MAX {
+            None
+        } else {
+            Some(gen)
+        }
     }
 
     /// Attach a per-CPU static [`BpfIrqScratch`] buffer to switch this execution
@@ -4150,22 +4188,30 @@ extern "C" fn jit_helper_redirect_map(
             return fallback;
         }
         let key_bytes = (key as u32).to_ne_bytes();
-        let mut val_bytes = [0u8; 4];
-        if !map.lookup_copy_cpu_irq(&key_bytes, env.cpu_id, &mut val_bytes) {
-            env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
-            return fallback;
-        }
-        let val = u32::from_ne_bytes(val_bytes);
-        if val == 0 {
-            env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
-            return fallback;
-        }
         match map.map_type() {
             BPF_MAP_TYPE_DEVMAP => {
-                env.set_xdp_redirect(BPF_XDP_REDIRECT_DEV, val);
+                let Some((val, link_gen)) = map.lookup_devmap_target_irq(&key_bytes) else {
+                    env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+                    return fallback;
+                };
+                if val == 0 {
+                    env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+                    return fallback;
+                }
+                env.set_xdp_redirect_dev_gen(val, link_gen);
                 4 // XDP_REDIRECT
             }
             BPF_MAP_TYPE_CPUMAP => {
+                let mut val_bytes = [0u8; 4];
+                if !map.lookup_copy_cpu_irq(&key_bytes, env.cpu_id, &mut val_bytes) {
+                    env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+                    return fallback;
+                }
+                let val = u32::from_ne_bytes(val_bytes);
+                if val == 0 {
+                    env.set_xdp_redirect(BPF_XDP_REDIRECT_NONE, 0);
+                    return fallback;
+                }
                 env.set_xdp_redirect(BPF_XDP_REDIRECT_CPU, key as u32);
                 4 // XDP_REDIRECT
             }

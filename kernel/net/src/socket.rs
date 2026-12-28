@@ -557,8 +557,9 @@ pub const XDP_REDIRECT: u32 = 4;
 pub enum XdpRedirectTarget {
     /// No redirect target recorded.
     None,
-    /// Redirect Ethernet frame out netdevice `ifindex` (`bpf_redirect` / `DEVMAP`).
-    Dev(u32),
+    /// Redirect Ethernet frame out netdevice `ifindex` (`bpf_redirect` / `DEVMAP`),
+    /// optionally pinned to monotonic virtual-link generation `link_gen`.
+    Dev { ifindex: u32, link_gen: Option<u64> },
     /// Redirect Ethernet frame onto `SOFTNET_DATA[cpu]` (`CPUMAP`).
     Cpu(usize),
 }
@@ -768,17 +769,32 @@ pub(crate) fn quota_owner(ns: u64) -> Option<u32> {
 /// Project non-root usage under the link registry write lock. For a move
 /// omit the old endpoint. A pair in sibling namespaces spends two slots
 /// against one UID. Callers separately enforce the global table size.
+#[cfg(test)]
 pub(crate) fn link_share_fits(
     current: impl Iterator<Item = Option<u32>>,
     additions: [Option<u32>; 2],
     per_uid: usize,
     tenant_limit: usize,
 ) -> bool {
+    link_share_fits_with_retiring(current, additions, per_uid, tenant_limit, 0, [0, 0])
+}
+
+/// Like [`link_share_fits`], also accounting for in-flight retiring tenant
+/// reservations so non-root teardowns cannot temporarily erode root reserves or
+/// per-owner quotas.
+pub(crate) fn link_share_fits_with_retiring(
+    current: impl Iterator<Item = Option<u32>>,
+    additions: [Option<u32>; 2],
+    per_uid: usize,
+    tenant_limit: usize,
+    retiring_tenants: usize,
+    retiring_counts: [usize; 2],
+) -> bool {
     if additions == [None, None] {
         return true;
     }
-    let mut tenants = 0;
-    let mut counts = [0usize; 2];
+    let mut tenants = retiring_tenants;
+    let mut counts = retiring_counts;
     for owner in current.chain(additions).flatten() {
         tenants += 1;
         if tenants > tenant_limit {
@@ -1831,8 +1847,18 @@ impl UdpRxMetaV6 {
 /// Per-message send overrides supplied via IPv6 `sendmsg` ancillary control messages.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct UdpV6SendOpts {
-    /// Explicit destination `sin6_scope_id` (`Some(s)` for named sendto/sendmsg)
+    /// Destination `sin6_scope_id`:
+    /// - When `connected_scope == false` and `Some(s)`: explicit named destination
+    ///   (`sendto`/`sendmsg` with `msg_name != NULL`).
+    /// - When `connected_scope == true`: pre-usercopy snapshot of the connected peer's
+    ///   scope ID, revalidated against current `SocketMeta` (`remote_scope_stale` and
+    ///   live `remote_scope_id`) before egress selection.
+    /// - When `connected_scope == false` and `None`: reads `meta.remote_scope_id`
+    ///   and checks `meta.remote_scope_stale`.
     pub scope_id: Option<u32>,
+    /// True when `scope_id` is a connected-peer snapshot rather than an explicit
+    /// named-destination scope.
+    pub connected_scope: bool,
     /// `IPV6_PKTINFO` source address override (when non-unspecified)
     pub src_ip6: Option<crate::ipv6::Ipv6Addr>,
     /// `IPV6_PKTINFO` egress interface index override (when non-zero)
@@ -2630,7 +2656,7 @@ enum KeepaliveTarget {
         dst: crate::ipv6::Ipv6Addr,
         hops: u8,
         tc: u8,
-        egress_route: Option<(u32, [u8; 6])>,
+        egress_route: Option<(u32, [u8; 6], u64)>,
     },
 }
 
@@ -2663,6 +2689,20 @@ struct KeepaliveWork {
 // Socket Metadata
 // ============================================================================
 
+/// Returns `true` iff `dst_ip6` uses a `sin6_scope_id` interface binding
+/// (link-local unicast or interface/link-local multicast, RFC 4007).
+#[inline]
+fn ipv6_dst_uses_scope_id(dst_ip6: crate::ipv6::Ipv6Addr) -> bool {
+    dst_ip6.is_link_local() || (dst_ip6.is_multicast() && (dst_ip6.0[1] & 0x0f) <= 2)
+}
+
+/// High bit in `opt_ipv6_multicast_if` indicating that the configured
+/// interface was deleted or moved out of the socket's namespace. Preserves the
+/// original configured index for `getsockopt(IPV6_MULTICAST_IF)` while causing
+/// sends to fail with `SocketError::DeviceNotFound` (`ENODEV`) instead of
+/// falling back or matching a recycled interface.
+const IPV6_MCAST_IF_STALE_BIT: u32 = 1 << 31;
+
 /// Socket binding and connection state.
 #[derive(Debug, Clone, Copy, Default, Eq, PartialEq)]
 struct SocketMeta {
@@ -2680,8 +2720,12 @@ struct SocketMeta {
     remote_ip6: Option<[u8; 16]>,
     /// Remote IPv6 `sin6_scope_id` (interface index for link-local connected peers)
     remote_scope_id: u32,
-    /// Learned external IPv6 egress link `(ifindex, peer_mac)` for off-host peers.
-    v6_egress_route: Option<(u32, [u8; 6])>,
+    /// True after the interface referenced by `remote_scope_id` was deleted or
+    /// left the socket's namespace (preserves `remote_scope_id` for `getpeername()`
+    /// while preventing traffic from matching a recycled `ifindex`).
+    remote_scope_stale: bool,
+    /// Learned external IPv6 egress link `(ifindex, peer_mac, link_gen)` for off-host peers.
+    v6_egress_route: Option<(u32, [u8; 6], u64)>,
     /// True when a dual-stack `AF_INET6` socket also registered in IPv4 binding table
     ipv6_bound_v4: bool,
 }
@@ -3081,7 +3125,7 @@ pub struct SocketState {
     opt_ipv6_multicast_if: AtomicU32,
     /// Joined IPv6 multicast groups `(group, ifindex)` owned by this socket.
     /// Allocates 0 heap bytes unless `IPV6_ADD_MEMBERSHIP` is invoked.
-    ipv6_multicast_groups: Mutex<AdmittedVec<(crate::ipv6::Ipv6Addr, u32)>>,
+    ipv6_multicast_groups: Mutex<AdmittedVec<(crate::ipv6::Ipv6Addr, u32, u64)>>,
     /// Creator's cgroup ID captured at socket creation (used by `BPF_CGROUP_INET_*`
     /// hooks without acquiring Level-5 `CGROUP_REGISTRY` inside Level-8 net paths).
     pub cgroup_id: u64,
@@ -4013,23 +4057,37 @@ impl SocketState {
         if !group.is_multicast() {
             return Err(SocketError::InvalidState);
         }
-        let mut groups = self.multicast_groups.lock();
-        if groups.iter().any(|&(g, idx)| g == group && idx == ifindex) {
-            return Err(SocketError::PortInUse);
+        let commit = || {
+            let mut groups = self.multicast_groups.lock();
+            if self.is_closed() {
+                return Err(SocketError::Closed);
+            }
+            if groups.iter().any(|&(g, idx)| g == group && idx == ifindex) {
+                return Err(SocketError::PortInUse);
+            }
+            if groups.len() >= crate::igmp::IP_MAX_MEMBERSHIPS {
+                return Err(SocketError::NoMemory);
+            }
+            groups
+                .ensure_capacity_for(1)
+                .map_err(|_| SocketError::NoMemory)?;
+            let first_join =
+                crate::igmp::join_group(self.net_ns_id.0, group, ifindex).map_err(|e| match e {
+                    crate::igmp::MulticastError::InvalidGroup => SocketError::InvalidState,
+                    crate::igmp::MulticastError::NoMemory => SocketError::NoMemory,
+                })?;
+            let _ = groups.push_reserved((group, ifindex));
+            Ok(first_join)
+        };
+        if ifindex != 0 && crate::is_virtual_ifindex(ifindex) {
+            let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+            if !crate::virtual_ifindex_exists_in_ns(self.net_ns_id.0, ifindex) {
+                return Err(SocketError::DeviceNotFound);
+            }
+            commit()
+        } else {
+            commit()
         }
-        if groups.len() >= crate::igmp::IP_MAX_MEMBERSHIPS {
-            return Err(SocketError::NoMemory);
-        }
-        groups
-            .ensure_capacity_for(1)
-            .map_err(|_| SocketError::NoMemory)?;
-        let first_join =
-            crate::igmp::join_group(self.net_ns_id.0, group, ifindex).map_err(|e| match e {
-                crate::igmp::MulticastError::InvalidGroup => SocketError::InvalidState,
-                crate::igmp::MulticastError::NoMemory => SocketError::NoMemory,
-            })?;
-        let _ = groups.push_reserved((group, ifindex));
-        Ok(first_join)
     }
 
     /// Leave an IPv4 multicast group on this socket (`IP_DROP_MEMBERSHIP`).
@@ -4156,26 +4214,59 @@ impl SocketState {
     }
 
     /// `IPV6_MULTICAST_IF` option (interface index, 0 = default).
+    /// Masks out the internal stale bit so `getsockopt(IPV6_MULTICAST_IF)`
+    /// continues returning the configured value per Linux ABI.
     #[inline]
     pub fn ipv6_multicast_if(&self) -> u32 {
-        self.opt_ipv6_multicast_if.load(Ordering::Relaxed)
+        self.opt_ipv6_multicast_if.load(Ordering::Acquire) & !IPV6_MCAST_IF_STALE_BIT
     }
 
-    /// Set `IPV6_MULTICAST_IF` option.
+    /// Resolve `IPV6_MULTICAST_IF` for transmit, returning
+    /// `Err(SocketError::DeviceNotFound)` if the selected interface was retired.
+    #[inline]
+    pub fn ipv6_multicast_if_live(&self) -> Result<u32, SocketError> {
+        let raw = self.opt_ipv6_multicast_if.load(Ordering::Acquire);
+        if (raw & IPV6_MCAST_IF_STALE_BIT) != 0 {
+            return Err(SocketError::DeviceNotFound);
+        }
+        Ok(raw)
+    }
+
+    /// Set `IPV6_MULTICAST_IF` option (unvalidated helper for tests/internal use).
     #[inline]
     pub fn set_ipv6_multicast_if(&self, ifindex: u32) {
-        self.opt_ipv6_multicast_if.store(ifindex, Ordering::Relaxed);
+        self.opt_ipv6_multicast_if
+            .store(ifindex & !IPV6_MCAST_IF_STALE_BIT, Ordering::Release);
+    }
+
+    /// Set `IPV6_MULTICAST_IF` option, atomically validating virtual interface
+    /// ownership under `VIRTUAL_IFACE_ADMIN_LOCK` so a concurrent delete/move
+    /// cannot race publication.
+    pub fn try_set_ipv6_multicast_if(&self, ifindex: u32) -> Result<(), SocketError> {
+        if (ifindex & IPV6_MCAST_IF_STALE_BIT) != 0 {
+            return Err(SocketError::DeviceNotFound);
+        }
+        if ifindex != 0 && crate::is_virtual_ifindex(ifindex) {
+            let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+            if !crate::virtual_ifindex_exists_in_ns(self.net_ns_id.0, ifindex) {
+                return Err(SocketError::DeviceNotFound);
+            }
+            self.opt_ipv6_multicast_if.store(ifindex, Ordering::Release);
+            return Ok(());
+        }
+        self.opt_ipv6_multicast_if.store(ifindex, Ordering::Release);
+        Ok(())
     }
 
     /// Join an IPv6 multicast group on this socket (`IPV6_ADD_MEMBERSHIP`).
     /// `ifindex == 0` resolves to the namespace's default multicast link (`eth0` if up, else `lo`).
     ///
-    /// Returns `Ok((first_join, effective_ifindex))`.
+    /// Returns `Ok((first_join, effective_ifindex, link_gen))`.
     pub fn join_ipv6_multicast_group(
         &self,
         group: crate::ipv6::Ipv6Addr,
         ifindex: u32,
-    ) -> Result<(bool, u32), SocketError> {
+    ) -> Result<(bool, u32, u64), SocketError> {
         if !group.is_multicast() {
             return Err(SocketError::InvalidState);
         }
@@ -4184,74 +4275,96 @@ impl SocketState {
         } else {
             ifindex
         };
-        let mut groups = self.ipv6_multicast_groups.lock();
-        if groups.iter().any(|&(g, idx)| g == group && idx == eff_if) {
-            return Err(SocketError::PortInUse);
+        let commit = |link_gen: u64| {
+            let mut groups = self.ipv6_multicast_groups.lock();
+            if self.is_closed() {
+                return Err(SocketError::Closed);
+            }
+            if groups
+                .iter()
+                .any(|&(g, idx, _)| g == group && idx == eff_if)
+            {
+                return Err(SocketError::PortInUse);
+            }
+            if groups.len() >= crate::mld::IPV6_MAX_MEMBERSHIPS {
+                return Err(SocketError::NoMemory);
+            }
+            groups
+                .ensure_capacity_for(1)
+                .map_err(|_| SocketError::NoMemory)?;
+            let first_join = crate::mld::join_group_v6(self.net_ns_id.0, group, eff_if).map_err(
+                |e| match e {
+                    crate::mld::MldMulticastError::InvalidGroup => SocketError::InvalidState,
+                    crate::mld::MldMulticastError::NoMemory => SocketError::NoMemory,
+                },
+            )?;
+            let _ = groups.push_reserved((group, eff_if, link_gen));
+            Ok((first_join, eff_if, link_gen))
+        };
+        if eff_if != 0 && crate::is_virtual_ifindex(eff_if) {
+            let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+            let Some(link_gen) = crate::virtual_ifindex_generation(self.net_ns_id.0, eff_if) else {
+                return Err(SocketError::DeviceNotFound);
+            };
+            commit(link_gen)
+        } else {
+            let link_gen = crate::ifindex_link_generation(self.net_ns_id.0, eff_if)
+                .ok_or(SocketError::DeviceNotFound)?;
+            commit(link_gen)
         }
-        if groups.len() >= crate::mld::IPV6_MAX_MEMBERSHIPS {
-            return Err(SocketError::NoMemory);
-        }
-        groups
-            .ensure_capacity_for(1)
-            .map_err(|_| SocketError::NoMemory)?;
-        let first_join =
-            crate::mld::join_group_v6(self.net_ns_id.0, group, eff_if).map_err(|e| match e {
-                crate::mld::MldMulticastError::InvalidGroup => SocketError::InvalidState,
-                crate::mld::MldMulticastError::NoMemory => SocketError::NoMemory,
-            })?;
-        let _ = groups.push_reserved((group, eff_if));
-        Ok((first_join, eff_if))
     }
 
     /// Leave an IPv6 multicast group on this socket (`IPV6_DROP_MEMBERSHIP`).
     ///
-    /// Returns `Ok((last_leave, effective_ifindex))`.
+    /// Returns `Ok((last_leave, effective_ifindex, link_gen))`.
     pub fn leave_ipv6_multicast_group(
         &self,
         group: crate::ipv6::Ipv6Addr,
         ifindex: u32,
-    ) -> Result<(bool, u32), SocketError> {
+    ) -> Result<(bool, u32, u64), SocketError> {
         if !group.is_multicast() {
             return Err(SocketError::InvalidState);
         }
         let mut groups = self.ipv6_multicast_groups.lock();
         let pos = groups
             .iter()
-            .position(|&(g, idx)| g == group && (ifindex == 0 || idx == ifindex))
+            .position(|&(g, idx, _)| g == group && (ifindex == 0 || idx == ifindex))
             .ok_or(SocketError::NotFound)?;
-        let (removed_group, removed_idx) = match groups.remove(pos) {
+        let (removed_group, removed_idx, removed_gen) = match groups.remove(pos) {
             Some(entry) => entry,
             None => return Err(SocketError::NotFound),
         };
         let last_leave = crate::mld::leave_group_v6(self.net_ns_id.0, removed_group, removed_idx);
-        Ok((last_leave, removed_idx))
+        Ok((last_leave, removed_idx, removed_gen))
     }
 
     /// Check whether this socket has joined IPv6 multicast `group` on `ifindex`.
     pub fn is_joined_ipv6_multicast(&self, group: crate::ipv6::Ipv6Addr, ifindex: u32) -> bool {
         let groups = self.ipv6_multicast_groups.lock();
-        let found = groups.iter().any(|&(g, idx)| g == group && idx == ifindex);
+        let found = groups
+            .iter()
+            .any(|&(g, idx, _)| g == group && idx == ifindex);
         found
     }
 
     /// Leave all IPv6 multicast groups held by this socket (idempotent).
-    /// Returns `([(group, ifindex); IPV6_MAX_MEMBERSHIPS], count)` for groups whose
+    /// Returns `([(group, ifindex, link_gen); IPV6_MAX_MEMBERSHIPS], count)` for groups whose
     /// last host membership on that interface was removed.
     pub fn leave_all_ipv6_multicast_groups(
         &self,
     ) -> (
-        [(crate::ipv6::Ipv6Addr, u32); crate::mld::IPV6_MAX_MEMBERSHIPS],
+        [(crate::ipv6::Ipv6Addr, u32, u64); crate::mld::IPV6_MAX_MEMBERSHIPS],
         usize,
     ) {
         let mut last_leaves =
-            [(crate::ipv6::Ipv6Addr::UNSPECIFIED, 0u32); crate::mld::IPV6_MAX_MEMBERSHIPS];
+            [(crate::ipv6::Ipv6Addr::UNSPECIFIED, 0u32, 0u64); crate::mld::IPV6_MAX_MEMBERSHIPS];
         let mut count = 0usize;
         let mut groups = self.ipv6_multicast_groups.lock();
-        while let Some((group, ifindex)) = groups.pop() {
+        while let Some((group, ifindex, link_gen)) = groups.pop() {
             if crate::mld::leave_group_v6(self.net_ns_id.0, group, ifindex)
                 && count < crate::mld::IPV6_MAX_MEMBERSHIPS
             {
-                last_leaves[count] = (group, ifindex);
+                last_leaves[count] = (group, ifindex, link_gen);
                 count += 1;
             }
         }
@@ -4542,6 +4655,8 @@ impl SocketState {
         meta.remote_port = Some(port);
         if self.domain == SocketDomain::Inet6 {
             meta.remote_ip6 = Some(crate::ipv6::Ipv6Addr::from_ipv4_mapped(ip).0);
+            meta.remote_scope_id = 0;
+            meta.remote_scope_stale = false;
         }
     }
 
@@ -4556,6 +4671,7 @@ impl SocketState {
         meta.remote_ip6 = Some(ip6.0);
         meta.remote_port = Some(port);
         meta.remote_scope_id = scope_id;
+        meta.remote_scope_stale = false;
         meta.remote_ip = ip6.to_ipv4_mapped().map(|v4| v4.0);
     }
 
@@ -4584,6 +4700,28 @@ impl SocketState {
                 crate::ipv6::Ipv6Addr::from_ipv4_mapped(Ipv4Addr(v4)).0,
                 port,
                 0,
+            )
+        })
+    }
+
+    /// Atomically snapshot `(remote_ip6, remote_port, remote_scope_id, remote_scope_stale)`
+    /// for connected IPv6 UDP `send`/`sendmsg` paths so destination address, port,
+    /// scope, and stale state cannot tear across a concurrent `connect()`.
+    pub fn remote_v6_for_send(&self) -> Option<([u8; 16], u16, u32, bool)> {
+        let meta = self.meta.lock();
+        let port = meta.remote_port?;
+        if port == 0 {
+            return None;
+        }
+        if let Some(ip6) = meta.remote_ip6 {
+            return Some((ip6, port, meta.remote_scope_id, meta.remote_scope_stale));
+        }
+        meta.remote_ip.map(|v4| {
+            (
+                crate::ipv6::Ipv6Addr::from_ipv4_mapped(Ipv4Addr(v4)).0,
+                port,
+                0,
+                false,
             )
         })
     }
@@ -4866,11 +5004,53 @@ impl SocketState {
             .is_some_and(|ts| ts.cleanup_in_progress)
     }
 
-    /// Record the external link `(ifindex, peer_mac)` for an off-host IPv6 peer.
-    pub(crate) fn set_v6_egress_route(&self, ifindex: u32, peer_mac: [u8; 6]) {
+    /// Record the external link `(ifindex, peer_mac, expected_gen)` for an off-host IPv6 peer.
+    ///
+    /// Revalidates that `(self.net_ns_id, ifindex)` still belongs to the exact
+    /// link generation `expected_gen` while holding `self.meta` (compatible with
+    /// lock order `socket.meta -> virtual_registry.read()`, since deletion drops
+    /// virtual registry write locks before `purge_ifindex` locks `socket.meta`)
+    /// so stale/delayed RX cannot republish a route onto a recycled or moved-back link.
+    pub(crate) fn set_v6_egress_route(&self, ifindex: u32, peer_mac: [u8; 6], expected_gen: u64) {
         if ifindex != crate::route::IFINDEX_LO {
-            self.meta.lock().v6_egress_route = Some((ifindex, peer_mac));
+            let mut meta = self.meta.lock();
+            if crate::ifindex_link_generation(self.net_ns_id.0, ifindex) != Some(expected_gen) {
+                return;
+            }
+            meta.v6_egress_route = Some((ifindex, peer_mac, expected_gen));
         }
+    }
+
+    /// Populate the initial external link `(ifindex, peer_mac, expected_gen)` on a newly
+    /// published SYN-cookie child only if a subsequent RX segment has not
+    /// already refreshed `v6_egress_route`.
+    ///
+    /// Revalidates exact link generation under `self.meta` just like
+    /// [`Self::set_v6_egress_route`].
+    pub(crate) fn init_v6_egress_route_if_unset(
+        &self,
+        ifindex: u32,
+        peer_mac: [u8; 6],
+        expected_gen: u64,
+    ) {
+        if ifindex != crate::route::IFINDEX_LO {
+            let mut meta = self.meta.lock();
+            if meta.v6_egress_route.is_some() {
+                return;
+            }
+            if crate::ifindex_link_generation(self.net_ns_id.0, ifindex) != Some(expected_gen) {
+                return;
+            }
+            meta.v6_egress_route = Some((ifindex, peer_mac, expected_gen));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn v6_egress_route_snapshot(&self) -> Option<(u32, [u8; 6])> {
+        self.meta
+            .lock()
+            .v6_egress_route
+            .map(|(ifindex, peer_mac, _)| (ifindex, peer_mac))
     }
 
     #[inline]
@@ -5397,6 +5577,8 @@ pub enum SocketError {
     /// (F3): a blocking socket operation was interrupted by a pending kill
     /// (maps to EINTR).
     Interrupted,
+    /// Target network interface does not exist or has been removed (`ENODEV`).
+    DeviceNotFound,
     /// Lower-layer transmit error preserved through `tx_error_to_syscall` (e.g.
     /// `TxError::FirewallDenied` -> `EPERM`).
     Tx(crate::TxError),
@@ -6498,7 +6680,7 @@ fn release_empty_boot_test_backing<K: Ord, V>(map: &Mutex<AdmittedMap<K, V>>) {
 /// attacks where a container exhausts global socket resources.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PublishCookieOutcome {
-    Published,
+    Published(u64),
     Duplicate,
     Rejected,
 }
@@ -7687,6 +7869,105 @@ impl SocketTable {
         for peer in pb.peers.iter() {
             if peer.charged_cgroup != 0 {
                 self.enqueue_port_uncharge(peer.charged_cgroup, 1);
+            }
+        }
+    }
+
+    /// Purge cached interface-index references owned by sockets in `net_ns_id`
+    /// when `ifindex` is deleted or leaves `net_ns_id`.
+    ///
+    /// Performs zero heap allocations via a bounded stack batch cursor over
+    /// `self.sockets.read()`, drops `SocketArc` clones strictly outside
+    /// `self.sockets.read()` (and outside `VIRTUAL_IFACE_ADMIN_LOCK`), and
+    /// clears:
+    /// - per-socket IPv4/IPv6 multicast membership vectors (without calling
+    ///   ordinary leave routines so a recycled link's refcounts are untouched);
+    /// - `opt_ipv6_multicast_if` (marked stale via high bit, preserving the
+    ///   configured value for `getsockopt(IPV6_MULTICAST_IF)`);
+    /// - `remote_scope_id` (marked stale via `remote_scope_stale`, preserving
+    ///   the peer scope for `getpeername()`);
+    /// - cached `v6_egress_route` matching `ifindex`.
+    pub(crate) fn purge_ifindex(&self, net_ns_id: u64, ifindex: u32) {
+        if ifindex == 0 {
+            return;
+        }
+        const BATCH: usize = 32;
+        const MAX_INSPECT_PER_LOCK: usize = 256;
+        let max_id = {
+            let table = self.sockets.read();
+            let last = table.keys().next_back().copied();
+            match last {
+                Some(id) => id,
+                None => return,
+            }
+        };
+        let mut cursor: Option<u64> = None;
+        loop {
+            let mut batch: [Option<SocketArc>; BATCH] = [const { None }; BATCH];
+            let mut batch_len = 0usize;
+            let mut exhausted = true;
+            {
+                let table = self.sockets.read();
+                let start = match cursor {
+                    Some(prev) => core::ops::Bound::Excluded(prev),
+                    None => core::ops::Bound::Unbounded,
+                };
+                let mut inspected = 0usize;
+                for (&id, sock) in table.range((start, core::ops::Bound::Included(max_id))) {
+                    cursor = Some(id);
+                    inspected += 1;
+                    if sock.net_ns_id.0 == net_ns_id {
+                        batch[batch_len] = Some(Arc::clone(sock));
+                        batch_len += 1;
+                        if batch_len == BATCH {
+                            exhausted = id >= max_id;
+                            break;
+                        }
+                    }
+                    if inspected >= MAX_INSPECT_PER_LOCK {
+                        exhausted = id >= max_id;
+                        break;
+                    }
+                }
+            }
+            for slot in batch.iter_mut().take(batch_len) {
+                if let Some(sock) = slot.take() {
+                    {
+                        let mut groups = sock.multicast_groups.lock();
+                        groups.retain(|&(_, idx)| idx != ifindex);
+                    }
+                    {
+                        let mut groups6 = sock.ipv6_multicast_groups.lock();
+                        groups6.retain(|&(_, idx, _)| idx != ifindex);
+                    }
+                    let _ = sock.opt_ipv6_multicast_if.compare_exchange(
+                        ifindex,
+                        ifindex | IPV6_MCAST_IF_STALE_BIT,
+                        Ordering::AcqRel,
+                        Ordering::Relaxed,
+                    );
+                    {
+                        let mut meta = sock.meta.lock();
+                        if meta.remote_scope_id == ifindex
+                            && meta
+                                .remote_ip6
+                                .map(crate::ipv6::Ipv6Addr)
+                                .is_some_and(ipv6_dst_uses_scope_id)
+                        {
+                            meta.remote_scope_stale = true;
+                        }
+                        if meta
+                            .v6_egress_route
+                            .is_some_and(|(idx, _, _)| idx == ifindex)
+                        {
+                            meta.v6_egress_route = None;
+                        }
+                    }
+                    drop(sock);
+                }
+            }
+            if exhausted {
+                break;
             }
         }
     }
@@ -9902,7 +10183,7 @@ impl SocketTable {
         drop(sockets);
         drop(listen_guard);
         accept_waiters.wake_one();
-        PublishCookieOutcome::Published
+        PublishCookieOutcome::Published(id)
     }
 
     /// One transactional funnel for every active socket birth.
@@ -13669,8 +13950,8 @@ impl SocketTable {
             crate::stack::transmit_igmp_v2(sock.net_ns_id.0, group, true);
         }
         let (last_v6_leaves, v6_leave_count) = sock.leave_all_ipv6_multicast_groups();
-        for &(group, ifindex) in last_v6_leaves.iter().take(v6_leave_count) {
-            crate::stack::transmit_mld_report(sock.net_ns_id.0, ifindex, group, true);
+        for &(group, ifindex, link_gen) in last_v6_leaves.iter().take(v6_leave_count) {
+            crate::stack::transmit_mld_report_gen(sock.net_ns_id.0, ifindex, link_gen, group, true);
         }
         let socket_id = sock.id;
 
@@ -15873,7 +16154,7 @@ impl SocketTable {
                 }
 
                 match self.try_publish_cookie_child(&listener, syn_key, child) {
-                    PublishCookieOutcome::Published => {
+                    PublishCookieOutcome::Published(_) => {
                         *ingress_handshake_committed = true;
                         self.created.fetch_add(1, Ordering::Relaxed);
                         return None;
@@ -19705,10 +19986,11 @@ impl SocketTable {
                             tc,
                             packet.as_slice(),
                         )
-                    } else if let Some((ifindex, peer_mac)) = egress_route {
-                        crate::stack::transmit_ipv6_unicast_tcp(
+                    } else if let Some((ifindex, peer_mac, link_gen)) = egress_route {
+                        crate::stack::transmit_ipv6_unicast_tcp_gen(
                             net_ns_id,
                             ifindex,
+                            Some(link_gen),
                             crate::ethernet::EthAddr(peer_mac),
                             src,
                             dst,
@@ -22349,10 +22631,11 @@ impl SocketTable {
                 if rem_ip6 != src_ip6.0 || rem_port != src_port {
                     continue;
                 }
-                if smeta.remote_scope_id != 0
-                    && (src_ip6.is_link_local()
-                        || (dst_ip6.is_multicast() && (dst_ip6.0[1] & 0x0f) <= 2))
-                    && smeta.remote_scope_id != ingress_ifindex
+                let scoped_rx = src_ip6.is_link_local()
+                    || (dst_ip6.is_multicast() && (dst_ip6.0[1] & 0x0f) <= 2);
+                if scoped_rx
+                    && (smeta.remote_scope_stale
+                        || (smeta.remote_scope_id != 0 && smeta.remote_scope_id != ingress_ifindex))
                 {
                     continue;
                 }
@@ -22506,8 +22789,47 @@ impl SocketTable {
         )
     }
 
+    /// Resolve the effective IPv6 destination `sin6_scope_id`, distinguishing
+    /// explicit named destinations from connected-peer snapshots so a
+    /// pre-usercopy snapshot cannot bypass retirement across a veth move-away
+    /// and return.
+    fn resolve_udp_v6_effective_scope(
+        meta: &SocketMeta,
+        dst_ip6: crate::ipv6::Ipv6Addr,
+        scope_id: Option<u32>,
+        connected_scope: bool,
+    ) -> Result<u32, SocketError> {
+        if connected_scope {
+            if meta.remote_scope_stale {
+                return Err(SocketError::DeviceNotFound);
+            }
+            let snap_scope = scope_id.unwrap_or(meta.remote_scope_id);
+            if snap_scope != 0
+                && (meta.remote_scope_id != snap_scope || meta.remote_ip6 != Some(dst_ip6.0))
+            {
+                return Err(SocketError::DeviceNotFound);
+            }
+            Ok(snap_scope)
+        } else {
+            match scope_id {
+                Some(explicit_scope) => Ok(explicit_scope),
+                None => {
+                    if meta.remote_scope_stale {
+                        return Err(SocketError::DeviceNotFound);
+                    }
+                    Ok(meta.remote_scope_id)
+                }
+            }
+        }
+    }
+
     /// Validate an explicit IPv6 `IPV6_PKTINFO` source address against the effective
-    /// egress interface selected for `(sock, dst_ip6, scope_id, out_ifindex_override)`.
+    /// egress interface selected for `(sock, dst_ip6, scope_id, connected_scope, out_ifindex_override)`.
+    ///
+    /// Returns `Err(SocketError::DeviceNotFound)` when the selected connected scope
+    /// or `IPV6_MULTICAST_IF` option references a retired virtual interface (mapping
+    /// to `ENODEV`, consistent with the ordinary transmit path), and `Ok(false)` for
+    /// an actual source-address mismatch (`EADDRNOTAVAIL`).
     ///
     /// For link-local source addresses (`fe80::/10`), checks that `src_ip6` matches
     /// the link-local address of the selected interface (supporting `veth`, `tap`,
@@ -22517,22 +22839,21 @@ impl SocketTable {
         sock: &SocketArc,
         dst_ip6: crate::ipv6::Ipv6Addr,
         scope_id: Option<u32>,
+        connected_scope: bool,
         out_ifindex_override: Option<u32>,
         src_ip6: crate::ipv6::Ipv6Addr,
-    ) -> bool {
+    ) -> Result<bool, SocketError> {
         if src_ip6.is_unspecified() {
-            return true;
+            return Ok(true);
         }
         if src_ip6.is_multicast() {
-            return false;
+            return Ok(false);
         }
         let meta = sock.meta_snapshot();
         let is_multicast = dst_ip6.is_multicast();
         let mcast_scope = dst_ip6.0[1] & 0x0f;
-        let eff_scope = match scope_id {
-            Some(explicit_scope) => explicit_scope,
-            None => meta.remote_scope_id,
-        };
+        let eff_scope =
+            Self::resolve_udp_v6_effective_scope(&meta, dst_ip6, scope_id, connected_scope)?;
         let explicit_loopback_bind = meta
             .local_ip6
             .map(crate::ipv6::Ipv6Addr)
@@ -22545,7 +22866,7 @@ impl SocketTable {
             } else if eff_scope != 0 && mcast_scope <= 2 {
                 eff_scope
             } else {
-                let opt_if = sock.ipv6_multicast_if();
+                let opt_if = sock.ipv6_multicast_if_live()?;
                 if opt_if != 0 {
                     opt_if
                 } else {
@@ -22557,7 +22878,7 @@ impl SocketTable {
         } else {
             crate::route::IFINDEX_LO
         };
-        self.is_valid_ipv6_src_on_if(sock.net_ns_id, dst_ip6, src_ip6, out_ifindex)
+        Ok(self.is_valid_ipv6_src_on_if(sock.net_ns_id, dst_ip6, src_ip6, out_ifindex))
     }
 
     fn is_valid_ipv6_src_on_if(
@@ -22601,6 +22922,13 @@ impl SocketTable {
         if sock.domain != SocketDomain::Inet6 || sock.proto != SocketProtocol::Udp {
             return Err(SocketError::InvalidState);
         }
+        let meta = sock.meta_snapshot();
+        let eff_scope = Self::resolve_udp_v6_effective_scope(
+            &meta,
+            dst_ip6,
+            opts.scope_id,
+            opts.connected_scope,
+        )?;
         let is_multicast = dst_ip6.is_multicast();
         if !is_multicast
             && !dst_ip6.is_loopback()
@@ -22627,16 +22955,11 @@ impl SocketTable {
                 return Err(SocketError::PermissionDenied);
             }
         }
-        let meta = sock.meta_snapshot();
         let explicit_loopback_bind = meta
             .local_ip6
             .map(crate::ipv6::Ipv6Addr)
             .is_some_and(|a| a.is_loopback());
         let mcast_scope = dst_ip6.0[1] & 0x0f;
-        let eff_scope = match opts.scope_id {
-            Some(explicit_scope) => explicit_scope,
-            None => meta.remote_scope_id,
-        };
         let is_scoped_dst = dst_ip6.is_link_local() || (is_multicast && mcast_scope <= 2);
         if is_scoped_dst {
             if let Some(ifidx) = opts.out_ifindex.filter(|&i| i != 0) {
@@ -22660,7 +22983,7 @@ impl SocketTable {
                 }
                 eff_scope
             } else {
-                let opt_if = sock.ipv6_multicast_if();
+                let opt_if = sock.ipv6_multicast_if_live()?;
                 if opt_if != 0 {
                     opt_if
                 } else {
@@ -22967,7 +23290,15 @@ impl SocketTable {
             };
             let _ = self.bind_udp_v6(sock, current, cap_id, bind_ip6, None, false)?;
         }
-        sock.set_remote_v6_scoped(dst_ip6, dst_port, scope_id);
+        if scope_id != 0 && ipv6_dst_uses_scope_id(dst_ip6) && crate::is_virtual_ifindex(scope_id) {
+            let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+            if !crate::virtual_ifindex_exists_in_ns(sock.net_ns_id.0, scope_id) {
+                return Err(SocketError::DeviceNotFound);
+            }
+            sock.set_remote_v6_scoped(dst_ip6, dst_port, scope_id);
+        } else {
+            sock.set_remote_v6_scoped(dst_ip6, dst_port, scope_id);
+        }
         Ok(())
     }
 
@@ -23226,7 +23557,7 @@ impl SocketTable {
     }
 
     /// Process one incoming IPv6 TCP segment along with optional external link
-    /// provenance `(ingress_ifindex, peer_mac)` for off-host egress routing.
+    /// provenance `(ingress_ifindex, peer_mac, ingress_link_gen)` for off-host egress routing.
     pub fn handle_tcp_v6_segment_on_if(
         &self,
         net_ns_id: NamespaceId,
@@ -23234,7 +23565,7 @@ impl SocketTable {
         dst_ip6: crate::ipv6::Ipv6Addr,
         header: &TcpHeader,
         payload: &[u8],
-        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr, u64)>,
     ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
         let mut accepted = 0usize;
         self.handle_tcp_v6_segment_on_if_inner(
@@ -23258,7 +23589,7 @@ impl SocketTable {
         listener: &SocketArc,
         key: TcpV6ConnKey,
         header: &TcpHeader,
-        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr, u64)>,
         now: u64,
     ) -> bool {
         let single = [Some(listener.clone())];
@@ -23276,7 +23607,7 @@ impl SocketTable {
         key: TcpV6ConnKey,
         header: &TcpHeader,
         payload: &[u8],
-        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr, u64)>,
         now: u64,
     ) -> CookieCompleteV6 {
         if listeners.is_empty() {
@@ -23343,9 +23674,6 @@ impl SocketTable {
         child.set_owner_host_uid(listener.owner_host_uid());
         child.bind_local_v6(local, lport, false);
         child.set_remote_v6(peer, rport);
-        if let Some((ifindex, mac)) = ingress_link {
-            child.set_v6_egress_route(ifindex, mac.0);
-        }
         let mut tcb = TcpControlBlock::new_server(
             fold_ipv6_for_isn(local),
             lport,
@@ -23388,7 +23716,16 @@ impl SocketTable {
             &self.v6_tcp_conns,
             Self::v6_conns_retain_accounted,
         ) {
-            PublishCookieOutcome::Published => {
+            PublishCookieOutcome::Published(child_id) => {
+                // Populate `v6_egress_route` strictly AFTER the child is visible
+                // in `self.sockets` so the registry check linearizes with
+                // `SocketTable::purge_ifindex`, and only if a newer RX segment
+                // has not already refreshed the child's learned route.
+                if let Some((ifindex, mac, link_gen)) = ingress_link {
+                    if let Some(published_child) = self.get(child_id) {
+                        published_child.init_v6_egress_route_if_unset(ifindex, mac.0, link_gen);
+                    }
+                }
                 self.created.fetch_add(1, Ordering::Relaxed);
                 listener.waiters.wake_all();
                 CookieCompleteV6::Ready {
@@ -23455,7 +23792,7 @@ impl SocketTable {
         dst_ip6: crate::ipv6::Ipv6Addr,
         header: &TcpHeader,
         payload: &[u8],
-        ingress_link: Option<(u32, crate::ethernet::EthAddr)>,
+        ingress_link: Option<(u32, crate::ethernet::EthAddr, u64)>,
         accepted_out: &mut usize,
     ) -> Option<(crate::ipv6::Ipv6Addr, crate::ipv6::Ipv6Addr, WirePacket)> {
         let conn_key = (
@@ -23961,8 +24298,8 @@ impl SocketTable {
                 }
 
                 if refresh_egress_route {
-                    if let Some((ifindex, peer_mac)) = ingress_link {
-                        sock.set_v6_egress_route(ifindex, peer_mac.0);
+                    if let Some((ifindex, peer_mac, link_gen)) = ingress_link {
+                        sock.set_v6_egress_route(ifindex, peer_mac.0, link_gen);
                     }
                 }
 
@@ -24166,8 +24503,8 @@ impl SocketTable {
                                 }
                                 child.bind_local_v6(dst_ip6, header.dst_port, false);
                                 child.set_remote_v6(src_ip6, header.src_port);
-                                if let Some((ifindex, peer_mac)) = ingress_link {
-                                    child.set_v6_egress_route(ifindex, peer_mac.0);
+                                if let Some((ifindex, peer_mac, link_gen)) = ingress_link {
+                                    child.set_v6_egress_route(ifindex, peer_mac.0, link_gen);
                                 }
                                 let inserted_conn = self
                                     .try_insert_v6_tcp_conn_accounted(conn_key, &child, false)
@@ -31181,6 +31518,7 @@ mod tests {
             checksum: 0,
             urgent_ptr: 0,
         };
+        let va_gen = crate::ifindex_link_generation(ns_a, va).expect("va link_gen");
         let (_, _, syn_ack_ext_raw) = table
             .handle_tcp_v6_segment_on_if(
                 NamespaceId(ns_a),
@@ -31188,7 +31526,7 @@ mod tests {
                 server_ll6,
                 &syn_ext,
                 &[],
-                Some((va, vb_snap.mac)),
+                Some((va, vb_snap.mac, va_gen)),
             )
             .expect("off-host v6 SYN-ACK");
         let syn_ack_ext = crate::tcp::parse_tcp_header(&syn_ack_ext_raw).expect("parse SYN-ACK");
@@ -31210,14 +31548,14 @@ mod tests {
             server_ll6,
             &ack_ext,
             &[],
-            Some((va, vb_snap.mac)),
+            Some((va, vb_snap.mac, va_gen)),
         );
         let ext_child = table
             .poll_accept_ready(&ext_listener)
             .expect("poll off-host accept")
             .expect("off-host v6 child");
         assert_eq!(
-            ext_child.meta_snapshot().v6_egress_route,
+            ext_child.v6_egress_route_snapshot(),
             Some((va, vb_snap.mac.0))
         );
 
@@ -32723,28 +33061,40 @@ mod tests {
         let ll_a = crate::stack::resolve_ipv6_link_local_for_if(ns.0, if_a).expect("ll_a");
         let ll_b = crate::stack::resolve_ipv6_link_local_for_if(ns.0, if_b).expect("ll_b");
         assert_ne!(ll_a, ll_b);
-        assert!(table.is_valid_ipv6_src_for_send(
-            &ds_sock,
-            crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
-            Some(if_a),
-            None,
-            ll_a,
-        ));
-        assert!(!table.is_valid_ipv6_src_for_send(
-            &ds_sock,
-            crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
-            Some(if_a),
-            None,
-            ll_b,
-        ));
+        assert_eq!(
+            table.is_valid_ipv6_src_for_send(
+                &ds_sock,
+                crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
+                Some(if_a),
+                false,
+                None,
+                ll_a,
+            ),
+            Ok(true)
+        );
+        assert_eq!(
+            table.is_valid_ipv6_src_for_send(
+                &ds_sock,
+                crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
+                Some(if_a),
+                false,
+                None,
+                ll_b,
+            ),
+            Ok(false)
+        );
         // RFC 3542 §6.6: loopback source `::1` is rejected when paired with a non-loopback interface.
-        assert!(!table.is_valid_ipv6_src_for_send(
-            &ds_sock,
-            crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
-            None,
-            Some(if_a),
-            crate::ipv6::Ipv6Addr::LOOPBACK,
-        ));
+        assert_eq!(
+            table.is_valid_ipv6_src_for_send(
+                &ds_sock,
+                crate::ipv6::Ipv6Addr::ALL_NODES_LINK_LOCAL,
+                None,
+                false,
+                Some(if_a),
+                crate::ipv6::Ipv6Addr::LOOPBACK,
+            ),
+            Ok(false)
+        );
 
         // 3) Connecting a fresh dual-stack UDPv6 socket to a native IPv6 link-local peer
         //    must NOT accept unrelated IPv4 datagrams in IPv4 UDP lookup.
