@@ -21,11 +21,19 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 use crate::{Bio, BioOp, BlockDevice, BlockError, BlockGeometry, DurabilityGuarantee};
 
 static PARTITION_LAST_HOLDER_RELEASED: AtomicUsize = AtomicUsize::new(0);
+static PARTITION_INFLIGHT_DRAINED: AtomicUsize = AtomicUsize::new(0);
 
 /// Register a callback invoked (outside all partition locks) whenever the last
 /// open/mount/DM holder on a loop-backed [`PartitionBlockDevice`] is released.
 pub fn register_partition_holder_released_hook(cb: fn(&str)) {
     PARTITION_LAST_HOLDER_RELEASED.store(cb as *const () as usize, Ordering::Release);
+}
+
+/// Register a non-blocking deferred-handoff callback invoked (outside all
+/// partition locks) whenever the last in-flight partition I/O finishes after
+/// having blocked retirement on a loop-backed [`PartitionBlockDevice`].
+pub fn register_partition_inflight_drained_hook(cb: fn(&str)) {
+    PARTITION_INFLIGHT_DRAINED.store(cb as *const () as usize, Ordering::Release);
 }
 
 /// Maximum partitions exposed per whole disk (matches standard Linux minor span).
@@ -684,19 +692,67 @@ pub fn is_unpartitioned_disk_strict(device: &dyn BlockDevice) -> Result<bool, Bl
 struct PartitionHolderGate {
     open_holders: u32,
     inflight_io: usize,
+    notify_on_inflight_zero: bool,
     retired: bool,
 }
 
-/// RAII guard pinning one live in-flight I/O against concurrent partition
-/// retirement/rebinding without holding `holder_gate` across backing I/O.
-struct PartitionIoGuard<'a> {
-    part: &'a PartitionBlockDevice,
+#[derive(Debug)]
+struct PartitionGateShared {
+    parent_name: String,
+    is_loop_parent: bool,
+    state: spin::Mutex<PartitionHolderGate>,
 }
 
-impl Drop for PartitionIoGuard<'_> {
+impl PartitionGateShared {
+    /// Guard every access to `state` with local IRQ masking on bare metal so
+    /// asynchronous `Bio::complete()` -> `PartitionIoGuard::drop()` running in
+    /// softirq or IRQ context can never self-deadlock on a same-CPU holder.
+    #[inline]
+    fn with_state_irq_saved<R>(&self, f: impl FnOnce(&mut PartitionHolderGate) -> R) -> R {
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                let mut guard = self.state.lock();
+                f(&mut guard)
+            })
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            let mut guard = self.state.lock();
+            f(&mut guard)
+        }
+    }
+}
+
+/// Owned `'static + Send` RAII guard pinning one live in-flight partition I/O
+/// against concurrent retirement/rebinding without holding `holder_gate` across
+/// backing I/O (also embeddable inside [`Bio`] for asynchronous BIO completion).
+#[derive(Debug)]
+pub(crate) struct PartitionIoGuard {
+    gate: Arc<PartitionGateShared>,
+}
+
+impl Drop for PartitionIoGuard {
     fn drop(&mut self) {
-        let mut g = self.part.holder_gate.lock();
-        g.inflight_io = g.inflight_io.saturating_sub(1);
+        let notify_loop = self.gate.with_state_irq_saved(|g| {
+            g.inflight_io = g.inflight_io.saturating_sub(1);
+            if g.inflight_io == 0 && g.open_holders == 0 && !g.retired && g.notify_on_inflight_zero
+            {
+                g.notify_on_inflight_zero = false;
+                self.gate.is_loop_parent
+            } else {
+                false
+            }
+        });
+        if notify_loop {
+            let raw = PARTITION_INFLIGHT_DRAINED.load(Ordering::Acquire);
+            if raw != 0 {
+                // SAFETY: Registered exclusively via
+                // `register_partition_inflight_drained_hook(fn(&str))`.
+                let cb: fn(&str) = unsafe { core::mem::transmute(raw) };
+                cb(&self.gate.parent_name);
+            }
+        }
     }
 }
 
@@ -711,7 +767,7 @@ pub struct PartitionBlockDevice {
     sector_count: u64,
     sector_size: u32,
     gpt_unique_guid: Option<[u8; 16]>,
-    holder_gate: spin::Mutex<PartitionHolderGate>,
+    holder_gate: Arc<PartitionGateShared>,
 }
 
 impl PartitionBlockDevice {
@@ -774,6 +830,24 @@ impl PartitionBlockDevice {
             .map_err(|_| BlockError::NoMem)?;
         parent_name.push_str(pname);
 
+        let mut gate_parent = String::new();
+        gate_parent
+            .try_reserve_exact(parent_name.len())
+            .map_err(|_| BlockError::NoMem)?;
+        gate_parent.push_str(&parent_name);
+        let is_loop_parent = parent.dev_major() == crate::LOOP_DEV_MAJOR;
+        let holder_gate = Arc::try_new(PartitionGateShared {
+            parent_name: gate_parent,
+            is_loop_parent,
+            state: spin::Mutex::new(PartitionHolderGate {
+                open_holders: 0,
+                inflight_io: 0,
+                notify_on_inflight_zero: false,
+                retired: initial_retired,
+            }),
+        })
+        .map_err(|_| BlockError::NoMem)?;
+
         Ok(Self {
             parent,
             name,
@@ -787,46 +861,53 @@ impl PartitionBlockDevice {
             } else {
                 None
             },
-            holder_gate: spin::Mutex::new(PartitionHolderGate {
-                open_holders: 0,
-                inflight_io: 0,
-                retired: initial_retired,
-            }),
+            holder_gate,
         })
+    }
+
+    /// Return the underlying parent whole-disk [`BlockDevice`].
+    pub fn parent(&self) -> &Arc<dyn BlockDevice> {
+        &self.parent
     }
 
     /// Commit a staged partition device, opening admission for opens, mounts, and I/O.
     pub fn publish(&self) {
-        let mut g = self.holder_gate.lock();
-        g.retired = false;
+        self.holder_gate.with_state_irq_saved(|g| {
+            g.retired = false;
+        });
     }
 
     /// Atomically claim an open/mount holder reference, failing closed once
     /// retirement has started during a live partition rescan.
     pub fn inc_open_holders(&self) -> Result<(), BlockError> {
-        let mut g = self.holder_gate.lock();
-        if g.retired {
-            return Err(BlockError::Offline);
-        }
-        g.open_holders = g.open_holders.checked_add(1).ok_or(BlockError::Busy)?;
-        Ok(())
+        self.holder_gate.with_state_irq_saved(|g| {
+            if g.retired {
+                return Err(BlockError::Offline);
+            }
+            g.open_holders = g.open_holders.checked_add(1).ok_or(BlockError::Busy)?;
+            Ok(())
+        })
     }
 
     /// Release a previously claimed open/mount/DM holder reference.
     /// When the last holder on a live loop-backed partition drops to zero,
     /// notifies the registered hook strictly outside `holder_gate` so deferred
     /// loop autoclear retries even after DM status-snapshot `PartitionLease`
-    /// destruction.
+    /// destruction. If in-flight partition I/O is still active, arms
+    /// `notify_on_inflight_zero` so completion schedules deferred autoclear.
     pub fn dec_open_holders(&self) {
-        let notify_loop = {
-            let mut g = self.holder_gate.lock();
+        let notify_loop = self.holder_gate.with_state_irq_saved(|g| {
             let was_nonzero = g.open_holders > 0;
             g.open_holders = g.open_holders.saturating_sub(1);
-            was_nonzero
-                && g.open_holders == 0
-                && !g.retired
-                && self.parent.dev_major() == crate::LOOP_DEV_MAJOR
-        };
+            if was_nonzero && g.open_holders == 0 && !g.retired && self.holder_gate.is_loop_parent {
+                if g.inflight_io > 0 {
+                    g.notify_on_inflight_zero = true;
+                }
+                true
+            } else {
+                false
+            }
+        });
         if notify_loop {
             let raw = PARTITION_LAST_HOLDER_RELEASED.load(Ordering::Acquire);
             if raw != 0 {
@@ -842,18 +923,25 @@ impl PartitionBlockDevice {
     /// and zero in-flight I/O requests exist, preventing subsequent opens,
     /// mounts, or I/O through stale handles.
     pub fn try_begin_retire(&self) -> Result<(), BlockError> {
-        let mut g = self.holder_gate.lock();
-        if g.retired || g.open_holders > 0 || g.inflight_io > 0 {
-            return Err(BlockError::Busy);
-        }
-        g.retired = true;
-        Ok(())
+        self.holder_gate.with_state_irq_saved(|g| {
+            if g.retired || g.open_holders > 0 {
+                return Err(BlockError::Busy);
+            }
+            if g.inflight_io > 0 {
+                g.notify_on_inflight_zero = true;
+                return Err(BlockError::Busy);
+            }
+            g.notify_on_inflight_zero = false;
+            g.retired = true;
+            Ok(())
+        })
     }
 
     /// Undo `try_begin_retire` when a staged rescan rolls back on error.
     pub fn cancel_retire(&self) {
-        let mut g = self.holder_gate.lock();
-        g.retired = false;
+        self.holder_gate.with_state_irq_saved(|g| {
+            g.retired = false;
+        });
     }
 
     /// Return `true` iff this partition currently has at least one active open,
@@ -861,25 +949,28 @@ impl PartitionBlockDevice {
     /// probe; callers must still call [`Self::try_begin_retire`] before
     /// committing teardown).
     pub fn has_open_holders(&self) -> bool {
-        let g = self.holder_gate.lock();
-        g.open_holders > 0 || g.inflight_io > 0
+        self.holder_gate
+            .with_state_irq_saved(|g| g.open_holders > 0 || g.inflight_io > 0)
     }
 
     /// Admit one in-flight I/O request against `holder_gate`, failing closed
     /// with `Offline` once retirement has begun and blocking retirement until
-    /// the returned guard drops after parent submission completes.
-    fn try_begin_io(&self) -> Result<PartitionIoGuard<'_>, BlockError> {
-        let mut g = self.holder_gate.lock();
-        if g.retired {
-            return Err(BlockError::Offline);
-        }
-        g.inflight_io = g.inflight_io.checked_add(1).ok_or(BlockError::Busy)?;
-        Ok(PartitionIoGuard { part: self })
+    /// the returned guard drops after I/O completes.
+    fn try_begin_io(&self) -> Result<PartitionIoGuard, BlockError> {
+        self.holder_gate.with_state_irq_saved(|g| {
+            if g.retired {
+                return Err(BlockError::Offline);
+            }
+            g.inflight_io = g.inflight_io.checked_add(1).ok_or(BlockError::Busy)?;
+            Ok(PartitionIoGuard {
+                gate: Arc::clone(&self.holder_gate),
+            })
+        })
     }
 
     /// Return `true` iff this partition has been retired by a live rescan.
     pub fn is_retired(&self) -> bool {
-        self.holder_gate.lock().retired
+        self.holder_gate.with_state_irq_saved(|g| g.retired)
     }
 
     /// Return `true` iff this partition is live (not retired) and its full
@@ -976,17 +1067,19 @@ impl BlockDevice for PartitionBlockDevice {
     }
 
     fn submit_bio(&self, mut bio: Bio) -> Result<(), BlockError> {
-        let _io_guard = match self.try_begin_io() {
+        let io_guard = match self.try_begin_io() {
             Ok(g) => g,
             Err(e) => {
                 bio.complete(Err(e));
                 return Err(e);
             }
         };
+        // Transfer `io_guard` into `bio` so even an asynchronous parent driver
+        // keeps partition retirement blocked until `Bio::complete()` executes
+        // (or the BIO is dropped), with zero heap allocation.
+        bio.part_io_guard = Some(io_guard);
         match bio.op {
-            BioOp::Flush => {
-                return self.parent.submit_bio(bio);
-            }
+            BioOp::Flush => self.parent.submit_bio(bio),
             BioOp::Read | BioOp::Write => {
                 if bio.op == BioOp::Write && self.is_read_only() {
                     bio.complete(Err(BlockError::ReadOnly));

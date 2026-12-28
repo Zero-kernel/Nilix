@@ -318,6 +318,9 @@ impl LoopBlockDevice {
         block::partition::register_partition_holder_released_hook(
             on_loop_partition_holder_released,
         );
+        block::partition::register_partition_inflight_drained_hook(
+            on_loop_partition_inflight_drained,
+        );
         let name = format_loop_name(number)?;
         Arc::try_new(Self {
             number,
@@ -1798,6 +1801,11 @@ impl LoopIoSnapshot {
             .lo_offset
             .checked_add(rel_byte)
             .ok_or(BlockError::Invalid)?;
+        // Disable voluntary `cond_resched()` across backing inode reads so any
+        // caller holding an outer filesystem, DM, or devfs spinlock (e.g. ext2
+        // `write_lock`/`meta_lock` or FAT32 `io_lock`) can never be voluntarily
+        // scheduled out during tmpfs swap-in retry paths.
+        let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
         let mut done = 0usize;
         while done < buf.len() {
             match self.inode.read_at(file_off + done as u64, &mut buf[done..]) {
@@ -1824,13 +1832,20 @@ impl LoopIoSnapshot {
             .lo_offset
             .checked_add(rel_byte)
             .ok_or(BlockError::Invalid)?;
+        // Disable voluntary `cond_resched()` across backing inode writes so
+        // stacked callers holding spinlocks cannot schedule on tmpfs swap-in.
+        // Conservatively normalize `FsError::NoMem` from `inode.write_at` to
+        // `BlockError::Io`: an arbitrary backing filesystem (e.g. FAT32) may
+        // mutate an existing data cluster before failing metadata writeback
+        // with `NoMem`, so propagating `BlockError::NoMem` would violate
+        // `BlockDevice`'s zero-mutation contract.
+        let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
         let mut done = 0usize;
         while done < buf.len() {
             match self.inode.write_at(file_off + done as u64, &buf[done..]) {
                 Ok(0) => return Err(BlockError::Io),
                 Ok(n) => done += n,
                 Err(FsError::ReadOnly) if done == 0 => return Err(BlockError::ReadOnly),
-                Err(FsError::NoMem) if done == 0 => return Err(BlockError::NoMem),
                 Err(_) => return Err(BlockError::Io),
             }
         }
@@ -2298,6 +2313,7 @@ impl BlockDevice for LoopBlockDevice {
                 .lo_offset
                 .checked_add(offset)
                 .ok_or(BlockError::Invalid)?;
+            let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
             let mut done = 0usize;
             while done < to_read {
                 match snap
@@ -2346,6 +2362,11 @@ impl BlockDevice for LoopBlockDevice {
             if file_off.checked_add(to_write as u64).is_none() {
                 return Err(BlockError::Invalid);
             }
+            // Disable voluntary `cond_resched()` across backing inode writes
+            // (dropped strictly before `snap` / `_backing_handle` drops) and
+            // conservatively normalize `FsError::NoMem` to `BlockError::Io`
+            // because backing filesystems may mutate storage before OOM.
+            let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
             let mut done = 0usize;
             while done < to_write {
                 match snap
@@ -2355,7 +2376,6 @@ impl BlockDevice for LoopBlockDevice {
                     Ok(0) => return Err(BlockError::Io),
                     Ok(n) => done += n,
                     Err(FsError::ReadOnly) if done == 0 => return Err(BlockError::ReadOnly),
-                    Err(FsError::NoMem) if done == 0 => return Err(BlockError::NoMem),
                     Err(_) => return Err(BlockError::Io),
                 }
             }
@@ -2370,10 +2390,13 @@ impl BlockDevice for LoopBlockDevice {
             let backing = guard.as_ref().ok_or(BlockError::Offline)?;
             (backing.inode.clone(), backing.backing_handle.clone())
         };
-        let res = if let Some(handle) = backing_handle {
-            handle.fsync()
-        } else {
-            inode.flush_buffered()
+        let res = {
+            let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
+            if let Some(ref handle) = backing_handle {
+                handle.fsync()
+            } else {
+                inode.flush_buffered()
+            }
         };
         match res {
             Ok(()) => Ok(()),
@@ -2977,6 +3000,26 @@ pub(crate) fn on_loop_partition_holder_released(parent_name: &str) {
     if let Some(dev) = target {
         LoopBlockDevice::try_autoclear(&dev);
     }
+}
+
+/// Non-blocking, allocation-free, IRQ/softirq-safe deferred handoff invoked
+/// when the last in-flight partition I/O completes after having blocked
+/// retirement on a loop-backed partition. Never acquires blocking locks,
+/// never calls `workqueue::schedule_work()` (which locks non-IRQ-safe
+/// workqueue state and allocates), and never runs filesystem teardown inline
+/// in arbitrary I/O completion context — instead signals the process-context
+/// `DEFERRED_BIT_LOOP_AUTOCLEAR` dispatcher directly.
+pub(crate) fn on_loop_partition_inflight_drained(parent_name: &str) {
+    if let Some(mgr) = LOOP_MANAGER.try_lock() {
+        for dev in mgr.slots.iter().flatten() {
+            if dev.name() == parent_name && dev.open_count.load(Ordering::Acquire) == 0 {
+                dev.autoclear_pending.store(true, Ordering::Release);
+            }
+        }
+    }
+    HAS_RESCAN_CONTENTION_RETRY.store(true, Ordering::SeqCst);
+    AUTOCLEAR_RETRY_NEEDED.store(true, Ordering::SeqCst);
+    kernel_core::scheduler_hook::request_loop_autoclear_dispatch();
 }
 
 /// Trigger `LO_FLAGS_AUTOCLEAR` when the last mount on a loop device or one of
@@ -6025,6 +6068,16 @@ mod tests {
         );
     }
 
+    struct Defer<F: FnOnce()>(Option<F>);
+
+    impl<F: FnOnce()> Drop for Defer<F> {
+        fn drop(&mut self) {
+            if let Some(f) = self.0.take() {
+                f();
+            }
+        }
+    }
+
     #[test]
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
     fn loop_set_backing_rejects_intervening_bind_write_detach_cycle() {
@@ -6064,16 +6117,16 @@ mod tests {
         vfs.register_block_device("loop8", lo_blk.clone())
             .expect("devfs loop8");
 
-        let _release_guard = GoReleaseGuard(&inode.release);
-        lo_guard.set_skip_clear_on_panic(true);
-
         // Thread 1 begins `set_backing_with_handle_in` with `LO_FLAGS_PARTSCAN`,
         // scanning the MBR at LBA 0 and stalling before acquiring `BLOCK_RESCAN_LOCK`.
+        // Declare `t_a_join` AFTER `_p1_cleanup` / `lo_guard` and BEFORE `_release_guard`
+        // so on panic `_release_guard` unblocks Thread 1, `t_a_join` joins Thread 1
+        // to completion, and ONLY THEN do `lo_guard` and `_p1_cleanup` run.
         let vfs_t = Arc::clone(&vfs);
         let lo_t = Arc::clone(&lo);
         let ino_t: Arc<dyn crate::traits::Inode> = inode.clone();
         let (tx_a, rx_a) = std::sync::mpsc::channel();
-        let t_a = std::thread::spawn(move || {
+        let t_a_handle = std::thread::spawn(move || {
             let mut info = LoopInfo64::default();
             info.lo_flags = LO_FLAGS_PARTSCAN;
             let res = LoopBlockDevice::set_backing_with_handle_in(
@@ -6088,6 +6141,12 @@ mod tests {
             );
             let _ = tx_a.send(res);
         });
+        let mut t_a_join = Defer(Some(move || {
+            let _ = t_a_handle.join();
+        }));
+        let _release_guard = GoReleaseGuard(&inode.release);
+        lo_guard.set_skip_clear_on_panic(true);
+
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while !inode.entered.load(Ordering::Acquire) {
             assert!(std::time::Instant::now() < deadline, "scan did not enter");
@@ -6095,33 +6154,44 @@ mod tests {
         }
 
         // While Thread 1 is paused mid-scan, Thread 2 performs a full bind ->
-        // MBR rewrite -> detach cycle on the same loop device, bumping `binding_gen`
-        // twice and returning the device to unbound state.
+        // MBR rewrite (moving partition 1 from LBA 64 to LBA 100) -> detach cycle
+        // on the same loop device, bumping `binding_gen` twice and returning the
+        // device to unbound state with a modified partition table on disk.
         let lo_b = Arc::clone(&lo);
         let ino_b: Arc<dyn crate::traits::Inode> = inode.clone();
         let (tx_b, rx_b) = std::sync::mpsc::channel();
         let t_b = std::thread::spawn(move || {
             let bind_res = LoopBlockDevice::set_backing(&lo_b, ino_b, false, None, Some(512));
+            let mut new_mbr = [0u8; 512];
+            new_mbr[446 + 4] = 0x83;
+            new_mbr[446 + 8..446 + 12].copy_from_slice(&100u32.to_le_bytes());
+            new_mbr[446 + 12..446 + 16].copy_from_slice(&80u32.to_le_bytes());
+            new_mbr[510] = 0x55;
+            new_mbr[511] = 0xAA;
+            let write_res = lo_b.write_sync(0, &new_mbr);
             let clear_res = LoopBlockDevice::clear_backing(&lo_b);
-            let _ = tx_b.send((bind_res, clear_res));
+            let _ = tx_b.send((bind_res, write_res, clear_res));
         });
-        let (bind_res, clear_res) = rx_b
+        let (bind_res, write_res, clear_res) = rx_b
             .recv_timeout(std::time::Duration::from_secs(5))
-            .expect("watchdog: intervening bind/clear cycle timed out");
+            .expect("watchdog: intervening bind/write/clear cycle timed out");
         t_b.join().expect("join B");
         assert_eq!(bind_res, Ok(()));
+        assert_eq!(write_res, Ok(512));
         assert_eq!(clear_res, Ok(()));
         assert!(!lo.is_bound());
 
         // Release Thread 1: it MUST detect the changed `binding_gen`, return
-        // `Err(FsError::Again)`, and NEVER publish stale `loop8p1`!
+        // `Err(FsError::Again)`, and NEVER publish stale `loop8p1` (LBA 64)!
         drop(_release_guard);
         assert_eq!(
             rx_a.recv_timeout(std::time::Duration::from_secs(5))
                 .expect("Thread 1 bind timeout"),
             Err(FsError::Again)
         );
-        t_a.join().expect("join A");
+        if let Some(join_fn) = t_a_join.0.take() {
+            join_fn();
+        }
         lo_guard.set_skip_clear_on_panic(false);
         assert!(!lo.is_bound());
         assert!(
@@ -6423,5 +6493,202 @@ mod tests {
         LoopBlockDevice::clear_backing(&lo).expect("clear loop10");
         assert!(p1_part.is_retired());
         let _ = vfs.unregister_block_device("loop10");
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn loop_partition_inflight_io_completion_triggers_deferred_autoclear() {
+        extern crate std;
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = crate::manager::Vfs::new();
+        let _devfs = vfs.install_test_devfs();
+
+        let mut img_bytes = alloc::vec![0u8; 200 * 512];
+        img_bytes[446 + 4] = 0x83;
+        img_bytes[446 + 8..446 + 12].copy_from_slice(&64u32.to_le_bytes());
+        img_bytes[446 + 12..446 + 16].copy_from_slice(&100u32.to_le_bytes());
+        img_bytes[510] = 0x55;
+        img_bytes[511] = 0xAA;
+
+        let inode = Arc::new(GatedFirstOpInode {
+            size: (200 * 512) as u64,
+            data: Mutex::new(img_bytes),
+            stall_on_read: false,
+            stall_on_write: true,
+            stall_before_write: true,
+            short_first_write: false,
+            stalled_once: AtomicBool::new(false),
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        });
+
+        let _p1_cleanup = BlockRegCleanup("loop11p1");
+        let _lo_cleanup = BlockRegCleanup("loop11");
+        let lo_guard = LoopSlotGuard::install(11);
+        let lo = Arc::clone(&lo_guard.dev);
+        let lo_blk: Arc<dyn BlockDevice> = lo.clone();
+        block::register_device(lo_blk.clone()).expect("register loop11");
+        vfs.register_block_device("loop11", lo_blk.clone())
+            .expect("devfs loop11");
+
+        let mut info = LoopInfo64::default();
+        info.lo_flags = LO_FLAGS_PARTSCAN | LO_FLAGS_AUTOCLEAR;
+        let ino_dyn: Arc<dyn crate::traits::Inode> = inode.clone();
+        LoopBlockDevice::set_backing_with_handle_in(
+            &vfs,
+            &lo,
+            ino_dyn,
+            None,
+            true,
+            false,
+            Some(&info),
+            Some(512),
+        )
+        .expect("bind loop11 with PARTSCAN | AUTOCLEAR");
+        let p1 = block::get_device("loop11p1").expect("loop11p1 registered");
+        let p1_part = p1.as_partition_device().expect("partition device");
+
+        AUTOCLEAR_WORK_QUEUED.store(false, Ordering::SeqCst);
+        AUTOCLEAR_RETRY_NEEDED.store(false, Ordering::SeqCst);
+
+        let open_guard = LoopBlockDevice::acquire_open_guard(&lo).expect("open loop11");
+        {
+            let _release_guard = GoReleaseGuard(&inode.release);
+            lo_guard.set_skip_clear_on_panic(true);
+
+            let p1_t = Arc::clone(&p1);
+            let (tx_w, rx_w) = std::sync::mpsc::channel();
+            let t_w = std::thread::spawn(move || {
+                let _ = tx_w.send(p1_t.write_sync(0, &[0x5Au8; 512]));
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !inode.entered.load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "partition write_sync did not enter"
+                );
+                std::thread::yield_now();
+            }
+
+            // Close the final whole-loop descriptor while direct partition I/O
+            // is in flight: autoclear MUST defer because `inflight_io > 0`!
+            drop(open_guard);
+            assert!(
+                lo.is_bound(),
+                "autoclear must defer while direct partition I/O is in flight"
+            );
+
+            // Release the partition write: `PartitionIoGuard::drop` MUST arm
+            // deferred autoclear (`AUTOCLEAR_RETRY_NEEDED`) without inline
+            // teardown, and `dispatch_deferred_autoclears()` MUST detach
+            // `loop11` with ZERO manual `retry_pending_autoclears()` calls!
+            drop(_release_guard);
+            assert_eq!(
+                rx_w.recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("partition write_sync timeout"),
+                Ok(512)
+            );
+            t_w.join().expect("join partition writer");
+            lo_guard.set_skip_clear_on_panic(false);
+        }
+
+        assert!(
+            AUTOCLEAR_RETRY_NEEDED.load(Ordering::Acquire),
+            "last in-flight partition I/O completion must arm deferred autoclear"
+        );
+        dispatch_deferred_autoclears();
+        assert!(
+            !lo.is_bound(),
+            "deferred process-context dispatch must detach loop11 after in-flight partition I/O drains"
+        );
+        assert!(p1_part.is_retired());
+        let _ = vfs.unregister_block_device("loop11");
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn direct_dm_over_loop_partition_blocks_parent_set_read_only_until_drop() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = crate::manager::Vfs::new();
+        let _devfs = vfs.install_test_devfs();
+
+        let ram = RamFs::try_new().expect("ramfs");
+        let root = ram.root_inode();
+        let img = {
+            let guard = topology::write();
+            let ctx = guard.setup(0, 0);
+            let f = ram
+                .create(&root, "loop-dm-part-ro.img", FileMode::regular(0o600), &ctx)
+                .expect("create img");
+            assert_eq!(f.truncate(200 * 512), Ok(()));
+            let mut mbr = [0u8; 512];
+            mbr[446 + 4] = 0x83;
+            mbr[446 + 8..446 + 12].copy_from_slice(&64u32.to_le_bytes());
+            mbr[446 + 12..446 + 16].copy_from_slice(&100u32.to_le_bytes());
+            mbr[510] = 0x55;
+            mbr[511] = 0xAA;
+            assert_eq!(f.write_at(0, &mbr), Ok(mbr.len()));
+            f
+        };
+
+        let _p1_cleanup = BlockRegCleanup("loop12p1");
+        let _lo_cleanup = BlockRegCleanup("loop12");
+        let lo_guard = LoopSlotGuard::install(12);
+        let lo = Arc::clone(&lo_guard.dev);
+        let lo_blk: Arc<dyn BlockDevice> = lo.clone();
+        block::register_device(lo_blk.clone()).expect("register loop12");
+        vfs.register_block_device("loop12", lo_blk.clone())
+            .expect("devfs loop12");
+
+        let mut info = LoopInfo64::default();
+        info.lo_flags = LO_FLAGS_PARTSCAN;
+        LoopBlockDevice::set_backing_with_handle_in(
+            &vfs,
+            &lo,
+            img,
+            None,
+            true,
+            false,
+            Some(&info),
+            Some(512),
+        )
+        .expect("bind loop12");
+        let p1 = block::get_device("loop12p1").expect("loop12p1 registered");
+
+        // Direct unregistered `DmDevice::try_new` over `loop12p1` MUST acquire
+        // a parent loop backing lease and block `set_read_only(&lo, true)`!
+        let dm = block::dm::DmDevice::try_new(
+            "dm-direct-part-ro-test",
+            512,
+            false,
+            alloc::vec![block::dm::DmTableEntry {
+                logical_start: 0,
+                sector_count: 64,
+                kind: block::dm::DmTargetKind::Linear {
+                    target: p1.clone(),
+                    start_sector: 0,
+                },
+            }],
+        )
+        .expect("create direct unregistered dm over loop12p1");
+
+        assert_eq!(
+            LoopBlockDevice::set_read_only(&lo, true),
+            Err(FsError::Busy),
+            "unregistered DM over loop partition must block parent set_read_only"
+        );
+        drop(dm);
+        assert_eq!(
+            LoopBlockDevice::set_read_only(&lo, true),
+            Ok(()),
+            "parent set_read_only must succeed once direct DM over partition drops"
+        );
+
+        LoopBlockDevice::clear_backing(&lo).expect("clear loop12");
+        let _ = vfs.unregister_block_device("loop12");
     }
 }

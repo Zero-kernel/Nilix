@@ -212,11 +212,13 @@ struct DmTable {
     /// Deduplicated backing `DmDevice` references held by this table (preserving
     /// exact backing device identity for dependency leases and mount protection).
     unique_backing_dms: Vec<Arc<dyn BlockDevice>>,
+    /// RAII backing binding leases (e.g. loop whole-disk and partition-parent
+    /// devices) released BEFORE `_partition_leases` on table drop so loop
+    /// `dm_backing_leases` hits zero before `PartitionLease::drop` triggers
+    /// `on_loop_partition_holder_released` -> `try_autoclear`.
+    _backing_leases: Vec<BackingLease>,
     /// RAII partition holder leases released automatically on table drop.
     _partition_leases: Vec<PartitionLease>,
-    /// RAII non-partition backing binding leases (e.g. loop devices) released
-    /// automatically on table drop strictly outside all DM locks.
-    _backing_leases: Vec<BackingLease>,
     /// Tracks whether this table currently holds `staged` or `active` dependent
     /// leases on `unique_backing_dms` (`LEASE_NONE` for unpublished candidates).
     lease_role: AtomicU8,
@@ -244,9 +246,10 @@ impl Drop for DmTable {
         }
         // After `Drop::drop` finishes, Rust drops struct fields in declaration
         // order: `entries`, `crypt_schedules` (zeroizing keys),
-        // `unique_backing_dms`, `_partition_leases` (releasing partition
-        // holders), `_backing_leases` (releasing loop binding leases), and
-        // finally `_table_charge` (refunding `HeapClass::Device`).
+        // `unique_backing_dms`, `_backing_leases` (releasing loop binding
+        // leases FIRST), `_partition_leases` (releasing partition holders and
+        // triggering loop autoclear), and finally `_table_charge` (refunding
+        // `HeapClass::Device`).
     }
 }
 
@@ -450,6 +453,7 @@ impl DmTable {
                             return Err(BlockError::Invalid);
                         }
                         part_count += 1;
+                        backing_lease_count += 1;
                     } else if target.as_dm_device().is_some() {
                         dm_ref_count += 1;
                     } else {
@@ -476,6 +480,7 @@ impl DmTable {
                             return Err(BlockError::Invalid);
                         }
                         part_count += 1;
+                        backing_lease_count += 1;
                     } else if target.as_dm_device().is_some() {
                         dm_ref_count += 1;
                     } else {
@@ -555,6 +560,10 @@ impl DmTable {
                         partition_leases.push(PartitionLease {
                             device: Arc::clone(target),
                         });
+                        part.parent().try_acquire_dm_backing_lease()?;
+                        backing_leases.push(BackingLease {
+                            device: Arc::clone(part.parent()),
+                        });
                     } else if target.as_dm_device().is_some() {
                         if !push_unique_dm(&mut unique_backing_dms, target) {
                             return Err(BlockError::NoMem);
@@ -571,6 +580,10 @@ impl DmTable {
                         part.inc_open_holders()?;
                         partition_leases.push(PartitionLease {
                             device: Arc::clone(target),
+                        });
+                        part.parent().try_acquire_dm_backing_lease()?;
+                        backing_leases.push(BackingLease {
+                            device: Arc::clone(part.parent()),
                         });
                     } else if target.as_dm_device().is_some() {
                         if !push_unique_dm(&mut unique_backing_dms, target) {

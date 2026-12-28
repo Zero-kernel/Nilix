@@ -336,6 +336,10 @@ pub struct Bio {
     vecs: AdmittedVec<BioVec>,
     /// Completion callback (called when I/O finishes).
     completion: Option<BioComplete>,
+    /// Optional in-flight partition admission guard pinned until `Bio::complete()`
+    /// runs (or the BIO drops), ensuring asynchronous drivers cannot allow
+    /// partition retirement before I/O completes (zero heap allocation).
+    pub(crate) part_io_guard: Option<crate::partition::PartitionIoGuard>,
     /// Security context for LSM.
     pub sec_tag: Option<SecurityTag>,
     /// Device-private data (e.g., virtio descriptor index).
@@ -364,6 +368,7 @@ impl Bio {
             num_sectors: 0,
             vecs: AdmittedVec::new(HeapClass::Device),
             completion: None,
+            part_io_guard: None,
             sec_tag: None,
             private: 0,
             timestamp: 0, // Will be set by request queue
@@ -383,6 +388,7 @@ impl Bio {
             num_sectors,
             vecs: AdmittedVec::new(HeapClass::Device),
             completion: None,
+            part_io_guard: None,
             sec_tag: None,
             private: 0,
             timestamp: 0,
@@ -492,6 +498,7 @@ impl Bio {
     /// Transfer this completed request to its callback after driver locks drop.
     /// Unsubmitted BIO drop does not invoke completion.
     pub fn complete(mut self, result: BioResult) {
+        drop(self.part_io_guard.take());
         if let Some(cb) = self.completion.take() {
             cb(result, self);
         }
