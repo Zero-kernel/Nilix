@@ -2524,8 +2524,16 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
             || t.sched_rt_priority != u_prio
             || t.sched_reset_on_fork != reset_on_fork;
         let policy_or_prio_changed = old_policy != base_policy || t.sched_rt_priority != u_prio;
+        let mut settle_rt_ns = 0u64;
         if policy_or_prio_changed {
-            let _ = crate::process::settle_exec_for_sched_param_locked(&mut t);
+            let now_mono_ns = crate::time::monotonic_ns();
+            let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+            settle_rt_ns = crate::sched_policy::rt_clock_now_ns(now_mono_ns, now_budget_ns);
+            let _ = crate::process::settle_exec_for_sched_param_locked_at(
+                &mut t,
+                now_mono_ns,
+                now_budget_ns,
+            );
         }
         t.sched_policy = base_policy;
         t.sched_rt_priority = u_prio;
@@ -2568,6 +2576,20 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
                 t.eevdf.slice_remaining_ns = t.eevdf.slice_remaining_ns.min(t.eevdf.slice_ns);
                 t.eevdf.recompute_vdeadline_for_remaining();
                 t.time_slice = (t.eevdf.slice_remaining_ns / 1_000_000).max(1) as u32;
+            }
+            // Rebuild PI-fallback throttle snapshot if this active task retains
+            // an RT PI donation across a base-class transition (A6-MAJOR-05 / B6-M01).
+            if t.eevdf.is_exec_active() && t.on_cpu.load(core::sync::atomic::Ordering::Acquire) {
+                let owner_cpu = if crate::process::current_pid() == Some(t.pid) {
+                    cpu_local::current_cpu_id()
+                } else {
+                    (t.last_cpu as usize).min(cpu_local::MAX_CPUS - 1)
+                };
+                crate::sched_policy::refresh_pi_fallback_exec_state(
+                    &mut t,
+                    owner_cpu,
+                    settle_rt_ns,
+                );
             }
         }
         if changed {
@@ -2619,7 +2641,7 @@ pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult 
         return Err(SyscallError::EFAULT);
     }
     let (target_pid, target_arc) = sched_resolve_target(pid)?;
-    let (policy, fair_slice_ns, target_cpu, self_fair_load) = {
+    let (policy, fair_slice_ns, target_cpu, self_fair_load, self_on_cpu) = {
         let t = target_arc.lock();
         let slice = if t.eevdf.slice_ns > 0 {
             t.eevdf.slice_ns
@@ -2636,6 +2658,7 @@ pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult 
             now_tick.saturating_mul(1_000_000),
         );
         let target_cpu = t.last_cpu as usize;
+        let on_cpu = t.on_cpu.load(core::sync::atomic::Ordering::Acquire);
         // Linux 6.12 includes `SCHED_IDLE` in `fair_sched_class` (weight = 3)
         // and active PI-boosted Fair/Idle tasks running in Fair fallback during
         // RT throttling; exclude parked/sleeping/stopped/blocked tasks even
@@ -2646,16 +2669,26 @@ pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult 
             } else {
                 0
             };
-        (t.sched_policy, slice, target_cpu, self_load)
+        (t.sched_policy, slice, target_cpu, self_load, on_cpu)
     };
     let (tv_sec, tv_nsec): (i64, i64) = match policy {
         SCHED_FIFO | SCHED_DEADLINE => (0, 0),
         SCHED_RR => (0, SCHED_RR_DEFAULT_QUANTUM_NS),
         _ => {
+            // Use a coherent runqueue result directly for off-CPU queued tasks
+            // so stale `last_cpu` PI-fallback classification can never override
+            // a migrated target's coherent new-queue load (A6-MINOR-05).
             let rq_fair_load =
-                crate::scheduler_hook::query_task_rq_fair_load(target_pid, target_cpu)
-                    .unwrap_or(self_fair_load)
-                    .max(self_fair_load);
+                match crate::scheduler_hook::query_task_rq_fair_load(target_pid, target_cpu) {
+                    Some(rq_load) => {
+                        if self_on_cpu {
+                            rq_load.max(self_fair_load)
+                        } else {
+                            rq_load
+                        }
+                    }
+                    None => self_fair_load,
+                };
             fair_rr_interval_timespec(fair_slice_ns, rq_fair_load)
         }
     };
@@ -2713,6 +2746,20 @@ fn apply_sched_setattr_queue_transition(
         t.eevdf.slice_remaining_ns = t.eevdf.slice_remaining_ns.min(t.eevdf.slice_ns);
         t.eevdf.recompute_vdeadline_for_remaining();
         t.time_slice = (t.eevdf.slice_remaining_ns / 1_000_000).max(1) as u32;
+    }
+    // Rebuild PI-fallback throttle snapshot if an active task retains an RT PI
+    // donation across a scheduling-policy transition (A6-MAJOR-05 / B6-M01).
+    if t.eevdf.is_exec_active() && t.on_cpu.load(core::sync::atomic::Ordering::Acquire) {
+        let owner_cpu = if crate::process::current_pid() == Some(t.pid) {
+            cpu_local::current_cpu_id()
+        } else {
+            (t.last_cpu as usize).min(cpu_local::MAX_CPUS - 1)
+        };
+        let rt_now = crate::sched_policy::rt_clock_now_ns(
+            crate::time::monotonic_ns(),
+            crate::time::get_ticks().saturating_mul(1_000_000),
+        );
+        crate::sched_policy::refresh_pi_fallback_exec_state(t, owner_cpu, rt_now);
     }
 }
 

@@ -1344,11 +1344,50 @@ static ACTIVE_CPU_QUOTA_COUNT: AtomicU32 = AtomicU32::new(0);
 /// cgroup is deleted, validating the lock-free hierarchical weight cache.
 static CGROUP_WEIGHT_GENERATION: AtomicU64 = AtomicU64::new(1);
 
-/// Monotonic timestamp (ns) of the most recent live `cpu.weight` publication,
-/// enabling exact split accounting across `[start, change_ns)` (old weight)
-/// and `[change_ns, now]` (new weight) even if an on-CPU owner ticks before
-/// the post-publication subtree sweep reaches its PCB (A5-MAJOR-02 / B5-04).
-static LAST_CPU_WEIGHT_CHANGE_MONO_NS: AtomicU64 = AtomicU64::new(0);
+/// Process-context lock serializing live `cpu.weight` publications and subtree
+/// reconciliation sweeps so publication generations, lock-free transition log
+/// records, and PCB updates always commit in strict monotonic order
+/// (A6-MAJOR-01 / B6-03 / C6-M3). NEVER acquired from IRQ context or under any
+/// PCB lock.
+static CPU_WEIGHT_PUBLISH_LOCK: Mutex<()> = Mutex::new(());
+
+const WEIGHT_TRANSITION_LOG_CAP: usize = 64;
+
+/// Lock-free seqlock-protected per-cgroup hierarchical weight transition entry,
+/// readable from IRQ/owner context with ZERO `CGROUP_REGISTRY` lock so
+/// overlapping weight changes and registry contention never misprice execution
+/// (A6-MAJOR-01 / A6-MAJOR-02 / B6-03 / B6-04 / C6-M1 / C6-M3).
+struct WeightTransitionSlot {
+    seq: AtomicU64,
+    gen: AtomicU64,
+    cgroup_id: AtomicU64,
+    pub_mono_ns: AtomicU64,
+    new_scale: AtomicU64,
+}
+
+impl WeightTransitionSlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            gen: AtomicU64::new(0),
+            cgroup_id: AtomicU64::new(0),
+            pub_mono_ns: AtomicU64::new(0),
+            new_scale: AtomicU64::new(100),
+        }
+    }
+}
+
+static WEIGHT_TRANSITION_LOG: [WeightTransitionSlot; WEIGHT_TRANSITION_LOG_CAP] =
+    [const { WeightTransitionSlot::new() }; WEIGHT_TRANSITION_LOG_CAP];
+static WEIGHT_TRANSITION_HEAD: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of one published hierarchical `cpu.weight` transition for a cgroup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WeightTransition {
+    pub gen: u64,
+    pub pub_mono_ns: u64,
+    pub new_scale: u64,
+}
 
 const CGROUP_WEIGHT_CACHE_SLOTS: usize = 256;
 const CGROUP_WEIGHT_ID48_LIMIT: u64 = 1u64 << 48;
@@ -1414,11 +1453,114 @@ pub fn cpu_weight_generation() -> u64 {
     CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire)
 }
 
-/// Returns the monotonic timestamp (ns) of the most recent live `cpu.weight`
-/// publication (0 if none has occurred yet).
+/// Record one per-cgroup hierarchical weight transition into the lock-free
+/// seqlock ring (caller MUST hold `CPU_WEIGHT_PUBLISH_LOCK`).
+fn record_weight_transition(cgroup_id: CgroupId, gen: u64, pub_mono_ns: u64, new_scale: u64) {
+    let idx = WEIGHT_TRANSITION_HEAD.load(Ordering::Acquire);
+    let slot = &WEIGHT_TRANSITION_LOG[(idx as usize) & (WEIGHT_TRANSITION_LOG_CAP - 1)];
+    let s = slot.seq.load(Ordering::Acquire);
+    slot.seq.store(s.wrapping_add(1), Ordering::Release);
+    core::sync::atomic::fence(Ordering::Release);
+    slot.gen.store(gen, Ordering::Relaxed);
+    slot.cgroup_id.store(cgroup_id, Ordering::Relaxed);
+    slot.pub_mono_ns.store(pub_mono_ns, Ordering::Relaxed);
+    slot.new_scale.store(new_scale, Ordering::Relaxed);
+    slot.seq.store(s.wrapping_add(2), Ordering::Release);
+    WEIGHT_TRANSITION_HEAD.store(idx.wrapping_add(1), Ordering::Release);
+    populate_weight_scale_cache(cgroup_id, gen, new_scale);
+}
+
 #[inline]
-pub fn last_cpu_weight_change_mono_ns() -> u64 {
-    LAST_CPU_WEIGHT_CHANGE_MONO_NS.load(Ordering::Acquire)
+fn read_weight_transition_slot(slot: &WeightTransitionSlot) -> Option<(u64, CgroupId, u64, u64)> {
+    for _ in 0..4 {
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let gen = slot.gen.load(Ordering::Relaxed);
+        let cgid = slot.cgroup_id.load(Ordering::Relaxed);
+        let mono = slot.pub_mono_ns.load(Ordering::Relaxed);
+        let scale = slot.new_scale.load(Ordering::Relaxed);
+        core::sync::atomic::fence(Ordering::Acquire);
+        let s2 = slot.seq.load(Ordering::Acquire);
+        if s1 == s2 {
+            return Some((gen, cgid, mono, scale));
+        }
+    }
+    None
+}
+
+/// Collect up to `out.len()` published hierarchical weight transitions for
+/// `cgroup_id` strictly newer than `after_gen` in ascending publication order.
+///
+/// Completely lock-free (ZERO `CGROUP_REGISTRY` acquisition, safe from IRQ
+/// context and under held PCB locks). Returns `(count, complete)` where
+/// `complete == false` iff the 64-entry ring wrapped past `after_gen` or
+/// `out` filled before reaching the log head (A6-MAJOR-01 / A6-MAJOR-02 /
+/// B6-03 / B6-04 / C6-M1 / C6-M3).
+pub fn collect_weight_transitions_after(
+    cgroup_id: CgroupId,
+    after_gen: u64,
+    out: &mut [WeightTransition],
+) -> (usize, bool) {
+    let head = WEIGHT_TRANSITION_HEAD.load(Ordering::Acquire);
+    if head == 0 || cgroup_id == 0 {
+        return (0, true);
+    }
+    let start = head.saturating_sub(WEIGHT_TRANSITION_LOG_CAP as u64);
+    let mut count = 0usize;
+    let mut complete = true;
+    for idx in start..head {
+        let slot = &WEIGHT_TRANSITION_LOG[(idx as usize) & (WEIGHT_TRANSITION_LOG_CAP - 1)];
+        let Some((gen, cgid, mono, scale)) = read_weight_transition_slot(slot) else {
+            complete = false;
+            break;
+        };
+        if idx == start && start > 0 && gen > after_gen.saturating_add(1) {
+            complete = false;
+        }
+        if cgid == cgroup_id && gen > after_gen {
+            if count < out.len() {
+                out[count] = WeightTransition {
+                    gen,
+                    pub_mono_ns: mono,
+                    new_scale: scale,
+                };
+                count += 1;
+            } else {
+                complete = false;
+                break;
+            }
+        }
+    }
+    let head_after = WEIGHT_TRANSITION_HEAD.load(Ordering::Acquire);
+    if head_after.saturating_sub(start) > WEIGHT_TRANSITION_LOG_CAP as u64 {
+        complete = false;
+    }
+    (count, complete)
+}
+
+/// Lock-free lookup of the most recently published hierarchical weight scale
+/// for `cgroup_id` in `WEIGHT_TRANSITION_LOG` (fallback when `CGROUP_REGISTRY`
+/// is transiently contended — A6-MAJOR-02 / B6-04 / C6-M1).
+fn latest_published_weight_scale(cgroup_id: CgroupId) -> Option<u64> {
+    let head = WEIGHT_TRANSITION_HEAD.load(Ordering::Acquire);
+    if head == 0 || cgroup_id == 0 {
+        return None;
+    }
+    let start = head.saturating_sub(WEIGHT_TRANSITION_LOG_CAP as u64);
+    let mut idx = head;
+    while idx > start {
+        idx -= 1;
+        let slot = &WEIGHT_TRANSITION_LOG[(idx as usize) & (WEIGHT_TRANSITION_LOG_CAP - 1)];
+        if let Some((_gen, cgid, _mono, scale)) = read_weight_transition_slot(slot) {
+            if cgid == cgroup_id {
+                return Some(scale);
+            }
+        }
+    }
+    None
 }
 
 /// Hosted test helper: block until any concurrent `CGROUP_REGISTRY.write()`
@@ -4111,35 +4253,84 @@ impl CgroupNode {
             }
         }
 
-        // Live hierarchical `cpu.weight` boundary (A4-MAJOR-03 / A5-MAJOR-02 / B5-04 / C5-M1):
-        // Publish the new `cpu.weight`, its publication monotonic boundary
-        // `LAST_CPU_WEIGHT_CHANGE_MONO_NS`, and bumped `CGROUP_WEIGHT_GENERATION`
-        // atomically first, then perform ONE single post-publication subtree sweep
-        // (using blocking `effective_cpu_weight_scale_blocking`) that settles any
-        // pre-boundary active execution `[exec_start_ns, pub_mono_ns]` under the OLD
-        // weight, immediately installs the new weight/vdeadline under the same PCB
-        // lock, and kicks affected remote CPUs after dropping PCB locks. If an owner
-        // CPU ticks across `pub_mono_ns` before our sweep reaches its PCB,
-        // `account_fair_slice_update_at` splits `[start, pub_mono_ns)` (OLD) and
-        // `[pub_mono_ns, now]` (NEW) automatically with zero gap!
+        // Live hierarchical `cpu.weight` boundary (A4-MAJOR-03 / A5-MAJOR-02 /
+        // A6-MAJOR-01 / A6-MAJOR-02 / B6-03 / B6-04 / C6-M1 / C6-M3):
+        // Serialize weight publications under `CPU_WEIGHT_PUBLISH_LOCK` so
+        // generations, per-cgroup lock-free transition log records, and subtree
+        // member reconciliation execute in strict monotonic publication order.
         let mut wake_unthrottled = false;
-        let mut weight_change_boundary: Option<(u64, u64, u64)> = None;
-        {
-            let mut limits = self.limits.lock();
-            if let Some(v) = updated.cpu_weight {
-                let prev = self.cpu_weight_atomic.load(Ordering::Acquire);
-                limits.cpu_weight = Some(v);
-                self.cpu_weight_atomic.store(v, Ordering::Release);
-                if v != prev {
-                    let (pub_mono_ns, pub_budget_ns) = sample_clock();
-                    LAST_CPU_WEIGHT_CHANGE_MONO_NS.store(pub_mono_ns, Ordering::Release);
-                    bump_cpu_weight_generation();
-                    weight_change_boundary =
-                        Some((pub_mono_ns, pub_budget_ns, cpu_weight_generation()));
-                } else {
-                    bump_cpu_weight_generation();
+        let mut weight_kick_mask = 0u64;
+        if updated.cpu_weight.is_some() {
+            let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
+            let mut weight_change_boundary: Option<(u64, u64, u64)> = None;
+            {
+                let mut limits = self.limits.lock();
+                if let Some(v) = updated.cpu_weight {
+                    let prev = self.cpu_weight_atomic.load(Ordering::Acquire);
+                    limits.cpu_weight = Some(v);
+                    self.cpu_weight_atomic.store(v, Ordering::Release);
+                    if v != prev {
+                        let (pub_mono_ns, pub_budget_ns) = sample_clock();
+                        bump_cpu_weight_generation();
+                        weight_change_boundary =
+                            Some((pub_mono_ns, pub_budget_ns, cpu_weight_generation()));
+                    } else {
+                        bump_cpu_weight_generation();
+                    }
+                }
+                if let Some(v) = updated.cpu_max {
+                    limits.cpu_max = Some(v);
+                    wake_unthrottled = self.cpu_quota.apply_limit(v.0, v.1);
+                }
+                if let Some(v) = updated.memory_max {
+                    limits.memory_max = Some(v);
+                    self.memory_max_atomic.store(v, Ordering::Release);
+                }
+                if let Some(v) = updated.memory_high {
+                    limits.memory_high = Some(v);
+                    self.memory_high_atomic.store(v, Ordering::Release);
+                }
+                if let Some(v) = updated.memory_min {
+                    limits.memory_min = Some(v);
+                    self.memory_min_atomic.store(v, Ordering::Release);
+                }
+                if let Some(v) = updated.memory_low {
+                    limits.memory_low = Some(v);
+                    self.memory_low_atomic.store(v, Ordering::Release);
+                }
+                if let Some(v) = updated.memory_oom_group {
+                    limits.memory_oom_group = Some(v);
+                    self.memory_oom_group_atomic.store(v, Ordering::Release);
+                }
+                if let Some(v) = updated.pids_max {
+                    limits.pids_max = Some(v);
+                }
+                if let Some(v) = updated.io_max_bytes_per_sec {
+                    limits.io_max_bytes_per_sec = Some(v);
+                }
+                if let Some(v) = updated.io_max_iops_per_sec {
+                    limits.io_max_iops_per_sec = Some(v);
+                }
+                if let Some(v) = updated.fds_max {
+                    limits.fds_max = Some(v);
+                }
+                if let Some(v) = updated.ports_max {
+                    limits.ports_max = Some(v);
+                }
+                if let Some(v) = updated.vfs_dir_max {
+                    limits.vfs_dir_max = Some(v);
                 }
             }
+            if let Some((pub_mono_ns, pub_budget_ns, published_gen)) = weight_change_boundary {
+                weight_kick_mask = reconcile_subtree_after_weight_change(
+                    self.id,
+                    pub_mono_ns,
+                    pub_budget_ns,
+                    published_gen,
+                );
+            }
+        } else {
+            let mut limits = self.limits.lock();
             if let Some(v) = updated.cpu_max {
                 limits.cpu_max = Some(v);
                 wake_unthrottled = self.cpu_quota.apply_limit(v.0, v.1);
@@ -4186,13 +4377,8 @@ impl CgroupNode {
         if wake_unthrottled {
             let _ = crate::signal::kernel_kick_reschedule();
         }
-        if let Some((pub_mono_ns, pub_budget_ns, published_gen)) = weight_change_boundary {
-            reconcile_subtree_after_weight_change(
-                self.id,
-                pub_mono_ns,
-                pub_budget_ns,
-                published_gen,
-            );
+        if weight_kick_mask != 0 {
+            crate::process::notify_cpuset_kick_cpus(weight_kick_mask);
         }
 
         Ok(())
@@ -6655,7 +6841,9 @@ pub fn try_effective_cpu_weight_scale(cgroup_id: CgroupId) -> Option<u64> {
     }
     #[cfg(test)]
     hotpath_test_counters::inc_registry_reads();
-    let registry = CGROUP_REGISTRY.try_read()?;
+    let Some(registry) = CGROUP_REGISTRY.try_read() else {
+        return latest_published_weight_scale(cgroup_id);
+    };
     let scale = compute_effective_cpu_weight_scale_from_registry(&registry, cgroup_id)?;
     drop(registry);
     populate_weight_scale_cache(cgroup_id, gen_before, scale);
@@ -9013,30 +9201,50 @@ fn collect_cgroup_pids_batch(
     count
 }
 
-/// Single-pass post-publication live `cpu.weight` reconciliation across
-/// `root_cgroup_id`'s subtree (A5-MAJOR-02 / B5-04 / C5-M1 / A5-MAJOR-03):
+/// Post-publication live `cpu.weight` reconciliation across `root_cgroup_id`'s
+/// subtree (caller MUST hold `CPU_WEIGHT_PUBLISH_LOCK` — A5-MAJOR-02 /
+/// A6-MAJOR-01 / A6-MAJOR-02 / B6-03 / B6-04 / C6-M1 / C6-M3):
 ///
-/// 1. Computes each subtree cgroup's exact new effective hierarchical scale via
-///    blocking `effective_cpu_weight_scale_blocking` OUTSIDE any PCB lock (never
-///    fails on transient `CGROUP_REGISTRY` write contention).
-/// 2. Under each member's PCB lock, if active on-CPU execution started before
-///    `pub_mono_ns`, settles `[exec_start_ns, pub_mono_ns]` strictly under the
-///    task's OLD weight and records any remote owner CPU requiring reschedule
-///    (RR expiry, CBS throttle, Fair slice expiry, RT throttle, quota throttle).
-/// 3. Immediately applies `new_cg_scale` + `published_gen` under the SAME PCB
-///    lock so all post-boundary service uses the new weight with exact residual
-///    `vdeadline`.
-/// 4. Kicks all affected remote CPUs strictly AFTER dropping every PCB lock.
-///
-/// Zero heap allocation and zero nested locks across cgroup/process subsystems.
+/// 1. First records every affected subtree cgroup's exact `(cid, published_gen,
+///    pub_mono_ns, new_scale)` into the lock-free `WEIGHT_TRANSITION_LOG` using
+///    blocking `effective_cpu_weight_scale_blocking` OUTSIDE any PCB lock so
+///    concurrent owner ticks split at the exact per-cgroup boundary without
+///    ever acquiring `CGROUP_REGISTRY`.
+/// 2. Sweeps attached members once: settles any active execution starting before
+///    `pub_mono_ns`, applies `(new_scale, published_gen)` monotonically (never
+///    overwriting a newer generation), and returns `kick_mask` for caller to
+///    publish after dropping all locks.
 fn reconcile_subtree_after_weight_change(
     root_cgroup_id: CgroupId,
     pub_mono_ns: u64,
     pub_budget_ns: u64,
     published_gen: u64,
-) {
+) -> u64 {
     const CG_BATCH: usize = 32;
     const PID_BATCH: usize = 64;
+    // Phase 1: publish per-cgroup transition records lock-free BEFORE member
+    // sweeps so any concurrent owner tick immediately sees its exact boundary
+    // and new scale with zero registry lock.
+    {
+        let mut cg_cursor = None;
+        let mut cg_ids = [0u64; CG_BATCH];
+        loop {
+            let n_cgs = collect_subtree_ids_batch(root_cgroup_id, &mut cg_cursor, &mut cg_ids);
+            if n_cgs == 0 {
+                break;
+            }
+            for &cid in &cg_ids[..n_cgs] {
+                if let Some(new_cg_scale) = effective_cpu_weight_scale_blocking(cid) {
+                    record_weight_transition(cid, published_gen, pub_mono_ns, new_cg_scale);
+                }
+            }
+            if n_cgs < CG_BATCH {
+                break;
+            }
+        }
+    }
+
+    // Phase 2: settle active pre-boundary members and apply new scale monotonically.
     let mut cg_cursor = None;
     let mut cg_ids = [0u64; CG_BATCH];
     let mut kick_mask = 0u64;
@@ -9062,7 +9270,7 @@ fn reconcile_subtree_after_weight_change(
                         continue;
                     };
                     let mut proc = pcb.lock();
-                    if proc.cgroup_id != cid {
+                    if proc.cgroup_id != cid || proc.exec_ext().weight_gen >= published_gen {
                         continue;
                     }
                     if proc.on_cpu.load(Ordering::Acquire)
@@ -9081,7 +9289,7 @@ fn reconcile_subtree_after_weight_change(
                             }
                         }
                     }
-                    proc.apply_eevdf_weight_scale(new_cg_scale, published_gen);
+                    proc.apply_eevdf_weight_scale_if_newer(new_cg_scale, published_gen);
                 }
                 if n_pids < PID_BATCH {
                     break;
@@ -9092,9 +9300,7 @@ fn reconcile_subtree_after_weight_change(
             break;
         }
     }
-    if kick_mask != 0 {
-        crate::process::notify_cpuset_kick_cpus(kick_mask);
-    }
+    kick_mask
 }
 
 /// Scheduler-facing quota eligibility probe distinguishing confirmed eligibility
@@ -14213,26 +14419,47 @@ mod cgroup_kill_race_tests {
     fn cgroup_stats_snapshot_preserves_user_plus_sys_le_total_under_concurrency() {
         extern crate std;
         use core::sync::atomic::AtomicBool;
-        use std::sync::Arc as StdArc;
+        use std::sync::{Arc as StdArc, Barrier};
+        use std::time::{Duration, Instant};
 
+        const TOTAL_ITERS: u64 = 20_000;
+        const HALF_ITERS: u64 = 10_000;
         let stats = StdArc::new(CgroupStats::new());
+        let start_barrier = StdArc::new(Barrier::new(2));
+        let mid_observed = StdArc::new(AtomicBool::new(false));
         let done = StdArc::new(AtomicBool::new(false));
+
         let stats_w = StdArc::clone(&stats);
+        let sb_w = StdArc::clone(&start_barrier);
+        let mid_w = StdArc::clone(&mid_observed);
         let done_w = StdArc::clone(&done);
         let writer = std::thread::spawn(move || {
-            for i in 0..20_000u64 {
+            sb_w.wait();
+            let wait_start = Instant::now();
+            for i in 0..TOTAL_ITERS {
                 if (i & 1) == 0 {
                     stats_w.add_cpu_time_split(1000, 400);
                 } else {
                     stats_w.add_cpu_time_unclassified(1000);
                     stats_w.add_cpu_mode_split_only(600, 400);
                 }
+                if i == HALF_ITERS {
+                    // Pause deterministically mid-flight until reader observes at
+                    // least one concurrent intermediate snapshot (C6-m3).
+                    while !mid_w.load(Ordering::Acquire)
+                        && wait_start.elapsed() < Duration::from_secs(2)
+                    {
+                        std::thread::yield_now();
+                    }
+                }
             }
             done_w.store(true, Ordering::Release);
         });
 
-        let mut samples = 0u64;
-        while !done.load(Ordering::Acquire) || samples < 256 {
+        start_barrier.wait();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut observed_intermediate = 0u64;
+        while Instant::now() < deadline {
             let snap = stats.snapshot();
             assert!(
                 snap.cpu_user_ns.saturating_add(snap.cpu_system_ns) <= snap.cpu_time_ns,
@@ -14241,15 +14468,23 @@ mod cgroup_kill_race_tests {
                 snap.cpu_system_ns,
                 snap.cpu_time_ns
             );
-            samples = samples.saturating_add(1);
-            if done.load(Ordering::Acquire) && samples >= 256 {
+            if snap.cpu_time_ns > 0 && snap.cpu_time_ns < TOTAL_ITERS * 1000 {
+                observed_intermediate = observed_intermediate.saturating_add(1);
+                mid_observed.store(true, Ordering::Release);
+            }
+            if done.load(Ordering::Acquire) || writer.is_finished() {
                 break;
             }
         }
+        mid_observed.store(true, Ordering::Release);
         writer.join().expect("join stats writer");
+        assert!(
+            observed_intermediate > 0,
+            "reader must observe at least one concurrent mid-flight snapshot (C6-m3)"
+        );
         let final_snap = stats.snapshot();
-        assert_eq!(final_snap.cpu_time_ns, 20_000 * 1000);
-        assert_eq!(final_snap.cpu_user_ns, 20_000 * 600);
-        assert_eq!(final_snap.cpu_system_ns, 20_000 * 400);
+        assert_eq!(final_snap.cpu_time_ns, TOTAL_ITERS * 1000);
+        assert_eq!(final_snap.cpu_user_ns, TOTAL_ITERS * 600);
+        assert_eq!(final_snap.cpu_system_ns, TOTAL_ITERS * 400);
     }
 }

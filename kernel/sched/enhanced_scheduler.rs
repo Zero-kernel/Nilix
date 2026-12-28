@@ -1713,7 +1713,6 @@ fn drain_runnable_tick_debt_locked_at(
     let ns = TICK_NS.saturating_mul(ticks);
     let now_ns = now_tick.saturating_mul(TICK_NS);
     let rt_now_ns = sched_policy::rt_clock_now_ns(now_mono_ns, now_ns);
-    let unplaced_slice_expired = Scheduler::place_running_fair_if_needed(proc, cpu_id, rt_now_ns);
     let exec_delta_ns = proc.eevdf.take_elapsed_or_fallback(now_mono_ns, ns);
     process::note_cpu_user_ticks(cpu_id, user_ticks, proc.nice > 0);
     process::note_cpu_system_ticks(cpu_id, sys_ticks);
@@ -1722,6 +1721,10 @@ fn drain_runnable_tick_debt_locked_at(
         TICK_NS.saturating_mul(user_ticks),
         TICK_NS.saturating_mul(sys_ticks),
     );
+    // Settle active execution BEFORE initial placement so any unplaced running
+    // interval crossing a live weight publication uses its exact historical
+    // weight/transitions before `place_running_fair_if_needed` refreshes weight
+    // for future service (A6-MAJOR-03 / B6-05).
     let budget = sched_policy::charge_task_exec_budgets_with_samples_and_rt(
         proc,
         cpu_id,
@@ -1732,6 +1735,7 @@ fn drain_runnable_tick_debt_locked_at(
         user_ticks,
         sys_ticks,
     );
+    let unplaced_slice_expired = Scheduler::place_running_fair_if_needed(proc, cpu_id, rt_now_ns);
     (budget, unplaced_slice_expired)
 }
 
@@ -1753,10 +1757,6 @@ fn account_running_tick_locked_at(
     let accounted_ticks = accounted_user.saturating_add(accounted_sys);
     let accounted_ns = TICK_NS.saturating_mul(accounted_ticks);
     let settle_rt_ns = sched_policy::rt_clock_now_ns(now_mono_ns, now_ns);
-    // Place an unplaced running Fair/Idle entity BEFORE consuming its
-    // execution delta so post-RT->Fair execution is never dropped (A-MAJOR-05).
-    let unplaced_slice_expired =
-        Scheduler::place_running_fair_if_needed(proc, cpu_id, settle_rt_ns);
     let exec_delta_ns = proc
         .eevdf
         .take_elapsed_or_fallback(now_mono_ns, accounted_ns);
@@ -1772,6 +1772,9 @@ fn account_running_tick_locked_at(
         TICK_NS.saturating_mul(accounted_sys),
     );
 
+    // Settle active execution BEFORE initial placement so unplaced intervals
+    // crossing a live weight change preserve exact historical weight splits
+    // before placement refreshes weight for future service (A6-MAJOR-03 / B6-05).
     let budget = sched_policy::charge_task_exec_budgets_with_samples_and_rt(
         proc,
         cpu_id,
@@ -1782,6 +1785,8 @@ fn account_running_tick_locked_at(
         accounted_user,
         accounted_sys,
     );
+    let unplaced_slice_expired =
+        Scheduler::place_running_fair_if_needed(proc, cpu_id, settle_rt_ns);
     (budget, unplaced_slice_expired, settle_rt_ns)
 }
 
@@ -1796,12 +1801,9 @@ fn settle_switch_out_prev_locked_at(
     old_terminal: bool,
 ) -> Option<sched_policy::ExecBudgetResult> {
     let settle_rt_ns = sched_policy::rt_clock_now_ns(settle_mono_ns, settle_now_ns);
-    if !old_terminal {
-        let _ = Scheduler::place_running_fair_if_needed(old, local_cpu, settle_rt_ns);
-    }
     let old_delta_ns = old.eevdf.take_elapsed_ns(settle_mono_ns);
     let has_debt = sched_policy::has_pending_cgroup_debt(old);
-    if old_delta_ns > 0 || has_debt {
+    let res = if old_delta_ns > 0 || has_debt {
         Some(sched_policy::charge_task_exec_budgets_with_samples_and_rt(
             old,
             local_cpu,
@@ -1814,7 +1816,11 @@ fn settle_switch_out_prev_locked_at(
         ))
     } else {
         None
+    };
+    if !old_terminal {
+        let _ = Scheduler::place_running_fair_if_needed(old, local_cpu, settle_rt_ns);
     }
+    res
 }
 
 fn drain_tick_debt_before_switch() -> DrainTickDebtOutcome {
@@ -1947,8 +1953,10 @@ fn drain_tick_debt_before_switch() -> DrainTickDebtOutcome {
                 process::note_dl_replenish_ns(cpu_id, budget.dl_replenish_ns);
             }
             dl_exhausted = budget.dl_throttled;
-        } else if sys_ticks > 0 {
-            sched_policy::reconcile_deferred_sys_samples(&mut proc, sys_ticks);
+        } else if user_ticks > 0 || sys_ticks > 0 {
+            sched_policy::reconcile_parked_deferred_samples(
+                &mut proc, cpu_id, TICK_NS, user_ticks, sys_ticks,
+            );
         }
         return DrainTickDebtOutcome {
             ready: true,
@@ -5739,7 +5747,9 @@ impl Scheduler {
                                 process::note_dl_replenish_ns(cpu_id, outcome.dl_replenish_ns);
                             }
                         } else if sys_total > 0 {
-                            sched_policy::reconcile_deferred_sys_samples(&mut proc, sys_total);
+                            sched_policy::reconcile_parked_deferred_samples(
+                                &mut proc, cpu_id, TICK_NS, 0, sys_total,
+                            );
                         }
                         process::note_cpu_system_ticks(cpu_id, sys_total);
                         proc.thread_group.account_cpu_itimer_tick(
@@ -5750,16 +5760,22 @@ impl Scheduler {
                     } else {
                         // Any deferred Ring-0 ticks in `TICK_DEBT` were captured
                         // while physically active before parking; preserve both
-                        // system/profiling attribution and per-process fractional
-                        // `pending_sys_samples`, crediting only this halted tick as idle.
-                        if debt_sys > 0 {
-                            sched_policy::reconcile_deferred_sys_samples(&mut proc, debt_sys);
-                            process::note_cpu_system_ticks(cpu_id, debt_sys);
-                            proc.thread_group.account_cpu_itimer_tick(
-                                proc.tgid,
-                                0,
-                                TICK_NS.saturating_mul(debt_sys),
+                        // system/profiling attribution, per-process fractional
+                        // `pending_sys_samples`, and remote cgroup mode
+                        // reconciliation (A6-MINOR-03), crediting only this
+                        // halted tick as idle.
+                        if debt_user > 0 || debt_sys > 0 {
+                            sched_policy::reconcile_parked_deferred_samples(
+                                &mut proc, cpu_id, TICK_NS, debt_user, debt_sys,
                             );
+                            if debt_sys > 0 {
+                                process::note_cpu_system_ticks(cpu_id, debt_sys);
+                                proc.thread_group.account_cpu_itimer_tick(
+                                    proc.tgid,
+                                    0,
+                                    TICK_NS.saturating_mul(debt_sys),
+                                );
+                            }
                         }
                         process::note_cpu_idle_ticks(cpu_id, tick_delta);
                     }
@@ -9190,7 +9206,7 @@ impl Scheduler {
         }
         const MAX_ATTEMPTS: usize = 64;
         const CONTENDED_CAP: usize = 16;
-        const MAX_FALLBACK_ROUNDS: usize = 8;
+        const MAX_FALLBACK_ROUNDS: usize = 16;
         let mut last_target_cpu = fallback_cpu;
         for _ in 0..MAX_ATTEMPTS {
             let owned_cpu = steal_hint::hint().queue_cpu(pid);
@@ -9287,6 +9303,8 @@ impl Scheduler {
                     }
                     break;
                 }
+                #[cfg(test)]
+                QUERY_FAIR_LOAD_BATCH_COUNT.fetch_add(1, Ordering::AcqRel);
                 match batch_step {
                     Ok(Some(load)) => return Some(load),
                     Ok(None) => {
@@ -9294,26 +9312,49 @@ impl Scheduler {
                         return Some(0);
                     }
                     Err((n_contended, reached_end)) => {
+                        #[cfg(test)]
+                        if !reached_end {
+                            QUERY_FAIR_LOAD_MULTI_BATCH_ENTERED.store(true, Ordering::Release);
+                        }
                         let check_tick = kernel_core::get_ticks();
                         let check_rt_now = sched_policy::rt_clock_now_ns(
                             kernel_core::time::monotonic_ns(),
                             check_tick.saturating_mul(TICK_NS),
                         );
+                        let mut positive_candidate: Option<(ReadyMapKey, u64)> = None;
                         for slot in contended.iter_mut().take(n_contended) {
                             if let Some((peer_key, pcb)) = slot.take() {
-                                let proc = pcb.lock();
-                                let peer_still_here =
-                                    steal_hint::hint().queue_cpu(peer_key.1) == Some(target_cpu);
-                                if peer_still_here
-                                    && proc.is_runnable_fair_load_contributor_on_cpu(
-                                        target_cpu,
-                                        check_tick,
-                                        check_rt_now,
-                                    )
-                                {
-                                    return Some(proc.eevdf.weight.max(1));
+                                if positive_candidate.is_none() {
+                                    let proc = pcb.lock();
+                                    let peer_still_here = steal_hint::hint().queue_cpu(peer_key.1)
+                                        == Some(target_cpu);
+                                    if peer_still_here
+                                        && proc.is_runnable_fair_load_contributor_on_cpu(
+                                            target_cpu,
+                                            check_tick,
+                                            check_rt_now,
+                                        )
+                                    {
+                                        positive_candidate =
+                                            Some((peer_key, proc.eevdf.weight.max(1)));
+                                    }
                                 }
                             }
+                        }
+                        if let Some((peer_key, cand_load)) = positive_candidate {
+                            // Revalidate target ownership and peer presence under
+                            // `READY_QUEUE` after releasing the peer PCB guard so
+                            // a migrated target never inherits its old queue's
+                            // positive load (A6-MINOR-04).
+                            let valid = {
+                                let queue = queue_ref.lock();
+                                steal_hint::hint().queue_cpu(pid) == owned_cpu
+                                    && queue.entries.contains_key(&peer_key)
+                            };
+                            if valid {
+                                return Some(cand_load);
+                            }
+                            break;
                         }
                         if reached_end {
                             // Revalidate queue ownership and mutation_seq before concluding 0!
@@ -9331,14 +9372,28 @@ impl Scheduler {
                 }
             }
         }
+        // Exhausted all fallback rounds under extreme concurrent queue churn:
+        // preserve nonzero authoritative published load if present instead of
+        // collapsing a sleeping target with runnable peers into false 0 (B6-M02).
+        if last_target_cpu < max_cpus() {
+            let published = RQ_PUBLISHED_FAIR_LOAD[last_target_cpu].load(Ordering::Acquire);
+            if published > 0 {
+                return Some(published);
+            }
+        }
         None
     }
 }
 
-/// Deterministic test-only hook set when `query_task_rq_fair_load` enters
-/// its outside-queue blocking fallback loop (C5-m5).
+/// Deterministic test-only hooks verifying fallback entry and multi-batch cursor
+/// continuation (C5-m5 / C6-m2).
 #[cfg(test)]
 static QUERY_FAIR_LOAD_FALLBACK_ENTERED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static QUERY_FAIR_LOAD_MULTI_BATCH_ENTERED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static QUERY_FAIR_LOAD_BATCH_COUNT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
 
 /// 初始化调度器
 pub fn init() {
@@ -9507,6 +9562,9 @@ mod exact_exec_integration_tests {
             process::set_current_pid(self.saved_current_pid);
             sched_policy::reset_rt_bandwidth_for_test();
             sched_policy::reset_deferred_cgroup_debt_for_test();
+            QUERY_FAIR_LOAD_FALLBACK_ENTERED.store(false, Ordering::Release);
+            QUERY_FAIR_LOAD_MULTI_BATCH_ENTERED.store(false, Ordering::Release);
+            QUERY_FAIR_LOAD_BATCH_COUNT.store(0, Ordering::Release);
         }
     }
 
@@ -9912,6 +9970,8 @@ mod exact_exec_integration_tests {
             peer_pcbs.push(pcb);
         }
         QUERY_FAIR_LOAD_FALLBACK_ENTERED.store(false, Ordering::Release);
+        QUERY_FAIR_LOAD_MULTI_BATCH_ENTERED.store(false, Ordering::Release);
+        QUERY_FAIR_LOAD_BATCH_COUNT.store(0, Ordering::Release);
         let (all_locked_tx, all_locked_rx) = std::sync::mpsc::channel::<()>();
         let peers_for_holder = peer_pcbs.clone();
         let holder20 = std::thread::spawn(move || {
@@ -9920,8 +9980,11 @@ mod exact_exec_integration_tests {
                 guards.push(p.lock());
             }
             let _ = all_locked_tx.send(());
+            // Hold ALL 20 locks until the fallback has collected a FULL first
+            // batch with `reached_end == false` (C6-m2), proving cursor
+            // continuation across >= 2 batches!
             let start = std::time::Instant::now();
-            while !QUERY_FAIR_LOAD_FALLBACK_ENTERED.load(Ordering::Acquire)
+            while !QUERY_FAIR_LOAD_MULTI_BATCH_ENTERED.load(Ordering::Acquire)
                 && start.elapsed() < std::time::Duration::from_secs(2)
             {
                 std::thread::yield_now();
@@ -9933,6 +9996,14 @@ mod exact_exec_integration_tests {
             .expect("holder20 locked all 20 peers");
         let queried20 = Scheduler::query_task_rq_fair_load(30_199, 1);
         holder20.join().expect("join holder20");
+        assert!(
+            QUERY_FAIR_LOAD_MULTI_BATCH_ENTERED.load(Ordering::Acquire),
+            "20-peer fallback test must collect a full first batch before releasing locks (C6-m2)"
+        );
+        assert!(
+            QUERY_FAIR_LOAD_BATCH_COUNT.load(Ordering::Acquire) >= 2,
+            "fallback must scan at least two batches across >16 contended peers (C6-m2)"
+        );
         assert_eq!(
             queried20,
             Some(sched_policy::NICE_0_LOAD),
@@ -10037,5 +10108,82 @@ mod exact_exec_integration_tests {
             }
         }
         assert_eq!(Scheduler::query_task_rq_fair_load(30_011, 1), Some(0));
+    }
+
+    #[test]
+    fn unplaced_running_fair_tick_preserves_historical_weight_split_before_placement() {
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let _guard = SchedTestGuard::new(0);
+        mm::publish_heap_budgets();
+        cgroup::init();
+
+        let cg = cgroup::create_cgroup(0, cgroup::CgroupControllers::CPU).expect("unplaced cg");
+        let _cg_guard = CgroupCleanupGuard(cg.id());
+        let scale_init =
+            cgroup::effective_cpu_weight_scale_blocking(cg.id()).expect("initial scale");
+        let gen_init = cgroup::cpu_weight_generation();
+
+        let pcb = Process::try_new_pcb(
+            30_020,
+            0,
+            ProcessNameSnapshot::from_parts("unpl_tick", ""),
+            120,
+        )
+        .expect("unplaced tick pcb");
+        {
+            let mut proc = pcb.lock();
+            proc.cgroup_id = cg.id();
+            proc.state = ProcessState::Running;
+            proc.last_cpu = 0;
+            proc.on_cpu.store(true, Ordering::Release);
+            proc.nice = 0;
+            proc.eevdf.short_burst = false;
+            proc.apply_eevdf_weight_scale(scale_init, gen_init);
+            assert_eq!(proc.eevdf.weight, sched_policy::NICE_0_LOAD);
+            proc.eevdf.needs_vruntime_place = true;
+            proc.eevdf.arm_exec(10_000_000);
+        }
+
+        // Publish weight 100 -> 200 at midpoint 10.4 ms while task is unplaced
+        // (simulating owner tick arriving before subtree sweep reaches PCB).
+        cg.set_limit_with_clock(
+            cgroup::CgroupLimits {
+                cpu_weight: Some(200),
+                ..Default::default()
+            },
+            || (10_400_000, 10_000_000),
+        )
+        .expect("publish weight 200");
+
+        // Set deterministic runqueue avg_vruntime = 50_000_000 for placement.
+        {
+            let q0 = Scheduler::ready_queue_for_cpu(0).expect("rq 0");
+            let _ql = q0.lock();
+            let rq = unsafe { &mut *EEVDF_RQ_STATE[0].0.get() };
+            rq.avg_vruntime = 50_000_000;
+            EEVDF_AVG_VRUNTIME_ATOMIC[0]
+                .0
+                .store(50_000_000, Ordering::Release);
+        }
+
+        // Owner tick at 10.8 ms settles [10.0, 10.8] BEFORE placement:
+        // 400 us @ w=1024 (400_000) + 400 us @ w=2048 (200_000) = EXACT 600_000 ns
+        // (NOT 400_000 ns from premature refresh before settlement — A6-MAJOR-03 / B6-05)!
+        {
+            let mut proc = pcb.lock();
+            let (_budget, _unplaced_exp, _rt) =
+                account_running_tick_locked_at(&mut proc, 0, 10, 10_800_000, true, 1);
+            assert!(!proc.eevdf.needs_vruntime_place);
+            assert_eq!(proc.exec_ext().unplaced_fair_exec_ns, 0);
+            assert_eq!(
+                proc.eevdf.weight,
+                sched_policy::effective_fair_weight(sched_policy::SCHED_OTHER, 0, 200)
+            );
+            assert_eq!(
+                proc.eevdf.vruntime,
+                50_000_000 + 600_000,
+                "unplaced running tick crossing midpoint weight change must charge exact 600_000 ns before placement (A6-MAJOR-03 / B6-05)"
+            );
+        }
     }
 }
