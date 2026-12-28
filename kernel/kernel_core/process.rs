@@ -22754,7 +22754,8 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
                     if refresh_uid_creds.is_some() {
                         StopBarrierObservation::RetryOrSchedule
                     } else {
-                        match evaluate_ptrace_barrier_and_sync_iretq_locked(&proc, pid, generation) {
+                        match evaluate_ptrace_barrier_and_sync_iretq_locked(&proc, pid, generation)
+                        {
                             StopBarrierState::Wait
                                 if attempted_schedule && notify_tracer.is_none() =>
                             {

@@ -11799,9 +11799,11 @@ mod cgroup_limit_tests {
             .expect("set parent quota");
 
         let root_before = root_cgroup().get_stats().cpu_time_ns;
-        // Hold parent's limits lock to force ContentionDeferred: ZERO cpuacct or quota mutation.
+        // Hold parent's quota lock to force ContentionDeferred: ZERO cpuacct or quota mutation.
+        // (`limits` is no longer acquired on the hot path since `has_finite_limit`
+        // is mirrored atomically.)
         {
-            let _held = parent.limits.lock();
+            let _held = parent.cpu_quota.inner.lock();
             assert!(matches!(
                 charge_cgroup_exec(child.id(), 700_000, 10_000_000),
                 CpuQuotaStatus::ContentionDeferred(_)

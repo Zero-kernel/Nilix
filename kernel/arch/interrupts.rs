@@ -4834,11 +4834,22 @@ extern "C" fn timer_irq_exit_user(
                     r15,
                 )) = extract_irq_user_context(gpr, stack_frame)
                 {
-                    // Helper closure to run the detailed IRQ-return rseq check
-                    // when no signal handler redirected execution (preserving any
+                    // Helper to run the detailed IRQ-return rseq check when no
+                    // signal handler redirected execution (preserving any
                     // `CommitPending` bookkeeping and thread-directed SIGSEGV).
-                    let mut run_detailed_irq_rseq = |cur_rip: u64| {
-                        match kernel_core::syscall::try_rseq_on_irq_return_detailed(pid, cur_rip) {
+                    fn apply_detailed_irq_rseq(
+                        pid: kernel_core::process::ProcessId,
+                        stack_frame: &mut x86_64::structures::idt::InterruptStackFrameValue,
+                        initial_pending_rseq_commit: &mut Option<(
+                            kernel_core::process::ProcessId,
+                            u32,
+                        )>,
+                        early_rseq_fault: &mut Option<kernel_core::syscall::IrqRseqFault>,
+                    ) {
+                        match kernel_core::syscall::try_rseq_on_irq_return_detailed(
+                            pid,
+                            stack_frame.instruction_pointer.as_u64(),
+                        ) {
                             kernel_core::syscall::IrqRseqOutcome::Aborted(new_rip) => {
                                 stack_frame.instruction_pointer = x86_64::VirtAddr::new(new_rip);
                             }
@@ -4851,15 +4862,15 @@ extern "C" fn timer_irq_exit_user(
                                     stack_frame.instruction_pointer =
                                         x86_64::VirtAddr::new(new_rip);
                                 }
-                                initial_pending_rseq_commit = Some((commit_pid, committed_cpu));
+                                *initial_pending_rseq_commit = Some((commit_pid, committed_cpu));
                             }
                             kernel_core::syscall::IrqRseqOutcome::Fault(fault) => {
-                                early_rseq_fault = Some(fault);
+                                *early_rseq_fault = Some(fault);
                             }
                             kernel_core::syscall::IrqRseqOutcome::NoAction
                             | kernel_core::syscall::IrqRseqOutcome::Contended => {}
                         }
-                    };
+                    }
 
                     // arch-3: Check whether this task actually has a deliverable
                     // signal before capturing FPU state (avoids an XSAVE on every
@@ -4872,7 +4883,12 @@ extern "C" fn timer_irq_exit_user(
                             // (normal tick, pending_kill, SIGKILL/SIGSTOP, or traced
                             // task), we must still request reschedule so preemptive
                             // scheduling and deferred fatal/stop/ptrace handling run.
-                            run_detailed_irq_rseq(stack_frame.instruction_pointer.as_u64());
+                            apply_detailed_irq_rseq(
+                                pid,
+                                stack_frame,
+                                &mut initial_pending_rseq_commit,
+                                &mut early_rseq_fault,
+                            );
                             kernel_core::request_resched_from_irq();
                         }
                         Some(true) => {
@@ -4951,8 +4967,11 @@ extern "C" fn timer_irq_exit_user(
                                             early_rseq_fault = Some(fault);
                                         }
                                         Ok(None) => {
-                                            run_detailed_irq_rseq(
-                                                stack_frame.instruction_pointer.as_u64(),
+                                            apply_detailed_irq_rseq(
+                                                pid,
+                                                stack_frame,
+                                                &mut initial_pending_rseq_commit,
+                                                &mut early_rseq_fault,
                                             );
                                         }
                                         Ok(Some(_)) => {}
@@ -4962,7 +4981,12 @@ extern "C" fn timer_irq_exit_user(
                             } else {
                                 // FPU state parked in PCB and lock contended — defer
                                 // delivery rather than corrupting user FP/SIMD state.
-                                run_detailed_irq_rseq(stack_frame.instruction_pointer.as_u64());
+                                apply_detailed_irq_rseq(
+                                    pid,
+                                    stack_frame,
+                                    &mut initial_pending_rseq_commit,
+                                    &mut early_rseq_fault,
+                                );
                                 kernel_core::request_resched_from_irq();
                             }
                         }
