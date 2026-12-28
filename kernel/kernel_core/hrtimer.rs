@@ -966,11 +966,11 @@ impl HrTimerSleepGuard {
         // Always ensure `sleep_until_ns` is published (e.g. if cleared by a
         // spurious wakeup) without ever zeroing it first.
         if let Some(pid) = self.pid {
+            let now_tick = crate::time::get_ticks();
             let _ = crate::process::with_process_ref(pid, |proc_arc| {
                 let proc = proc_arc.lock();
                 if proc.sleep_until_ns.load(Ordering::Acquire) != deadline_mono_ns {
-                    proc.sleep_until_ns
-                        .store(deadline_mono_ns, Ordering::Release);
+                    proc.set_sleep_until_ns_locked(deadline_mono_ns, now_tick);
                 }
             });
         }

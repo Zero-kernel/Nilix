@@ -485,7 +485,10 @@ pub(super) fn sys_cgroup_attach(
         });
     }
 
-    if let Err(error) = cgroup::migrate_task(pid as u64, from_id, cgroup_id) {
+    let task_is_runnable = proc.is_effectively_runnable_at(crate::get_ticks());
+    if let Err(error) =
+        cgroup::migrate_task_with_runnable(pid as u64, from_id, cgroup_id, Some(task_is_runnable))
+    {
         cgroup::uncharge_memory(cgroup_id, total_charged_bytes);
         cgroup::uncharge_fds(cgroup_id, fd_count);
         return match error {

@@ -1551,14 +1551,22 @@ fn wake_poll_slots_for<const TRY: bool>(key: WaitKey) -> bool {
     let Some(masks) = matches else {
         return false;
     };
+    let mut all_ok = true;
     for (word, mut mask) in masks.into_iter().enumerate() {
         while mask != 0 {
             let bit = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            POLL_WAIT_QUEUES[word * 64 + bit].wake_all();
+            if TRY {
+                if !crate::syscall::try_wake_all_socket_waiters(&POLL_WAIT_QUEUES[word * 64 + bit])
+                {
+                    all_ok = false;
+                }
+            } else {
+                POLL_WAIT_QUEUES[word * 64 + bit].wake_all();
+            }
         }
     }
-    true
+    all_ok
 }
 
 /// Non-blocking, IRQ-safe best-effort variant of [`notify_wait_key`] for

@@ -2166,9 +2166,7 @@ impl Scheduler {
                 && (proc.sleep_until_tick.load(Ordering::Acquire) != 0
                     || proc.sleep_until_ns.load(Ordering::Acquire) != 0)
             {
-                proc.sleep_until_tick.store(0, Ordering::Release);
-                proc.sleep_until_ns.store(0, Ordering::Release);
-                proc.clear_sleep_mode();
+                proc.clear_sleep_deadlines_locked(now_tick);
                 if proc.sched_policy == sched_policy::SCHED_DEADLINE {
                     proc.dl.needs_cbs_wakeup = true;
                 }

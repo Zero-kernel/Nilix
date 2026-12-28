@@ -294,7 +294,8 @@ pub use socket::{
     KernelSocketWaitHooks,
 };
 pub(crate) use socket::{
-    try_wake_all_socket_waiters, wait_queue_killable_since, wait_queue_uninterruptible_since,
+    try_wake_all_socket_waiters, try_wake_one_socket_waiter, wait_queue_killable_since,
+    wait_queue_uninterruptible_since,
 };
 pub use sys::ComplianceStatusBuf;
 pub use time::run_startup_abi_self_test;

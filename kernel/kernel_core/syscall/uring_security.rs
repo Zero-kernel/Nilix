@@ -2077,6 +2077,60 @@ fn unregister_uring_poll_sub(wait_key: crate::wait_key::WaitKey, ring_id: u64) {
 /// Callback invoked by `wait_key::notify_wait_key(key)` outside all wait-key and
 /// file locks whenever an underlying readiness source transitions while at least
 /// one async `IORING_OP_POLL_ADD` is armed.
+const POLL_RECHECK_IDLE: u8 = 0;
+const POLL_RECHECK_SCHEDULING: u8 = 1;
+const POLL_RECHECK_QUEUED_CTRL: u8 = 2;
+const POLL_RECHECK_QUEUED_SYS: u8 = 3;
+
+/// Fixed-capacity deferred drop queue ensuring `io_uring_try_on_wait_key_notify`
+/// NEVER executes `IoUringState::drop()` synchronously from softirq/deferred
+/// wake contexts (which would re-enter `io_psi_tracker` or call `kthread_stop`).
+static DEFERRED_RING_DROPS: spin::Mutex<[Option<Arc<IoUringState>>; 16]> =
+    spin::Mutex::new([const { None }; 16]);
+
+fn drain_deferred_ring_drops() {
+    let mut local: [Option<Arc<IoUringState>>; 16] = [const { None }; 16];
+    {
+        let mut q = DEFERRED_RING_DROPS.lock();
+        for (dst, src) in local.iter_mut().zip(q.iter_mut()) {
+            *dst = src.take();
+        }
+    }
+    drop(local);
+}
+
+fn io_uring_drain_deferred_drops_work(_arg: usize) {
+    drain_deferred_ring_drops();
+}
+
+/// Release a temporarily upgraded `Arc<IoUringState>` from non-blocking
+/// `io_uring_try_on_wait_key_notify` without ever running `IoUringState::drop()`
+/// synchronously. If `rid` is still present in `IO_URING_RINGS` with another
+/// live owner while we hold `IO_URING_RINGS.try_lock()`, dropping decrements the
+/// refcount safely above zero; otherwise defer drop to task context.
+fn release_ring_arc_nonblocking(rid: u64, state: Arc<IoUringState>) {
+    if let Some(rings) = IO_URING_RINGS.try_lock() {
+        if rings.contains_key(&rid) && Arc::strong_count(&state) > 1 {
+            drop(state);
+            return;
+        }
+    }
+    if let Some(mut q) = DEFERRED_RING_DROPS.try_lock() {
+        if let Some(slot) = q.iter_mut().find(|s| s.is_none()) {
+            *slot = Some(state);
+            drop(q);
+            if let Some(wq) = IO_URING_CTRL_WQ.get().and_then(|o| o.as_ref()) {
+                let _ = wq.try_queue_work_nonblocking(io_uring_drain_deferred_drops_work, 0);
+            } else if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
+                let _ = sys_wq.try_queue_work_nonblocking(io_uring_drain_deferred_drops_work, 0);
+            }
+            return;
+        }
+    }
+    // Extreme fallback (16+ simultaneous concurrent ring closes): fall back to drop.
+    drop(state);
+}
+
 fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
     let mut last_rid: u64 = 0;
     loop {
@@ -2148,25 +2202,38 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
                 state.wake_sqpoll();
             }
             if state
-                .poll_recheck_queued
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .poll_recheck_state
+                .compare_exchange(
+                    POLL_RECHECK_IDLE,
+                    POLL_RECHECK_SCHEDULING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
-                let mut queued = false;
+                let mut target_state = POLL_RECHECK_IDLE;
                 if let Some(wq) = io_uring_ctrl_wq() {
-                    queued = wq
+                    if wq
                         .queue_work(io_uring_poll_recheck_work, rid as usize)
-                        .is_ok();
-                }
-                if !queued {
-                    if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
-                        queued = sys_wq
-                            .queue_work(io_uring_poll_recheck_work, rid as usize)
-                            .is_ok();
+                        .is_ok()
+                    {
+                        target_state = POLL_RECHECK_QUEUED_CTRL;
                     }
                 }
-                if !queued {
-                    state.poll_recheck_queued.store(false, Ordering::Release);
+                if target_state == POLL_RECHECK_IDLE {
+                    if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
+                        if sys_wq
+                            .queue_work(io_uring_poll_recheck_work, rid as usize)
+                            .is_ok()
+                        {
+                            target_state = POLL_RECHECK_QUEUED_SYS;
+                        }
+                    }
+                }
+                state
+                    .poll_recheck_state
+                    .store(target_state, Ordering::Release);
+                if target_state == POLL_RECHECK_IDLE {
                     if !matches!(key, crate::wait_key::WaitKey::IoUring(_)) {
                         let _ = check_async_polls(&state);
                     }
@@ -2225,11 +2292,13 @@ fn io_uring_try_on_wait_key_notify(key: crate::wait_key::WaitKey) -> bool {
                 continue;
             };
             if state.closing.load(Ordering::Acquire) {
+                release_ring_arc_nonblocking(rid, state);
                 continue;
             }
             let mut has_owner_multishot = false;
             {
                 let Some(mut reqs) = state.async_reqs.try_lock() else {
+                    release_ring_arc_nonblocking(rid, state);
                     return false;
                 };
                 for req in reqs.as_mut_slice() {
@@ -2273,53 +2342,69 @@ fn io_uring_try_on_wait_key_notify(key: crate::wait_key::WaitKey) -> bool {
                     all_delivered = false;
                 }
             }
-            if state
-                .poll_recheck_queued
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                let mut queued = false;
-                let mut woken = false;
-                if let Some(wq) = IO_URING_CTRL_WQ.get().and_then(|o| o.as_ref()) {
-                    if let Ok((_wid, w)) =
-                        wq.try_queue_work_nonblocking(io_uring_poll_recheck_work, rid as usize)
-                    {
-                        queued = true;
-                        woken = w;
-                    }
-                }
-                if !queued {
-                    if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
-                        if let Ok((_wid, w)) = sys_wq
-                            .try_queue_work_nonblocking(io_uring_poll_recheck_work, rid as usize)
+            match state.poll_recheck_state.compare_exchange(
+                POLL_RECHECK_IDLE,
+                POLL_RECHECK_SCHEDULING,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    let mut target_state = POLL_RECHECK_IDLE;
+                    let mut woken = false;
+                    if let Some(wq) = IO_URING_CTRL_WQ.get().and_then(|o| o.as_ref()) {
+                        if let Ok((_wid, w)) =
+                            wq.try_queue_work_nonblocking(io_uring_poll_recheck_work, rid as usize)
                         {
-                            queued = true;
+                            target_state = POLL_RECHECK_QUEUED_CTRL;
                             woken = w;
                         }
                     }
+                    if target_state == POLL_RECHECK_IDLE {
+                        if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
+                            if let Ok((_wid, w)) = sys_wq.try_queue_work_nonblocking(
+                                io_uring_poll_recheck_work,
+                                rid as usize,
+                            ) {
+                                target_state = POLL_RECHECK_QUEUED_SYS;
+                                woken = w;
+                            }
+                        }
+                    }
+                    state
+                        .poll_recheck_state
+                        .store(target_state, Ordering::Release);
+                    if target_state == POLL_RECHECK_IDLE || !woken {
+                        // Fail closed: no recheck worker durably accepted and woke
+                        // for the item, so retain the caller's deferred retry flag.
+                        all_delivered = false;
+                    }
                 }
-                if !queued {
-                    state.poll_recheck_queued.store(false, Ordering::Release);
-                    // Fail closed: no recheck worker accepted the item, so keep
-                    // the caller's deferred retry flag armed until a recheck is
-                    // durably scheduled.
+                Err(POLL_RECHECK_SCHEDULING) => {
+                    // Concurrent producer has not committed its enqueue yet;
+                    // do not acknowledge delivery prematurely.
                     all_delivered = false;
-                } else if !woken {
-                    all_delivered = false;
                 }
-            } else {
-                // A recheck is already queued; ensure sleeping ctrl workers are
-                // woken non-blockingly if a prior wake contended.
-                let mut woke_any = false;
-                if let Some(wq) = IO_URING_CTRL_WQ.get().and_then(|o| o.as_ref()) {
-                    woke_any |= wq.try_notify_waiters_nonblocking();
-                } else if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
-                    woke_any |= sys_wq.try_notify_waiters_nonblocking();
+                Err(POLL_RECHECK_QUEUED_CTRL) => {
+                    let woke = IO_URING_CTRL_WQ
+                        .get()
+                        .and_then(|o| o.as_ref())
+                        .is_some_and(|wq| wq.try_notify_waiters_nonblocking());
+                    if !woke {
+                        all_delivered = false;
+                    }
                 }
-                if !woke_any {
+                Err(POLL_RECHECK_QUEUED_SYS) => {
+                    let woke = crate::workqueue::system_unbound_wq()
+                        .is_some_and(|wq| wq.try_notify_waiters_nonblocking());
+                    if !woke {
+                        all_delivered = false;
+                    }
+                }
+                Err(_) => {
                     all_delivered = false;
                 }
             }
+            release_ring_arc_nonblocking(rid, state);
         }
         if count < ring_ids.len() {
             break;
@@ -2329,6 +2414,7 @@ fn io_uring_try_on_wait_key_notify(key: crate::wait_key::WaitKey) -> bool {
 }
 
 fn io_uring_poll_recheck_work(ring_id: usize) {
+    drain_deferred_ring_drops();
     let rid = ring_id as u64;
     let state = {
         let rings = IO_URING_RINGS.lock();
@@ -2337,7 +2423,9 @@ fn io_uring_poll_recheck_work(ring_id: usize) {
     let Some(state) = state else {
         return;
     };
-    state.poll_recheck_queued.store(false, Ordering::Release);
+    state
+        .poll_recheck_state
+        .store(POLL_RECHECK_IDLE, Ordering::Release);
     if state.closing.load(Ordering::Acquire) {
         return;
     }
@@ -2507,7 +2595,15 @@ pub struct IoUringState {
     /// exit/exec never regress to stale credentials or mismatched namespaces.
     sqpoll_last_audit: spin::Mutex<Option<IoUringOwnerCtx>>,
     closing: AtomicBool,
-    poll_recheck_queued: AtomicBool,
+    /// Number of live `IoUringFile` descriptions owning this ring. When the
+    /// last `IoUringFile` drops, it removes `self.id` from `IO_URING_RINGS`
+    /// under `IO_URING_RINGS.lock()` before dropping `Arc<IoUringState>`,
+    /// guaranteeing non-blocking softirq observers never invoke `Drop`.
+    live_fd_refs: AtomicUsize,
+    /// Poll recheck state machine (`POLL_RECHECK_IDLE` / `SCHEDULING` /
+    /// `QUEUED_CTRL` / `QUEUED_SYS`) preventing premature wake acknowledgement
+    /// and ensuring retries wake the exact queue that accepted the recheck.
+    poll_recheck_state: AtomicU8,
     msg_drain_pending: AtomicBool,
     cq_posted_seq: AtomicU64,
     iowq_inflight: AtomicU32,
@@ -2729,6 +2825,25 @@ impl IoUringState {
     #[inline]
     fn has_active_async_reqs(&self) -> bool {
         !self.async_reqs.lock().is_empty()
+    }
+
+    /// Returns `true` when either the shared CQ ring or the `IORING_FEAT_NODROP`
+    /// software overflow queue has room for at least one more CQE.
+    #[inline]
+    fn has_cqe_or_overflow_room(&self) -> bool {
+        let _guard = self.submit_lock.lock();
+        let cq_head = self
+            .ring_pages
+            .load_u32_acquire(RING_OFF_CQ_HEAD)
+            .unwrap_or(0);
+        let cq_tail = self
+            .ring_pages
+            .load_u32_acquire(RING_OFF_CQ_TAIL)
+            .unwrap_or(0);
+        if cq_tail.wrapping_sub(cq_head) < self.cq_entries {
+            return true;
+        }
+        self.cq_overflow.lock().len() < IORING_MAX_CQ_OVERFLOW
     }
 }
 
@@ -3867,17 +3982,36 @@ fn check_async_polls(state: &IoUringState) -> usize {
                     & (crate::poll::POLLHUP | crate::poll::POLLERR | crate::poll::POLLNVAL))
                     != 0;
                 if terminal {
+                    // Publish the terminal CQE BEFORE removing the entry so a
+                    // saturated CQ + overflow queue preserves BOTH the request
+                    // and the PSI generation for retry after CQ drain.
                     let removed = {
                         let mut reqs = state.async_reqs.lock();
-                        reqs.as_slice()
-                            .iter()
-                            .position(|r| r.req_id == req_id)
-                            .and_then(|pos| reqs.remove(pos))
+                        if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) {
+                            let ud = reqs.as_slice()[pos].user_data;
+                            if write_cqe_slot(state, ud, (revents as u16) as i32, 0).is_some() {
+                                reqs.remove(pos)
+                            } else {
+                                if let AsyncReqKind::Poll {
+                                    ref mut notify_pending,
+                                    ..
+                                } = reqs.as_mut_slice()[pos].kind
+                                {
+                                    *notify_pending = true;
+                                }
+                                None
+                            }
+                        } else {
+                            None
+                        }
                     };
                     if let Some(entry) = removed {
-                        if finalize_removed_async_req(state, entry, (revents as u16) as i32, 0) {
-                            consume_psi();
-                        }
+                        consume_psi();
+                        finalize_removed_async_req_already_posted(
+                            state,
+                            entry,
+                            (revents as u16) as i32,
+                        );
                         completed += 1;
                     }
                 } else {
@@ -3919,17 +4053,29 @@ fn check_async_polls(state: &IoUringState) -> usize {
                     }
                 }
             } else {
+                // One-shot async POLL_ADD: write CQE BEFORE removing the entry
+                // so a saturated CQ + overflow preserves the request (honoring
+                // `IORING_FEAT_NODROP`) and the PSI generation until CQ drains.
                 let removed = {
                     let mut reqs = state.async_reqs.lock();
-                    reqs.as_slice()
-                        .iter()
-                        .position(|r| r.req_id == req_id)
-                        .and_then(|pos| reqs.remove(pos))
+                    if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) {
+                        let ud = reqs.as_slice()[pos].user_data;
+                        if write_cqe_slot(state, ud, (revents as u16) as i32, 0).is_some() {
+                            reqs.remove(pos)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
                 };
                 if let Some(entry) = removed {
-                    if finalize_removed_async_req(state, entry, (revents as u16) as i32, 0) {
-                        consume_psi();
-                    }
+                    consume_psi();
+                    finalize_removed_async_req_already_posted(
+                        state,
+                        entry,
+                        (revents as u16) as i32,
+                    );
                     completed += 1;
                 }
             }
@@ -5523,7 +5669,7 @@ fn arm_async_poll_add(
             _ => (super::poll::poll_probe(&kind), None),
         };
         let revents = probed_bits & watch;
-        if revents != 0 {
+        if revents != 0 && state.has_cqe_or_overflow_room() {
             let consume = if (revents & crate::poll::POLLPRI) != 0 {
                 psi_consume
             } else {
@@ -5554,7 +5700,7 @@ fn arm_async_poll_add(
                 return Err(SyscallError::EINVAL);
             }
         }
-        if !multishot && !force_async {
+        if !multishot && !force_async && state.has_cqe_or_overflow_room() {
             let revents = super::poll::poll_probe(&kind_arc) & watch;
             if revents != 0 {
                 drop(g);
@@ -5640,15 +5786,26 @@ fn arm_async_poll_add(
     if super::poll::poll_probe(&kind_arc) & watch != 0 {
         if let Some(wq) = io_uring_ctrl_wq() {
             if state
-                .poll_recheck_queued
-                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .poll_recheck_state
+                .compare_exchange(
+                    POLL_RECHECK_IDLE,
+                    POLL_RECHECK_SCHEDULING,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
                 .is_ok()
             {
                 if wq
                     .queue_work(io_uring_poll_recheck_work, state.id as usize)
-                    .is_err()
+                    .is_ok()
                 {
-                    state.poll_recheck_queued.store(false, Ordering::Release);
+                    state
+                        .poll_recheck_state
+                        .store(POLL_RECHECK_QUEUED_CTRL, Ordering::Release);
+                } else {
+                    state
+                        .poll_recheck_state
+                        .store(POLL_RECHECK_IDLE, Ordering::Release);
                     check_async_polls(state);
                 }
             }
@@ -9632,9 +9789,19 @@ pub struct IoUringFile {
     pub state: Arc<IoUringState>,
 }
 
+impl Drop for IoUringFile {
+    fn drop(&mut self) {
+        if self.state.live_fd_refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.state.closing.store(true, Ordering::Release);
+            let _ = IO_URING_RINGS.lock().remove(&self.state.id);
+        }
+    }
+}
+
 impl crate::process::FileOps for IoUringFile {
     fn clone_box(&self) -> Result<FileDescriptor, ()> {
         let prepared = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
+        self.state.live_fd_refs.fetch_add(1, Ordering::AcqRel); // lint-fetch-add: allow (bounded fd refcount)
         Ok(prepared.finalize(Self {
             state: Arc::clone(&self.state),
         }))
@@ -9922,7 +10089,8 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         owner: Some(owner_ctx),
         sqpoll_last_audit: spin::Mutex::new(None),
         closing: AtomicBool::new(false),
-        poll_recheck_queued: AtomicBool::new(false),
+        live_fd_refs: AtomicUsize::new(1),
+        poll_recheck_state: AtomicU8::new(POLL_RECHECK_IDLE),
         msg_drain_pending: AtomicBool::new(false),
         cq_posted_seq: AtomicU64::new(0),
         iowq_inflight: AtomicU32::new(0),
@@ -26019,7 +26187,8 @@ mod uring_wave4_tests {
             owner: None,
             sqpoll_last_audit: spin::Mutex::new(None),
             closing: AtomicBool::new(false),
-            poll_recheck_queued: AtomicBool::new(false),
+            live_fd_refs: AtomicUsize::new(0),
+            poll_recheck_state: AtomicU8::new(POLL_RECHECK_IDLE),
             msg_drain_pending: AtomicBool::new(false),
             cq_posted_seq: AtomicU64::new(0),
             iowq_inflight: AtomicU32::new(0),
@@ -27903,7 +28072,8 @@ mod uring_wave4_tests {
                 owner: None,
                 sqpoll_last_audit: spin::Mutex::new(None),
                 closing: AtomicBool::new(false),
-                poll_recheck_queued: AtomicBool::new(false),
+                live_fd_refs: AtomicUsize::new(0),
+                poll_recheck_state: AtomicU8::new(POLL_RECHECK_IDLE),
                 msg_drain_pending: AtomicBool::new(false),
                 cq_posted_seq: AtomicU64::new(0),
                 iowq_inflight: AtomicU32::new(0),
@@ -30817,17 +30987,21 @@ mod uring_wave4_tests {
             (0x30_0000usize, LEN_C),
         ];
         let written = fixed_file_writev_slice(&fd, &iovs_w, 0, |base, dst| {
-            // Fill distinct byte patterns per source iovec + intra-iovec half:
-            let pat = if base >= 0x30_0000 {
-                0xCCu8
-            } else if base >= 0x20_0000 + Q {
-                0xB2u8 // second half of B (previously silently skipped!)
-            } else if base >= 0x20_0000 {
-                0xB1u8 // first half of B
-            } else {
-                0xAAu8
-            };
-            dst.fill(pat);
+            // Fill each byte deterministically by absolute source address so
+            // both normal 1 MiB scratch batching and heap-fallback per-iovec
+            // batching produce identical expected bytes.
+            for (i, byte) in dst.iter_mut().enumerate() {
+                let addr = base + i;
+                *byte = if addr >= 0x30_0000 {
+                    0xCCu8
+                } else if addr >= 0x20_0000 + Q {
+                    0xB2u8 // second half of B (previously silently skipped!)
+                } else if addr >= 0x20_0000 {
+                    0xB1u8 // first half of B
+                } else {
+                    0xAAu8
+                };
+            }
             Ok(())
         })
         .expect("3-iovec positioned WRITEV must succeed");
@@ -31010,34 +31184,24 @@ mod uring_wave4_tests {
             wk: crate::wait_key::WaitKey,
             rid: u64,
             cg_id: crate::cgroup::CgroupId,
-            sub_registered: bool,
-            poll_counted: bool,
+            owned_subs: usize,
+            owned_polls: usize,
             ring_inserted: bool,
             ctrl_wq: Option<&'static Arc<crate::workqueue::Workqueue>>,
         }
         impl Drop for RingPsiFixtureGuard {
             fn drop(&mut self) {
-                let mut reqs = self.ring.async_reqs.lock();
-                let remaining_polls = reqs
-                    .as_slice()
-                    .iter()
-                    .filter(|r| matches!(r.kind, AsyncReqKind::Poll { .. }))
-                    .count();
-                reqs.clear();
-                drop(reqs);
+                self.ring.async_reqs.lock().clear();
+                self.ring.registered_files.lock().clear();
                 {
                     let mut ov = self.ring.cq_overflow.lock();
                     while ov.pop_front_retaining_capacity().is_some() {}
                 }
-                if self.sub_registered {
-                    for _ in 0..remaining_polls {
-                        unregister_uring_poll_sub(self.wk, self.rid);
-                    }
+                for _ in 0..self.owned_subs {
+                    unregister_uring_poll_sub(self.wk, self.rid);
                 }
-                if self.poll_counted {
-                    for _ in 0..remaining_polls {
-                        crate::wait_key::dec_active_io_uring_polls();
-                    }
+                for _ in 0..self.owned_polls {
+                    crate::wait_key::dec_active_io_uring_polls();
                 }
                 if self.ring_inserted {
                     let _ = IO_URING_RINGS.lock().remove(&self.rid);
@@ -31056,8 +31220,8 @@ mod uring_wave4_tests {
             wk,
             rid,
             cg_id: cg.id(),
-            sub_registered: false,
-            poll_counted: false,
+            owned_subs: 0,
+            owned_polls: 0,
             ring_inserted: false,
             ctrl_wq,
         };
@@ -31069,9 +31233,9 @@ mod uring_wave4_tests {
         }
         fixture.ring_inserted = true;
         assert!(register_uring_poll_sub(wk, rid));
-        fixture.sub_registered = true;
+        fixture.owned_subs += 1;
         crate::wait_key::inc_active_io_uring_polls();
-        fixture.poll_counted = true;
+        fixture.owned_polls += 1;
 
         let make_poll_req = |req_id: u64, user_data: u64, multishot: bool| AsyncReqEntry {
             req_id,
@@ -31109,9 +31273,10 @@ mod uring_wave4_tests {
             !crate::wait_key::try_notify_wait_key(wk),
             "failed recheck workqueue scheduling must return false so PSI retains notify_pending"
         );
-        assert!(
-            !ring.poll_recheck_queued.load(Ordering::Acquire),
-            "failed enqueue must clear poll_recheck_queued for retry"
+        assert_eq!(
+            ring.poll_recheck_state.load(Ordering::Acquire),
+            POLL_RECHECK_IDLE,
+            "failed enqueue must reset poll_recheck_state to IDLE for retry"
         );
         let marked_pending = ring.async_reqs.lock().as_slice().iter().any(|r| {
             matches!(
@@ -31124,8 +31289,17 @@ mod uring_wave4_tests {
         });
         assert!(marked_pending);
 
-        // 2b. Once ctrl worker is live & preallocated, `try_notify_wait_key`
-        //     succeeds non-blockingly and schedules the recheck.
+        // 2b. Concurrent SCHEDULING state must NOT acknowledge delivery prematurely,
+        //     and once ctrl worker is live & preallocated, `try_notify_wait_key`
+        //     succeeds non-blockingly and transitions to POLL_RECHECK_QUEUED_CTRL.
+        ring.poll_recheck_state
+            .store(POLL_RECHECK_SCHEDULING, Ordering::Release);
+        assert!(
+            !crate::wait_key::try_notify_wait_key(wk),
+            "in-progress SCHEDULING state must return false instead of acknowledging prematurely"
+        );
+        ring.poll_recheck_state
+            .store(POLL_RECHECK_IDLE, Ordering::Release);
         if let Some(wq) = ctrl_wq {
             wq.try_preallocate_pending(32).expect("prealloc ctrl wq");
             wq.set_test_virtual_worker_ready(true);
@@ -31133,9 +31307,13 @@ mod uring_wave4_tests {
                 crate::wait_key::try_notify_wait_key(wk),
                 "non-blocking try_notify_wait_key must succeed once ctrl worker is ready"
             );
-            assert!(ring.poll_recheck_queued.load(Ordering::Acquire));
-            ring.poll_recheck_queued.store(false, Ordering::Release);
-            let _ = wq.poll_delayed_work_with_next(0);
+            assert_eq!(
+                ring.poll_recheck_state.load(Ordering::Acquire),
+                POLL_RECHECK_QUEUED_CTRL
+            );
+            ring.poll_recheck_state
+                .store(POLL_RECHECK_IDLE, Ordering::Release);
+            wq.clear_test_pending_items();
         }
 
         // 2c. Real threshold crossing + saturated CQ ring + saturated overflow queue:
@@ -31200,27 +31378,95 @@ mod uring_wave4_tests {
             "multishot CQE must be written to CQ ring"
         );
 
-        // One-shot async POLL_ADD CQ-full preservation + immediate POLL_ADD CQ-full preservation:
-        // Replace multishot req 1 with one-shot req 2 (reusing its single subscription + active poll count).
+        // One-shot async POLL_ADD CQ-full preservation: request MUST remain armed
+        // while CQ + overflow are saturated, then complete & consume once drained!
         ring.async_reqs.lock().clear();
         ring.async_reqs
             .lock()
             .try_push(make_poll_req(2, 0xAA02, false))
             .expect("push oneshot");
+        ring.inflight_sqes.store(1, Ordering::Release);
         let gen2 = fire_psi(2);
         saturate_cq();
-        let _ = check_async_polls_and_timeouts(&ring);
+        assert_eq!(
+            check_async_polls_and_timeouts(&ring),
+            0,
+            "saturated CQ must not drop one-shot async POLL_ADD"
+        );
+        assert_eq!(
+            ring.async_reqs.lock().len(),
+            1,
+            "saturated CQ must retain one-shot async POLL_ADD in async_reqs (IORING_FEAT_NODROP)"
+        );
         assert_eq!(
             cg.probe_psi_trigger_gen(crate::cgroup::PsiResource::Io, open_id),
             Some(Some(gen2)),
             "saturated CQ must NOT consume PSI pending_gen on one-shot async POLL_ADD"
         );
-        // Immediate POLL_ADD publication under saturated CQ must also preserve `gen2`:
-        let dummy_sqe = IoUringSqe {
+        drain_cq();
+        assert_eq!(check_async_polls_and_timeouts(&ring), 1);
+        // Finalization unsubscribed and decremented active_io_uring_polls once:
+        fixture.owned_subs -= 1;
+        fixture.owned_polls -= 1;
+        assert_eq!(ring.async_reqs.lock().len(), 0);
+        assert_eq!(ring.inflight_sqes.load(Ordering::Acquire), 0);
+        assert_eq!(
+            cg.probe_psi_trigger_gen(crate::cgroup::PsiResource::Io, open_id),
+            Some(None),
+            "drained CQ retry must complete retained one-shot POLL_ADD and consume gen2 once"
+        );
+        assert_eq!(ring.ring_pages.load_u32_acquire(RING_OFF_CQ_TAIL), Some(1));
+
+        // 2d. [B6-M9 / B6-m1 / C6-m1] Production `submit_sqe_batch` -> `PollAddOutcome::Immediate`
+        //     path on a real fixed PSI descriptor under BOTH saturated CQ (parks async
+        //     without dropping CQE or consuming PSI) AND available CQ (completes immediately
+        //     and consumes PSI generation once)!
+        struct MockPsiFd {
+            cg_id: crate::cgroup::CgroupId,
+            trig_id: u64,
+        }
+        impl crate::process::FileOps for MockPsiFd {
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                let p = FileDescriptor::try_prepare(mm::HeapClass::CoreProcess)?;
+                Ok(p.finalize(Self {
+                    cg_id: self.cg_id,
+                    trig_id: self.trig_id,
+                }))
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "MockPsiFd"
+            }
+            fn poll_arm(&self) -> crate::poll::PollArm {
+                crate::poll::PollArm::CgroupPsi {
+                    cgroup_id: self.cg_id,
+                    resource: crate::cgroup::PsiResource::Io,
+                    trigger_id: self.trig_id,
+                }
+            }
+        }
+        let psi_fd = FileDescriptor::try_new(
+            MockPsiFd {
+                cg_id: cg.id(),
+                trig_id: open_id,
+            },
+            mm::HeapClass::CoreProcess,
+        )
+        .expect("psi_fd");
+        ring.registered_files
+            .lock()
+            .try_push(Some(psi_fd))
+            .expect("reg fixed psi fd");
+        let fixed_poll_sqe = IoUringSqe {
             opcode: IORING_OP_POLL_ADD,
-            flags: 0,
+            flags: IOSQE_FIXED_FILE,
             ioprio: 0,
-            fd: 3,
+            fd: 0,
             off: 0,
             addr: 0,
             len: 0,
@@ -31232,36 +31478,54 @@ mod uring_wave4_tests {
             addr3: 0,
             pad2: 0,
         };
-        assert!(
-            !publish_sqe_cqe(
-                &ring,
-                &dummy_sqe,
-                crate::poll::POLLPRI as i32,
-                0,
-                false,
-                None
-            ),
-            "immediate publish_sqe_cqe must fail when CQ + overflow are saturated"
+        let owner_proc = crate::process::Process::try_new_pcb(
+            99_441,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("uring-psi", ""),
+            120,
+        )
+        .expect("owner_proc");
+        let owner_ctx = IoUringOwnerCtx::from_process(99_441, &owner_proc);
+        // Saturated CQ: production submission must park async (not drop CQE) & preserve gen3!
+        let gen3 = fire_psi(3);
+        saturate_cq();
+        assert_eq!(
+            submit_sqe_batch(&ring, &[fixed_poll_sqe], false, Some(&owner_ctx)),
+            1
+        );
+        assert_eq!(
+            ring.async_reqs.lock().len(),
+            1,
+            "immediately ready POLL_ADD under saturated CQ must park in async_reqs instead of dropping CQE"
         );
         assert_eq!(
             cg.probe_psi_trigger_gen(crate::cgroup::PsiResource::Io, open_id),
-            Some(Some(gen2)),
-            "failed immediate publish_sqe_cqe must preserve PSI pending_gen"
+            Some(Some(gen3)),
+            "parked POLL_ADD under saturated CQ must preserve gen3"
         );
-        // Drain CQ and publish -> now consumes `gen2` once:
         drain_cq();
-        assert!(publish_sqe_cqe(
-            &ring,
-            &dummy_sqe,
-            crate::poll::POLLPRI as i32,
-            0,
-            false,
-            None,
-        ));
-        assert!(cg.consume_psi_trigger_if_gen(crate::cgroup::PsiResource::Io, open_id, gen2));
+        assert_eq!(check_async_polls_and_timeouts(&ring), 1);
+        assert_eq!(ring.async_reqs.lock().len(), 0);
         assert_eq!(
             cg.probe_psi_trigger_gen(crate::cgroup::PsiResource::Io, open_id),
             Some(None)
+        );
+        assert_eq!(ring.ring_pages.load_u32_acquire(RING_OFF_CQ_TAIL), Some(1));
+
+        // Available CQ: production `submit_sqe_batch` takes `PollAddOutcome::Immediate`,
+        // publishes CQE immediately, and consumes gen4 once!
+        drain_cq();
+        let gen4 = fire_psi(4);
+        assert_eq!(
+            submit_sqe_batch(&ring, &[fixed_poll_sqe], false, Some(&owner_ctx)),
+            1
+        );
+        assert_eq!(ring.async_reqs.lock().len(), 0);
+        assert_eq!(ring.ring_pages.load_u32_acquire(RING_OFF_CQ_TAIL), Some(1));
+        assert_eq!(
+            cg.probe_psi_trigger_gen(crate::cgroup::PsiResource::Io, open_id),
+            Some(None),
+            "production PollAddOutcome::Immediate must publish CQE and consume gen4 once"
         );
         drop(fixture);
     }

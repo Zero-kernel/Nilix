@@ -13777,7 +13777,7 @@ impl Process {
         } else {
             now_tick.saturating_add(1)
         };
-        match self.sleep_mode.load(Ordering::Acquire) {
+        match self.sleep_mode_kind() {
             2 => return Some(effective_wake),
             1 => {
                 if self.pending_kill.load(Ordering::Acquire)
@@ -13817,6 +13817,49 @@ impl Process {
         self.active_sleep_deadline(now_tick).is_some()
     }
 
+    /// Packed bit 7 of `sleep_mode` recording that this task emitted a PSI
+    /// runnable-departure when arming `sleep_until_tick`/`sleep_until_ns`,
+    /// ensuring natural deadline expiration emits the paired arrival even after
+    /// `active_sleep_deadline(now_tick)` has already returned `None`.
+    const SLEEP_MODE_PSI_SLEEPING_BIT: u8 = 0x80;
+    const SLEEP_MODE_KIND_MASK: u8 = 0x7F;
+
+    #[inline]
+    pub(crate) fn sleep_mode_kind(&self) -> u8 {
+        self.sleep_mode.load(Ordering::Acquire) & Self::SLEEP_MODE_KIND_MASK
+    }
+
+    #[inline]
+    fn set_sleep_mode_kind(&self, kind: u8) {
+        let _ = self
+            .sleep_mode
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                Some(
+                    (cur & Self::SLEEP_MODE_PSI_SLEEPING_BIT) | (kind & Self::SLEEP_MODE_KIND_MASK),
+                )
+            });
+    }
+
+    /// Emit exactly one PSI runnable arrival/departure if effective runnable
+    /// state changed relative to `was_runnable` (or `was_psi_sleeping`).
+    #[inline]
+    pub(crate) fn finish_runnable_transition_locked(
+        &self,
+        was_runnable: bool,
+        was_psi_sleeping: bool,
+        now_tick: u64,
+    ) {
+        let now_runnable = self.is_effectively_runnable_at(now_tick);
+        if was_runnable && !now_runnable {
+            crate::cgroup::on_task_left_runnable_pid_irqsafe(self.cgroup_id, Some(self.pid as u64));
+        } else if (!was_runnable || was_psi_sleeping) && now_runnable {
+            crate::cgroup::on_task_became_runnable_pid_irqsafe(
+                self.cgroup_id,
+                Some(self.pid as u64),
+            );
+        }
+    }
+
     /// Returns `true` iff this task is effectively runnable for scheduler and
     /// PSI `full` accounting: in `Running` or `Ready` state, not scheduler-stopped,
     /// and not parked on an active sleep deadline (`sleep_until_tick` / `sleep_until_ns`).
@@ -13828,59 +13871,78 @@ impl Process {
     }
 
     /// Update `sleep_until_tick` under the PCB lock and notify PSI if this
-    /// task's effective runnable state transitions.
+    /// task's effective runnable state transitions (including natural expiry).
     #[inline]
     pub fn set_sleep_until_tick_locked(&self, wake_tick: u64, now_tick: u64) {
         let was_runnable = self.is_effectively_runnable_at(now_tick);
         self.sleep_until_tick.store(wake_tick, Ordering::Release);
         let now_runnable = self.is_effectively_runnable_at(now_tick);
         if was_runnable && !now_runnable {
+            self.sleep_mode
+                .fetch_or(Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel);
             crate::cgroup::on_task_left_runnable_pid_irqsafe(self.cgroup_id, Some(self.pid as u64));
-        } else if !was_runnable && now_runnable {
-            crate::cgroup::on_task_became_runnable_pid_irqsafe(
-                self.cgroup_id,
-                Some(self.pid as u64),
-            );
+        } else if now_runnable {
+            let was_psi_sleeping = (self
+                .sleep_mode
+                .fetch_and(!Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel)
+                & Self::SLEEP_MODE_PSI_SLEEPING_BIT)
+                != 0;
+            if !was_runnable || was_psi_sleeping {
+                crate::cgroup::on_task_became_runnable_pid_irqsafe(
+                    self.cgroup_id,
+                    Some(self.pid as u64),
+                );
+            }
         }
     }
 
     /// Update `sleep_until_ns` under the PCB lock and notify PSI if this
-    /// task's effective runnable state transitions.
+    /// task's effective runnable state transitions (including natural expiry).
     #[inline]
     pub fn set_sleep_until_ns_locked(&self, wake_ns: u64, now_tick: u64) {
         let was_runnable = self.is_effectively_runnable_at(now_tick);
         self.sleep_until_ns.store(wake_ns, Ordering::Release);
         let now_runnable = self.is_effectively_runnable_at(now_tick);
         if was_runnable && !now_runnable {
+            self.sleep_mode
+                .fetch_or(Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel);
             crate::cgroup::on_task_left_runnable_pid_irqsafe(self.cgroup_id, Some(self.pid as u64));
-        } else if !was_runnable && now_runnable {
-            crate::cgroup::on_task_became_runnable_pid_irqsafe(
-                self.cgroup_id,
-                Some(self.pid as u64),
-            );
+        } else if now_runnable {
+            let was_psi_sleeping = (self
+                .sleep_mode
+                .fetch_and(!Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel)
+                & Self::SLEEP_MODE_PSI_SLEEPING_BIT)
+                != 0;
+            if !was_runnable || was_psi_sleeping {
+                crate::cgroup::on_task_became_runnable_pid_irqsafe(
+                    self.cgroup_id,
+                    Some(self.pid as u64),
+                );
+            }
         }
     }
 
     /// Clear both `sleep_until_tick` and `sleep_until_ns` under the PCB lock
-    /// and notify PSI if the task becomes effectively runnable.
+    /// and notify PSI if the task becomes effectively runnable (even after
+    /// natural deadline expiration where `active_sleep_deadline` already returned `None`).
     #[inline]
     pub fn clear_sleep_deadlines_locked(&self, now_tick: u64) {
         let was_runnable = self.is_effectively_runnable_at(now_tick);
+        let was_psi_sleeping = (self
+            .sleep_mode
+            .fetch_and(!Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel)
+            & Self::SLEEP_MODE_PSI_SLEEPING_BIT)
+            != 0;
         self.sleep_until_tick.store(0, Ordering::Release);
         self.sleep_until_ns.store(0, Ordering::Release);
         self.clear_sleep_mode();
-        if !was_runnable && self.is_effectively_runnable_at(now_tick) {
-            crate::cgroup::on_task_became_runnable_pid_irqsafe(
-                self.cgroup_id,
-                Some(self.pid as u64),
-            );
-        }
+        self.finish_runnable_transition_locked(was_runnable, was_psi_sleeping, now_tick);
     }
 
     /// Returns `true` when in uninterruptible sleep mode (`sleep_mode == 2`).
     #[inline]
     pub fn is_sleep_uninterruptible(&self) -> bool {
-        self.sleep_mode.load(Ordering::Acquire) == 2
+        self.sleep_mode_kind() == 2
     }
 
     /// Centralized mode-aware wake eligibility predicate: returns `true` when
@@ -13893,7 +13955,7 @@ impl Process {
     /// - Mode 3 (strict killable, no ptrace): allows `SIGKILL` only
     #[inline]
     pub fn sleep_blocks_signal_wake(&self, is_sigkill: bool, is_ptrace_wake: bool) -> bool {
-        match self.sleep_mode.load(Ordering::Acquire) {
+        match self.sleep_mode_kind() {
             2 => true,
             3 => !is_sigkill,
             1 => !(is_sigkill || is_ptrace_wake),
@@ -13904,29 +13966,28 @@ impl Process {
     /// Set or clear uninterruptible sleep mode (`2` vs `0`).
     #[inline]
     pub fn set_sleep_uninterruptible(&self, uninterruptible: bool) {
-        self.sleep_mode
-            .store(if uninterruptible { 2 } else { 0 }, Ordering::Release);
+        self.set_sleep_mode_kind(if uninterruptible { 2 } else { 0 });
     }
 
     /// Set or clear killable sleep mode (`1` = wakes on fatal/SIGKILL + ptrace
     /// stop, `3` = wakes on fatal/SIGKILL only, `0` = normal interruptible).
     #[inline]
     pub fn set_sleep_killable(&self, killable: bool) {
-        self.sleep_mode
-            .store(if killable { 1 } else { 0 }, Ordering::Release);
+        self.set_sleep_mode_kind(if killable { 1 } else { 0 });
     }
 
     /// Set killable sleep mode with explicit ptrace-stop wake control.
     #[inline]
     pub fn set_sleep_killable_with_ptrace(&self, allow_ptrace_stop: bool) {
-        self.sleep_mode
-            .store(if allow_ptrace_stop { 1 } else { 3 }, Ordering::Release);
+        self.set_sleep_mode_kind(if allow_ptrace_stop { 1 } else { 3 });
     }
 
-    /// Clear any special sleep mode back to normal interruptible (`0`).
+    /// Clear any special sleep mode back to normal interruptible (`0`) while
+    /// preserving the orthogonal PSI sleep-accounted bit until deadlines clear.
     #[inline]
     pub fn clear_sleep_mode(&self) {
-        self.sleep_mode.store(0, Ordering::Release);
+        self.sleep_mode
+            .fetch_and(Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel);
     }
 
     /// Returns `true` if a ptrace stop request or an unblocked signal awaiting
@@ -13944,7 +14005,7 @@ impl Process {
     /// (either uninterruptible or killable sleep mode).
     #[inline]
     pub fn sleep_blocks_nonfatal_signal(&self) -> bool {
-        self.sleep_mode.load(Ordering::Acquire) != 0
+        self.sleep_mode_kind() != 0
     }
 
     /// Returns `true` whenever a sleep deadline guard (`sleep_until_tick` or
@@ -14175,6 +14236,11 @@ impl Process {
     /// CPU does not halt through the wake and is kicked if it already has.
     #[inline]
     pub fn enter_ready_at(&mut self, now_tick: u64) {
+        self.enter_ready_inner_at(now_tick, true);
+    }
+
+    #[inline]
+    fn enter_ready_inner_at(&mut self, now_tick: u64, emit_psi: bool) {
         let on_cpu = self.on_cpu.load(Ordering::Acquire);
         let was_effectively_runnable = self.is_effectively_runnable_at(now_tick);
         let waking_from_non_runnable = matches!(
@@ -14183,7 +14249,9 @@ impl Process {
         ) || self.stopped;
         let starts_new_epoch = self.state != ProcessState::Ready || self.stopped || on_cpu;
         self.state = ProcessState::Ready;
-        if !was_effectively_runnable && self.is_effectively_runnable_at(now_tick) {
+        if emit_psi && !was_effectively_runnable && self.is_effectively_runnable_at(now_tick) {
+            self.sleep_mode
+                .fetch_and(!Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel);
             crate::cgroup::on_task_became_runnable_pid_irqsafe(
                 self.cgroup_id,
                 Some(self.pid as u64),
@@ -14241,6 +14309,8 @@ impl Process {
     #[inline]
     pub fn enter_blocked_at(&mut self, now_tick: u64) {
         let leaving_runnable = self.is_effectively_runnable_at(now_tick);
+        self.sleep_mode
+            .fetch_and(!Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel);
         self.state = ProcessState::Blocked;
         if leaving_runnable {
             crate::cgroup::on_task_left_runnable_pid_irqsafe(self.cgroup_id, Some(self.pid as u64));
@@ -14256,6 +14326,8 @@ impl Process {
     #[inline]
     pub fn enter_stopped_at(&mut self, now_tick: u64) {
         let leaving_runnable = self.is_effectively_runnable_at(now_tick);
+        self.sleep_mode
+            .fetch_and(!Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel);
         self.state = ProcessState::Stopped;
         self.stopped = true;
         if leaving_runnable {
@@ -14271,6 +14343,8 @@ impl Process {
     #[inline]
     pub(crate) fn transition_to_ptrace_stopped_locked(&mut self, set_ptrace_stopped: bool) {
         let leaving_runnable = self.is_effectively_runnable_at(crate::get_ticks());
+        self.sleep_mode
+            .fetch_and(!Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel);
         if set_ptrace_stopped {
             self.ptrace_stopped = true;
         }
@@ -20200,8 +20274,11 @@ fn ready_for_exec_handoff_locked(proc: &mut Process, now_tick: u64) -> FatalExit
 /// Caller holds `proc`'s guard.
 #[inline]
 fn clear_stopped_locked(proc: &mut Process) {
+    let now_tick = crate::get_ticks();
+    let was_runnable = proc.is_effectively_runnable_at(now_tick);
     if core::mem::replace(&mut proc.stopped, false) {
         note_publication(proc.pid);
+        proc.finish_runnable_transition_locked(was_runnable, false, now_tick);
     }
 }
 
@@ -23079,7 +23156,10 @@ pub(crate) fn try_mark_job_control_stopped_locked(proc: &mut Process) -> bool {
     {
         return false;
     }
+    let now_tick = crate::get_ticks();
+    let was_runnable = proc.is_effectively_runnable_at(now_tick);
     proc.stopped = true;
+    proc.finish_runnable_transition_locked(was_runnable, false, now_tick);
     true
 }
 
@@ -23137,8 +23217,11 @@ pub(crate) fn try_mark_ptrace_stopped_locked(proc: &mut Process) -> bool {
     {
         return false;
     }
+    let now_tick = crate::get_ticks();
+    let was_runnable = proc.is_effectively_runnable_at(now_tick);
     flush_current_fpu_for_ptrace_stop_locked(proc);
     proc.ptrace_stopped = true;
+    proc.finish_runnable_transition_locked(was_runnable, false, now_tick);
     true
 }
 
@@ -23157,10 +23240,13 @@ pub(crate) fn try_mark_ptrace_stopped_for_exit_locked(proc: &mut Process) -> boo
     {
         return false;
     }
+    let now_tick = crate::get_ticks();
+    let was_runnable = proc.is_effectively_runnable_at(now_tick);
     flush_current_fpu_for_ptrace_stop_locked(proc);
     proc.pending_kill.store(false, Ordering::Release);
     proc.stopped = false;
     proc.ptrace_stopped = true;
+    proc.finish_runnable_transition_locked(was_runnable, false, now_tick);
     true
 }
 
@@ -23642,19 +23728,30 @@ pub fn resume_job_control_locked(
         proc.ptrace_request_stop_sig = trap;
         proc.ptrace_stop_event_code = ev;
     }
+    let now_tick = crate::get_ticks();
+    let was_runnable = proc.is_effectively_runnable_at(now_tick);
     let make_ready = matches!(proc.state, ProcessState::Ready | ProcessState::Stopped)
         || (proc.state == ProcessState::Blocked
             && (crate::signal::should_abort_pending_block(proc)
                 || ((proc.wait_pending_bits() | proc.ptrace_pending_bits()) & proc.sigwait_mask)
                     != 0));
-    if !proc.is_sleep_uninterruptible() {
+    let was_psi_sleeping = if !proc.is_sleep_uninterruptible() {
+        let bits = proc
+            .sleep_mode
+            .fetch_and(!Process::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel);
         proc.sleep_until_tick.store(0, Ordering::Release);
         proc.sleep_until_ns.store(0, Ordering::Release);
+        (bits & Process::SLEEP_MODE_PSI_SLEEPING_BIT) != 0
+    } else {
+        false
+    };
+    if core::mem::replace(&mut proc.stopped, false) {
+        note_publication(proc.pid);
     }
     if make_ready {
-        proc.enter_ready_at(crate::get_ticks());
+        proc.enter_ready_inner_at(now_tick, false);
     }
-    clear_stopped_locked(proc);
+    proc.finish_runnable_transition_locked(was_runnable, was_psi_sleeping, now_tick);
     make_ready
 }
 
@@ -23677,6 +23774,8 @@ pub(crate) fn resume_ptrace_stop_locked(
     if !proc.ptrace_stopped {
         return false;
     }
+    let now_tick = crate::get_ticks();
+    let was_runnable = proc.is_effectively_runnable_at(now_tick);
     proc.ptrace_stopped = false;
     // If an independent job-control stop is also active, keep the task stopped
     // until a matching `SIGCONT` clears `proc.stopped`.
@@ -23688,14 +23787,23 @@ pub(crate) fn resume_ptrace_stop_locked(
             && (crate::signal::should_abort_pending_block(proc)
                 || ((proc.wait_pending_bits() | proc.ptrace_pending_bits()) & proc.sigwait_mask)
                     != 0));
-    if !proc.is_sleep_uninterruptible() {
+    let was_psi_sleeping = if !proc.is_sleep_uninterruptible() {
+        let bits = proc
+            .sleep_mode
+            .fetch_and(!Process::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel);
         proc.sleep_until_tick.store(0, Ordering::Release);
         proc.sleep_until_ns.store(0, Ordering::Release);
+        (bits & Process::SLEEP_MODE_PSI_SLEEPING_BIT) != 0
+    } else {
+        false
+    };
+    if core::mem::replace(&mut proc.stopped, false) {
+        note_publication(proc.pid);
     }
     if make_ready {
-        proc.enter_ready_at(crate::get_ticks());
+        proc.enter_ready_inner_at(now_tick, false);
     }
-    clear_stopped_locked(proc);
+    proc.finish_runnable_transition_locked(was_runnable, was_psi_sleeping, now_tick);
     make_ready
 }
 
@@ -24228,8 +24336,7 @@ pub fn try_current_io_fatal_pending() -> Option<bool> {
         return None;
     };
     let proc = arc.try_lock()?;
-    let wake_ptrace =
-        proc.sleep_mode.load(Ordering::Acquire) == 1 && proc.has_pending_ptrace_wakeup();
+    let wake_ptrace = proc.sleep_mode_kind() == 1 && proc.has_pending_ptrace_wakeup();
     let fatal = wait_abort_locked(&proc)
         || (proc.wait_pending_bits() & crate::signal::Signal::SIGKILL.bit()) != 0
         || wake_ptrace;

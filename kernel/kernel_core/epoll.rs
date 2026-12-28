@@ -1970,11 +1970,35 @@ pub fn notify_epoll_instance(epoll_id: u64, exclusive: bool) -> bool {
     notify_epoll_instance_ref(&ep, exclusive)
 }
 
+/// Non-blocking, zero-allocation counterpart to [`notify_epoll_instance_ref`].
+///
+/// Returns `None` if waking any waiter on `ep.wait_q` contended on
+/// `SOCKET_WAITERS`, `PROCESS_TABLE`, or a waiter PCB so callers preserve
+/// their deferred retry obligation.
+#[inline]
+pub fn try_notify_epoll_instance_ref(ep: &EpollInstance, exclusive: bool) -> Option<bool> {
+    ep.bump_notify_seq();
+    let had_waiter = ep.waiters_count.load(Ordering::SeqCst) > 0;
+    if had_waiter {
+        let ok = if exclusive {
+            crate::syscall::try_wake_one_socket_waiter(&ep.wait_q)
+        } else {
+            crate::syscall::try_wake_all_socket_waiters(&ep.wait_q)
+        };
+        if !ok {
+            return None;
+        }
+        Some(true)
+    } else {
+        Some(false)
+    }
+}
+
 /// Non-blocking IRQ-safe variant of [`notify_epoll_instance`] used by
 /// `wait_key::try_notify_wait_key`.
 ///
-/// Returns `None` when `EPOLL_TABLE` is write-locked so callers can re-arm
-/// their deferred wake flag instead of silently dropping the wakeup.
+/// Returns `None` when `EPOLL_TABLE` or any waiter wake lock is contended so
+/// callers can re-arm their deferred wake flag instead of spinning or dropping.
 pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> Option<bool> {
     let table = EPOLL_TABLE.try_read()?;
     let Some(ep) = table
@@ -1985,7 +2009,7 @@ pub fn try_notify_epoll_instance(epoll_id: u64, exclusive: bool) -> Option<bool>
         return Some(false);
     };
     drop(table);
-    Some(notify_epoll_instance_ref(&ep, exclusive))
+    try_notify_epoll_instance_ref(&ep, exclusive)
 }
 
 /// Mark `epoll_id` as reachable at overflow level parity `parity` for `gen`.

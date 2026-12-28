@@ -2002,7 +2002,14 @@ impl CgroupCtrlInode {
                     });
                 }
 
-                if let Err(error) = cgroup::migrate_task(pid as u64, from_id, self.cgroup_id) {
+                let task_is_runnable =
+                    proc_guard.is_effectively_runnable_at(kernel_core::get_ticks());
+                if let Err(error) = cgroup::migrate_task_with_runnable(
+                    pid as u64,
+                    from_id,
+                    self.cgroup_id,
+                    Some(task_is_runnable),
+                ) {
                     cgroup::uncharge_memory(self.cgroup_id, total_charged_bytes);
                     cgroup::uncharge_fds(self.cgroup_id, fd_count);
                     drop(proc_guard);

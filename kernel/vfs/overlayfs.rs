@@ -3224,9 +3224,17 @@ impl OverlayFs {
             let mutation = topology.setup(uid, gid);
             if !is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper) {
                 unlink_staged_locked(&mutation);
-                let mut guard = node.inner.write();
-                guard.metacopy = false;
-                return Ok(Arc::clone(cur_upper));
+                // Only clear `guard.metacopy` if `cur_upper` still has a live link
+                // (`nlink > 0`, confirming a competing promotion/write succeeded).
+                // If concurrent final unlink or rename-over purged the metacopy
+                // xattr on an unlinked 0-byte upper (`nlink == 0`), preserve
+                // `guard.metacopy` so open descriptors keep reading intact lower data.
+                if cur_upper.stat().map(|s| s.nlink > 0).unwrap_or(false) {
+                    let mut guard = node.inner.write();
+                    guard.metacopy = false;
+                    return Ok(Arc::clone(cur_upper));
+                }
+                return Err(FsError::NotFound);
             }
             if self.metacopy_promos.lock().contains_key(&upper_key) {
                 unlink_staged_locked(&mutation);
@@ -3440,7 +3448,10 @@ impl OverlayFs {
                     drop(write_lease);
                 }
                 if superseded {
-                    return Ok(Arc::clone(cur_upper));
+                    if cur_upper.stat().map(|s| s.nlink > 0).unwrap_or(false) {
+                        return Ok(Arc::clone(cur_upper));
+                    }
+                    return Err(FsError::NotFound);
                 }
                 if let Err(e) = write_res {
                     cleanup_under_topology(Some(tx_id), Some(&restore_attr));
@@ -3470,7 +3481,10 @@ impl OverlayFs {
             )
         };
         let Some(promo) = removed_promo.filter(|_| still_metacopy) else {
-            return Ok(Arc::clone(cur_upper));
+            if cur_upper.stat().map(|s| s.nlink > 0).unwrap_or(false) {
+                return Ok(Arc::clone(cur_upper));
+            }
+            return Err(FsError::NotFound);
         };
         let final_size = staged_size.max(max_written_end);
         if final_size > max_written_end {
