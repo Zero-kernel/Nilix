@@ -1434,6 +1434,10 @@ fn bump_cpu_weight_generation() {
 pub struct CgroupStats {
     /// Cumulative CPU time consumed in nanoseconds.
     pub cpu_time_ns: AtomicU64,
+    /// Cumulative user-mode CPU time consumed in nanoseconds (`cpu.stat` `user_usec`).
+    pub cpu_user_ns: AtomicU64,
+    /// Cumulative kernel-mode CPU time consumed in nanoseconds (`cpu.stat` `system_usec`).
+    pub cpu_system_ns: AtomicU64,
 
     /// Current memory usage in bytes (updated by memory controller).
     pub memory_current: AtomicU64,
@@ -1553,6 +1557,8 @@ impl CgroupStats {
     pub const fn new() -> Self {
         Self {
             cpu_time_ns: AtomicU64::new(0),
+            cpu_user_ns: AtomicU64::new(0),
+            cpu_system_ns: AtomicU64::new(0),
             memory_current: AtomicU64::new(0),
             memory_events_low: AtomicU64::new(0),
             memory_events_high: AtomicU64::new(0),
@@ -1591,6 +1597,8 @@ impl CgroupStats {
         let pids_peak = self.pids_peak.load(Ordering::Relaxed).max(pids_cur);
         CgroupStatsSnapshot {
             cpu_time_ns: self.cpu_time_ns.load(Ordering::Relaxed),
+            cpu_user_ns: self.cpu_user_ns.load(Ordering::Relaxed),
+            cpu_system_ns: self.cpu_system_ns.load(Ordering::Relaxed),
             memory_current: mem_cur,
             memory_peak: mem_peak,
             memory_events_low: self.memory_events_low.load(Ordering::Relaxed),
@@ -1665,14 +1673,41 @@ impl CgroupStats {
         self.pids_peak.fetch_max(after, Ordering::AcqRel);
     }
 
-    /// Records additional CPU time consumed by this cgroup (saturating on u64::MAX).
+    /// Records additional CPU time consumed by this cgroup with explicit
+    /// `(delta_ns, sys_ns)` mode attribution (all counters saturating on `u64::MAX`,
+    /// preserving `user_ns + clamped_sys_ns == delta_ns`).
     #[inline]
-    pub fn add_cpu_time(&self, delta_ns: u64) {
+    pub fn add_cpu_time_split(&self, delta_ns: u64, sys_ns: u64) {
+        if delta_ns == 0 {
+            return;
+        }
+        let clamped_sys = sys_ns.min(delta_ns);
+        let user_ns = delta_ns.saturating_sub(clamped_sys);
         let _ = self
             .cpu_time_ns
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
                 Some(cur.saturating_add(delta_ns))
             });
+        if user_ns > 0 {
+            let _ = self
+                .cpu_user_ns
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_add(user_ns))
+                });
+        }
+        if clamped_sys > 0 {
+            let _ = self
+                .cpu_system_ns
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_add(clamped_sys))
+                });
+        }
+    }
+
+    /// Records additional CPU time consumed by this cgroup (saturating on u64::MAX).
+    #[inline]
+    pub fn add_cpu_time(&self, delta_ns: u64) {
+        self.add_cpu_time_split(delta_ns, 0);
     }
 
     // Removed set_memory_current() which used bare store().
@@ -1887,6 +1922,8 @@ fn try_increment_pids(stats: &CgroupStats, limit: Option<u64>) -> Result<u64, ()
 #[derive(Debug, Clone, Copy)]
 pub struct CgroupStatsSnapshot {
     pub cpu_time_ns: u64,
+    pub cpu_user_ns: u64,
+    pub cpu_system_ns: u64,
     pub memory_current: u64,
     pub memory_peak: u64,
     pub memory_events_low: u64,
@@ -8328,12 +8365,31 @@ pub fn record_io_completion(cgroup_id: CgroupId, bytes: u64, op: IoDirection) {
 /// accumulate `delta_ns` into `Process::cpu_quota_debt_ns` and retry/flush
 /// both statistics and quota exactly once without loss or duplication.
 pub fn charge_cgroup_exec(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQuotaStatus {
+    charge_cgroup_exec_split(cgroup_id, delta_ns, 0, now_ns)
+}
+
+/// Mode-attributed variant of [`charge_cgroup_exec`] carrying `sys_ns <= delta_ns`
+/// for hierarchical cgroup v2 `cpu.stat` (`user_usec` / `system_usec`) parity.
+pub fn charge_cgroup_exec_split(
+    cgroup_id: CgroupId,
+    delta_ns: u64,
+    sys_ns: u64,
+    now_ns: u64,
+) -> CpuQuotaStatus {
     if delta_ns == 0 {
         return CpuQuotaStatus::Allowed;
     }
+    let clamped_sys = sys_ns.min(delta_ns);
 
     if cgroup_id == 0 {
-        return charge_cgroup_exec_borrowed(None, &ROOT_CGROUP, delta_ns, now_ns, true);
+        return charge_cgroup_exec_borrowed(
+            None,
+            &ROOT_CGROUP,
+            delta_ns,
+            clamped_sys,
+            now_ns,
+            true,
+        );
     }
 
     let Some(registry) = CGROUP_REGISTRY.try_read() else {
@@ -8357,7 +8413,7 @@ pub fn charge_cgroup_exec(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> Cp
         );
     };
 
-    charge_cgroup_exec_borrowed(Some(&registry), origin, delta_ns, now_ns, true)
+    charge_cgroup_exec_borrowed(Some(&registry), origin, delta_ns, clamped_sys, now_ns, true)
 }
 
 pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQuotaStatus {
@@ -8376,7 +8432,7 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
     // Fast path for root cgroup (id=0): borrow `&ROOT_CGROUP` directly without
     // touching `CGROUP_REGISTRY` or cloning/dropping any `CgroupArc`.
     if cgroup_id == 0 {
-        return charge_cgroup_exec_borrowed(None, &ROOT_CGROUP, delta_ns, now_ns, false);
+        return charge_cgroup_exec_borrowed(None, &ROOT_CGROUP, delta_ns, 0, now_ns, false);
     }
 
     // Phase A (R169-2 FIX, D1-CGROUP-IRQ-L5): hold `CGROUP_REGISTRY.try_read()`
@@ -8406,7 +8462,7 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         );
     };
 
-    charge_cgroup_exec_borrowed(Some(&registry), origin, delta_ns, now_ns, false)
+    charge_cgroup_exec_borrowed(Some(&registry), origin, delta_ns, 0, now_ns, false)
 }
 
 // Keep the snapshot/charge phases separate from registry admission. This also
@@ -8418,6 +8474,7 @@ fn charge_cgroup_exec_borrowed(
     registry: Option<&AdmittedMap<CgroupId, CgroupArc>>,
     origin: &CgroupNode,
     delta_ns: u64,
+    sys_ns: u64,
     now_ns: u64,
     include_cpuacct: bool,
 ) -> CpuQuotaStatus {
@@ -8468,7 +8525,7 @@ fn charge_cgroup_exec_borrowed(
     if chain_len == 0 {
         if include_cpuacct {
             for cgroup in usage_chain.iter().take(usage_len).flatten() {
-                cgroup.stats.add_cpu_time(delta_ns);
+                cgroup.stats.add_cpu_time_split(delta_ns, sys_ns);
             }
         }
         return if is_frozen {
@@ -8503,7 +8560,7 @@ fn charge_cgroup_exec_borrowed(
     // All locks acquired: commit hierarchical cpuacct and quota together.
     if include_cpuacct {
         for cgroup in usage_chain.iter().take(usage_len).flatten() {
-            cgroup.stats.add_cpu_time(delta_ns);
+            cgroup.stats.add_cpu_time_split(delta_ns, sys_ns);
         }
     }
 
@@ -8549,25 +8606,32 @@ fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) ->
     // lock-preacquisition and rollback semantics without unrelated parallel
     // registry writers obscuring the leaf quota-lock phase.
     if origin.id() == 0 {
-        return charge_cgroup_exec_borrowed(None, &ROOT_CGROUP, delta_ns, now_ns, false);
+        return charge_cgroup_exec_borrowed(None, &ROOT_CGROUP, delta_ns, 0, now_ns, false);
     }
     let registry = CGROUP_REGISTRY.read();
-    charge_cgroup_exec_borrowed(Some(&registry), &origin, delta_ns, now_ns, false)
+    charge_cgroup_exec_borrowed(Some(&registry), &origin, delta_ns, 0, now_ns, false)
 }
 
-/// Non-blocking hierarchical `cpuacct` (`cpu_time_ns`) charge ONLY, touching
-/// zero `cpu.max` quota buckets or freeze state.
+/// Non-blocking hierarchical `cpuacct` (`cpu_time_ns`, `cpu_user_ns`, `cpu_system_ns`)
+/// charge ONLY, touching zero `cpu.max` quota buckets or freeze state.
 ///
 /// Used to repay historical `Process::cpu_usage_debt_ns` accrued while the host
 /// had no finite quotas (`UsageContentionDeferred`) without ever charging a
 /// subsequently installed `cpu.max` quota. Returns `true` if committed, or
 /// `false` if `CGROUP_REGISTRY.try_read()` contended (or cgroup absent).
 pub fn try_charge_cgroup_usage_only(cgroup_id: CgroupId, delta_ns: u64) -> bool {
+    try_charge_cgroup_usage_only_split(cgroup_id, delta_ns, 0)
+}
+
+/// Mode-attributed variant of [`try_charge_cgroup_usage_only`] preserving
+/// `sys_ns <= delta_ns` for hierarchical `cpu.stat` (`user_usec` / `system_usec`).
+pub fn try_charge_cgroup_usage_only_split(cgroup_id: CgroupId, delta_ns: u64, sys_ns: u64) -> bool {
     if delta_ns == 0 {
         return true;
     }
+    let clamped_sys = sys_ns.min(delta_ns);
     if cgroup_id == 0 {
-        ROOT_CGROUP.stats.add_cpu_time(delta_ns);
+        ROOT_CGROUP.stats.add_cpu_time_split(delta_ns, clamped_sys);
         return true;
     }
     let Some(registry) = CGROUP_REGISTRY.try_read() else {
@@ -8580,7 +8644,7 @@ pub fn try_charge_cgroup_usage_only(cgroup_id: CgroupId, delta_ns: u64) -> bool 
     let mut cur: Option<&CgroupNode> = Some(&**origin);
     while let Some(cgroup) = cur {
         if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::CPU) {
-            cgroup.stats.add_cpu_time(delta_ns);
+            cgroup.stats.add_cpu_time_split(delta_ns, clamped_sys);
         }
         if depth >= MAX_CGROUP_DEPTH {
             break;
@@ -8602,14 +8666,20 @@ pub fn try_charge_cgroup_usage_only(cgroup_id: CgroupId, delta_ns: u64) -> bool 
 /// [`flush_cpu_quota_debt`] at cgroup migration and exit so historical unlimited
 /// execution is never retroactively billed to a newly installed quota.
 pub fn flush_cpu_usage_debt(cgroup_id: CgroupId, usage_debt_ns: u64) {
+    flush_cpu_usage_debt_split(cgroup_id, usage_debt_ns, 0);
+}
+
+/// Mode-attributed variant of [`flush_cpu_usage_debt`].
+pub fn flush_cpu_usage_debt_split(cgroup_id: CgroupId, usage_debt_ns: u64, sys_debt_ns: u64) {
     if usage_debt_ns == 0 {
         return;
     }
+    let clamped_sys = sys_debt_ns.min(usage_debt_ns);
     let mut depth: u32 = 0;
     let mut cursor = lookup_cgroup(cgroup_id);
     while let Some(cgroup) = cursor {
         if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::CPU) {
-            cgroup.stats.add_cpu_time(usage_debt_ns);
+            cgroup.stats.add_cpu_time_split(usage_debt_ns, clamped_sys);
         }
         if depth >= MAX_CGROUP_DEPTH {
             break;
@@ -8630,14 +8700,25 @@ pub fn flush_cpu_usage_debt(cgroup_id: CgroupId, usage_debt_ns: u64) {
 /// `sys_cgroup_attach` and the cgroupfs `cgroup.procs` migration (both before
 /// re-pointing `proc.cgroup_id`), and `terminate_process` (exit).
 pub fn flush_cpu_quota_debt(cgroup_id: CgroupId, debt_ns: u64, now_ns: u64) {
+    flush_cpu_quota_debt_split(cgroup_id, debt_ns, 0, now_ns);
+}
+
+/// Mode-attributed variant of [`flush_cpu_quota_debt`].
+pub fn flush_cpu_quota_debt_split(
+    cgroup_id: CgroupId,
+    debt_ns: u64,
+    sys_debt_ns: u64,
+    now_ns: u64,
+) {
     if debt_ns == 0 {
         return;
     }
+    let clamped_sys = sys_debt_ns.min(debt_ns);
     let mut depth: u32 = 0;
     let mut cursor = lookup_cgroup(cgroup_id);
     while let Some(cgroup) = cursor {
         if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::CPU) {
-            cgroup.stats.add_cpu_time(debt_ns);
+            cgroup.stats.add_cpu_time_split(debt_ns, clamped_sys);
         }
         if cgroup.controllers.contains(CgroupControllers::CPU) {
             let until = cgroup.cpu_quota.charge_blocking_debt(debt_ns, now_ns);
@@ -11998,7 +12079,7 @@ mod cgroup_limit_tests {
                 "unlimited cgroup accounting contention must not arm mandatory desched"
             );
             assert_eq!(proc.cpu_quota_debt_ns, 0);
-            assert_eq!(proc.cpu_usage_debt_ns, 500_000);
+            assert_eq!(proc.exec_ext().cpu_usage_debt_ns, 500_000);
             assert_eq!(proc.cpu_quota_debt_cgid, cg.id());
         }
 
@@ -12022,7 +12103,7 @@ mod cgroup_limit_tests {
             }
         });
         assert_eq!(retry_status, CpuQuotaStatus::Allowed);
-        assert_eq!(proc.cpu_usage_debt_ns, 0);
+        assert_eq!(proc.exec_ext().cpu_usage_debt_ns, 0);
         assert_eq!(proc.cpu_quota_debt_ns, 0);
         assert_eq!(cg.get_stats().cpu_time_ns, 500_000);
         assert_eq!(parent.get_stats().cpu_time_ns, 500_000);
@@ -12034,14 +12115,22 @@ mod cgroup_limit_tests {
 
         // Blocking flush path (used at migration and exit) must likewise flush
         // usage-only debt exclusively into cpuacct without touching quota.
-        proc.cpu_usage_debt_ns = 400_000;
+        {
+            let ext = proc.exec_ext_mut();
+            ext.cpu_usage_debt_ns = 400_000;
+            ext.cpu_usage_sys_debt_ns = 150_000;
+            ext.cpu_quota_sys_debt_ns = 40_000;
+        }
         proc.cpu_quota_debt_ns = 100_000;
         proc.cpu_quota_debt_cgid = cg.id();
-        let (cgid, q_debt, u_debt) = crate::process::take_cgroup_debts_locked(&mut proc);
-        flush_cpu_usage_debt(cgid, u_debt);
-        flush_cpu_quota_debt(cgid, q_debt, 10_000_000);
+        let debts = crate::process::take_cgroup_debts_locked(&mut proc);
+        crate::process::flush_cgroup_debt_snapshot(debts, 10_000_000);
         assert_eq!(cg.get_stats().cpu_time_ns, 1_000_000);
         assert_eq!(parent.get_stats().cpu_time_ns, 1_000_000);
+        assert_eq!(cg.get_stats().cpu_system_ns, 190_000);
+        assert_eq!(cg.get_stats().cpu_user_ns, 810_000);
+        assert_eq!(parent.get_stats().cpu_system_ns, 190_000);
+        assert_eq!(parent.get_stats().cpu_user_ns, 810_000);
         assert_eq!(
             parent.cpu_quota.inner.lock().period_usage_ns,
             100_000,

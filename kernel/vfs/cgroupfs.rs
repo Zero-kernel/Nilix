@@ -1250,13 +1250,16 @@ impl CgroupCtrlInode {
             CtrlKind::CpuStat => {
                 let stats = cgroup.get_stats();
                 let usage_usec = stats.cpu_time_ns / 1_000;
+                let system_usec = (stats.cpu_system_ns / 1_000).min(usage_usec);
+                let user_usec = usage_usec.saturating_sub(system_usec);
                 let throttled_usec = stats.cpu_throttled_ns / 1_000;
                 let _ = core::fmt::write(
                     &mut w,
                     format_args!(
-                        "usage_usec {}\nuser_usec {}\nsystem_usec 0\nnr_periods {}\nnr_throttled {}\nthrottled_usec {}\n",
+                        "usage_usec {}\nuser_usec {}\nsystem_usec {}\nnr_periods {}\nnr_throttled {}\nthrottled_usec {}\n",
                         usage_usec,
-                        usage_usec,
+                        user_usec,
+                        system_usec,
                         stats.cpu_nr_periods,
                         stats.cpu_nr_throttled,
                         throttled_usec
@@ -1659,7 +1662,44 @@ impl CgroupCtrlInode {
     }
 
     /// Write control file content
+    #[inline]
+    fn settle_and_flush_source_cgroup_for_procs_locked(
+        proc_guard: &mut kernel_core::process::Process,
+        pid: usize,
+        now_mono_ns: u64,
+        now_budget_ns: u64,
+        flush_now_ns: u64,
+    ) -> (bool, Option<usize>) {
+        let is_self = kernel_core::process::current_pid() == Some(pid);
+        let remote_cpu = kernel_core::process::settle_exec_for_cgroup_migrate_locked_at(
+            proc_guard,
+            now_mono_ns,
+            now_budget_ns,
+        );
+        let debts = kernel_core::process::take_cgroup_debts_locked(proc_guard);
+        kernel_core::process::flush_cgroup_debt_snapshot(debts, flush_now_ns);
+        (is_self, remote_cpu)
+    }
+
     fn write_content(&self, data: &str) -> Result<(), FsError> {
+        self.write_content_at(
+            data,
+            kernel_core::time::monotonic_ns(),
+            kernel_core::time::get_ticks().saturating_mul(1_000_000),
+            kernel_core::current_timestamp_ms().saturating_mul(1_000_000),
+        )
+    }
+
+    /// Deterministic-timestamp core of [`write_content`] so `cgroup.procs`
+    /// active-execution settlement and rollback regressions execute the exact
+    /// production transaction with explicit nanosecond timestamps (C-M6).
+    fn write_content_at(
+        &self,
+        data: &str,
+        now_mono_ns: u64,
+        now_budget_ns: u64,
+        flush_now_ns: u64,
+    ) -> Result<(), FsError> {
         if self.kind.is_readonly() {
             return Err(FsError::PermDenied);
         }
@@ -1909,16 +1949,12 @@ impl CgroupCtrlInode {
                 // synchronously flush deferred source debt BEFORE `migrate_task`
                 // releases `from_id`'s membership freeze so a concurrent rmdir
                 // cannot drop the source cgroup before its cpuacct/quota debt lands.
-                let is_self = kernel_core::process::current_pid() == Some(pid);
-                let remote_cpu =
-                    kernel_core::process::settle_exec_for_cgroup_migrate_locked(&mut proc_guard);
-                let (debt_cgid, quota_debt_ns, usage_debt_ns) =
-                    kernel_core::process::take_cgroup_debts_locked(&mut proc_guard);
-                cgroup::flush_cpu_usage_debt(debt_cgid, usage_debt_ns);
-                cgroup::flush_cpu_quota_debt(
-                    debt_cgid,
-                    quota_debt_ns,
-                    kernel_core::current_timestamp_ms().saturating_mul(1_000_000),
+                let (is_self, remote_cpu) = Self::settle_and_flush_source_cgroup_for_procs_locked(
+                    &mut proc_guard,
+                    pid,
+                    now_mono_ns,
+                    now_budget_ns,
+                    flush_now_ns,
                 );
 
                 if let Err(error) = cgroup::migrate_task(pid as u64, from_id, self.cgroup_id) {
@@ -3519,8 +3555,9 @@ mod tests {
         );
 
         // Put `worker` in remote active execution on CPU 1 with BOTH historical
-        // usage-only debt (400 us, accrued before quota existed) AND quota-bearing
-        // debt (150 us), plus an active execution clock.
+        // usage-only debt (400 us, including 160 us kernel) AND quota-bearing
+        // debt (150 us, including 60 us kernel), plus a deterministic 50 us
+        // active execution interval `[10_000_000, 10_050_000]`.
         {
             let mut pcb = worker_arc.lock();
             pcb.state = ProcessState::Running;
@@ -3528,14 +3565,14 @@ mod tests {
             pcb.on_cpu
                 .store(true, core::sync::atomic::Ordering::Release);
             pcb.cpu_quota_debt_cgid = src.id();
-            pcb.cpu_usage_debt_ns = 400_000;
-            pcb.cpu_quota_debt_ns = 150_000;
-            let now_mono = kernel_core::time::monotonic_ns();
-            if now_mono > 50_000 {
-                pcb.eevdf.arm_exec(now_mono - 50_000);
-            } else {
-                pcb.eevdf.arm_exec(1);
+            {
+                let ext = pcb.exec_ext_mut();
+                ext.cpu_usage_debt_ns = 400_000;
+                ext.cpu_usage_sys_debt_ns = 160_000;
+                ext.cpu_quota_sys_debt_ns = 60_000;
             }
+            pcb.cpu_quota_debt_ns = 150_000;
+            pcb.eevdf.arm_exec(10_000_000);
         }
 
         process::set_current_pid(Some(caller));
@@ -3546,45 +3583,68 @@ mod tests {
             kind: CtrlKind::Procs,
             _heap_charge: None,
         };
-        let mut buf = [0u8; 32];
-        let pid_str = {
-            use core::fmt::Write;
-            let mut s = alloc::string::String::new();
-            let _ = write!(&mut s, "{worker}\n");
-            let n = s.len().min(buf.len());
-            buf[..n].copy_from_slice(&s.as_bytes()[..n]);
-            n
-        };
+        let pid_text = alloc::format!("{worker}\n");
         dst_procs
-            .write_at(0, &buf[..pid_str])
+            .write_content_at(&pid_text, 10_050_000, 10_000_000, 10_000_000)
             .expect("remote worker migration via cgroup.procs must succeed");
 
-        // Source cgroup received usage-only debt (400 us) + quota debt (150 us)
-        // + any settled active delta on cpuacct, while destination starts at 0.
-        let src_cpu = src.get_stats().cpu_time_ns;
-        assert!(
-            src_cpu >= 550_000,
-            "source cgroup must receive usage + quota + active exec delta (got {src_cpu})"
+        // Exact accounting check (C-M6): 400 us usage-only + 150 us quota debt
+        // + 50 us active execution == EXACTLY 600,000 ns (fails if remote active
+        // settlement were removed!). Mode split preserves 220 us system + 380 us user.
+        let src_stats = src.get_stats();
+        assert_eq!(
+            src_stats.cpu_time_ns, 600_000,
+            "source cgroup must receive exact 400 us usage + 150 us quota + 50 us active delta"
         );
+        assert_eq!(src_stats.cpu_system_ns, 220_000);
+        assert_eq!(src_stats.cpu_user_ns, 380_000);
         assert_eq!(dst.get_stats().cpu_time_ns, 0);
+
+        // Verify `cpu.stat` renders exact `usage_usec`, `user_usec`, and `system_usec` (B-M3-02).
+        let src_stat_inode = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(src.id(), CtrlKind::CpuStat.index()),
+            cgroup_id: src.id(),
+            kind: CtrlKind::CpuStat,
+            _heap_charge: None,
+        };
+        let mut stat_buf = [0u8; 256];
+        let stat_len = src_stat_inode
+            .read_at(0, &mut stat_buf)
+            .expect("read src cpu.stat");
+        let stat_str = core::str::from_utf8(&stat_buf[..stat_len]).expect("utf8 cpu.stat");
+        assert!(
+            stat_str.contains("usage_usec 600\nuser_usec 380\nsystem_usec 220\n"),
+            "cpu.stat must expose exact mode split, got:\n{stat_str}"
+        );
+
         // Both PCB debt fields are cleared and membership moved to `dst`.
         {
             let pcb = worker_arc.lock();
             assert_eq!(pcb.cgroup_id, dst.id());
             assert_eq!(pcb.cpu_quota_debt_ns, 0);
-            assert_eq!(pcb.cpu_usage_debt_ns, 0);
+            assert_eq!(pcb.exec_ext().cpu_quota_sys_debt_ns, 0);
+            assert_eq!(pcb.exec_ext().cpu_usage_debt_ns, 0);
+            assert_eq!(pcb.exec_ext().cpu_usage_sys_debt_ns, 0);
+            assert_eq!(pcb.eevdf.exec_start_ns, 10_050_000);
         }
         // Historical 400 us usage-only debt must NOT have been charged against
-        // source's 300 us finite quota window (`src` remains unthrottled with
-        // `cpu_nr_throttled == 0`!).
+        // source's 300 us finite quota window: only 150 us + 50 us = 200 us (< 300 us)
+        // hit the finite quota, so `src` remains unthrottled (`cpu_nr_throttled == 0`).
         assert_eq!(
-            src.get_stats().cpu_nr_throttled,
-            0,
-            "400 us usage-only debt must never trip the 300 us finite quota (cpuacct={src_cpu})"
+            src_stats.cpu_nr_throttled, 0,
+            "400 us usage-only debt must never trip the 300 us finite quota"
         );
+        // Confirming quota window holds exactly 200 us: charging 150 us more trips 300 us quota!
+        assert!(matches!(
+            cgroup::charge_cgroup_exec(src.id(), 150_000, 10_000_000),
+            cgroup::CpuQuotaStatus::Throttled(_)
+        ));
+        assert_eq!(src.get_stats().cpu_nr_throttled, 1);
 
-        // Migration failure rollback: target pids.max = 0 rejects moving worker
-        // into `blocked_dst` while preserving worker in `dst` and zeroing debt cleanly.
+        // Migration failure rollback: target `pids.max = 0` rejects moving worker
+        // into `blocked_dst`. Advance deterministic clock by +30 us (`10_080_000`)
+        // alongside 120 us usage-only debt -> `dst` receives EXACTLY 150,000 ns!
         let blocked_dst = fx.create_cgroup(parent.id());
         blocked_dst
             .set_limit(CgroupLimits {
@@ -3595,7 +3655,11 @@ mod tests {
         {
             let mut pcb = worker_arc.lock();
             pcb.cpu_quota_debt_cgid = dst.id();
-            pcb.cpu_usage_debt_ns = 120_000;
+            {
+                let ext = pcb.exec_ext_mut();
+                ext.cpu_usage_debt_ns = 120_000;
+                ext.cpu_usage_sys_debt_ns = 50_000;
+            }
         }
         let blocked_procs = CgroupCtrlInode {
             fs_id: 0,
@@ -3605,11 +3669,13 @@ mod tests {
             _heap_charge: None,
         };
         assert_eq!(
-            blocked_procs.write_at(0, &buf[..pid_str]),
+            blocked_procs.write_content_at(&pid_text, 10_080_000, 10_000_000, 10_000_000),
             Err(FsError::NoSpace)
         );
         assert_eq!(worker_arc.lock().cgroup_id, dst.id());
-        assert_eq!(dst.get_stats().cpu_time_ns, 120_000);
+        assert_eq!(dst.get_stats().cpu_time_ns, 150_000);
+        assert_eq!(dst.get_stats().cpu_system_ns, 50_000);
+        assert_eq!(dst.get_stats().cpu_user_ns, 100_000);
         assert_eq!(blocked_dst.get_stats().cpu_time_ns, 0);
     }
 }

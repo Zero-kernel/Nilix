@@ -343,9 +343,46 @@ pub(super) fn cgroup_is_descendant_of(target_id: u64, ancestor_id: u64) -> bool 
 ///
 /// Delegated managers must own **both** source and destination
 /// (shared with cgroupfs via `cgroup::authorize_cgroup_migrate`).
+/// Settle active local/remote execution and synchronously flush all source
+/// cgroup debts (usage-only + quota-bearing, preserving mode split) under the
+/// held `Process` lock BEFORE `migrate_task` releases `from_id`'s freeze.
+#[inline]
+fn settle_and_flush_source_cgroup_for_attach_locked(
+    proc: &mut crate::process::Process,
+    pid: crate::process::ProcessId,
+    now_mono_ns: u64,
+    now_budget_ns: u64,
+    flush_now_ns: u64,
+) -> (bool, Option<usize>) {
+    let is_self = current_pid() == Some(pid);
+    let remote_cpu =
+        crate::process::settle_exec_for_cgroup_migrate_locked_at(proc, now_mono_ns, now_budget_ns);
+    let debts = crate::process::take_cgroup_debts_locked(proc);
+    crate::process::flush_cgroup_debt_snapshot(debts, flush_now_ns);
+    (is_self, remote_cpu)
+}
+
 pub(super) fn sys_cgroup_attach(
     cgroup_id: u64,
     entry_proc: Option<&crate::process::ProcessArc>,
+) -> Result<usize, SyscallError> {
+    sys_cgroup_attach_at(
+        cgroup_id,
+        entry_proc,
+        crate::time::monotonic_ns(),
+        crate::time::get_ticks().saturating_mul(1_000_000),
+        crate::current_timestamp_ms().saturating_mul(1_000_000),
+    )
+}
+
+/// Deterministic-timestamp core of [`sys_cgroup_attach`] (used directly by
+/// `sys_cgroup_attach` and hosted migration regressions — C-M6).
+pub(crate) fn sys_cgroup_attach_at(
+    cgroup_id: u64,
+    entry_proc: Option<&crate::process::ProcessArc>,
+    now_mono_ns: u64,
+    now_budget_ns: u64,
+    flush_now_ns: u64,
 ) -> Result<usize, SyscallError> {
     let pid = crate::process::current_pid().ok_or(SyscallError::ESRCH)?;
     let process = match entry_proc {
@@ -489,15 +526,12 @@ pub(super) fn sys_cgroup_attach(
     // source cgroup debt BEFORE `migrate_task` releases `from_id`'s membership
     // freeze so `from_id` cannot be deleted before its deferred cpuacct/quota
     // charge lands on `from_id` and its surviving ancestors.
-    let is_self = current_pid() == Some(pid);
-    let remote_cpu = crate::process::settle_exec_for_cgroup_migrate_locked(&mut proc);
-    let (debt_cgid, quota_debt_ns, usage_debt_ns) =
-        crate::process::take_cgroup_debts_locked(&mut proc);
-    cgroup::flush_cpu_usage_debt(debt_cgid, usage_debt_ns);
-    cgroup::flush_cpu_quota_debt(
-        debt_cgid,
-        quota_debt_ns,
-        crate::current_timestamp_ms().saturating_mul(1_000_000),
+    let (is_self, remote_cpu) = settle_and_flush_source_cgroup_for_attach_locked(
+        &mut proc,
+        pid,
+        now_mono_ns,
+        now_budget_ns,
+        flush_now_ns,
     );
 
     if let Err(error) = cgroup::migrate_task(pid as u64, from_id, cgroup_id) {
@@ -827,4 +861,68 @@ pub(super) fn cgroup_stats_collect_and_copy(
         copy_cgroup_stats_to_user(buf, &result, copy_len)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cgroup_attach_exec_tests {
+    use super::*;
+    use crate::cgroup::{self, CgroupControllers, CgroupLimits};
+    use crate::process::{Process, ProcessNameSnapshot};
+
+    #[test]
+    fn sys_cgroup_attach_settles_active_exec_and_preserves_usage_quota_mode_split() {
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        cgroup::init();
+
+        let src = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("attach src cg");
+        src.set_limit(CgroupLimits {
+            cpu_max: Some((300, 100_000)),
+            ..Default::default()
+        })
+        .expect("set 300 us src quota");
+
+        let pcb = Process::try_new_pcb(
+            910_401,
+            0,
+            ProcessNameSnapshot::from_parts("attach_mig", ""),
+            120,
+        )
+        .expect("attach mig pcb");
+        {
+            let mut proc = pcb.lock();
+            proc.cgroup_id = src.id();
+            proc.last_cpu = 1;
+            proc.on_cpu
+                .store(true, core::sync::atomic::Ordering::Release);
+            proc.cpu_quota_debt_cgid = src.id();
+            proc.cpu_quota_debt_ns = 150_000;
+            {
+                let ext = proc.exec_ext_mut();
+                ext.cpu_quota_sys_debt_ns = 60_000;
+                ext.cpu_usage_debt_ns = 400_000;
+                ext.cpu_usage_sys_debt_ns = 160_000;
+            }
+            proc.eevdf.arm_exec(30_000_000);
+
+            // Real production attach settlement + debt flush sequence (C-M6).
+            let pid = proc.pid;
+            let (_is_self, remote_cpu) = settle_and_flush_source_cgroup_for_attach_locked(
+                &mut proc, pid, 30_050_000, 30_000_000, 30_000_000,
+            );
+            assert_eq!(remote_cpu, Some(1));
+            assert_eq!(proc.cpu_quota_debt_ns, 0);
+            assert_eq!(proc.exec_ext().cpu_usage_debt_ns, 0);
+            assert_eq!(proc.eevdf.exec_start_ns, 30_050_000);
+        }
+
+        let stats = src.get_stats();
+        assert_eq!(stats.cpu_time_ns, 600_000);
+        assert_eq!(stats.cpu_system_ns, 220_000);
+        assert_eq!(stats.cpu_user_ns, 380_000);
+        // Only 150 us + 50 us = 200 us (< 300 us quota) hit quota; 400 us usage-only did not!
+        assert_eq!(stats.cpu_nr_throttled, 0);
+
+        let _ = cgroup::delete_cgroup(src.id());
+    }
 }

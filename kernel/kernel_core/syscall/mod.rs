@@ -91,9 +91,7 @@ mod packet_sock;
 mod poll;
 mod proc;
 #[cfg(test)]
-pub(crate) use proc::{
-    begin_clone_thread_nproc_commit_gate, zombie_wait_event_wstatus_for_test,
-};
+pub(crate) use proc::{begin_clone_thread_nproc_commit_gate, zombie_wait_event_wstatus_for_test};
 pub(crate) mod ptrace;
 
 /// Register core syscall entrypoints as symbolic kprobe targets.

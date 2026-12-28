@@ -106,9 +106,11 @@ static KTHREAD_ENTRY_TAIL_CB: Once<fn()> = Once::new();
 static TAKE_CURRENT_TICK_DEBT_CB: Once<fn(usize, u64) -> (u64, u64)> = Once::new();
 
 /// Callback registered by `sched` to query a coherent snapshot of the target
-/// CPU runqueue's runnable fair load (`0` when no fair task is runnable/running
-/// on that CPU) for Linux-parity `sched_rr_get_interval(2)`.
-static RQ_FAIR_LOAD_CB: Once<fn(usize) -> u64> = Once::new();
+/// task's current runqueue runnable fair/idle load (`Some(0)` ONLY when confirmed
+/// empty with zero contended PCBs, `Some(load > 0)` when any Fair/Idle task is
+/// runnable, or `None` when contended/unavailable) for Linux-parity
+/// `sched_rr_get_interval(2)`.
+static RQ_FAIR_LOAD_CB: Once<fn(usize, usize) -> Option<u64>> = Once::new();
 
 /// Register the IRQ-safe per-CPU deferred tick-debt drain callback (call once from sched init).
 pub fn register_take_current_tick_debt_callback(cb: fn(usize, u64) -> (u64, u64)) {
@@ -125,16 +127,21 @@ pub fn take_current_tick_debt_for_self(pid: usize, generation: u64) -> (u64, u64
         .map_or((0, 0), |cb| cb(pid, generation))
 }
 
-/// Register the target-CPU fair-load snapshot callback (call once from sched init).
-pub fn register_rq_fair_load_callback(cb: fn(usize) -> u64) {
+/// Register the target-task runqueue fair-load snapshot callback (call once from sched init).
+pub fn register_rq_fair_load_callback(cb: fn(usize, usize) -> Option<u64>) {
     let _ = RQ_FAIR_LOAD_CB.call_once(|| cb);
 }
 
-/// Query a coherent snapshot of runnable fair load on `cpu`, returning `None`
-/// if the scheduler callback has not been registered yet (e.g. hosted unit tests).
+/// Query a coherent snapshot of runnable fair/idle load on the runqueue
+/// currently owning `pid` (falling back to `fallback_cpu` when off-queue),
+/// returning `None` if the scheduler callback is unregistered or sampling
+/// encountered transient contention.
 #[inline]
-pub fn query_rq_fair_load(cpu: usize) -> Option<u64> {
-    RQ_FAIR_LOAD_CB.get().copied().map(|cb| cb(cpu))
+pub fn query_task_rq_fair_load(pid: usize, fallback_cpu: usize) -> Option<u64> {
+    RQ_FAIR_LOAD_CB
+        .get()
+        .copied()
+        .and_then(|cb| cb(pid, fallback_cpu))
 }
 
 /// Register the post-switch tail invoked by `kthread_entry_trampoline`.

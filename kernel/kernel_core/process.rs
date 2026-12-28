@@ -320,6 +320,7 @@ const KSTACK_GUARD_PAGES: usize = 1;
 /// construction before this can be raised.
 pub const PCB_STACK_BUDGET: usize = KSTACK_PAGES * PAGE_SIZE as usize / 2;
 const _: () = assert!(core::mem::size_of::<Process>() <= PCB_STACK_BUDGET);
+const _: () = assert!(core::mem::size_of::<Process>() <= 3776);
 
 /// `map_to` can request at most three intermediate frames per 4 KiB leaf.
 /// The deliberately conservative per-stack ledger remains tiny and makes all
@@ -8959,6 +8960,136 @@ static JOB_BANKS: [Mutex<JobBank>; JOB_BANK_COUNT] = [const {
 static NPROC_GROUP_SLOTS: [Mutex<GroupNprocState>; PROCESS_ARC_CHARGE_SLOTS] =
     [const { Mutex::new(GroupNprocState::const_empty()) }; PROCESS_ARC_CHARGE_SLOTS];
 
+/// Per-PCB extended exact-execution accounting state (`#460`) stored out-of-line
+/// in `.bss` indexed by each live PCB's uniquely owned `ExecAcctSlot(u16)` so
+/// `size_of::<Process>()` stays strictly within the 3,776-byte `CoreProcess` PCB
+/// budget (identical pattern to `JobSlot(u16)` / `NPROC_GROUP_SLOTS`).
+///
+/// Accessed exclusively through `&Process` (`exec_ext()`) and `&mut Process`
+/// (`exec_ext_mut()`) while holding the PCB lock — zero extra mutexes, zero heap
+/// allocations, zero aliasing.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ExecAcctExt {
+    /// Kernel-mode portion (`<= cpu_quota_debt_ns`) of `Process::cpu_quota_debt_ns`
+    /// for hierarchical cgroup v2 `cpu.stat` (`system_usec` / `user_usec`) parity (B-M3-02).
+    pub cpu_quota_sys_debt_ns: u64,
+    /// Usage-only (`cpuacct`) debt (ns) deferred while the host had zero active
+    /// finite quotas and zero frozen cgroups (`UsageContentionDeferred`). Repaid
+    /// exclusively through hierarchical cpuacct accounting (`try_charge_cgroup_usage_only_split` /
+    /// `flush_cpu_usage_debt_split`) so a subsequently installed `cpu.max` quota is
+    /// never retroactively charged for historical unlimited execution.
+    pub cpu_usage_debt_ns: u64,
+    /// Kernel-mode portion (`<= cpu_usage_debt_ns`) of `cpu_usage_debt_ns` for
+    /// hierarchical cgroup v2 `cpu.stat` (`system_usec` / `user_usec`) parity (B-M3-02).
+    pub cpu_usage_sys_debt_ns: u64,
+    /// Fair/Idle physical execution nanoseconds consumed while `eevdf.needs_vruntime_place`
+    /// was still true (e.g. remote or non-tick settlement immediately after an
+    /// RT/DEADLINE -> Fair transition), reconciled as soon as the entity is placed.
+    pub unplaced_fair_exec_ns: u64,
+    /// Exact pre-weighted virtual-runtime increment corresponding to
+    /// `unplaced_fair_exec_ns`, computed at settlement time using the task's
+    /// execution-time weight so subsequent nice/cgroup reweights before placement
+    /// never retroactively distort historical virtual runtime (A3-MAJOR-02 / B3-05).
+    pub unplaced_fair_vruntime_ns: u64,
+    /// Non-zero RT throttle deadline (`until_ns`) when this PI-boosted Fair/Idle
+    /// task was armed to run in its Fair/Idle fallback class while RT bandwidth
+    /// was throttled. Enables exact split settlement before, at, and after the RT
+    /// replenishment instant (A3-MAJOR-03).
+    pub exec_pi_fallback_until_ns: u64,
+}
+
+impl ExecAcctExt {
+    pub const fn zeroed() -> Self {
+        Self {
+            cpu_quota_sys_debt_ns: 0,
+            cpu_usage_debt_ns: 0,
+            cpu_usage_sys_debt_ns: 0,
+            unplaced_fair_exec_ns: 0,
+            unplaced_fair_vruntime_ns: 0,
+            exec_pi_fallback_until_ns: 0,
+        }
+    }
+
+    #[inline]
+    pub fn reset(&mut self) {
+        *self = Self::zeroed();
+    }
+}
+
+struct ExecAcctStorage(core::cell::UnsafeCell<ExecAcctExt>);
+
+// SAFETY: Each index `i` in `EXEC_ACCT_SLOTS` whose `occupied` bit is set in
+// `EXEC_ACCT_BANKS[i / 64]` is uniquely owned by exactly one live, non-Copy,
+// non-Clone `ExecAcctSlot(i)` inside a `Process`. Shared/mutable access to
+// `EXEC_ACCT_SLOTS[i]` flows exclusively through `&ExecAcctSlot` / `&mut ExecAcctSlot`,
+// preserving Rust's aliasing rules without extra locks.
+unsafe impl Sync for ExecAcctStorage {}
+
+const EXEC_ACCT_BANK_COUNT: usize = PROCESS_ARC_CHARGE_SLOTS / 64;
+const _: () = assert!(EXEC_ACCT_BANK_COUNT * 64 == PROCESS_ARC_CHARGE_SLOTS);
+
+static EXEC_ACCT_BANKS: [Mutex<u64>; EXEC_ACCT_BANK_COUNT] =
+    [const { Mutex::new(0) }; EXEC_ACCT_BANK_COUNT];
+static EXEC_ACCT_SLOTS: [ExecAcctStorage; PROCESS_ARC_CHARGE_SLOTS] =
+    [const { ExecAcctStorage(core::cell::UnsafeCell::new(ExecAcctExt::zeroed())) };
+        PROCESS_ARC_CHARGE_SLOTS];
+
+/// Uniquely owned 2-byte handle to an out-of-line [`ExecAcctExt`] slot in `.bss`.
+#[derive(Debug)]
+struct ExecAcctSlot(u16);
+
+impl ExecAcctSlot {
+    fn try_new(seed: u64) -> Result<Self, mm::HeapAdmissionError> {
+        let first = seed as usize % EXEC_ACCT_BANK_COUNT;
+        for offset in 0..EXEC_ACCT_BANK_COUNT {
+            let bank = (first + offset) % EXEC_ACCT_BANK_COUNT;
+            let claimed = with_irq_safe_lock(&EXEC_ACCT_BANKS[bank], |occupied| {
+                let bit = occupied.trailing_ones() as usize;
+                if bit == 64 {
+                    return None;
+                }
+                *occupied |= 1u64 << bit;
+                Some(bank * 64 + bit)
+            });
+            if let Some(index) = claimed {
+                // SAFETY: `index` was just exclusively claimed in `EXEC_ACCT_BANKS`
+                // and no other `ExecAcctSlot(index)` exists.
+                unsafe {
+                    *EXEC_ACCT_SLOTS[index].0.get() = ExecAcctExt::zeroed();
+                }
+                return Ok(Self(index as u16));
+            }
+        }
+        Err(mm::HeapAdmissionError::ClassLimit)
+    }
+
+    #[inline]
+    fn get(&self) -> &ExecAcctExt {
+        // SAFETY: Uniquely owned by `&self`; no `&mut` exists while `&self` is live.
+        unsafe { &*EXEC_ACCT_SLOTS[self.0 as usize].0.get() }
+    }
+
+    #[inline]
+    fn get_mut(&mut self) -> &mut ExecAcctExt {
+        // SAFETY: Uniquely owned by `&mut self`; no other reference exists.
+        unsafe { &mut *EXEC_ACCT_SLOTS[self.0 as usize].0.get() }
+    }
+}
+
+impl Drop for ExecAcctSlot {
+    fn drop(&mut self) {
+        let index = self.0 as usize;
+        // SAFETY: `self` still exclusively owns `index` until its occupied bit
+        // is cleared below. Scrub to zero before release.
+        unsafe {
+            *EXEC_ACCT_SLOTS[index].0.get() = ExecAcctExt::zeroed();
+        }
+        with_irq_safe_lock(&EXEC_ACCT_BANKS[index / 64], |occupied| {
+            *occupied &= !(1u64 << (index % 64));
+        });
+    }
+}
+
 #[derive(Debug)]
 struct JobSlot(u16);
 
@@ -11288,6 +11419,11 @@ pub struct Process {
     /// `sys_ticks` when a subsequent settlement completes a whole CPU tick.
     /// Packs into existing 1-byte padding before `wait_ticks` (0 bytes growth).
     pub pending_sys_samples: u8,
+    /// Whole CPU ticks tentatively credited by remote settlement (`settle_remote_exec_locked`)
+    /// before the owning CPU drained its per-CPU `TICK_DEBT` system samples.
+    /// Allows the owner CPU to retroactively reclassify up to this many ticks into
+    /// `sys_ticks` without losing kernel-mode attribution (B3-03).
+    pub remote_unclassified_ticks: u16,
 
     /// 等待时间计数器（调度器tick数）
     ///
@@ -11523,16 +11659,10 @@ pub struct Process {
     /// (`sys_cgroup_attach`, cgroupfs `cgroup.procs`) and at
     /// `terminate_process`, so the tag below can never go stale.
     pub cpu_quota_debt_ns: u64,
-    /// Usage-only (`cpuacct`) debt (ns) deferred while the host had zero active
-    /// finite quotas and zero frozen cgroups (`UsageContentionDeferred`). Repaid
-    /// exclusively through hierarchical cpuacct accounting (`try_charge_cgroup_usage_only` /
-    /// `flush_cpu_usage_debt`) so a subsequently installed `cpu.max` quota is
-    /// never retroactively charged for historical unlimited execution.
-    pub cpu_usage_debt_ns: u64,
-    /// Fair/Idle execution nanoseconds consumed while `eevdf.needs_vruntime_place`
-    /// was still true (e.g. remote or non-tick settlement immediately after an
-    /// RT/DEADLINE -> Fair transition), reconciled as soon as the entity is placed.
-    pub unplaced_fair_exec_ns: u64,
+    /// Uniquely owned 2-byte handle to out-of-line [`ExecAcctExt`] state in `.bss`
+    /// (usage-only debt, mode-attributed sys debts, pre-weighted unplaced Fair
+    /// accounting, and PI-fallback deadline) so `size_of::<Process>() <= 3776`.
+    exec_ext_slot: ExecAcctSlot,
     /// The cgroup id the deferred debt was accrued against (the
     /// tag). On a tag/cgroup_id mismatch the tick handler drops the debt
     /// defensively rather than mis-charge — unreachable while the three
@@ -11885,6 +12015,7 @@ impl Process {
         let credentials = Arc::new(SharedCredentials::new(Credentials::with_ids(
             65534, 65534, 65534, 65534,
         )));
+        let exec_ext_slot = ExecAcctSlot::try_new(pid as u64).expect("exec acct slot");
         Self::new_with_allocations(
             pid,
             ppid,
@@ -11897,6 +12028,7 @@ impl Process {
             sigactions,
             fs,
             credentials,
+            exec_ext_slot,
             None,
         )
     }
@@ -12045,6 +12177,8 @@ impl Process {
         let process_arc_charge = process_arc_reservation
             .commit()
             .map_err(|_| ProcessCreateError::OutOfMemory)?;
+        let exec_ext_slot =
+            ExecAcctSlot::try_new(pid as u64).map_err(|_| ProcessCreateError::OutOfMemory)?;
         let allocator = ProcessArcAllocator::try_install(process_arc_charge).map_err(|charge| {
             drop(charge);
             ProcessCreateError::OutOfMemory
@@ -12081,6 +12215,7 @@ impl Process {
                     sigactions,
                     fs,
                     credentials,
+                    exec_ext_slot,
                     Some(payload_charge),
                 );
             });
@@ -12260,6 +12395,20 @@ impl Process {
         displaced
     }
 
+    /// Shared read-only view of this PCB's out-of-line exact-execution
+    /// accounting extension state.
+    #[inline]
+    pub fn exec_ext(&self) -> &ExecAcctExt {
+        self.exec_ext_slot.get()
+    }
+
+    /// Exclusive mutable view of this PCB's out-of-line exact-execution
+    /// accounting extension state.
+    #[inline]
+    pub fn exec_ext_mut(&mut self) -> &mut ExecAcctExt {
+        self.exec_ext_slot.get_mut()
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn new_with_allocations(
         pid: ProcessId,
@@ -12273,6 +12422,7 @@ impl Process {
         sigactions: Arc<crate::signal::SignalTable>,
         fs: Arc<crate::fs_context::FsContextHandle>,
         credentials: Arc<SharedCredentials>,
+        exec_ext_slot: ExecAcctSlot,
         heap_charge: Option<HeapCharge>,
     ) -> Self {
         let mut slot = core::mem::MaybeUninit::<Self>::uninit();
@@ -12292,6 +12442,7 @@ impl Process {
                 sigactions,
                 fs,
                 credentials,
+                exec_ext_slot,
                 heap_charge,
             );
             slot.assume_init()
@@ -12317,6 +12468,7 @@ impl Process {
         sigactions: Arc<crate::signal::SignalTable>,
         fs: Arc<crate::fs_context::FsContextHandle>,
         credentials: Arc<SharedCredentials>,
+        exec_ext_slot: ExecAcctSlot,
         heap_charge: Option<HeapCharge>,
     ) {
         use core::ptr::addr_of_mut;
@@ -12433,6 +12585,7 @@ impl Process {
                 autoreap: _,
                 ptrace_exited_to_parent: _,
                 pending_sys_samples: _,
+                remote_unclassified_ticks: _,
                 wait_ticks: _,
                 wait_age_tick: _,
                 allowed_cpus: _,
@@ -12494,8 +12647,7 @@ impl Process {
                 exec_in_progress: _,
                 procfs_unpublished: _,
                 cpu_quota_debt_ns: _,
-                cpu_usage_debt_ns: _,
-                unplaced_fair_exec_ns: _,
+                exec_ext_slot: _,
                 cpu_quota_debt_cgid: _,
                 seccomp_state: _,
                 pledge_state: _,
@@ -12658,10 +12810,10 @@ impl Process {
         addr_of_mut!((*dst).autoreap).write(false);
         addr_of_mut!((*dst).ptrace_exited_to_parent).write(false);
         addr_of_mut!((*dst).pending_sys_samples).write(0);
+        addr_of_mut!((*dst).remote_unclassified_ticks).write(0);
         // No deferred quota debt at birth.
         addr_of_mut!((*dst).cpu_quota_debt_ns).write(0);
-        addr_of_mut!((*dst).cpu_usage_debt_ns).write(0);
-        addr_of_mut!((*dst).unplaced_fair_exec_ns).write(0);
+        addr_of_mut!((*dst).exec_ext_slot).write(exec_ext_slot);
         addr_of_mut!((*dst).cpu_quota_debt_cgid).write(0);
         addr_of_mut!((*dst).wait_ticks).write(0); // Initialize starvation counter
         addr_of_mut!((*dst).wait_age_tick).write(crate::get_ticks());
@@ -16394,6 +16546,7 @@ fn try_pop_recycled_pcb_for_fork(
                 autoreap: _,
                 ptrace_exited_to_parent: _,
                 pending_sys_samples: _,
+                remote_unclassified_ticks: _,
                 wait_ticks: _,
                 wait_age_tick: _,
                 allowed_cpus: _,
@@ -16455,8 +16608,7 @@ fn try_pop_recycled_pcb_for_fork(
                 exec_in_progress: _,
                 procfs_unpublished: _,
                 cpu_quota_debt_ns: _,
-                cpu_usage_debt_ns: _,
-                unplaced_fair_exec_ns: _,
+                exec_ext_slot: _,
                 cpu_quota_debt_cgid: _,
                 seccomp_state: _,
                 pledge_state: _,
@@ -16596,9 +16748,9 @@ fn try_pop_recycled_pcb_for_fork(
         proc.autoreap = false;
         proc.ptrace_exited_to_parent = false;
         proc.pending_sys_samples = 0;
+        proc.remote_unclassified_ticks = 0;
         proc.cpu_quota_debt_ns = 0;
-        proc.cpu_usage_debt_ns = 0;
-        proc.unplaced_fair_exec_ns = 0;
+        proc.exec_ext_mut().reset();
         proc.cpu_quota_debt_cgid = 0;
         proc.wait_ticks = 0;
         proc.wait_age_tick = crate::get_ticks();
@@ -23625,32 +23777,66 @@ pub fn try_defer_pending_process_exit(pid: ProcessId) -> IrqExitDefer {
     IrqExitDefer::Queued
 }
 
-/// Take and zero both quota-bearing (`cpu_quota_debt_ns`) and usage-only
-/// (`cpu_usage_debt_ns`) deferred cgroup debts atomically under the held PCB
-/// lock, returning `(origin_cgid, quota_debt_ns, usage_debt_ns)`.
+/// Mode-attributed snapshot of deferred cgroup execution debts atomically taken
+/// from a `Process` under its PCB lock for synchronous flushing at migration or exit.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CgroupDebtSnapshot {
+    pub cgid: crate::cgroup::CgroupId,
+    pub quota_ns: u64,
+    pub quota_sys_ns: u64,
+    pub usage_ns: u64,
+    pub usage_sys_ns: u64,
+}
+
+/// Take and zero both quota-bearing (`cpu_quota_debt_ns`, `cpu_quota_sys_debt_ns`)
+/// and usage-only (`cpu_usage_debt_ns`, `cpu_usage_sys_debt_ns`) deferred cgroup
+/// debts atomically under the held PCB lock.
 #[inline]
-pub fn take_cgroup_debts_locked(proc: &mut Process) -> (crate::cgroup::CgroupId, u64, u64) {
+pub fn take_cgroup_debts_locked(proc: &mut Process) -> CgroupDebtSnapshot {
     let cgid = proc.cpu_quota_debt_cgid;
-    let quota_debt = proc.cpu_quota_debt_ns;
-    let usage_debt = proc.cpu_usage_debt_ns;
+    let quota_ns = proc.cpu_quota_debt_ns;
+    let ext = proc.exec_ext_mut();
+    let snap = CgroupDebtSnapshot {
+        cgid,
+        quota_ns,
+        quota_sys_ns: ext.cpu_quota_sys_debt_ns.min(quota_ns),
+        usage_ns: ext.cpu_usage_debt_ns,
+        usage_sys_ns: ext.cpu_usage_sys_debt_ns.min(ext.cpu_usage_debt_ns),
+    };
+    ext.cpu_quota_sys_debt_ns = 0;
+    ext.cpu_usage_debt_ns = 0;
+    ext.cpu_usage_sys_debt_ns = 0;
     proc.cpu_quota_debt_ns = 0;
-    proc.cpu_usage_debt_ns = 0;
-    (cgid, quota_debt, usage_debt)
+    snap
+}
+
+/// Synchronously flush a previously taken [`CgroupDebtSnapshot`] in process context,
+/// landing usage-only debt exclusively in hierarchical `cpuacct` and quota-bearing
+/// debt in both `cpuacct` and `cpu.max` while preserving user/system attribution.
+#[inline]
+pub fn flush_cgroup_debt_snapshot(debts: CgroupDebtSnapshot, now_ns: u64) {
+    if debts.usage_ns > 0 {
+        crate::cgroup::flush_cpu_usage_debt_split(debts.cgid, debts.usage_ns, debts.usage_sys_ns);
+    }
+    if debts.quota_ns > 0 {
+        crate::cgroup::flush_cpu_quota_debt_split(
+            debts.cgid,
+            debts.quota_ns,
+            debts.quota_sys_ns,
+            now_ns,
+        );
+    }
 }
 
 /// Settle outstanding execution on `proc` while its PCB lock is already held,
-/// strictly when `proc` is the currently executing task on THIS CPU.
-///
-/// Masks local interrupts only around the CPU-local nonblocking accounting
-/// mutation (never around `PROCESS_TABLE` or blocking PCB acquisition).
-/// Consumes any matching per-CPU deferred `TICK_DEBT` samples before settling
-/// so pre-park Ring-0 system samples are reconciled with the exact elapsed
-/// execution and never discarded across parking.
-/// For `KeepArmed` (continuing local execution across policy/PI/cgroup
-/// transitions), propagates any budget exhaustion or quantum rotation by
-/// asserting `need_resched` (never invoking the scheduler under the PCB lock).
-pub fn settle_self_exec_locked(
+/// strictly when `proc` is the currently executing task on THIS CPU, using
+/// explicit timestamps `(now_mono_ns, now_budget_ns)` (used directly by
+/// [`settle_self_exec_locked`] and deterministic hosted regressions).
+pub fn settle_self_exec_locked_at(
     proc: &mut Process,
+    cpu_id: usize,
+    now_mono_ns: u64,
+    now_budget_ns: u64,
     disarm_mode: crate::sched_policy::ExecDisarmMode,
 ) {
     if current_pid() != Some(proc.pid) || !proc.on_cpu.load(Ordering::Acquire) {
@@ -23668,7 +23854,6 @@ pub fn settle_self_exec_locked(
         }
     }
     without_irqs_local(|| {
-        let cpu_id = cpu_local::current_cpu_id();
         let (debt_user, debt_sys) =
             crate::scheduler_hook::take_current_tick_debt_for_self(proc.pid, proc.generation);
         if debt_user > 0 {
@@ -23687,14 +23872,13 @@ pub fn settle_self_exec_locked(
                 debt_sys.saturating_mul(1_000_000),
             );
         }
-        let now_mono_ns = crate::time::monotonic_ns();
-        let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
-        if let Some(out) = crate::sched_policy::settle_current_exec_locked_with_sys(
+        if let Some(out) = crate::sched_policy::settle_current_exec_locked_with_samples(
             proc,
             cpu_id,
             now_mono_ns,
             now_budget_ns,
             1_000_000,
+            debt_user,
             debt_sys,
             disarm_mode,
         ) {
@@ -23710,27 +23894,92 @@ pub fn settle_self_exec_locked(
     });
 }
 
-/// Settle active execution on `proc` (whether executing locally on this CPU OR
-/// remotely on another CPU) BEFORE mutating scheduling policy, nice, uclamp,
-/// or PI boost state.
+/// Settle outstanding execution on `proc` while its PCB lock is already held,
+/// strictly when `proc` is the currently executing task on THIS CPU.
 ///
-/// Returns `Some(remote_cpu)` when a remotely executing interval was settled.
-pub fn settle_exec_for_sched_param_locked(proc: &mut Process) -> Option<usize> {
+/// Masks local interrupts only around the CPU-local nonblocking accounting
+/// mutation (never around `PROCESS_TABLE` or blocking PCB acquisition).
+/// Consumes any matching per-CPU deferred `TICK_DEBT` samples before settling
+/// so pre-park Ring-0 system samples and `ActiveUnclocked` fallbacks are
+/// reconciled with the exact elapsed execution and never discarded across parking.
+/// For `KeepArmed` (continuing local execution across policy/PI/cgroup
+/// transitions), propagates any budget exhaustion or quantum rotation by
+/// asserting `need_resched` (never invoking the scheduler under the PCB lock).
+pub fn settle_self_exec_locked(
+    proc: &mut Process,
+    disarm_mode: crate::sched_policy::ExecDisarmMode,
+) {
+    let cpu_id = cpu_local::current_cpu_id();
+    let now_mono_ns = crate::time::monotonic_ns();
+    let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+    settle_self_exec_locked_at(proc, cpu_id, now_mono_ns, now_budget_ns, disarm_mode);
+}
+
+/// Deterministic-timestamp core of [`settle_exec_for_sched_param_locked`].
+pub fn settle_exec_for_sched_param_locked_at(
+    proc: &mut Process,
+    now_mono_ns: u64,
+    now_budget_ns: u64,
+) -> Option<usize> {
     if !proc.on_cpu.load(Ordering::Acquire) {
         return None;
     }
     if current_pid() == Some(proc.pid) {
-        settle_self_exec_locked(proc, crate::sched_policy::ExecDisarmMode::KeepArmed);
+        settle_self_exec_locked_at(
+            proc,
+            cpu_local::current_cpu_id(),
+            now_mono_ns,
+            now_budget_ns,
+            crate::sched_policy::ExecDisarmMode::KeepArmed,
+        );
         None
     } else {
-        let now_mono_ns = crate::time::monotonic_ns();
-        let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
         crate::sched_policy::settle_remote_exec_locked(
             proc,
             now_mono_ns,
             now_budget_ns,
             1_000_000,
             false,
+        )
+    }
+}
+
+/// Settle active execution on `proc` (whether executing locally on this CPU OR
+/// remotely on another CPU) BEFORE mutating scheduling policy, nice, uclamp,
+/// or PI boost state.
+///
+/// Returns `Some(remote_cpu)` when a remotely executing interval was settled.
+pub fn settle_exec_for_sched_param_locked(proc: &mut Process) -> Option<usize> {
+    let now_mono_ns = crate::time::monotonic_ns();
+    let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+    settle_exec_for_sched_param_locked_at(proc, now_mono_ns, now_budget_ns)
+}
+
+/// Deterministic-timestamp core of [`settle_exec_for_cgroup_migrate_locked`].
+pub fn settle_exec_for_cgroup_migrate_locked_at(
+    proc: &mut Process,
+    now_mono_ns: u64,
+    now_budget_ns: u64,
+) -> Option<usize> {
+    if !proc.on_cpu.load(Ordering::Acquire) {
+        return None;
+    }
+    if current_pid() == Some(proc.pid) {
+        settle_self_exec_locked_at(
+            proc,
+            cpu_local::current_cpu_id(),
+            now_mono_ns,
+            now_budget_ns,
+            crate::sched_policy::ExecDisarmMode::KeepArmed,
+        );
+        None
+    } else {
+        crate::sched_policy::settle_remote_exec_locked(
+            proc,
+            now_mono_ns,
+            now_budget_ns,
+            1_000_000,
+            true,
         )
     }
 }
@@ -23746,23 +23995,33 @@ pub fn settle_exec_for_sched_param_locked(proc: &mut Process) -> Option<usize> {
 ///
 /// Returns `Some(remote_cpu)` when a remotely executing task was settled.
 pub fn settle_exec_for_cgroup_migrate_locked(proc: &mut Process) -> Option<usize> {
-    if !proc.on_cpu.load(Ordering::Acquire) {
-        return None;
-    }
-    if current_pid() == Some(proc.pid) {
-        settle_self_exec_locked(proc, crate::sched_policy::ExecDisarmMode::KeepArmed);
-        None
-    } else {
-        let now_mono_ns = crate::time::monotonic_ns();
-        let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
-        crate::sched_policy::settle_remote_exec_locked(
-            proc,
-            now_mono_ns,
-            now_budget_ns,
-            1_000_000,
-            true,
-        )
-    }
+    let now_mono_ns = crate::time::monotonic_ns();
+    let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+    settle_exec_for_cgroup_migrate_locked_at(proc, now_mono_ns, now_budget_ns)
+}
+
+/// Production exit accounting sequence executed under `proc`'s PCB lock during
+/// [`terminate_process`]: settles any final active execution interval (disarming
+/// the exec clock and reconciling deferred `TICK_DEBT`), publishes `Zombie`
+/// state (releasing CBS bandwidth), and atomically takes remaining usage-only
+/// and quota-bearing cgroup debts for synchronous process-context flushing.
+#[inline]
+pub fn finalize_process_exit_exec_locked_at(
+    proc: &mut Process,
+    exit_code: i32,
+    cpu_id: usize,
+    now_mono_ns: u64,
+    now_budget_ns: u64,
+) -> CgroupDebtSnapshot {
+    settle_self_exec_locked_at(
+        proc,
+        cpu_id,
+        now_mono_ns,
+        now_budget_ns,
+        crate::sched_policy::ExecDisarmMode::Disarm,
+    );
+    publish_zombie_locked(proc, exit_code);
+    take_cgroup_debts_locked(proc)
 }
 
 /// Process-context helper called right before an in-place `hlt` wait.
@@ -31873,7 +32132,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let cgroup_id: crate::cgroup::CgroupId;
         // (tag, ns) of any contention-deferred CPU-quota debt, taken
         // (read + zero) under the PCB lock below and flushed after it drops.
-        let quota_debt: (crate::cgroup::CgroupId, u64, u64);
+        let quota_debt: CgroupDebtSnapshot;
         // Save watchdog handle for unregistration
         let watchdog_handle: Option<WatchdogHandle>;
         // The group to end with this task, if its exit is fatal.
@@ -31993,8 +32252,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // bandwidth (`publish_zombie_locked`) and extracting `quota_debt`
             // so short-lived exiting tasks charge cpuacct/cpu.max/RT/CBS once
             // and never charge subsequent terminal retry `hlt` intervals.
-            settle_self_exec_locked(&mut proc, crate::sched_policy::ExecDisarmMode::Disarm);
-            publish_zombie_locked(&mut proc, exit_code);
+            quota_debt = finalize_process_exit_exec_locked_at(
+                &mut proc,
+                exit_code,
+                cpu_local::current_cpu_id(),
+                crate::time::monotonic_ns(),
+                crate::time::get_ticks().saturating_mul(1_000_000),
+            );
             parent_pid = proc.ppid;
             vfork_parent = proc.vfork_parent.take();
             let detached_tracer_pid = proc.tracer_pid.take();
@@ -32205,14 +32469,9 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     AdmittedVec::new(HeapClass::CoreProcess),
                 )
             };
-            // Copy cgroup_id for detachment
+            // Copy cgroup_id for detachment (`quota_debt` was already taken
+            // atomically under this same PCB lock by `finalize_process_exit_exec_locked_at`).
             cgroup_id = proc.cgroup_id;
-            // Take (read + zero) the deferred quota debt in this
-            // SAME critical section — a concurrent on_clock_tick on another
-            // CPU serializes on this PCB lock, so it can never re-fold the ns
-            // taken here (any ticks it folds AFTER this point are dropped:
-            // bounded by the [take → deschedule] window of a dying task).
-            quota_debt = take_cgroup_debts_locked(&mut proc);
             // Take watchdog handle (process no longer needs it)
             watchdog_handle = proc.watchdog_handle.take();
             fatal_group =
@@ -32284,16 +32543,10 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
 
         // Land the taken contention-deferred usage-only and quota debts on their
         // origin cgroup (process context — the blocking walk is legal here).
-        if quota_debt.2 > 0 {
-            crate::cgroup::flush_cpu_usage_debt(quota_debt.0, quota_debt.2);
-        }
-        if quota_debt.1 > 0 {
-            crate::cgroup::flush_cpu_quota_debt(
-                quota_debt.0,
-                quota_debt.1,
-                time::current_timestamp_ms().saturating_mul(1_000_000),
-            );
-        }
+        flush_cgroup_debt_snapshot(
+            quota_debt,
+            time::current_timestamp_ms().saturating_mul(1_000_000),
+        );
 
         // Observability: Unregister watchdog before any other cleanup.
         // This must happen early to prevent false hung-task alerts during teardown.

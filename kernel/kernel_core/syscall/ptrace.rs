@@ -9142,16 +9142,21 @@ mod ptrace_tests {
         };
 
         struct IretqFixture {
-            pid: ProcessId,
+            pid: Option<ProcessId>,
             saved_pid: Option<ProcessId>,
             saved_iretq: bool,
         }
         impl Drop for IretqFixture {
             fn drop(&mut self) {
-                let mut table = PROCESS_TABLE.lock();
-                if self.pid < table.len() {
-                    let _ = table[self.pid].take();
-                }
+                let removed = self.pid.and_then(|pid| {
+                    let mut table = PROCESS_TABLE.lock();
+                    if pid < table.len() {
+                        table[pid].take()
+                    } else {
+                        None
+                    }
+                });
+                drop(removed);
                 set_current_pid(self.saved_pid);
                 cpu_local::current_cpu().set_syscall_iretq_pending(self.saved_iretq);
             }
@@ -9162,6 +9167,11 @@ mod ptrace_tests {
         force_init_current_pid();
         let saved_pid = current_pid();
         let saved_iretq = cpu_local::current_cpu().has_syscall_iretq_pending();
+        let mut fixture = IretqFixture {
+            pid: None,
+            saved_pid,
+            saved_iretq,
+        };
 
         let pid = {
             let mut table = PROCESS_TABLE.lock();
@@ -9169,26 +9179,25 @@ mod ptrace_tests {
             while table.len() <= idx {
                 table.try_push(None).expect("reserve table slot");
             }
-            let pcb = Process::try_new_pcb(
-                idx,
-                0,
-                ProcessNameSnapshot::from_parts("iretq_try", ""),
-                120,
-            )
-            .expect("iretq test pcb");
-            pcb.lock().ptrace_irq_rip_rflags = PtraceRipRflags::Syscall {
-                rip: 0x401000,
-                rflags: 0x202,
-                frame_ptr: 0x7fff_0000,
-            };
-            table[idx] = Some(pcb);
             idx
         };
-        let _fixture = IretqFixture {
+        let pcb = Process::try_new_pcb(
             pid,
-            saved_pid,
-            saved_iretq,
+            0,
+            ProcessNameSnapshot::from_parts("iretq_try", ""),
+            120,
+        )
+        .expect("iretq test pcb");
+        pcb.lock().ptrace_irq_rip_rflags = PtraceRipRflags::Syscall {
+            rip: 0x401000,
+            rflags: 0x202,
+            frame_ptr: 0x7fff_0000,
         };
+        {
+            let mut table = PROCESS_TABLE.lock();
+            table[pid] = Some(pcb);
+        }
+        fixture.pid = Some(pid);
 
         set_current_pid(Some(pid));
         cpu_local::current_cpu().set_syscall_iretq_pending(true);

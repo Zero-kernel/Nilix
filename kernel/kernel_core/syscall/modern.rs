@@ -924,15 +924,20 @@ mod modern_syscall_tests {
         use crate::process::{Process, ProcessNameSnapshot, PROCESS_TABLE};
 
         struct RseqFixture {
-            pid: ProcessId,
+            pid: Option<ProcessId>,
             saved_any: bool,
         }
         impl Drop for RseqFixture {
             fn drop(&mut self) {
-                let mut table = PROCESS_TABLE.lock();
-                if self.pid < table.len() {
-                    let _ = table[self.pid].take();
-                }
+                let removed = self.pid.and_then(|pid| {
+                    let mut table = PROCESS_TABLE.lock();
+                    if pid < table.len() {
+                        table[pid].take()
+                    } else {
+                        None
+                    }
+                });
+                drop(removed);
                 ANY_RSEQ_REGISTERED.store(self.saved_any, Ordering::Release);
             }
         }
@@ -940,6 +945,13 @@ mod modern_syscall_tests {
         let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let saved_any = ANY_RSEQ_REGISTERED.swap(true, Ordering::AcqRel);
+        // Install RAII guard IMMEDIATELY after mutating global state so any
+        // fallible slot reservation or PCB allocation panic still restores
+        // `ANY_RSEQ_REGISTERED` (C-m2).
+        let mut fixture = RseqFixture {
+            pid: None,
+            saved_any,
+        };
 
         let pid = {
             let mut table = PROCESS_TABLE.lock();
@@ -947,27 +959,30 @@ mod modern_syscall_tests {
             while table.len() <= idx {
                 table.try_push(None).expect("reserve table slot");
             }
-            let pcb = Process::try_new_pcb(
-                idx,
-                0,
-                ProcessNameSnapshot::from_parts("rseq_samecpu", ""),
-                120,
-            )
-            .expect("rseq test pcb");
-            {
-                let mut proc = pcb.lock();
-                proc.rseq_addr = 0x4000_0000;
-                proc.rseq_len = 32;
-                proc.rseq_sig = 0x5305_3053;
-                // Same CPU (0 == current_rseq_cpu_id() in host_harness), no preemption yet.
-                proc.rseq_last_cpu = current_rseq_cpu_id();
-                proc.rseq_preempt_seq = 1;
-                proc.rseq_handled_preempt_seq = 1;
-            }
-            table[idx] = Some(pcb);
             idx
         };
-        let _fixture = RseqFixture { pid, saved_any };
+        let pcb = Process::try_new_pcb(
+            pid,
+            0,
+            ProcessNameSnapshot::from_parts("rseq_samecpu", ""),
+            120,
+        )
+        .expect("rseq test pcb");
+        {
+            let mut proc = pcb.lock();
+            proc.rseq_addr = 0x4000_0000;
+            proc.rseq_len = 32;
+            proc.rseq_sig = 0x5305_3053;
+            // Same CPU (0 == current_rseq_cpu_id() in host_harness), no preemption yet.
+            proc.rseq_last_cpu = current_rseq_cpu_id();
+            proc.rseq_preempt_seq = 1;
+            proc.rseq_handled_preempt_seq = 1;
+        }
+        {
+            let mut table = PROCESS_TABLE.lock();
+            table[pid] = Some(pcb);
+        }
+        fixture.pid = Some(pid);
 
         let run_uncontended = |rip: u64| {
             crate::retry_hosted_contention(|| match try_rseq_on_irq_return_detailed(pid, rip) {

@@ -2373,6 +2373,34 @@ pub(super) fn sys_sched_getparam(pid: i32, param: *mut i32) -> SyscallResult {
     Ok(0)
 }
 
+/// Deterministic-timestamp core of `sys_sched_setparam` PCB mutation (used
+/// directly by `sys_sched_setparam` and behavioral regressions — C-m4).
+fn apply_sched_setparam_locked_at(
+    t: &mut crate::process::Process,
+    u_prio: u32,
+    now_mono_ns: u64,
+    now_budget_ns: u64,
+) -> bool {
+    let changed = t.sched_rt_priority != u_prio;
+    if changed {
+        let _ =
+            crate::process::settle_exec_for_sched_param_locked_at(t, now_mono_ns, now_budget_ns);
+    }
+    t.sched_rt_priority = u_prio;
+    let eff = sched_compute_effective_priority(t.sched_policy, u_prio, t.nice);
+    t.priority = eff;
+    t.base_dynamic_priority = eff;
+    t.recompute_effective_priority();
+    t.reset_time_slice();
+    if changed && sched_policy_is_rt(t.sched_policy) {
+        t.eevdf.rt_enqueue_seq = 0;
+    }
+    if changed {
+        t.bump_task_slow_event_seq();
+    }
+    changed
+}
+
 /// `sched_setparam(pid, param)` (Linux x86_64 syscall 142).
 pub(super) fn sys_sched_setparam(pid: i32, param: *const i32) -> SyscallResult {
     if pid < 0 || param.is_null() {
@@ -2416,23 +2444,12 @@ pub(super) fn sys_sched_setparam(pid: i32, param: *const i32) -> SyscallResult {
             t.sched_reset_on_fork,
             false,
         )?;
-        let changed = t.sched_rt_priority != u_prio;
-        if changed {
-            let _ = crate::process::settle_exec_for_sched_param_locked(&mut t);
-        }
-        t.sched_rt_priority = u_prio;
-        let eff = sched_compute_effective_priority(t.sched_policy, u_prio, t.nice);
-        t.priority = eff;
-        t.base_dynamic_priority = eff;
-        t.recompute_effective_priority();
-        t.reset_time_slice();
-        if changed && sched_policy_is_rt(t.sched_policy) {
-            t.eevdf.rt_enqueue_seq = 0;
-        }
-        if changed {
-            t.bump_task_slow_event_seq();
-        }
-        changed
+        apply_sched_setparam_locked_at(
+            &mut t,
+            u_prio,
+            crate::time::monotonic_ns(),
+            crate::time::get_ticks().saturating_mul(1_000_000),
+        )
     };
     if changed {
         crate::scheduler_hook::notify_sched_param_changed(target_pid);
@@ -2517,12 +2534,18 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
             let new_base_class = crate::sched_policy::classify_task(base_policy, false);
             if crate::sched_policy::is_rt_class_policy(base_policy) {
                 t.eevdf.rt_enqueue_seq = 0;
-                t.unplaced_fair_exec_ns = 0;
+                let ext = t.exec_ext_mut();
+                ext.unplaced_fair_exec_ns = 0;
+                ext.unplaced_fair_vruntime_ns = 0;
+                ext.exec_pi_fallback_until_ns = 0;
             } else if was_rt || old_base_class != new_base_class {
                 if was_rt {
                     t.eevdf.vlag = 0;
                 }
-                t.unplaced_fair_exec_ns = 0;
+                let ext = t.exec_ext_mut();
+                ext.unplaced_fair_exec_ns = 0;
+                ext.unplaced_fair_vruntime_ns = 0;
+                ext.exec_pi_fallback_until_ns = 0;
                 t.eevdf.needs_vruntime_place = true;
             } else if !t.eevdf.needs_vruntime_place {
                 // Class-preserving Fair-to-Fair transition (SCHED_OTHER <-> SCHED_BATCH):
@@ -2580,7 +2603,7 @@ pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult 
     if tp.is_null() {
         return Err(SyscallError::EFAULT);
     }
-    let (_gid, target_arc) = sched_resolve_target(pid)?;
+    let (target_pid, target_arc) = sched_resolve_target(pid)?;
     let (policy, fair_slice_ns, target_cpu, self_fair_load) = {
         let t = target_arc.lock();
         let slice = if t.eevdf.slice_ns > 0 {
@@ -2592,13 +2615,20 @@ pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult 
                 t.sched_util_max,
             )
         };
+        let now_tick = crate::time::get_ticks();
         let self_runnable = t.on_cpu.load(core::sync::atomic::Ordering::Acquire)
-            || matches!(
+            || (matches!(
                 t.state,
                 crate::process::ProcessState::Running | crate::process::ProcessState::Ready
-            );
-        let self_load = if self_runnable && t.sched_class() == crate::sched_policy::SchedClass::Fair
-        {
+            ) && !t.is_sched_stopped()
+                && !t.is_sleeping_at(now_tick));
+        // Linux 6.12 includes `SCHED_IDLE` in `fair_sched_class` (weight = 3);
+        // treat both `Fair` and `Idle` as contributing runnable fair load (B-M3-01).
+        let self_load = if self_runnable
+            && matches!(
+                t.sched_class(),
+                crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
+            ) {
             t.eevdf.weight.max(1)
         } else {
             0
@@ -2610,7 +2640,9 @@ pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult 
         SCHED_RR => (0, SCHED_RR_DEFAULT_QUANTUM_NS),
         _ => {
             let rq_fair_load =
-                crate::scheduler_hook::query_rq_fair_load(target_cpu).unwrap_or(self_fair_load);
+                crate::scheduler_hook::query_task_rq_fair_load(target_pid, target_cpu)
+                    .unwrap_or(self_fair_load)
+                    .max(self_fair_load);
             fair_rr_interval_timespec(fair_slice_ns, rq_fair_load)
         }
     };
@@ -2642,14 +2674,23 @@ fn apply_sched_setattr_queue_transition(
         if rt_order_changed {
             t.eevdf.rt_enqueue_seq = 0;
         }
-        t.unplaced_fair_exec_ns = 0;
+        let ext = t.exec_ext_mut();
+        ext.unplaced_fair_exec_ns = 0;
+        ext.unplaced_fair_vruntime_ns = 0;
+        ext.exec_pi_fallback_until_ns = 0;
     } else if new_policy == SCHED_DEADLINE {
-        t.unplaced_fair_exec_ns = 0;
+        let ext = t.exec_ext_mut();
+        ext.unplaced_fair_exec_ns = 0;
+        ext.unplaced_fair_vruntime_ns = 0;
+        ext.exec_pi_fallback_until_ns = 0;
     } else if was_rt || old_base_class != new_base_class {
         if was_rt {
             t.eevdf.vlag = 0;
         }
-        t.unplaced_fair_exec_ns = 0;
+        let ext = t.exec_ext_mut();
+        ext.unplaced_fair_exec_ns = 0;
+        ext.unplaced_fair_vruntime_ns = 0;
+        ext.exec_pi_fallback_until_ns = 0;
         t.eevdf.needs_vruntime_place = true;
     } else if !t.eevdf.needs_vruntime_place {
         // Class-preserving Fair-to-Fair transition (nice/uclamp or
@@ -4404,22 +4445,78 @@ mod sysinfo_rusage_priority_tests {
         )
         .expect("rt clamp pcb");
         let mut proc = pcb.lock();
-        proc.sched_policy = SCHED_FIFO;
-        proc.sched_rt_priority = 50;
-        proc.eevdf.rt_enqueue_seq = 10;
 
-        // Clamp-only update (`rt_order_changed == false`): MUST preserve `rt_enqueue_seq = 10`.
-        proc.sched_util_min = 512;
-        apply_sched_setattr_queue_transition(&mut proc, SCHED_FIFO, SCHED_FIFO, false, true);
-        assert_eq!(
-            proc.eevdf.rt_enqueue_seq, 10,
-            "FIFO queue position must not rotate on clamp-only update"
-        );
+        // Parameterize across BOTH `SCHED_FIFO` and `SCHED_RR` (C-m4).
+        for policy in [SCHED_FIFO, SCHED_RR] {
+            proc.sched_policy = policy;
+            proc.sched_rt_priority = 50;
+            proc.eevdf.rt_enqueue_seq = 10;
+            if policy == SCHED_RR {
+                proc.init_rr_quantum();
+                proc.eevdf.slice_remaining_ns = 37_000_000;
+            }
 
-        // Actual RT priority change (`rt_order_changed == true`): resets `rt_enqueue_seq = 0`.
-        proc.sched_rt_priority = 60;
-        apply_sched_setattr_queue_transition(&mut proc, SCHED_FIFO, SCHED_FIFO, true, true);
+            // Clamp-only update (`rt_order_changed == false`): MUST preserve
+            // `rt_enqueue_seq = 10` (and partially consumed RR quantum!).
+            proc.sched_util_min = 512;
+            apply_sched_setattr_queue_transition(&mut proc, policy, policy, false, true);
+            assert_eq!(
+                proc.eevdf.rt_enqueue_seq, 10,
+                "policy {policy} queue position must not rotate on clamp-only update"
+            );
+            if policy == SCHED_RR {
+                assert_eq!(
+                    proc.eevdf.slice_remaining_ns, 37_000_000,
+                    "SCHED_RR partially consumed quantum must be preserved on clamp-only update"
+                );
+            }
+
+            // Actual RT priority change (`rt_order_changed == true`): resets `rt_enqueue_seq = 0`.
+            proc.sched_rt_priority = 60;
+            apply_sched_setattr_queue_transition(&mut proc, policy, policy, true, true);
+            assert_eq!(proc.eevdf.rt_enqueue_seq, 0);
+        }
+
+        // Behavioral regression for `sys_sched_setparam` (`apply_sched_setparam_locked_at`):
+        // settles active remote RT execution BEFORE mutating priority and resets `rt_enqueue_seq` (C-m4).
+        struct RtBwResetGuard;
+        impl Drop for RtBwResetGuard {
+            fn drop(&mut self) {
+                crate::sched_policy::reset_rt_bandwidth_for_test();
+                crate::sched_policy::reset_deferred_cgroup_debt_for_test();
+            }
+        }
+        let _throttle_guard = crate::cgroup::THROTTLE_TEST_LOCK.lock();
+        let _rt_guard = crate::sched_policy::RT_BW_TEST_LOCK.lock();
+        let _rt_reset = RtBwResetGuard;
+        crate::cgroup::init();
+        crate::sched_policy::reset_rt_bandwidth_for_test();
+        let cg = crate::cgroup::create_cgroup(0, crate::cgroup::CgroupControllers::CPU)
+            .expect("setparam cg");
+        proc.cgroup_id = cg.id();
+        proc.sched_policy = SCHED_RR;
+        proc.sched_rt_priority = 40;
+        proc.init_rr_quantum();
+        proc.eevdf.rt_enqueue_seq = 19;
+        proc.last_cpu = 2;
+        proc.on_cpu
+            .store(true, core::sync::atomic::Ordering::Release);
+        proc.eevdf.arm_exec(20_000_000);
+        assert!(apply_sched_setparam_locked_at(
+            &mut proc, 55, 20_750_000, 20_000_000
+        ));
+        assert_eq!(proc.sched_rt_priority, 55);
         assert_eq!(proc.eevdf.rt_enqueue_seq, 0);
+        // Drain any transient hosted CGROUP_REGISTRY contention from parallel non-CPU cgroup tests.
+        let pending = crate::process::take_cgroup_debts_locked(&mut proc);
+        crate::process::flush_cgroup_debt_snapshot(pending, 20_000_000);
+        assert_eq!(
+            cg.get_stats().cpu_time_ns,
+            750_000,
+            "sched_setparam must settle active execution before mutating RT priority"
+        );
+        drop(proc);
+        let _ = crate::cgroup::delete_cgroup(cg.id());
     }
 
     #[test]
