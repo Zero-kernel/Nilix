@@ -362,3 +362,54 @@ fn page_chunked_incremental_writes_avoid_double_peak_enospc() {
     }
     assert_eq!(mm::heap_admission::snapshot(), baseline);
 }
+
+#[test]
+fn multi_chunk_fallocate_failure_on_populated_prefix_preserves_prior_owner() {
+    let _serial = HEAP_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    set_current_owner(None);
+    let baseline = mm::heap_admission::snapshot();
+    {
+        const CHUNK: u64 = 8;
+        let owner_a = HeapOwner::try_new_for_uid(51009).unwrap();
+        let owner_b = HeapOwner::try_new_for_uid(51010).unwrap();
+        set_current_owner(Some(owner_a.clone()));
+        let file = RamFsInode::new_file(0x5159, 1, 0o600, 0, 0).unwrap();
+        let first_chunk_bytes = (CHUNK as usize) * RAMFS_PAGE_SIZE;
+        file.fallocate(0, 0, first_chunk_bytes as u64).unwrap();
+        let charge_a = file_charge(&file);
+        assert_eq!(owner_a.snapshot().used_bytes, charge_a);
+
+        // Give owner_b enough headroom to adopt the existing chunk 0, but NOT
+        // enough to also allocate chunk 1 (8 more pages = 32 KiB).
+        let pin = mm::heap_admission::try_reserve_owned(
+            HeapClass::Pipe,
+            OWNER_NON_EXEC_BYTES - charge_a - 4096,
+            Some(owner_b.clone()),
+        )
+        .unwrap();
+        set_current_owner(Some(owner_b.clone()));
+        let snap_a = owner_a.snapshot();
+        let snap_b = owner_b.snapshot();
+        let NodeKind::File { state } = &file.kind else {
+            panic!("expected regular file");
+        };
+        let res = file.preallocate::<CHUNK>(
+            state,
+            0..(2 * first_chunk_bytes as u64),
+            false,
+            false,
+            || Ok(()),
+        );
+        assert_eq!(res, Err(FsError::NoSpace));
+        assert_eq!(owner_a.snapshot(), snap_a);
+        assert_eq!(owner_b.snapshot(), snap_b);
+        assert_eq!(file.stat().unwrap().size, first_chunk_bytes as u64);
+
+        set_current_owner(None);
+        drop((file, pin));
+        assert_eq!(owner_a.snapshot().used_bytes, 0);
+        assert_eq!(owner_b.snapshot().used_bytes, 0);
+    }
+    assert_eq!(mm::heap_admission::snapshot(), baseline);
+}

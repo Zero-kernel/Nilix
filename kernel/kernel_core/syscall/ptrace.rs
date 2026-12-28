@@ -8866,10 +8866,8 @@ mod ptrace_tests {
 
         let backing: Arc<dyn crate::process::MmapFileBacking> =
             Arc::try_new(DummySharedBacking).unwrap();
-        let sfp = Arc::try_new(
-            crate::process::SharedFilePages::try_new(Arc::clone(&backing), true, 0, 1).unwrap(),
-        )
-        .unwrap();
+        let sfp =
+            crate::process::SharedFilePages::try_new(Arc::clone(&backing), true, 0, 1).unwrap();
         let fr =
             crate::process::FileMmapRegion::new(backing, 0, 0x1000, true, 0x1000, Some(sfp), false);
         mm.file_regions.try_insert(va, fr).unwrap();

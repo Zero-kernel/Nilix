@@ -1496,6 +1496,21 @@ pub trait MmapFileBacking: Send + Sync {
         None
     }
 
+    /// Whether read-only `MAP_SHARED` mappings > 2 MiB may use private
+    /// demand-paged `read_at` copies instead of `SharedFilePages`.
+    /// Device/dma-buf backings that require shared page-cache coherence and
+    /// backing lifetime pinning return `false`.
+    fn allows_ro_demand_paging(&self) -> bool {
+        true
+    }
+
+    /// Optional per-`SharedFilePages` backing pin set (e.g. DRM card mappings
+    /// that pin `CachedPrime` handles for the exact lifetime of a populated
+    /// `SharedFilePages` instance and release them immediately on rollback).
+    fn try_new_shared_pin_set(&self) -> Result<Option<Arc<dyn SharedFilePinSet>>, SyscallError> {
+        Ok(None)
+    }
+
     /// Notify backing inode when a `MAP_SHARED` mapping attaches/detaches.
     fn on_shared_mmap_attach(&self) {}
     fn on_shared_mmap_detach(&self) {}
@@ -1522,6 +1537,48 @@ pub trait MmapFileBacking: Send + Sync {
     /// Roll back a writable upgrade performed by `try_on_shared_mmap_upgrade_writable`
     /// if a multi-VMA `mprotect` fails on a subsequent region.
     fn rollback_shared_mmap_writable(&self) {}
+
+    /// Hosted-harness hook to zero the simulated page frame backing `page`
+    /// during `SharedFilePages::zero_range()` (when direct physical memory is
+    /// unavailable in hosted tests).
+    #[cfg(feature = "host_harness")]
+    fn zero_hosted_page_frame(&self, _page: &mm::PageCacheEntry) -> Result<(), SyscallError> {
+        Ok(())
+    }
+}
+
+/// Per-`SharedFilePages` lifetime pin set for device backings (such as DRM card
+/// mappings) whose underlying objects must stay pinned for the exact lifetime of
+/// a populated `SharedFilePages` instance and release immediately on rollback.
+pub trait SharedFilePinSet: Send + Sync {
+    fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError>;
+
+    fn sync_page(
+        &self,
+        page_index: u64,
+        page: &mm::PageCacheEntry,
+        sync_to_disk: bool,
+    ) -> Result<(), SyscallError>;
+
+    /// Clone any pins from `source` overlapping `[start_page, end_page)` into
+    /// `self` so `mremap` shrink/grow/relocate preserves live backing pins
+    /// across closed GEM handles while releasing unmapped subranges.
+    fn inherit_pins_for_range(
+        &self,
+        source: &dyn SharedFilePinSet,
+        start_page: u64,
+        end_page: u64,
+    ) -> Result<(), SyscallError>;
+
+    /// Pin any underlying backing objects intersecting `[start_page, start_page + page_count)`
+    /// without populating page-cache entries or PTEs (used for initial `PROT_NONE`
+    /// `MAP_SHARED` reservations so closing a GEM handle before `mprotect` cannot
+    /// tear down the mapped backing).
+    fn pin_range(&self, _start_page: u64, _page_count: usize) -> Result<(), SyscallError> {
+        Ok(())
+    }
+
+    fn as_any(&self) -> &dyn core::any::Any;
 }
 
 /// Pinned `PageCacheEntry` slots owned by a `MAP_SHARED` file mapping.
@@ -1546,41 +1603,166 @@ struct WritableUpgradeState {
     pending_claims: u32,
 }
 
+/// Strong reference to a whole-heap-admitted [`SharedFilePages`] allocation.
+///
+/// Uses [`mm::AdmittedArcAllocator`] so the outer `ArcInner<SharedFilePages>`
+/// admission charge stays alive across any lingering [`SharedFilePagesWeak`]
+/// references (e.g. in `SharedFilePeerState` or `FAULT_SHARED_MAPPINGS`) and is
+/// released strictly after `Global.deallocate` frees the control block.
+pub type SharedFilePagesArc = Arc<SharedFilePages, mm::AdmittedArcAllocator>;
+
+/// Weak reference paired with [`SharedFilePagesArc`].
+pub type SharedFilePagesWeak = alloc::sync::Weak<SharedFilePages, mm::AdmittedArcAllocator>;
+
 pub struct SharedFilePages {
     pub backing: Arc<dyn MmapFileBacking>,
+    pub(crate) pin_set: Option<Arc<dyn SharedFilePinSet>>,
     pub writable: AtomicBool,
     writable_upgrade_state: spin::Mutex<WritableUpgradeState>,
     pub base_file_page: u64,
+    reserved_pages: usize,
     pub(crate) fault_on_access: bool,
     pub(crate) registered_cache_id: core::sync::atomic::AtomicU64,
-    pub(crate) pages: Vec<spin::Mutex<Option<Arc<mm::PageCacheEntry>>>>,
+    pub(crate) pages: mm::AdmittedVec<spin::Mutex<Option<Arc<mm::PageCacheEntry>>>>,
 }
 
 impl SharedFilePages {
+    fn try_new_with_reserved(
+        backing: Arc<dyn MmapFileBacking>,
+        writable: bool,
+        base_file_page: u64,
+        slot_count: usize,
+        reserved_pages: usize,
+    ) -> Result<SharedFilePagesArc, SyscallError> {
+        let mut pages = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        pages
+            .try_reserve_exact(slot_count)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        for _ in 0..slot_count {
+            pages
+                .push_reserved(spin::Mutex::new(None))
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        let pin_set = backing.try_new_shared_pin_set()?;
+        backing.try_on_shared_mmap_attach(writable)?;
+        Arc::try_new_in(
+            Self {
+                fault_on_access: backing.shared_fault_lock().is_some(),
+                registered_cache_id: core::sync::atomic::AtomicU64::new(0),
+                backing,
+                pin_set,
+                writable: AtomicBool::new(writable),
+                writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
+                    committed: writable,
+                    pending_claims: 0,
+                }),
+                base_file_page,
+                reserved_pages,
+                pages,
+            },
+            mm::AdmittedArcAllocator::new(mm::HeapClass::CoreProcess),
+        )
+        .map_err(|_| SyscallError::ENOMEM)
+    }
+
     pub fn try_new(
         backing: Arc<dyn MmapFileBacking>,
         writable: bool,
         base_file_page: u64,
         page_count: usize,
-    ) -> Result<Self, SyscallError> {
-        let mut pages = Vec::new();
-        pages
-            .try_reserve_exact(page_count)
-            .map_err(|_| SyscallError::ENOMEM)?;
-        pages.resize_with(page_count, || spin::Mutex::new(None));
-        backing.try_on_shared_mmap_attach(writable)?;
-        Ok(Self {
-            fault_on_access: backing.shared_fault_lock().is_some(),
-            registered_cache_id: core::sync::atomic::AtomicU64::new(0),
-            backing,
-            writable: AtomicBool::new(writable),
-            writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
-                committed: writable,
-                pending_claims: 0,
-            }),
-            base_file_page,
-            pages,
-        })
+    ) -> Result<SharedFilePagesArc, SyscallError> {
+        Self::try_new_with_reserved(backing, writable, base_file_page, page_count, page_count)
+    }
+
+    /// Create a pin-only `SharedFilePages` reservation (with zero page slots)
+    /// for a `PROT_NONE` `MAP_SHARED` mapping whose backing provides a
+    /// [`SharedFilePinSet`]. Returns `Ok(None)` for regular backings that do
+    /// not require explicit pin sets.
+    pub fn try_new_pinned_reservation(
+        backing: Arc<dyn MmapFileBacking>,
+        base_file_page: u64,
+        page_count: usize,
+    ) -> Result<Option<SharedFilePagesArc>, SyscallError> {
+        let Some(pin_set) = backing.try_new_shared_pin_set()? else {
+            return Ok(None);
+        };
+        pin_set.pin_range(base_file_page, page_count)?;
+        backing.try_on_shared_mmap_attach(false)?;
+        let sfp = Arc::try_new_in(
+            Self {
+                fault_on_access: backing.shared_fault_lock().is_some(),
+                registered_cache_id: core::sync::atomic::AtomicU64::new(0),
+                backing,
+                pin_set: Some(pin_set),
+                writable: AtomicBool::new(false),
+                writable_upgrade_state: spin::Mutex::new(WritableUpgradeState {
+                    committed: false,
+                    pending_claims: 0,
+                }),
+                base_file_page,
+                reserved_pages: page_count,
+                pages: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            },
+            mm::AdmittedArcAllocator::new(mm::HeapClass::CoreProcess),
+        )
+        .map_err(|_| SyscallError::ENOMEM)?;
+        Ok(Some(sfp))
+    }
+
+    /// Return `true` while an `mprotect` call holds an uncommitted provisional
+    /// `RO -> RW` upgrade on this `SharedFilePages`.
+    pub fn has_pending_writable_upgrade(&self) -> bool {
+        let state = self.writable_upgrade_state.lock();
+        !state.committed && state.pending_claims > 0
+    }
+
+    pub fn get_or_load_page(
+        &self,
+        page_index: u64,
+    ) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {
+        if let Some(ref pin_set) = self.pin_set {
+            return pin_set.get_or_load_page(page_index);
+        }
+        self.backing.get_or_load_page(page_index)
+    }
+
+    pub fn sync_page(
+        &self,
+        page_index: u64,
+        page: &mm::PageCacheEntry,
+        sync_to_disk: bool,
+    ) -> Result<(), SyscallError> {
+        if let Some(ref pin_set) = self.pin_set {
+            return pin_set.sync_page(page_index, page, sync_to_disk);
+        }
+        self.backing.sync_page(page_index, page, sync_to_disk)
+    }
+
+    pub fn inherit_pins_from(
+        &self,
+        source: &Self,
+        start_page: u64,
+        end_page: u64,
+    ) -> Result<(), SyscallError> {
+        if let (Some(dst), Some(src)) = (self.pin_set.as_deref(), source.pin_set.as_deref()) {
+            dst.inherit_pins_for_range(src, start_page, end_page)?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn has_pin_set(&self) -> bool {
+        self.pin_set.is_some()
+    }
+
+    #[cfg(feature = "host_harness")]
+    pub fn insert_initial_slot_for_test(&self, idx: usize, page: Arc<mm::PageCacheEntry>) {
+        self.insert_initial_slot(idx, page);
+    }
+
+    #[cfg(feature = "host_harness")]
+    pub fn page_count_for_test(&self) -> usize {
+        self.pages.len()
     }
 
     #[inline]
@@ -1902,7 +2084,7 @@ impl SharedFilePages {
             let slot_idx = (page_idx - region_start) as usize;
             if let Some(page) = self.slot_get(slot_idx) {
                 if force_all || page.is_dirty() {
-                    self.backing.sync_page(page_idx, &page, sync_to_disk)?;
+                    self.sync_page(page_idx, &page, sync_to_disk)?;
                 }
             }
             if slot_idx & 63 == 63 {
@@ -1930,13 +2112,31 @@ impl SharedFilePages {
         for page_idx in from..to {
             let slot_idx = (page_idx - region_start) as usize;
             if let Some(page) = self.slot_get(slot_idx) {
-                let virt =
-                    mm::page_table::phys_to_virt(x86_64::PhysAddr::new(page.physical_address()));
-                unsafe {
-                    core::ptr::write_bytes(virt.as_mut_ptr::<u8>(), 0, 0x1000);
+                {
+                    let _io = page.lock_io();
+                    #[cfg(not(any(test, feature = "host_harness")))]
+                    {
+                        let virt = mm::page_table::phys_to_virt(x86_64::PhysAddr::new(
+                            page.physical_address(),
+                        ));
+                        let ptr = virt.as_mut_ptr::<core::sync::atomic::AtomicU64>();
+                        for q in 0..(0x1000 / core::mem::size_of::<u64>()) {
+                            // SAFETY: 4 KiB page frames are 8-byte aligned; relaxed
+                            // atomic stores avoid data races against concurrent
+                            // userspace MAP_SHARED writes while `_io` serializes
+                            // against kernel flush/sync/direct-I/O paths.
+                            unsafe {
+                                (*ptr.add(q)).store(0, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    #[cfg(feature = "host_harness")]
+                    {
+                        self.backing.zero_hosted_page_frame(&page)?;
+                    }
                 }
                 mm::PAGE_CACHE.mark_dirty(&page);
-                self.backing.sync_page(page_idx, &page, false)?;
+                self.sync_page(page_idx, &page, false)?;
             }
         }
         Ok(())
@@ -1948,29 +2148,47 @@ impl SharedFilePages {
         &self,
         start_file_page: u64,
         page_count: usize,
-    ) -> Result<Arc<Self>, SyscallError> {
+    ) -> Result<SharedFilePagesArc, SyscallError> {
+        let pin_only = self.pages.is_empty() && self.pin_set.is_some();
+        let logical_len = if pin_only {
+            self.reserved_pages
+        } else {
+            self.pages.len()
+        };
         let start_slot = start_file_page
             .checked_sub(self.base_file_page)
             .ok_or(SyscallError::EINVAL)? as usize;
-        if start_slot > self.pages.len() {
+        if start_slot > logical_len {
             return Err(SyscallError::EINVAL);
         }
-        let avail = self.pages.len() - start_slot;
-        let count = page_count.min(avail);
-        let writable = self.writable.load(Ordering::Acquire);
-        let next = Arc::try_new(Self::try_new(
+        let avail = logical_len - start_slot;
+        let logical_count = page_count.min(avail);
+        let slot_count = if pin_only { 0 } else { logical_count };
+        let writable = {
+            let state = self.writable_upgrade_state.lock();
+            if !state.committed && state.pending_claims > 0 {
+                return Err(SyscallError::EAGAIN);
+            }
+            state.committed
+        };
+        let next = Self::try_new_with_reserved(
             Arc::clone(&self.backing),
             writable,
             start_file_page,
-            count,
-        )?)
-        .map_err(|_| SyscallError::ENOMEM)?;
+            slot_count,
+            logical_count,
+        )?;
         let _fault_guard = if self.fault_on_access {
             self.backing.shared_fault_lock().map(|l| l.lock())
         } else {
             None
         };
-        for idx in 0..count {
+        next.inherit_pins_from(
+            self,
+            start_file_page,
+            start_file_page.saturating_add(logical_count as u64),
+        )?;
+        for idx in 0..slot_count {
             if let Some(page) = self.slot_get(start_slot + idx) {
                 if next.fault_on_access {
                     crate::fork::register_fault_shared_pages(&next, page.inode_id)
@@ -1988,33 +2206,99 @@ impl SharedFilePages {
 
     /// Build a new `SharedFilePages` retaining the first `prefix_pages` slots
     /// (acquiring one extra `PAGE_REF_COUNT` owner pin per retained frame).
-    pub fn try_clone_prefix(&self, prefix_pages: usize) -> Result<Arc<Self>, SyscallError> {
+    pub fn try_clone_prefix(
+        &self,
+        prefix_pages: usize,
+    ) -> Result<SharedFilePagesArc, SyscallError> {
         self.try_clone_subrange(self.base_file_page, prefix_pages)
     }
 
-    /// Build a new `SharedFilePages` concatenating `self.pages` followed by
-    /// `tail.pages` (acquiring one extra `PAGE_REF_COUNT` owner pin per frame).
-    pub fn try_concat(&self, tail: &Self) -> Result<Arc<Self>, SyscallError> {
-        let total = self
-            .pages
-            .len()
+    /// Build a new `SharedFilePages` concatenating `self`'s `[start_file_page, start_file_page + prefix_pages)`
+    /// subrange followed by `tail.pages` (acquiring one extra `PAGE_REF_COUNT` owner pin per frame).
+    pub fn try_concat_subrange(
+        &self,
+        start_file_page: u64,
+        prefix_pages: usize,
+        tail: &Self,
+    ) -> Result<SharedFilePagesArc, SyscallError> {
+        if !Arc::ptr_eq(&self.backing, &tail.backing) {
+            return Err(SyscallError::EINVAL);
+        }
+        let self_pin_only = self.pages.is_empty() && self.pin_set.is_some();
+        let tail_pin_only = tail.pages.is_empty() && tail.pin_set.is_some();
+        let self_logical_len = if self_pin_only {
+            self.reserved_pages
+        } else {
+            self.pages.len()
+        };
+        let tail_logical_len = if tail_pin_only {
+            tail.reserved_pages
+        } else {
+            tail.pages.len()
+        };
+        let start_slot = start_file_page
+            .checked_sub(self.base_file_page)
+            .ok_or(SyscallError::EINVAL)? as usize;
+        if start_slot > self_logical_len {
+            return Err(SyscallError::EINVAL);
+        }
+        let avail = self_logical_len - start_slot;
+        if prefix_pages > avail {
+            return Err(SyscallError::EINVAL);
+        }
+        let logical_prefix = prefix_pages;
+        let expected_tail_base = start_file_page
+            .checked_add(logical_prefix as u64)
+            .ok_or(SyscallError::EINVAL)?;
+        if tail.base_file_page != expected_tail_base {
+            return Err(SyscallError::EINVAL);
+        }
+        if (self_pin_only && logical_prefix > 0 && !tail.pages.is_empty())
+            || (tail_pin_only && tail_logical_len > 0 && !self.pages.is_empty())
+        {
+            return Err(SyscallError::EINVAL);
+        }
+        let logical_total = logical_prefix
+            .checked_add(tail_logical_len)
+            .ok_or(SyscallError::ENOMEM)?;
+        let prefix_count = if self_pin_only { 0 } else { logical_prefix };
+        let total_slots = prefix_count
             .checked_add(tail.pages.len())
             .ok_or(SyscallError::ENOMEM)?;
-        let writable = self.writable.load(Ordering::Acquire);
-        let next = Arc::try_new(Self::try_new(
+        if tail.has_pending_writable_upgrade() {
+            return Err(SyscallError::EAGAIN);
+        }
+        let writable = {
+            let state = self.writable_upgrade_state.lock();
+            if !state.committed && state.pending_claims > 0 {
+                return Err(SyscallError::EAGAIN);
+            }
+            state.committed
+        };
+        let next = Self::try_new_with_reserved(
             Arc::clone(&self.backing),
             writable,
-            self.base_file_page,
-            total,
-        )?)
-        .map_err(|_| SyscallError::ENOMEM)?;
+            start_file_page,
+            total_slots,
+            logical_total,
+        )?;
         let _fault_guard = if self.fault_on_access {
             self.backing.shared_fault_lock().map(|l| l.lock())
         } else {
             None
         };
-        for idx in 0..self.pages.len() {
-            if let Some(page) = self.slot_get(idx) {
+        next.inherit_pins_from(
+            self,
+            start_file_page,
+            start_file_page.saturating_add(logical_prefix as u64),
+        )?;
+        next.inherit_pins_from(
+            tail,
+            tail.base_file_page,
+            tail.base_file_page.saturating_add(tail_logical_len as u64),
+        )?;
+        for idx in 0..prefix_count {
+            if let Some(page) = self.slot_get(start_slot + idx) {
                 if next.fault_on_access {
                     crate::fork::register_fault_shared_pages(&next, page.inode_id)
                         .map_err(|_| SyscallError::ENOMEM)?;
@@ -2026,7 +2310,7 @@ impl SharedFilePages {
                 *next.pages[idx].lock() = Some(page);
             }
         }
-        let base_off = self.pages.len();
+        let base_off = prefix_count;
         for idx in 0..tail.pages.len() {
             if let Some(page) = tail.slot_get(idx) {
                 if next.fault_on_access {
@@ -2042,6 +2326,12 @@ impl SharedFilePages {
         }
         Ok(next)
     }
+
+    /// Build a new `SharedFilePages` concatenating `self.pages` followed by
+    /// `tail.pages` (acquiring one extra `PAGE_REF_COUNT` owner pin per frame).
+    pub fn try_concat(&self, tail: &Self) -> Result<SharedFilePagesArc, SyscallError> {
+        self.try_concat_subrange(self.base_file_page, self.reserved_pages, tail)
+    }
 }
 
 impl Drop for SharedFilePages {
@@ -2056,7 +2346,7 @@ impl Drop for SharedFilePages {
                 if let Some(ref page) = *slot.lock() {
                     if page.is_dirty() {
                         let page_idx = self.base_file_page.saturating_add(idx as u64);
-                        let _ = self.backing.sync_page(page_idx, page, false);
+                        let _ = self.sync_page(page_idx, page, false);
                     }
                 }
                 if idx & 63 == 63 {
@@ -2064,7 +2354,7 @@ impl Drop for SharedFilePages {
                 }
             }
         }
-        for slot in self.pages.drain(..) {
+        while let Some(slot) = self.pages.pop() {
             if let Some(page) = slot.into_inner() {
                 let phys_addr = page.physical_address() as usize;
                 let _ = crate::fork::PAGE_REF_COUNT.release(phys_addr);
@@ -2072,6 +2362,9 @@ impl Drop for SharedFilePages {
             }
         }
         self.backing.on_shared_mmap_detach_with_mode(was_writable);
+        // Release per-mapping pins strictly AFTER all `PageCacheEntry` refs
+        // have dropped so final DRM PRIME teardown can evict every page.
+        drop(self.pin_set.take());
     }
 }
 
@@ -2090,7 +2383,7 @@ pub fn has_active_demand_file() -> bool {
 
 struct LiveWritablePeer {
     mm_id: usize,
-    sfp: alloc::sync::Weak<SharedFilePages>,
+    sfp: SharedFilePagesWeak,
     lease: alloc::sync::Weak<()>,
     fp_start: u64,
     fp_end: u64,
@@ -2103,7 +2396,7 @@ struct SharedFilePeerInner {
     /// false`) during `msync` so harvested dirty pages on a `SharedFilePages`
     /// kept alive by another VMA remain reachable after a writer unmaps or
     /// demotes, without rewriting clean pages.
-    known_sfps: Vec<alloc::sync::Weak<SharedFilePages>>,
+    known_sfps: Vec<SharedFilePagesWeak>,
     /// First unconsumed teardown writeback failure (e.g. ENOMEM/ENOSPC/EIO
     /// during `munmap`/`exit`/`exec` staging) surfaced to the next `msync(MS_SYNC)`
     /// even if the last strong `SharedFilePages` reference has already dropped.
@@ -2147,7 +2440,7 @@ impl SharedFilePeerState {
     pub fn register_writable(
         &self,
         mm_id: usize,
-        sfp: &Arc<SharedFilePages>,
+        sfp: &SharedFilePagesArc,
         fp_start: u64,
         fp_end: u64,
     ) -> Result<Arc<()>, SyscallError> {
@@ -2238,18 +2531,12 @@ impl SharedFilePeerState {
         caller_mm_id: usize,
         fp_start: u64,
         fp_end: u64,
-    ) -> Result<
-        (
-            Vec<(Arc<SharedFilePages>, u64, u64)>,
-            Vec<Arc<SharedFilePages>>,
-        ),
-        SyscallError,
-    > {
+    ) -> Result<(Vec<(SharedFilePagesArc, u64, u64)>, Vec<SharedFilePagesArc>), SyscallError> {
         if fp_start >= fp_end {
             return Ok((Vec::new(), Vec::new()));
         }
-        let mut forced_candidates: Vec<(Arc<SharedFilePages>, u64, u64)> = Vec::new();
-        let mut dirty_candidates: Vec<Arc<SharedFilePages>> = Vec::new();
+        let mut forced_candidates: Vec<(SharedFilePagesArc, u64, u64)> = Vec::new();
+        let mut dirty_candidates: Vec<SharedFilePagesArc> = Vec::new();
         let reserve_err = {
             let mut inner = self.inner.lock();
             inner
@@ -2291,7 +2578,7 @@ impl SharedFilePeerState {
         if reserve_err {
             return Err(SyscallError::ENOMEM);
         }
-        let mut forced_out: Vec<(Arc<SharedFilePages>, u64, u64)> = Vec::new();
+        let mut forced_out: Vec<(SharedFilePagesArc, u64, u64)> = Vec::new();
         if forced_out.try_reserve(forced_candidates.len()).is_err() {
             drop(forced_candidates);
             drop(dirty_candidates);
@@ -2361,7 +2648,7 @@ pub struct FileMmapRegion {
     /// File size snapshot captured when the VMA was mapped/populated.
     pub mapped_eof: u64,
     /// Pinned `PageCacheEntry` backing slots for `MAP_SHARED` file VMAs.
-    pub shared_pages: Option<Arc<SharedFilePages>>,
+    pub shared_pages: Option<SharedFilePagesArc>,
     /// Cross-`fork()` peer tracker for `MAP_SHARED` regular-file reservations.
     pub peer_state: Option<Arc<SharedFilePeerState>>,
     /// RAII lease keeping this VMA's writable `shared_pages` registered in
@@ -2395,7 +2682,7 @@ impl FileMmapRegion {
         len: usize,
         shared: bool,
         mapped_eof: u64,
-        shared_pages: Option<Arc<SharedFilePages>>,
+        shared_pages: Option<SharedFilePagesArc>,
         demand_paged: bool,
     ) -> Self {
         if demand_paged {
@@ -2452,7 +2739,7 @@ impl FileMmapRegion {
     pub fn register_writable_peer(
         &mut self,
         mm_id: usize,
-        sfp: &Arc<SharedFilePages>,
+        sfp: &SharedFilePagesArc,
     ) -> Result<(), SyscallError> {
         if let Some(ref peer) = self.peer_state {
             let (fp_start, fp_end) = self.file_page_range();
@@ -3807,6 +4094,158 @@ impl SavedAuxv {
     }
 }
 
+/// Sentinel for `MmState::lazy_anon_region_count` marking the lazy-anon VMA
+/// cache invalid (eliminates a separate `bool` field so `MmState` stays within
+/// the 888-byte 1x boot `CoreProcess` budget alongside `uffd_inhibit` and
+/// `elf_unfaulted_pages`).
+pub(crate) const LAZY_ANON_CACHE_INVALID: u32 = u32::MAX;
+
+/// Bit 7 of `MmState::uffd_inhibit`: an MM-scoped `UFFDIO_REGISTER`
+/// publication/copyout transaction is in flight. While set, no other
+/// descriptor may register/unregister or replace `mm.uffd_ranges`, no
+/// overlapping eviction may split the just-published entry, and closing a
+/// descriptor retains `uffd_ranges` capacity so copyout rollback is strictly
+/// allocation-free and single-entry.
+pub(crate) const UFFD_REG_IN_PROGRESS: u8 = 1 << 7;
+/// Bits 0..=6 of `MmState::uffd_inhibit`: count of active `UffdEvictGuard`s
+/// (either an exclusive overlapping live UFFD eviction or shared non-UFFD
+/// multi-step `munmap`/`MREMAP_FIXED` registration-inhibit guards).
+pub(crate) const UFFD_EVICT_INHIBIT_MASK: u8 = 0x7f;
+
+/// RAII guard holding an eviction slot in `MmState::uffd_inhibit` across
+/// unlocked page-table teardown or multi-step `munmap`/`MREMAP_FIXED`
+/// transactions.
+///
+/// While `uffd_inhibit != 0`, concurrent `UFFDIO_REGISTER`,
+/// `UFFDIO_UNREGISTER`, and competing UFFD-overlapping evictions fail closed
+/// with `EAGAIN`, and closing a `userfaultfd` descriptor detaches its ranges
+/// via `retain_capacity` without shrinking `mm.uffd_ranges`. On drop (outside
+/// `MmLock`), the guard decrements the eviction count and, when `uffd_inhibit`
+/// reaches `0`, detaches and releases any empty `mm.uffd_ranges` backing.
+#[must_use]
+pub struct UffdEvictGuard {
+    mm_arc: Option<Arc<MmLock>>,
+}
+
+impl UffdEvictGuard {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { mm_arc: None }
+    }
+
+    #[inline]
+    pub const fn is_armed(&self) -> bool {
+        self.mm_arc.is_some()
+    }
+}
+
+impl Drop for UffdEvictGuard {
+    fn drop(&mut self) {
+        if let Some(mm_arc) = self.mm_arc.take() {
+            let retired_cap = {
+                let mut mm = mm_arc.lock();
+                let count = mm.uffd_inhibit & UFFD_EVICT_INHIBIT_MASK;
+                mm.uffd_inhibit =
+                    (mm.uffd_inhibit & !UFFD_EVICT_INHIBIT_MASK) | count.saturating_sub(1);
+                if mm.uffd_inhibit == 0 {
+                    mm.uffd_ranges.take_empty_capacity()
+                } else {
+                    None
+                }
+            };
+            drop(retired_cap);
+        }
+    }
+}
+
+/// RAII guard holding `UFFD_REG_IN_PROGRESS` on `MmState::uffd_inhibit` across
+/// `UFFDIO_REGISTER` `copy_struct_out` and potential rollback so no other
+/// descriptor or eviction can consume rollback capacity or split the published
+/// entry before `copy_struct_out` settles.
+#[must_use]
+pub(crate) struct UffdRegisterMmGuard {
+    mm_arc: Option<Arc<MmLock>>,
+}
+
+impl Drop for UffdRegisterMmGuard {
+    fn drop(&mut self) {
+        if let Some(mm_arc) = self.mm_arc.take() {
+            let retired_cap = {
+                let mut mm = mm_arc.lock();
+                mm.uffd_inhibit &= !UFFD_REG_IN_PROGRESS;
+                if mm.uffd_inhibit == 0 {
+                    mm.uffd_ranges.take_empty_capacity()
+                } else {
+                    None
+                }
+            };
+            drop(retired_cap);
+        }
+    }
+}
+
+/// Deferred wakeups and retired `userfaultfd` metadata returned by
+/// [`MmState::try_remove_uffd_range_collect`] so callers drop retired entries,
+/// release empty backing capacity, and wake faulting waiters strictly outside
+/// `Process`/`MmState` locks.
+#[must_use]
+pub struct UffdRemovalResult {
+    woken: mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
+    retired: mm::AdmittedVec<crate::userfaultfd::MmUffdRange>,
+    retired_empty_cap: Option<mm::RetiredAdmittedVecCapacity<crate::userfaultfd::MmUffdRange>>,
+}
+
+impl UffdRemovalResult {
+    #[inline]
+    pub fn empty() -> Self {
+        Self {
+            woken: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            retired: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            retired_empty_cap: None,
+        }
+    }
+
+    #[inline]
+    pub fn wake_and_drop(self) {
+        let Self {
+            woken,
+            retired,
+            retired_empty_cap,
+        } = self;
+        drop(retired_empty_cap);
+        drop(retired);
+        for (uffd, ustart, uend) in woken.as_slice() {
+            uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
+        }
+        drop(woken);
+    }
+}
+
+/// Prepared replacement `uffd_ranges`, preallocated live-eviction wakeup and
+/// retirement buffers for `MAP_FIXED`/`munmap`/`mremap` teardown, prepared
+/// before mutating `MmState` so neither fast nor live eviction discards
+/// fallible `uffd` insertions or loses unrelated registrations on admission
+/// failure.
+pub struct PreparedUffdRemoval {
+    fast_next_ranges: Option<mm::AdmittedVec<crate::userfaultfd::MmUffdRange>>,
+    fast_woken: mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
+    live_woken: mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
+    live_retired: mm::AdmittedVec<crate::userfaultfd::MmUffdRange>,
+    arm_inhibit: bool,
+}
+
+impl PreparedUffdRemoval {
+    /// Require [`MmState::commit_prepared_uffd_removal`] to arm an
+    /// [`UffdEvictGuard`] even when only fast-path UFFD ranges overlapped
+    /// (`fast_woken_cap > 0 && live_overlap_cap == 0`). Used by `MREMAP_FIXED`
+    /// so an initially-unregistered source cannot be registered between
+    /// destination eviction and Phase-1 claiming.
+    #[inline]
+    pub fn require_inhibit(&mut self) {
+        self.arm_inhibit = true;
+    }
+}
+
 #[derive(Debug)]
 pub struct MmState {
     /// mmap region tracking (base_addr -> length_with_flags).
@@ -4201,14 +4640,24 @@ pub struct MmState {
     /// cannot starve `fork()` into `EAGAIN`.
     pub fork_waiters: u16,
 
+    /// Packed 1-byte `userfaultfd` transaction inhibit state (fits into
+    /// existing `MmState` padding so `MmState` stays within the 888-byte 1x
+    /// boot `CoreProcess` budget):
+    /// - Bit 7 (`UFFD_REG_IN_PROGRESS`): an MM-scoped `UFFDIO_REGISTER`
+    ///   publish/copyout/rollback transaction is active.
+    /// - Bits 0..=6 (`UFFD_EVICT_INHIBIT_MASK`): count of active
+    ///   `UffdEvictGuard`s protecting live eviction capacity or multi-step
+    ///   `munmap`/`MREMAP_FIXED` no-overlap invariants.
+    pub(crate) uffd_inhibit: u8,
+
     /// Cached count and upper-bound PT slot total of live non-PROT_NONE,
     /// non-shared lazy-anon VMAs in `mmap_regions` so `reserve_shared_fault_pt`
     /// and `reclaim_empty_shared_fault_pt_capacity` run in O(1) on hot
     /// `mmap`/`munmap` loops instead of scanning `mmap_regions`.
-    /// Stored as `u32` (48-bit x86-64 user VA spans at most ~64M PT frames) so
-    /// adding `secret_locked_vm_bytes` keeps `MmState`/`MmLock` within the 1x
-    /// boot `CoreProcess` budget.
-    pub(crate) lazy_anon_cache_valid: bool,
+    /// `LAZY_ANON_CACHE_INVALID` (`u32::MAX`) marks the cache invalid so no
+    /// separate `bool` field is needed and `MmState` stays within the 888-byte
+    /// 1x boot `CoreProcess` budget. Stored as `u32` (48-bit x86-64 user VA
+    /// spans at most ~64M PT frames).
     pub(crate) lazy_anon_region_count: u32,
     pub(crate) lazy_pt_bound_slots: u32,
 
@@ -4666,67 +5115,456 @@ impl MmState {
             .any(|r| r.start < end && r.end > start && !r.uffd.is_closed())
     }
 
-    /// Split/trim any `userfaultfd` registrations overlapping `[start, end)`
-    /// (optionally restricted to `uffd_id`), returning affected
-    /// `(Arc<UserfaultfdState>, overlap_start, overlap_end)` tuples so the caller
-    /// can wake blocked faulting threads AFTER dropping `Process`/`MmState` locks.
-    pub fn remove_uffd_range_collect(
+    /// Returns `true` when any `UffdEvictGuard` or `UffdRegisterMmGuard` is
+    /// active on this address space.
+    #[inline]
+    pub fn has_uffd_inhibit(&self) -> bool {
+        self.uffd_inhibit != 0
+    }
+
+    /// Returns `true` when another non-UFFD multi-step `UffdEvictGuard` slot
+    /// is available in `uffd_inhibit` bits `0..=6`.
+    #[inline]
+    pub fn can_arm_uffd_evict_inhibit(&self) -> bool {
+        (self.uffd_inhibit & UFFD_EVICT_INHIBIT_MASK) < UFFD_EVICT_INHIBIT_MASK
+    }
+
+    /// Arm a shared registration-inhibit [`UffdEvictGuard`] for a multi-step
+    /// `munmap` or `MREMAP_FIXED` transaction whose preflight saw zero overlap
+    /// with `self.uffd_ranges`. Prevents concurrent `UFFDIO_REGISTER` from
+    /// introducing new registrations across unlocked sub-steps without blocking
+    /// concurrent disjoint non-UFFD evictions.
+    pub fn try_arm_uffd_register_inhibit(
+        &mut self,
+        mm_arc: &Arc<MmLock>,
+    ) -> Result<UffdEvictGuard, SyscallError> {
+        let count = self.uffd_inhibit & UFFD_EVICT_INHIBIT_MASK;
+        if count >= UFFD_EVICT_INHIBIT_MASK {
+            return Err(SyscallError::EAGAIN);
+        }
+        self.uffd_inhibit = (self.uffd_inhibit & !UFFD_EVICT_INHIBIT_MASK) | (count + 1);
+        Ok(UffdEvictGuard {
+            mm_arc: Some(Arc::clone(mm_arc)),
+        })
+    }
+
+    /// Arm the MM-scoped `UFFD_REG_IN_PROGRESS` bit as the final infallible
+    /// step of `UFFDIO_REGISTER` publication before releasing `MmLock`.
+    pub(crate) fn arm_uffd_register_mm_guard(
+        &mut self,
+        mm_arc: &Arc<MmLock>,
+    ) -> UffdRegisterMmGuard {
+        debug_assert_eq!(
+            self.uffd_inhibit, 0,
+            "UFFDIO_REGISTER publication requires uncontended uffd_inhibit == 0"
+        );
+        self.uffd_inhibit |= UFFD_REG_IN_PROGRESS;
+        UffdRegisterMmGuard {
+            mm_arc: Some(Arc::clone(mm_arc)),
+        }
+    }
+
+    /// Prepare replacement `uffd_ranges` for `fast_ranges` AND preallocate
+    /// in-place split/wakeup/retirement capacity for pairwise-disjoint
+    /// `live_ranges` without mutating any existing registration on failure.
+    ///
+    /// - Returns `Ok(None)` without allocating when no range overlaps
+    ///   `self.uffd_ranges`.
+    /// - Returns `Err(EAGAIN)` without mutating state when `self.uffd_inhibit`
+    ///   is non-zero and any requested range overlaps `self.uffd_ranges`.
+    /// - Returns `Err(ENOMEM)` on admission/allocation failure while leaving
+    ///   `self.uffd_ranges` intact.
+    pub fn try_prepare_remove_uffd_ranges(
+        &mut self,
+        fast_ranges: &[(usize, usize)],
+        live_ranges: &[(usize, usize)],
+    ) -> Result<Option<PreparedUffdRemoval>, SyscallError> {
+        if self.uffd_ranges.is_empty() || (fast_ranges.is_empty() && live_ranges.is_empty()) {
+            return Ok(None);
+        }
+        // Pre-count exact fast-removal overlaps so oversized preparation fails
+        // atomically before retaining partial intermediate state.
+        let mut fast_woken_cap = 0usize;
+        for &(start, end) in fast_ranges {
+            if start >= end {
+                continue;
+            }
+            for r in self.uffd_ranges.as_slice() {
+                if r.end > start && r.start < end {
+                    fast_woken_cap = fast_woken_cap.checked_add(1).ok_or(SyscallError::ENOMEM)?;
+                }
+            }
+        }
+        if self.has_uffd_inhibit() {
+            let live_overlaps = live_ranges.iter().any(|&(start, end)| {
+                start < end
+                    && self
+                        .uffd_ranges
+                        .as_slice()
+                        .iter()
+                        .any(|r| r.end > start && r.start < end)
+            });
+            if fast_woken_cap > 0 || live_overlaps {
+                return Err(SyscallError::EAGAIN);
+            }
+            return Ok(None);
+        }
+
+        let mut fast_woken = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let mut fast_next_ranges: Option<mm::AdmittedVec<crate::userfaultfd::MmUffdRange>> = None;
+
+        if fast_woken_cap > 0 {
+            fast_woken
+                .try_reserve_exact(fast_woken_cap)
+                .map_err(|_| SyscallError::ENOMEM)?;
+
+            let mut current = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            current
+                .try_reserve_exact(self.uffd_ranges.len())
+                .map_err(|_| SyscallError::ENOMEM)?;
+            for r in self.uffd_ranges.as_slice() {
+                current
+                    .push_reserved(r.clone())
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+
+            for &(start, end) in fast_ranges {
+                if start >= end || current.is_empty() {
+                    continue;
+                }
+                let mut next = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+                for r in current.as_slice() {
+                    if r.end <= start || r.start >= end {
+                        next.try_push(r.clone()).map_err(|_| SyscallError::ENOMEM)?;
+                        continue;
+                    }
+                    let ov_start = r.start.max(start);
+                    let ov_end = r.end.min(end);
+                    fast_woken
+                        .try_push((Arc::clone(&r.uffd), ov_start, ov_end))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    if r.start < start {
+                        next.try_push(crate::userfaultfd::MmUffdRange {
+                            start: r.start,
+                            end: start,
+                            mode: r.mode,
+                            reg_seq: r.reg_seq,
+                            uffd: Arc::clone(&r.uffd),
+                        })
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                    if r.end > end {
+                        next.try_push(crate::userfaultfd::MmUffdRange {
+                            start: end,
+                            end: r.end,
+                            mode: r.mode,
+                            reg_seq: r.reg_seq,
+                            uffd: Arc::clone(&r.uffd),
+                        })
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                }
+                current = next;
+            }
+            fast_next_ranges = Some(current);
+        }
+
+        // Count overlaps/splits for pairwise-disjoint `live_ranges` against the
+        // post-fast-remove registration set and preallocate wakeup, retirement,
+        // and in-place split capacity BEFORE any VMA mutation or PT teardown.
+        let mut live_overlap_cap = 0usize;
+        {
+            let post_fast = fast_next_ranges.as_ref().unwrap_or(&self.uffd_ranges);
+            for &(start, end) in live_ranges {
+                if start >= end {
+                    continue;
+                }
+                for r in post_fast.as_slice() {
+                    if r.end > start && r.start < end {
+                        live_overlap_cap = live_overlap_cap
+                            .checked_add(1)
+                            .ok_or(SyscallError::ENOMEM)?;
+                    }
+                }
+            }
+        }
+
+        if fast_woken_cap == 0 && live_overlap_cap == 0 {
+            return Ok(None);
+        }
+
+        let mut live_woken = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let mut live_retired = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        if live_overlap_cap > 0 {
+            live_woken
+                .try_reserve_exact(live_overlap_cap)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            live_retired
+                .try_reserve_exact(live_overlap_cap)
+                .map_err(|_| SyscallError::ENOMEM)?;
+            if let Some(ref mut next_ranges) = fast_next_ranges {
+                next_ranges
+                    .try_reserve(live_overlap_cap)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            } else {
+                self.uffd_ranges
+                    .try_reserve(live_overlap_cap)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+        }
+
+        Ok(Some(PreparedUffdRemoval {
+            fast_next_ranges,
+            fast_woken,
+            live_woken,
+            live_retired,
+            arm_inhibit: live_overlap_cap > 0,
+        }))
+    }
+
+    /// Commit the fast-removal portion of a [`PreparedUffdRemoval`] without
+    /// allocating and arm `uffd_evict_inhibit` when live teardown overlaps
+    /// `self.uffd_ranges`.
+    ///
+    /// Returns `(fast_retired_ranges, fast_woken, live_woken, live_retired,
+    /// evict_guard)` so obsolete ranges drop, wakeups fire, and `evict_guard`
+    /// releases strictly outside `Process`/`MmState` locks.
+    ///
+    /// Callers MUST invoke this as the final infallible step before releasing
+    /// the `MmState` lock so `UffdEvictGuard` is never dropped while holding
+    /// `MmLock`.
+    #[allow(clippy::type_complexity)]
+    pub fn commit_prepared_uffd_removal(
+        &mut self,
+        prepared: PreparedUffdRemoval,
+        mm_arc: &Arc<MmLock>,
+    ) -> (
+        mm::AdmittedVec<crate::userfaultfd::MmUffdRange>,
+        mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
+        mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
+        mm::AdmittedVec<crate::userfaultfd::MmUffdRange>,
+        UffdEvictGuard,
+    ) {
+        let old = match prepared.fast_next_ranges {
+            Some(next_ranges) => core::mem::replace(&mut self.uffd_ranges, next_ranges),
+            None => mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+        };
+        let guard = if prepared.arm_inhibit {
+            debug_assert_eq!(
+                self.uffd_inhibit, 0,
+                "overlapping live UFFD evictions must be serialized by uffd_inhibit"
+            );
+            self.uffd_inhibit = 1;
+            UffdEvictGuard {
+                mm_arc: Some(Arc::clone(mm_arc)),
+            }
+        } else {
+            UffdEvictGuard::empty()
+        };
+        (
+            old,
+            prepared.fast_woken,
+            prepared.live_woken,
+            prepared.live_retired,
+            guard,
+        )
+    }
+
+    /// Commit an in-place split/trim of `userfaultfd` registrations overlapping
+    /// `[start, end)` (optionally restricted to `uffd_id`), appending wakeup
+    /// tuples into `woken` and fully-covered removed registrations into
+    /// `retired` WITHOUT performing any heap allocation or admission call.
+    ///
+    /// Callers MUST have pre-reserved `self.uffd_ranges`, `woken`, and
+    /// `retired` via [`Self::try_prepare_remove_uffd_ranges`] (holding the
+    /// returned [`UffdEvictGuard`] across any unlocked teardown window) or via
+    /// [`Self::try_remove_uffd_range_collect`].
+    pub fn commit_preallocated_uffd_range_removal(
         &mut self,
         start: usize,
         end: usize,
         uffd_id: Option<u64>,
-    ) -> mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)> {
-        let mut woken = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        woken: &mut mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
+        retired: &mut mm::AdmittedVec<crate::userfaultfd::MmUffdRange>,
+    ) {
         if self.uffd_ranges.is_empty() || start >= end {
-            return woken;
-        }
-        let old = core::mem::replace(
-            &mut self.uffd_ranges,
-            mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-        );
-        for r in old.as_slice() {
-            let id_matches = uffd_id.map_or(true, |id| r.uffd.id == id);
-            if !id_matches || r.end <= start || r.start >= end {
-                let _ = self.uffd_ranges.try_push(r.clone());
-                continue;
-            }
-            let ov_start = r.start.max(start);
-            let ov_end = r.end.min(end);
-            let _ = woken.try_push((Arc::clone(&r.uffd), ov_start, ov_end));
-            // Preserve untouched left remainder `[r.start, start)`
-            if r.start < start {
-                let _ = self.uffd_ranges.try_push(crate::userfaultfd::MmUffdRange {
-                    start: r.start,
-                    end: start,
-                    mode: r.mode,
-                    uffd: Arc::clone(&r.uffd),
-                });
-            }
-            // Preserve untouched right remainder `[end, r.end)`
-            if r.end > end {
-                let _ = self.uffd_ranges.try_push(crate::userfaultfd::MmUffdRange {
-                    start: end,
-                    end: r.end,
-                    mode: r.mode,
-                    uffd: Arc::clone(&r.uffd),
-                });
-            }
-        }
-        woken
-    }
-
-    /// Split/trim any `userfaultfd` registrations overlapping `[start, end)`
-    /// (optionally restricted to a specific `uffd_id`).
-    pub fn remove_uffd_range(&mut self, start: usize, end: usize, uffd_id: Option<u64>) {
-        let _ = self.remove_uffd_range_collect(start, end, uffd_id);
-    }
-
-    /// Remove all `userfaultfd` registrations owned by `uffd_id`.
-    pub fn remove_uffd_by_id(&mut self, uffd_id: u64) {
-        if self.uffd_ranges.is_empty() {
             return;
         }
-        self.uffd_ranges.retain(|r| r.uffd.id != uffd_id);
+        let mut i = 0usize;
+        let mut orig_len = self.uffd_ranges.len();
+        while i < orig_len {
+            let (id_matches, r_start, r_end, r_mode, r_reg_seq) = {
+                let r = &self.uffd_ranges[i];
+                (
+                    uffd_id.map_or(true, |id| r.uffd.id == id),
+                    r.start,
+                    r.end,
+                    r.mode,
+                    r.reg_seq,
+                )
+            };
+            if !id_matches || r_end <= start || r_start >= end {
+                i += 1;
+                continue;
+            }
+            let ov_start = r_start.max(start);
+            let ov_end = r_end.min(end);
+            let uffd = Arc::clone(&self.uffd_ranges[i].uffd);
+            if woken
+                .push_reserved((Arc::clone(&uffd), ov_start, ov_end))
+                .is_err()
+            {
+                debug_assert!(
+                    false,
+                    "commit_preallocated_uffd_range_removal: woken capacity exhausted"
+                );
+            }
+
+            if r_start >= start && r_end <= end {
+                // Fully covered: remove in place while retaining preallocated
+                // capacity for any subsequent live-eviction iterations.
+                if let Some(removed) = self.uffd_ranges.remove_retaining_capacity(i) {
+                    if let Err(removed) = retired.push_reserved(removed) {
+                        debug_assert!(
+                            false,
+                            "commit_preallocated_uffd_range_removal: retired capacity exhausted"
+                        );
+                        drop(removed);
+                    }
+                }
+                orig_len -= 1;
+            } else if r_start < start && r_end <= end {
+                // Left remainder only: trim end in place (zero allocation).
+                self.uffd_ranges[i].end = start;
+                i += 1;
+            } else if r_start >= start && r_end > end {
+                // Right remainder only: trim start in place (zero allocation).
+                self.uffd_ranges[i].start = end;
+                i += 1;
+            } else {
+                // Middle-hole split: trim left in place and append right remainder
+                // into pre-reserved capacity (zero allocation).
+                self.uffd_ranges[i].end = start;
+                let right = crate::userfaultfd::MmUffdRange {
+                    start: end,
+                    end: r_end,
+                    mode: r_mode,
+                    reg_seq: r_reg_seq,
+                    uffd,
+                };
+                if self.uffd_ranges.push_reserved(right).is_err() {
+                    debug_assert!(
+                        false,
+                        "commit_preallocated_uffd_range_removal: uffd_ranges split capacity exhausted"
+                    );
+                }
+                i += 1;
+            }
+        }
+    }
+
+    fn try_remove_uffd_range_collect_inner(
+        &mut self,
+        start: usize,
+        end: usize,
+        uffd_id: Option<u64>,
+        reclaim_empty: bool,
+    ) -> Result<UffdRemovalResult, SyscallError> {
+        if self.uffd_ranges.is_empty() || start >= end {
+            return Ok(UffdRemovalResult::empty());
+        }
+        let mut overlap_count = 0usize;
+        let mut split_count = 0usize;
+        let mut covered_count = 0usize;
+        for r in self.uffd_ranges.as_slice() {
+            let id_matches = uffd_id.map_or(true, |id| r.uffd.id == id);
+            if !id_matches || r.end <= start || r.start >= end {
+                continue;
+            }
+            overlap_count += 1;
+            if r.start < start && r.end > end {
+                split_count += 1;
+            } else if r.start >= start && r.end <= end {
+                covered_count += 1;
+            }
+        }
+        if overlap_count == 0 {
+            return Ok(UffdRemovalResult::empty());
+        }
+        if self.has_uffd_inhibit() {
+            return Err(SyscallError::EAGAIN);
+        }
+        let mut woken = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        woken
+            .try_reserve_exact(overlap_count)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let mut retired = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        if covered_count > 0 {
+            retired
+                .try_reserve_exact(covered_count)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        if split_count > 0 {
+            self.uffd_ranges
+                .try_reserve(split_count)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        self.commit_preallocated_uffd_range_removal(start, end, uffd_id, &mut woken, &mut retired);
+        let retired_empty_cap = if reclaim_empty && !self.has_uffd_inhibit() {
+            self.uffd_ranges.take_empty_capacity()
+        } else {
+            None
+        };
+        Ok(UffdRemovalResult {
+            woken,
+            retired,
+            retired_empty_cap,
+        })
+    }
+
+    /// Fallibly preallocate capacity and split/trim any `userfaultfd`
+    /// registrations overlapping `[start, end)` (optionally restricted to
+    /// `uffd_id`), returning [`UffdRemovalResult`] so callers drop retired
+    /// registrations, release empty backing capacity, and wake blocked waiters
+    /// strictly outside `Process`/`MmState` locks.
+    pub fn try_remove_uffd_range_collect(
+        &mut self,
+        start: usize,
+        end: usize,
+        uffd_id: Option<u64>,
+    ) -> Result<UffdRemovalResult, SyscallError> {
+        self.try_remove_uffd_range_collect_inner(start, end, uffd_id, true)
+    }
+
+    /// Same as [`Self::try_remove_uffd_range_collect`], but retains
+    /// `self.uffd_ranges` backing capacity even if all entries are removed so
+    /// an immediately following `push_reserved` (e.g. `UFFDIO_REGISTER`
+    /// same-uffd deduplication) cannot lose its reserved slot.
+    pub fn try_remove_uffd_range_collect_retaining_capacity(
+        &mut self,
+        start: usize,
+        end: usize,
+        uffd_id: Option<u64>,
+    ) -> Result<UffdRemovalResult, SyscallError> {
+        self.try_remove_uffd_range_collect_inner(start, end, uffd_id, false)
+    }
+
+    /// Remove all `userfaultfd` registrations owned by `uffd_id`, returning any
+    /// detached empty capacity to drop outside `MmState` lock (and preserving
+    /// backing capacity while `self.uffd_evict_inhibit > 0`).
+    pub fn remove_uffd_by_id(
+        &mut self,
+        uffd_id: u64,
+    ) -> Option<mm::RetiredAdmittedVecCapacity<crate::userfaultfd::MmUffdRange>> {
+        if self.uffd_ranges.is_empty() {
+            return None;
+        }
+        self.uffd_ranges.retain_capacity(|r| r.uffd.id != uffd_id);
+        if !self.has_uffd_inhibit() {
+            self.uffd_ranges.take_empty_capacity()
+        } else {
+            None
+        }
     }
 
     /// Query whether `[va_2m, va_2m + 2 MiB)` is completely covered by a uniform
@@ -5613,7 +6451,7 @@ impl MmState {
             fork_in_progress: false,
             fork_inhibit: 0,
             fork_waiters: 0,
-            lazy_anon_cache_valid: true,
+            uffd_inhibit: 0,
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,
             mdwe_flags: 0,
@@ -5770,20 +6608,24 @@ impl MmState {
     }
 
     #[inline]
+    fn is_lazy_anon_cache_valid(&self) -> bool {
+        self.lazy_anon_region_count != LAZY_ANON_CACHE_INVALID
+    }
+
+    #[inline]
     pub(crate) fn invalidate_lazy_anon_cache(&mut self) {
-        self.lazy_anon_cache_valid = false;
+        self.lazy_anon_region_count = LAZY_ANON_CACHE_INVALID;
     }
 
     #[inline]
     pub(crate) fn reset_lazy_anon_cache_empty(&mut self) {
         self.lazy_anon_region_count = 0;
         self.lazy_pt_bound_slots = 0;
-        self.lazy_anon_cache_valid = true;
     }
 
     #[inline]
     pub(crate) fn note_lazy_anon_inserted(&mut self, base: usize, length: usize) {
-        if !self.lazy_anon_cache_valid {
+        if !self.is_lazy_anon_cache_valid() {
             return;
         }
         if length > 0 {
@@ -5791,7 +6633,9 @@ impl MmState {
                 Self::shared_pt_bound(base, length).and_then(|b| u32::try_from(b).ok())
             {
                 if let (Some(next_count), Some(next_slots)) = (
-                    self.lazy_anon_region_count.checked_add(1),
+                    self.lazy_anon_region_count
+                        .checked_add(1)
+                        .filter(|&n| n != LAZY_ANON_CACHE_INVALID),
                     self.lazy_pt_bound_slots.checked_add(bound),
                 ) {
                     self.lazy_anon_region_count = next_count;
@@ -5799,13 +6643,13 @@ impl MmState {
                     return;
                 }
             }
-            self.lazy_anon_cache_valid = false;
+            self.invalidate_lazy_anon_cache();
         }
     }
 
     #[inline]
     pub(crate) fn note_lazy_anon_removed(&mut self, base: usize, length: usize) {
-        if !self.lazy_anon_cache_valid {
+        if !self.is_lazy_anon_cache_valid() {
             return;
         }
         if length > 0 {
@@ -5818,12 +6662,12 @@ impl MmState {
                     return;
                 }
             }
-            self.lazy_anon_cache_valid = false;
+            self.invalidate_lazy_anon_cache();
         }
     }
 
     fn sync_lazy_anon_cache(&mut self) -> Result<(), ()> {
-        if self.lazy_anon_cache_valid {
+        if self.is_lazy_anon_cache_valid() {
             return Ok(());
         }
         let mut count = 0u32;
@@ -5835,13 +6679,15 @@ impl MmState {
                     let bound = u32::try_from(Self::shared_pt_bound(base, length).ok_or(())?)
                         .map_err(|_| ())?;
                     slots = slots.checked_add(bound).ok_or(())?;
-                    count = count.checked_add(1).ok_or(())?;
+                    count = count
+                        .checked_add(1)
+                        .filter(|&n| n != LAZY_ANON_CACHE_INVALID)
+                        .ok_or(())?;
                 }
             }
         }
         self.lazy_anon_region_count = count;
         self.lazy_pt_bound_slots = slots;
-        self.lazy_anon_cache_valid = true;
         Ok(())
     }
 
@@ -5942,7 +6788,7 @@ impl MmState {
         if !self.shared_regions.is_empty() || self.has_demand_file_regions() {
             return;
         }
-        let no_lazy_regions = if self.lazy_anon_cache_valid {
+        let no_lazy_regions = if self.is_lazy_anon_cache_valid() {
             self.lazy_anon_region_count == 0
         } else {
             !self
@@ -34226,8 +35072,11 @@ unsafe fn free_leaf_pt(
             }
         }
         if phys_len > 0 {
-            let _ =
-                mm::rmap::rmap_remove_batch_4k(as_id, &phys_line[..phys_len], &va_line[..phys_len]);
+            let _ = mm::rmap::rmap_remove_pte_batch_4k(
+                as_id,
+                &phys_line[..phys_len],
+                &va_line[..phys_len],
+            );
             for &p in &phys_line[..phys_len] {
                 free_leaf_frame(PhysAddr::new(p), data_batch, zone0);
             }
@@ -34310,7 +35159,7 @@ unsafe fn free_page_table_level(
             if (raw_val & PTE_HUGE_BIT) != 0 {
                 if level == 2 {
                     let base_phys = raw_val & 0x000f_ffff_ffe0_0000;
-                    let _ = mm::rmap::rmap_remove_huge_2m(base_phys, as_id, child_va);
+                    let _ = mm::rmap::rmap_remove_pte_huge_2m(base_phys, as_id, child_va);
                     if mm::hugetlb::should_return_2m_hugepage(base_phys) {
                         crate::syscall::release_contiguous_2m_huge_span(base_phys);
                     } else {
@@ -36729,7 +37578,7 @@ mod process_hotpath_tests {
             }
         }
         let backing: Arc<dyn MmapFileBacking> = Arc::new(Sparse(spin::Mutex::new(())));
-        let pages = Arc::new(SharedFilePages::try_new(Arc::clone(&backing), false, 0, 2).unwrap());
+        let pages = SharedFilePages::try_new(Arc::clone(&backing), false, 0, 2).unwrap();
         let fr = FileMmapRegion::new(backing, 0, 8192, true, 8192, Some(Arc::clone(&pages)), true);
         assert!(fr.can_fault_file(false));
         assert!(!fr.can_fault_file(true));
@@ -36936,9 +37785,8 @@ mod process_hotpath_tests {
             let child_id = child_mm.peer_mm_id();
             assert_ne!(parent_id, child_id);
 
-            let sfp_parent = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 2).expect("parent sfp"),
-            );
+            let sfp_parent =
+                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 2).expect("parent sfp");
             let mut parent_fr = FileMmapRegion::new(
                 Arc::clone(&backing),
                 0,
@@ -36969,12 +37817,10 @@ mod process_hotpath_tests {
             let mut child_fr1 = parent_fr.clone_for_fork();
             child_fr1.file_offset = 4096;
             child_fr1.len = 4096;
-            let sfp_child0 = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 1).expect("child sfp0"),
-            );
-            let sfp_child1 = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), true, 1, 1).expect("child sfp1"),
-            );
+            let sfp_child0 =
+                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 1).expect("child sfp0");
+            let sfp_child1 =
+                SharedFilePages::try_new(Arc::clone(&backing), true, 1, 1).expect("child sfp1");
             child_fr0.shared_pages = Some(Arc::clone(&sfp_child0));
             child_fr0
                 .register_writable_peer(child_id, &sfp_child0)
@@ -37007,9 +37853,8 @@ mod process_hotpath_tests {
             // retiring page 0 leaves ONLY [1, 2) in forced_peers, so parent
             // querying [0, 1) gets ZERO forced peers (clean RamFS no-op), while
             // querying [0, 2) clips forced writeback strictly to [1, 2).
-            let sfp_child_both = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 2).expect("child both"),
-            );
+            let sfp_child_both =
+                SharedFilePages::try_new(Arc::clone(&backing), true, 0, 2).expect("child both");
             let lease_both_p0 = peer_state
                 .register_writable(child_id, &sfp_child_both, 0, 1)
                 .expect("lease both p0");
@@ -37052,9 +37897,8 @@ mod process_hotpath_tests {
             //   other rolls back, `writable` stays true and the pin is kept.
             // - If all provisional callers roll back without committing,
             //   `writable` clears back to false.
-            let sfp_ro_commit = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), false, 0, 1).expect("ro sfp"),
-            );
+            let sfp_ro_commit =
+                SharedFilePages::try_new(Arc::clone(&backing), false, 0, 1).expect("ro sfp");
             assert!(!sfp_ro_commit.is_writable());
             assert_eq!(sfp_ro_commit.try_mark_writable(), Ok(true));
             assert!(sfp_ro_commit.is_writable());
@@ -37071,9 +37915,8 @@ mod process_hotpath_tests {
                 "already-committed SharedFilePages needs no new provisional claim"
             );
 
-            let sfp_ro_abort = Arc::new(
-                SharedFilePages::try_new(Arc::clone(&backing), false, 0, 1).expect("ro abort sfp"),
-            );
+            let sfp_ro_abort =
+                SharedFilePages::try_new(Arc::clone(&backing), false, 0, 1).expect("ro abort sfp");
             assert_eq!(sfp_ro_abort.try_mark_writable(), Ok(true));
             assert_eq!(sfp_ro_abort.try_mark_writable(), Ok(true));
             sfp_ro_abort.rollback_writable();
@@ -37092,10 +37935,10 @@ mod process_hotpath_tests {
             let bound_peer = SharedFilePeerState::try_new().expect("bound peer");
             let mut nine_sfps = Vec::new();
             for page in 0..9u64 {
-                nine_sfps.push(Arc::new(
+                nine_sfps.push(
                     SharedFilePages::try_new(Arc::clone(&backing), true, page, 1)
                         .expect("page sfp"),
-                ));
+                );
             }
             for fork_round in 0..20usize {
                 let mut round_leases = Vec::new();
@@ -37213,6 +38056,345 @@ mod process_hotpath_tests {
             core::mem::size_of::<MmState>() <= 888,
             "MmState size must stay within the 888-byte 1x boot CoreProcess budget"
         );
+    }
+
+    #[test]
+    fn prepared_uffd_removal_preserves_registrations_on_oom_and_commits_cleanly() {
+        mm::publish_heap_budgets();
+        let mm_arc = Arc::new(MmLock::new(MmState::new(0x1000_0000)));
+        let uffd_a = crate::userfaultfd::UserfaultfdState::try_new(
+            101,
+            1,
+            alloc::sync::Weak::new(),
+            0,
+            true,
+        )
+        .expect("alloc uffd_a");
+        let uffd_b = crate::userfaultfd::UserfaultfdState::try_new(
+            102,
+            1,
+            alloc::sync::Weak::new(),
+            0,
+            true,
+        )
+        .expect("alloc uffd_b");
+        let uffd_c = crate::userfaultfd::UserfaultfdState::try_new(
+            103,
+            1,
+            alloc::sync::Weak::new(),
+            0,
+            true,
+        )
+        .expect("alloc uffd_c");
+        {
+            let mut mm = mm_arc.lock();
+            mm.uffd_ranges
+                .try_push(crate::userfaultfd::MmUffdRange {
+                    start: 0x1000_0000,
+                    end: 0x1000_4000,
+                    mode: 1,
+                    reg_seq: 1,
+                    uffd: Arc::clone(&uffd_a),
+                })
+                .expect("push reg a");
+            mm.uffd_ranges
+                .try_push(crate::userfaultfd::MmUffdRange {
+                    start: 0x2000_0000,
+                    end: 0x2000_2000,
+                    mode: 1,
+                    reg_seq: 1,
+                    uffd: Arc::clone(&uffd_b),
+                })
+                .expect("push reg b");
+            mm.uffd_ranges
+                .try_push(crate::userfaultfd::MmUffdRange {
+                    start: 0x5000_0000,
+                    end: 0x5000_1000,
+                    mode: 1,
+                    reg_seq: 1,
+                    uffd: Arc::clone(&uffd_c),
+                })
+                .expect("push reg c");
+
+            // Trigger a real CoreProcess admission refusal during preparation
+            // via an oversized overlap list (> 512 KiB woken reservation) on
+            // BOTH fast and live paths: existing registrations must stay intact
+            // and `uffd_evict_inhibit` must remain 0.
+            let oversized: Vec<(usize, usize)> = (0..32_768usize)
+                .map(|_| (0x1000_1000, 0x1000_2000))
+                .collect();
+            assert_eq!(
+                mm.try_prepare_remove_uffd_ranges(&oversized, &[]).err(),
+                Some(SyscallError::ENOMEM)
+            );
+            assert_eq!(
+                mm.try_prepare_remove_uffd_ranges(&[], &oversized).err(),
+                Some(SyscallError::ENOMEM)
+            );
+            assert!(!mm.has_uffd_inhibit());
+            assert_eq!(mm.uffd_ranges.len(), 3);
+            assert_eq!(
+                (mm.uffd_ranges[0].start, mm.uffd_ranges[0].end),
+                (0x1000_0000, 0x1000_4000)
+            );
+            assert_eq!(
+                (mm.uffd_ranges[1].start, mm.uffd_ranges[1].end),
+                (0x2000_0000, 0x2000_2000)
+            );
+            assert_eq!(
+                (mm.uffd_ranges[2].start, mm.uffd_ranges[2].end),
+                (0x5000_0000, 0x5000_1000)
+            );
+
+            // Disjoint fast + live intervals skip allocation and mutation entirely.
+            assert!(mm
+                .try_prepare_remove_uffd_ranges(
+                    &[(0x3000_0000, 0x3000_1000)],
+                    &[(0x4000_0000, 0x4000_1000)]
+                )
+                .expect("disjoint prepare")
+                .is_none());
+            let disjoint_res = mm
+                .try_remove_uffd_range_collect(0x3000_0000, 0x3000_1000, None)
+                .expect("disjoint try_remove");
+            assert!(disjoint_res.woken.is_empty());
+            assert!(disjoint_res.retired.is_empty());
+            assert!(disjoint_res.retired_empty_cap.is_none());
+            assert_eq!(mm.uffd_ranges.len(), 3);
+        }
+
+        // Mixed fast + live eviction: fast trims left of reg A, live splits
+        // middle of reg A AND retires reg B; `UffdEvictGuard` arms
+        // `uffd_evict_inhibit == true` across the unlocked teardown window.
+        // Return `committed` immediately before releasing `mm` so no assertion
+        // can unwind an armed `UffdEvictGuard` while `mm` is still locked.
+        let (fast_retired, fast_woken, mut live_woken, mut live_retired, evict_guard) = {
+            let mut mm = mm_arc.lock();
+            let prepared = mm
+                .try_prepare_remove_uffd_ranges(
+                    &[(0x1000_0000, 0x1000_1000)],
+                    &[(0x1000_2000, 0x1000_3000), (0x2000_0000, 0x2000_2000)],
+                )
+                .expect("prepare mixed fast+live removal")
+                .expect("must detect overlapping uffd registrations");
+            mm.commit_prepared_uffd_removal(prepared, &mm_arc)
+        };
+        {
+            let mm = mm_arc.lock();
+            assert!(mm.has_uffd_inhibit());
+            assert_eq!(mm.uffd_ranges.len(), 3);
+            assert_eq!(
+                (mm.uffd_ranges[0].start, mm.uffd_ranges[0].end),
+                (0x1000_1000, 0x1000_4000)
+            );
+        }
+        assert_eq!(fast_retired.len(), 3);
+        assert_eq!(fast_woken.len(), 1);
+        assert!(Arc::ptr_eq(&fast_woken[0].0, &uffd_a));
+        assert_eq!(
+            (fast_woken[0].1, fast_woken[0].2),
+            (0x1000_0000, 0x1000_1000)
+        );
+        drop(fast_retired);
+        drop(fast_woken);
+
+        // While `evict_guard` is active:
+        // 1. Competing overlapping evictions/removals fail closed with EAGAIN.
+        // 2. Disjoint evictions remain unblocked (Ok(None)).
+        // 3. Closing an unrelated uffd via `remove_uffd_by_id` removes its
+        //    entry while preserving preallocated split capacity (`cap_before`).
+        {
+            let mut mm = mm_arc.lock();
+            assert_eq!(
+                mm.try_prepare_remove_uffd_ranges(&[], &[(0x1000_1000, 0x1000_2000)])
+                    .err(),
+                Some(SyscallError::EAGAIN)
+            );
+            assert_eq!(
+                mm.try_prepare_remove_uffd_ranges(&[(0x2000_0000, 0x2000_1000)], &[])
+                    .err(),
+                Some(SyscallError::EAGAIN)
+            );
+            assert_eq!(
+                mm.try_remove_uffd_range_collect(0x1000_1000, 0x1000_2000, None)
+                    .err(),
+                Some(SyscallError::EAGAIN)
+            );
+            assert!(mm
+                .try_prepare_remove_uffd_ranges(&[], &[(0x6000_0000, 0x6000_1000)])
+                .expect("disjoint eviction during inhibit")
+                .is_none());
+
+            let cap_before = mm.uffd_ranges.capacity();
+            let retired_cap = mm.remove_uffd_by_id(uffd_c.id);
+            assert!(retired_cap.is_none());
+            assert_eq!(mm.uffd_ranges.capacity(), cap_before);
+            assert_eq!(mm.uffd_ranges.len(), 2);
+
+            // Live middle-hole split of reg A uses ONLY preallocated capacity
+            // (zero allocation) and preserves BOTH left & right fragments and reg B.
+            mm.commit_preallocated_uffd_range_removal(
+                0x1000_2000,
+                0x1000_3000,
+                None,
+                &mut live_woken,
+                &mut live_retired,
+            );
+            assert_eq!(live_woken.len(), 1);
+            assert!(Arc::ptr_eq(&live_woken[0].0, &uffd_a));
+            assert_eq!(
+                (live_woken[0].1, live_woken[0].2),
+                (0x1000_2000, 0x1000_3000)
+            );
+            assert!(live_retired.is_empty());
+            assert_eq!(mm.uffd_ranges.len(), 3);
+            assert_eq!(
+                (mm.uffd_ranges[0].start, mm.uffd_ranges[0].end),
+                (0x1000_1000, 0x1000_2000)
+            );
+            assert_eq!(
+                (mm.uffd_ranges[1].start, mm.uffd_ranges[1].end),
+                (0x2000_0000, 0x2000_2000)
+            );
+            assert_eq!(
+                (mm.uffd_ranges[2].start, mm.uffd_ranges[2].end),
+                (0x1000_3000, 0x1000_4000)
+            );
+
+            // Live full-coverage removal of reg B retires reg B into `live_retired`
+            // without touching reg A's split pieces.
+            live_woken.clear_retaining_capacity();
+            live_retired.clear_retaining_capacity();
+            mm.commit_preallocated_uffd_range_removal(
+                0x2000_0000,
+                0x2000_2000,
+                None,
+                &mut live_woken,
+                &mut live_retired,
+            );
+            assert_eq!(live_woken.len(), 1);
+            assert!(Arc::ptr_eq(&live_woken[0].0, &uffd_b));
+            assert_eq!(live_retired.len(), 1);
+            assert_eq!(mm.uffd_ranges.len(), 2);
+        }
+
+        // Dropping `evict_guard` outside `mm` lock clears `uffd_evict_inhibit`
+        // (and works identically on simulated teardown error/early return).
+        drop(evict_guard);
+        drop(live_retired);
+        drop(live_woken);
+        assert!(!mm_arc.lock().has_uffd_inhibit());
+
+        // Standalone fallible `try_remove_uffd_range_collect` clears remaining
+        // reg A pieces and returns empty backing capacity for out-of-lock drop.
+        let final_removed = {
+            let mut mm = mm_arc.lock();
+            mm.try_remove_uffd_range_collect(0x1000_0000, 0x1000_5000, None)
+                .expect("remove remaining reg A pieces")
+        };
+        assert_eq!(final_removed.woken.len(), 2);
+        assert_eq!(final_removed.retired.len(), 2);
+        assert!(final_removed.retired_empty_cap.is_some());
+        assert!(mm_arc.lock().uffd_ranges.is_empty());
+        assert_eq!(mm_arc.lock().uffd_ranges.capacity(), 0);
+        final_removed.wake_and_drop();
+
+        // Aborted eviction after final close during inhibition: detaching the
+        // last UFFD entry retains capacity while `UffdEvictGuard` is armed, and
+        // dropping `UffdEvictGuard` on an early teardown error automatically
+        // clears `uffd_evict_inhibit` AND reclaims the empty backing capacity.
+        let abort_guard = {
+            let mut mm = mm_arc.lock();
+            mm.uffd_ranges
+                .try_push(crate::userfaultfd::MmUffdRange {
+                    start: 0x7000_0000,
+                    end: 0x7000_2000,
+                    mode: 1,
+                    reg_seq: 1,
+                    uffd: Arc::clone(&uffd_a),
+                })
+                .expect("push reg for abort test");
+            let prepared = mm
+                .try_prepare_remove_uffd_ranges(&[], &[(0x7000_0000, 0x7000_2000)])
+                .expect("prepare abort test")
+                .expect("overlap expected");
+            let (_fr, _fw, _lw, _lr, guard) = mm.commit_prepared_uffd_removal(prepared, &mm_arc);
+            guard
+        };
+        {
+            let mut mm = mm_arc.lock();
+            let cap_while_inhibited = mm.uffd_ranges.capacity();
+            assert!(cap_while_inhibited > 0);
+            assert!(mm.remove_uffd_by_id(uffd_a.id).is_none());
+            assert!(mm.uffd_ranges.is_empty());
+            assert_eq!(mm.uffd_ranges.capacity(), cap_while_inhibited);
+        }
+        // Simulate early teardown error return (dropping guard without running
+        // Phase-3 commit): guard drop must release both inhibit and capacity.
+        drop(abort_guard);
+        {
+            let mm = mm_arc.lock();
+            assert!(!mm.has_uffd_inhibit());
+            assert!(mm.uffd_ranges.is_empty());
+            assert_eq!(mm.uffd_ranges.capacity(), 0);
+        }
+
+        // Initially-empty multi-step transactions can arm concurrent shared
+        // registration-inhibit guards without blocking each other while still
+        // rejecting concurrent UFFD registrations (`has_uffd_inhibit() == true`).
+        let g1 = mm_arc
+            .lock()
+            .try_arm_uffd_register_inhibit(&mm_arc)
+            .expect("arm first empty inhibit guard");
+        let g2 = mm_arc
+            .lock()
+            .try_arm_uffd_register_inhibit(&mm_arc)
+            .expect("arm second concurrent empty inhibit guard");
+        assert!(g1.is_armed());
+        assert!(g2.is_armed());
+        assert_eq!(mm_arc.lock().uffd_inhibit, 2);
+        drop(g1);
+        assert_eq!(mm_arc.lock().uffd_inhibit, 1);
+        assert!(mm_arc.lock().has_uffd_inhibit());
+        drop(g2);
+        assert!(!mm_arc.lock().has_uffd_inhibit());
+
+        // Fast-only destination UFFD removal with an initially-unregistered
+        // MREMAP_FIXED source (`fast_woken_cap > 0 && live_overlap_cap == 0`):
+        // calling `require_inhibit()` guarantees `commit_prepared_uffd_removal`
+        // still returns an armed `UffdEvictGuard` that blocks concurrent
+        // registration through source claim and reclaims empty backing on drop.
+        let (fast_only_retired, fast_only_woken, _lw, _lr, fast_only_guard) = {
+            let mut mm = mm_arc.lock();
+            mm.uffd_ranges
+                .try_push(crate::userfaultfd::MmUffdRange {
+                    start: 0x8000_0000,
+                    end: 0x8000_2000,
+                    mode: 1,
+                    reg_seq: 1,
+                    uffd: Arc::clone(&uffd_a),
+                })
+                .expect("push fast-only dest reg");
+            let mut prepared = mm
+                .try_prepare_remove_uffd_ranges(
+                    &[(0x8000_0000, 0x8000_2000)],
+                    &[(0x9000_0000, 0x9000_2000)],
+                )
+                .expect("prepare fast-only dest + unregistered src")
+                .expect("fast overlap expected");
+            prepared.require_inhibit();
+            mm.commit_prepared_uffd_removal(prepared, &mm_arc)
+        };
+        assert_eq!(fast_only_retired.len(), 1);
+        assert_eq!(fast_only_woken.len(), 1);
+        assert!(fast_only_guard.is_armed());
+        assert!(mm_arc.lock().has_uffd_inhibit());
+        assert!(mm_arc.lock().uffd_ranges.is_empty());
+        drop(fast_only_retired);
+        drop(fast_only_woken);
+        drop(fast_only_guard);
+        assert!(!mm_arc.lock().has_uffd_inhibit());
+        assert_eq!(mm_arc.lock().uffd_ranges.capacity(), 0);
     }
 
     #[test]
