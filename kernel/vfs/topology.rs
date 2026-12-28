@@ -43,6 +43,23 @@ pub(crate) fn has_inflight_unlocked_mutations() -> bool {
         || kernel_core::fuse_channel::has_inflight_structural_mutations()
 }
 
+/// Pending icache epoch bumped by a targeted write transaction (e.g. OverlayFS
+/// full-cache invalidation under `topology::write_targeted()`), drained strictly
+/// outside `TOPOLOGY` in `WriteGuard::drop` so strong inode refs never drop
+/// under the topology write lock.
+static TARGETED_DEFERRED_ICACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Record an icache epoch bumped under `topology::write_targeted()` so
+/// `WriteGuard::drop` retires stale cached inodes strictly after releasing
+/// `TOPOLOGY`.
+#[inline]
+pub(crate) fn record_deferred_icache_epoch(epoch: u64) {
+    let _ =
+        TARGETED_DEFERRED_ICACHE_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            Some(cur.max(epoch))
+        });
+}
+
 #[inline]
 pub(crate) fn is_untargeted_write_active() -> bool {
     UNTARGETED_WRITE_ACTIVE.load(Ordering::Acquire)
@@ -120,6 +137,12 @@ static TEST_RETIREMENT_WAIT_ENTERED: AtomicUsize = AtomicUsize::new(0);
 #[cfg(test)]
 pub(crate) fn test_retirement_wait_entered_count() -> usize {
     TEST_RETIREMENT_WAIT_ENTERED.load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+#[inline]
+pub(crate) fn is_write_locked() -> bool {
+    TOPOLOGY.try_read().is_none()
 }
 
 // A long parent walk can give a waiting writer a chance to enter by
@@ -201,11 +224,13 @@ pub(crate) fn drain_pending_global_ns_retirement_after_unlock() {
         DIR_META_GEN.fetch_add(1, Ordering::Release);
         UNTARGETED_WRITE_ACTIVE.store(true, Ordering::Release);
         crate::manager::operations::clear_open_path_cache();
-        crate::cache::invalidate_all();
+        crate::cache::invalidate_dcache_all();
+        let _ = crate::cache::bump_icache_epoch();
         while PENDING_GLOBAL_NS_RETIREMENT.swap(false, Ordering::AcqRel) {
             crate::manager::VFS.drain_pending_retired_ns_tables_under_write();
         }
-        crate::cache::invalidate_all();
+        crate::cache::invalidate_dcache_all();
+        let flush_icache_before_epoch = crate::cache::bump_icache_epoch();
         UNTARGETED_WRITE_ACTIVE.store(false, Ordering::Release);
         // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
         TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
@@ -219,6 +244,7 @@ pub(crate) fn drain_pending_global_ns_retirement_after_unlock() {
             }
         }
         drop(raw_lock);
+        crate::cache::invalidate_icache_before(flush_icache_before_epoch);
     }
 }
 
@@ -230,13 +256,15 @@ pub(crate) fn write() -> WriteGuard {
     let prev_structural_seq = STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
     // Monotonic directory DAC generation counter, never an identity. lint-fetch-add: allow
     DIR_META_GEN.fetch_add(1, Ordering::Release);
-    // Invalidate all per-CPU open-path cache entries and VFS dcache/icache
-    // while holding the exclusive topology write lock (zero readers active, and
-    // before unlink/umount removes any live directory/mount reference so cached
-    // Arcs never drop the last ref).
+    // Invalidate per-CPU open-path cache and VFS dcache under the exclusive
+    // topology write lock (zero strong inode drops), and bump the atomic
+    // `icache` epoch so pre-existing cached inodes become immediately
+    // unreachable while their actual strong-ref retirement runs strictly
+    // outside `topology` on `WriteGuard::drop`.
     UNTARGETED_WRITE_ACTIVE.store(true, Ordering::Release);
     crate::manager::operations::clear_open_path_cache();
-    crate::cache::invalidate_all();
+    crate::cache::invalidate_dcache_all();
+    crate::cache::bump_icache_epoch();
     WriteGuard {
         lock: Some(lock),
         structural: true,
@@ -401,8 +429,82 @@ trait DeferredDrain: Send + Sync {
     fn release(&self);
 }
 
+/// Late-reply callback attached to a `MutationContext` for userspace-blocking
+/// (FUSE) namespace mutations.
+pub(crate) type LateCompletionCallback = kernel_core::fuse_channel::FuseLateReplyCallback;
+
+/// Owned, zero-allocation post-publication cleanup action (e.g. compensating
+/// `FUSE_FORGET` after a synchronous post-RPC materialization failure) that
+/// MUST execute strictly AFTER `commit_unlocked_plan` publishes any committed
+/// creation event.
+pub(crate) enum PostPublishCleanup {
+    FuseReservedForget {
+        reservation: kernel_core::fuse_channel::OwnedFuseForgetReservation,
+        nodeid: u64,
+    },
+    FuseOwnedForget {
+        node: kernel_core::fuse_channel::FuseFinalForgetNode,
+        nodeid: u64,
+    },
+}
+
+#[cfg(test)]
+pub(crate) static TEST_POST_PUBLISH_CLEANUP_HOOK: Mutex<
+    Option<alloc::boxed::Box<dyn FnMut() + Send>>,
+> = Mutex::new(None);
+
+impl PostPublishCleanup {
+    pub(crate) fn run(self) {
+        #[cfg(test)]
+        {
+            if let Some(cb) = TEST_POST_PUBLISH_CLEANUP_HOOK.lock().as_mut() {
+                cb();
+            }
+        }
+        match self {
+            Self::FuseReservedForget {
+                reservation,
+                nodeid,
+            } => reservation.commit_forget(nodeid, 1),
+            Self::FuseOwnedForget { node, nodeid } => node.commit_forget(nodeid, 1),
+        }
+    }
+}
+
+struct DeferredPostPublishCleanup(Mutex<Option<PostPublishCleanup>>);
+
+impl DeferredPostPublishCleanup {
+    #[inline]
+    fn new() -> Self {
+        Self(Mutex::new(None))
+    }
+
+    #[inline]
+    fn replace(&self, cleanup: PostPublishCleanup) {
+        let prev = self.0.lock().replace(cleanup);
+        if let Some(old) = prev {
+            old.run();
+        }
+    }
+
+    #[inline]
+    fn run_pending(&self) {
+        let pending = self.0.lock().take();
+        if let Some(cleanup) = pending {
+            cleanup.run();
+        }
+    }
+}
+
+impl Drop for DeferredPostPublishCleanup {
+    fn drop(&mut self) {
+        self.run_pending();
+    }
+}
+
 /// Only a VFS write transaction can construct this token. Filesystem metadata
 /// mutators use its prepared host IDs; none reread ambient credentials.
+/// Carries backend partial/committed removal state for a single transaction.
 pub struct MutationContext<'a> {
     _guard: &'a WriteGuard,
     pub uid: u32,
@@ -411,12 +513,114 @@ pub struct MutationContext<'a> {
     /// caller runs in an unmapped child user namespace, so callers like cgroupfs
     /// never mistake the `65534` fallback for an explicitly delegated `nobody` UID).
     mapped: bool,
+    /// Set by backends (e.g. Ext2/Fat32) immediately after committing
+    /// destination/victim removal so partial-failure error paths know
+    /// authoritatively without an allocating recovery lookup.
+    target_removed: AtomicBool,
+    /// Set by backends immediately after committing removal of the rename
+    /// source entry so error-path reconciliation knows authoritatively without
+    /// an allocating recovery lookup even under heap exhaustion.
+    source_removed: AtomicBool,
+    /// Set by backends when an overwrite/rename transaction committed on disk
+    /// before a post-commit journal error so error-path reconciliation updates
+    /// both destination detaches and moved-source covered entries/exec handles.
+    rename_committed: AtomicBool,
+    /// Set by userspace-blocking backends (FUSE) as soon as the daemon replies
+    /// `Ok` to a create/mkdir/mknod/symlink/link RPC, independently of whether
+    /// the reply carried a valid child nodeid or local inode insertion succeeded.
+    create_succeeded: AtomicBool,
+    /// Non-zero, non-root child nodeid recorded by backends when a new entry
+    /// was durably linked/created before a post-commit error (e.g. FUSE local
+    /// OOM or Ext2/FAT32 partial rename rollback failure).
+    created_nodeid: AtomicU64,
+    /// Optional late-reply callback attached on userspace-blocking (FUSE)
+    /// namespace mutations so an interrupted in-flight RPC reconciles VFS
+    /// state if the daemon eventually replies with success.
+    late_completion: Mutex<Option<LateCompletionCallback>>,
+    /// Optional post-publication compensating cleanup (e.g. `FUSE_FORGET`
+    /// after a synchronous post-RPC local allocation/parse failure), drained
+    /// strictly AFTER `commit_unlocked_plan` finishes (or on field `Drop`).
+    post_publish_cleanup: DeferredPostPublishCleanup,
 }
 
 impl MutationContext<'_> {
     #[inline]
     pub(crate) fn mapped_uid(&self) -> Option<u32> {
         self.mapped.then_some(self.uid)
+    }
+
+    #[inline]
+    pub(crate) fn mark_target_removed(&self) {
+        self.target_removed.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn target_removed(&self) -> bool {
+        self.target_removed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_source_removed(&self) {
+        self.source_removed.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn source_removed(&self) -> bool {
+        self.source_removed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_rename_committed(&self) {
+        self.rename_committed.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn rename_committed(&self) -> bool {
+        self.rename_committed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_create_succeeded(&self) {
+        self.create_succeeded.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn create_succeeded(&self) -> bool {
+        self.create_succeeded.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_create_committed(&self, nodeid: u64) {
+        self.create_succeeded.store(true, Ordering::Release);
+        if nodeid != 0 {
+            self.created_nodeid.store(nodeid, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn created_nodeid(&self) -> Option<u64> {
+        let id = self.created_nodeid.load(Ordering::Acquire);
+        (id != 0).then_some(id)
+    }
+
+    #[inline]
+    pub(crate) fn set_late_completion(&self, cb: LateCompletionCallback) {
+        *self.late_completion.lock() = Some(cb);
+    }
+
+    #[inline]
+    pub(crate) fn take_late_completion(&self) -> Option<LateCompletionCallback> {
+        self.late_completion.lock().take()
+    }
+
+    #[inline]
+    pub(crate) fn defer_post_publish_cleanup(&self, cleanup: PostPublishCleanup) {
+        self.post_publish_cleanup.replace(cleanup);
+    }
+
+    #[inline]
+    pub(crate) fn run_post_publish_cleanup(&self) {
+        self.post_publish_cleanup.run_pending();
     }
 }
 
@@ -427,6 +631,13 @@ impl WriteGuard {
             uid: authority.fsuid.unwrap_or(65534),
             gid: authority.fsgid.unwrap_or(65534),
             mapped: authority.fsuid.is_some() && authority.fsgid.is_some(),
+            target_removed: AtomicBool::new(false),
+            source_removed: AtomicBool::new(false),
+            rename_committed: AtomicBool::new(false),
+            create_succeeded: AtomicBool::new(false),
+            created_nodeid: AtomicU64::new(0),
+            late_completion: Mutex::new(None),
+            post_publish_cleanup: DeferredPostPublishCleanup::new(),
         }
     }
 
@@ -445,6 +656,13 @@ impl WriteGuard {
             uid,
             gid,
             mapped: true,
+            target_removed: AtomicBool::new(false),
+            source_removed: AtomicBool::new(false),
+            rename_committed: AtomicBool::new(false),
+            create_succeeded: AtomicBool::new(false),
+            created_nodeid: AtomicU64::new(0),
+            late_completion: Mutex::new(None),
+            post_publish_cleanup: DeferredPostPublishCleanup::new(),
         })
     }
 
@@ -469,6 +687,13 @@ impl WriteGuard {
             uid,
             gid,
             mapped: true,
+            target_removed: AtomicBool::new(false),
+            source_removed: AtomicBool::new(false),
+            rename_committed: AtomicBool::new(false),
+            create_succeeded: AtomicBool::new(false),
+            created_nodeid: AtomicU64::new(0),
+            late_completion: Mutex::new(None),
+            post_publish_cleanup: DeferredPostPublishCleanup::new(),
         })
     }
 
@@ -479,6 +704,13 @@ impl WriteGuard {
             uid,
             gid,
             mapped: true,
+            target_removed: AtomicBool::new(false),
+            source_removed: AtomicBool::new(false),
+            rename_committed: AtomicBool::new(false),
+            create_succeeded: AtomicBool::new(false),
+            created_nodeid: AtomicU64::new(0),
+            late_completion: Mutex::new(None),
+            post_publish_cleanup: DeferredPostPublishCleanup::new(),
         }
     }
 
@@ -498,6 +730,7 @@ impl WriteGuard {
 
 impl Drop for WriteGuard {
     fn drop(&mut self) {
+        let mut flush_icache_before_epoch: Option<u64> = None;
         if let Some(lock) = self.lock.take() {
             if self.structural {
                 while PENDING_GLOBAL_NS_RETIREMENT.swap(false, Ordering::AcqRel) {
@@ -505,8 +738,16 @@ impl Drop for WriteGuard {
                 }
             }
             if self.untargeted_cache_flush {
-                crate::cache::invalidate_all();
+                crate::cache::invalidate_dcache_all();
+                flush_icache_before_epoch = Some(crate::cache::bump_icache_epoch());
                 UNTARGETED_WRITE_ACTIVE.store(false, Ordering::Release);
+            }
+            let targeted_epoch = TARGETED_DEFERRED_ICACHE_EPOCH.swap(0, Ordering::AcqRel);
+            if targeted_epoch != 0 {
+                flush_icache_before_epoch = Some(match flush_icache_before_epoch {
+                    Some(e) => e.max(targeted_epoch),
+                    None => targeted_epoch,
+                });
             }
             // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
             TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
@@ -520,6 +761,9 @@ impl Drop for WriteGuard {
         if self.tracks_unlocked_mutation {
             let prev = INFLIGHT_UNLOCKED_MUTATIONS.fetch_sub(1, Ordering::AcqRel);
             debug_assert!(prev > 0, "INFLIGHT_UNLOCKED_MUTATIONS underflow");
+        }
+        if let Some(min_epoch) = flush_icache_before_epoch {
+            crate::cache::invalidate_icache_before(min_epoch);
         }
         for owner in self.deferred.get_mut().iter_mut() {
             if let Some((_, owner)) = owner.take() {

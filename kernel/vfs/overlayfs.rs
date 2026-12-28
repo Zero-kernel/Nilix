@@ -1125,6 +1125,33 @@ impl OverlayFs {
         Ok(fs)
     }
 
+    /// Infallibly attach previously acquired backing mount writer guards after
+    /// `OverlayFs` construction succeeds so constructor OOM never drops guards
+    /// inside a caller's locked topology scope.
+    pub(crate) fn attach_writer_guards(
+        &self,
+        upper_writer_guard: Option<crate::path::MountWriterGuard>,
+        work_writer_guard: Option<crate::path::MountWriterGuard>,
+    ) {
+        let mut rejected = (None, None);
+        {
+            let mut slot = self.backing_pins.lock();
+            if let Some(pins) = slot.as_mut() {
+                if let Some(guard) = upper_writer_guard {
+                    debug_assert!(pins._upper_writer_guard.is_none());
+                    rejected.0 = pins._upper_writer_guard.replace(guard);
+                }
+                if let Some(guard) = work_writer_guard {
+                    debug_assert!(pins._work_writer_guard.is_none());
+                    rejected.1 = pins._work_writer_guard.replace(guard);
+                }
+            } else {
+                rejected = (upper_writer_guard, work_writer_guard);
+            }
+        }
+        drop(rejected);
+    }
+
     #[inline]
     pub fn config(&self) -> OverlayConfig {
         self.config

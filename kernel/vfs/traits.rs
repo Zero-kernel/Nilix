@@ -255,6 +255,14 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Returns true if directory entry name lookups on this filesystem match
+    /// ASCII names case-insensitively (e.g. FAT32 / `vfat`). Used so covered-
+    /// entry mount checks, rename updates, and unlocked-entry reservations stay
+    /// consistent with backend lookup equivalence.
+    fn is_case_insensitive(&self) -> bool {
+        false
+    }
+
     /// Whether regular files on this filesystem support BSD process accounting
     /// (`acct(2)`) atomic record appends without depending on a userspace
     /// daemon or synthetic pseudo-filesystem control node.
@@ -267,7 +275,6 @@ pub trait FileSystem: Send + Sync {
     fn max_acct_file_size(&self) -> u64 {
         i64::MAX as u64
     }
-
     /// Returns true if this filesystem is mounted on a loop block device (or a
     /// partition of a loop block device), used to reject recursive loop-on-loop
     /// attachment.
@@ -736,6 +743,15 @@ pub trait Inode: Send + Sync {
 
     /// Get file metadata
     fn stat(&self) -> Result<Stat, FsError>;
+
+    /// Mark an inode as definitively unlinked so backends whose final
+    /// reclamation runs asynchronously on `Drop` (e.g. `FuseInode`) retire
+    /// inode-scoped `inotify`/`fanotify` watches when the last strong
+    /// reference drops. Returns `true` iff this inode will handle watch
+    /// retirement on `Drop`.
+    fn mark_unlinked_for_watch_retire(&self) -> bool {
+        false
+    }
 
     /// Returns `true` iff `self.stat()` is pure in-memory leaf locking (never
     /// acquires `PROCESS_TABLE`, any `Process` lock, or blocking I/O locks),
