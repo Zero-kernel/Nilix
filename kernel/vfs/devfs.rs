@@ -4687,12 +4687,9 @@ impl Drop for WritableBlockDevInode {
         release_raw_writer_slot(self.dev_key, self.parent_key);
         if self.holds_part_ref {
             if let Some(part) = self.inner.device.as_partition_device() {
+                // `dec_open_holders()` invokes the registered loop-autoclear
+                // hook outside `holder_gate` when the last holder releases.
                 part.dec_open_holders();
-                if self.inner.device.dev_major() == block::BLOCK_EXT_MAJOR {
-                    if let Some(parent_name) = self.inner.device.parent_name() {
-                        crate::loopdev::on_loop_partition_holder_released(parent_name);
-                    }
-                }
             }
         }
     }
@@ -4843,12 +4840,9 @@ struct PartitionOpenBlockDevInode {
 impl Drop for PartitionOpenBlockDevInode {
     fn drop(&mut self) {
         if let Some(part) = self.inner.device.as_partition_device() {
+            // `dec_open_holders()` invokes the registered loop-autoclear hook
+            // outside `holder_gate` when the last holder releases.
             part.dec_open_holders();
-            if self.inner.device.dev_major() == block::BLOCK_EXT_MAJOR {
-                if let Some(parent_name) = self.inner.device.parent_name() {
-                    crate::loopdev::on_loop_partition_holder_released(parent_name);
-                }
-            }
         }
     }
 }

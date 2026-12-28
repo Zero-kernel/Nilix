@@ -16,8 +16,17 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{Bio, BioOp, BlockDevice, BlockError, BlockGeometry, DurabilityGuarantee};
+
+static PARTITION_LAST_HOLDER_RELEASED: AtomicUsize = AtomicUsize::new(0);
+
+/// Register a callback invoked (outside all partition locks) whenever the last
+/// open/mount/DM holder on a loop-backed [`PartitionBlockDevice`] is released.
+pub fn register_partition_holder_released_hook(cb: fn(&str)) {
+    PARTITION_LAST_HOLDER_RELEASED.store(cb as *const () as usize, Ordering::Release);
+}
 
 /// Maximum partitions exposed per whole disk (matches standard Linux minor span).
 pub const MAX_PARTITIONS_PER_DISK: usize = 16;
@@ -767,10 +776,30 @@ impl PartitionBlockDevice {
         Ok(())
     }
 
-    /// Release a previously claimed open/mount holder reference.
+    /// Release a previously claimed open/mount/DM holder reference.
+    /// When the last holder on a live loop-backed partition drops to zero,
+    /// notifies the registered hook strictly outside `holder_gate` so deferred
+    /// loop autoclear retries even after DM status-snapshot `PartitionLease`
+    /// destruction.
     pub fn dec_open_holders(&self) {
-        let mut g = self.holder_gate.lock();
-        g.open_holders = g.open_holders.saturating_sub(1);
+        let notify_loop = {
+            let mut g = self.holder_gate.lock();
+            let was_nonzero = g.open_holders > 0;
+            g.open_holders = g.open_holders.saturating_sub(1);
+            was_nonzero
+                && g.open_holders == 0
+                && !g.retired
+                && self.parent.dev_major() == crate::LOOP_DEV_MAJOR
+        };
+        if notify_loop {
+            let raw = PARTITION_LAST_HOLDER_RELEASED.load(Ordering::Acquire);
+            if raw != 0 {
+                // SAFETY: Registered exclusively via
+                // `register_partition_holder_released_hook(fn(&str))`.
+                let cb: fn(&str) = unsafe { core::mem::transmute(raw) };
+                cb(&self.parent_name);
+            }
+        }
     }
 
     /// Atomically mark this partition as retired when zero open/mount holders

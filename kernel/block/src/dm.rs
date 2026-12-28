@@ -141,6 +141,18 @@ impl Drop for PartitionLease {
     }
 }
 
+/// RAII lease releasing one acquired non-partition backing device binding lease
+/// (e.g. `LoopBlockDevice::dm_backing_leases`) on table drop.
+struct BackingLease {
+    device: Arc<dyn BlockDevice>,
+}
+
+impl Drop for BackingLease {
+    fn drop(&mut self) {
+        self.device.release_dm_backing_lease();
+    }
+}
+
 /// RAII wrapper around an admitted byte buffer that volatile-zeroizes its full
 /// initialized slice on drop (ensuring plaintext/ciphertext scratch is wiped on
 /// every normal, error, and early-return path).
@@ -202,6 +214,9 @@ struct DmTable {
     unique_backing_dms: Vec<Arc<dyn BlockDevice>>,
     /// RAII partition holder leases released automatically on table drop.
     _partition_leases: Vec<PartitionLease>,
+    /// RAII non-partition backing binding leases (e.g. loop devices) released
+    /// automatically on table drop strictly outside all DM locks.
+    _backing_leases: Vec<BackingLease>,
     /// Tracks whether this table currently holds `staged` or `active` dependent
     /// leases on `unique_backing_dms` (`LEASE_NONE` for unpublished candidates).
     lease_role: AtomicU8,
@@ -210,9 +225,10 @@ struct DmTable {
     /// by `DmInflightGuard::drop`.
     inflight: AtomicUsize,
     /// Admitted `HeapClass::Device` charge covering retained table storage
-    /// (`DmTable`, `entries`, `crypt_schedules`, `unique_backing_dms`, and
-    /// `_partition_leases`). Declared last so Rust drops all retained table
-    /// fields first in declaration order before releasing admission.
+    /// (`Arc<DmTable>`, `entries`, `crypt_schedules`, `unique_backing_dms`,
+    /// `_partition_leases`, and `_backing_leases`). Declared last so Rust drops
+    /// all retained table fields first in declaration order before releasing
+    /// admission.
     _table_charge: HeapCharge,
 }
 
@@ -229,7 +245,8 @@ impl Drop for DmTable {
         // After `Drop::drop` finishes, Rust drops struct fields in declaration
         // order: `entries`, `crypt_schedules` (zeroizing keys),
         // `unique_backing_dms`, `_partition_leases` (releasing partition
-        // holders), and finally `_table_charge` (refunding `HeapClass::Device`).
+        // holders), `_backing_leases` (releasing loop binding leases), and
+        // finally `_table_charge` (refunding `HeapClass::Device`).
     }
 }
 
@@ -407,6 +424,7 @@ impl DmTable {
         let mut crypt_count = 0usize;
         let mut part_count = 0usize;
         let mut dm_ref_count = 0usize;
+        let mut backing_lease_count = 0usize;
         let mut expected_logical = 0u64;
         let mut any_ro = read_only;
         for entry in &entries {
@@ -432,9 +450,10 @@ impl DmTable {
                             return Err(BlockError::Invalid);
                         }
                         part_count += 1;
-                    }
-                    if target.as_dm_device().is_some() {
+                    } else if target.as_dm_device().is_some() {
                         dm_ref_count += 1;
+                    } else {
+                        backing_lease_count += 1;
                     }
                     if target.is_read_only() {
                         any_ro = true;
@@ -457,9 +476,10 @@ impl DmTable {
                             return Err(BlockError::Invalid);
                         }
                         part_count += 1;
-                    }
-                    if target.as_dm_device().is_some() {
+                    } else if target.as_dm_device().is_some() {
                         dm_ref_count += 1;
+                    } else {
+                        backing_lease_count += 1;
                     }
                     if target.is_read_only() {
                         any_ro = true;
@@ -473,28 +493,30 @@ impl DmTable {
         // and total_sectors * sector_size overflow on large Zero targets).
         let _ = BlockGeometry::from_logical(sector_size, expected_logical)?;
 
-        // Reserve `HeapClass::Device` admission for retained table storage
-        // (DmTable payload, entries, AES-128-XTS schedules, partition leases,
-        // and unique backing DM pointers) BEFORE allocating schedules so
-        // budget exhaustion fails closed and retired/rejected tables refund
-        // automatically on drop.
-        let schedule_bytes = crypt_count
-            .checked_mul(core::mem::size_of::<Aes128XtsSchedule>())
-            .ok_or(BlockError::NoMem)?;
-        let entries_bytes = entries
-            .capacity()
-            .checked_mul(core::mem::size_of::<DmTableEntry>())
-            .ok_or(BlockError::NoMem)?;
-        let leases_bytes = part_count
-            .checked_mul(core::mem::size_of::<PartitionLease>())
-            .ok_or(BlockError::NoMem)?;
-        let dm_refs_bytes = dm_ref_count
-            .checked_mul(core::mem::size_of::<Arc<dyn BlockDevice>>())
-            .ok_or(BlockError::NoMem)?;
-        let table_charge_bytes = core::mem::size_of::<DmTable>()
-            .checked_add(schedule_bytes)
-            .and_then(|v| v.checked_add(entries_bytes))
+        // Reserve conservative `HeapClass::Device` admission using shared layout
+        // helpers (`arc_charge_bytes` / `vec_charge_bytes`) BEFORE allocating
+        // schedules or leases so budget exhaustion fails closed and rejected or
+        // retired generations refund automatically on drop.
+        let arc_bytes =
+            mm::heap_admission::arc_charge_bytes::<DmTable>().map_err(|_| BlockError::NoMem)?;
+        let entries_bytes =
+            mm::heap_admission::vec_charge_bytes::<DmTableEntry>(entries.capacity())
+                .map_err(|_| BlockError::NoMem)?;
+        let schedule_bytes = mm::heap_admission::vec_charge_bytes::<Aes128XtsSchedule>(crypt_count)
+            .map_err(|_| BlockError::NoMem)?;
+        let leases_bytes = mm::heap_admission::vec_charge_bytes::<PartitionLease>(part_count)
+            .map_err(|_| BlockError::NoMem)?;
+        let backing_leases_bytes =
+            mm::heap_admission::vec_charge_bytes::<BackingLease>(backing_lease_count)
+                .map_err(|_| BlockError::NoMem)?;
+        let dm_refs_bytes =
+            mm::heap_admission::vec_charge_bytes::<Arc<dyn BlockDevice>>(dm_ref_count)
+                .map_err(|_| BlockError::NoMem)?;
+        let table_charge_bytes = arc_bytes
+            .checked_add(entries_bytes)
+            .and_then(|v| v.checked_add(schedule_bytes))
             .and_then(|v| v.checked_add(leases_bytes))
+            .and_then(|v| v.checked_add(backing_leases_bytes))
             .and_then(|v| v.checked_add(dm_refs_bytes))
             .ok_or(BlockError::NoMem)?;
         let mut table_reservation =
@@ -515,6 +537,13 @@ impl DmTable {
                 .map_err(|_| BlockError::NoMem)?;
         }
 
+        let mut backing_leases = Vec::new();
+        if backing_lease_count > 0 {
+            backing_leases
+                .try_reserve_exact(backing_lease_count)
+                .map_err(|_| BlockError::NoMem)?;
+        }
+
         let mut unique_backing_dms: Vec<Arc<dyn BlockDevice>> = Vec::new();
         let mut crypt_mask = 0u64;
 
@@ -526,11 +555,15 @@ impl DmTable {
                         partition_leases.push(PartitionLease {
                             device: Arc::clone(target),
                         });
-                    }
-                    if target.as_dm_device().is_some()
-                        && !push_unique_dm(&mut unique_backing_dms, target)
-                    {
-                        return Err(BlockError::NoMem);
+                    } else if target.as_dm_device().is_some() {
+                        if !push_unique_dm(&mut unique_backing_dms, target) {
+                            return Err(BlockError::NoMem);
+                        }
+                    } else {
+                        target.try_acquire_dm_backing_lease()?;
+                        backing_leases.push(BackingLease {
+                            device: Arc::clone(target),
+                        });
                     }
                 }
                 DmTargetKind::Crypt { target, key, .. } => {
@@ -539,11 +572,15 @@ impl DmTable {
                         partition_leases.push(PartitionLease {
                             device: Arc::clone(target),
                         });
-                    }
-                    if target.as_dm_device().is_some()
-                        && !push_unique_dm(&mut unique_backing_dms, target)
-                    {
-                        return Err(BlockError::NoMem);
+                    } else if target.as_dm_device().is_some() {
+                        if !push_unique_dm(&mut unique_backing_dms, target) {
+                            return Err(BlockError::NoMem);
+                        }
+                    } else {
+                        target.try_acquire_dm_backing_lease()?;
+                        backing_leases.push(BackingLease {
+                            device: Arc::clone(target),
+                        });
                     }
                     crypt_mask |= 1u64 << idx;
                     crypt_schedules.push(Aes128XtsSchedule::new(key));
@@ -552,14 +589,24 @@ impl DmTable {
             }
         }
 
-        let actual_dm_refs_bytes = unique_backing_dms
-            .capacity()
-            .checked_mul(core::mem::size_of::<Arc<dyn BlockDevice>>())
-            .ok_or(BlockError::NoMem)?;
-        let actual_charge_bytes = core::mem::size_of::<DmTable>()
-            .checked_add(schedule_bytes)
-            .and_then(|v| v.checked_add(entries_bytes))
-            .and_then(|v| v.checked_add(leases_bytes))
+        let actual_schedule_bytes =
+            mm::heap_admission::vec_charge_bytes::<Aes128XtsSchedule>(crypt_schedules.capacity())
+                .map_err(|_| BlockError::NoMem)?;
+        let actual_leases_bytes =
+            mm::heap_admission::vec_charge_bytes::<PartitionLease>(partition_leases.capacity())
+                .map_err(|_| BlockError::NoMem)?;
+        let actual_backing_leases_bytes =
+            mm::heap_admission::vec_charge_bytes::<BackingLease>(backing_leases.capacity())
+                .map_err(|_| BlockError::NoMem)?;
+        let actual_dm_refs_bytes = mm::heap_admission::vec_charge_bytes::<Arc<dyn BlockDevice>>(
+            unique_backing_dms.capacity(),
+        )
+        .map_err(|_| BlockError::NoMem)?;
+        let actual_charge_bytes = arc_bytes
+            .checked_add(entries_bytes)
+            .and_then(|v| v.checked_add(actual_schedule_bytes))
+            .and_then(|v| v.checked_add(actual_leases_bytes))
+            .and_then(|v| v.checked_add(actual_backing_leases_bytes))
             .and_then(|v| v.checked_add(actual_dm_refs_bytes))
             .ok_or(BlockError::NoMem)?;
         if actual_charge_bytes != table_charge_bytes {
@@ -578,6 +625,7 @@ impl DmTable {
             crypt_schedules,
             unique_backing_dms,
             _partition_leases: partition_leases,
+            _backing_leases: backing_leases,
             lease_role: AtomicU8::new(LEASE_NONE),
             inflight: AtomicUsize::new(0),
             _table_charge: table_charge,
@@ -1148,12 +1196,19 @@ enum DmPhase {
     Reloading {
         generation: u64,
         was_suspended: bool,
+        /// `true` for prefix-preserving live reloads (including ALL mounted
+        /// reloads): `begin_io()` keeps admitting on `active` with zero spin
+        /// and zero yield while pre-flushing, then `old_active` drains outside
+        /// all locks after the atomic table swap.
+        /// `false` for suspended resume or unmounted non-prefix replacement:
+        /// `begin_io()` returns `Err(BlockError::Suspended)` immediately with
+        /// zero spin and zero yield.
+        live_open: bool,
     },
     Removing,
 }
 
 const HINT_OPEN: u32 = 0;
-const HINT_DRAINING: u32 = 1;
 const HINT_SUSPENDED: u32 = 2;
 const HINT_REMOVING: u32 = 3;
 
@@ -1161,17 +1216,15 @@ impl DmPhase {
     #[inline]
     const fn hint(self) -> u32 {
         match self {
-            DmPhase::Open => HINT_OPEN,
+            DmPhase::Open
+            | DmPhase::Reloading {
+                live_open: true, ..
+            } => HINT_OPEN,
             DmPhase::Suspending
             | DmPhase::Suspended
             | DmPhase::Reloading {
-                was_suspended: true,
-                ..
+                live_open: false, ..
             } => HINT_SUSPENDED,
-            DmPhase::Reloading {
-                was_suspended: false,
-                ..
-            } => HINT_DRAINING,
             DmPhase::Removing => HINT_REMOVING,
         }
     }
@@ -2365,8 +2418,11 @@ impl DmDevice {
     /// active table, and propagating mounted protection to all unique backing
     /// DM devices so lower devices cannot be suspended beneath a mounted FS.
     pub fn try_acquire_mount_holder(&self) -> Result<(), BlockError> {
+        // Declared before `_graph` so `Arc<DmTable>` drops strictly AFTER
+        // `DM_GRAPH_LOCK` is released on every normal and error path.
+        let mut active_pin: Option<Arc<DmTable>> = None;
         let _graph = DM_GRAPH_LOCK.lock();
-        let (was_protected, active) = {
+        let was_protected = {
             let mut st = self.state.lock();
             if st.phase != DmPhase::Open || st.total_dm_dependents() > 0 {
                 return Err(BlockError::Busy);
@@ -2374,14 +2430,19 @@ impl DmDevice {
             let active = Arc::clone(st.active.as_ref().ok_or(BlockError::Busy)?);
             let was_protected = st.is_protected();
             st.mount_holders = st.mount_holders.checked_add(1).ok_or(BlockError::Busy)?;
-            (was_protected, active)
+            active_pin = Some(active);
+            was_protected
         };
 
         if !was_protected {
-            if let Err(err) = propagate_protection_delta_locked(&active.unique_backing_dms, true) {
-                let mut st = self.state.lock();
-                st.mount_holders = st.mount_holders.saturating_sub(1);
-                return Err(err);
+            if let Some(ref active) = active_pin {
+                if let Err(err) =
+                    propagate_protection_delta_locked(&active.unique_backing_dms, true)
+                {
+                    let mut st = self.state.lock();
+                    st.mount_holders = st.mount_holders.saturating_sub(1);
+                    return Err(err);
+                }
             }
         }
         Ok(())
@@ -2390,8 +2451,11 @@ impl DmDevice {
     /// Release a filesystem mount holder on unmount / mount failure, releasing
     /// propagated direct-parent protection when this device becomes unprotected.
     pub fn release_mount_holder(&self) {
+        // Declared before `_graph` so `Arc<DmTable>` drops strictly AFTER
+        // `DM_GRAPH_LOCK` is released.
+        let drop_children;
         let _graph = DM_GRAPH_LOCK.lock();
-        let drop_children = {
+        drop_children = {
             let mut st = self.state.lock();
             let was_protected = st.is_protected();
             st.mount_holders = st.mount_holders.saturating_sub(1);
@@ -2401,7 +2465,7 @@ impl DmDevice {
                 None
             }
         };
-        if let Some(active) = drop_children {
+        if let Some(ref active) = drop_children {
             let _ = propagate_protection_delta_locked(&active.unique_backing_dms, false);
         }
     }
@@ -2538,21 +2602,34 @@ impl DmDevice {
             Ok(true) => {}
             Err(_) => return true, // fail closed on OOM
         }
-        let (active, inactive) = {
+        // Scan active/inactive entries inline under `self.state` without cloning
+        // or dropping `Arc<DmTable>` while `GLOBAL_DM_REGISTRY` or
+        // `DM_GRAPH_LOCK` may be held by the caller.
+        let mut child_dms: Vec<Arc<dyn BlockDevice>> = Vec::new();
+        {
             let st = self.state.lock();
-            (
-                st.active.clone(),
-                st.inactive.as_ref().map(|(_, t)| Arc::clone(t)),
-            )
-        };
-        if let Some(active) = active {
-            if Self::entries_depend_on_visited(target_name, &active.entries, depth, visited) {
-                return true;
+            for tbl in st.active.iter().chain(st.inactive.iter().map(|(_, t)| t)) {
+                for entry in &tbl.entries {
+                    if let DmTargetKind::Linear { target, .. }
+                    | DmTargetKind::Crypt { target, .. } = &entry.kind
+                    {
+                        if target.name() == target_name {
+                            return true;
+                        }
+                    }
+                }
+                for child in &tbl.unique_backing_dms {
+                    if !push_unique_dm(&mut child_dms, child) {
+                        return true; // fail closed on OOM
+                    }
+                }
             }
         }
-        if let Some(inactive) = inactive {
-            if Self::entries_depend_on_visited(target_name, &inactive.entries, depth, visited) {
-                return true;
+        for child in &child_dms {
+            if let Some(child_dm) = child.as_dm_device() {
+                if child_dm.depends_on_visited(target_name, depth + 1, visited) {
+                    return true;
+                }
             }
         }
         false
@@ -2748,6 +2825,40 @@ impl DmDevice {
         Ok(())
     }
 
+    /// Atomically snapshot header counts and flags under a single `state.lock()`
+    /// without cloning or dropping any `Arc<DmTable>`, rejecting
+    /// `DmPhase::Removing` with `BlockError::NotFound`.
+    fn snapshot_status_counts(&self, query_inactive: bool) -> Result<DmStatusCounts, BlockError> {
+        let st = self.state.lock();
+        if st.phase == DmPhase::Removing {
+            return Err(BlockError::NotFound);
+        }
+        let active_targets = st
+            .active
+            .as_ref()
+            .map(|t| t.entries.len() as u32)
+            .unwrap_or(0);
+        let inactive_targets = st
+            .inactive
+            .as_ref()
+            .map(|(_, t)| t.entries.len() as u32)
+            .unwrap_or(0);
+        let read_only = if query_inactive {
+            st.inactive.as_ref().is_some_and(|(_, t)| t.read_only)
+        } else {
+            st.active.as_ref().is_some_and(|t| t.read_only)
+        };
+        let suspended = st.phase.is_suspended_view();
+        let open_count = st.open_count();
+        Ok((
+            active_targets,
+            inactive_targets,
+            open_count,
+            suspended,
+            read_only,
+        ))
+    }
+
     /// Atomically snapshot header counts, flags, and the selected `Arc<DmTable>`
     /// under a single `state.lock()`, rejecting `DmPhase::Removing` with
     /// `BlockError::NotFound`. Callers format target specs strictly outside locks.
@@ -2840,42 +2951,30 @@ impl DmDevice {
 
     /// Pin the active table generation and increment its in-flight counter
     /// under the FIFO-fair `state` ticket mutex, releasing the lock before
-    /// backing I/O. Never contends on `state` while draining or suspended, and
-    /// yields via [`crate::dm_wait_yield`] so a yielding backing flush on the
-    /// same non-preemptible CPU always makes forward progress.
+    /// backing I/O. Never spins or yields (safe to call while higher-level
+    /// filesystems hold non-sleepable spinlocks).
     fn begin_io(&self) -> Result<DmInflightGuard, BlockError> {
-        loop {
-            match self.phase_hint.load(Ordering::Acquire) {
-                HINT_SUSPENDED => return Err(BlockError::Suspended),
-                HINT_REMOVING => return Err(BlockError::Offline),
-                HINT_DRAINING => {
-                    crate::dm_wait_yield();
-                    continue;
-                }
-                _ => {}
+        match self.phase_hint.load(Ordering::Acquire) {
+            HINT_SUSPENDED => return Err(BlockError::Suspended),
+            HINT_REMOVING => return Err(BlockError::Offline),
+            _ => {}
+        }
+        let st = self.state.lock();
+        match st.phase {
+            DmPhase::Open
+            | DmPhase::Reloading {
+                live_open: true, ..
+            } => {
+                let table = Arc::clone(st.active.as_ref().ok_or(BlockError::Offline)?);
+                table.inflight.fetch_add(1, Ordering::AcqRel);
+                Ok(DmInflightGuard { table })
             }
-            let st = self.state.lock();
-            match st.phase {
-                DmPhase::Open => {
-                    let table = Arc::clone(st.active.as_ref().ok_or(BlockError::Offline)?);
-                    table.inflight.fetch_add(1, Ordering::AcqRel);
-                    return Ok(DmInflightGuard { table });
-                }
-                DmPhase::Suspending
-                | DmPhase::Suspended
-                | DmPhase::Reloading {
-                    was_suspended: true,
-                    ..
-                } => return Err(BlockError::Suspended),
-                DmPhase::Removing => return Err(BlockError::Offline),
-                DmPhase::Reloading {
-                    was_suspended: false,
-                    ..
-                } => {
-                    drop(st);
-                    crate::dm_wait_yield();
-                }
-            }
+            DmPhase::Suspending
+            | DmPhase::Suspended
+            | DmPhase::Reloading {
+                live_open: false, ..
+            } => Err(BlockError::Suspended),
+            DmPhase::Removing => Err(BlockError::Offline),
         }
     }
 
@@ -2944,7 +3043,7 @@ impl DmDevice {
                 ) => {
                     core::ptr::eq(Arc::as_ptr(t1) as *const (), Arc::as_ptr(t2) as *const ())
                         && s1.checked_add(cur_off) == s2.checked_add(next_off)
-                        && iv1.checked_add(cur_off) == iv2.checked_add(next_off)
+                        && iv1 == iv2
                         && Self::ct_eq_32(k1, k2)
                 }
                 (DmTargetKind::Zero, DmTargetKind::Zero)
@@ -3085,8 +3184,12 @@ impl DmDevice {
         }
 
         // Resume or live atomic reload.
-        // Phase 1: validate and reserve `Reloading { generation, was_suspended }`.
-        let (cand_gen, was_suspended, drain_target, cand_table) = {
+        // Phase 1: validate and reserve `Reloading { generation, was_suspended, live_open }`.
+        // Keep table pins outside `_graph` so even early `?` returns drop
+        // `Arc<DmTable>` strictly AFTER `DM_GRAPH_LOCK` is released.
+        let mut phase1_cur: Option<Arc<DmTable>> = None;
+        let mut phase1_next: Option<Arc<DmTable>> = None;
+        let (cand_gen, was_suspended, live_open) = {
             let _graph = DM_GRAPH_LOCK.lock();
             let (cur_opt, next_opt, protected, active_deps, staged_deps, was_susp) = {
                 let mut st = self.state.lock();
@@ -3113,32 +3216,43 @@ impl DmDevice {
                 }
             };
             let (gen, next_tbl) = next_opt.ok_or(BlockError::Invalid)?;
+            phase1_cur = cur_opt;
+            phase1_next = Some(next_tbl);
+            let next_ref = phase1_next.as_deref().ok_or(BlockError::Invalid)?;
             Self::validate_reload_compatibility(
-                cur_opt.as_deref(),
-                &next_tbl,
+                phase1_cur.as_deref(),
+                next_ref,
                 protected,
                 active_deps,
                 staged_deps,
             )?;
-            verify_table_stack_depth(&next_tbl)?;
-            revalidate_backing_writability_locked(&next_tbl)?;
+            verify_table_stack_depth(next_ref)?;
+            revalidate_backing_writability_locked(next_ref)?;
+            let live_open = !was_susp
+                && phase1_cur
+                    .as_deref()
+                    .is_some_and(|c| Self::preserves_prefix_mapping(c, next_ref));
             let mut st = self.state.lock();
             self.set_phase_locked(
                 &mut st,
                 DmPhase::Reloading {
                     generation: gen,
                     was_suspended: was_susp,
+                    live_open,
                 },
             );
-            (gen, was_susp, cur_opt, next_tbl)
+            (gen, was_susp, live_open)
         };
+        let drain_target = phase1_cur;
+        let cand_table = phase1_next.ok_or(BlockError::Invalid)?;
 
-        let restore_phase = |this: &DmDevice, was_susp: bool, expected_gen: u64| {
+        let restore_phase = |this: &DmDevice, was_susp: bool, live: bool, expected_gen: u64| {
             let mut st = this.state.lock();
             if st.phase
                 == (DmPhase::Reloading {
                     generation: expected_gen,
                     was_suspended: was_susp,
+                    live_open: live,
                 })
             {
                 let stable = if was_susp {
@@ -3150,13 +3264,22 @@ impl DmDevice {
             }
         };
 
-        // Phase 2: drain old-generation in-flight I/O and establish a strict
-        // durability barrier on writable old backing targets outside all locks.
+        // Phase 2: establish a durability barrier on writable old backing
+        // targets strictly outside all locks.
+        // - For `live_open` (all mounted reloads + unmounted prefix-preserving
+        //   growth), `begin_io()` keeps running without stalling during flush;
+        //   remaining `old_table.inflight` requests drain in Phase 4 after the
+        //   atomic swap before `old_table` is dropped.
+        // - For `!live_open` (suspended resume or unmounted backing replacement),
+        //   `begin_io()` rejects new I/O immediately with `Suspended`, so we
+        //   drain old in-flight I/O before flushing and swapping.
         if let Some(ref old_table) = drain_target {
-            Self::drain_table_inflight(old_table);
+            if !live_open {
+                Self::drain_table_inflight(old_table);
+            }
             if !old_table.read_only {
                 if let Err(err) = old_table.flush_backing_targets() {
-                    restore_phase(self, was_suspended, cand_gen);
+                    restore_phase(self, was_suspended, live_open, cand_gen);
                     return Err(err);
                 }
             }
@@ -3165,6 +3288,7 @@ impl DmDevice {
         // Phase 3: commit exact reserved generation under `DM_GRAPH_LOCK`,
         // transferring mounted protection across the child-set difference and
         // promoting backing DM dependent leases `LEASE_STAGED -> LEASE_ACTIVE`.
+        let mut _phase3_cur: Option<Arc<DmTable>> = None;
         let (committed_counts, retired) = {
             let _graph = DM_GRAPH_LOCK.lock();
             let (cur_opt, protected, active_deps, staged_deps, gen_matches) = {
@@ -3173,6 +3297,7 @@ impl DmDevice {
                     == (DmPhase::Reloading {
                         generation: cand_gen,
                         was_suspended,
+                        live_open,
                     });
                 let matches_inactive = st
                     .inactive
@@ -3186,49 +3311,50 @@ impl DmDevice {
                     matches_phase && matches_inactive,
                 )
             };
+            _phase3_cur = cur_opt;
             if !gen_matches {
-                restore_phase(self, was_suspended, cand_gen);
+                restore_phase(self, was_suspended, live_open, cand_gen);
                 return Err(BlockError::Busy);
             }
             if let Err(err) = Self::validate_reload_compatibility(
-                cur_opt.as_deref(),
+                _phase3_cur.as_deref(),
                 &cand_table,
                 protected,
                 active_deps,
                 staged_deps,
             ) {
-                restore_phase(self, was_suspended, cand_gen);
+                restore_phase(self, was_suspended, live_open, cand_gen);
                 return Err(err);
             }
             if let Err(err) = verify_table_stack_depth(&cand_table) {
-                restore_phase(self, was_suspended, cand_gen);
+                restore_phase(self, was_suspended, live_open, cand_gen);
                 return Err(err);
             }
             if let Err(err) = revalidate_backing_writability_locked(&cand_table) {
-                restore_phase(self, was_suspended, cand_gen);
+                restore_phase(self, was_suspended, live_open, cand_gen);
                 return Err(err);
             }
 
             let (added_children, removed_children) = if protected {
-                let old_children: &[Arc<dyn BlockDevice>] = cur_opt
+                let old_children: &[Arc<dyn BlockDevice>] = _phase3_cur
                     .as_deref()
                     .map_or(&[], |t| t.unique_backing_dms.as_slice());
                 let added = match diff_unique_dms(&cand_table.unique_backing_dms, old_children) {
                     Ok(v) => v,
                     Err(err) => {
-                        restore_phase(self, was_suspended, cand_gen);
+                        restore_phase(self, was_suspended, live_open, cand_gen);
                         return Err(err);
                     }
                 };
                 let removed = match diff_unique_dms(old_children, &cand_table.unique_backing_dms) {
                     Ok(v) => v,
                     Err(err) => {
-                        restore_phase(self, was_suspended, cand_gen);
+                        restore_phase(self, was_suspended, live_open, cand_gen);
                         return Err(err);
                     }
                 };
                 if let Err(err) = propagate_protection_delta_locked(&added, true) {
-                    restore_phase(self, was_suspended, cand_gen);
+                    restore_phase(self, was_suspended, live_open, cand_gen);
                     return Err(err);
                 }
                 (added, removed)
@@ -3268,7 +3394,15 @@ impl DmDevice {
             )
         };
 
-        // Drop retired table strictly outside `DM_GRAPH_LOCK` and `state`.
+        // Phase 4: for `live_open` reloads, wait for any requests that entered
+        // `old_active` before the atomic swap to finish (strictly outside all
+        // locks, safely yielding via `dm_wait_yield()`) BEFORE dropping
+        // `retired` and releasing its backing/partition/DM leases.
+        if live_open {
+            if let Some(ref old_active) = retired._active {
+                Self::drain_table_inflight(old_active);
+            }
+        }
         let retired_any = retired.has_tables();
         drop(retired);
         Ok((committed_counts, retired_any))
@@ -4097,7 +4231,7 @@ impl DmControlRegistry {
             .iter()
             .find(|s| !s.creating && s.name == name && !s.device.is_removing())
             .ok_or(BlockError::NotFound)?;
-        let (counts, _) = slot.device.snapshot_status_table(query_inactive)?;
+        let counts = slot.device.snapshot_status_counts(query_inactive)?;
         slot.try_info_from_counts(counts)
     }
 
@@ -4141,14 +4275,11 @@ impl DmControlRegistry {
     }
 
     /// List all published, non-removing DM devices using fallible allocations.
+    /// Reserves `self.slots.len()` (bounded by `MAX_DEVICES == 32`) upfront so
+    /// concurrent removal-rollback on a slot cannot exceed reserved capacity.
     pub fn try_list(&self) -> Result<Vec<DmSlotInfo>, BlockError> {
-        let live_count = self
-            .slots
-            .iter()
-            .filter(|s| !s.creating && !s.device.is_removing())
-            .count();
         let mut out = Vec::new();
-        out.try_reserve_exact(live_count)
+        out.try_reserve_exact(self.slots.len())
             .map_err(|_| BlockError::NoMem)?;
         for slot in &self.slots {
             if !slot.creating && !slot.device.is_removing() {
@@ -4368,7 +4499,10 @@ pub fn registry_table_status(
     query_inactive: bool,
     want_table: bool,
 ) -> Result<(DmSlotInfo, Vec<DmTargetSpecInfo>), BlockError> {
-    let (info, table_opt) = {
+    // Return `table_opt` alongside the fallible `info_res` so any cloned
+    // `Arc<DmTable>` is dropped strictly AFTER `GLOBAL_DM_REGISTRY` releases,
+    // even if `try_info_from_counts` fails with `NoMem`.
+    let (info_res, table_opt) = {
         let reg = GLOBAL_DM_REGISTRY.lock();
         let slot = reg
             .slots
@@ -4376,9 +4510,9 @@ pub fn registry_table_status(
             .find(|s| !s.creating && s.name == name)
             .ok_or(BlockError::NotFound)?;
         let (counts, table_opt) = slot.device.snapshot_status_table(query_inactive)?;
-        let info = slot.try_info_from_counts(counts)?;
-        (info, table_opt)
+        (slot.try_info_from_counts(counts), table_opt)
     };
+    let info = info_res?;
     let specs = match table_opt {
         Some(t) => t.try_specs_512(want_table)?,
         None => Vec::new(),
@@ -6707,32 +6841,49 @@ mod tests {
         susp_thr.join().expect("join suspend thread");
         dm.set_suspended(false).expect("resume");
 
-        // 2) `begin_io` invokes the registered yield hook while `HINT_DRAINING` is published.
-        let before_io = YIELD_CALLS.load(Ordering::Acquire);
-        dm.phase_hint.store(HINT_DRAINING, Ordering::Release);
-        let dm_io = Arc::clone(&dm);
-        let (io_tx, io_rx) = std::sync::mpsc::channel();
-        let io_thr = std::thread::spawn(move || {
-            let mut buf = [0u8; 512];
-            let res = dm_io.read_sync(0, &mut buf);
-            let _ = io_tx.send(res);
-        });
-        let deadline2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while YIELD_CALLS.load(Ordering::Acquire) == before_io {
-            assert!(
-                std::time::Instant::now() < deadline2,
-                "begin_io did not invoke dm_wait_yield during HINT_DRAINING"
+        // 2) `begin_io` MUST NEVER spin or yield: during `Reloading { live_open: true }`
+        //    it admits I/O immediately without calling `dm_wait_yield()`, and during
+        //    `Reloading { live_open: false }` it returns `Suspended` immediately.
+        let before_live = YIELD_CALLS.load(Ordering::Acquire);
+        {
+            let mut st = dm.state.lock();
+            dm.set_phase_locked(
+                &mut st,
+                DmPhase::Reloading {
+                    generation: 99,
+                    was_suspended: false,
+                    live_open: true,
+                },
             );
-            std::thread::yield_now();
         }
-        dm.phase_hint.store(HINT_OPEN, Ordering::Release);
+        let mut buf = [0u8; 512];
+        assert_eq!(dm.read_sync(0, &mut buf), Ok(512));
         assert_eq!(
-            io_rx
-                .recv_timeout(std::time::Duration::from_secs(5))
-                .expect("io timeout"),
-            Ok(512)
+            YIELD_CALLS.load(Ordering::Acquire),
+            before_live,
+            "begin_io must never yield during live_open reload"
         );
-        io_thr.join().expect("join io thread");
+        {
+            let mut st = dm.state.lock();
+            dm.set_phase_locked(
+                &mut st,
+                DmPhase::Reloading {
+                    generation: 99,
+                    was_suspended: false,
+                    live_open: false,
+                },
+            );
+        }
+        assert_eq!(dm.read_sync(0, &mut buf), Err(BlockError::Suspended));
+        assert_eq!(
+            YIELD_CALLS.load(Ordering::Acquire),
+            before_live,
+            "begin_io must never yield during non-live reload"
+        );
+        {
+            let mut st = dm.state.lock();
+            dm.set_phase_locked(&mut st, DmPhase::Open);
+        }
     }
 
     #[test]
@@ -6923,5 +7074,137 @@ mod tests {
         assert_eq!(dm.write_sync(0, &payload), Err(BlockError::Io));
 
         assert!(registry_remove(name).is_ok());
+    }
+
+    #[test]
+    fn dm_mounted_crypt_split_and_coalesce_preserves_plaintext_and_rejects_shifted_iv() {
+        let _serial = crate::tests::BIO_TEST_LOCK.lock();
+        let backing = MemBlockDev::new("crypt-split-disk0", 16);
+        let key = [0x5Au8; 32];
+
+        let dm = DmDevice::try_new(
+            "dm-mounted-crypt-split",
+            512,
+            false,
+            alloc::vec![DmTableEntry {
+                logical_start: 0,
+                sector_count: 8,
+                kind: DmTargetKind::Crypt {
+                    target: backing.clone(),
+                    start_sector: 0,
+                    key,
+                    iv_offset: 0,
+                },
+            }],
+        )
+        .expect("create crypt dm");
+
+        // Write distinct plaintext into all 8 sectors before mounting.
+        let mut expected = [0u8; 8 * 512];
+        for s in 0..8usize {
+            expected[s * 512..(s + 1) * 512].fill(0x10 + s as u8);
+        }
+        assert_eq!(dm.write_sync(0, &expected), Ok(expected.len()));
+        dm.try_acquire_mount_holder().expect("mount crypt dm");
+
+        // 1) Splitting [0..8) into [0..4) (iv_offset=0) + [4..8) (iv_offset=4)
+        //    would shift effective IV on sector 4 from 4 to 8 -> MUST be rejected!
+        dm.stage_inactive_table(
+            512,
+            false,
+            alloc::vec![
+                DmTableEntry {
+                    logical_start: 0,
+                    sector_count: 4,
+                    kind: DmTargetKind::Crypt {
+                        target: backing.clone(),
+                        start_sector: 0,
+                        key,
+                        iv_offset: 0,
+                    },
+                },
+                DmTableEntry {
+                    logical_start: 4,
+                    sector_count: 4,
+                    kind: DmTargetKind::Crypt {
+                        target: backing.clone(),
+                        start_sector: 4,
+                        key,
+                        iv_offset: 4,
+                    },
+                },
+            ],
+        )
+        .expect("stage shifted-iv split");
+        assert_eq!(dm.reload_inactive_table(), Err(BlockError::Busy));
+
+        // 2) Splitting [0..8) with matching absolute-sector iv_offset=0 on both
+        //    segments preserves exact plaintext continuity -> MUST succeed!
+        dm.stage_inactive_table(
+            512,
+            false,
+            alloc::vec![
+                DmTableEntry {
+                    logical_start: 0,
+                    sector_count: 4,
+                    kind: DmTargetKind::Crypt {
+                        target: backing.clone(),
+                        start_sector: 0,
+                        key,
+                        iv_offset: 0,
+                    },
+                },
+                DmTableEntry {
+                    logical_start: 4,
+                    sector_count: 4,
+                    kind: DmTargetKind::Crypt {
+                        target: backing.clone(),
+                        start_sector: 4,
+                        key,
+                        iv_offset: 0,
+                    },
+                },
+            ],
+        )
+        .expect("stage continuous split");
+        dm.reload_inactive_table()
+            .expect("mounted crypt split with matching iv_offset succeeds");
+
+        let mut actual = [0u8; 8 * 512];
+        assert_eq!(dm.read_sync(0, &mut actual), Ok(actual.len()));
+        assert_eq!(
+            actual, expected,
+            "plaintext must remain identical after split"
+        );
+
+        // 3) Coalescing [0..4) + [4..8) back into [0..8) and extending [8..12)
+        //    MUST succeed and keep sectors [0..8) bit-for-bit identical!
+        dm.stage_inactive_table(
+            512,
+            false,
+            alloc::vec![DmTableEntry {
+                logical_start: 0,
+                sector_count: 12,
+                kind: DmTargetKind::Crypt {
+                    target: backing.clone(),
+                    start_sector: 0,
+                    key,
+                    iv_offset: 0,
+                },
+            }],
+        )
+        .expect("stage coalesce + grow");
+        dm.reload_inactive_table()
+            .expect("mounted crypt coalesce + grow succeeds");
+        assert_eq!(dm.capacity_sectors(), 12);
+
+        actual.fill(0);
+        assert_eq!(dm.read_sync(0, &mut actual), Ok(actual.len()));
+        assert_eq!(
+            actual, expected,
+            "plaintext must remain identical after coalesce + growth"
+        );
+
+        dm.release_mount_holder();
     }
 }

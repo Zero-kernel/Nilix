@@ -8813,8 +8813,11 @@ impl Drop for BlockMountLease {
                 }
             }
         }
-        crate::loopdev::on_block_mount_released(self.key, self.parent_key);
+        // Release partition and DM mount holders strictly BEFORE notifying
+        // loop autoclear so `try_begin_retire()` observes zero holders on the
+        // just-unmounted partition.
         Self::release_holders(&self.dm_holder, &self.part_holder);
+        crate::loopdev::on_block_mount_released(self.key, self.parent_key);
     }
 }
 

@@ -1058,6 +1058,16 @@ pub trait BlockDevice: Send + Sync {
         None
     }
 
+    /// Acquire a binding-lifetime lease while a Device Mapper table references
+    /// this backing device. Default no-op; implemented by loop devices so direct
+    /// Rust DM publication cannot race whole-loop detachment or rebinding.
+    fn try_acquire_dm_backing_lease(&self) -> Result<(), BlockError> {
+        Ok(())
+    }
+
+    /// Release a binding-lifetime lease acquired via [`Self::try_acquire_dm_backing_lease`].
+    fn release_dm_backing_lease(&self) {}
+
     /// Parent whole-disk name if this device is a partition (e.g. `"vda"` for `"vda1"`).
     fn parent_name(&self) -> Option<&str> {
         None
