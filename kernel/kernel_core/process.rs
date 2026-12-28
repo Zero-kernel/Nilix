@@ -8951,6 +8951,14 @@ static JOB_BANKS: [Mutex<JobBank>; JOB_BANK_COUNT] = [const {
     })
 }; JOB_BANK_COUNT];
 
+/// Per-thread-group `RLIMIT_NPROC` accounting state (`#450`) stored out-of-line
+/// in `.bss` indexed by the group's unique `JobSlot(u16)` so `ThreadGroup` stays
+/// within the 168-byte 1x boot `CoreProcess` PCB budget. Strict IRQ-safe leaf
+/// lock ordered after `SharedCredentials` / `Process` and strictly before
+/// `NPROC_COUNTS`. Always accessed through `with_nproc_irq_disabled`.
+static NPROC_GROUP_SLOTS: [Mutex<GroupNprocState>; PROCESS_ARC_CHARGE_SLOTS] =
+    [const { Mutex::new(GroupNprocState::const_empty()) }; PROCESS_ARC_CHARGE_SLOTS];
+
 #[derive(Debug)]
 struct JobSlot(u16);
 
@@ -8968,10 +8976,20 @@ impl JobSlot {
                 Some(Self((bank * 64 + bit) as u16))
             });
             if let Some(slot) = slot {
+                let fresh = GroupNprocState::default_new();
+                let old = with_nproc_irq_disabled(|| {
+                    core::mem::replace(&mut *slot.nproc().lock(), fresh)
+                });
+                drop(old);
                 return Ok(slot);
             }
         }
         Err(mm::HeapAdmissionError::ClassLimit)
+    }
+
+    #[inline]
+    fn nproc(&self) -> &'static Mutex<GroupNprocState> {
+        &NPROC_GROUP_SLOTS[self.0 as usize]
     }
 
     #[inline]
@@ -8986,6 +9004,13 @@ impl JobSlot {
 impl Drop for JobSlot {
     fn drop(&mut self) {
         let index = self.0 as usize;
+        let old = with_nproc_irq_disabled(|| {
+            core::mem::replace(
+                &mut *NPROC_GROUP_SLOTS[index].lock(),
+                GroupNprocState::const_empty(),
+            )
+        });
+        drop(old);
         with_irq_safe_lock(&JOB_BANKS[index / 64], |state| {
             let bit = index % 64;
             state.jobs[bit] = JobGroup::NONE;
@@ -9204,11 +9229,6 @@ pub struct ThreadGroup {
     cpu_itimer_slot: core::sync::atomic::AtomicU8,
     /// Pending CPU-itimer delivery bits (`CPU_ITIMER_SIG_VTALRM` / `CPU_ITIMER_SIG_PROF`).
     itimer_pending_sigs: core::sync::atomic::AtomicU8,
-    /// Per-thread-group `RLIMIT_NPROC` accounting state (`#450`).
-    /// Strict IRQ-safe leaf lock ordered after `SharedCredentials` / `Process`
-    /// and strictly before `NPROC_COUNTS`. Always accessed through
-    /// `with_nproc_irq_disabled`.
-    pub(crate) nproc: Mutex<GroupNprocState>,
 }
 
 impl Drop for ThreadGroup {
@@ -9275,7 +9295,6 @@ impl ThreadGroup {
             itimer_debt_ms: core::sync::atomic::AtomicU32::new(0),
             cpu_itimer_slot: core::sync::atomic::AtomicU8::new(CPU_ITIMER_SLOT_NONE),
             itimer_pending_sigs: core::sync::atomic::AtomicU8::new(0),
-            nproc: Mutex::new(GroupNprocState::default_new()),
         })
     }
 
@@ -23596,6 +23615,22 @@ pub(crate) struct GroupNprocState {
 }
 
 impl GroupNprocState {
+    const fn const_empty() -> Self {
+        Self {
+            identity: None,
+            live_tasks: 0,
+            pending_tasks: 0,
+            uid_epoch: 0,
+            limit_epoch: 0,
+            last_uid_transition: None,
+            rlimit_nproc: RLimit {
+                rlim_cur: 0,
+                rlim_max: 0,
+            },
+            exec_frozen: false,
+        }
+    }
+
     fn default_new() -> Self {
         let default_nproc = default_rlimit_nproc();
         Self {
@@ -23770,7 +23805,7 @@ impl NprocReservation {
         bypass_limit: bool,
     ) -> Result<(Self, RLimit, u32), crate::syscall::SyscallError> {
         let (inherited_rlimit, parent_uid_epoch) = with_nproc_irq_disabled(|| {
-            let state = parent_group.nproc.lock();
+            let state = parent_group.nproc().lock();
             if expected_limit_epoch.is_some_and(|exp| exp != state.limit_epoch) {
                 return Err(NprocAcquireError::LimitExceeded);
             }
@@ -23810,7 +23845,7 @@ impl NprocReservation {
     /// and reserve 1 `pending_tasks` slot on `group` in `reserved`, returning
     /// `(reservation, admission_uid_epoch, admission_limit_epoch)`.
     ///
-    /// Reading `state.rlimit_nproc.rlim_cur` inside `group.nproc.lock()`
+    /// Reading `state.rlimit_nproc.rlim_cur` inside `group.nproc().lock()`
     /// guarantees admission never uses a stale pre-`prlimit64` limit snapshot.
     pub(crate) fn try_acquire_for_group(
         group: &Arc<ThreadGroup>,
@@ -23819,7 +23854,7 @@ impl NprocReservation {
     ) -> Result<(Self, u32, u64), crate::syscall::SyscallError> {
         let mut fallback = Some(fallback_identity);
         let result = with_nproc_irq_disabled(|| {
-            let mut state = group.nproc.lock();
+            let mut state = group.nproc().lock();
             if state.identity.is_none() {
                 state.identity = fallback.take();
             }
@@ -23866,7 +23901,7 @@ impl NprocReservation {
                     .take()
                     .expect("standalone NprocReservation already consumed");
                 let displaced = with_nproc_irq_disabled(|| {
-                    let mut state = proc.thread_group.nproc.lock();
+                    let mut state = proc.thread_group.nproc().lock();
                     debug_assert_eq!(state.live_tasks, 0);
                     debug_assert_eq!(state.pending_tasks, 0);
                     let old = state.identity.replace(identity);
@@ -23910,7 +23945,7 @@ impl Drop for NprocReservation {
             Self::PendingGroup(slot) => {
                 if let Some(group) = slot.take() {
                     let release_id = with_nproc_irq_disabled(|| {
-                        let mut state = group.nproc.lock();
+                        let mut state = group.nproc().lock();
                         debug_assert!(state.pending_tasks > 0);
                         state.pending_tasks = state.pending_tasks.saturating_sub(1);
                         let id = state.identity.clone();
@@ -23977,7 +24012,7 @@ impl NprocAdmission {
                     .expect("bootstrap identity present")
                     .build_chain(RLIM_INFINITY);
                 let install_res = with_nproc_irq_disabled(|| {
-                    let mut state = proc.thread_group.nproc.lock();
+                    let mut state = proc.thread_group.nproc().lock();
                     if state.identity.is_some() || state.live_tasks != 0 || state.pending_tasks != 0
                     {
                         return Err(crate::syscall::SyscallError::EAGAIN);
@@ -24083,7 +24118,7 @@ impl NprocRebindPlan {
         // Compute hierarchical target chain outside IRQ exclusion.
         let target_chain = target_identity.build_chain(RLIM_INFINITY);
         let need_pin = with_nproc_irq_disabled(|| {
-            let state = group.nproc.lock();
+            let state = group.nproc().lock();
             if check_exec_frozen && (state.exec_frozen || state.uid_epoch == u32::MAX) {
                 return Err(crate::syscall::SyscallError::EAGAIN);
             }
@@ -24149,7 +24184,7 @@ impl NprocRebindPlan {
             return Ok(NprocDisplaced::empty());
         };
         let displaced_old = with_nproc_irq_disabled(|| {
-            let mut state = armed.group.nproc.try_lock().ok_or(())?;
+            let mut state = armed.group.nproc().try_lock().ok_or(())?;
             let mut table = NPROC_COUNTS.try_lock().ok_or(())?;
             let target_identity = armed
                 .target_identity
@@ -24252,7 +24287,7 @@ impl NprocRebindPlan {
             ..
         } = armed;
         let displaced_old = with_nproc_irq_disabled(|| {
-            let mut state = group.nproc.lock();
+            let mut state = group.nproc().lock();
             let mut table = NPROC_COUNTS.lock();
             Self::apply_transfer_locked(
                 &mut state,
@@ -24423,20 +24458,25 @@ pub(crate) fn enforced_nproc_rlimit(
 
 impl ThreadGroup {
     #[inline]
+    pub(crate) fn nproc(&self) -> &'static Mutex<GroupNprocState> {
+        self.job.nproc()
+    }
+
+    #[inline]
     pub(crate) fn nproc_uid_epoch(&self) -> u32 {
-        with_nproc_irq_disabled(|| self.nproc.lock().uid_epoch)
+        with_nproc_irq_disabled(|| self.nproc().lock().uid_epoch)
     }
 
     /// Read the authoritative thread-group-shared `RLIMIT_NPROC` pair.
     #[inline]
     pub(crate) fn rlimit_nproc(&self) -> RLimit {
-        with_nproc_irq_disabled(|| self.nproc.lock().rlimit_nproc)
+        with_nproc_irq_disabled(|| self.nproc().lock().rlimit_nproc)
     }
 
     /// Read the authoritative thread-group-shared `RLIMIT_NPROC` soft limit.
     #[inline]
     pub(crate) fn rlimit_nproc_cur(&self) -> u64 {
-        with_nproc_irq_disabled(|| self.nproc.lock().rlimit_nproc.rlim_cur)
+        with_nproc_irq_disabled(|| self.nproc().lock().rlimit_nproc.rlim_cur)
     }
 
     /// Read the authoritative thread-group-shared `RLIMIT_NPROC` pair together
@@ -24445,7 +24485,7 @@ impl ThreadGroup {
     #[inline]
     pub(crate) fn rlimit_nproc_with_epoch(&self) -> (RLimit, u64) {
         with_nproc_irq_disabled(|| {
-            let state = self.nproc.lock();
+            let state = self.nproc().lock();
             (state.rlimit_nproc, state.limit_epoch)
         })
     }
@@ -24455,7 +24495,7 @@ impl ThreadGroup {
     #[inline]
     pub(crate) fn set_rlimit_nproc(&self, new_rlimit: RLimit) {
         with_nproc_irq_disabled(|| {
-            let mut state = self.nproc.lock();
+            let mut state = self.nproc().lock();
             if state.rlimit_nproc.rlim_cur != new_rlimit.rlim_cur
                 || state.rlimit_nproc.rlim_max != new_rlimit.rlim_max
             {
@@ -24468,20 +24508,20 @@ impl ThreadGroup {
     #[inline]
     pub(crate) fn clear_exec_nproc_freeze(&self) {
         with_nproc_irq_disabled(|| {
-            self.nproc.lock().exec_frozen = false;
+            self.nproc().lock().exec_frozen = false;
         });
     }
 
     #[cfg(test)]
     #[inline]
     pub(crate) fn is_exec_nproc_frozen(&self) -> bool {
-        with_nproc_irq_disabled(|| self.nproc.lock().exec_frozen)
+        with_nproc_irq_disabled(|| self.nproc().lock().exec_frozen)
     }
 
     fn reset_nproc_for_recycle(&self) {
         let default_nproc = default_rlimit_nproc();
         let old = with_nproc_irq_disabled(|| {
-            let mut state = self.nproc.lock();
+            let mut state = self.nproc().lock();
             debug_assert_eq!(
                 state.live_tasks, 0,
                 "recycled ThreadGroup has live_tasks > 0"
@@ -24508,7 +24548,7 @@ impl ThreadGroup {
 
     fn release_lingering_nproc_on_drop(&self) {
         let lingering = with_nproc_irq_disabled(|| {
-            let mut state = self.nproc.lock();
+            let mut state = self.nproc().lock();
             let live = state.live_tasks;
             let pending = state.pending_tasks;
             state.live_tasks = 0;
@@ -24550,7 +24590,7 @@ impl Process {
         }
         let user_ns = &self.user_ns;
         let frozen_uid = with_nproc_irq_disabled(|| {
-            let mut state = self.thread_group.nproc.lock();
+            let mut state = self.thread_group.nproc().lock();
             debug_assert!(state.live_tasks > 0, "freeze_nproc_on_exit live_tasks == 0");
             state.live_tasks = state.live_tasks.saturating_sub(1);
             state.identity.as_ref().map(|id| {
@@ -24585,7 +24625,7 @@ impl Process {
             ))),
             NPROC_KIND_LIVE_GROUP => {
                 let id = with_nproc_irq_disabled(|| {
-                    let mut state = self.thread_group.nproc.lock();
+                    let mut state = self.thread_group.nproc().lock();
                     debug_assert!(
                         state.live_tasks > 0,
                         "detach_nproc_for_release live_tasks == 0"
@@ -24597,7 +24637,7 @@ impl Process {
             }
             NPROC_KIND_PENDING_GROUP => {
                 let id = with_nproc_irq_disabled(|| {
-                    let mut state = self.thread_group.nproc.lock();
+                    let mut state = self.thread_group.nproc().lock();
                     debug_assert!(
                         state.pending_tasks > 0,
                         "detach_nproc_for_release pending_tasks == 0"
@@ -24642,7 +24682,7 @@ impl Process {
     /// through the subsequent infallible [`Self::commit_pending_nproc_locked`]
     /// so no concurrent `SharedCredentials::mutate` (`set*uid`) can advance
     /// `uid_epoch` in the interim. Reads the authoritative `state.rlimit_nproc`
-    /// directly under `group.nproc.lock()`.
+    /// directly under `group.nproc().lock()`.
     ///
     /// On success, updates `self.nproc_data` to `state.uid_epoch` while keeping
     /// the child in `NPROC_KIND_PENDING_GROUP` (`reserved`) so any later failure
@@ -24658,7 +24698,7 @@ impl Process {
         }
         let admission_epoch = self.nproc_data;
         let validated_epoch = with_nproc_irq_disabled(|| {
-            let state = self.thread_group.nproc.lock();
+            let state = self.thread_group.nproc().lock();
             debug_assert!(
                 state.pending_tasks > 0,
                 "revalidate_pending_nproc_thread pending_tasks == 0"
@@ -24696,7 +24736,7 @@ impl Process {
         }
         let expected_epoch = self.nproc_data;
         let uid_epoch = with_nproc_irq_disabled(|| {
-            let mut state = self.thread_group.nproc.lock();
+            let mut state = self.thread_group.nproc().lock();
             debug_assert!(
                 state.pending_tasks > 0,
                 "commit_pending_nproc pending_tasks == 0"
@@ -24734,7 +24774,7 @@ impl Process {
         new_rlimit: RLimit,
         can_raise_max: bool,
     ) -> Result<(RLimit, bool), crate::syscall::SyscallError> {
-        let nproc_lock = &self.thread_group.nproc;
+        let nproc_lock = self.thread_group.nproc();
         let rlimits = &mut self.rlimits;
         let nproc_flags = &mut self.nproc_flags;
         let nproc_data = &mut self.nproc_data;
@@ -24782,7 +24822,7 @@ impl Process {
     /// `group.nproc.uid_epoch` past `expected_epoch`. Borrows disjoint PCB
     /// fields so no `Arc` is cloned or dropped inside IRQ exclusion.
     pub(crate) fn clear_nproc_exceeded_if_epoch_matches_locked(&mut self, expected_epoch: u32) {
-        let nproc_lock = &self.thread_group.nproc;
+        let nproc_lock = self.thread_group.nproc();
         let nproc_flags = &mut self.nproc_flags;
         let nproc_data = &mut self.nproc_data;
         with_nproc_irq_disabled(|| {
@@ -24819,7 +24859,7 @@ pub(crate) fn check_execve_nproc_exceeded(
     let mut proc = proc_arc.lock();
     let group = Arc::clone(&proc.thread_group);
     let check_res = with_nproc_irq_disabled(|| {
-        let state = group.nproc.lock();
+        let state = group.nproc().lock();
         let rlim_cur = state.rlimit_nproc.rlim_cur;
         proc.sync_nproc_exceeded_locked(&state);
         if !proc.nproc_exceeded() {
@@ -24859,7 +24899,7 @@ pub(crate) fn check_and_freeze_exec_nproc(
     let _auth = creds_arc.begin_authorization();
     let mut proc = proc_arc.lock();
     let check_res = with_nproc_irq_disabled(|| {
-        let mut state = group.nproc.lock();
+        let mut state = group.nproc().lock();
         let rlim_cur = state.rlimit_nproc.rlim_cur;
         proc.sync_nproc_exceeded_locked(&state);
         if proc.nproc_exceeded() {
@@ -39765,6 +39805,10 @@ mod process_hotpath_tests {
             core::mem::size_of::<MmState>() <= 888,
             "MmState size must stay within the 888-byte 1x boot CoreProcess budget"
         );
+        assert!(
+            core::mem::size_of::<ThreadGroup>() <= 168,
+            "ThreadGroup size must stay within the 168-byte 1x boot CoreProcess budget"
+        );
     }
 
     #[test]
@@ -41480,7 +41524,10 @@ mod cap_clone_reconcile_tests {
         assert_eq!(nproc_count_for((b_id, LEAF_HOST_UID)), 1);
         assert_eq!(nproc_count_for((a_id, CREATOR_B_HOST_UID)), 1);
         assert_eq!(nproc_count_for((root_id, CREATOR_A_HOST_UID)), 1);
-        assert_eq!(with_nproc_irq_disabled(|| group.nproc.lock().uid_epoch), 0);
+        assert_eq!(
+            with_nproc_irq_disabled(|| group.nproc().lock().uid_epoch),
+            0
+        );
         drop(pcb);
         assert_eq!(nproc_count_for((b_id, LEAF_HOST_UID)), 0);
         assert_eq!(nproc_count_for((a_id, CREATOR_B_HOST_UID)), 0);
@@ -42012,7 +42059,7 @@ mod cap_clone_reconcile_tests {
 
         // 3. Epoch saturation (`u32::MAX`) fails closed with EAGAIN (preventing ABA).
         with_nproc_irq_disabled(|| {
-            group.nproc.lock().uid_epoch = u32::MAX;
+            group.nproc().lock().uid_epoch = u32::MAX;
         });
         assert_eq!(
             NprocRebindPlan::prepare_uid_change(&group, &iso_ns, 6003).err(),
@@ -42216,7 +42263,7 @@ mod cap_clone_reconcile_tests {
         let mut plan = NprocRebindPlan::prepare_namespace_change(&group, &ns_b, LEAF_RUID)
             .expect("prepare retry plan");
         {
-            let _held_group = group.nproc.lock();
+            let _held_group = group.nproc().lock();
             assert!(
                 plan.try_commit_namespace_only().is_err(),
                 "contended group.nproc must fail try_commit without blocking"
@@ -42741,7 +42788,7 @@ mod cap_clone_reconcile_tests {
             assert_eq!(p.thread_group.nproc_uid_epoch(), 0);
             assert!(!p.thread_group.is_exec_nproc_frozen());
             assert_eq!(p.thread_group.rlimit_nproc_cur(), default_rlimit_nproc());
-            let state = p.thread_group.nproc.lock();
+            let state = p.thread_group.nproc().lock();
             assert!(state.identity.is_none());
             assert_eq!(state.live_tasks, 0);
             assert_eq!(state.pending_tasks, 0);
