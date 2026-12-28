@@ -320,6 +320,20 @@ pub fn register_soft_progress_callback(
     x86_64::instructions::interrupts::without_interrupts(|| SOFT_PROGRESS_CBS.lock().register(cb))
 }
 
+/// Hosted test helper: register a soft-progress callback without executing
+/// privileged `cli`/`sti`, and allow restoring `PROCESS_DEFERRED_WORK_READY`.
+#[cfg(test)]
+pub(crate) fn register_soft_progress_callback_for_test(
+    cb: SoftProgressCallback,
+) -> Result<(), CallbackRegistrationError> {
+    SOFT_PROGRESS_CBS.lock().register(cb)
+}
+
+#[cfg(test)]
+pub(crate) fn set_process_deferred_work_ready_for_test(ready: bool) {
+    PROCESS_DEFERRED_WORK_READY.store(ready, Ordering::Release);
+}
+
 /// Request process-safe deferred work from IRQ context.
 #[inline]
 pub fn request_soft_progress_from_irq() {
@@ -876,6 +890,22 @@ pub fn cond_resched() -> bool {
         return false;
     }
     let cpu = current_cpu();
+    let interrupts_enabled = {
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::are_enabled()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            true
+        }
+    };
+    if interrupts_enabled && cpu.preemptible() && !cpu.in_irq() && !crate::softirq::in_softirq() {
+        trace::watchdog::cpu_heartbeat(
+            cpu_local::current_cpu_id(),
+            crate::time::monotonic_ns() / 1_000_000,
+        );
+    }
     let need = cpu.need_resched.load(Ordering::Relaxed);
     let lazy = !need && cpu.need_resched_lazy();
     let irq_pending = !need && !lazy && irq_resched_pending_slot().load(Ordering::Relaxed);

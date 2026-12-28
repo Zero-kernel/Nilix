@@ -23,6 +23,7 @@ SECTIONS {
     .text : AT(KERNEL_PHYS_BASE) {
         PROVIDE(text_start = .);
         *(.text._start)  /* 确保 _start 在最前面 */
+        *(.text.kprobe_selftest)  /* 独立于 probe/arch/livepatch 黑名单区间 */
         *(.text .text.*)
         . = ALIGN(4096);  /* 页对齐 */
         PROVIDE(text_end = .);
@@ -54,6 +55,40 @@ SECTIONS {
         PROVIDE(rodata_end = .);
     }
 
+    /* Static PIE: keep relocation targets in a writable PT_LOAD until the
+     * bootloader has applied .rela.dyn. The kernel seals these pages RO+NX
+     * before SMP. Capture all GNU_RELRO-eligible sections before `.kpti.data`
+     * and the broad `.data.*` wildcard, preserving ELF section types. */
+    . = ALIGN(4096);
+    PROVIDE(data_rel_ro_start = .);
+    .data.rel.ro : AT(KERNEL_PHYS_BASE + (ADDR(.data.rel.ro) - KERNEL_TEXT_BASE)) ALIGN(4096) {
+        *(.data.rel.ro .data.rel.ro.*)
+        *(.got .got.plt)
+    }
+    .init_array : AT(KERNEL_PHYS_BASE + (ADDR(.init_array) - KERNEL_TEXT_BASE)) {
+        KEEP(*(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*)))
+        KEEP(*(.init_array))
+    }
+    .fini_array : AT(KERNEL_PHYS_BASE + (ADDR(.fini_array) - KERNEL_TEXT_BASE)) {
+        KEEP(*(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*)))
+        KEEP(*(.fini_array))
+    }
+    .ctors : AT(KERNEL_PHYS_BASE + (ADDR(.ctors) - KERNEL_TEXT_BASE)) {
+        KEEP(*(.ctors))
+    }
+    .dtors : AT(KERNEL_PHYS_BASE + (ADDR(.dtors) - KERNEL_TEXT_BASE)) {
+        KEEP(*(.dtors))
+    }
+    .dynamic : AT(KERNEL_PHYS_BASE + (ADDR(.dynamic) - KERNEL_TEXT_BASE)) {
+        *(.dynamic)
+    }
+    . = ALIGN(4096);
+    PROVIDE(data_rel_ro_end = .);
+
+    ASSERT((data_rel_ro_start & 0xFFF) == 0, "data_rel_ro_start must be 4 KiB aligned")
+    ASSERT((data_rel_ro_end & 0xFFF) == 0, "data_rel_ro_end must be 4 KiB aligned")
+    ASSERT(data_rel_ro_start >= rodata_end, "RELRO must not overlap .rodata")
+
     /* Full KPTI entry-island initialized data (SYSCALL_PERCPU, PER_CPU_TSS,
      * PER_CPU_GDT, IDT_STORAGE). Placed before `.data` so `*(.data.kpti*)` is
      * captured before `*(.data .data.*)` and starts on its own 4 KiB page. */
@@ -64,6 +99,7 @@ SECTIONS {
         . = ALIGN(4096);
         PROVIDE(kpti_data_end = .);
     }
+    ASSERT(data_rel_ro_end <= kpti_data_start, "RELRO must not overlap .kpti.data")
 
     . = ALIGN(4096);
     .data : AT(KERNEL_PHYS_BASE + (ADDR(.data) - KERNEL_TEXT_BASE)) {

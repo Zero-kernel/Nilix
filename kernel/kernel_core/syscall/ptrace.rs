@@ -505,6 +505,7 @@ pub(crate) fn write_tracee_regs(
     proc.ptrace_orig_rax = new_regs.words[15];
     proc.fs_base = new_fs_base;
     proc.gs_base = new_gs_base;
+    crate::probes::cancel_uprobe_step_if_rip_changed(proc.pid, new_rip);
     Ok(())
 }
 
@@ -954,8 +955,8 @@ fn peek_tracee_word(
                             Some((Arc::clone(region), index))
                         });
                     if let Some((region, index)) = shared_lookup {
-                        let res = region.with_slots(|slots| -> Result<(), SyscallError> {
-                            if let Some(shared) = slots[index] {
+                        let res = region.with_slot_ref(index, |slot| -> Result<(), SyscallError> {
+                            if let Some(shared) = slot {
                                 let phys = PhysAddr::new(shared.phys_addr as u64) + page_off as u64;
                                 let direct = mm::try_phys_to_virt(phys, chunk as u64)
                                     .ok_or(SyscallError::EIO)?;
@@ -1349,8 +1350,8 @@ fn poke_tracee_word(
                             if !writable {
                                 ChunkOutcome::Err(SyscallError::EIO)
                             } else {
-                                region.with_slots(|slots| {
-                                    if let Some(shared) = slots[index] {
+                                region.with_slot_mut(index, |slot| {
+                                    if let Some(shared) = *slot {
                                         let phys = PhysAddr::new(shared.phys_addr as u64)
                                             + page_off as u64;
                                         let Some(direct) = mm::try_phys_to_virt(phys, chunk as u64)
@@ -1411,7 +1412,7 @@ fn poke_tracee_word(
                                         page_slice.fill(0);
                                         page_slice[page_off..page_off + chunk]
                                             .copy_from_slice(&bytes[written..written + chunk]);
-                                        slots[index] = Some(SharedPage {
+                                        *slot = Some(SharedPage {
                                             phys_addr,
                                             owner: target_cgroup_id,
                                             secret_aliases: 0,
@@ -6352,8 +6353,8 @@ fn read_remote_vm_chunk(
                             Some((Arc::clone(region), index))
                         });
                     if let Some((region, index)) = shared_lookup {
-                        let res = region.with_slots(|slots| -> Result<(), SyscallError> {
-                            if let Some(shared) = slots[index] {
+                        let res = region.with_slot_ref(index, |slot| -> Result<(), SyscallError> {
+                            if let Some(shared) = slot {
                                 let phys = PhysAddr::new(shared.phys_addr as u64) + page_off as u64;
                                 let direct = mm::try_phys_to_virt(phys, chunk as u64)
                                     .ok_or(SyscallError::EFAULT)?;
@@ -6802,8 +6803,8 @@ fn write_remote_vm_chunk(
                         if !writable {
                             StepRes::Err(SyscallError::EFAULT)
                         } else {
-                            region.with_slots(|slots| {
-                                if let Some(shared) = slots[index] {
+                            region.with_slot_mut(index, |slot| {
+                                if let Some(shared) = *slot {
                                     let phys =
                                         PhysAddr::new(shared.phys_addr as u64) + page_off as u64;
                                     let Some(direct) = mm::try_phys_to_virt(phys, chunk as u64)
@@ -6856,7 +6857,7 @@ fn write_remote_vm_chunk(
                                     page_slice.fill(0);
                                     page_slice[page_off..page_off + chunk]
                                         .copy_from_slice(&src[written..written + chunk]);
-                                    slots[index] = Some(SharedPage {
+                                    *slot = Some(SharedPage {
                                         phys_addr,
                                         owner: target_cgroup_id,
                                         secret_aliases: 0,

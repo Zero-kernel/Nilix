@@ -2198,8 +2198,20 @@ pub fn rmap_stats() -> RmapStats {
 mod tests {
     use super::*;
 
+    // Thread-local test mapcount zones still publish anonymous residency
+    // into GLOBAL_LRU. Keep the entire scanned physical frame ranges disjoint,
+    // not merely the first frame, so parallel tests cannot count or remove
+    // each other's entries.
+    const OVERFLOW_ZONE_BASE: u64 = 0x1000_0000;
+    const OVERFLOW_ZONE_PAGES: usize = 40_000;
+    const BATCH_ZONE_BASE: u64 = 0x1A00_0000;
+    const BATCH_ZONE_PAGES: usize = 32;
+    const _: () =
+        assert!(OVERFLOW_ZONE_BASE + OVERFLOW_ZONE_PAGES as u64 * 4096 <= BATCH_ZONE_BASE);
+
     #[test]
     fn rmap_add_dedup_collect_and_remove_multi_as_mappings() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         let table = RmapTable::new_boxed();
         let frame = 0x0020_0000u64;
 
@@ -2338,6 +2350,7 @@ mod tests {
 
     #[test]
     fn rmap_shard_overflow_fails_closed_and_reclaims_slots() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         let table = RmapTable::new_boxed();
         let frame = 0x0040_0000u64;
         for i in 0..RMAP_SLOTS_PER_SHARD {
@@ -2368,8 +2381,8 @@ mod tests {
 
         // Verify per-frame anonymous mapcount metadata preserves exact anonymous
         // residency even when a shard saturates and drops rmap entries.
-        const TEST_BASE: u64 = 0x1000_0000;
-        const BACKING_PAGES: usize = 40_000;
+        const TEST_BASE: u64 = OVERFLOW_ZONE_BASE;
+        const BACKING_PAGES: usize = OVERFLOW_ZONE_PAGES;
         let backing: alloc::vec::Vec<AtomicU64> =
             (0..BACKING_PAGES).map(|_| AtomicU64::new(0)).collect();
         let mut shard0_frames = alloc::vec::Vec::new();
@@ -2425,6 +2438,7 @@ mod tests {
 
     #[test]
     fn rmap_per_frame_completeness_recovers_after_shard_overflow() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         const TEST_BASE: u64 = 0x2000_0000;
         const BACKING_PAGES: usize = 40_000;
         let backing: alloc::vec::Vec<AtomicU64> =
@@ -2534,6 +2548,7 @@ mod tests {
 
     #[test]
     fn rmap_sticky_overflow_survives_unrelated_and_duplicate_removal_misses() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         const TEST_BASE: u64 = 0x4000_0000;
         const BACKING_PAGES: usize = 40_000;
         let backing: alloc::vec::Vec<AtomicU64> =
@@ -2591,6 +2606,7 @@ mod tests {
 
     #[test]
     fn rmap_head_4k_overflow_isolated_from_interior_and_2m_overflow_persists_across_split() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         const TEST_BASE: u64 = 0x5000_0000; // 2 MiB aligned
         const BACKING_PAGES: usize = 40_000;
         let backing: alloc::vec::Vec<AtomicU64> =
@@ -2818,6 +2834,7 @@ mod tests {
 
     #[test]
     fn rmap_batch_clone_and_remove_4k_preserve_flags_and_lru_accounting() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         // 1. Local table: parent lookup (exact 4K anon, exact 4K file, covering 2M
         //    huge entry -> subpage, and miss fallback) + batched 4K removal.
         let table = RmapTable::new_boxed();
@@ -2902,8 +2919,8 @@ mod tests {
         // 2. Global table + ANON_MAPCOUNT zone: verify LRU accounting stays exact
         //    across batch clone (without spurious active promotion) and batch 4K removal,
         //    plus `check_anon_fallback` for a CoW-privatized MAP_PRIVATE file page.
-        const BASE: u64 = 0x7000_0000;
-        const PAGES: usize = 32;
+        const BASE: u64 = BATCH_ZONE_BASE;
+        const PAGES: usize = BATCH_ZONE_PAGES;
         let backing: alloc::vec::Vec<AtomicU64> = (0..PAGES).map(|_| AtomicU64::new(0)).collect();
         let gtable = RmapTable::new_boxed_with_global_meta();
         crate::memory::with_test_anon_mapcount_zone(BASE, &backing, || {
@@ -2981,6 +2998,7 @@ mod tests {
 
     #[test]
     fn rmap_counter_saturation_past_15bit_preserves_exact_lru_residency() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         const TEST_BASE: u64 = 0x9000_0000; // 2 MiB aligned, disjoint from all other tests
         const PAGES: usize = 1024;
         const FRAMES: usize = 9; // verifies arbitrary numbers of >32,767-alias frames in one shard

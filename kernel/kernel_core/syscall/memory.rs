@@ -573,18 +573,9 @@ mod res_2_mremap_tests {
                 lsm::set_ima_mode(self.0);
             }
         }
+        let _serial = crate::HOSTED_IMA_MODE_TEST_LOCK.lock();
         let _restore = Restore(lsm::ima_mode());
-        let subject = || {
-            Some(lsm::ProcessCtx {
-                pid: 7,
-                tgid: 7,
-                uid: 0,
-                gid: 0,
-                euid: 0,
-                egid: 0,
-                cap: None,
-            })
-        };
+        let subject = || Some(lsm::ProcessCtx::new(7, 7, 0, 0, 0, 0));
         let id = lsm::hash_ima_path("/lib/appraisal-test.so");
         let image: MappingBacking = Arc::new(Image(id, 0));
         let changed: MappingBacking = Arc::new(Image(id, 1));
@@ -3653,55 +3644,63 @@ fn try_demand_grow_user_stack_inner(
     // reservation, and floor a single transaction without any blocking re-lock.
     let mapped = unsafe {
         try_with_current_manager(VirtAddr::new(0), |manager| {
-            mm::buddy_allocator::try_with_allocator(|buddy| {
-                let mut frame_alloc =
-                    FaultStackFrameAllocator::new(buddy, &mut charge, MAX_GROW_PT_PAGES);
-                let mut outcome = FaultStackMapOutcome::new();
-                let flags = PageTableFlags::PRESENT
-                    | PageTableFlags::WRITABLE
-                    | PageTableFlags::USER_ACCESSIBLE
-                    | PageTableFlags::NO_EXECUTE;
+            mm::buddy_allocator::try_with_allocator_with_reserves(
+                mm::buddy_allocator::AllocClass::User,
+                |buddy, reserves| {
+                    let mut frame_alloc = FaultStackFrameAllocator::new(
+                        buddy,
+                        &mut charge,
+                        MAX_GROW_PT_PAGES,
+                        reserves,
+                    );
+                    let mut outcome = FaultStackMapOutcome::new();
+                    let flags = PageTableFlags::PRESENT
+                        | PageTableFlags::WRITABLE
+                        | PageTableFlags::USER_ACCESSIBLE
+                        | PageTableFlags::NO_EXECUTE;
 
-                // Publish only a top-down prefix. A fatal partial mapping can
-                // therefore lower the committed floor by exactly k pages; it
-                // never leaves a mapped island below an unmapped hole.
-                for page_index in 0..pages_to_map {
-                    let vaddr = VirtAddr::new((old_floor - (page_index + 1) * PAGE_SIZE) as u64);
-                    let page = Page::containing_address(vaddr);
-                    if manager.translate_addr(vaddr).is_some() {
-                        outcome.error = Some(SyscallError::EINVAL);
-                        break;
+                    // Publish only a top-down prefix. A fatal partial mapping can
+                    // therefore lower the committed floor by exactly k pages; it
+                    // never leaves a mapped island below an unmapped hole.
+                    for page_index in 0..pages_to_map {
+                        let vaddr =
+                            VirtAddr::new((old_floor - (page_index + 1) * PAGE_SIZE) as u64);
+                        let page = Page::containing_address(vaddr);
+                        if manager.translate_addr(vaddr).is_some() {
+                            outcome.error = Some(SyscallError::EINVAL);
+                            break;
+                        }
+                        let Some(frame) = frame_alloc.allocate_data_frame() else {
+                            outcome.error = Some(SyscallError::ENOMEM);
+                            outcome.exhausted_physical = true;
+                            break;
+                        };
+
+                        // The direct map is required under SMAP and makes zero-before-
+                        // publication explicit to both the compiler and x86 hardware.
+                        let direct = mm::phys_to_virt(frame.start_address());
+                        core::ptr::write_bytes(direct.as_mut_ptr::<u8>(), 0, PAGE_SIZE);
+                        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
+
+                        if manager
+                            .map_page(page, frame, flags, &mut frame_alloc)
+                            .is_err()
+                        {
+                            frame_alloc.deallocate_frame(frame);
+                            outcome.error = frame_alloc.take_error().or(Some(SyscallError::ENOMEM));
+                            outcome.exhausted_physical |= frame_alloc.exhausted_physical;
+                            break;
+                        }
+                        outcome.mapped_data_pages += 1;
                     }
-                    let Some(frame) = frame_alloc.allocate_data_frame() else {
-                        outcome.error = Some(SyscallError::ENOMEM);
-                        outcome.exhausted_physical = true;
-                        break;
-                    };
-
-                    // The direct map is required under SMAP and makes zero-before-
-                    // publication explicit to both the compiler and x86 hardware.
-                    let direct = mm::phys_to_virt(frame.start_address());
-                    core::ptr::write_bytes(direct.as_mut_ptr::<u8>(), 0, PAGE_SIZE);
-                    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::Release);
-
-                    if manager
-                        .map_page(page, frame, flags, &mut frame_alloc)
-                        .is_err()
-                    {
-                        frame_alloc.deallocate_frame(frame);
-                        outcome.error = frame_alloc.take_error().or(Some(SyscallError::ENOMEM));
-                        outcome.exhausted_physical |= frame_alloc.exhausted_physical;
-                        break;
+                    outcome.charged_pt_pages = frame_alloc.charged_pt_pages();
+                    outcome.exhausted_physical |= frame_alloc.exhausted_physical;
+                    if outcome.error.is_none() {
+                        outcome.error = frame_alloc.take_error();
                     }
-                    outcome.mapped_data_pages += 1;
-                }
-                outcome.charged_pt_pages = frame_alloc.charged_pt_pages();
-                outcome.exhausted_physical |= frame_alloc.exhausted_physical;
-                if outcome.error.is_none() {
-                    outcome.error = frame_alloc.take_error();
-                }
-                outcome
-            })
+                    outcome
+                },
+            )
         })
     };
 
@@ -3774,6 +3773,7 @@ impl FaultStackMapOutcome {
 pub(super) struct FaultStackFrameAllocator<'a, 'charge> {
     pub(super) inner: &'a mut mm::buddy_allocator::BuddyAllocator,
     pub(super) charge: &'charge mut cgroup::FaultMemoryCharge,
+    pub(super) reserves: mm::buddy_allocator::ZoneReserves,
     pub(super) charged_pt_pages: usize,
     pub(super) max_pt_pages: usize,
     pub(super) error: Option<SyscallError>,
@@ -3785,10 +3785,12 @@ impl<'a, 'charge> FaultStackFrameAllocator<'a, 'charge> {
         inner: &'a mut mm::buddy_allocator::BuddyAllocator,
         charge: &'charge mut cgroup::FaultMemoryCharge,
         max_pt_pages: usize,
+        reserves: mm::buddy_allocator::ZoneReserves,
     ) -> Self {
         Self {
             inner,
             charge,
+            reserves,
             charged_pt_pages: 0,
             max_pt_pages,
             error: None,
@@ -3797,7 +3799,7 @@ impl<'a, 'charge> FaultStackFrameAllocator<'a, 'charge> {
     }
 
     pub(super) fn allocate_data_frame(&mut self) -> Option<x86_64::structures::paging::PhysFrame> {
-        self.inner.alloc_pages(0)
+        self.inner.alloc_pages_with_reserve(0, self.reserves.user)
     }
 
     pub(super) fn deallocate_frame(&mut self, frame: x86_64::structures::paging::PhysFrame) {
@@ -3828,7 +3830,7 @@ unsafe impl x86_64::structures::paging::FrameAllocator<x86_64::structures::pagin
         }
         self.charged_pt_pages += 1;
 
-        let Some(frame) = self.inner.alloc_pages(0) else {
+        let Some(frame) = self.inner.alloc_pages_with_reserve(0, self.reserves.kernel) else {
             if self.charge.refund(PAGE_SIZE as u64).is_ok() {
                 self.charged_pt_pages -= 1;
             } else {
@@ -5406,6 +5408,55 @@ pub(crate) fn mmap_attach_shared_backing_slice(
     page_offset: usize,
     attach_token: Option<crate::ipc_sysv::ShmAttachToken>,
 ) -> Result<usize, SyscallError> {
+    mmap_attach_shared_backing_slice_inner(
+        addr_hint,
+        length_aligned,
+        prot,
+        fixed,
+        remap,
+        backing,
+        page_offset,
+        attach_token,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mmap_attach_secret_backing_slice(
+    addr_hint: usize,
+    length_aligned: usize,
+    prot: i32,
+    fixed: bool,
+    remap: bool,
+    backing: Arc<crate::fork::SharedAnonPages>,
+    page_offset: usize,
+    verify_memlock_ceiling: bool,
+) -> Result<usize, SyscallError> {
+    mmap_attach_shared_backing_slice_inner(
+        addr_hint,
+        length_aligned,
+        prot,
+        fixed,
+        remap,
+        backing,
+        page_offset,
+        None,
+        verify_memlock_ceiling,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mmap_attach_shared_backing_slice_inner(
+    addr_hint: usize,
+    length_aligned: usize,
+    prot: i32,
+    fixed: bool,
+    remap: bool,
+    backing: Arc<crate::fork::SharedAnonPages>,
+    page_offset: usize,
+    attach_token: Option<crate::ipc_sysv::ShmAttachToken>,
+    verify_memlock_ceiling: bool,
+) -> Result<usize, SyscallError> {
     if (prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0 {
         return Err(SyscallError::EACCES);
     }
@@ -5436,83 +5487,118 @@ pub(crate) fn mmap_attach_shared_backing_slice(
         evict_map_fixed_overlaps(&process, pid, addr_hint, length_aligned)?;
     }
 
-    let proc = process.lock();
-    let mm_arc = Arc::clone(&proc.mm);
-    let mut mm = mm_arc.lock();
-    if mm.fork_in_progress {
-        return Err(SyscallError::EAGAIN);
-    }
-    let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
-    if rlim_as != crate::process::RLIM_INFINITY {
-        let current_as = mm
-            .vm_charged_bytes
-            .saturating_add(mm.elf_charged_bytes)
-            .saturating_add(length_aligned as u64);
-        if current_as > rlim_as {
-            return Err(SyscallError::ENOMEM);
-        }
-    }
-    if mm.mmap_regions.len() >= runtime_max_map_count() {
-        return Err(SyscallError::ENOMEM);
-    }
-
-    let first = match arm {
-        MmapArm::Auto => auto_mmap_base(&mm, length_aligned)?,
-        MmapArm::Hint => addr_hint & !0xfff,
-        MmapArm::Exact | MmapArm::Fixed => addr_hint,
-    };
-    let (base, end, update_next) = match check_mmap_range(&mm, first, length_aligned) {
-        Ok(end) => (first, end, arm == MmapArm::Auto),
-        Err(error) => {
-            if let Some(errno) = mmap_range_errno(arm, error) {
-                return Err(errno);
+    // Keep any constructed `SharedAnonRegion` outside the `Process`/`MmState`
+    // lock scope so an error path never drops the final `SharedAnonPages`
+    // reference while spinlocks are held.
+    let mut drop_region_outside_locks: Option<Arc<crate::fork::SharedAnonRegion>> = None;
+    let attach_res = {
+        let proc = process.lock();
+        let mm_arc = Arc::clone(&proc.mm);
+        let mut mm = mm_arc.lock();
+        if mm.fork_in_progress {
+            Err(SyscallError::EAGAIN)
+        } else {
+            if verify_memlock_ceiling {
+                verify_current_mlock_within_limit(&proc, &mm)?;
             }
-            let auto_base = auto_mmap_base(&mm, length_aligned)?;
-            let auto_end = check_mmap_range(&mm, auto_base, length_aligned)
+            let rlim_as = proc.rlimits[crate::process::RLIMIT_AS].rlim_cur;
+            if rlim_as != crate::process::RLIM_INFINITY {
+                let current_as = mm
+                    .vm_charged_bytes
+                    .saturating_add(mm.elf_charged_bytes)
+                    .saturating_add(length_aligned as u64);
+                if current_as > rlim_as {
+                    return Err(SyscallError::ENOMEM);
+                }
+            }
+            if mm.mmap_regions.len() >= runtime_max_map_count() {
+                return Err(SyscallError::ENOMEM);
+            }
+
+            let first = match arm {
+                MmapArm::Auto => auto_mmap_base(&mm, length_aligned)?,
+                MmapArm::Hint => addr_hint & !0xfff,
+                MmapArm::Exact | MmapArm::Fixed => addr_hint,
+            };
+            let (base, end, update_next) = match check_mmap_range(&mm, first, length_aligned) {
+                Ok(end) => (first, end, arm == MmapArm::Auto),
+                Err(error) => {
+                    if let Some(errno) = mmap_range_errno(arm, error) {
+                        return Err(errno);
+                    }
+                    let auto_base = auto_mmap_base(&mm, length_aligned)?;
+                    let auto_end = check_mmap_range(&mm, auto_base, length_aligned)
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                    (auto_base, auto_end, true)
+                }
+            };
+
+            let shm_id = match attach_token.as_ref() {
+                Some(tok) => Some(tok.shm_id().ok_or(SyscallError::EINVAL)?),
+                None => None,
+            };
+
+            // Pre-reserve all map/PT capacity BEFORE moving `backing` into `region`
+            // so neither `mmap_regions` nor `shared_regions` insertion can fail on
+            // OOM and drop `region` while holding `Process`/`MmState` locks.
+            mm.reserve_shared_fault_pt(Some((base, length_aligned)))
                 .map_err(|_| SyscallError::ENOMEM)?;
-            (auto_base, auto_end, true)
+            if mm.mmap_regions.try_reserve(1).is_err() {
+                mm.reclaim_empty_shared_fault_pt_capacity();
+                return Err(SyscallError::ENOMEM);
+            }
+            if mm.shared_regions.try_reserve(1).is_err() {
+                mm.reclaim_empty_shared_fault_pt_capacity();
+                return Err(SyscallError::ENOMEM);
+            }
+
+            let page_count = length_aligned / 0x1000;
+            let region = match crate::fork::SharedAnonRegion::try_new_from_backing_slice(
+                base,
+                page_offset,
+                page_count,
+                prot,
+                backing,
+                shm_id,
+            ) {
+                Ok(r) => r,
+                Err(_) => {
+                    mm.reclaim_empty_shared_fault_pt_capacity();
+                    return Err(SyscallError::ENOMEM);
+                }
+            };
+            // Transfer single nattch ownership from `attach_token` to `region`: any
+            // subsequent failure drops `region` outside locks and calls `shm_on_detach`
+            // exactly once.
+            if let Some(tok) = attach_token {
+                let _ = tok.disarm();
+            }
+
+            let prot_flags = mmap_prot_to_flags(prot);
+            let entry =
+                MmapEntry::from_len_flags(length_aligned, prot_flags | MMAP_REGION_FLAG_SHARED);
+            if mm.mmap_regions.try_insert(base, entry).is_err() {
+                mm.reclaim_empty_shared_fault_pt_capacity();
+                drop_region_outside_locks = Some(region);
+                Err(SyscallError::ENOMEM)
+            } else if mm.shared_regions.try_insert(base, region).is_err() {
+                mm.mmap_regions.remove(&base);
+                mm.reclaim_empty_shared_fault_pt_capacity();
+                Err(SyscallError::ENOMEM)
+            } else {
+                if update_next {
+                    mm.next_mmap_addr = end;
+                }
+                mm.clear_madv_flags_range(base, end);
+                mm.clear_mbind_policies_range(base, end);
+                Ok(base)
+            }
         }
     };
-
-    let shm_id = match attach_token.as_ref() {
-        Some(tok) => Some(tok.shm_id().ok_or(SyscallError::EINVAL)?),
-        None => None,
-    };
-    let page_count = length_aligned / 0x1000;
-    let region = crate::fork::SharedAnonRegion::try_new_from_backing_slice(
-        base,
-        page_offset,
-        page_count,
-        prot,
-        backing,
-        shm_id,
-    )
-    .map_err(|_| SyscallError::ENOMEM)?;
-    // Transfer single nattch ownership from `attach_token` to `region`: any
-    // subsequent failure drops `region` and calls `shm_on_detach` exactly once.
-    if let Some(tok) = attach_token {
-        let _ = tok.disarm();
+    if let Some(region) = drop_region_outside_locks {
+        crate::fork::SharedAnonRegion::drop_preemptible(region);
     }
-    mm.reserve_shared_fault_pt(Some((base, length_aligned)))
-        .map_err(|_| SyscallError::ENOMEM)?;
-
-    let prot_flags = mmap_prot_to_flags(prot);
-    let entry = MmapEntry::from_len_flags(length_aligned, prot_flags | MMAP_REGION_FLAG_SHARED);
-    if mm.mmap_regions.try_insert(base, entry).is_err() {
-        mm.reclaim_empty_shared_fault_pt_capacity();
-        return Err(SyscallError::ENOMEM);
-    }
-    if mm.shared_regions.try_insert(base, region).is_err() {
-        mm.mmap_regions.remove(&base);
-        mm.reclaim_empty_shared_fault_pt_capacity();
-        return Err(SyscallError::ENOMEM);
-    }
-    if update_next {
-        mm.next_mmap_addr = end;
-    }
-    mm.clear_madv_flags_range(base, end);
-    mm.clear_mbind_policies_range(base, end);
-    Ok(base)
+    attach_res
 }
 
 /// Detach a SysV shared-memory segment previously attached at `addr`.
@@ -5654,6 +5740,9 @@ pub(super) fn sys_munmap_4k_fast_on_cpu(
         if let Some(end) = addr.checked_add(LENGTH) {
             if mm.is_range_sealed(addr, end) {
                 return Some(Err(SyscallError::EPERM));
+            }
+            if crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, addr, end) {
+                return Some(Err(SyscallError::EBUSY));
             }
             if mm.range_has_huge_policy(addr, end)
                 || (mm.thp_huge_pages_count > 0 && current_as_va_has_huge_2m(addr))
@@ -6087,9 +6176,12 @@ pub(super) fn sys_mmap(
     if !lsm::is_permissive_noop() {
         let proc = held_proc.as_ref().expect("held_proc initialized");
         let creds = proc.try_credentials_read().ok_or(SyscallError::EPERM)?;
+        let (audit_uid, audit_gid, audit_user_ns_id) =
+            crate::process::host_audit_ids_from_creds(&creds, &proc.user_ns);
         let ctx = lsm::ProcessCtx::from_fresh_credentials(
             proc.pid, proc.tgid, creds.uid, creds.gid, creds.euid, creds.egid,
         )
+        .map(|c| c.with_audit_ids(audit_uid, audit_gid, audit_user_ns_id))
         .ok_or(SyscallError::EPERM)?;
         drop(creds);
         if lsm::hook_memory_mmap(&ctx, addr as u64, length as u64, prot as u32, flags as u32)
@@ -6242,25 +6334,20 @@ pub(super) fn sys_mmap(
         };
         if let Some((secret_state, owner_cgroup)) = secretmem_extract {
             drop(held_proc);
-            let (backing, page_offset) = super::uring_security::init_secretmem_mmap_backing(
+            let res = super::uring_security::mmap_secretmem_fd(
+                &process,
                 &secret_state,
                 owner_cgroup,
-                offset as u64,
-                length_aligned,
-                is_shared,
-                prot,
-            )?;
-            drop(secret_state);
-            return mmap_attach_shared_backing_slice(
                 addr,
                 length_aligned,
+                offset as u64,
+                is_shared,
                 prot,
                 shape.fixed || shape.exact,
                 shape.fixed && !shape.exact,
-                backing,
-                page_offset,
-                None,
             );
+            drop(secret_state);
+            return res;
         }
     }
 
@@ -6724,7 +6811,9 @@ pub(super) fn sys_mmap(
             if !is_prot_none && !is_shared {
                 cgroup::uncharge_memory(proc.cgroup_id, length_aligned as u64);
             }
-            drop(shared_region);
+            if let Some(sr) = shared_region {
+                crate::fork::SharedAnonRegion::drop_preemptible(sr);
+            }
             mm.reclaim_empty_shared_fault_pt_capacity();
             // Phase D: site tag (E3) — Phase-1 VMA-map heap admission.
             #[cfg(debug_assertions)]
@@ -6743,7 +6832,9 @@ pub(super) fn sys_mmap(
                 .is_err()
             {
                 mm.mmap_regions.remove(&base);
-                drop(shared_region);
+                if let Some(sr) = shared_region {
+                    crate::fork::SharedAnonRegion::drop_preemptible(sr);
+                }
                 mm.reclaim_empty_shared_fault_pt_capacity();
                 return Err(SyscallError::ENOMEM);
             }
@@ -6775,7 +6866,9 @@ pub(super) fn sys_mmap(
                 if !is_prot_none && !is_shared {
                     cgroup::uncharge_memory(proc.cgroup_id, length_aligned as u64);
                 }
-                drop(shared_region);
+                if let Some(sr) = shared_region {
+                    crate::fork::SharedAnonRegion::drop_preemptible(sr);
+                }
                 mm.reclaim_empty_shared_fault_pt_capacity();
                 return Err(SyscallError::ENOMEM);
             }
@@ -7041,7 +7134,9 @@ pub(super) fn sys_mmap(
                 cgroup::uncharge_memory(rollback_cgroup_id, length_aligned as u64);
                 let error = populate_errno(failed.error);
                 drop(failed);
-                drop(shared_region);
+                if let Some(sr) = shared_region {
+                    crate::fork::SharedAnonRegion::drop_preemptible(sr);
+                }
                 return Err(error);
             }
         }
@@ -7098,7 +7193,9 @@ pub(super) fn sys_mmap(
                 let error = populate_errno(failed.error);
                 // Free-after-remove: the pruned tables reach the buddy only now.
                 drop(failed);
-                drop(shared_region);
+                if let Some(sr) = shared_region {
+                    crate::fork::SharedAnonRegion::drop_preemptible(sr);
+                }
                 return Err(error);
             }
             Ok(frames) => (frames, None, None),
@@ -7311,7 +7408,9 @@ pub(super) fn sys_mmap(
                 }
                 drop(detached_fr);
                 drop(mlock_shared_fr);
-                drop(shared_region);
+                if let Some(sr) = shared_region {
+                    crate::fork::SharedAnonRegion::drop_preemptible(sr);
+                }
                 drop(file_region);
                 return Err(err);
             }
@@ -7441,6 +7540,9 @@ fn sys_munmap_impl(
         // `mseal(462)` forbids unmapping any sealed interval.
         if mm.is_range_sealed(addr, end) {
             return Err(SyscallError::EPERM);
+        }
+        if crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, addr, end) {
+            return Err(SyscallError::EBUSY);
         }
         // Sample the resident high-water mark once at the top-level munmap entry
         // rather than rescanning `mmap_regions` for every VMA in a multi-VMA range.
@@ -7849,7 +7951,9 @@ fn sys_munmap_impl(
             }
             reclaim.drained = true;
 
-            drop(shared_region_to_drop);
+            if let Some(sr) = shared_region_to_drop {
+                crate::fork::SharedAnonRegion::drop_preemptible(sr);
+            }
             if let Some(ref fr) = file_region_to_drop {
                 fr.stage_dirty_shared_pages();
             }
@@ -8342,7 +8446,9 @@ fn sys_munmap_impl(
     // pin and first-toucher cgroup charges. Stage harvested dirty shared-file
     // pages while `file_region_to_drop` still holds its strong `Arc` so a
     // concurrent peer `msync(MS_SYNC)` cannot miss pages while `Drop` yields.
-    drop(shared_region_to_drop);
+    if let Some(sr) = shared_region_to_drop {
+        crate::fork::SharedAnonRegion::drop_preemptible(sr);
+    }
     if let Some(ref fr) = file_region_to_drop {
         fr.stage_dirty_shared_pages();
     }
@@ -8605,7 +8711,7 @@ fn check_shared_anon_mprotect(
 
 /// Complete a claimed shared-anonymous demotion after the PTE shootdown.
 /// Dropping MLOCKED and its charge is a single commit under MmState.
-fn commit_shared_anon_prot_none(mm: &mut crate::process::MmState, region_base: usize) {
+pub(super) fn commit_shared_anon_prot_none(mm: &mut crate::process::MmState, region_base: usize) {
     let Some(old) = mm.mmap_regions.get(&region_base).copied() else {
         return;
     };
@@ -8824,6 +8930,17 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
                 if mm.is_range_sealed(addr, addr.saturating_add(0x1000)) {
                     return Some(Err(SyscallError::EPERM));
                 }
+                let tgid = proc.tgid;
+                let mm_root_phys = proc.memory_space as u64;
+                if crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, addr, end) {
+                    return Some(Err(SyscallError::EBUSY));
+                }
+                if ((prot & PROT_EXEC) == 0 || (prot & PROT_WRITE) != 0)
+                    && crate::probes::has_armed_uprobe_in_range(tgid, mm_root_phys, addr, end)
+                {
+                    // Fall through to the slow path to disarm source uprobes outside locks.
+                    return None;
+                }
                 if mm.range_has_huge_policy(addr, end)
                     || (mm.thp_huge_pages_count > 0 && current_as_va_has_huge_2m(addr))
                     || (!mm.madv_flags.is_empty() && mm.range_has_madv_flags(addr, end, u8::MAX))
@@ -8964,8 +9081,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
     // we need frame allocation (PROT_NONE → real) or frame deallocation
     // (real → PROT_NONE).
     // Phase 0 operates on shared MmState via mm Arc.
-    let (prot_none_regions, real_regions, mm_arc, mm_root_phys) = {
+    let (prot_none_regions, real_regions, mm_arc, tgid, mm_root_phys) = {
         let proc = process.lock();
+        let tgid = proc.tgid;
         let mm_root_phys = proc.memory_space as u64;
         let mm_arc: Arc<crate::process::MmLock> = Arc::clone(&proc.mm);
         let mut mm = mm_arc.lock();
@@ -8975,6 +9093,9 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         }
         if mm.is_range_sealed(addr, end) {
             return Err(SyscallError::EPERM);
+        }
+        if crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, addr, end) {
+            return Err(SyscallError::EBUSY);
         }
 
         // First validate every overlapping shared VMA (O(log N + K))
@@ -9130,40 +9251,61 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             // order) and re-verify every invariant checked before dropping `mm` so a
             // concurrent `CLONE_VM` sibling cannot swap a read-only `MAP_SHARED` file,
             // sealed range, or in-flight fork/migration beneath this ELF/brk mprotect.
-            let mm_guard = mm_arc.lock();
-            if mm_guard.fork_in_progress || mm_guard.swap_out_in_progress {
-                return Err(SyscallError::EAGAIN);
-            }
-            if mm_guard.is_range_sealed(addr, end) {
-                return Err(SyscallError::EPERM);
-            }
-            if mm_guard
-                .has_vma_overlap_checked(addr, end)
-                .map_err(|()| SyscallError::ENOMEM)?
-            {
-                return Err(SyscallError::ENOMEM);
-            }
-            let live_brk_hi = (mm_guard.brk.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
-            let live_brk_lo = mm_guard.brk_start & !(PAGE_SIZE - 1);
-            let live_covers_brk = mm_guard.brk_start != 0
-                && live_brk_hi > live_brk_lo
-                && addr >= live_brk_lo
-                && end <= live_brk_hi;
-            let live_covers_elf = mm_guard
-                .elf_segments
-                .as_deref()
-                .is_some_and(|segs| elf_segments_cover(segs, addr, end));
-            if !live_covers_elf && !live_covers_brk {
-                return Err(SyscallError::ENOMEM);
-            }
-            let live_mdwe_flags = u64::from(mm_guard.mdwe_flags);
-            check_mprotect_wx_policy(
-                strict_wx,
-                live_mdwe_flags,
-                prot,
-                live_covers_elf,
-                live_covers_brk,
-            )?;
+            // Disarm armed source uprobes only after every fallible check succeeds.
+            let (mm_guard, live_mdwe_flags) = loop {
+                let mm_guard = mm_arc.lock();
+                if mm_guard.fork_in_progress || mm_guard.swap_out_in_progress {
+                    return Err(SyscallError::EAGAIN);
+                }
+                if mm_guard.is_range_sealed(addr, end) {
+                    return Err(SyscallError::EPERM);
+                }
+                if crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, addr, end) {
+                    return Err(SyscallError::EBUSY);
+                }
+                if mm_guard
+                    .has_vma_overlap_checked(addr, end)
+                    .map_err(|()| SyscallError::ENOMEM)?
+                {
+                    return Err(SyscallError::ENOMEM);
+                }
+                let live_brk_hi = (mm_guard.brk.saturating_add(PAGE_SIZE - 1)) & !(PAGE_SIZE - 1);
+                let live_brk_lo = mm_guard.brk_start & !(PAGE_SIZE - 1);
+                let live_covers_brk = mm_guard.brk_start != 0
+                    && live_brk_hi > live_brk_lo
+                    && addr >= live_brk_lo
+                    && end <= live_brk_hi;
+                let live_covers_elf = mm_guard
+                    .elf_segments
+                    .as_deref()
+                    .is_some_and(|segs| elf_segments_cover(segs, addr, end));
+                if !live_covers_elf && !live_covers_brk {
+                    return Err(SyscallError::ENOMEM);
+                }
+                let live_mdwe_flags = u64::from(mm_guard.mdwe_flags);
+                check_mprotect_wx_policy(
+                    strict_wx,
+                    live_mdwe_flags,
+                    prot,
+                    live_covers_elf,
+                    live_covers_brk,
+                )?;
+                if ((prot & PROT_EXEC) == 0 || (prot & PROT_WRITE) != 0)
+                    && crate::probes::has_armed_uprobe_in_range(tgid, mm_root_phys, addr, end)
+                {
+                    drop(mm_guard);
+                    crate::probes::try_cleanup_uprobes_for_range(
+                        tgid,
+                        mm_root_phys,
+                        addr,
+                        end,
+                        true,
+                    )?;
+                    continue;
+                }
+                break (mm_guard, live_mdwe_flags);
+            };
+            let _ = &mm_guard;
             let mdwe_refuse_exec_gain = (live_mdwe_flags & PR_MDWE_REFUSE_EXEC_GAIN) != 0;
             const MPROTECT_CHUNK_BYTES: usize = 512 * 0x1000;
             let mut res: Result<(), SyscallError> = Ok(());
@@ -9307,7 +9449,7 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         }
 
         drop(mm);
-        (prot_none_regions, real_regions, mm_arc, mm_root_phys)
+        (prot_none_regions, real_regions, mm_arc, tgid, mm_root_phys)
     };
 
     // sync_vm_siblings_split_region is no longer needed — all
@@ -10122,6 +10264,20 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
             let Some(claim) = claimed else {
                 continue;
             };
+            if crate::probes::has_uprobe_in_range(
+                tgid,
+                mm_root_phys,
+                region_base,
+                region_base.saturating_add(region_len),
+            ) {
+                crate::probes::cleanup_uprobes_for_range(
+                    tgid,
+                    mm_root_phys,
+                    region_base,
+                    region_base.saturating_add(region_len),
+                    true,
+                );
+            }
             let shared_file_sfp_hold = match claim {
                 PathBClaim::SharedAnon => {
                     // Shared anonymous real -> PROT_NONE: unmap present leaf PTEs
@@ -10904,6 +11060,14 @@ pub(super) fn sys_mprotect(addr: usize, len: usize, prot: i32) -> SyscallResult 
         previous_swap_ptes
             .try_reserve_exact(len_aligned / 0x1000)
             .map_err(|_| SyscallError::ENOMEM)?;
+    }
+
+    // Disarm source uprobes only after all fallible Path C preparation succeeds,
+    // immediately before mutating PTE permissions.
+    if ((prot & PROT_EXEC) == 0 || (prot & PROT_WRITE) != 0)
+        && crate::probes::has_armed_uprobe_in_range(tgid, mm_root_phys, addr, end)
+    {
+        crate::probes::try_cleanup_uprobes_for_range(tgid, mm_root_phys, addr, end, true)?;
     }
 
     // Bound each PT_LOCK (IF=0) hold in mprotect Path C to 2 MiB (512 pages)
@@ -11710,6 +11874,9 @@ fn sys_mremap_shared_file(
         if mm.is_range_sealed(old_base, old_end) {
             return Err(SyscallError::EPERM);
         }
+        if crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, old_base, old_end) {
+            return Err(SyscallError::EBUSY);
+        }
         let entry = *mm.mmap_regions.get(&old_base).ok_or(SyscallError::EINVAL)?;
         if entry.has_transient() {
             return Err(SyscallError::EBUSY);
@@ -11744,50 +11911,54 @@ fn sys_mremap_shared_file(
         }
 
         let old_next_mmap_addr = mm.next_mmap_addr;
-        let (mode, new_base, reserved_base, reserved_len) =
-            if let Some(target_base) = fixed_new_base {
-                let target_end = target_base
-                    .checked_add(new_len)
-                    .ok_or(SyscallError::EFAULT)?;
-                if mm.is_range_sealed(target_base, target_end) {
-                    return Err(SyscallError::EPERM);
-                }
-                if !range_is_free(&mm, target_base, target_end)? {
-                    return Err(SyscallError::ENOMEM);
-                }
-                (
-                    SharedFileMremapMode::Relocate,
-                    target_base,
-                    target_base,
-                    new_len,
-                )
-            } else if new_len < old_len {
-                (
-                    SharedFileMremapMode::ShrinkInPlace,
-                    old_base,
-                    0usize,
-                    0usize,
-                )
-            } else if (flags & MREMAP_MAYMOVE) != 0 {
-                let base = auto_mmap_base(&mm, new_len)?;
-                let end = base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
-                if !range_is_free(&mm, base, end)? {
-                    return Err(SyscallError::ENOMEM);
-                }
-                (SharedFileMremapMode::Relocate, base, base, new_len)
-            } else {
-                let tail_len = new_len - old_len;
-                let tail_end = old_end.checked_add(tail_len).ok_or(SyscallError::EFAULT)?;
-                if !range_is_free(&mm, old_end, tail_end)? {
-                    return Err(SyscallError::ENOMEM);
-                }
-                (
-                    SharedFileMremapMode::GrowInPlace,
-                    old_base,
-                    old_end,
-                    tail_len,
-                )
-            };
+        let (mode, new_base, reserved_base, reserved_len) = if let Some(target_base) =
+            fixed_new_base
+        {
+            let target_end = target_base
+                .checked_add(new_len)
+                .ok_or(SyscallError::EFAULT)?;
+            if mm.is_range_sealed(target_base, target_end) {
+                return Err(SyscallError::EPERM);
+            }
+            if crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, target_base, target_end) {
+                return Err(SyscallError::EBUSY);
+            }
+            if !range_is_free(&mm, target_base, target_end)? {
+                return Err(SyscallError::ENOMEM);
+            }
+            (
+                SharedFileMremapMode::Relocate,
+                target_base,
+                target_base,
+                new_len,
+            )
+        } else if new_len < old_len {
+            (
+                SharedFileMremapMode::ShrinkInPlace,
+                old_base,
+                0usize,
+                0usize,
+            )
+        } else if (flags & MREMAP_MAYMOVE) != 0 {
+            let base = auto_mmap_base(&mm, new_len)?;
+            let end = base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
+            if !range_is_free(&mm, base, end)? {
+                return Err(SyscallError::ENOMEM);
+            }
+            (SharedFileMremapMode::Relocate, base, base, new_len)
+        } else {
+            let tail_len = new_len - old_len;
+            let tail_end = old_end.checked_add(tail_len).ok_or(SyscallError::EFAULT)?;
+            if !range_is_free(&mm, old_end, tail_end)? {
+                return Err(SyscallError::ENOMEM);
+            }
+            (
+                SharedFileMremapMode::GrowInPlace,
+                old_base,
+                old_end,
+                tail_len,
+            )
+        };
 
         let new_end = new_base.checked_add(new_len).ok_or(SyscallError::EFAULT)?;
         if new_len > old_len || mode == SharedFileMremapMode::Relocate {
@@ -12299,6 +12470,8 @@ pub(super) fn sys_mremap(
             .ok_or(SyscallError::EINVAL)?;
         {
             let proc = process.lock();
+            let tgid = proc.tgid;
+            let mm_root_phys = proc.memory_space as u64;
             let mut mm = proc.mm.lock();
             if mm.fork_in_progress || mm.swap_out_in_progress {
                 return Err(SyscallError::EAGAIN);
@@ -12306,6 +12479,16 @@ pub(super) fn sys_mremap(
             if mm.is_range_sealed(old_base, old_end) || mm.is_range_sealed(target_base, target_end)
             {
                 return Err(SyscallError::EPERM);
+            }
+            if crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, old_base, old_end)
+                || crate::probes::has_uprobe_xol_in_range(
+                    tgid,
+                    mm_root_phys,
+                    target_base,
+                    target_end,
+                )
+            {
+                return Err(SyscallError::EBUSY);
             }
             let entry = *mm.mmap_regions.get(&old_base).ok_or(SyscallError::EINVAL)?;
             if entry.has_transient() {
@@ -12489,6 +12672,9 @@ pub(super) fn sys_mremap(
         if mm.is_range_sealed(old_base, old_end) {
             return Err(SyscallError::EPERM);
         }
+        if crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, old_base, old_end) {
+            return Err(SyscallError::EBUSY);
+        }
 
         let entry = *mm.mmap_regions.get(&old_base).ok_or(SyscallError::EINVAL)?;
 
@@ -12613,6 +12799,14 @@ pub(super) fn sys_mremap(
                     .ok_or(SyscallError::EFAULT)?;
                 if mm.is_range_sealed(target_base, target_end) {
                     return Err(SyscallError::EPERM);
+                }
+                if crate::probes::has_uprobe_xol_in_range(
+                    tgid,
+                    mm_root_phys,
+                    target_base,
+                    target_end,
+                ) {
+                    return Err(SyscallError::EBUSY);
                 }
                 if !range_is_free(&mm, target_base, target_end)? {
                     return Err(SyscallError::ENOMEM);
@@ -13382,6 +13576,34 @@ pub(super) struct MremapPhase2 {
 // MAP_FIXED atomic replacement, madvise(2), and mlock(2)/mlockall(2)
 // ============================================================================
 
+/// Verify that the already-recorded combined locked bytes (`locked_vm_bytes +
+/// secret_locked_vm_bytes`) do not exceed `RLIMIT_MEMLOCK` for unprivileged
+/// callers. Used after `MAP_FIXED` eviction when preflight reservation relied
+/// on displacement credit, closing any race where a sibling moved the displaced
+/// VMA away via `mremap(MREMAP_FIXED)` before eviction ran.
+pub(super) fn verify_current_mlock_within_limit(
+    proc: &crate::process::Process,
+    mm: &crate::process::MmState,
+) -> Result<(), SyscallError> {
+    let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+    let privileged = proc.user_ns.is_root() && creds.has_cap(crate::process::CAP_IPC_LOCK);
+    drop(creds);
+    if privileged {
+        return Ok(());
+    }
+    let rlim = proc.rlimits[crate::process::RLIMIT_MEMLOCK].rlim_cur;
+    if rlim == crate::process::RLIM_INFINITY {
+        return Ok(());
+    }
+    if rlim == 0 {
+        return Err(SyscallError::EPERM);
+    }
+    if mm.total_locked_vm_bytes() > rlim {
+        return Err(SyscallError::ENOMEM);
+    }
+    Ok(())
+}
+
 /// Check `CAP_IPC_LOCK` / `RLIMIT_MEMLOCK` before locking `delta_bytes` more memory.
 fn check_mlock_limit(
     proc: &crate::process::Process,
@@ -13404,10 +13626,125 @@ fn check_mlock_limit(
     if rlim == 0 {
         return Err(SyscallError::EPERM);
     }
-    if mm.locked_vm_bytes.saturating_add(delta_bytes) > rlim {
+    if mm.total_locked_vm_bytes().saturating_add(delta_bytes) > rlim {
         return Err(SyscallError::ENOMEM);
     }
     Ok(())
+}
+
+/// Atomically check `CAP_IPC_LOCK` / `RLIMIT_MEMLOCK` and reserve `charge_bytes`
+/// in `MmState::secret_locked_vm_bytes` before materializing a new `memfd_secret`
+/// backing. Accounts for eligible displaced locked bytes when `remap_range` is
+/// `Some((addr, len))` (`MAP_FIXED` replacement) and propagates `EAGAIN` on
+/// credential contention consistently with [`check_mlock_limit`].
+pub(super) fn reserve_secretmem_memlock(
+    process: &ProcessArc,
+    charge_bytes: u64,
+    remap_range: Option<(usize, usize)>,
+) -> Result<crate::fork::SecretMemlockCharge, SyscallError> {
+    let proc = process.lock();
+    let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+    let privileged = proc.user_ns.is_root() && creds.has_cap(crate::process::CAP_IPC_LOCK);
+    drop(creds);
+    let rlim = proc.rlimits[crate::process::RLIMIT_MEMLOCK].rlim_cur;
+
+    let mm_arc = Arc::clone(&proc.mm);
+    let mut mm = mm_arc.lock();
+    if mm.fork_in_progress {
+        return Err(SyscallError::EAGAIN);
+    }
+
+    let mut displaced_locked_bytes = 0u64;
+    if let Some((addr, len)) = remap_range {
+        if addr == 0 || (addr & 0xfff) != 0 || len == 0 || (len & 0xfff) != 0 {
+            return Err(SyscallError::EINVAL);
+        }
+        let end = addr
+            .checked_add(len)
+            .filter(|&e| e <= USER_SPACE_TOP)
+            .ok_or(SyscallError::ENOMEM)?;
+        let (win_start, win_end) = crate::elf_loader::user_mapping_reserved_window();
+        if addr < win_end && end > win_start {
+            return Err(SyscallError::ENOMEM);
+        }
+        if mm.is_range_sealed(addr, end) {
+            return Err(SyscallError::EPERM);
+        }
+        let secret_counter = mm.secret_locked_vm_bytes.as_ref();
+        // Track wholly-displaced secret regions as `(backing_id, backing_strong_count, charge_bytes)`,
+        // then sort + aggregate in O(n log n) so a backing's charge is credited once
+        // when the displaced VMAs collectively hold every remaining strong reference.
+        let mut displaced_secret_backings: vec::Vec<(usize, usize, u64)> = vec::Vec::new();
+        let mut account_overlap = |base: usize, entry: MmapEntry| -> Result<(), SyscallError> {
+            let vma_len = mmap_region_len(entry);
+            let vma_end = base.saturating_add(vma_len);
+            if vma_len == 0 || vma_end <= addr || base >= end {
+                return Ok(());
+            }
+            if entry.has_transient() {
+                return Err(SyscallError::EBUSY);
+            }
+            let ov_start = base.max(addr);
+            let ov_end = vma_end.min(end);
+            if entry.is_mlocked() {
+                displaced_locked_bytes =
+                    displaced_locked_bytes.saturating_add((ov_end - ov_start) as u64);
+            } else if entry.is_shared() && !entry.is_file() && base >= addr && vma_end <= end {
+                if let (Some(counter), Some(sr)) = (secret_counter, mm.shared_regions.get(&base)) {
+                    if let Some((backing_id, strong_count, charge)) =
+                        sr.displaced_secret_memlock_info(counter)
+                    {
+                        if displaced_secret_backings.try_reserve(1).is_ok() {
+                            displaced_secret_backings.push((backing_id, strong_count, charge));
+                        }
+                    }
+                }
+            }
+            Ok(())
+        };
+        if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
+            account_overlap(pb, pe)?;
+        }
+        for (&rb, &re) in mm.mmap_regions.range(addr..end) {
+            account_overlap(rb, re)?;
+        }
+        if !displaced_secret_backings.is_empty() {
+            displaced_secret_backings.sort_unstable_by_key(|entry| entry.0);
+            let mut idx = 0usize;
+            while idx < displaced_secret_backings.len() {
+                let (backing_id, total_strong, charge) = displaced_secret_backings[idx];
+                let mut displaced_refs = 1usize;
+                idx += 1;
+                while idx < displaced_secret_backings.len()
+                    && displaced_secret_backings[idx].0 == backing_id
+                {
+                    displaced_refs = displaced_refs.saturating_add(1);
+                    idx += 1;
+                }
+                if displaced_refs >= total_strong {
+                    displaced_locked_bytes = displaced_locked_bytes.saturating_add(charge);
+                }
+            }
+        }
+    }
+
+    if !privileged && rlim != crate::process::RLIM_INFINITY {
+        if rlim == 0 {
+            return Err(SyscallError::EPERM);
+        }
+        let effective = mm
+            .total_locked_vm_bytes()
+            .saturating_sub(displaced_locked_bytes);
+        if effective.saturating_add(charge_bytes) > rlim {
+            return Err(SyscallError::ENOMEM);
+        }
+    }
+
+    let counter = mm
+        .ensure_secret_locked_counter()
+        .map_err(|()| SyscallError::ENOMEM)?;
+    crate::fork::SecretMemlockCharge::try_new(counter, charge_bytes)
+        .map_err(|()| SyscallError::ENOMEM)
 }
 
 /// Split any `mmap_regions` entries that partially straddle `[addr, end)` so
@@ -14605,6 +14942,9 @@ fn evict_map_fixed_overlaps(
         if mm.is_range_sealed(base, end) {
             return Err(SyscallError::EPERM);
         }
+        if crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, base, end) {
+            return Err(SyscallError::EBUSY);
+        }
 
         if mm.fork_in_progress {
             return Err(SyscallError::EAGAIN);
@@ -14779,7 +15119,9 @@ fn evict_map_fixed_overlaps(
         fr.stage_dirty_shared_pages();
     }
     drop(fast_removed_files);
-    drop(fast_removed_shared);
+    for sr in fast_removed_shared {
+        crate::fork::SharedAnonRegion::drop_preemptible(sr);
+    }
     for (uffd, ustart, uend) in fast_uffd_removed.as_slice() {
         uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
     }
@@ -14909,7 +15251,9 @@ fn evict_map_fixed_overlaps(
                 fa.deallocate_frame(f);
             }
         }
-        drop(shared_region);
+        if let Some(sr) = shared_region {
+            crate::fork::SharedAnonRegion::drop_preemptible(sr);
+        }
         if let Some(ref fr) = file_region {
             fr.stage_dirty_shared_pages();
         }
@@ -15313,6 +15657,9 @@ pub(super) fn sys_madvise_on_cpu(
             if !mm.sealed_ranges.is_empty() && mm.is_range_sealed(addr, end) {
                 return Some(Err(SyscallError::EPERM));
             }
+            if crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, addr, end) {
+                return Some(Err(SyscallError::EBUSY));
+            }
             if mm.range_has_huge_policy(addr, end)
                 || (mm.thp_huge_pages_count > 0 && current_as_va_has_huge_2m(addr))
             {
@@ -15412,10 +15759,33 @@ pub(super) fn sys_madvise_on_cpu(
         {
             return Err(SyscallError::EPERM);
         }
+        if matches!(
+            advice,
+            MADV_DONTNEED
+                | MADV_DONTNEED_LOCKED
+                | MADV_FREE
+                | MADV_REMOVE
+                | MADV_DONTFORK
+                | MADV_DOFORK
+                | MADV_WIPEONFORK
+                | MADV_KEEPONFORK
+                | MADV_HUGEPAGE
+        ) && crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, addr, end)
+        {
+            return Err(SyscallError::EBUSY);
+        }
 
         // Check lock/shared/file/permission restrictions across all overlapping VMAs before mutating.
-        let mut check_vma = |entry: MmapEntry| -> Result<(), SyscallError> {
-            if matches!(advice, MADV_DONTNEED | MADV_FREE | MADV_REMOVE) && entry.is_mlocked() {
+        let check_vma = |base: usize, entry: MmapEntry| -> Result<(), SyscallError> {
+            let is_secret = entry.is_shared()
+                && !entry.is_file()
+                && mm
+                    .shared_regions
+                    .get(&base)
+                    .is_some_and(|sr| sr.is_secret());
+            if matches!(advice, MADV_DONTNEED | MADV_FREE | MADV_REMOVE)
+                && (entry.is_mlocked() || is_secret)
+            {
                 return Err(SyscallError::EINVAL);
             }
             if matches!(advice, MADV_FREE | MADV_WIPEONFORK | MADV_KEEPONFORK)
@@ -15444,11 +15814,11 @@ pub(super) fn sys_madvise_on_cpu(
         };
         if let Some((&pb, &pe)) = mm.mmap_regions.range(..addr).next_back() {
             if pb.saturating_add(mmap_region_len(pe)) > addr {
-                check_vma(pe)?;
+                check_vma(pb, pe)?;
             }
         }
-        for (_, &re) in mm.mmap_regions.range(addr..end) {
-            check_vma(re)?;
+        for (&rb, &re) in mm.mmap_regions.range(addr..end) {
+            check_vma(rb, re)?;
         }
 
         if advice == MADV_HUGEPAGE {
@@ -15526,6 +15896,13 @@ pub(super) fn sys_madvise_on_cpu(
                     && mm2.is_range_sealed(addr, end)
                 {
                     return Err(SyscallError::EPERM);
+                }
+                if matches!(
+                    advice,
+                    MADV_DONTFORK | MADV_DOFORK | MADV_WIPEONFORK | MADV_KEEPONFORK
+                ) && crate::probes::has_uprobe_xol_in_range(tgid, mm_root_phys, addr, end)
+                {
+                    return Err(SyscallError::EBUSY);
                 }
                 if matches!(advice, MADV_WIPEONFORK | MADV_KEEPONFORK) {
                     if let Some((&pb, &pe)) = mm2.mmap_regions.range(..addr).next_back() {
@@ -16148,8 +16525,11 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
         split_mmap_boundaries(&mut mm, start, end, true)?;
 
         let mut delta_bytes = 0u64;
-        for (_, &re) in mm.mmap_regions.range(start..end) {
-            if !re.is_mlocked() {
+        for (&rb, &re) in mm.mmap_regions.range(start..end) {
+            let is_secret = re.is_shared()
+                && !re.is_file()
+                && mm.shared_regions.get(&rb).is_some_and(|sr| sr.is_secret());
+            if !re.is_mlocked() && !is_secret {
                 delta_bytes = delta_bytes.saturating_add(mmap_region_len(re) as u64);
             }
         }
@@ -16184,12 +16564,21 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
 
         let need_swap_in = !onfault && crate::swap::has_active_swap();
         if lazy_targets.is_empty() && file_targets.is_empty() && !need_swap_in {
-            for (_, slot) in mm.mmap_regions.range_mut(start..end) {
-                if !slot.is_mlocked() {
+            let crate::process::MmState {
+                mmap_regions,
+                shared_regions,
+                locked_vm_bytes,
+                ..
+            } = &mut *mm;
+            for (&rb, slot) in mmap_regions.range_mut(start..end) {
+                let is_secret = slot.is_shared()
+                    && !slot.is_file()
+                    && shared_regions.get(&rb).is_some_and(|sr| sr.is_secret());
+                if !slot.is_mlocked() && !is_secret {
                     *slot = slot.with_mlocked();
                 }
             }
-            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(delta_bytes);
+            *locked_vm_bytes = locked_vm_bytes.saturating_add(delta_bytes);
             return Ok(0);
         }
 
@@ -16285,14 +16674,6 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
             }
             Err(err)
         } else {
-            let mut newly_locked = 0u64;
-            for (_, slot) in mm.mmap_regions.range_mut(start..end) {
-                slot.clear_pending_mprotect();
-                if !slot.is_mlocked() {
-                    newly_locked = newly_locked.saturating_add(slot.len() as u64);
-                    *slot = slot.with_mlocked();
-                }
-            }
             for &(vma_base, _, _, _) in &file_to_populate {
                 if let Some(live_fr) = mm.file_regions.get_mut(&vma_base) {
                     if !live_fr.shared {
@@ -16300,8 +16681,40 @@ fn sys_mlock_inner(addr: usize, len: usize, onfault: bool) -> SyscallResult {
                     }
                 }
             }
-            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(newly_locked);
-            Ok(0)
+            let mut newly_locked = 0u64;
+            for (&rb, &re) in mm.mmap_regions.range(start..end) {
+                let is_secret = re.is_shared()
+                    && !re.is_file()
+                    && mm.shared_regions.get(&rb).is_some_and(|sr| sr.is_secret());
+                if !re.is_mlocked() && !is_secret {
+                    newly_locked = newly_locked.saturating_add(re.len() as u64);
+                }
+            }
+            if let Err(err) = check_mlock_limit(&proc, &mm, newly_locked) {
+                for (_, slot) in mm.mmap_regions.range_mut(start..end) {
+                    slot.clear_pending_mprotect();
+                }
+                Err(err)
+            } else {
+                {
+                    let crate::process::MmState {
+                        mmap_regions,
+                        shared_regions,
+                        ..
+                    } = &mut *mm;
+                    for (&rb, slot) in mmap_regions.range_mut(start..end) {
+                        slot.clear_pending_mprotect();
+                        let is_secret = slot.is_shared()
+                            && !slot.is_file()
+                            && shared_regions.get(&rb).is_some_and(|sr| sr.is_secret());
+                        if !slot.is_mlocked() && !is_secret {
+                            *slot = slot.with_mlocked();
+                        }
+                    }
+                }
+                mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(newly_locked);
+                Ok(0)
+            }
         }
     };
     drop(file_to_populate);
@@ -16601,6 +17014,9 @@ pub(super) fn sys_mseal(addr: usize, len: usize, flags: u64) -> SyscallResult {
     if mm.fork_in_progress {
         return Err(SyscallError::EAGAIN);
     }
+    if crate::probes::has_uprobe_xol_in_range(proc.tgid, proc.memory_space as u64, addr, end) {
+        return Err(SyscallError::EBUSY);
+    }
     verify_vma_coverage(&mm, addr, end)?;
     mm.seal_range(addr, end)?;
     Ok(0)
@@ -16639,6 +17055,9 @@ pub(super) fn sys_mseal_fast_on_cpu(
         if mm.fork_in_progress || mm.fork_waiters > 0 {
             return None;
         }
+        if crate::probes::has_uprobe_xol_in_range(proc.tgid, proc.memory_space as u64, addr, end) {
+            return Some(Err(SyscallError::EBUSY));
+        }
         if let Err(e) = verify_vma_coverage(&mm, addr, end) {
             return Some(Err(e));
         }
@@ -16674,11 +17093,14 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
         }
 
         let mut delta_bytes = 0u64;
-        for (_, &re) in mm.mmap_regions.iter() {
+        for (&rb, &re) in mm.mmap_regions.iter() {
             if re.has_transient() {
                 return Err(SyscallError::EBUSY);
             }
-            if !re.is_prot_none() && !re.is_mlocked() {
+            let is_secret = re.is_shared()
+                && !re.is_file()
+                && mm.shared_regions.get(&rb).is_some_and(|sr| sr.is_secret());
+            if !re.is_prot_none() && !re.is_mlocked() && !is_secret {
                 delta_bytes = delta_bytes.saturating_add(re.len() as u64);
             }
         }
@@ -16722,13 +17144,23 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
         }
 
         if lazy_targets.is_empty() && swap_targets.is_empty() && file_targets.is_empty() {
-            for (_, slot) in mm.mmap_regions.iter_mut() {
-                if !slot.is_prot_none() && !slot.is_mlocked() {
+            let crate::process::MmState {
+                mmap_regions,
+                shared_regions,
+                locked_vm_bytes,
+                mlockall_flags,
+                ..
+            } = &mut *mm;
+            for (&rb, slot) in mmap_regions.iter_mut() {
+                let is_secret = slot.is_shared()
+                    && !slot.is_file()
+                    && shared_regions.get(&rb).is_some_and(|sr| sr.is_secret());
+                if !slot.is_prot_none() && !slot.is_mlocked() && !is_secret {
                     *slot = slot.with_mlocked();
                 }
             }
-            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(delta_bytes);
-            mm.mlockall_flags = flags as u8;
+            *locked_vm_bytes = locked_vm_bytes.saturating_add(delta_bytes);
+            *mlockall_flags = flags as u8;
             return Ok(0);
         }
 
@@ -16857,15 +17289,36 @@ pub(super) fn sys_mlockall(flags: i32) -> SyscallResult {
                 }
             }
             let mut newly_locked = 0u64;
-            for (_, slot) in mm.mmap_regions.iter_mut() {
-                if !slot.is_prot_none() && !slot.is_mlocked() {
-                    newly_locked = newly_locked.saturating_add(slot.len() as u64);
-                    *slot = slot.with_mlocked();
+            for (&rb, &re) in mm.mmap_regions.iter() {
+                let is_secret = re.is_shared()
+                    && !re.is_file()
+                    && mm.shared_regions.get(&rb).is_some_and(|sr| sr.is_secret());
+                if !re.is_prot_none() && !re.is_mlocked() && !is_secret {
+                    newly_locked = newly_locked.saturating_add(re.len() as u64);
                 }
             }
-            mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(newly_locked);
-            mm.mlockall_flags = flags as u8;
-            Ok(0)
+            if let Err(err) = check_mlock_limit(&proc, &mm, newly_locked) {
+                Err(err)
+            } else {
+                {
+                    let crate::process::MmState {
+                        mmap_regions,
+                        shared_regions,
+                        ..
+                    } = &mut *mm;
+                    for (&rb, slot) in mmap_regions.iter_mut() {
+                        let is_secret = slot.is_shared()
+                            && !slot.is_file()
+                            && shared_regions.get(&rb).is_some_and(|sr| sr.is_secret());
+                        if !slot.is_prot_none() && !slot.is_mlocked() && !is_secret {
+                            *slot = slot.with_mlocked();
+                        }
+                    }
+                }
+                mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_add(newly_locked);
+                mm.mlockall_flags = flags as u8;
+                Ok(0)
+            }
         }
     };
     drop(file_to_populate);
