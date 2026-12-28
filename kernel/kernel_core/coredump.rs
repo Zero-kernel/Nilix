@@ -586,6 +586,7 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
         raw_ppid,
         raw_pgid,
         raw_sid,
+        is_group_fatal,
     ) = {
         let proc = proc_arc.lock();
         // Require established signal death matching `sig` before writing a core
@@ -594,9 +595,17 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
         if proc.term_sig == 0 || proc.term_sig != sig {
             return false;
         }
+        // A thread-only fatal signal (`SECCOMP_RET_KILL_THREAD` where
+        // `!group_fatal`) MUST NOT claim or write a core dump once another
+        // member has already established a group-fatal outcome (e.g. SIGTERM /
+        // SIGKILL), preserving the established group outcome.
+        if !proc.group_fatal && proc.thread_group.coredump_outcome().0 != 0 {
+            return false;
+        }
         if proc.memory_space == 0 {
             return false;
         }
+        let is_group_fatal = proc.group_fatal;
         let rlimit_core = proc.rlimits[RLIMIT_CORE].rlim_cur;
         if rlimit_core == 0 {
             return false;
@@ -813,6 +822,7 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
             proc.ppid,
             proc.thread_group.pgid(),
             proc.thread_group.sid(),
+            is_group_fatal,
         )
     };
 
@@ -987,6 +997,12 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
 
     // Record core dump outcome on the thread group AND crashing/leader PCBs so
     // `wait4(WCOREDUMP)` and `waitid(CLD_DUMPED)` observe it even if a non-leader crashed.
+    // Never allow a non-group-fatal thread-only dump to overwrite an already
+    // established group-fatal signal.
+    if !is_group_fatal && thread_group.coredump_outcome().0 != 0 {
+        let _ = (vfs_cb.unlink)(path_str);
+        return false;
+    }
     thread_group.record_coredump_outcome(sig_u32, true);
     {
         let mut proc = proc_arc.lock();

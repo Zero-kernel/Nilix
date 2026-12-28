@@ -23195,15 +23195,18 @@ pub fn has_pending_process_exit(pid: ProcessId) -> bool {
 /// Record explicit `SIGKILL` signal-death provenance on a victim PCB when a
 /// kernel subsystem (PID-namespace init-death cascade or global/cgroup OOM
 /// killer) posts a deferred exit request. Preserves the distinction from an
-/// ordinary user `exit_group(137)` request (`term_sig == 0`, `group_fatal == false`).
+/// ordinary user `exit_group(137)` request (`term_sig == 0`, `group_fatal == false`),
+/// and always publishes `SIGKILL` explicitly to the `ThreadGroup` so a stale
+/// pre-existing thread-only `term_sig` (e.g. a ptrace-stopped seccomp `SIGSYS`)
+/// is never promoted as the group-fatal signal.
 #[inline]
 pub(crate) fn record_deferred_sigkill_locked(proc: &mut Process) {
+    let sigkill = crate::signal::Signal::SIGKILL.as_u8();
     proc.group_fatal = true;
     if proc.term_sig == 0 {
-        proc.term_sig = crate::signal::Signal::SIGKILL.as_u8();
+        proc.term_sig = sigkill;
     }
-    proc.thread_group
-        .record_term_sig_if_unset(proc.term_sig as u32);
+    proc.thread_group.record_term_sig_if_unset(sigkill as u32);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29850,47 +29853,23 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let exit_session_keyring: i32;
         // Removed mmap_snapshot (allocation-free validation)
 
-        let detached_fs_sentinel = detached_zombie_fs_preallocated();
-        // Thread-only fatal signal (`SECCOMP_RET_KILL_THREAD` where
-        // `!group_fatal && term_sig != 0`): atomically establish `last_live`
-        // via `leave_live()` BEFORE releasing `files`/`fs` so a single-threaded
-        // or last-live thread writes an eligible SIGSYS core dump while its
-        // cwd/root and address space are still intact, whereas a non-last
-        // thread leaves surviving siblings untouched without setting `AXSIG`
-        // or `group_term_sig`.
-        let mut early_leave_live: Option<(bool, u64)> = None;
+        let mut detached_fs_sentinel = Some(detached_zombie_fs_preallocated());
+        // For a thread-only fatal signal (`SECCOMP_RET_KILL_THREAD` where
+        // `!group_fatal && term_sig != 0`), defer `release_fs_on_exit_locked`
+        // until `leave_live()` atomically determines whether this thread is the
+        // group's last live member:
+        // - If `!last_live`, `leave_live()` and `publish_zombie_locked()` run
+        //   under the SAME uninterrupted PCB lock hold (preserving the G8
+        //   PID-namespace leader handoff invariant).
+        // - If `last_live`, `proc.fs` and `proc.mm` remain intact so an eligible
+        //   SIGSYS core dump runs (only if no distinct group-fatal signal has
+        //   already won) before `proc.fs` is detached and `Zombie` is published.
+        let defer_fs_for_thread_sig: bool;
+        let mut deferred_exit_fs_handle: Option<Arc<crate::fs_context::FsContextHandle>> = None;
+        let mut deferred_exit_fs_state: Option<crate::fs_context::FsContextState> = None;
         {
             let mut proc = process.lock();
-            if !proc.group_fatal && proc.term_sig != 0 {
-                let thread_only_sig = proc.term_sig;
-                let returned = proc.return_claimed_signals(u64::MAX);
-                let chosen = core::mem::take(&mut proc.shared_chosen);
-                let released = returned | chosen;
-                let self_s = proc.sys_ticks as u64;
-                let self_u = proc.cpu_time.saturating_sub(self_s);
-                proc.thread_group.record_acct_member_ticks(self_u, self_s);
-                // Publish provisional non-last leader wait status strictly
-                // BEFORE `leave_live()` (`AcqRel`) without setting sticky
-                // `AXSIG` or `group_term_sig`.
-                fold_member_exit_signal_and_leader_locked(&proc, pid, exit_code, false);
-                let early_last_live = if core::mem::take(&mut proc.group_live) {
-                    proc.thread_group.leave_live()
-                } else {
-                    true
-                };
-                if early_last_live {
-                    drop(proc);
-                    if current_pid() == Some(pid) {
-                        let _ = crate::coredump::maybe_write_coredump(
-                            pid,
-                            128 + i32::from(thread_only_sig),
-                        );
-                    }
-                    proc = process.lock();
-                    fold_member_exit_signal_and_leader_locked(&proc, pid, exit_code, true);
-                }
-                early_leave_live = Some((early_last_live, released));
-            }
+            defer_fs_for_thread_sig = !proc.group_fatal && proc.term_sig != 0;
             tgid = proc.tgid;
             // exec step 2 (review F5/F6): a handoff this leader never
             // took is dropped now, not when the zombie is reaped; its fd-table
@@ -29916,8 +29895,16 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // threads, exec handoffs) and drop private directory bindings before
             // publishing Zombie / waking vfork parents so unreaped zombies never
             // keep `Arc::strong_count(&parent.fs) > 1` or pin mounts.
-            (exit_fs_handle, exit_fs_state) =
-                release_fs_on_exit_locked(&mut proc, detached_fs_sentinel);
+            (exit_fs_handle, exit_fs_state) = if defer_fs_for_thread_sig {
+                (None, None)
+            } else {
+                release_fs_on_exit_locked(
+                    &mut proc,
+                    detached_fs_sentinel
+                        .take()
+                        .expect("detached fs sentinel unused"),
+                )
+            };
         }
         // A perf descriptor can wait for the current thread's own step.
         // Release it first, then run all potentially sleeping destructors
@@ -29936,44 +29923,73 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         drop(exit_fs_state);
         {
             let mut proc = process.lock();
-            let released = if let Some((early_ll, early_rel)) = early_leave_live {
-                last_live = early_ll;
-                early_rel
+            // G7 (review D3): group signals this task claimed but never
+            // delivered MUST return to `thread_group.shared_rt_sigqueue`
+            // strictly BEFORE `leave_live()` (`AcqRel`), so the sibling that
+            // observes `last_live == true` is guaranteed to drain every
+            // returned entry via `take_shared_pending()` without stranding
+            // `RLIMIT_SIGPENDING` charges in an unreaped zombie `ThreadGroup`.
+            let returned = proc.return_claimed_signals(u64::MAX);
+            let chosen = core::mem::take(&mut proc.shared_chosen);
+            let released = returned | chosen;
+            // Fold per-thread CPU ticks, signal/core flags, and leader exit
+            // metadata into `ThreadGroup` strictly BEFORE `leave_live()`
+            // (`AcqRel`) so whichever sibling observes `last_live == true`
+            // sees complete group-level accounting data.
+            let self_s = proc.sys_ticks as u64;
+            let self_u = proc.cpu_time.saturating_sub(self_s);
+            proc.thread_group.record_acct_member_ticks(self_u, self_s);
+            fold_member_exit_signal_and_leader_locked(&proc, pid, exit_code, false);
+            // G8: leave the live set exactly once. A leader that exits
+            // before its last thread keeps its PID-namespace identity (its tgid
+            // stays resolvable for kill(2), a namespace init stays the init);
+            // the group's last live member detaches it (see below).
+            last_live = if core::mem::take(&mut proc.group_live) {
+                proc.thread_group.leave_live()
             } else {
-                // G7 (review D3): group signals this task claimed but never
-                // delivered MUST return to `thread_group.shared_rt_sigqueue`
-                // strictly BEFORE `leave_live()` (`AcqRel`), so the sibling that
-                // observes `last_live == true` is guaranteed to drain every
-                // returned entry via `take_shared_pending()` without stranding
-                // `RLIMIT_SIGPENDING` charges in an unreaped zombie `ThreadGroup`.
-                let returned = proc.return_claimed_signals(u64::MAX);
-                let chosen = core::mem::take(&mut proc.shared_chosen);
-                // Fold per-thread CPU ticks, signal/core flags, and leader exit
-                // metadata into `ThreadGroup` strictly BEFORE `leave_live()`
-                // (`AcqRel`) so whichever sibling observes `last_live == true`
-                // sees complete group-level accounting data.
-                let self_s = proc.sys_ticks as u64;
-                let self_u = proc.cpu_time.saturating_sub(self_s);
-                proc.thread_group.record_acct_member_ticks(self_u, self_s);
-                fold_member_exit_signal_and_leader_locked(&proc, pid, exit_code, false);
-                // G8: leave the live set exactly once. A leader that exits
-                // before its last thread keeps its PID-namespace identity (its tgid
-                // stays resolvable for kill(2), a namespace init stays the init);
-                // the group's last live member detaches it (see below).
-                last_live = if core::mem::take(&mut proc.group_live) {
-                    proc.thread_group.leave_live()
-                } else {
-                    true
-                };
-                returned | chosen
+                true
             };
             retarget_group =
                 (!last_live && released != 0).then(|| (Arc::clone(&proc.thread_group), released));
             // Only the last member can drop its lock here. A following
             // last-live sibling must find a non-last leader's Zombie and
             // exit identity together when it takes the leader PCB lock.
+            if !last_live && defer_fs_for_thread_sig {
+                if let Some(sentinel) = detached_fs_sentinel.take() {
+                    (deferred_exit_fs_handle, deferred_exit_fs_state) =
+                        release_fs_on_exit_locked(&mut proc, sentinel);
+                }
+            }
             if last_live {
+                let last_live_thread_sig =
+                    if defer_fs_for_thread_sig && !proc.group_fatal && proc.term_sig != 0 {
+                        let existing_grp_sig = proc.thread_group.coredump_outcome().0;
+                        Some((proc.term_sig, existing_grp_sig == 0))
+                    } else {
+                        None
+                    };
                 drop(proc);
+                if let Some((thread_sig, coredump_allowed)) = last_live_thread_sig {
+                    if coredump_allowed && current_pid() == Some(pid) {
+                        let _ =
+                            crate::coredump::maybe_write_coredump(pid, 128 + i32::from(thread_sig));
+                    }
+                }
+                if defer_fs_for_thread_sig {
+                    let (h, s) = {
+                        let mut p = process.lock();
+                        if last_live_thread_sig.is_some() {
+                            fold_member_exit_signal_and_leader_locked(&p, pid, exit_code, true);
+                        }
+                        if let Some(sentinel) = detached_fs_sentinel.take() {
+                            release_fs_on_exit_locked(&mut p, sentinel)
+                        } else {
+                            (None, None)
+                        }
+                    };
+                    drop(h);
+                    drop(s);
+                }
                 crate::probes::cleanup_uprobes_for_tgid(tgid);
                 // When thread group 1's last live member exits and accounting
                 // was never activated (`kacctd` is `Stopped` with no target or
@@ -30232,6 +30248,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // Instead, validate clear_child_tid directly under mm lock at write time (below).
             // This is allocation-free and preserves TOCTOU protection.
         }
+        drop(deferred_exit_fs_handle);
+        drop(deferred_exit_fs_state);
         drop(exit_seccomp);
         drop(exit_rt_sigqueue);
         drop(exit_shared_rt_sigqueue);
@@ -39563,122 +39581,152 @@ mod cap_clone_reconcile_tests {
             ),
             139
         );
-        // Verify `coredump::maybe_write_coredump` itself refuses numeric
-        // exit_code 139 when `term_sig == 0` BEFORE consuming `core_dump_claimed`
-        // (proving the `term_sig` guard fired rather than a missing VFS callback),
-        // and DOES reach & consume `core_dump_claimed` on a positive control
-        // (`term_sig == 11`, `exit_code == 139`), while restoring `PROCESS_TABLE`.
+        // Verify `coredump::maybe_write_coredump` with independent fresh
+        // ThreadGroups for every control (zero-signal negative control,
+        // mismatching-signal negative control, established-group-fatal blocking
+        // thread-only coredump control, and matching positive control), plus
+        // unwind-safe ownership-aware `PROCESS_TABLE` and emergency-bitmap cleanup.
         {
             let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
             mm::publish_heap_budgets();
-            struct SingleSlotCleanup {
-                pid: usize,
-                orig_len: usize,
-            }
-            impl Drop for SingleSlotCleanup {
+            struct OwnedSlotCleanup(usize);
+            impl Drop for OwnedSlotCleanup {
                 fn drop(&mut self) {
                     let mut table = PROCESS_TABLE.lock();
-                    if let Some(slot) = table.get_mut(self.pid) {
+                    if let Some(slot) = table.get_mut(self.0) {
                         *slot = None;
-                    }
-                    while table.len() > self.orig_len && table.last().is_some_and(Option::is_none) {
-                        let _ = table.pop();
                     }
                 }
             }
-            let p_arc =
-                Process::try_new_pcb(104, 1, ProcessNameSnapshot::from_parts("ptraced", ""), 10)
-                    .expect("ptraced PCB");
+            struct EmergencyPidGuard {
+                pid: ProcessId,
+                was_set: bool,
+            }
+            impl EmergencyPidGuard {
+                fn capture(pid: ProcessId) -> Self {
+                    Self {
+                        pid,
+                        was_set: is_emergency_alloc_pid(pid),
+                    }
+                }
+            }
+            impl Drop for EmergencyPidGuard {
+                fn drop(&mut self) {
+                    if !self.was_set {
+                        unregister_emergency_alloc_pid(self.pid);
+                    }
+                }
+            }
+            let make_dumpable_pcb = |pid: usize, name: &str| {
+                let arc =
+                    Process::try_new_pcb(pid, 1, ProcessNameSnapshot::from_parts(name, ""), 10)
+                        .expect("test PCB");
+                {
+                    let mut p = arc.lock();
+                    p.pid = pid;
+                    p.tgid = pid;
+                    p.memory_space = 0x1000;
+                    p.rlimits[crate::process::RLIMIT_CORE].rlim_cur = 64 * 1024 * 1024;
+                    p.mm.lock().dumpable = true;
+                }
+                arc
+            };
+
+            let [reg_pid] = reserve_test_pids::<1>();
+            let _cleanup = OwnedSlotCleanup(reg_pid);
+
+            // Control 1 (zero-signal negative): `term_sig == 0`, `exit_code == 139`
+            // must be rejected BEFORE consuming `core_dump_claimed`.
+            let neg_zero = make_dumpable_pcb(reg_pid, "negzero");
             {
-                let mut p = p_arc.lock();
-                p.memory_space = 0x1000;
-                p.rlimits[crate::process::RLIMIT_CORE].rlim_cur = 64 * 1024 * 1024;
-                p.mm.lock().dumpable = true;
+                let mut p = neg_zero.lock();
                 p.thread_group
                     .record_acct_leader_exit(0, (139 & 0xff) << 8, 139);
                 assert!(!prepare_group_fatal_termination(&mut p, None));
                 assert_eq!(p.term_sig, 0);
             }
-            let (reg_pid, orig_len) = {
-                let mut table = PROCESS_TABLE.lock();
-                let orig_len = table.len();
-                if table.is_empty() {
-                    table.try_push(None).expect("reserve PID 0 slot");
-                }
-                let idx = table.len();
-                {
-                    let mut p = p_arc.lock();
-                    p.pid = idx;
-                    p.tgid = idx;
-                }
-                table
-                    .try_push(Some(Arc::clone(&p_arc)))
-                    .expect("push test PROCESS_TABLE slot");
-                (idx, orig_len)
-            };
-            let _cleanup = SingleSlotCleanup {
-                pid: reg_pid,
-                orig_len,
-            };
-            // Negative control: `term_sig == 0`, `exit_code == 139` -> rejected
-            // BEFORE claiming `core_dump_claimed`.
-            let dumped = crate::coredump::maybe_write_coredump(reg_pid, 139);
-            assert!(
-                !dumped,
-                "ordinary exit_group(139) with term_sig == 0 must never write a core dump"
-            );
-            assert_eq!(
-                p_arc.lock().thread_group.coredump_outcome(),
-                (0, false),
-                "coredump rejection must leave group_term_sig and group_core_dumped clear"
-            );
-            // Positive control 1: mismatching signal (`term_sig == 11`, `exit_code == 133`,
-            // e.g. breakpoint SIGSEGV frame failure) must NOT consume `core_dump_claimed`.
-            p_arc.lock().term_sig = 11;
-            assert!(!crate::coredump::maybe_write_coredump(reg_pid, 133));
-            // Confirm `core_dump_claimed` is still unclaimed until matching `139` runs!
-            // Positive control 2: matching `(term_sig == 11, exit_code == 139)` passes
-            // the guard and consumes `core_dump_claimed` (even without VFS callbacks).
-            let _ = crate::coredump::maybe_write_coredump(reg_pid, 139);
-            assert!(
-                !p_arc.lock().thread_group.try_claim_coredump(),
-                "matching (term_sig == 11, exit_code == 139) must pass the guard and claim coredump"
-            );
-            // Independent negative-control proof: fresh process with `term_sig == 0`
-            // keeps `try_claim_coredump() == true` after `maybe_write_coredump(..., 139)`.
-            let neg_arc =
-                Process::try_new_pcb(104, 1, ProcessNameSnapshot::from_parts("negctrl", ""), 10)
-                    .expect("negctrl PCB");
-            {
-                let mut p = neg_arc.lock();
-                p.pid = reg_pid;
-                p.tgid = reg_pid;
-                p.memory_space = 0x1000;
-                p.rlimits[crate::process::RLIMIT_CORE].rlim_cur = 64 * 1024 * 1024;
-                p.mm.lock().dumpable = true;
-            }
-            PROCESS_TABLE.lock()[reg_pid] = Some(Arc::clone(&neg_arc));
+            PROCESS_TABLE.lock()[reg_pid] = Some(Arc::clone(&neg_zero));
             assert!(!crate::coredump::maybe_write_coredump(reg_pid, 139));
+            assert_eq!(neg_zero.lock().thread_group.coredump_outcome(), (0, false));
             assert!(
-                neg_arc.lock().thread_group.try_claim_coredump(),
+                neg_zero.lock().thread_group.try_claim_coredump(),
                 "term_sig == 0 guard must reject BEFORE consuming thread_group.core_dump_claimed"
             );
-            // Also verify `has_pending_process_exit` vs `take_pending_process_exit`
-            // (used by interruptible userfaultfd waits and `terminate_user_exception_and_halt`).
+
+            // Control 2 (mismatching-signal negative): fresh PCB with `term_sig == 11`
+            // and `exit_code == 133` (e.g. breakpoint SIGSEGV frame failure) must be
+            // rejected BEFORE consuming `core_dump_claimed`.
+            let neg_mismatch = make_dumpable_pcb(reg_pid, "negmis");
             {
-                let mut p = neg_arc.lock();
+                let mut p = neg_mismatch.lock();
+                p.group_fatal = true;
+                p.term_sig = 11;
+            }
+            PROCESS_TABLE.lock()[reg_pid] = Some(Arc::clone(&neg_mismatch));
+            assert!(!crate::coredump::maybe_write_coredump(reg_pid, 133));
+            assert!(
+                neg_mismatch.lock().thread_group.try_claim_coredump(),
+                "mismatching (term_sig == 11, exit_code == 133) must reject BEFORE consuming core_dump_claimed"
+            );
+
+            // Control 3 (established group-fatal blocks thread-only coredump):
+            // fresh PCB with thread-only `term_sig == 31` (`group_fatal == false`)
+            // whose ThreadGroup already established `SIGTERM (15)` must NOT claim
+            // or overwrite the group outcome.
+            let neg_thread_override = make_dumpable_pcb(reg_pid, "negthr");
+            {
+                let mut p = neg_thread_override.lock();
+                prepare_thread_fatal_signal(&mut p, 31);
+                p.thread_group.record_term_sig_if_unset(15);
+            }
+            PROCESS_TABLE.lock()[reg_pid] = Some(Arc::clone(&neg_thread_override));
+            assert!(!crate::coredump::maybe_write_coredump(reg_pid, 128 + 31));
+            assert_eq!(
+                neg_thread_override.lock().thread_group.coredump_outcome(),
+                (15, false)
+            );
+            assert!(
+                neg_thread_override.lock().thread_group.try_claim_coredump(),
+                "established group-fatal SIGTERM must block thread-only SIGSYS coredump claim"
+            );
+
+            // Control 4 (positive): fresh PCB with matching `(term_sig == 11,
+            // exit_code == 139)` passes the guard and consumes `core_dump_claimed`.
+            let pos_match = make_dumpable_pcb(reg_pid, "posmatch");
+            {
+                let mut p = pos_match.lock();
+                p.group_fatal = true;
+                p.term_sig = 11;
+            }
+            PROCESS_TABLE.lock()[reg_pid] = Some(Arc::clone(&pos_match));
+            let _ = crate::coredump::maybe_write_coredump(reg_pid, 139);
+            assert!(
+                !pos_match.lock().thread_group.try_claim_coredump(),
+                "matching (term_sig == 11, exit_code == 139) must pass guard and claim coredump"
+            );
+
+            // Verify `has_pending_process_exit` vs `take_pending_process_exit`
+            // (with unwind-safe emergency-bitmap cleanup).
+            let _emerg_reg = EmergencyPidGuard::capture(reg_pid);
+            {
+                let mut p = neg_zero.lock();
                 let post = request_process_exit_locked(&mut p, 0, 1);
                 assert!(post != FatalExitPost::None);
             }
+            PROCESS_TABLE.lock()[reg_pid] = Some(Arc::clone(&neg_zero));
             assert!(has_pending_process_exit(reg_pid));
             assert_eq!(take_pending_process_exit(reg_pid), Some(0));
             assert!(!has_pending_process_exit(reg_pid));
-            assert_eq!(neg_arc.lock().term_sig, 0);
+            assert_eq!(neg_zero.lock().term_sig, 0);
+
             drop(_cleanup);
-            assert_eq!(
-                PROCESS_TABLE.lock().len(),
-                orig_len,
-                "SingleSlotCleanup must restore PROCESS_TABLE length cleanly"
+            assert!(
+                PROCESS_TABLE
+                    .lock()
+                    .get(reg_pid)
+                    .and_then(Option::as_ref)
+                    .is_none(),
+                "OwnedSlotCleanup must clear the fixture's registered slot"
             );
         }
 
@@ -39690,7 +39738,8 @@ mod cap_clone_reconcile_tests {
         //   - if surviving sibling dies from group-fatal SIGSEGV (`RLIMIT_CORE == 0`),
         //     accounting AND `ClaimedGroupExit::from_leader_locked` BOTH agree on SIGSEGV (11)!
         // (ii) Last-live / single-threaded `SECCOMP_RET_KILL_THREAD` sets `AXSIG`
-        // and `group_term_sig = 31`.
+        // and `group_term_sig = 31`, UNLESS another member already established a
+        // distinct group-fatal signal (e.g. SIGTERM = 15), which is preserved.
         {
             let mut leader = Process::new(105, 1, alloc::string::String::from("leader"), 10);
             let tg = Arc::clone(&leader.thread_group);
@@ -39727,17 +39776,53 @@ mod cap_clone_reconcile_tests {
             fold_member_exit_signal_and_leader_locked(&solo, 108, 128 + 31, true);
             assert_eq!(solo.thread_group.coredump_outcome(), (31, false));
             assert_ne!(solo.thread_group.acct_flags() & crate::acct::AXSIG, 0);
+
+            // Last-live `SECCOMP_RET_KILL_THREAD` after sibling established SIGTERM (15):
+            let mut late_seccomp = Process::new(111, 1, alloc::string::String::from("late"), 10);
+            prepare_thread_fatal_signal(&mut late_seccomp, 31);
+            late_seccomp.thread_group.record_term_sig_if_unset(15);
+            fold_member_exit_signal_and_leader_locked(&late_seccomp, 111, 128 + 31, true);
+            assert_eq!(late_seccomp.thread_group.coredump_outcome(), (15, false));
         }
 
         // 3e. Deferred kernel SIGKILL (PID-namespace shutdown cascade / OOM)
-        // establishes explicit `group_fatal = true, term_sig = 9, group_term_sig = 9`,
-        // distinct from an ordinary user `exit_group(137)` (`term_sig == 0`).
+        // establishes explicit `group_fatal = true, group_term_sig = 9` (even
+        // if the task already had a thread-only `term_sig = 31` from ptrace-stopped
+        // seccomp), distinct from ordinary user `exit_group(137)` (`term_sig == 0`).
+        // Restore emergency-allocation PID bitmap bits cleanly on exit/unwind.
         {
-            let mut ns_victim = Process::new(109, 1, alloc::string::String::from("nsvic"), 10);
+            struct EmergencyPidGuard {
+                pid: ProcessId,
+                was_set: bool,
+            }
+            impl EmergencyPidGuard {
+                fn capture(pid: ProcessId) -> Self {
+                    Self {
+                        pid,
+                        was_set: is_emergency_alloc_pid(pid),
+                    }
+                }
+            }
+            impl Drop for EmergencyPidGuard {
+                fn drop(&mut self) {
+                    if !self.was_set {
+                        unregister_emergency_alloc_pid(self.pid);
+                    }
+                }
+            }
+            let pid_ns1 = PID_MAX - 101;
+            let pid_ns2 = PID_MAX - 102;
+            let pid_u137 = PID_MAX - 103;
+            let _g1 = EmergencyPidGuard::capture(pid_ns1);
+            let _g2 = EmergencyPidGuard::capture(pid_ns2);
+            let _g3 = EmergencyPidGuard::capture(pid_u137);
+
             let child_ns = crate::pid_namespace::PidNamespace::new_child(Arc::clone(
                 &crate::pid_namespace::ROOT_PID_NAMESPACE,
             ))
             .expect("child pid_ns");
+
+            let mut ns_victim = Process::new(pid_ns1, 1, alloc::string::String::from("nsvic"), 10);
             ns_victim
                 .pid_ns_chain
                 .try_push(crate::pid_namespace::PidNamespaceMembership {
@@ -39751,7 +39836,28 @@ mod cap_clone_reconcile_tests {
             assert_eq!(ns_victim.term_sig, 9);
             assert_eq!(ns_victim.thread_group.coredump_outcome(), (9, false));
 
-            let mut user_137 = Process::new(110, 1, alloc::string::String::from("u137"), 10);
+            // Pre-existing thread-only SIGSYS (`term_sig == 31, group_fatal == false`)
+            // MUST NOT be promoted as the group-fatal signal when deferred SIGKILL arrives.
+            let mut ns_seccomp = Process::new(pid_ns2, 1, alloc::string::String::from("nssec"), 10);
+            prepare_thread_fatal_signal(&mut ns_seccomp, 31);
+            ns_seccomp
+                .pid_ns_chain
+                .try_push(crate::pid_namespace::PidNamespaceMembership {
+                    ns: Arc::clone(&child_ns),
+                    pid: 3,
+                })
+                .expect("push pid_ns_chain");
+            let post_sec = request_namespace_exit_locked(&mut ns_seccomp, &child_ns, 137, 1);
+            assert!(post_sec != FatalExitPost::None);
+            assert!(ns_seccomp.group_fatal);
+            assert_eq!(ns_seccomp.term_sig, 31);
+            assert_eq!(
+                ns_seccomp.thread_group.coredump_outcome(),
+                (9, false),
+                "deferred SIGKILL must publish SIGKILL (9) rather than promoting thread-only SIGSYS (31)"
+            );
+
+            let mut user_137 = Process::new(pid_u137, 1, alloc::string::String::from("u137"), 10);
             let post2 = request_process_exit_locked(&mut user_137, 137, 1);
             assert!(post2 != FatalExitPost::None);
             assert!(!user_137.group_fatal);
