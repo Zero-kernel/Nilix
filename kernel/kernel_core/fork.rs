@@ -2478,14 +2478,51 @@ impl PreparedUserWordWrites {
 
         const MAX_PIN_RETRIES: usize = 32;
         #[cfg(target_os = "none")]
+        struct ReclaimStreakGuard {
+            pid: ProcessId,
+            pages: [usize; 6],
+            len: usize,
+        }
+        #[cfg(target_os = "none")]
+        impl ReclaimStreakGuard {
+            fn track(&mut self, page_va: usize) {
+                let page_base = page_va & !0xfff;
+                if self.len < self.pages.len() && !self.pages[..self.len].contains(&page_base) {
+                    self.pages[self.len] = page_base;
+                    self.len += 1;
+                }
+            }
+            fn clear_page(&mut self, page_va: usize) {
+                let page_base = page_va & !0xfff;
+                if let Some(pos) = self.pages[..self.len].iter().position(|&p| p == page_base) {
+                    clear_pf_reclaim_streak(self.pid, page_base);
+                    self.len -= 1;
+                    self.pages[pos] = self.pages[self.len];
+                }
+            }
+        }
+        #[cfg(target_os = "none")]
+        impl Drop for ReclaimStreakGuard {
+            fn drop(&mut self) {
+                // Always clear tracked reclaim streaks on every exit path
+                // (fast-path success, early validation error, or retry
+                // exhaustion) so prior retries never leak into future faults.
+                for &page_base in &self.pages[..self.len] {
+                    clear_pf_reclaim_streak(self.pid, page_base);
+                }
+            }
+        }
+        #[cfg(target_os = "none")]
         let mut saw_transient = false;
-        #[cfg(target_os = "none")]
-        let mut reclaim_tracked = [0usize; 6];
-        #[cfg(target_os = "none")]
-        let mut reclaim_tracked_len = 0usize;
         #[cfg(target_os = "none")]
         let current_pid =
             crate::process::current_pid().ok_or(crate::syscall::SyscallError::EFAULT)?;
+        #[cfg(target_os = "none")]
+        let mut reclaim_guard = ReclaimStreakGuard {
+            pid: current_pid,
+            pages: [0usize; 6],
+            len: 0,
+        };
         for _ in 0..MAX_PIN_RETRIES {
             // Phase 1: Acquire `ForkMmReservation` to check exclusions and
             // inspect leaf PTEs against a stable VMA layout.
@@ -2577,17 +2614,8 @@ impl PreparedUserWordWrites {
                         };
                         if let Some(phys_base) = phys_base {
                             // Clear any bounded reclaim streak for this page as
-                            // soon as Phase 1 confirms it is resolved, even if a
-                            // later output page fails preparation.
-                            let page_base = page_va & !0xfff;
-                            if let Some(pos) = reclaim_tracked[..reclaim_tracked_len]
-                                .iter()
-                                .position(|&p| p == page_base)
-                            {
-                                clear_pf_reclaim_streak(current_pid, page_base);
-                                reclaim_tracked_len -= 1;
-                                reclaim_tracked[pos] = reclaim_tracked[reclaim_tracked_len];
-                            }
+                            // soon as Phase 1 confirms it is resolved.
+                            reclaim_guard.clear_page(page_va);
                             resolved[span_idx] = Some(PreparedWordSpan {
                                 page_va,
                                 phys_base,
@@ -2608,13 +2636,8 @@ impl PreparedUserWordWrites {
 
                 // Fast path: all destinations are already mapped writable
                 // non-MMIO/non-vDSO/non-secret under `mm_pin`.
+                // (`reclaim_guard` clears any remaining tracked streaks on drop.)
                 if unresolved_len == 0 {
-                    // Clear any bounded reclaim streak recorded on earlier
-                    // retry iterations even when a sibling resolved the page
-                    // before our re-inspection.
-                    for &reclaimed_va in &reclaim_tracked[..reclaim_tracked_len] {
-                        clear_pf_reclaim_streak(current_pid, reclaimed_va);
-                    }
                     return Ok(Self {
                         root_phys,
                         words,
@@ -2636,16 +2659,11 @@ impl PreparedUserWordWrites {
                 match resolve_unresolved_page_sw(mm, root_phys, current_pid, page_va, kind) {
                     SwPageResolve::Progressed => {
                         clear_pf_reclaim_streak(current_pid, page_va);
+                        reclaim_guard.clear_page(page_va);
                         saw_transient = true;
                     }
                     SwPageResolve::Retry => {
-                        let page_base = page_va & !0xfff;
-                        if reclaim_tracked_len < reclaim_tracked.len()
-                            && !reclaim_tracked[..reclaim_tracked_len].contains(&page_base)
-                        {
-                            reclaim_tracked[reclaim_tracked_len] = page_base;
-                            reclaim_tracked_len += 1;
-                        }
+                        reclaim_guard.track(page_va);
                         saw_transient = true;
                     }
                     SwPageResolve::Failed(err) => {
