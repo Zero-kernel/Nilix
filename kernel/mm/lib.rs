@@ -40,6 +40,8 @@ pub mod oom_killer;
 pub mod page_cache;
 pub mod page_table;
 pub mod reclaim;
+/// S7: Shared resource accounting ledger (per-UID / per-namespace / cgroup quotas).
+pub mod resource_ledger;
 /// Sharded O(1) physical reverse-mapping (`rmap`) table.
 pub mod rmap;
 /// buddy-backed slab + large-page kernel heap allocator.
@@ -49,18 +51,20 @@ pub mod thp;
 pub mod tlb_shootdown;
 
 pub use admitted::{
-    AdmittedAllocError, AdmittedDeque, AdmittedMap, AdmittedMapBuildError, AdmittedSet,
-    AdmittedString, AdmittedVec, AdmittedVecIntoIter, PreparedAdmittedDequeCapacity,
+    AdmittedAllocError, AdmittedArcAllocator, AdmittedDeque, AdmittedMap, AdmittedMapBuildError,
+    AdmittedSet, AdmittedString, AdmittedVec, AdmittedVecIntoIter, PreparedAdmittedDequeCapacity,
     PreparedAdmittedMapCapacity, PreparedAdmittedSetCapacity, PreparedAdmittedVecCapacity,
     RetiredAdmittedDequeCapacity, RetiredAdmittedMapCapacity, RetiredAdmittedSetCapacity,
     RetiredAdmittedVecCapacity,
 };
 pub use buddy_allocator::{
-    alloc_2m_huge_frame_as_order0, compute_low_watermark_pages, low_watermark_pages,
-    low_watermark_reclaim_stats, register_low_watermark_reclaim_hook,
-    try_alloc_2m_huge_frame_as_order0_nonblocking, LowWatermarkReclaimHook,
-    LowWatermarkReclaimOutcome, LowWatermarkReclaimStats, HUGE_PAGE_2M_ORDER, HUGE_PAGE_2M_PAGES,
-    HUGE_PAGE_2M_SIZE,
+    alloc_2m_huge_frame_as_order0, compute_low_watermark_pages, compute_min_watermark_pages,
+    low_watermark_pages, low_watermark_reclaim_stats, min_watermark_pages,
+    register_emergency_alloc_hook, register_low_watermark_reclaim_hook,
+    try_alloc_2m_huge_frame_as_order0_nonblocking, try_alloc_physical_pages_with_class,
+    try_alloc_zeroed_order0_nonblocking_with_class, AllocClass, EmergencyAllocHook,
+    LowWatermarkReclaimHook, LowWatermarkReclaimOutcome, LowWatermarkReclaimStats,
+    HUGE_PAGE_2M_ORDER, HUGE_PAGE_2M_PAGES, HUGE_PAGE_2M_SIZE,
 };
 pub use capabilities::{
     run_memory_capability_self_test, NumaAllocation, NumaAllocator, NumaError, SlabCache,
@@ -80,15 +84,16 @@ pub use heap_admission::{
     NORMAL_UNADMITTED_RESERVE_BYTES, REGISTERED_FIXED_RESERVE_BYTES,
 };
 pub use heap_budget::{
-    budget_bytes, general_residual_bytes, hard_floor_bytes, hard_floors_sum_bytes,
-    is_published as heap_budgets_published, publish_and_assert as publish_heap_budgets,
-    reserved_headroom_bytes, run_heap_budget_self_test, runtime_general_residual_bytes,
-    runtime_hard_floors_sum_bytes, runtime_page_cache_meta_bytes, snapshot as heap_budget_snapshot,
-    transient_peak_bytes, transient_peak_holders, HeapBudgetId, HeapBudgetSnapshot,
-    TransientPeakGuard, AUDIT_RING_HARD_BYTES, CONNTRACK_HARD_BYTES, EXEC_IMAGE_PEAK_BYTES,
-    EXEC_TRANSACTION_PEAK_BYTES, FUTEX_HARD_BYTES, HARD_FLOORS_SUM_BYTES, HARD_FLOOR_BYTES,
-    HARD_FLOOR_COUNT, HARD_FLOOR_NAMES, PAGE_CACHE_META_HARD_BYTES, RESERVED_HEADROOM_BYTES,
-    TRANSIENT_PEAK_BYTES,
+    audit_ring_bytes_for_scale, budget_bytes, general_residual_bytes, hard_floor_bytes,
+    hard_floors_sum_bytes, is_published as heap_budgets_published,
+    publish_and_assert as publish_heap_budgets, reserved_headroom_bytes, run_heap_budget_self_test,
+    runtime_audit_ring_bytes, runtime_general_residual_bytes, runtime_hard_floors_sum_bytes,
+    runtime_page_cache_meta_bytes, snapshot as heap_budget_snapshot, transient_peak_bytes,
+    transient_peak_holders, HeapBudgetId, HeapBudgetSnapshot, TransientPeakGuard,
+    AUDIT_RING_EXTRA_PER_SCALE_BYTES, AUDIT_RING_HARD_BYTES, AUDIT_RING_MAX_BYTES,
+    CONNTRACK_HARD_BYTES, EXEC_IMAGE_PEAK_BYTES, EXEC_TRANSACTION_PEAK_BYTES, FUTEX_HARD_BYTES,
+    HARD_FLOORS_SUM_BYTES, HARD_FLOOR_BYTES, HARD_FLOOR_COUNT, HARD_FLOOR_NAMES,
+    PAGE_CACHE_META_HARD_BYTES, RESERVED_HEADROOM_BYTES, TRANSIENT_PEAK_BYTES,
 };
 pub use memory::{
     acpi_rsdp_address, boot_initramfs_region, compute_heap_scale_for_ram, copy_boot_e820_map,
@@ -130,11 +135,17 @@ pub use page_table::{
     KPATCH_EXEC_REGION_PAGES, KSTACK_REGION_BASE, KSTACK_REGION_END, MAX_BPF_JIT_PAGES,
     MAX_DIRECT_MAP_LIMIT, MAX_KPATCH_EXEC_PAGES, PHYSICAL_MEMORY_OFFSET, TEXT_POKE_WINDOW_VA,
 };
+pub use resource_ledger::{
+    BoundedLedgerGuard, BoundedResourceLedger, LedgerError, LedgerGuard, MultiOwnerLedgerGuard,
+    OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger, ResourcePrincipal, StaticAtomicLedger,
+    StaticLedgerGuard, TransferPolicy, STATIC_SLOT_UNCHARGED, UNMAPPED_HOST_UID,
+};
 pub use rmap::{
     rmap_add, rmap_clone_from_parent_batch, rmap_collect_for_frame, rmap_collect_for_frame_checked,
     rmap_lookup_flags, rmap_mapping_count, rmap_mapping_count_checked, rmap_remove,
-    rmap_remove_all_for_frame, rmap_remove_batch_4k, rmap_remove_huge_2m, rmap_split_huge_2m,
-    rmap_stats, RmapCloneItem, RmapCollectResult, RmapCountResult, RmapEntry, RmapStats, RmapTable,
+    rmap_remove_all_for_frame, rmap_remove_batch_4k, rmap_remove_huge_2m, rmap_remove_pte,
+    rmap_remove_pte_batch_4k, rmap_remove_pte_huge_2m, rmap_split_huge_2m, rmap_stats,
+    RmapCloneItem, RmapCollectResult, RmapCountResult, RmapEntry, RmapStats, RmapTable,
     RMAP_FLAG_ANON, RMAP_FLAG_FILE, RMAP_FLAG_HUGE_2M, RMAP_FLAG_SHARED,
 };
 pub use slab::{SlabPerCpuStats, SlabStats};

@@ -7,6 +7,10 @@
 
 use core::sync::atomic::{AtomicUsize, Ordering};
 use kernel_core::syscall::SyscallError;
+use mm::resource_ledger::{
+    LedgerError, LedgerGuard, OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger,
+    ResourcePrincipal, TransferPolicy,
+};
 use mm::{AdmittedMap, AdmittedString, AdmittedVec, HeapClass};
 use spin::RwLock;
 
@@ -25,12 +29,21 @@ const MAX_XATTRS_PER_INODE: usize = 512;
 /// Global xattr payload budget baseline at 1x scale (2 MiB, scales up to 32 MiB with RAM).
 const MAX_TOTAL_XATTR_BYTES: usize = 2 * 1024 * 1024;
 const MAX_TOTAL_XATTR_BYTES_CEILING: usize = 32 * 1024 * 1024;
+/// Maximum share of the global xattr budget any single host UID may occupy (1/4).
+/// Prevents one unprivileged user from exhausting the global budget and causing
+/// `ENOSPC` for other users or containers.
+const MAX_PER_UID_XATTR_DIVISOR: usize = 4;
 
 #[inline]
 fn runtime_max_total_xattr_bytes() -> usize {
     MAX_TOTAL_XATTR_BYTES
         .saturating_mul(mm::heap_admission::admission_scale())
         .min(MAX_TOTAL_XATTR_BYTES_CEILING)
+}
+
+#[inline]
+fn runtime_max_uid_xattr_bytes() -> usize {
+    (runtime_max_total_xattr_bytes() / MAX_PER_UID_XATTR_DIVISOR).max(XATTR_SIZE_MAX)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,17 +138,61 @@ impl Ord for XattrKey {
     }
 }
 
+/// Shared S7 byte ledger for VFS extended attributes (`FsHostUid` for user
+/// writes, `KernelInternal` for internal metadata such as OverlayFS markers).
+static XATTR_BYTES_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::VfsXattrBytes, HeapClass::Vfs);
+
+#[inline]
+fn xattr_quota_policy(max_total: usize, max_uid: usize) -> QuotaPolicy {
+    QuotaPolicy::global_and_per_owner_all(max_total as u64, max_uid as u64)
+        .with_transfer_policy(TransferPolicy::Transferable)
+}
+
+#[inline]
+fn xattr_principal(owner_uid: Option<u32>) -> ResourcePrincipal {
+    match owner_uid {
+        Some(uid) => ResourcePrincipal::fs_host_uid(uid, true),
+        None => ResourcePrincipal::kernel_internal(),
+    }
+}
+
+#[inline]
+fn map_xattr_ledger_err(err: LedgerError) -> SyscallError {
+    match err {
+        LedgerError::OutOfMemory => SyscallError::ENOMEM,
+        _ => SyscallError::ENOSPC,
+    }
+}
+
+struct XattrEntry {
+    /// RAII S7 byte charge guard (transferable on cross-UID overwrite;
+    /// `OwnerKey::KernelInternal` for kernel-internal OverlayFS metadata).
+    quota: LedgerGuard<'static>,
+    value: AdmittedVec<u8>,
+}
+
 struct XattrStore {
-    inodes: AdmittedMap<(u64, u64), AdmittedMap<XattrKey, AdmittedVec<u8>>>,
-    total_bytes: usize,
+    inodes: AdmittedMap<(u64, u64), AdmittedMap<XattrKey, XattrEntry>>,
 }
 
 impl XattrStore {
     const fn new() -> Self {
         Self {
             inodes: AdmittedMap::new(HeapClass::Vfs),
-            total_bytes: 0,
         }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn uid_used(&self, uid: u32) -> usize {
+        XATTR_BYTES_LEDGER.owner_used(OwnerKey::FsHostUid(uid)) as usize
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn total_bytes(&self) -> usize {
+        XATTR_BYTES_LEDGER.global_used() as usize
     }
 }
 
@@ -199,15 +256,17 @@ pub fn purge_inode_xattrs(fs_id: u64, ino: u64) {
     if XATTR_ACTIVE_INODES.load(Ordering::Relaxed) == 0 {
         return;
     }
-    let mut store = XATTR_STORE.write();
-    if let Some(removed) = store.inodes.remove(&(fs_id, ino)) {
-        let mut freed = 0usize;
-        for (k, v) in removed.iter() {
-            freed = freed.saturating_add(k.len()).saturating_add(v.len());
+    let removed = {
+        let mut store = XATTR_STORE.write();
+        let rem = store.inodes.remove(&(fs_id, ino));
+        if rem.is_some() {
+            XATTR_ACTIVE_INODES.store(store.inodes.len(), Ordering::Release);
         }
-        store.total_bytes = store.total_bytes.saturating_sub(freed);
-        XATTR_ACTIVE_INODES.store(store.inodes.len(), Ordering::Release);
-    }
+        rem
+    };
+    // Drop removed entries outside `XATTR_STORE.write()`, releasing every
+    // `XattrEntry::quota` RAII guard cleanly.
+    drop(removed);
 }
 
 /// Remove all extended attributes and extended file attributes associated with
@@ -222,28 +281,51 @@ pub fn purge_fs_xattrs(fs_id: u64) {
         return;
     }
     let mut store = XATTR_STORE.write();
-    let mut freed = 0usize;
-    store.inodes.retain(|(fid, _), map| {
-        if *fid == fs_id {
-            for (k, v) in map.iter() {
-                freed = freed.saturating_add(k.len()).saturating_add(v.len());
-            }
-            false
-        } else {
-            true
-        }
-    });
-    store.total_bytes = store.total_bytes.saturating_sub(freed);
+    // Dropping each removed inode map automatically releases every entry's RAII
+    // `LedgerGuard` in `XATTR_BYTES_LEDGER` (leaf lock, zero allocation).
+    store.inodes.retain(|(fid, _), _| *fid != fs_id);
     XATTR_ACTIVE_INODES.store(store.inodes.len(), Ordering::Release);
 }
 
-/// Set or replace an extended attribute on `(fs_id, ino)`.
+/// Set or replace a kernel-internal extended attribute on `(fs_id, ino)`
+/// (e.g. OverlayFS opaque/metacopy/redirect metadata).
+///
+/// Exempt from per-UID user quotas and avoids acquiring credential locks inside
+/// active VFS operations (preventing nested `begin_authorization()` deadlocks
+/// and OverlayFS rename rollback metadata loss), while still enforcing global
+/// byte, per-inode count, and heap-admission limits.
 pub fn store_setxattr(
     fs_id: u64,
     ino: u64,
     name: &str,
     value: &[u8],
     flags: u32,
+) -> Result<(), SyscallError> {
+    store_setxattr_inner(fs_id, ino, name, value, flags, None)
+}
+
+/// Set or replace a user-initiated extended attribute on `(fs_id, ino)`,
+/// charging the explicitly authorized host UID `owner_uid` (e.g. from
+/// `OperationContext` for both synchronous syscalls and deferred `io_uring`
+/// operations).
+pub fn store_setxattr_for_uid(
+    fs_id: u64,
+    ino: u64,
+    name: &str,
+    value: &[u8],
+    flags: u32,
+    owner_uid: u32,
+) -> Result<(), SyscallError> {
+    store_setxattr_inner(fs_id, ino, name, value, flags, Some(owner_uid))
+}
+
+fn store_setxattr_inner(
+    fs_id: u64,
+    ino: u64,
+    name: &str,
+    value: &[u8],
+    flags: u32,
+    owner_uid: Option<u32>,
 ) -> Result<(), SyscallError> {
     if (flags & !(XATTR_CREATE | XATTR_REPLACE)) != 0 {
         return Err(SyscallError::EINVAL);
@@ -253,67 +335,173 @@ pub fn store_setxattr(
     }
     require_supported_xattr(name)?;
 
-    // Fast path: update an existing key in place without allocating a new key
-    // or value buffer when the existing allocation already has enough capacity.
-    {
+    let max_total = runtime_max_total_xattr_bytes();
+    let max_uid = runtime_max_uid_xattr_bytes();
+    let policy = xattr_quota_policy(max_total, max_uid);
+    let new_principal = xattr_principal(owner_uid);
+
+    // Deferred drops released strictly outside `XATTR_STORE.write()`.
+    let mut retired_inode = None;
+    let mut retired_new_inode = None;
+    let mut retired_inodes = None;
+    let mut displaced_val = None;
+
+    let res: Result<(), SyscallError> = (|| {
         let mut store = XATTR_STORE.write();
-        let total_bytes = store.total_bytes;
-        if let Some(inode_map) = store.inodes.get_mut(&(fs_id, ino)) {
-            if let Some(existing) = inode_map.get_mut(name) {
-                if (flags & XATTR_CREATE) != 0 {
-                    return Err(SyscallError::EEXIST);
+        let existing_len = store
+            .inodes
+            .get(&(fs_id, ino))
+            .and_then(|inode_map| inode_map.get(name))
+            .map(|entry| entry.value.len());
+        if let Some(old_len) = existing_len {
+            if (flags & XATTR_CREATE) != 0 {
+                return Err(SyscallError::EEXIST);
+            }
+            let new_entry_bytes = name.len().saturating_add(value.len());
+
+            // Validate quota & transfer policy BEFORE allocating `replacement_vec`
+            // so quota refusals consistently return `ENOSPC` instead of `ENOMEM`.
+            if let Some(existing) = store
+                .inodes
+                .get(&(fs_id, ino))
+                .and_then(|inode_map| inode_map.get(name))
+            {
+                existing
+                    .quota
+                    .check_update(new_principal, new_entry_bytes as u64, policy)
+                    .map_err(map_xattr_ledger_err)?;
+            }
+
+            // Allocate replacement value buffer before mutating quota or entry.
+            let replacement_vec = if old_len == value.len() {
+                None
+            } else {
+                Some(
+                    AdmittedVec::try_copy_from_slice(HeapClass::Vfs, value)
+                        .map_err(|_| SyscallError::ENOMEM)?,
+                )
+            };
+
+            if let Some(existing) = store
+                .inodes
+                .get_mut(&(fs_id, ino))
+                .and_then(|inode_map| inode_map.get_mut(name))
+            {
+                existing
+                    .quota
+                    .try_update(new_principal, new_entry_bytes as u64, policy)
+                    .map_err(map_xattr_ledger_err)?;
+                if let Some(val_vec) = replacement_vec {
+                    displaced_val = Some(core::mem::replace(&mut existing.value, val_vec));
+                } else {
+                    existing.value.as_mut_slice().copy_from_slice(value);
                 }
-                let old_len = existing.len();
-                let delta = value.len().saturating_sub(old_len);
-                if total_bytes.saturating_add(delta) > runtime_max_total_xattr_bytes() {
+            }
+        } else {
+            if (flags & XATTR_REPLACE) != 0 {
+                return Err(SyscallError::ENODATA);
+            }
+            let add_bytes = name.len().saturating_add(value.len());
+            if let Some(inode_map) = store.inodes.get(&(fs_id, ino)) {
+                if inode_map.len() >= MAX_XATTRS_PER_INODE {
                     return Err(SyscallError::ENOSPC);
                 }
-                if old_len == value.len() {
-                    existing.as_mut_slice().copy_from_slice(value);
-                } else {
-                    let val_vec = AdmittedVec::try_copy_from_slice(HeapClass::Vfs, value)
-                        .map_err(|_| SyscallError::ENOMEM)?;
-                    *existing = val_vec;
+            }
+            // Preflight quota WITHOUT growing the shared owner table so quota
+            // exhaustion returns `ENOSPC` ahead of `ENOMEM`, while a subsequent
+            // payload or map-capacity OOM never leaves an enlarged owner table
+            // charged to the failing caller.
+            XATTR_BYTES_LEDGER
+                .check_reserve(new_principal, add_bytes as u64, policy)
+                .map_err(map_xattr_ledger_err)?;
+            let key_str = XattrKey::try_from_str(name)?;
+            let val_vec = AdmittedVec::try_copy_from_slice(HeapClass::Vfs, value)
+                .map_err(|_| SyscallError::ENOMEM)?;
+
+            // Stage all map capacities BEFORE committing the ledger reservation
+            // so no fallible allocation remains after owner-table growth.
+            if let Some(inode_map_ref) = store.inodes.get(&(fs_id, ino)) {
+                let prepared_inode = inode_map_ref
+                    .prepare_capacity_for(1)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                let quota = XATTR_BYTES_LEDGER
+                    .try_reserve(new_principal, add_bytes as u64, policy)
+                    .map_err(map_xattr_ledger_err)?;
+                let entry = XattrEntry {
+                    quota,
+                    value: val_vec,
+                };
+                if let Some(prepared) = prepared_inode {
+                    retired_inode = Some(
+                        store
+                            .inodes
+                            .get_mut(&(fs_id, ino))
+                            .ok_or(SyscallError::ENOMEM)?
+                            .install_prepared_deferred(prepared)
+                            .map_err(|_| SyscallError::ENOMEM)?,
+                    );
                 }
-                store.total_bytes = total_bytes
-                    .saturating_sub(old_len)
-                    .saturating_add(value.len());
-                return Ok(());
+                let inode_map = store
+                    .inodes
+                    .get_mut(&(fs_id, ino))
+                    .ok_or(SyscallError::ENOMEM)?;
+                if inode_map.insert_unique_reserved(key_str, entry).is_err() {
+                    return Err(SyscallError::ENOMEM);
+                }
+            } else {
+                let mut new_inode_map = AdmittedMap::new(HeapClass::Vfs);
+                let prepared_new_inode = new_inode_map
+                    .prepare_capacity_for(1)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                let prepared_inodes = store
+                    .inodes
+                    .prepare_capacity_for(1)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                let quota = XATTR_BYTES_LEDGER
+                    .try_reserve(new_principal, add_bytes as u64, policy)
+                    .map_err(map_xattr_ledger_err)?;
+                let entry = XattrEntry {
+                    quota,
+                    value: val_vec,
+                };
+                if let Some(prepared) = prepared_new_inode {
+                    retired_new_inode = Some(
+                        new_inode_map
+                            .install_prepared_deferred(prepared)
+                            .map_err(|_| SyscallError::ENOMEM)?,
+                    );
+                }
+                if new_inode_map
+                    .insert_unique_reserved(key_str, entry)
+                    .is_err()
+                {
+                    return Err(SyscallError::ENOMEM);
+                }
+                if let Some(prepared) = prepared_inodes {
+                    retired_inodes = Some(
+                        store
+                            .inodes
+                            .install_prepared_deferred(prepared)
+                            .map_err(|_| SyscallError::ENOMEM)?,
+                    );
+                }
+                if store
+                    .inodes
+                    .insert_unique_reserved((fs_id, ino), new_inode_map)
+                    .is_err()
+                {
+                    return Err(SyscallError::ENOMEM);
+                }
             }
-        }
-        if (flags & XATTR_REPLACE) != 0 {
-            return Err(SyscallError::ENODATA);
-        }
-        let add_bytes = name.len().saturating_add(value.len());
-        if store.total_bytes.saturating_add(add_bytes) > runtime_max_total_xattr_bytes() {
-            return Err(SyscallError::ENOSPC);
-        }
-        if let Some(inode_map) = store.inodes.get(&(fs_id, ino)) {
-            if inode_map.len() >= MAX_XATTRS_PER_INODE {
-                return Err(SyscallError::ENOSPC);
-            }
-        }
-        let key_str = XattrKey::try_from_str(name)?;
-        let val_vec = AdmittedVec::try_copy_from_slice(HeapClass::Vfs, value)
-            .map_err(|_| SyscallError::ENOMEM)?;
-        if let Some(inode_map) = store.inodes.get_mut(&(fs_id, ino)) {
-            inode_map
-                .try_insert(key_str, val_vec)
-                .map_err(|_| SyscallError::ENOMEM)?;
-        } else {
-            let mut inode_map = AdmittedMap::new(HeapClass::Vfs);
-            inode_map
-                .try_insert(key_str, val_vec)
-                .map_err(|_| SyscallError::ENOMEM)?;
-            store
-                .inodes
-                .try_insert((fs_id, ino), inode_map)
-                .map_err(|_| SyscallError::ENOMEM)?;
             XATTR_ACTIVE_INODES.store(store.inodes.len(), Ordering::Release);
         }
-        store.total_bytes = store.total_bytes.saturating_add(add_bytes);
-    }
-    Ok(())
+        Ok(())
+    })();
+    drop(displaced_val);
+    drop(retired_inode);
+    drop(retired_new_inode);
+    drop(retired_inodes);
+    res
 }
 
 /// Read an extended attribute from `(fs_id, ino)`.
@@ -331,17 +519,17 @@ pub fn store_getxattr(
         return Err(SyscallError::ENODATA);
     }
     let store = XATTR_STORE.read();
-    let val = store
+    let entry = store
         .inodes
         .get(&(fs_id, ino))
         .and_then(|m| m.get(name))
         .ok_or(SyscallError::ENODATA)?;
-    let needed = val.len();
+    let needed = entry.value.len();
     if let Some(buf) = dst {
         if buf.len() < needed {
             return Err(SyscallError::ERANGE);
         }
-        buf[..needed].copy_from_slice(val.as_slice());
+        buf[..needed].copy_from_slice(entry.value.as_slice());
     }
     Ok(needed)
 }
@@ -398,23 +586,27 @@ pub fn store_removexattr(fs_id: u64, ino: u64, name: &str) -> Result<(), Syscall
     if XATTR_ACTIVE_INODES.load(Ordering::Acquire) == 0 {
         return Err(SyscallError::ENODATA);
     }
-    let mut store = XATTR_STORE.write();
-    let mut remove_inode_bucket = false;
-    let freed = {
-        let Some(inode_map) = store.inodes.get_mut(&(fs_id, ino)) else {
-            return Err(SyscallError::ENODATA);
+    let removed = {
+        let mut store = XATTR_STORE.write();
+        let mut remove_inode_bucket = false;
+        let removed = {
+            let Some(inode_map) = store.inodes.get_mut(&(fs_id, ino)) else {
+                return Err(SyscallError::ENODATA);
+            };
+            let rem = inode_map.remove(name).ok_or(SyscallError::ENODATA)?;
+            if inode_map.is_empty() {
+                remove_inode_bucket = true;
+            }
+            rem
         };
-        let removed = inode_map.remove(name).ok_or(SyscallError::ENODATA)?;
-        if inode_map.is_empty() {
-            remove_inode_bucket = true;
+        if remove_inode_bucket {
+            let _ = store.inodes.remove(&(fs_id, ino));
+            XATTR_ACTIVE_INODES.store(store.inodes.len(), Ordering::Release);
         }
-        name.len().saturating_add(removed.len())
+        removed
     };
-    if remove_inode_bucket {
-        let _ = store.inodes.remove(&(fs_id, ino));
-        XATTR_ACTIVE_INODES.store(store.inodes.len(), Ordering::Release);
-    }
-    store.total_bytes = store.total_bytes.saturating_sub(freed);
+    // Drop `removed` outside `XATTR_STORE.write()`, releasing its RAII `LedgerGuard`.
+    drop(removed);
     Ok(())
 }
 
@@ -496,5 +688,79 @@ mod tests {
         );
         purge_inode_xattrs(fs_id, ino);
         assert_eq!(store_listxattr(fs_id, ino, true, None), Ok(0));
+    }
+
+    #[test]
+    fn xattr_per_uid_budget_isolates_tenants_and_reclaims_on_remove_and_purge() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let fs_a = 0xfeed_1000;
+        let fs_b = 0xfeed_1001;
+        purge_fs_xattrs(fs_a);
+        purge_fs_xattrs(fs_b);
+
+        let uid_a = 1000u32;
+        let uid_b = 1001u32;
+        let max_uid = runtime_max_uid_xattr_bytes();
+        let max_total = runtime_max_total_xattr_bytes();
+        assert!(max_uid < max_total);
+
+        // Fill UID 1000's per-UID xattr share until it hits ENOSPC.
+        let payload = alloc::vec![0xABu8; 32 * 1024];
+        let mut placed = 0usize;
+        loop {
+            let name = alloc::format!("user.k{placed}");
+            match store_setxattr_for_uid(fs_a, placed as u64 + 1, &name, &payload, 0, uid_a) {
+                Ok(()) => placed += 1,
+                Err(SyscallError::ENOSPC) => break,
+                Err(other) => panic!("unexpected error filling uid 1000 budget: {:?}", other),
+            }
+        }
+        assert!(
+            placed > 0,
+            "uid 1000 must be able to store attributes up to its share"
+        );
+        {
+            let store = XATTR_STORE.read();
+            let used_a = store.uid_used(uid_a);
+            assert!(used_a <= max_uid);
+            assert!(used_a + 32 * 1024 > max_uid);
+            assert!(store.total_bytes() < max_total);
+        }
+
+        // UID 1001 must STILL be able to set attributes without hitting ENOSPC.
+        store_setxattr_for_uid(fs_b, 1, "user.small", b"ok-tenant-b", 0, uid_b)
+            .expect("uid 1001 must not be blocked by uid 1000 budget exhaustion");
+        let mut out = [0u8; 32];
+        let n = store_getxattr(fs_b, 1, "user.small", Some(&mut out)).expect("get uid_b xattr");
+        assert_eq!(&out[..n], b"ok-tenant-b");
+
+        // Replacing an attribute by another UID transfers per-UID accounting cleanly.
+        let before_a = XATTR_STORE.read().uid_used(uid_a);
+        let before_b = XATTR_STORE.read().uid_used(uid_b);
+        store_setxattr_for_uid(fs_a, 1, "user.k0", b"replaced", XATTR_REPLACE, uid_b)
+            .expect("uid 1001 replaces uid 1000 entry");
+        {
+            let store = XATTR_STORE.read();
+            assert_eq!(
+                store.uid_used(uid_a),
+                before_a - ("user.k0".len() + payload.len())
+            );
+            assert_eq!(
+                store.uid_used(uid_b),
+                before_b + ("user.k0".len() + b"replaced".len())
+            );
+        }
+
+        // Remove & purge must reclaim both global and per-UID budgets back to zero.
+        store_removexattr(fs_b, 1, "user.small").expect("remove uid_b xattr");
+        purge_fs_xattrs(fs_a);
+        purge_fs_xattrs(fs_b);
+        {
+            let store = XATTR_STORE.read();
+            assert_eq!(store.uid_used(uid_a), 0);
+            assert_eq!(store.uid_used(uid_b), 0);
+            assert_eq!(XATTR_BYTES_LEDGER.tracked_owner_count(), 0);
+        }
     }
 }

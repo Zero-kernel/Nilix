@@ -217,6 +217,7 @@ pub struct MmUffdRange {
     pub start: usize,
     pub end: usize,
     pub mode: u64,
+    pub reg_seq: u64,
     pub uffd: Arc<UserfaultfdState>,
 }
 
@@ -226,6 +227,7 @@ impl core::fmt::Debug for MmUffdRange {
             .field("start", &self.start)
             .field("end", &self.end)
             .field("mode", &self.mode)
+            .field("reg_seq", &self.reg_seq)
             .field("uffd_id", &self.uffd.id)
             .finish()
     }
@@ -259,6 +261,12 @@ pub struct UserfaultfdState {
     pub open_fds: AtomicUsize,
     // No same-owner registration or WP installation behind a clearing cursor.
     unregistering: AtomicBool,
+    // Serializes `UFFDIO_REGISTER` publication through `copy_struct_out`
+    // rollback against concurrent same-descriptor register/unregister calls.
+    registering: AtomicBool,
+    // Monotonic per-descriptor registration generation so failed copyout
+    // rollback can only undo the exact entry installed by its own transaction.
+    next_reg_seq: AtomicU64,
     inner: Mutex<UffdInner>,
 }
 
@@ -281,6 +289,8 @@ impl UserfaultfdState {
             closed: AtomicBool::new(false),
             open_fds: AtomicUsize::new(1),
             unregistering: AtomicBool::new(false),
+            registering: AtomicBool::new(false),
+            next_reg_seq: AtomicU64::new(1),
             inner: Mutex::new(UffdInner {
                 queue: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
                 waiters: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
@@ -331,7 +341,8 @@ impl UserfaultfdState {
         if unregister_owned_ranges(self, 0, USER_SPACE_TOP, true).is_err() {
             // The owner may have exited or exec'd during a reschedule.
             if let Some(mm) = self.owner_mm.upgrade() {
-                mm.lock().remove_uffd_by_id(self.id);
+                let retired_cap = mm.lock().remove_uffd_by_id(self.id);
+                drop(retired_cap);
             }
         }
         self.closed.store(true, Ordering::Release);
@@ -947,7 +958,12 @@ fn prepare_uffd_cut(
     Ok(())
 }
 
-fn detach_owned_ranges(mm: &mut MmState, st: &UserfaultfdState, start: usize, end: usize) {
+fn detach_owned_ranges(
+    mm: &mut MmState,
+    st: &UserfaultfdState,
+    start: usize,
+    end: usize,
+) -> Option<mm::RetiredAdmittedVecCapacity<MmUffdRange>> {
     let ranges = &mut mm.uffd_ranges;
     for r in ranges.iter_mut() {
         if !core::ptr::eq(r.uffd.as_ref(), st) || r.start >= end || r.end <= start {
@@ -959,7 +975,246 @@ fn detach_owned_ranges(mm: &mut MmState, st: &UserfaultfdState, start: usize, en
             r.start = end.min(r.end);
         }
     }
-    ranges.retain(|r| r.start < r.end);
+    ranges.retain_capacity(|r| r.start < r.end);
+    if !mm.has_uffd_inhibit() {
+        mm.uffd_ranges.take_empty_capacity()
+    } else {
+        None
+    }
+}
+
+/// RAII transaction guard serializing `UFFDIO_REGISTER` publication through
+/// `copy_struct_out` rollback against concurrent same-descriptor register and
+/// unregister operations.
+struct UffdRegisterTxGuard<'a>(&'a UserfaultfdState);
+
+impl<'a> UffdRegisterTxGuard<'a> {
+    fn try_acquire(st: &'a UserfaultfdState) -> Result<Self, SyscallError> {
+        if st.unregistering.load(Ordering::Acquire) {
+            return Err(SyscallError::EAGAIN);
+        }
+        if st
+            .registering
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err(SyscallError::EAGAIN);
+        }
+        if st.unregistering.load(Ordering::Acquire) {
+            st.registering.store(false, Ordering::Release);
+            return Err(SyscallError::EAGAIN);
+        }
+        Ok(Self(st))
+    }
+}
+
+impl Drop for UffdRegisterTxGuard<'_> {
+    fn drop(&mut self) {
+        self.0.registering.store(false, Ordering::Release);
+    }
+}
+
+/// Snapshot of a published `UFFDIO_REGISTER` transaction so failed
+/// `copy_struct_out` can restore overwritten prior same-descriptor ranges and
+/// modes without ever disturbing a newer registration or performing fallible
+/// allocations during normal rollback.
+struct PublishedUffdRegisterTx {
+    reg_seq: u64,
+    saved_prior_clipped: mm::AdmittedVec<MmUffdRange>,
+}
+
+fn publish_uffd_register_locked(
+    mm: &mut MmState,
+    mm_arc: &Arc<MmLock>,
+    st: &Arc<UserfaultfdState>,
+    start: usize,
+    end: usize,
+    mode: u64,
+) -> Result<
+    (
+        PublishedUffdRegisterTx,
+        crate::process::UffdRegisterMmGuard,
+        crate::process::UffdRemovalResult,
+    ),
+    SyscallError,
+> {
+    if mm.has_uffd_inhibit() {
+        return Err(SyscallError::EAGAIN);
+    }
+    let mut split_count = 0usize;
+    let mut covered_count = 0usize;
+    let mut overlap_count = 0usize;
+    for r in mm.uffd_ranges.as_slice() {
+        if r.uffd.id != st.id || r.end <= start || r.start >= end {
+            continue;
+        }
+        overlap_count += 1;
+        if r.start < start && r.end > end {
+            split_count += 1;
+        } else if r.start >= start && r.end <= end {
+            covered_count += 1;
+        }
+    }
+    let projected_len = mm
+        .uffd_ranges
+        .len()
+        .saturating_add(split_count)
+        .saturating_sub(covered_count);
+    if projected_len >= MAX_UFFD_RANGES {
+        return Err(SyscallError::ENOMEM);
+    }
+
+    // Snapshot every clipped prior overlapping interval (and its original mode
+    // and reg_seq) BEFORE mutating `mm.uffd_ranges`, and pre-reserve capacity
+    // for BOTH publication and worst-case rollback restoration.
+    let mut saved_prior_clipped = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    if overlap_count > 0 {
+        saved_prior_clipped
+            .try_reserve_exact(overlap_count)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        for r in mm.uffd_ranges.as_slice() {
+            if r.uffd.id != st.id || r.end <= start || r.start >= end {
+                continue;
+            }
+            let clip_s = r.start.max(start);
+            let clip_e = r.end.min(end);
+            if clip_s < clip_e {
+                saved_prior_clipped
+                    .push_reserved(MmUffdRange {
+                        start: clip_s,
+                        end: clip_e,
+                        mode: r.mode,
+                        reg_seq: r.reg_seq,
+                        uffd: Arc::clone(&r.uffd),
+                    })
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+        }
+    }
+    mm.uffd_ranges
+        .try_reserve(
+            split_count
+                .saturating_add(1)
+                .saturating_add(saved_prior_clipped.len()),
+        )
+        .map_err(|_| SyscallError::ENOMEM)?;
+
+    let reg_seq = st
+        .next_reg_seq
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            cur.checked_add(1)
+        })
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let dedup_removed =
+        mm.try_remove_uffd_range_collect_retaining_capacity(start, end, Some(st.id))?;
+    mm.uffd_ranges
+        .push_reserved(MmUffdRange {
+            start,
+            end,
+            mode,
+            reg_seq,
+            uffd: Arc::clone(st),
+        })
+        .map_err(|_| SyscallError::ENOMEM)?;
+    // Arm MM-scoped `UFFD_REG_IN_PROGRESS` as the final infallible step before
+    // releasing `MmLock` so no other descriptor or eviction can consume
+    // rollback capacity or split `reg_seq` across `copy_struct_out`.
+    let mm_guard = mm.arm_uffd_register_mm_guard(mm_arc);
+
+    Ok((
+        PublishedUffdRegisterTx {
+            reg_seq,
+            saved_prior_clipped,
+        },
+        mm_guard,
+        dedup_removed,
+    ))
+}
+
+/// Roll back the single entry carrying `tx.reg_seq` owned by `st`, restoring
+/// the exact clipped prior ranges and modes (coalescing adjacent same-mode
+/// spans in place) with ZERO heap allocation.
+///
+/// Because `UffdRegisterMmGuard` holds `UFFD_REG_IN_PROGRESS` continuously
+/// across `copy_struct_out`, no other descriptor can register or consume spare
+/// capacity in `mm.uffd_ranges`, no overlapping eviction can split `tx.reg_seq`
+/// into multiple fragments, and closing another descriptor retains backing
+/// capacity. If zero entries match `tx.reg_seq` (e.g. a simulated stale
+/// rollback against a newer transaction), this helper leaves `mm.uffd_ranges`
+/// untouched and returns `None`.
+fn rollback_uffd_register_locked(
+    mm: &mut MmState,
+    st: &Arc<UserfaultfdState>,
+    tx: &PublishedUffdRegisterTx,
+) -> Option<(usize, usize)> {
+    let idx = mm
+        .uffd_ranges
+        .as_slice()
+        .iter()
+        .position(|r| core::ptr::eq(r.uffd.as_ref(), st.as_ref()) && r.reg_seq == tx.reg_seq)?;
+    let removed = mm.uffd_ranges.remove_retaining_capacity(idx)?;
+    debug_assert!(
+        !mm.uffd_ranges
+            .as_slice()
+            .iter()
+            .any(|r| core::ptr::eq(r.uffd.as_ref(), st.as_ref()) && r.reg_seq == tx.reg_seq),
+        "UFFD_REG_IN_PROGRESS guarantees a published transaction cannot be split before rollback"
+    );
+    let (ss, se) = (removed.start, removed.end);
+    drop(removed);
+
+    for prior in tx.saved_prior_clipped.as_slice() {
+        let is = prior.start.max(ss);
+        let ie = prior.end.min(se);
+        if is >= ie {
+            continue;
+        }
+        // Prefer in-place coalescing with adjacent same-owner, same-mode
+        // remainders so partial-replacement rollback restores the exact
+        // original interval without extra slots or allocation.
+        let mut left_idx = None;
+        let mut right_idx = None;
+        for (i, existing) in mm.uffd_ranges.as_slice().iter().enumerate() {
+            if !core::ptr::eq(existing.uffd.as_ref(), st.as_ref()) || existing.mode != prior.mode {
+                continue;
+            }
+            if existing.end == is {
+                left_idx = Some(i);
+            } else if existing.start == ie {
+                right_idx = Some(i);
+            }
+        }
+        match (left_idx, right_idx) {
+            (Some(li), Some(ri)) if li != ri => {
+                let merged_end = mm.uffd_ranges[ri].end;
+                mm.uffd_ranges[li].end = merged_end;
+                let _ = mm.uffd_ranges.remove_retaining_capacity(ri);
+            }
+            (Some(li), _) => {
+                mm.uffd_ranges[li].end = ie;
+            }
+            (_, Some(ri)) => {
+                mm.uffd_ranges[ri].start = is;
+            }
+            (None, None) => {
+                let restored = MmUffdRange {
+                    start: is,
+                    end: ie,
+                    mode: prior.mode,
+                    reg_seq: prior.reg_seq,
+                    uffd: Arc::clone(st),
+                };
+                if mm.uffd_ranges.push_reserved(restored).is_err() {
+                    debug_assert!(
+                        false,
+                        "rollback_uffd_register_locked: pre-reserved restoration capacity exhausted"
+                    );
+                }
+            }
+        }
+    }
+
+    (ss < se).then_some((ss, se))
 }
 
 /// Verify that every page in `[start, end)` is covered by registered ranges of
@@ -1081,6 +1336,7 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
             {
                 return Err(SyscallError::EINVAL);
             }
+            let _reg_tx_guard = UffdRegisterTxGuard::try_acquire(st)?;
             let proc_arc = target_process_for_uffd(st)?;
             let expected_mm = st.owner_mm.upgrade().ok_or(SyscallError::ESRCH)?;
             // Hold a THP promotion inhibitor across huge-page splitting AND
@@ -1104,7 +1360,10 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                 {
                     return Err(SyscallError::ESRCH);
                 }
-                if mm.fork_in_progress || st.unregistering.load(Ordering::Acquire) {
+                if mm.fork_in_progress
+                    || mm.has_uffd_inhibit()
+                    || st.unregistering.load(Ordering::Acquire)
+                {
                     return Err(SyscallError::EAGAIN);
                 }
                 // Verify the entire range is covered by private anonymous VMAs (not secret/file/shared/transient).
@@ -1194,32 +1453,40 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                     }
                 }
             }
-            {
+            let (reg_tx, reg_mm_guard, dedup_removed) = {
                 let proc = proc_arc.lock();
                 let mut mm = proc.mm.lock();
                 validate_register_mm(&proc, &mm)?;
-                // Deduplicate any overlapping range already registered on this same uffd.
-                let _ = mm.remove_uffd_range_collect(start, end, Some(st.id));
-                if mm.uffd_ranges.len() >= MAX_UFFD_RANGES {
-                    return Err(SyscallError::ENOMEM);
-                }
-                mm.uffd_ranges
-                    .try_push(MmUffdRange {
-                        start,
-                        end,
-                        mode: reg.mode,
-                        uffd: Arc::clone(st),
-                    })
-                    .map_err(|_| SyscallError::ENOMEM)?;
-            }
+                publish_uffd_register_locked(&mut mm, &proc.mm, st, start, end, reg.mode)?
+            };
+            drop(dedup_removed);
             reg.ioctls = UFFD_API_RANGE_IOCTLS;
             if let Err(e) = copy_struct_out(arg as *mut u8, &reg) {
-                if let Ok(proc_arc) = target_process_for_uffd(st) {
+                let rolled_back_span = if let Ok(proc_arc) = target_process_for_uffd(st) {
                     let proc = proc_arc.lock();
-                    proc.mm.lock().remove_uffd_range(start, end, Some(st.id));
+                    let mut mm = proc.mm.lock();
+                    if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                        || !Arc::ptr_eq(&proc.mm, &expected_mm)
+                        || mm.mm_exec_gen != st.owner_mm_gen
+                    {
+                        None
+                    } else {
+                        rollback_uffd_register_locked(&mut mm, st, &reg_tx)
+                    }
+                } else {
+                    None
+                };
+                // Drop `reg_mm_guard` outside `Process`/`MmState` locks: clears
+                // `UFFD_REG_IN_PROGRESS` and reclaims empty backing if idle.
+                drop(reg_mm_guard);
+                drop(reg_tx);
+                if let Some((ss, se)) = rolled_back_span {
+                    st.wake_range(ss, se.saturating_sub(ss));
                 }
                 return Err(e);
             }
+            drop(reg_mm_guard);
+            drop(reg_tx);
             Ok(0)
         }
         UFFDIO_UNREGISTER => {
@@ -1228,8 +1495,17 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
             }
             let range: UffdioRange = copy_struct_in(arg as *const u8)?;
             let (start, end) = validate_range(range.start, range.len)?;
+            // Serialize with any in-flight `UFFDIO_REGISTER` transaction and
+            // concurrent `UFFDIO_UNREGISTER`.
+            if st.registering.load(Ordering::Acquire) {
+                return Err(SyscallError::EAGAIN);
+            }
             // Installers check this gate under MmState on every pass.
             if st.unregistering.swap(true, Ordering::AcqRel) {
+                return Err(SyscallError::EAGAIN);
+            }
+            if st.registering.load(Ordering::Acquire) {
+                st.unregistering.store(false, Ordering::Release);
                 return Err(SyscallError::EAGAIN);
             }
             let result = unregister_owned_ranges(st, start, end, false);
@@ -1874,6 +2150,9 @@ fn unregister_owned_ranges(
                 return Err(SyscallError::ESRCH);
             }
             if cursor == start && !closing {
+                if mm.has_uffd_inhibit() {
+                    return Err(SyscallError::EAGAIN);
+                }
                 if !mm
                     .has_vma_overlap_checked(start, end)
                     .map_err(|_| SyscallError::EINVAL)?
@@ -1883,7 +2162,10 @@ fn unregister_owned_ranges(
                 prepare_uffd_cut(&mut mm, st, start, end)?;
             }
             let Some((base, limit)) = next_owned_range(&mm, st, cursor, end) else {
-                detach_owned_ranges(&mut mm, st, start, end);
+                let retired_cap = detach_owned_ranges(&mut mm, st, start, end);
+                drop(mm);
+                drop(proc);
+                drop(retired_cap);
                 break;
             };
             let (next, changed) = clear_uffd_wp_span_locked(&proc, &mm, base, limit)?;
@@ -2011,6 +2293,7 @@ mod tests {
                     start,
                     end,
                     mode: UFFDIO_REGISTER_MODE_WP,
+                    reg_seq: 1,
                     uffd: Arc::clone(owner),
                 })
                 .unwrap();
@@ -2025,7 +2308,7 @@ mod tests {
         );
         assert_eq!(next_owned_range(&mm, &a, 0xc000, 0xc000), None);
         prepare_uffd_cut(&mut mm, &a, 0x2000, 0x4000).unwrap();
-        detach_owned_ranges(&mut mm, &a, 0x2000, 0x4000);
+        let _ = detach_owned_ranges(&mut mm, &a, 0x2000, 0x4000);
         assert_eq!(
             next_owned_range(&mm, &a, 0, USER_SPACE_TOP),
             Some((0x1000, 0x2000))
@@ -2034,12 +2317,270 @@ mod tests {
             next_owned_range(&mm, &a, 0x2000, USER_SPACE_TOP),
             Some((0x4000, 0x5000))
         );
-        detach_owned_ranges(&mut mm, &a, 0, USER_SPACE_TOP);
+        let _ = detach_owned_ranges(&mut mm, &a, 0, USER_SPACE_TOP);
         assert_eq!(next_owned_range(&mm, &a, 0, USER_SPACE_TOP), None);
         assert_eq!(
             next_owned_range(&mm, &b, 0, USER_SPACE_TOP),
             Some((0x7000, 0x9000))
         );
+        // While live UFFD eviction inhibit is active, closing/detaching the last
+        // owner retains preallocated `uffd_ranges` backing capacity instead of
+        // shrinking or deallocating under the MM lock.
+        let cap_before = mm.uffd_ranges.capacity();
+        mm.uffd_inhibit = 1;
+        let inhibited_cap = detach_owned_ranges(&mut mm, &b, 0, USER_SPACE_TOP);
+        assert!(inhibited_cap.is_none());
+        assert!(mm.uffd_ranges.is_empty());
+        assert_eq!(mm.uffd_ranges.capacity(), cap_before);
+        mm.uffd_inhibit = 0;
+        let released_cap = mm.uffd_ranges.take_empty_capacity();
+        assert!(released_cap.is_some());
+        assert_eq!(mm.uffd_ranges.capacity(), 0);
+        drop(released_cap);
+    }
+
+    #[test]
+    fn uffd_register_tx_rollback_preserves_prior_modes_and_newer_registrations() {
+        mm::publish_heap_budgets();
+        let st = UserfaultfdState::try_new(31, 1, Weak::new(), 0, true).expect("alloc uffd");
+        let st2 = UserfaultfdState::try_new(32, 1, Weak::new(), 0, true).expect("alloc uffd 2");
+        let mm_arc = Arc::new(MmLock::new(MmState::new(0x1000_0000)));
+
+        // 1. Exact replacement copyout failure restores prior registration and
+        // mode while `UffdRegisterMmGuard` blocks concurrent independent
+        // descriptors and overlapping evictions from stealing rollback capacity.
+        let (tx0, guard0, d0) = {
+            let mut mm = mm_arc.lock();
+            publish_uffd_register_locked(
+                &mut mm,
+                &mm_arc,
+                &st,
+                0x2000,
+                0x4000,
+                UFFDIO_REGISTER_MODE_MISSING,
+            )
+            .expect("initial publish")
+        };
+        drop(guard0);
+        drop(d0);
+        drop(tx0);
+
+        let (tx_exact, guard_exact, d_exact) = {
+            let mut mm = mm_arc.lock();
+            publish_uffd_register_locked(
+                &mut mm,
+                &mm_arc,
+                &st,
+                0x2000,
+                0x4000,
+                UFFDIO_REGISTER_MODE_WP,
+            )
+            .expect("exact replacement publish")
+        };
+        drop(d_exact);
+        {
+            let mut mm = mm_arc.lock();
+            assert!(mm.has_uffd_inhibit());
+            assert_eq!(mm.uffd_ranges.len(), 1);
+            assert_eq!(mm.uffd_ranges[0].mode, UFFDIO_REGISTER_MODE_WP);
+            // Independent descriptor `st2` cannot publish or steal capacity
+            // while `guard_exact` holds `UFFD_REG_IN_PROGRESS`.
+            assert_eq!(
+                publish_uffd_register_locked(
+                    &mut mm,
+                    &mm_arc,
+                    &st2,
+                    0x8000,
+                    0x9000,
+                    UFFDIO_REGISTER_MODE_MISSING,
+                )
+                .err(),
+                Some(SyscallError::EAGAIN)
+            );
+            // Overlapping eviction cannot split `tx_exact` during copyout.
+            assert_eq!(
+                mm.try_prepare_remove_uffd_ranges(&[], &[(0x2000, 0x3000)])
+                    .err(),
+                Some(SyscallError::EAGAIN)
+            );
+            let span = rollback_uffd_register_locked(&mut mm, &st, &tx_exact);
+            assert_eq!(span, Some((0x2000, 0x4000)));
+            assert_eq!(mm.uffd_ranges.len(), 1);
+            assert_eq!(
+                (
+                    mm.uffd_ranges[0].start,
+                    mm.uffd_ranges[0].end,
+                    mm.uffd_ranges[0].mode,
+                ),
+                (0x2000, 0x4000, UFFDIO_REGISTER_MODE_MISSING)
+            );
+        }
+        drop(guard_exact);
+        drop(tx_exact);
+        assert!(!mm_arc.lock().has_uffd_inhibit());
+
+        // 2. Partial replacement + mode change copyout failure coalesces back
+        // to the original full span and mode without losing coverage.
+        mm_arc.lock().uffd_ranges.clear();
+        let (tx_base, guard_base, d_base) = {
+            let mut mm = mm_arc.lock();
+            publish_uffd_register_locked(
+                &mut mm,
+                &mm_arc,
+                &st,
+                0x1000,
+                0x5000,
+                UFFDIO_REGISTER_MODE_MISSING,
+            )
+            .expect("publish base span")
+        };
+        drop(guard_base);
+        drop(d_base);
+        drop(tx_base);
+
+        let (tx_partial, guard_partial, d_partial) = {
+            let mut mm = mm_arc.lock();
+            publish_uffd_register_locked(
+                &mut mm,
+                &mm_arc,
+                &st,
+                0x2000,
+                0x4000,
+                UFFDIO_REGISTER_MODE_MISSING | UFFDIO_REGISTER_MODE_WP,
+            )
+            .expect("publish partial mode-change span")
+        };
+        drop(d_partial);
+        {
+            let mut mm = mm_arc.lock();
+            assert_eq!(mm.uffd_ranges.len(), 3);
+            let span = rollback_uffd_register_locked(&mut mm, &st, &tx_partial);
+            assert_eq!(span, Some((0x2000, 0x4000)));
+            assert_eq!(mm.uffd_ranges.len(), 1);
+            assert_eq!(
+                (
+                    mm.uffd_ranges[0].start,
+                    mm.uffd_ranges[0].end,
+                    mm.uffd_ranges[0].mode,
+                ),
+                (0x1000, 0x5000, UFFDIO_REGISTER_MODE_MISSING)
+            );
+        }
+        drop(guard_partial);
+        drop(tx_partial);
+
+        // 3. Simulated stale rollback against a newer transaction (`reg_seq`
+        // mismatch): Tx A publishes `[0x2000, 0x4000)`, Tx B replaces it with
+        // `[0x1000, 0x5000)` (newer `reg_seq`, WP mode) and a waiter blocks on
+        // `0x4000`. Tx A's rollback MUST NOT truncate Tx B or wake its waiter.
+        mm_arc.lock().uffd_ranges.clear();
+        let (tx_a, guard_a, d_a) = {
+            let mut mm = mm_arc.lock();
+            publish_uffd_register_locked(
+                &mut mm,
+                &mm_arc,
+                &st,
+                0x2000,
+                0x4000,
+                UFFDIO_REGISTER_MODE_MISSING,
+            )
+            .expect("publish tx_a")
+        };
+        drop(guard_a);
+        drop(d_a);
+        let (tx_b, guard_b, d_b) = {
+            let mut mm = mm_arc.lock();
+            publish_uffd_register_locked(
+                &mut mm,
+                &mm_arc,
+                &st,
+                0x1000,
+                0x5000,
+                UFFDIO_REGISTER_MODE_WP,
+            )
+            .expect("publish tx_b")
+        };
+        drop(d_b);
+        assert_ne!(tx_a.reg_seq, tx_b.reg_seq);
+        {
+            let mut inner = st.inner.lock();
+            inner
+                .waiters
+                .try_push(UffdFaultWaiter {
+                    id: 77,
+                    page_va: 0x4000,
+                    is_wp: true,
+                    resolved: false,
+                    aborted: false,
+                })
+                .expect("queue waiter on right fragment");
+        }
+        {
+            let mut mm = mm_arc.lock();
+            let span = rollback_uffd_register_locked(&mut mm, &st, &tx_a);
+            assert_eq!(
+                span, None,
+                "stale rollback must not match newer registration"
+            );
+            assert_eq!(mm.uffd_ranges.len(), 1);
+            assert_eq!(
+                (
+                    mm.uffd_ranges[0].start,
+                    mm.uffd_ranges[0].end,
+                    mm.uffd_ranges[0].mode,
+                    mm.uffd_ranges[0].reg_seq,
+                ),
+                (0x1000, 0x5000, UFFDIO_REGISTER_MODE_WP, tx_b.reg_seq)
+            );
+        }
+        assert!(
+            !st.inner.lock().waiters[0].resolved,
+            "stale rollback must not spuriously wake newer registration's waiter"
+        );
+        drop(guard_b);
+        drop(tx_a);
+        drop(tx_b);
+
+        // 4. Rolling back the sole registration automatically reclaims empty
+        // backing capacity when `UffdRegisterMmGuard` drops outside `MmLock`.
+        mm_arc.lock().uffd_ranges.clear();
+        let (tx_sole, guard_sole, d_sole) = {
+            let mut mm = mm_arc.lock();
+            publish_uffd_register_locked(
+                &mut mm,
+                &mm_arc,
+                &st,
+                0x6000,
+                0x7000,
+                UFFDIO_REGISTER_MODE_MISSING,
+            )
+            .expect("publish sole registration")
+        };
+        drop(d_sole);
+        {
+            let mut mm = mm_arc.lock();
+            assert_eq!(
+                rollback_uffd_register_locked(&mut mm, &st, &tx_sole),
+                Some((0x6000, 0x7000))
+            );
+            assert!(mm.uffd_ranges.is_empty());
+        }
+        drop(guard_sole);
+        drop(tx_sole);
+        assert_eq!(mm_arc.lock().uffd_ranges.capacity(), 0);
+        assert!(!mm_arc.lock().has_uffd_inhibit());
+
+        // 5. `UffdRegisterTxGuard` serializes concurrent register/unregister.
+        let guard = UffdRegisterTxGuard::try_acquire(&st).expect("acquire reg tx guard");
+        assert_eq!(
+            UffdRegisterTxGuard::try_acquire(&st).err(),
+            Some(SyscallError::EAGAIN)
+        );
+        assert!(st.registering.load(Ordering::Acquire));
+        drop(guard);
+        assert!(!st.registering.load(Ordering::Acquire));
+        let guard2 = UffdRegisterTxGuard::try_acquire(&st).expect("re-acquire reg tx guard");
+        drop(guard2);
     }
 
     #[test]

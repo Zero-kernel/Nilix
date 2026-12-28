@@ -2285,9 +2285,11 @@ pub fn shrink_icache(target: usize) -> usize {
     evicted
 }
 
-/// Drop all cached dentries and inodes (Linux `/proc/sys/vm/drop_caches` analog).
+/// Drop all cached dentries, inodes, and SquashFS block caches (Linux
+/// `/proc/sys/vm/drop_caches` analog).
 pub fn drop_caches() {
     invalidate_all();
+    let _ = crate::squashfs::shrink_squashfs_caches(usize::MAX);
 }
 
 /// Capture a point-in-time snapshot of VFS `dcache` and `icache` statistics.
