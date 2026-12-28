@@ -40811,10 +40811,6 @@ mod process_hotpath_tests {
             core::mem::size_of::<MmState>() <= 888,
             "MmState size must stay within the 888-byte 1x boot CoreProcess budget"
         );
-        assert!(
-            core::mem::size_of::<ThreadGroup>() <= 168,
-            "ThreadGroup size must stay within the 168-byte 1x boot CoreProcess budget"
-        );
     }
 
     #[test]

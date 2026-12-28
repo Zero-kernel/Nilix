@@ -667,8 +667,8 @@ struct IoUringProvidedBuf {
 /// `head` onto another consumer's completed slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PickedBufOrigin {
-    /// Popped from a legacy `IORING_OP_PROVIDE_BUFFERS` group.
-    Legacy,
+    /// Popped from a legacy `IORING_OP_PROVIDE_BUFFERS` group at `group_gen`.
+    Legacy { group_gen: u64 },
     /// Popped directly from `PBUF_RING` slot `consumed_head` at generation `ring_gen`.
     PbufRingSlot { ring_gen: u64, consumed_head: u16 },
     /// Re-popped from `PBUF_RING.returned` (already past `ring.head`; must never rewind `head`).
@@ -705,7 +705,15 @@ struct IoUringPbufRing {
 }
 
 struct IoUringProvidedGroup {
+    group_gen: u64,
     owner: Option<IoUringOwnerCtx>,
+    /// Number of buffers currently popped from this legacy group that have not
+    /// yet been committed to a CQE or restored on rollback. Retaining the group
+    /// and its `bufs` deque capacity while `inflight_selections > 0` guarantees
+    /// infallible zero-allocation rollback (`push_front_reserved`) and prevents
+    /// a `PBUF_RING` from stealing `bgid` while legacy selections are in flight
+    /// (`B19-M4`).
+    inflight_selections: usize,
     bufs: mm::AdmittedDeque<IoUringProvidedBuf>,
 }
 
@@ -713,7 +721,9 @@ struct IoUringProvidedBufTable {
     groups: mm::AdmittedMap<u16, IoUringProvidedGroup>,
     pbuf_rings: mm::AdmittedMap<u16, IoUringPbufRing>,
     next_pbuf_gen: u64,
+    next_group_gen: u64,
     total_count: usize,
+    total_inflight_legacy: usize,
 }
 
 impl IoUringProvidedBufTable {
@@ -722,7 +732,9 @@ impl IoUringProvidedBufTable {
             groups: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             pbuf_rings: mm::AdmittedMap::new(mm::HeapClass::CoreProcess),
             next_pbuf_gen: 1,
+            next_group_gen: 1,
             total_count: 0,
+            total_inflight_legacy: 0,
         }
     }
 
@@ -902,8 +914,8 @@ impl IoUringProvidedBufTable {
                     }
                 }
             }
-            PickedBufOrigin::Legacy => {
-                self.restore_front(bgid, picked.buf, picked.owner);
+            PickedBufOrigin::Legacy { group_gen } => {
+                self.restore_front_with_gen(bgid, group_gen, picked.buf, picked.owner);
             }
         }
     }
@@ -918,7 +930,25 @@ impl IoUringProvidedBufTable {
                     }
                 }
             }
-            PickedBufOrigin::Legacy => {}
+            PickedBufOrigin::Legacy { group_gen } => {
+                let remove_empty = if let Some(grp) = self.groups.get_mut(&bgid) {
+                    if grp.group_gen == group_gen {
+                        if grp.inflight_selections > 0 {
+                            grp.inflight_selections -= 1;
+                            self.total_inflight_legacy =
+                                self.total_inflight_legacy.saturating_sub(1);
+                        }
+                        grp.bufs.is_empty() && grp.inflight_selections == 0
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if remove_empty {
+                    let _ = self.groups.remove(&bgid);
+                }
+            }
         }
     }
 
@@ -937,7 +967,12 @@ impl IoUringProvidedBufTable {
         if nr == 0 || nr > IORING_MAX_PROVIDED_BUFFERS {
             return Err(SyscallError::EINVAL);
         }
-        if self.total_count.saturating_add(nr) > IORING_MAX_PROVIDED_BUFFERS {
+        if self
+            .total_count
+            .saturating_add(self.total_inflight_legacy)
+            .saturating_add(nr)
+            > IORING_MAX_PROVIDED_BUFFERS
+        {
             return Err(SyscallError::ENOMEM);
         }
         // Validate the entire address range up front so `provide` is all-or-nothing.
@@ -961,11 +996,15 @@ impl IoUringProvidedBufTable {
             if self.groups.len() >= IORING_MAX_PROVIDED_GROUPS {
                 return Err(SyscallError::ENOMEM);
             }
+            let group_gen = self.next_group_gen;
+            self.next_group_gen = self.next_group_gen.wrapping_add(1).max(1);
             self.groups
                 .try_insert(
                     bgid,
                     IoUringProvidedGroup {
+                        group_gen,
                         owner,
+                        inflight_selections: 0,
                         bufs: mm::AdmittedDeque::new(mm::HeapClass::CoreProcess),
                     },
                 )
@@ -976,7 +1015,13 @@ impl IoUringProvidedBufTable {
             .groups
             .get_mut(&bgid)
             .ok_or(SyscallError::ENOMEM)
-            .and_then(|grp| grp.bufs.try_reserve(nr).map_err(|_| SyscallError::ENOMEM));
+            .and_then(|grp| {
+                // Keep enough capacity for BOTH newly provided buffers AND any
+                // in-flight selections that might roll back (`B19-M4`).
+                grp.bufs
+                    .try_reserve(nr.saturating_add(grp.inflight_selections))
+                    .map_err(|_| SyscallError::ENOMEM)
+            });
         if let Err(err) = reserve_res {
             if inserted_new {
                 let _ = self.groups.remove(&bgid);
@@ -1002,8 +1047,8 @@ impl IoUringProvidedBufTable {
         &mut self,
         bgid: u16,
         caller_owner: Option<&IoUringOwnerCtx>,
-    ) -> Result<(IoUringProvidedBuf, Option<IoUringOwnerCtx>), SyscallError> {
-        let (buf, owner, remove_empty) = {
+    ) -> Result<(IoUringProvidedBuf, u64, Option<IoUringOwnerCtx>), SyscallError> {
+        let (buf, group_gen, owner) = {
             let grp = self.groups.get_mut(&bgid).ok_or(SyscallError::ENOBUFS)?;
             if let Some(ref grp_owner) = grp.owner {
                 match caller_owner {
@@ -1015,71 +1060,58 @@ impl IoUringProvidedBufTable {
                 .bufs
                 .pop_front_retaining_capacity()
                 .ok_or(SyscallError::ENOBUFS)?;
-            (buf, grp.owner.clone(), grp.bufs.is_empty())
+            grp.inflight_selections = grp.inflight_selections.saturating_add(1);
+            (buf, grp.group_gen, grp.owner.clone())
         };
         self.total_count = self.total_count.saturating_sub(1);
-        if remove_empty {
-            let _ = self.groups.remove(&bgid);
-        }
-        Ok((buf, owner))
+        self.total_inflight_legacy = self.total_inflight_legacy.saturating_add(1);
+        Ok((buf, group_gen, owner))
     }
 
-    fn restore_front(
+    fn restore_front_with_gen(
         &mut self,
         bgid: u16,
+        group_gen: u64,
         buf: IoUringProvidedBuf,
         owner: Option<IoUringOwnerCtx>,
     ) {
-        if owner.as_ref().is_some_and(|o| o.verify_live().is_err()) {
+        if self.pbuf_rings.get(&bgid).is_some() {
             return;
         }
-        if self.total_count >= IORING_MAX_PROVIDED_BUFFERS {
-            return;
-        }
-        if let Some(existing) = self.groups.get(&bgid) {
-            // Never mix a restored buffer into a newly re-registered group belonging
-            // to a different address space / exec generation, or into a revoked group.
-            if existing
-                .owner
-                .as_ref()
-                .is_some_and(|o| o.verify_live().is_err())
-            {
-                return;
-            }
-            if let (Some(existing_owner), Some(buf_owner)) = (&existing.owner, &owner) {
-                if !existing_owner.same_mm(buf_owner) {
-                    return;
-                }
-            }
-        } else {
-            if self.groups.len() >= IORING_MAX_PROVIDED_GROUPS {
-                return;
-            }
-            if self
-                .groups
-                .try_insert(
-                    bgid,
-                    IoUringProvidedGroup {
-                        owner,
-                        bufs: mm::AdmittedDeque::new(mm::HeapClass::CoreProcess),
-                    },
-                )
-                .is_err()
-            {
-                return;
-            }
-        }
+        let mut remove_empty = false;
         if let Some(grp) = self.groups.get_mut(&bgid) {
-            match grp.bufs.push_front_reserved(buf) {
-                Ok(()) => self.total_count += 1,
-                Err(b) => {
-                    if grp.bufs.try_push_front(b).is_ok() {
-                        self.total_count += 1;
-                    } else if grp.bufs.is_empty() {
-                        let _ = self.groups.remove(&bgid);
+            if grp.group_gen != group_gen {
+                return;
+            }
+            if grp.inflight_selections > 0 {
+                grp.inflight_selections -= 1;
+                self.total_inflight_legacy = self.total_inflight_legacy.saturating_sub(1);
+            }
+            let revoked = owner.as_ref().is_some_and(|o| o.verify_live().is_err())
+                || grp.owner.as_ref().is_some_and(|o| o.verify_live().is_err());
+            let mm_mismatch = match (&grp.owner, &owner) {
+                (Some(existing_owner), Some(buf_owner)) => !existing_owner.same_mm(buf_owner),
+                _ => false,
+            };
+            if revoked || mm_mismatch || self.total_count >= IORING_MAX_PROVIDED_BUFFERS {
+                remove_empty = grp.bufs.is_empty() && grp.inflight_selections == 0;
+            } else {
+                // Group capacity was retained while `inflight_selections > 0`
+                // (`B19-M4`), so `push_front_reserved` succeeds with 0 heap alloc.
+                match grp.bufs.push_front_reserved(buf) {
+                    Ok(()) => self.total_count += 1,
+                    Err(b) => {
+                        if grp.bufs.try_push_front(b).is_ok() {
+                            self.total_count += 1;
+                        } else {
+                            remove_empty = grp.bufs.is_empty() && grp.inflight_selections == 0;
+                        }
                     }
                 }
             }
+        }
+        if remove_empty {
+            let _ = self.groups.remove(&bgid);
         }
     }
 
@@ -1097,7 +1129,7 @@ impl IoUringProvidedBufTable {
                     break;
                 }
             }
-            grp.bufs.is_empty()
+            grp.bufs.is_empty() && grp.inflight_selections == 0
         };
         self.total_count = self.total_count.saturating_sub(removed);
         if remove_empty {
@@ -1172,6 +1204,9 @@ impl IoUringProvidedBufTable {
             for &bgid in &batch[..n] {
                 if let Some(grp) = self.groups.remove(&bgid) {
                     self.total_count = self.total_count.saturating_sub(grp.bufs.len());
+                    self.total_inflight_legacy = self
+                        .total_inflight_legacy
+                        .saturating_sub(grp.inflight_selections);
                 }
             }
         }
@@ -1193,7 +1228,7 @@ fn pop_provided_or_pbuf_ring(
     const MAX_PBUF_CAS_RETRIES: usize = 16;
     for _ in 0..MAX_PBUF_CAS_RETRIES {
         enum Snapshot {
-            Legacy(IoUringProvidedBuf, Option<IoUringOwnerCtx>),
+            Legacy(IoUringProvidedBuf, u64, Option<IoUringOwnerCtx>),
             PbufReturned(PickedProvidedBuf, Option<IoUringOwnerCtx>),
             PbufRead {
                 ring_gen: u64,
@@ -1234,12 +1269,12 @@ fn pop_provided_or_pbuf_ring(
                     }
                 }
             } else {
-                let (buf, owner) = tbl.pop(bgid, caller_owner)?;
-                Snapshot::Legacy(buf, owner)
+                let (buf, group_gen, owner) = tbl.pop(bgid, caller_owner)?;
+                Snapshot::Legacy(buf, group_gen, owner)
             }
         };
         match snap {
-            Snapshot::Legacy(buf, owner) => {
+            Snapshot::Legacy(buf, group_gen, owner) => {
                 if let Some(ref ctx) = owner {
                     if ctx.verify_live().is_err() {
                         restore_provided_or_pbuf_ring(
@@ -1247,7 +1282,7 @@ fn pop_provided_or_pbuf_ring(
                             bgid,
                             PickedProvidedBuf {
                                 buf,
-                                origin: PickedBufOrigin::Legacy,
+                                origin: PickedBufOrigin::Legacy { group_gen },
                                 owner,
                             },
                         );
@@ -1256,7 +1291,7 @@ fn pop_provided_or_pbuf_ring(
                 }
                 return Ok(PickedProvidedBuf {
                     buf,
-                    origin: PickedBufOrigin::Legacy,
+                    origin: PickedBufOrigin::Legacy { group_gen },
                     owner,
                 });
             }
@@ -1922,9 +1957,29 @@ impl PendingDeferredChains {
     }
 
     #[inline]
+    fn try_reserve_chain_slot(
+        &mut self,
+        live_counter: &Arc<AtomicUsize>,
+    ) -> Result<Arc<AtomicUsize>, SyscallError> {
+        let live = live_counter.load(Ordering::Acquire);
+        let needed = live.checked_add(1).ok_or(SyscallError::ENOMEM)?;
+        if self.queue.capacity() < needed {
+            let add = needed.saturating_sub(self.queue.len());
+            self.queue
+                .try_reserve(add)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        // Validated above via `checked_add(1)` while holding `pending_deferred_chains.lock()`. lint-fetch-add: allow
+        live_counter.fetch_add(1, Ordering::AcqRel);
+        Ok(Arc::clone(live_counter))
+    }
+
+    #[inline]
     fn repark_front_infallible(&mut self, chain: DeferredLinkChain, pred_res: i32) {
         if let Some(prev) = self.front_repark.replace((chain, pred_res)) {
-            let _ = self.queue.try_push_front(prev);
+            if let Err(prev) = self.queue.push_front_reserved(prev) {
+                let _ = self.queue.try_push_front(prev);
+            }
         }
     }
 
@@ -1934,10 +1989,10 @@ impl PendingDeferredChains {
         chain: DeferredLinkChain,
         pred_res: i32,
     ) -> Option<(DeferredLinkChain, i32)> {
-        self.queue
-            .try_push_back((chain, pred_res))
-            .err()
-            .map(|(_, v)| v)
+        match self.queue.push_back_reserved((chain, pred_res)) {
+            Ok(()) => None,
+            Err(item) => self.queue.try_push_back(item).err().map(|(_, v)| v),
+        }
     }
 
     #[inline]
@@ -1950,10 +2005,10 @@ impl PendingDeferredChains {
             self.front_repark = Some((chain, pred_res));
             None
         } else {
-            self.queue
-                .try_push_front((chain, pred_res))
-                .err()
-                .map(|(_, v)| v)
+            match self.queue.push_front_reserved((chain, pred_res)) {
+                Ok(()) => None,
+                Err(item) => self.queue.try_push_front(item).err().map(|(_, v)| v),
+            }
         }
     }
 }
@@ -2050,10 +2105,11 @@ enum AsyncReqKind {
         /// a standalone count-based timeout so subsequent CQ saturation cannot
         /// cause the already-satisfied timeout to expire with `-ETIME`.
         satisfied_pending: bool,
-        /// Retained terminal timeout result (`0`, `-ETIME`, or `-ECANCELED`)
-        /// held durably inside `state.async_reqs` when CQ + overflow were full
-        /// or unable to grow (`IORING_FEAT_NODROP`, zero drops even for >32
-        /// simultaneously expiring or canceled timeouts).
+        /// Retained terminal timeout result (`0`, `-ETIME`, `-ECANCELED`, or
+        /// `-EAGAIN` on failed timer rearm) held durably inside
+        /// `state.async_reqs` when CQ + overflow were full or unable to grow
+        /// (`IORING_FEAT_NODROP`, zero drops even for >32 simultaneously
+        /// expiring, canceled, or failed-rearm timeouts).
         completed_res: Option<i32>,
         /// Generation-validated submitter identity `(pid, pid_gen, mm_ptr, mm_exec_gen)`
         /// so `cancel_io_uring_for_exec` matches pre-exec timeouts even on shared rings.
@@ -2107,6 +2163,17 @@ enum DeferredSubmitMeta {
     Xattr(Arc<DeferredXattrMeta>),
 }
 
+/// RAII slot-counter token referencing `IoUringState::deferred_chain_slots` so
+/// `PendingDeferredChains::queue` always retains pre-reserved capacity for
+/// every accepted deferred chain (zero OOM / zero drops on enqueue, `B19-M1`).
+struct DeferredChainSlotGuard(Arc<AtomicUsize>);
+
+impl Drop for DeferredChainSlotGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// Linked SQE successors deferred until their asynchronous predecessor completes.
 struct DeferredLinkChain {
     sqes: mm::AdmittedVec<IoUringSqe>,
@@ -2122,6 +2189,7 @@ struct DeferredLinkChain {
     start_idx: usize,
     hardlink: bool,
     owner: Option<IoUringOwnerCtx>,
+    slot_counter: Option<DeferredChainSlotGuard>,
 }
 
 struct AsyncReqEntry {
@@ -4277,80 +4345,87 @@ fn io_uring_timeout_work(req_id_arg: usize) {
         let rem = deadline_ns - now2;
         let delay_ms = rem.saturating_add(999_999) / 1_000_000;
         let mut rearmed = false;
-        if let Some(wq) = io_uring_ctrl_wq() {
-            let inserted = IO_URING_TIMEOUT_JOBS
-                .lock()
-                .try_insert(req_id, state.id)
-                .is_ok();
-            if inserted {
-                match wq.queue_delayed_work(io_uring_timeout_work, req_id as usize, delay_ms.max(1))
-                {
-                    Ok(wid) => {
-                        let (stored, satisfied_now) = {
-                            let mut reqs = state.async_reqs.lock();
-                            if let Some(entry) =
-                                reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
-                            {
-                                match entry.kind {
-                                    AsyncReqKind::Timeout {
-                                        start_cq_seq,
-                                        target_events,
-                                        linked_target_id: lt,
-                                        timer_gen,
-                                        claimed_by_worker: false,
-                                        satisfied_pending: false,
-                                        completed_res: None,
-                                        ..
-                                    } => {
-                                        let sat = lt.is_none()
-                                            && count_timeout_is_satisfied(
-                                                &state,
-                                                start_cq_seq,
-                                                target_events,
-                                                false,
-                                            );
-                                        if sat {
-                                            (false, true)
-                                        } else if timer_gen == expected_gen {
-                                            entry.work_id = Some(wid);
-                                            (true, false)
-                                        } else {
-                                            // Newly queued callback already fired on a
-                                            // still-live entry (`timer_gen != expected_gen`).
-                                            (true, false)
+        #[cfg(test)]
+        let forced_rearm_fail = {
+            let hook = *TEST_TIMEOUT_REARM_BEFORE_ROLLBACK_HOOK.lock();
+            if let Some(f) = hook {
+                f(state.id, req_id);
+                true
+            } else {
+                false
+            }
+        };
+        #[cfg(not(test))]
+        let forced_rearm_fail = false;
+        if !forced_rearm_fail {
+            if let Some(wq) = io_uring_ctrl_wq() {
+                let inserted = IO_URING_TIMEOUT_JOBS
+                    .lock()
+                    .try_insert(req_id, state.id)
+                    .is_ok();
+                if inserted {
+                    match wq.queue_delayed_work(
+                        io_uring_timeout_work,
+                        req_id as usize,
+                        delay_ms.max(1),
+                    ) {
+                        Ok(wid) => {
+                            let (stored, satisfied_now) = {
+                                let mut reqs = state.async_reqs.lock();
+                                if let Some(entry) =
+                                    reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
+                                {
+                                    match entry.kind {
+                                        AsyncReqKind::Timeout {
+                                            start_cq_seq,
+                                            target_events,
+                                            linked_target_id: lt,
+                                            timer_gen,
+                                            claimed_by_worker: false,
+                                            satisfied_pending: false,
+                                            completed_res: None,
+                                            ..
+                                        } => {
+                                            let sat = lt.is_none()
+                                                && count_timeout_is_satisfied(
+                                                    &state,
+                                                    start_cq_seq,
+                                                    target_events,
+                                                    false,
+                                                );
+                                            if sat {
+                                                (false, true)
+                                            } else if timer_gen == expected_gen {
+                                                entry.work_id = Some(wid);
+                                                (true, false)
+                                            } else {
+                                                // Newly queued callback already fired on a
+                                                // still-live entry (`timer_gen != expected_gen`).
+                                                (true, false)
+                                            }
                                         }
+                                        _ => (false, false),
                                     }
-                                    _ => (false, false),
+                                } else {
+                                    (false, false)
                                 }
-                            } else {
-                                (false, false)
+                            };
+                            if !stored {
+                                let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
+                                let _ = wq.cancel_work_sync(wid);
+                                if satisfied_now {
+                                    drain_ring_completions(&state);
+                                }
                             }
-                        };
-                        if !stored {
-                            let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
-                            let _ = wq.cancel_work_sync(wid);
-                            if satisfied_now {
-                                drain_ring_completions(&state);
-                            }
+                            rearmed = true;
                         }
-                        rearmed = true;
-                    }
-                    Err(_) => {
-                        let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
+                        Err(_) => {
+                            let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
+                        }
                     }
                 }
             }
         }
-        #[cfg(test)]
-        let rearmed = {
-            let hook = *TEST_TIMEOUT_REARM_BEFORE_ROLLBACK_HOOK.lock();
-            if let Some(f) = hook {
-                f(state.id, req_id);
-                false
-            } else {
-                rearmed
-            }
-        };
         if !rearmed {
             // Do not strand a timeout on an idle ring if re-arming fails,
             // ONLY commit `-EAGAIN` if no concurrent cancel/completion/claim/
@@ -4481,7 +4556,9 @@ fn io_uring_timeout_work(req_id_arg: usize) {
                 RearmFailAction::RetainedInPlace { linked_timeout_id } => {
                     let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&req_id);
                     if let Some(lt_id) = linked_timeout_id {
-                        cancel_linked_timeout_no_drain(&state, lt_id);
+                        if cancel_linked_timeout_no_drain(&state, lt_id) {
+                            drain_ring_completions(&state);
+                        }
                     }
                 }
                 RearmFailAction::DrainSatisfied => {
@@ -4651,6 +4728,9 @@ pub struct IoUringState {
     /// on the outermost completion drain (with a dedicated zero-heap
     /// `front_repark` slot so re-parking never allocates or OOMs).
     pending_deferred_chains: spin::Mutex<PendingDeferredChains>,
+    /// Live count of accepted `DeferredLinkChain`s with pre-reserved capacity in
+    /// `pending_deferred_chains.queue` (`B19-M1`).
+    deferred_chain_slots: Arc<AtomicUsize>,
     /// Single-atomic completion drain state (`DRAIN_IDLE` / `DRAIN_ACTIVE` / `DRAIN_NEEDED`)
     /// providing an atomic lock-free handoff with O(1) stack depth and no lost wakeups.
     completion_drain_state: AtomicU8,
@@ -4801,14 +4881,11 @@ impl IoUringState {
     fn has_pending_cqes(&self) -> bool {
         // Must NOT acquire `self.async_reqs` here because bare-metal fast
         // poll/select invokes `poll_ready()` while holding `FilesTable`
-        // (`A17-B2`). `flush_cq_overflow_raw` advances monotonic
-        // `cq_non_timeout_seq` under `submit_lock -> cq_overflow` only; if no
-        // completion drain is active (`DRAIN_IDLE`), hand off a lock-free
-        // deferred drain so newly satisfied count timeouts complete promptly
-        // without waiting for another ring op (`A18-M1 / C17-M1`).
-        if flush_cq_overflow_raw(self) && !mark_completion_drain_needed_if_active(self) {
-            enqueue_deferred_uring_completion_drain_nosleep(self.id);
-        }
+        // (`A17-B2`). `flush_cq_overflow_locked` advances monotonic
+        // `cq_non_timeout_seq` under `submit_lock -> cq_overflow` only and
+        // hands off a lock-free deferred completion drain whenever an overflow
+        // flush satisfies count timeouts on an idle ring (`A18-M1 / A19-M1`).
+        let _ = flush_cq_overflow_raw(self);
         let cq_head = self
             .ring_pages
             .load_u32_acquire(RING_OFF_CQ_HEAD)
@@ -4900,23 +4977,54 @@ static TEST_EXEC_SWEEP_AFTER_ACTION_HOOK: spin::Mutex<Option<fn(u64, u64)>> =
     spin::Mutex::new(None);
 #[cfg(test)]
 static TEST_EXEC_SWEEP_PASS_RESTART_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static TEST_FAIL_SQE_BATCH_PUSH_AT: AtomicUsize = AtomicUsize::new(0);
 
 /// RAII guard holding `remaining` atomically reserved, pre-backed CQE slots on
 /// `state` (maintained under `submit_lock` + `cq_overflow.lock()`). Any unused
-/// credits are released cleanly on drop.
+/// credits are released cleanly on drop and schedule completion progress so
+/// satisfied count timeouts or retained completions never stall (`C18-M1`).
 struct CqeCreditGuard<'a> {
     state: &'a IoUringState,
     remaining: usize,
 }
 
-impl Drop for CqeCreditGuard<'_> {
-    fn drop(&mut self) {
-        if self.remaining > 0 {
+impl CqeCreditGuard<'_> {
+    /// Release any unused credits under `submit_lock` and return `true` iff at
+    /// least one unused credit was released, allowing callers outside
+    /// `submit_lock` (`sys_io_uring_enter`, `sqpoll_poll_once`) to run
+    /// `drain_ring_completions` synchronously without queuing a redundant
+    /// deferred completion drain (`C18-M1`).
+    fn release_returning_unused(mut self) -> bool {
+        let unused = self.remaining;
+        if unused > 0 {
             let _guard = self.state.submit_lock.lock();
             self.state
                 .reserved_cqe_slots
-                .fetch_sub(self.remaining, Ordering::AcqRel);
+                .fetch_sub(unused, Ordering::AcqRel);
             self.remaining = 0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for CqeCreditGuard<'_> {
+    fn drop(&mut self) {
+        if self.remaining > 0 {
+            {
+                let _guard = self.state.submit_lock.lock();
+                self.state
+                    .reserved_cqe_slots
+                    .fetch_sub(self.remaining, Ordering::AcqRel);
+                self.remaining = 0;
+            }
+            if !mark_completion_drain_needed_if_active(self.state)
+                && self.state.inflight_sqes.load(Ordering::Acquire) > 0
+            {
+                enqueue_deferred_uring_completion_drain_nosleep(self.state.id);
+            }
         }
     }
 }
@@ -5203,19 +5311,10 @@ fn flush_pending_nodrop_cqes(state: &IoUringState) -> usize {
             break;
         };
         notify_cqe_published(state, item.from_async);
-        if let Some(chain) = item.deferred_chain {
-            let dead = state.closing.load(Ordering::Acquire)
-                || state.disabled.load(Ordering::Acquire)
-                || chain
-                    .owner
-                    .as_ref()
-                    .is_some_and(|o| o.verify_live().is_err());
-            if !dead {
-                enqueue_deferred_chain(state, chain, item.res);
-            }
-        }
         mark_completion_drain_needed(state);
-        if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+        if let Some(chain) = item.deferred_chain {
+            enqueue_deferred_chain_transfer_inflight(state, chain, item.res);
+        } else if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
             state.wake_sqpoll();
         }
@@ -5260,7 +5359,11 @@ fn flush_retained_completions_for_enter(state: &IoUringState) -> bool {
 /// while holding `state.submit_lock`. Returns `(overflow_empty, flushed_non_timeout)`
 /// and advances `cq_non_timeout_seq` for each non-standalone-timeout CQE as it
 /// enters the shared CQ ring (matching Linux `cached_cq_tail - cq_timeouts`).
-fn flush_cq_overflow_locked(state: &IoUringState, overflow: &mut CqOverflowQueue) -> (bool, bool) {
+fn flush_cq_overflow_locked_inner(
+    state: &IoUringState,
+    overflow: &mut CqOverflowQueue,
+    defer_if_idle: bool,
+) -> (bool, bool) {
     if overflow.is_empty() {
         return (true, false);
     }
@@ -5300,14 +5403,26 @@ fn flush_cq_overflow_locked(state: &IoUringState, overflow: &mut CqOverflowQueue
             .ring_pages
             .store_u32_release(RING_OFF_CQ_TAIL, cq_tail);
     }
-    if flushed_non_timeout {
-        mark_completion_drain_needed(state);
+    if flushed_non_timeout
+        && !mark_completion_drain_needed_if_active(state)
+        && defer_if_idle
+        && state.inflight_sqes.load(Ordering::Acquire) > 0
+    {
+        // Strictly lock-free, non-sleeping deferred handoff covering EVERY
+        // overflow-flush caller (readiness, capacity checks, credit reservation,
+        // and CQE writes) so newly satisfied count timeouts never stall on an
+        // idle ring (`A18-M1 / A19-M1`).
+        enqueue_deferred_uring_completion_drain_nosleep(state.id);
     }
     let empty = overflow.is_empty();
     if empty {
         state.set_sq_cq_overflow(false);
     }
     (empty, flushed_non_timeout)
+}
+
+fn flush_cq_overflow_locked(state: &IoUringState, overflow: &mut CqOverflowQueue) -> (bool, bool) {
+    flush_cq_overflow_locked_inner(state, overflow, true)
 }
 
 /// Flush pending software overflow CQEs into the shared CQ ring without running
@@ -5325,7 +5440,15 @@ fn flush_cq_overflow_raw(state: &IoUringState) -> bool {
 /// Flush any pending software overflow CQEs into the shared CQ ring and drain
 /// any standalone count-based timeouts newly satisfied by the flushed CQEs.
 fn flush_cq_overflow(state: &IoUringState) {
-    if flush_cq_overflow_raw(state) {
+    if (state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW) == 0 {
+        return;
+    }
+    let flushed_non_timeout = {
+        let _guard = state.submit_lock.lock();
+        let mut overflow = state.cq_overflow.lock();
+        flush_cq_overflow_locked_inner(state, &mut overflow, false).1
+    };
+    if flushed_non_timeout {
         drain_ring_completions(state);
     }
 }
@@ -6002,20 +6125,35 @@ fn publish_sqe_cqe(
 
 /// Queue a deferred linked SQE chain for iterative execution on the outermost
 /// completion drain, preserving `inflight_sqes > 0` until the chain completes.
+/// When `transfer_inflight == true`, the caller transfers its existing
+/// `inflight_sqes` reference directly into the queued chain (avoiding any
+/// redundant `+1`/`-1` bounce or overflow possibility, `B19-M1`).
 fn enqueue_deferred_chain_inner(
     state: &IoUringState,
     chain: DeferredLinkChain,
     pred_res: i32,
     at_front: bool,
+    transfer_inflight: bool,
 ) {
+    let release_transferred = || {
+        if transfer_inflight && state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+            state.wake_sqpoll();
+        }
+    };
     if ring_or_owner_revoked(state, chain.owner.as_ref()) {
         drop(chain);
+        release_transferred();
         return;
     }
-    let inflight_reserved = state
-        .inflight_sqes
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
-        .is_ok();
+    let inflight_reserved = if transfer_inflight {
+        true
+    } else {
+        state
+            .inflight_sqes
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_add(1))
+            .is_ok()
+    };
     if inflight_reserved {
         let mut revoked_under_lock = false;
         let failed_push = {
@@ -6128,12 +6266,21 @@ fn enqueue_deferred_chain_inner(
     }
 }
 
+#[cfg(test)]
 fn enqueue_deferred_chain(state: &IoUringState, chain: DeferredLinkChain, pred_res: i32) {
-    enqueue_deferred_chain_inner(state, chain, pred_res, false);
+    enqueue_deferred_chain_inner(state, chain, pred_res, false, false);
+}
+
+fn enqueue_deferred_chain_transfer_inflight(
+    state: &IoUringState,
+    chain: DeferredLinkChain,
+    pred_res: i32,
+) {
+    enqueue_deferred_chain_inner(state, chain, pred_res, false, true);
 }
 
 fn enqueue_deferred_chain_front(state: &IoUringState, chain: DeferredLinkChain, pred_res: i32) {
-    enqueue_deferred_chain_inner(state, chain, pred_res, true);
+    enqueue_deferred_chain_inner(state, chain, pred_res, true, false);
 }
 
 /// Execute one deferred linked SQE chain (called strictly from the iterative
@@ -6736,6 +6883,7 @@ fn drain_ring_completions_single(state: &IoUringState) -> (bool, bool) {
             // deferred-chain capacity gate so a completion that fills the last
             // CQ slot still marks the timeout satisfied.
             let _ = complete_ready_count_timeouts_no_drain(state);
+            let _ = flush_idle_pending_multishot_cqes_no_drain(state);
             let _ = flush_pending_timeout_and_iowq_cqes(state);
 
             if !cq_has_backed_completion_slot(state) {
@@ -6858,7 +7006,7 @@ fn complete_count_reached_timeouts(state: &IoUringState) {
     drain_ring_completions(state);
 }
 
-fn cancel_linked_timeout_no_drain(state: &IoUringState, timeout_req_id: u64) {
+fn cancel_linked_timeout_no_drain(state: &IoUringState, timeout_req_id: u64) -> bool {
     #[allow(clippy::large_enum_variant)]
     enum LinkedCancel {
         PostedAndRemoved(AsyncReqEntry),
@@ -6923,6 +7071,7 @@ fn cancel_linked_timeout_no_drain(state: &IoUringState, timeout_req_id: u64) {
                 false,
                 true,
             );
+            true
         }
         Some(LinkedCancel::RetainedInPlace(wid)) => {
             let _ = IO_URING_TIMEOUT_JOBS.lock().remove(&timeout_req_id);
@@ -6935,8 +7084,9 @@ fn cancel_linked_timeout_no_drain(state: &IoUringState, timeout_req_id: u64) {
                     let _ = wq.cancel_work_sync(w);
                 }
             }
+            false
         }
-        None => {}
+        None => false,
     }
 }
 
@@ -7076,13 +7226,12 @@ fn finalize_removed_async_req_inner(
     };
     if allow_cancel_linked {
         if let Some(lt_id) = entry.linked_timeout_id {
-            cancel_linked_timeout_no_drain(state, lt_id);
+            let _ = cancel_linked_timeout_no_drain(state, lt_id);
         }
     }
     if let Some(chain) = remaining_chain {
-        enqueue_deferred_chain(state, chain, res);
-    }
-    if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
+        enqueue_deferred_chain_transfer_inflight(state, chain, res);
+    } else if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
         state.wake_sqpoll();
     }
@@ -7676,9 +7825,7 @@ fn check_async_polls(state: &IoUringState) -> usize {
 
 #[inline]
 fn cq_has_free_slot(state: &IoUringState) -> bool {
-    if flush_cq_overflow_raw(state) && !mark_completion_drain_needed_if_active(state) {
-        enqueue_deferred_uring_completion_drain_nosleep(state.id);
-    }
+    let _ = flush_cq_overflow_raw(state);
     if (state.sq_flags_shadow.load(Ordering::Acquire) & IORING_SQ_CQ_OVERFLOW) != 0 {
         return false;
     }
@@ -7697,7 +7844,7 @@ fn cq_has_free_slot(state: &IoUringState) -> bool {
 /// previous shot completed while the CQ ring filled concurrently). This touches
 /// only `state.ring_pages`, so any caller/thread can flush pending completions as
 /// soon as userspace advances `cq_head`.
-fn flush_idle_pending_multishot_cqes(state: &IoUringState) -> usize {
+fn flush_idle_pending_multishot_cqes_inner(state: &IoUringState, drain_after: bool) -> usize {
     let mut flushed = 0usize;
     loop {
         let mut to_finalize: Option<(AsyncReqEntry, i32)> = None;
@@ -7770,12 +7917,20 @@ fn flush_idle_pending_multishot_cqes(state: &IoUringState) -> usize {
         }
         if flushed_active > 0 {
             notify_cqe_published(state, true);
-            complete_count_reached_timeouts(state);
+            if drain_after {
+                complete_count_reached_timeouts(state);
+            } else {
+                mark_completion_drain_needed(state);
+            }
             flushed += flushed_active;
         }
         let had_terminal = to_finalize.is_some();
         if let Some((entry, res)) = to_finalize {
-            finalize_removed_async_req_already_posted(state, entry, res);
+            if drain_after {
+                finalize_removed_async_req_already_posted(state, entry, res);
+            } else {
+                let _ = finalize_removed_async_req_inner(state, entry, res, 0, true, true);
+            }
             flushed += 1;
         }
         if !had_terminal {
@@ -7785,17 +7940,63 @@ fn flush_idle_pending_multishot_cqes(state: &IoUringState) -> usize {
     flushed
 }
 
+fn flush_idle_pending_multishot_cqes_no_drain(state: &IoUringState) -> usize {
+    flush_idle_pending_multishot_cqes_inner(state, false)
+}
+
+fn flush_idle_pending_multishot_cqes(state: &IoUringState) -> usize {
+    flush_idle_pending_multishot_cqes_inner(state, true)
+}
+
+#[allow(clippy::large_enum_variant)]
+enum MultishotCancelAction {
+    None,
+    PostedAndRemoved(AsyncReqEntry),
+    RetainedInPlace {
+        detached: DetachedAsyncResources,
+        linked_timeout_id: Option<u64>,
+    },
+}
+
+/// Complete a `MultishotCancelAction` strictly outside `state.async_reqs.lock()`.
+/// Returns `1` if a terminal `-ECANCELED` CQE was published now, else `0`.
+fn finish_multishot_cancel_action(state: &IoUringState, action: MultishotCancelAction) -> usize {
+    match action {
+        MultishotCancelAction::None => 0,
+        MultishotCancelAction::PostedAndRemoved(entry) => {
+            finalize_removed_async_req_already_posted(state, entry, IORING_ERR_ECANCELED);
+            1
+        }
+        MultishotCancelAction::RetainedInPlace {
+            detached,
+            linked_timeout_id,
+        } => {
+            cleanup_detached_async_resources(state, detached);
+            if let Some(lt_id) = linked_timeout_id {
+                if cancel_linked_timeout_no_drain(state, lt_id) {
+                    drain_ring_completions(state);
+                }
+            }
+            0
+        }
+    }
+}
+
 /// Helper for releasing a claimed multishot shot (`shot_in_progress = false`)
 /// when the loop exits without posting a terminal completion: honors any
-/// concurrent `cancel_pending` by finalizing with `-ECANCELED`, otherwise
+/// concurrent `cancel_pending` by publishing `-ECANCELED` transactionally under
+/// `state.async_reqs` or retaining `-ECANCELED` durably in place (zero emergency
+/// spills, zero dropped CQEs under `IORING_FEAT_NODROP`, `A19-B1`), otherwise
 /// optionally re-arms `notify_pending`.
 fn release_claimed_multishot_shot(
     state: &IoUringState,
     req_id: u64,
     rearm_notify: bool,
-) -> Option<AsyncReqEntry> {
+) -> MultishotCancelAction {
     let mut reqs = state.async_reqs.lock();
-    let pos = reqs.as_slice().iter().position(|r| r.req_id == req_id)?;
+    let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) else {
+        return MultishotCancelAction::None;
+    };
     let should_cancel = match reqs.as_mut_slice()[pos].kind {
         AsyncReqKind::MultishotAccept {
             ref mut shot_in_progress,
@@ -7810,17 +8011,41 @@ fn release_claimed_multishot_shot(
             ..
         } => {
             *shot_in_progress = false;
-            if rearm_notify {
+            if rearm_notify && !cancel_pending {
                 *notify_pending = true;
             }
             cancel_pending
         }
         _ => false,
     };
-    if should_cancel {
-        reqs.remove(pos)
+    if !should_cancel {
+        return MultishotCancelAction::None;
+    }
+    let user_data = reqs.as_slice()[pos].user_data;
+    if write_cqe_slot_full(
+        state,
+        user_data,
+        IORING_ERR_ECANCELED,
+        0,
+        false,
+        false,
+        None,
+        0,
+        false,
+    )
+    .is_some()
+    {
+        match reqs.remove(pos) {
+            Some(entry) => MultishotCancelAction::PostedAndRemoved(entry),
+            None => MultishotCancelAction::None,
+        }
     } else {
-        None
+        let linked_timeout_id = reqs.as_mut_slice()[pos].linked_timeout_id.take();
+        let detached = mark_async_req_canceled_in_place(&mut reqs.as_mut_slice()[pos]);
+        MultishotCancelAction::RetainedInPlace {
+            detached,
+            linked_timeout_id,
+        }
     }
 }
 
@@ -7925,7 +8150,8 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
 
     loop {
         let mut snap: Option<ShotSnap> = None;
-        let mut idle_canceled: Option<AsyncReqEntry> = None;
+        let mut idle_cancel_action = MultishotCancelAction::None;
+        let mut idle_cancel_req_id: Option<u64> = None;
         {
             let mut reqs = state.async_reqs.lock();
             // Pass 1: Select the SMALLEST eligible `req_id > cursor_req_id`
@@ -8030,15 +8256,39 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                     _ => {}
                 }
                 if remove_for_cancel {
-                    if let Some(entry) = reqs.remove(idx) {
-                        idle_canceled = Some(entry);
+                    idle_cancel_req_id = Some(req_id);
+                    let user_data = reqs.as_slice()[idx].user_data;
+                    if write_cqe_slot_full(
+                        state,
+                        user_data,
+                        IORING_ERR_ECANCELED,
+                        0,
+                        false,
+                        false,
+                        None,
+                        0,
+                        false,
+                    )
+                    .is_some()
+                    {
+                        if let Some(entry) = reqs.remove(idx) {
+                            idle_cancel_action = MultishotCancelAction::PostedAndRemoved(entry);
+                        }
+                    } else {
+                        let linked_timeout_id = reqs.as_mut_slice()[idx].linked_timeout_id.take();
+                        let detached =
+                            mark_async_req_canceled_in_place(&mut reqs.as_mut_slice()[idx]);
+                        idle_cancel_action = MultishotCancelAction::RetainedInPlace {
+                            detached,
+                            linked_timeout_id,
+                        };
                     }
                 }
             }
         }
-        if let Some(entry) = idle_canceled {
-            finalize_removed_async_req(state, entry, IORING_ERR_ECANCELED, 0);
-            completed += 1;
+        if let Some(canceled_req_id) = idle_cancel_req_id {
+            cursor_req_id = canceled_req_id;
+            completed += finish_multishot_cancel_action(state, idle_cancel_action);
             continue;
         }
         let Some(shot) = snap else {
@@ -8172,12 +8422,8 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                     if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
                         rearm_notify = true;
                     }
-                    if let Some(canceled_entry) =
-                        release_claimed_multishot_shot(state, req_id, rearm_notify)
-                    {
-                        finalize_removed_async_req(state, canceled_entry, IORING_ERR_ECANCELED, 0);
-                        completed += 1;
-                    }
+                    let cancel_action = release_claimed_multishot_shot(state, req_id, rearm_notify);
+                    completed += finish_multishot_cancel_action(state, cancel_action);
                 }
             }
             ShotSnap::Recv {
@@ -8370,12 +8616,8 @@ fn check_async_multishot_ops(state: &IoUringState) -> usize {
                     if shots_this_pass == IORING_MULTISHOT_BATCH_LIMIT {
                         rearm_notify = true;
                     }
-                    if let Some(canceled_entry) =
-                        release_claimed_multishot_shot(state, req_id, rearm_notify)
-                    {
-                        finalize_removed_async_req(state, canceled_entry, IORING_ERR_ECANCELED, 0);
-                        completed += 1;
-                    }
+                    let cancel_action = release_claimed_multishot_shot(state, req_id, rearm_notify);
+                    completed += finish_multishot_cancel_action(state, cancel_action);
                 }
             }
         }
@@ -8403,7 +8645,8 @@ fn check_async_timeouts_at_inner(
     now_ns: u64,
     executing_req_id: Option<u64>,
 ) -> usize {
-    let mut total_expired = complete_ready_count_timeouts_no_drain(state);
+    let count_completed = complete_ready_count_timeouts_no_drain(state);
+    let mut total_expired = count_completed;
     loop {
         #[allow(clippy::large_enum_variant)]
         enum TimeoutOutcome {
@@ -8726,6 +8969,13 @@ fn check_async_timeouts_at_inner(
                 total_expired += 1;
             }
         }
+    }
+    if count_completed > 0 {
+        // Drain any deferred linked chains or follow-on completions queued by
+        // `complete_ready_count_timeouts_no_drain` outside `async_reqs` so an
+        // early-firing timeout worker never strands a completed timeout's
+        // linked chain (`B19-M2`).
+        drain_ring_completions(state);
     }
     total_expired
 }
@@ -9532,8 +9782,9 @@ fn sweep_io_uring_state_for_exec(
                 }
                 cleanup_detached_async_resources(state, det);
                 if let Some(lt_id) = linked_timeout_id {
-                    published_any_cqe = true;
-                    cancel_linked_timeout_no_drain(state, lt_id);
+                    if cancel_linked_timeout_no_drain(state, lt_id) {
+                        published_any_cqe = true;
+                    }
                 }
                 if notify_posted {
                     published_any_cqe = true;
@@ -10293,7 +10544,22 @@ fn arm_async_timeout(
     }
 
     let delay_ms = deadline_ns.saturating_sub(now_ns).saturating_add(999_999) / 1_000_000;
-    let schedule_err: Option<SyscallError> = if let Some(wq) = io_uring_ctrl_wq() {
+    #[cfg(test)]
+    let forced_schedule_err: Option<SyscallError> = {
+        let hook = *TEST_TIMEOUT_AFTER_INSERT_HOOK.lock();
+        if let Some(f) = hook {
+            f(state.id, req_id);
+            Some(SyscallError::EAGAIN)
+        } else {
+            None
+        }
+    };
+    #[cfg(not(test))]
+    let forced_schedule_err: Option<SyscallError> = None;
+
+    let schedule_err: Option<SyscallError> = if forced_schedule_err.is_some() {
+        forced_schedule_err
+    } else if let Some(wq) = io_uring_ctrl_wq() {
         let inserted = IO_URING_TIMEOUT_JOBS
             .lock()
             .try_insert(req_id, state.id)
@@ -10370,17 +10636,6 @@ fn arm_async_timeout(
         }
     } else {
         Some(SyscallError::EAGAIN)
-    };
-
-    #[cfg(test)]
-    let schedule_err = {
-        let hook = *TEST_TIMEOUT_AFTER_INSERT_HOOK.lock();
-        if let Some(f) = hook {
-            f(state.id, req_id);
-            Some(SyscallError::EAGAIN)
-        } else {
-            schedule_err
-        }
     };
 
     if let Some(err) = schedule_err {
@@ -11575,6 +11830,14 @@ fn fail_iowq_req_durably(
     }
 }
 
+/// Release one per-ring `iowq_inflight` worker slot outside all job/request
+/// locks and immediately pump any waiting `pending_iowq` jobs (`B19-M3`).
+#[inline]
+fn release_iowq_worker_slot(state: &IoUringState) {
+    state.iowq_inflight.fetch_sub(1, Ordering::AcqRel);
+    pump_pending_iowq_jobs(state);
+}
+
 /// Dispatch queued `io-wq` jobs waiting in `state.pending_iowq` whenever a
 /// per-ring `iowq_max_workers` slot is available.
 fn pump_pending_iowq_jobs(state: &IoUringState) {
@@ -11844,13 +12107,14 @@ fn try_dispatch_iowq_sqe(
         if let Some((bgid, buf)) = job.picked_buf.take() {
             restore_provided_or_pbuf_ring(state, bgid, buf);
         }
+        drop(job);
         if slot_acquired {
-            state.iowq_inflight.fetch_sub(1, Ordering::AcqRel);
+            release_iowq_worker_slot(state);
         }
         if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
+            state.wake_sqpoll();
         }
-        drop(job);
         return Err(SyscallError::ENOMEM);
     }
 
@@ -11895,14 +12159,16 @@ fn try_dispatch_iowq_sqe(
     };
     if let Err(err) = push_res {
         let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
+        let mut had_slot = false;
         if let Some(mut j) = removed_job {
             if let Some((bgid, buf)) = j.picked_buf.take() {
                 restore_provided_or_pbuf_ring(state, bgid, buf);
             }
-            if j.slot_acquired {
-                state.iowq_inflight.fetch_sub(1, Ordering::AcqRel);
-            }
+            had_slot = j.slot_acquired;
             drop(j);
+        }
+        if had_slot {
+            release_iowq_worker_slot(state);
         }
         if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
@@ -11972,14 +12238,16 @@ fn try_dispatch_iowq_sqe(
                 if let Some(entry) = removed {
                     *deferred_chain = entry.deferred_chain;
                     let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
+                    let mut had_slot = false;
                     if let Some(mut j) = removed_job {
                         if let Some((bgid, buf)) = j.picked_buf.take() {
                             restore_provided_or_pbuf_ring(state, bgid, buf);
                         }
-                        if j.slot_acquired {
-                            state.iowq_inflight.fetch_sub(1, Ordering::AcqRel);
-                        }
+                        had_slot = j.slot_acquired;
                         drop(j);
+                    }
+                    if had_slot {
+                        release_iowq_worker_slot(state);
                     }
                     if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
                         crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(
@@ -12018,14 +12286,16 @@ fn try_dispatch_iowq_sqe(
             if let Some(entry) = removed {
                 *deferred_chain = entry.deferred_chain;
                 let removed_job = IO_URING_WQ_JOBS.lock().remove(&req_id);
+                let mut had_slot = false;
                 if let Some(mut j) = removed_job {
                     if let Some((bgid, buf)) = j.picked_buf.take() {
                         restore_provided_or_pbuf_ring(state, bgid, buf);
                     }
-                    if j.slot_acquired {
-                        state.iowq_inflight.fetch_sub(1, Ordering::AcqRel);
-                    }
+                    had_slot = j.slot_acquired;
                     drop(j);
+                }
+                if had_slot {
+                    release_iowq_worker_slot(state);
                 }
                 if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
                     crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
@@ -12630,7 +12900,9 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob, blocked: &mut bool
             }
             let mut old_descs: mm::AdmittedVec<Option<FileDescriptor>> =
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-            let _ = old_descs.try_reserve(count);
+            if old_descs.try_reserve(count).is_err() {
+                return (SyscallError::ENOMEM as i32, 0);
+            }
             let apply_res: Result<usize, SyscallError> = {
                 let mut files = state.registered_files.lock();
                 if offset
@@ -12642,7 +12914,7 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob, blocked: &mut bool
                     for (i, new_slot) in updates.into_iter().enumerate() {
                         let prev =
                             core::mem::replace(&mut files.as_mut_slice()[offset + i], new_slot);
-                        let _ = old_descs.try_push(prev);
+                        let _ = old_descs.push_reserved(prev);
                     }
                     Ok(count)
                 }
@@ -13042,6 +13314,7 @@ fn sqpoll_poll_once(state: &IoUringState) -> usize {
             let mut peek_head = start_head;
             let mut has_drain = false;
             let mut dropped_invalid = false;
+            let mut batch_aborted = false;
             while batch.len() < max_chain {
                 if peek_head == sq_tail {
                     ring_empty = true;
@@ -13055,6 +13328,9 @@ fn sqpoll_poll_once(state: &IoUringState) -> usize {
                     .is_err()
                 {
                     ring_empty = true;
+                    if !batch.is_empty() {
+                        batch_aborted = true;
+                    }
                     break;
                 }
                 let sqe_idx = u32::from_ne_bytes(idx_bytes);
@@ -13081,6 +13357,9 @@ fn sqpoll_poll_once(state: &IoUringState) -> usize {
                     .is_err()
                 {
                     ring_empty = true;
+                    if !batch.is_empty() {
+                        batch_aborted = true;
+                    }
                     break;
                 }
                 let sqe = decode_sqe_bytes(&sqe_raw);
@@ -13088,14 +13367,29 @@ fn sqpoll_poll_once(state: &IoUringState) -> usize {
                     has_drain = true;
                 }
                 let continues_chain = (sqe.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK)) != 0;
-                if batch.try_push(sqe).is_err() {
-                    ring_empty = true;
+                #[cfg(test)]
+                let forced_push_fail = {
+                    let at = TEST_FAIL_SQE_BATCH_PUSH_AT.load(Ordering::Acquire);
+                    at != 0 && batch.len() == at
+                };
+                #[cfg(not(test))]
+                let forced_push_fail = false;
+                if forced_push_fail || batch.try_push(sqe).is_err() {
+                    batch_aborted = true;
                     break;
                 }
                 peek_head = peek_head.wrapping_add(1);
                 if !continues_chain {
                     break;
                 }
+            }
+            if batch_aborted {
+                // Abort the ENTIRE current linked batch without advancing
+                // `RING_OFF_SQ_HEAD` so a linked chain is never split on OOM
+                // (`B19-M5`), and arrange SQPOLL backpressure/retry.
+                batch.clear();
+                state.sqpoll_cq_backpressure.store(true, Ordering::Release);
+                drain_blocked = true;
             }
             if !batch.is_empty() {
                 if cq_available_completion_slots_locked(state) < batch.len() {
@@ -13169,7 +13463,13 @@ fn sqpoll_poll_once(state: &IoUringState) -> usize {
             credit_guard.as_mut(),
         )
         .submitted;
-        drop(credit_guard);
+        if credit_guard
+            .take()
+            .is_some_and(CqeCreditGuard::release_returning_unused)
+            && state.has_active_async_reqs()
+        {
+            drain_ring_completions(state);
+        }
         if state.inflight_sqes.fetch_sub(1, Ordering::AcqRel) == 1 {
             crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::IoUring(state.id));
             state.wake_sqpoll();
@@ -13551,6 +13851,7 @@ fn restore_deferred_chain_snapshots(
 }
 
 fn build_deferred_chain(
+    state: &IoUringState,
     batch: &[IoUringSqe],
     mut preimported: Option<&mut [Option<mm::AdmittedVec<(usize, usize)>>]>,
     mut preimported_meta: Option<&mut [Option<DeferredSubmitMeta>]>,
@@ -13604,6 +13905,13 @@ fn build_deferred_chain(
         meta.try_push(captured_meta)
             .map_err(|_| SyscallError::ENOMEM)?;
     }
+    // Pre-reserve durable `PendingDeferredChains::queue` storage BEFORE
+    // accepting the chain so later enqueue / re-park can NEVER OOM or violate
+    // `IORING_FEAT_NODROP` (`B19-M1`).
+    let slot_counter = state
+        .pending_deferred_chains
+        .lock()
+        .try_reserve_chain_slot(&state.deferred_chain_slots)?;
     Ok(Some(DeferredLinkChain {
         sqes,
         iovecs,
@@ -13611,6 +13919,7 @@ fn build_deferred_chain(
         start_idx: 0,
         hardlink,
         owner: owner.cloned(),
+        slot_counter: Some(DeferredChainSlotGuard(slot_counter)),
     }))
 }
 
@@ -13738,6 +14047,7 @@ fn submit_sqe_batch_inner<'a>(
                 };
             }
             if let Ok(Some(remaining)) = build_deferred_chain(
+                state,
                 batch,
                 preimported_iovecs.as_deref_mut(),
                 preimported_meta.as_deref_mut(),
@@ -14101,6 +14411,7 @@ fn submit_sqe_batch_inner<'a>(
         // Async `IORING_OP_POLL_ADD`.
         if sqe.opcode == IORING_OP_POLL_ADD {
             let mut deferred = match build_deferred_chain(
+                state,
                 batch,
                 preimported_iovecs.as_deref_mut(),
                 preimported_meta.as_deref_mut(),
@@ -14230,6 +14541,7 @@ fn submit_sqe_batch_inner<'a>(
         // Async `IORING_OP_TIMEOUT`.
         if sqe.opcode == IORING_OP_TIMEOUT {
             let mut deferred = match build_deferred_chain(
+                state,
                 batch,
                 preimported_iovecs.as_deref_mut(),
                 preimported_meta.as_deref_mut(),
@@ -14333,6 +14645,7 @@ fn submit_sqe_batch_inner<'a>(
         {
             let buf_select = (sqe.flags & IOSQE_BUFFER_SELECT) != 0;
             let mut deferred = match build_deferred_chain(
+                state,
                 batch,
                 preimported_iovecs.as_deref_mut(),
                 preimported_meta.as_deref_mut(),
@@ -14425,6 +14738,7 @@ fn submit_sqe_batch_inner<'a>(
             && iowq_dispatch_eligible(sqe.opcode)
         {
             let mut deferred = match build_deferred_chain(
+                state,
                 batch,
                 preimported_iovecs.as_deref_mut(),
                 preimported_meta.as_deref_mut(),
@@ -14931,6 +15245,8 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         None
     };
 
+    let deferred_chain_slots =
+        Arc::try_new(AtomicUsize::new(0)).map_err(|_| SyscallError::ENOMEM)?;
     let state = Arc::try_new(IoUringState {
         id: ring_id,
         sq_entries,
@@ -14962,6 +15278,7 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
         async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
         pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
+        deferred_chain_slots,
         completion_drain_state: AtomicU8::new(DRAIN_IDLE),
         sq_flags_shadow: AtomicU32::new(if sqpoll_enabled {
             IORING_SQ_NEED_WAKEUP
@@ -15313,7 +15630,7 @@ fn update_registered_files_from_user(
         let src = updates.as_mut_slice();
         for i in 0..count {
             let prev = core::mem::replace(&mut dst[offset + i], src[i].take());
-            let _ = displaced.try_push(prev);
+            let _ = displaced.push_reserved(prev);
         }
     }
     drop(displaced);
@@ -16791,6 +17108,7 @@ pub(super) fn sys_io_uring_enter(
                 let mut peek_head = start_head;
                 let mut peeked = 0usize;
                 let mut has_drain = false;
+                let mut batch_aborted = false;
                 while consumed + peeked < max_submit {
                     if peek_head == sq_tail {
                         ring_empty = true;
@@ -16804,6 +17122,7 @@ pub(super) fn sys_io_uring_enter(
                         .is_err()
                     {
                         dequeue_err = Some(SyscallError::EFAULT);
+                        batch_aborted = true;
                         break;
                     }
                     let sqe_idx = u32::from_ne_bytes(idx_bytes);
@@ -16830,6 +17149,7 @@ pub(super) fn sys_io_uring_enter(
                         .is_err()
                     {
                         dequeue_err = Some(SyscallError::EFAULT);
+                        batch_aborted = true;
                         break;
                     }
                     let sqe = decode_sqe_bytes(&sqe_raw);
@@ -16837,8 +17157,16 @@ pub(super) fn sys_io_uring_enter(
                         has_drain = true;
                     }
                     let continues_chain = (sqe.flags & (IOSQE_IO_LINK | IOSQE_IO_HARDLINK)) != 0;
-                    if batch.try_push(sqe).is_err() {
+                    #[cfg(test)]
+                    let forced_push_fail = {
+                        let at = TEST_FAIL_SQE_BATCH_PUSH_AT.load(Ordering::Acquire);
+                        at != 0 && batch.len() == at
+                    };
+                    #[cfg(not(test))]
+                    let forced_push_fail = false;
+                    if forced_push_fail || batch.try_push(sqe).is_err() {
                         dequeue_err = Some(SyscallError::ENOMEM);
+                        batch_aborted = true;
                         break;
                     }
                     peek_head = peek_head.wrapping_add(1);
@@ -16846,6 +17174,12 @@ pub(super) fn sys_io_uring_enter(
                     if !continues_chain {
                         break;
                     }
+                }
+                if batch_aborted {
+                    // Abort the ENTIRE current linked batch without advancing
+                    // `RING_OFF_SQ_HEAD` so a linked chain is never split on
+                    // allocation/read failure (`B19-M5`).
+                    batch.clear();
                 }
                 if !batch.is_empty() {
                     if cq_available_completion_slots_locked(&state) < batch.len() {
@@ -16997,7 +17331,13 @@ pub(super) fn sys_io_uring_enter(
             credit_guard.as_mut(),
         )
         .submitted;
-        drop(credit_guard);
+        if credit_guard
+            .take()
+            .is_some_and(CqeCreditGuard::release_returning_unused)
+            && state.has_active_async_reqs()
+        {
+            drain_ring_completions(&state);
+        }
         drop(_inflight);
         if dequeue_err.is_some() || ring_empty {
             break;
@@ -32213,14 +32553,17 @@ mod uring_wave4_tests {
     #[test]
     fn io_uring_provided_buffers_lifecycle_and_limits() {
         let mut tbl = IoUringProvidedBufTable::new();
-        assert_eq!(tbl.pop(7, None).map(|(b, _)| b), Err(SyscallError::ENOBUFS));
+        assert_eq!(
+            tbl.pop(7, None).map(|(b, _, _)| b),
+            Err(SyscallError::ENOBUFS)
+        );
         assert_eq!(tbl.remove(7, 1), Err(SyscallError::ENOENT));
 
         tbl.provide(7, 0x1000_0000, 256, 3, 10, None)
             .expect("provide 3 buffers");
         assert_eq!(tbl.total_count, 3);
 
-        let (b0, _) = tbl.pop(7, None).expect("pop first");
+        let (b0, gen0, _) = tbl.pop(7, None).expect("pop first");
         assert_eq!(
             b0,
             IoUringProvidedBuf {
@@ -32230,15 +32573,18 @@ mod uring_wave4_tests {
             }
         );
         // Restore on transient error preserves FIFO order and count.
-        tbl.restore_front(7, b0, None);
+        tbl.restore_front_with_gen(7, gen0, b0, None);
         assert_eq!(tbl.total_count, 3);
-        let (b0_again, _) = tbl.pop(7, None).expect("pop restored");
+        let (b0_again, _, _) = tbl.pop(7, None).expect("pop restored");
         assert_eq!(b0_again.bid, 10);
 
         let removed = tbl.remove(7, 10).expect("remove remaining");
         assert_eq!(removed, 2);
         assert_eq!(tbl.total_count, 0);
-        assert_eq!(tbl.pop(7, None).map(|(b, _)| b), Err(SyscallError::ENOBUFS));
+        assert_eq!(
+            tbl.pop(7, None).map(|(b, _, _)| b),
+            Err(SyscallError::ENOBUFS)
+        );
 
         // Enforces global cap.
         assert_eq!(
@@ -34357,6 +34703,7 @@ mod uring_wave4_tests {
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
+            deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
             sq_flags_shadow: AtomicU32::new(0),
             sq_flags_lock: spin::Mutex::new(()),
@@ -35012,6 +35359,7 @@ mod uring_wave4_tests {
                 start_idx: 0,
                 hardlink: false,
                 owner: None,
+                slot_counter: None,
             };
             let req_id = next_async_req_id().unwrap();
             // lint-fetch-add: allow
@@ -35820,18 +36168,28 @@ mod uring_wave4_tests {
             Some(SyscallError::EACCES)
         );
 
-        // Review fix #1: Popping the last buffer removes the empty group, and
-        // restoring it on SQPOLL/io-wq rollback must preserve the original
-        // registrant `owner_a` (NOT capture the worker kthread context).
-        let (buf, orig_owner) = state
+        // Review fix #1 + B19-M4: Popping the last buffer retains group capacity
+        // while `inflight_selections > 0` so SQPOLL/io-wq rollback is infallible
+        // and preserves the original registrant `owner_a`, and committing the
+        // selection removes the now-empty group cleanly.
+        let (buf, group_gen, orig_owner) = state
             .provided_buffers
             .lock()
             .pop(7, Some(&owner_a))
             .expect("pop single buffer by registrant");
-        assert!(state.provided_buffers.lock().groups.get(&7).is_none());
+        {
+            let tbl = state.provided_buffers.lock();
+            let grp = tbl
+                .groups
+                .get(&7)
+                .expect("group retained while selection is in flight");
+            assert!(grp.bufs.is_empty());
+            assert_eq!(grp.inflight_selections, 1);
+            assert!(grp.bufs.capacity() >= 1);
+        }
         let picked = PickedProvidedBuf {
             buf,
-            origin: PickedBufOrigin::Legacy,
+            origin: PickedBufOrigin::Legacy { group_gen },
             owner: orig_owner,
         };
         restore_provided_or_pbuf_ring(&state, 7, picked);
@@ -35840,12 +36198,24 @@ mod uring_wave4_tests {
             state.provided_buffers.lock().pop(7, Some(&owner_b)).err(),
             Some(SyscallError::EACCES)
         );
-        let (restored_buf, _) = state
+        let (restored_buf, restored_gen, restored_owner) = state
             .provided_buffers
             .lock()
             .pop(7, Some(&owner_a))
-            .expect("registrant must still match after restore_front");
+            .expect("registrant must still match after restore");
         assert_eq!(restored_buf.bid, 1);
+        commit_provided_or_pbuf_ring(
+            &state,
+            7,
+            &PickedProvidedBuf {
+                buf: restored_buf,
+                origin: PickedBufOrigin::Legacy {
+                    group_gen: restored_gen,
+                },
+                owner: restored_owner,
+            },
+        );
+        assert!(state.provided_buffers.lock().groups.get(&7).is_none());
 
         // P-12: vfork child exec detachment passes `old_mm_ptr = 0` so it must
         // NEVER purge another owner's provided buffers even if their mm_ptr is 0.
@@ -36306,6 +36676,7 @@ mod uring_wave4_tests {
                 pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
                 async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
                 pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
+                deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
                 completion_drain_state: AtomicU8::new(DRAIN_IDLE),
                 sq_flags_shadow: AtomicU32::new(0),
                 sq_flags_lock: spin::Mutex::new(()),
@@ -36494,6 +36865,7 @@ mod uring_wave4_tests {
             // Round-trip through build_deferred_chain + restore_deferred_chain_snapshots
             // to prove multi-hop deferral preserves every metadata snapshot intact.
             let hop_chain = build_deferred_chain(
+                &normal_ring_state,
                 &stable_batch,
                 None,
                 Some(&mut stable_meta),
@@ -49325,6 +49697,7 @@ mod uring_wave4_tests {
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
+            deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
             sq_flags_shadow: AtomicU32::new(0),
             sq_flags_lock: spin::Mutex::new(()),
@@ -49829,6 +50202,7 @@ mod uring_wave4_tests {
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
+            deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
             sq_flags_shadow: AtomicU32::new(0),
             sq_flags_lock: spin::Mutex::new(()),
@@ -50078,6 +50452,7 @@ mod uring_wave4_tests {
                 start_idx: 0,
                 hardlink: false,
                 owner: None,
+                slot_counter: None,
             },
             SyscallError::EINVAL as i32,
         );
@@ -50614,6 +50989,7 @@ mod uring_wave4_tests {
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
+            deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
             sq_flags_shadow: AtomicU32::new(0),
             sq_flags_lock: spin::Mutex::new(()),
@@ -50675,6 +51051,7 @@ mod uring_wave4_tests {
                     start_idx: 0,
                     hardlink: true,
                     owner: r_g.owner.clone(),
+                    slot_counter: None,
                 }),
             })
             .expect("push g req");
@@ -50824,6 +51201,7 @@ mod uring_wave4_tests {
                 start_idx: 0,
                 hardlink: false,
                 owner: None,
+                slot_counter: None,
             }
         };
         enqueue_deferred_chain(
@@ -51083,6 +51461,7 @@ mod uring_wave4_tests {
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
+            deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
             sq_flags_shadow: AtomicU32::new(0),
             sq_flags_lock: spin::Mutex::new(()),
@@ -51586,6 +51965,7 @@ mod uring_wave4_tests {
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
+            deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
             sq_flags_shadow: AtomicU32::new(0),
             sq_flags_lock: spin::Mutex::new(()),
@@ -51662,6 +52042,7 @@ mod uring_wave4_tests {
             start_idx: 0,
             hardlink: true,
             owner: Some(owner_h),
+            slot_counter: None,
         };
         std::thread::scope(|s| {
             let r_h_ref = &r_h;
@@ -51900,6 +52281,7 @@ mod uring_wave4_tests {
                     start_idx: 0,
                     hardlink,
                     owner,
+                    slot_counter: None,
                 }
             };
 
@@ -52666,6 +53048,7 @@ mod uring_wave4_tests {
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
+            deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
             sq_flags_shadow: AtomicU32::new(0),
             sq_flags_lock: spin::Mutex::new(()),
@@ -52746,6 +53129,7 @@ mod uring_wave4_tests {
             start_idx: 0,
             hardlink: true,
             owner: Some(owner_i),
+            slot_counter: None,
         };
         extern crate std;
         static I_WORKER_PAUSED: AtomicBool = AtomicBool::new(false);
@@ -53196,6 +53580,7 @@ mod uring_wave4_tests {
                     start_idx: 0,
                     hardlink,
                     owner,
+                    slot_counter: None,
                 }
             };
 
@@ -53946,6 +54331,7 @@ mod uring_wave4_tests {
                     start_idx: 0,
                     hardlink,
                     owner,
+                    slot_counter: None,
                 }
             };
 
@@ -54343,6 +54729,7 @@ mod uring_wave4_tests {
             pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
             pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
+            deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
             completion_drain_state: AtomicU8::new(DRAIN_IDLE),
             sq_flags_shadow: AtomicU32::new(0),
             sq_flags_lock: spin::Mutex::new(()),
@@ -54572,12 +54959,18 @@ mod uring_wave4_tests {
             assert!(IO_URING_TIMEOUT_JOBS.lock().try_insert(tid, r_e.id).is_ok());
         }
         fn e17_force_rearm_fail(_rid: u64, _req_id: u64) {}
+        let pre_delayed_e = io_uring_ctrl_wq().map_or(0, |wq| wq.stats().delayed);
         *TEST_TIMEOUT_REARM_BEFORE_ROLLBACK_HOOK.lock() = Some(e17_force_rearm_fail);
         TEST_FORCE_CQ_OVERFLOW_OOM.store(true, Ordering::Release);
         for &tid in &e_tids {
             io_uring_timeout_work(tid as usize);
         }
         *TEST_TIMEOUT_REARM_BEFORE_ROLLBACK_HOOK.lock() = None;
+        assert_eq!(
+            io_uring_ctrl_wq().map_or(0, |wq| wq.stats().delayed),
+            pre_delayed_e,
+            "forced rearm failure hook must NOT leak real delayed work items onto io_uring_ctrl_wq"
+        );
         assert_eq!(
             r_e.ring_pages.load_u32_acquire(RING_OFF_CQ_OVERFLOW),
             Some(0),
@@ -54598,10 +54991,11 @@ mod uring_wave4_tests {
             }
         }
         TEST_FORCE_CQ_OVERFLOW_OOM.store(false, Ordering::Release);
+        e_eagain_uds.sort_unstable();
+        let expected_e_uds: alloc::vec::Vec<u64> = (0x17_E100..0x17_E100 + 40).collect();
         assert_eq!(
-            e_eagain_uds.len(),
-            40,
-            "all 40 failed rearm -EAGAIN CQEs must flush exactly once"
+            e_eagain_uds, expected_e_uds,
+            "all 40 failed rearm -EAGAIN CQEs must be delivered exactly once"
         );
         assert!(r_e.async_reqs.lock().is_empty());
         assert_eq!(r_e.inflight_sqes.load(Ordering::Acquire), 0);
@@ -54757,5 +55151,936 @@ mod uring_wave4_tests {
             }
         }
         assert_eq!(g_found, Some(IORING_ERR_ECANCELED));
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn round19_io_uring_multishot_credits_and_oom_invariants_regression() {
+        mm::publish_heap_budgets();
+        let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _guard = IO_URING_TEST_LOCK.lock();
+        let _wake_guard = PERF_WAKE_TEST_LOCK.lock();
+
+        struct Cleanup {
+            ring_ids: alloc::vec::Vec<u64>,
+            pids: alloc::vec::Vec<crate::process::ProcessId>,
+            prev_pid: Option<crate::process::ProcessId>,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                TEST_FORCE_CQ_OVERFLOW_OOM.store(false, Ordering::Release);
+                TEST_FAIL_SQE_BATCH_PUSH_AT.store(0, Ordering::Release);
+                *TEST_TIMEOUT_REARM_BEFORE_ROLLBACK_HOOK.lock() = None;
+                *TEST_IOWQ_AFTER_INSERT_HOOK.lock() = None;
+                *TEST_HOSTED_TIMESPEC.lock() = None;
+                crate::process::set_current_pid(self.prev_pid);
+                for &rid in &self.ring_ids {
+                    let _ = IO_URING_RINGS.lock().remove(&rid);
+                }
+                for &pid in &self.pids {
+                    crate::process::replace_test_pcb_slot(pid, None);
+                }
+                drain_deferred_uring_perf_wakes_process_ctx();
+            }
+        }
+        let prev_pid = crate::process::current_pid();
+        let mut cleanup = Cleanup {
+            ring_ids: alloc::vec::Vec::new(),
+            pids: alloc::vec::Vec::new(),
+            prev_pid,
+        };
+
+        let proc_arc = crate::process::Process::try_new_pcb(
+            0,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("r19_uring", ""),
+            10,
+        )
+        .expect("proc_arc");
+        let pid = crate::process::insert_test_pcb_slot(Arc::clone(&proc_arc));
+        cleanup.pids.push(pid);
+        crate::process::set_current_pid(Some(pid));
+        let owner = IoUringOwnerCtx::from_process(pid, &proc_arc);
+
+        let make_non_sqpoll_ring = |ring_id: u64, sq_entries: u32, cq_entries: u32| {
+            let cqe_bytes = (cq_entries as usize) * 16;
+            let sq_array_off = (RING_OFF_CQES + cqe_bytes + 63) & !63;
+            let ring_total_bytes = ((sq_array_off + (sq_entries as usize) * 4) + 0xfff) & !0xfff;
+            let sqe_total_bytes = (((sq_entries as usize) * 64) + 0xfff) & !0xfff;
+            let ring_pages =
+                crate::fork::SharedAnonPages::try_new_hosted_for_test(ring_total_bytes)
+                    .expect("ring_pages");
+            let sqe_pages = crate::fork::SharedAnonPages::try_new_hosted_for_test(sqe_total_bytes)
+                .expect("sqe_pages");
+            let _ = ring_pages.store_u32_release(RING_OFF_SQ_HEAD, 0);
+            let _ = ring_pages.store_u32_release(RING_OFF_SQ_TAIL, 0);
+            let _ = ring_pages.store_u32_release(RING_OFF_SQ_MASK, sq_entries - 1);
+            let _ = ring_pages.store_u32_release(RING_OFF_SQ_ENTRIES, sq_entries);
+            let _ = ring_pages.store_u32_release(RING_OFF_SQ_FLAGS, 0);
+            let _ = ring_pages.store_u32_release(RING_OFF_CQ_HEAD, 0);
+            let _ = ring_pages.store_u32_release(RING_OFF_CQ_TAIL, 0);
+            let _ = ring_pages.store_u32_release(RING_OFF_CQ_MASK, cq_entries - 1);
+            let _ = ring_pages.store_u32_release(RING_OFF_CQ_ENTRIES, cq_entries);
+            let st = Arc::try_new(IoUringState {
+                id: ring_id,
+                sq_entries,
+                cq_entries,
+                sq_array_off,
+                sqpoll_enabled: false,
+                sq_thread_idle_ms: 0,
+                ring_pages,
+                sqe_pages,
+                disabled: AtomicBool::new(false),
+                submit_lock: spin::Mutex::new(()),
+                inflight_sqes: AtomicU32::new(0),
+                registered_files: spin::Mutex::new(mm::AdmittedVec::new(
+                    mm::HeapClass::CoreProcess,
+                )),
+                registered_buffers: spin::Mutex::new(mm::AdmittedVec::new(
+                    mm::HeapClass::CoreProcess,
+                )),
+                registered_eventfd: spin::Mutex::new(None),
+                eventfd_async: AtomicBool::new(false),
+                provided_buffers: spin::Mutex::new(IoUringProvidedBufTable::new()),
+                iowq_max_workers: spin::Mutex::new([4, 4]),
+                owner: None,
+                sqpoll_last_audit: spin::Mutex::new(None),
+                closing: AtomicBool::new(false),
+                poll_recheck_queued: AtomicBool::new(false),
+                msg_drain_pending: AtomicBool::new(false),
+                cq_posted_seq: AtomicU64::new(0),
+                cq_non_timeout_seq: AtomicU64::new(0),
+                reserved_cqe_slots: AtomicUsize::new(0),
+                active_deferred_claims: spin::Mutex::new(ActiveDeferredClaims::new()),
+                iowq_inflight: AtomicU32::new(0),
+                pending_iowq: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                async_reqs: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::CoreProcess)),
+                pending_deferred_chains: spin::Mutex::new(PendingDeferredChains::new()),
+                deferred_chain_slots: Arc::new(AtomicUsize::new(0)),
+                completion_drain_state: AtomicU8::new(DRAIN_IDLE),
+                sq_flags_shadow: AtomicU32::new(0),
+                sq_flags_lock: spin::Mutex::new(()),
+                cq_overflow: spin::Mutex::new(CqOverflowQueue::new()),
+                pending_nodrop_count: AtomicU32::new(0),
+                pending_nodrop_cqes: spin::Mutex::new(PendingNodropQueue::new()),
+                sqpoll_cq_backpressure: AtomicBool::new(false),
+                sqpoll_quota_held: false,
+                sqpoll_ctrl: None,
+                sqpoll_handle: spin::Mutex::new(None),
+            })
+            .expect("ring state");
+            IO_URING_RINGS
+                .lock()
+                .try_insert(ring_id, Arc::downgrade(&st))
+                .expect("insert ring");
+            st
+        };
+
+        // Part A (`A19-B1`):
+        // 20 claimed `MultishotAccept` + 20 claimed `MultishotRecv` (plus 2
+        // idle-canceled multishot entries) with `cancel_pending = true` under
+        // full CQ + persistent overflow OOM + all 32 emergency slots full MUST
+        // retain all `-ECANCELED` completions durably in place with ZERO drops
+        // (`RING_OFF_CQ_OVERFLOW == 0`), detach resources outside `async_reqs`,
+        // and deliver every single `-ECANCELED` CQE exactly once!
+        let r_a = make_test_io_uring_state(999_990, 4, 4);
+        cleanup.ring_ids.push(999_990);
+        for i in 0..4u64 {
+            assert!(write_cqe_slot_inner(&r_a, 0x19_A000 + i, 0, 0, false).is_some());
+        }
+        for i in 0..IORING_PENDING_NODROP_CAP as u64 {
+            assert!(try_push_pending_nodrop_cqe_kind(
+                &r_a,
+                0x19_AF00 + i,
+                0,
+                0,
+                true,
+                false,
+                None
+            ));
+        }
+        let dummy_kind = Arc::new(super::poll::FdKind::AlwaysReady);
+        let mut claimed_ids = alloc::vec::Vec::new();
+        for i in 0..40u64 {
+            let rid = next_async_req_id().expect("a_rid");
+            claimed_ids.push(rid);
+            // lint-fetch-add: allow
+            r_a.inflight_sqes.fetch_add(1, Ordering::AcqRel);
+            crate::wait_key::inc_active_io_uring_polls();
+            let kind = if i < 20 {
+                AsyncReqKind::MultishotAccept {
+                    fd: -1,
+                    accept_flags: 0,
+                    notify_pending: false,
+                    shot_in_progress: true,
+                    cancel_pending: true,
+                    pending_cqe: None,
+                    cap_entry: None,
+                    kind: Arc::clone(&dummy_kind),
+                    file: None,
+                    wait_key: None,
+                    owner: owner.clone(),
+                }
+            } else {
+                AsyncReqKind::MultishotRecv {
+                    fd: -1,
+                    recv_flags: 0,
+                    bgid: 1,
+                    is_stream: true,
+                    notify_pending: false,
+                    shot_in_progress: true,
+                    cancel_pending: true,
+                    pending_cqe: None,
+                    cap_entry: None,
+                    kind: Arc::clone(&dummy_kind),
+                    file: None,
+                    wait_key: None,
+                    owner: owner.clone(),
+                }
+            };
+            r_a.async_reqs
+                .lock()
+                .try_push(AsyncReqEntry {
+                    req_id: rid,
+                    user_data: 0x19_A100 + i,
+                    kind,
+                    poll_arm_gen: 0,
+                    linked_timeout_id: None,
+                    work_id: None,
+                    deferred_chain: None,
+                })
+                .expect("push claimed multishot");
+        }
+        // Also add 2 idle-canceled multishot entries (1 accept + 1 recv).
+        for j in 0..2u64 {
+            let rid = next_async_req_id().expect("a_idle_rid");
+            // lint-fetch-add: allow
+            r_a.inflight_sqes.fetch_add(1, Ordering::AcqRel);
+            crate::wait_key::inc_active_io_uring_polls();
+            let kind = if j == 0 {
+                AsyncReqKind::MultishotAccept {
+                    fd: -1,
+                    accept_flags: 0,
+                    notify_pending: false,
+                    shot_in_progress: false,
+                    cancel_pending: true,
+                    pending_cqe: None,
+                    cap_entry: None,
+                    kind: Arc::clone(&dummy_kind),
+                    file: None,
+                    wait_key: None,
+                    owner: owner.clone(),
+                }
+            } else {
+                AsyncReqKind::MultishotRecv {
+                    fd: -1,
+                    recv_flags: 0,
+                    bgid: 1,
+                    is_stream: true,
+                    notify_pending: false,
+                    shot_in_progress: false,
+                    cancel_pending: true,
+                    pending_cqe: None,
+                    cap_entry: None,
+                    kind: Arc::clone(&dummy_kind),
+                    file: None,
+                    wait_key: None,
+                    owner: owner.clone(),
+                }
+            };
+            r_a.async_reqs
+                .lock()
+                .try_push(AsyncReqEntry {
+                    req_id: rid,
+                    user_data: 0x19_A100 + 40 + j,
+                    kind,
+                    poll_arm_gen: 0,
+                    linked_timeout_id: None,
+                    work_id: None,
+                    deferred_chain: None,
+                })
+                .expect("push idle multishot");
+        }
+        TEST_FORCE_CQ_OVERFLOW_OOM.store(true, Ordering::Release);
+        for &rid in &claimed_ids {
+            let act = release_claimed_multishot_shot(&r_a, rid, true);
+            assert!(
+                matches!(act, MultishotCancelAction::RetainedInPlace { .. }),
+                "saturated claimed multishot cancel must retain durably in place"
+            );
+            let _ = finish_multishot_cancel_action(&r_a, act);
+        }
+        // Exercise `check_async_multishot_ops` idle_canceled path under saturation too.
+        assert_eq!(check_async_multishot_ops(&r_a), 0);
+        assert_eq!(
+            r_a.ring_pages.load_u32_acquire(RING_OFF_CQ_OVERFLOW),
+            Some(0),
+            "42 saturated multishot cancellations must drop 0 CQEs"
+        );
+        let mut a_canceled_uds = alloc::vec::Vec::new();
+        for _ in 0..160 {
+            let _ = flush_retained_completions_for_enter(&r_a);
+            if let Some((ud, res, flags)) = pop_test_cqe(&r_a) {
+                if (0x19_A100..0x19_A100 + 42).contains(&ud) {
+                    assert_eq!(res, IORING_ERR_ECANCELED);
+                    assert_eq!(flags, 0);
+                    a_canceled_uds.push(ud);
+                }
+            } else if r_a.async_reqs.lock().is_empty()
+                && r_a.pending_nodrop_count.load(Ordering::Acquire) == 0
+            {
+                break;
+            }
+        }
+        TEST_FORCE_CQ_OVERFLOW_OOM.store(false, Ordering::Release);
+        a_canceled_uds.sort_unstable();
+        let expected_a_uds: alloc::vec::Vec<u64> = (0x19_A100..0x19_A100 + 42).collect();
+        assert_eq!(
+            a_canceled_uds, expected_a_uds,
+            "all 42 multishot -ECANCELED completions must flush exactly once"
+        );
+        assert!(r_a.async_reqs.lock().is_empty());
+        assert_eq!(r_a.inflight_sqes.load(Ordering::Acquire), 0);
+        drop(r_a);
+
+        // Part B (`A19-M1`):
+        // Capacity/credit-reservation check (`cq_available_completion_slots_locked` /
+        // `try_reserve_cqe_credits_locked`) flushing an overflow CQE on a
+        // `DRAIN_IDLE` ring MUST hand off a lock-free deferred completion drain
+        // so a newly satisfied count-1 timeout completes promptly!
+        let r_b = make_test_io_uring_state(999_991, 4, 4);
+        cleanup.ring_ids.push(999_991);
+        for i in 0..4u64 {
+            assert!(write_cqe_slot_inner(&r_b, 0x19_B000 + i, 0, 0, false).is_some());
+        }
+        let b_start = r_b.cq_non_timeout_seq.load(Ordering::Acquire);
+        let b_tid = next_async_req_id().expect("b_tid");
+        // lint-fetch-add: allow
+        r_b.inflight_sqes.fetch_add(1, Ordering::AcqRel);
+        r_b.async_reqs
+            .lock()
+            .try_push(AsyncReqEntry {
+                req_id: b_tid,
+                user_data: 0x19_B199,
+                kind: AsyncReqKind::Timeout {
+                    deadline_ns: u64::MAX,
+                    start_cq_seq: b_start,
+                    target_events: 1,
+                    linked_target_id: None,
+                    timer_gen: 0,
+                    claimed_by_worker: false,
+                    satisfied_pending: false,
+                    completed_res: None,
+                    submitter: None,
+                },
+                poll_arm_gen: 0,
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: None,
+            })
+            .expect("push b_tid");
+        assert!(publish_cqe(&r_b, 0x19_B150, 0, 0, true));
+        assert_eq!(r_b.cq_overflow.lock().len(), 1);
+        // Reap 2 CQ slots so capacity opens, then invoke capacity check on `DRAIN_IDLE`.
+        assert!(pop_test_cqe(&r_b).is_some());
+        assert!(pop_test_cqe(&r_b).is_some());
+        let avail_b = cq_available_completion_slots(&r_b);
+        assert!(avail_b >= 1);
+        assert!(r_b.cq_overflow.lock().is_empty());
+        drain_deferred_uring_perf_wakes_process_ctx();
+        assert!(
+            r_b.async_reqs.lock().is_empty(),
+            "overflow flush inside cq_available_completion_slots_locked must schedule idle drain"
+        );
+        let mut b_cqes = alloc::vec::Vec::new();
+        while let Some(c) = pop_test_cqe(&r_b) {
+            b_cqes.push(c);
+        }
+        assert!(b_cqes.contains(&(0x19_B199, 0, 0)));
+        drop(r_b);
+
+        // Part C (`A19-M2`):
+        // `RearmFailAction::RetainedInPlace` canceling an attached
+        // `linked_timeout_id` after CQ capacity reopens MUST drain so a sibling
+        // count-1 timeout satisfied by the linked cancellation completes!
+        let r_c = make_test_io_uring_state(999_992, 4, 4);
+        cleanup.ring_ids.push(999_992);
+        for i in 0..4u64 {
+            assert!(write_cqe_slot_inner(&r_c, 0x19_C000 + i, 0, 0, false).is_some());
+        }
+        let c_start = r_c.cq_non_timeout_seq.load(Ordering::Acquire);
+        let c_main_tid = next_async_req_id().expect("c_main_tid");
+        let c_lt_tid = next_async_req_id().expect("c_lt_tid");
+        let c_cnt_tid = next_async_req_id().expect("c_cnt_tid");
+        // lint-fetch-add: allow
+        r_c.inflight_sqes.fetch_add(3, Ordering::AcqRel);
+        {
+            let mut reqs = r_c.async_reqs.lock();
+            reqs.try_push(AsyncReqEntry {
+                req_id: c_main_tid,
+                user_data: 0x19_C101,
+                kind: AsyncReqKind::Timeout {
+                    deadline_ns: crate::time::monotonic_ns().saturating_add(60_000_000_000),
+                    start_cq_seq: c_start,
+                    target_events: 0,
+                    linked_target_id: None,
+                    timer_gen: 0,
+                    claimed_by_worker: false,
+                    satisfied_pending: false,
+                    completed_res: None,
+                    submitter: None,
+                },
+                poll_arm_gen: 0,
+                linked_timeout_id: Some(c_lt_tid),
+                work_id: None,
+                deferred_chain: None,
+            })
+            .expect("push c_main");
+            reqs.try_push(AsyncReqEntry {
+                req_id: c_lt_tid,
+                user_data: 0x19_C102,
+                kind: AsyncReqKind::Timeout {
+                    deadline_ns: crate::time::monotonic_ns().saturating_add(60_000_000_000),
+                    start_cq_seq: c_start,
+                    target_events: 0,
+                    linked_target_id: Some(c_main_tid),
+                    timer_gen: 0,
+                    claimed_by_worker: false,
+                    satisfied_pending: false,
+                    completed_res: None,
+                    submitter: None,
+                },
+                poll_arm_gen: 0,
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: None,
+            })
+            .expect("push c_lt");
+            reqs.try_push(AsyncReqEntry {
+                req_id: c_cnt_tid,
+                user_data: 0x19_C103,
+                kind: AsyncReqKind::Timeout {
+                    deadline_ns: u64::MAX,
+                    start_cq_seq: c_start,
+                    target_events: 1,
+                    linked_target_id: None,
+                    timer_gen: 0,
+                    claimed_by_worker: false,
+                    satisfied_pending: false,
+                    completed_res: None,
+                    submitter: None,
+                },
+                poll_arm_gen: 0,
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: None,
+            })
+            .expect("push c_cnt");
+        }
+        assert!(IO_URING_TIMEOUT_JOBS
+            .lock()
+            .try_insert(c_main_tid, r_c.id)
+            .is_ok());
+        // Verify `cancel_linked_timeout_no_drain` returns `true` when it
+        // publishes `-ECANCELED` and `RetainedInPlace` triggers drain.
+        fn c19_force_rearm_fail(_rid: u64, _req_id: u64) {}
+        *TEST_TIMEOUT_REARM_BEFORE_ROLLBACK_HOOK.lock() = Some(c19_force_rearm_fail);
+        TEST_FORCE_CQ_OVERFLOW_OOM.store(true, Ordering::Release);
+        io_uring_timeout_work(c_main_tid as usize);
+        *TEST_TIMEOUT_REARM_BEFORE_ROLLBACK_HOOK.lock() = None;
+        // Now reopen 2 CQ slots and test `cancel_linked_timeout_no_drain` bool return
+        // on a fresh linked timeout (simulating CQ reopening right before cancel).
+        assert!(pop_test_cqe(&r_c).is_some());
+        assert!(pop_test_cqe(&r_c).is_some());
+        let c_lt2_tid = next_async_req_id().expect("c_lt2_tid");
+        // lint-fetch-add: allow
+        r_c.inflight_sqes.fetch_add(1, Ordering::AcqRel);
+        r_c.async_reqs
+            .lock()
+            .try_push(AsyncReqEntry {
+                req_id: c_lt2_tid,
+                user_data: 0x19_C104,
+                kind: AsyncReqKind::Timeout {
+                    deadline_ns: u64::MAX,
+                    start_cq_seq: c_start,
+                    target_events: 0,
+                    linked_target_id: Some(c_main_tid),
+                    timer_gen: 0,
+                    claimed_by_worker: false,
+                    satisfied_pending: false,
+                    completed_res: None,
+                    submitter: None,
+                },
+                poll_arm_gen: 0,
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: None,
+            })
+            .expect("push c_lt2");
+        assert!(
+            cancel_linked_timeout_no_drain(&r_c, c_lt2_tid),
+            "cancel_linked_timeout_no_drain must return true when it publishes CQE"
+        );
+        drain_ring_completions(&r_c);
+        TEST_FORCE_CQ_OVERFLOW_OOM.store(false, Ordering::Release);
+        let mut c_cqes = alloc::vec::Vec::new();
+        loop {
+            let _ = flush_retained_completions_for_enter(&r_c);
+            let Some(c) = pop_test_cqe(&r_c) else {
+                break;
+            };
+            c_cqes.push(c);
+        }
+        assert!(c_cqes.contains(&(0x19_C101, SyscallError::EAGAIN as i32, 0)));
+        assert!(c_cqes.contains(&(0x19_C102, IORING_ERR_ECANCELED, 0)));
+        assert!(c_cqes.contains(&(0x19_C103, 0, 0)));
+        assert!(c_cqes.contains(&(0x19_C104, IORING_ERR_ECANCELED, 0)));
+        drop(r_c);
+
+        // Part D (`C18-M1`):
+        // Exact Angle C sequence for BOTH normal `sys_io_uring_enter` (flags = 0,
+        // NO `GETEVENTS`) AND `sqpoll_poll_once`:
+        // 1. Existing standalone count-1 timeout armed, 2 shared CQ slots free,
+        //    persistent overflow OOM (`TEST_FORCE_CQ_OVERFLOW_OOM = true`).
+        // 2. Submit linked `NOP -> TIMEOUT(60s)` batch (reserves both CQ slots).
+        // 3. `NOP` satisfies count-1 timeout while remaining CQ slot is reserved.
+        // 4. 2nd `TIMEOUT` arms asynchronously leaving 1 unused credit.
+        // 5. Dropping `credit_guard` releases the slot AND completes the
+        //    satisfied count-1 timeout IMMEDIATELY without another enter/drain!
+        let mut ts_60s = [0u8; 16];
+        ts_60s[0..8].copy_from_slice(&60i64.to_ne_bytes());
+        *TEST_HOSTED_TIMESPEC.lock() = Some((0x19_D888, ts_60s));
+        for is_sqpoll in [false, true] {
+            let rid = if is_sqpoll { 999_994 } else { 999_993 };
+            let r_d = if is_sqpoll {
+                make_test_io_uring_state(rid, 8, 4)
+            } else {
+                make_non_sqpoll_ring(rid, 8, 4)
+            };
+            cleanup.ring_ids.push(rid);
+            let ring_fd = if !is_sqpoll {
+                let desc = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)
+                    .expect("prep")
+                    .finalize(IoUringFile {
+                        state: Arc::clone(&r_d),
+                    });
+                Some(proc_arc.lock().allocate_fd(desc).expect("alloc fd"))
+            } else {
+                None
+            };
+            // Occupy 2 of 4 CQ slots -> exactly 2 shared CQ slots free.
+            assert!(write_cqe_slot_inner(&r_d, 0x19_D000, 0, 0, false).is_some());
+            assert!(write_cqe_slot_inner(&r_d, 0x19_D001, 0, 0, false).is_some());
+            let d_start = r_d.cq_non_timeout_seq.load(Ordering::Acquire);
+            let d_tid = next_async_req_id().expect("d_tid");
+            // lint-fetch-add: allow
+            r_d.inflight_sqes.fetch_add(1, Ordering::AcqRel);
+            r_d.async_reqs
+                .lock()
+                .try_push(AsyncReqEntry {
+                    req_id: d_tid,
+                    user_data: 0x19_D0FF,
+                    kind: AsyncReqKind::Timeout {
+                        deadline_ns: u64::MAX,
+                        start_cq_seq: d_start,
+                        target_events: 1,
+                        linked_target_id: None,
+                        timer_gen: 0,
+                        claimed_by_worker: false,
+                        satisfied_pending: false,
+                        completed_res: None,
+                        submitter: None,
+                    },
+                    poll_arm_gen: 0,
+                    linked_timeout_id: None,
+                    work_id: None,
+                    deferred_chain: None,
+                })
+                .expect("push d_tid");
+            // Linked `<sync_op> -> TIMEOUT(60s)` batch:
+            // On normal enter, `IORING_OP_NOP` runs synchronously under credit;
+            // on SQPOLL (`from_async_ctx = true`), `IORING_OP_PROVIDE_BUFFERS`
+            // runs synchronously under credit (not offloaded to io-wq), so in
+            // BOTH paths SQE 0 consumes 1 credit and satisfies `0x19_D0FF` while
+            // SQE 1's credit still occupies the last CQ slot, then SQE 1 arms
+            // asynchronously leaving 1 unused credit.
+            let first_sqe = if is_sqpoll {
+                IoUringSqe {
+                    opcode: IORING_OP_PROVIDE_BUFFERS,
+                    flags: IOSQE_IO_LINK,
+                    fd: 1,
+                    addr: 0x5000_0000,
+                    len: 64,
+                    buf_index: 55,
+                    user_data: 0x19_D101,
+                    ..IoUringSqe::default()
+                }
+            } else {
+                IoUringSqe {
+                    opcode: IORING_OP_NOP,
+                    flags: IOSQE_IO_LINK,
+                    user_data: 0x19_D101,
+                    ..IoUringSqe::default()
+                }
+            };
+            push_test_sqe(&r_d, &first_sqe);
+            push_test_sqe(
+                &r_d,
+                &IoUringSqe {
+                    opcode: IORING_OP_TIMEOUT,
+                    len: 1,
+                    addr: 0x19_D888,
+                    user_data: 0x19_D102,
+                    ..IoUringSqe::default()
+                },
+            );
+            TEST_FORCE_CQ_OVERFLOW_OOM.store(true, Ordering::Release);
+            if let Some(fd) = ring_fd {
+                assert_eq!(
+                    sys_io_uring_enter(fd as u32, 2, 0, 0, core::ptr::null(), 0),
+                    Ok(2)
+                );
+            } else {
+                let submitted = sqpoll_poll_once(&r_d);
+                assert_eq!(submitted, 2);
+            }
+            TEST_FORCE_CQ_OVERFLOW_OOM.store(false, Ordering::Release);
+            // WITHOUT any second `io_uring_enter` or explicit drain, the
+            // satisfied count-1 timeout `0x19_D0FF` MUST ALREADY be in the CQ!
+            let mut d_cqes = alloc::vec::Vec::new();
+            while let Some(c) = pop_test_cqe(&r_d) {
+                d_cqes.push(c);
+            }
+            assert!(
+                d_cqes.contains(&(0x19_D101, 0, 0)),
+                "NOP CQE missing (sqpoll={}): {:?}",
+                is_sqpoll,
+                d_cqes
+            );
+            assert!(
+                d_cqes.contains(&(0x19_D0FF, 0, 0)),
+                "C18-M1: satisfied count-1 timeout MUST complete immediately after unused credit release (sqpoll={}), got {:?}",
+                is_sqpoll,
+                d_cqes
+            );
+            // Cancel the armed 60s timeout cleanly so no delayed work lingers.
+            let _ = cancel_async_reqs(
+                &r_d,
+                &IoUringSqe {
+                    opcode: IORING_OP_TIMEOUT_REMOVE,
+                    addr: 0x19_D102,
+                    ..IoUringSqe::default()
+                },
+            );
+            if let Some(fd) = ring_fd {
+                let _ = proc_arc.lock().remove_fd(fd);
+            }
+            drop(r_d);
+        }
+        *TEST_HOSTED_TIMESPEC.lock() = None;
+
+        // Part E (`B19-M1`):
+        // `build_deferred_chain` pre-reserves `PendingDeferredChains::queue`
+        // capacity tracked via `deferred_chain_slots`, and
+        // `enqueue_deferred_chain_transfer_inflight` enqueues a 40-SQE chain
+        // with ZERO allocation and ZERO drops (`RING_OFF_CQ_OVERFLOW == 0`).
+        let r_e = make_test_io_uring_state(999_995, 64, 4);
+        cleanup.ring_ids.push(999_995);
+        let mut e_batch = alloc::vec::Vec::new();
+        for i in 0..40u64 {
+            e_batch.push(IoUringSqe {
+                opcode: IORING_OP_NOP,
+                flags: if i + 1 < 40 { IOSQE_IO_LINK } else { 0 },
+                user_data: 0x19_E100 + i,
+                ..IoUringSqe::default()
+            });
+        }
+        let e_chain = build_deferred_chain(&r_e, &e_batch, None, None, 0, false, None)
+            .expect("build_deferred_chain")
+            .expect("Some(chain)");
+        assert_eq!(r_e.deferred_chain_slots.load(Ordering::Acquire), 1);
+        assert!(r_e.pending_deferred_chains.lock().queue.capacity() >= 1);
+        // lint-fetch-add: allow
+        r_e.inflight_sqes.fetch_add(1, Ordering::AcqRel);
+        enqueue_deferred_chain_transfer_inflight(&r_e, e_chain, 0);
+        assert_eq!(r_e.pending_deferred_chains.lock().len(), 1);
+        let mut e_uds = alloc::vec::Vec::new();
+        for _ in 0..80 {
+            let _ = flush_retained_completions_for_enter(&r_e);
+            if let Some((ud, res, _)) = pop_test_cqe(&r_e) {
+                assert_eq!(res, 0);
+                e_uds.push(ud);
+            } else if r_e.pending_deferred_chains.lock().is_empty()
+                && r_e.inflight_sqes.load(Ordering::Acquire) == 0
+            {
+                break;
+            }
+        }
+        e_uds.sort_unstable();
+        let expected_e: alloc::vec::Vec<u64> = (0x19_E100..0x19_E100 + 40).collect();
+        assert_eq!(e_uds, expected_e);
+        assert_eq!(
+            r_e.ring_pages.load_u32_acquire(RING_OFF_CQ_OVERFLOW),
+            Some(0)
+        );
+        assert_eq!(r_e.deferred_chain_slots.load(Ordering::Acquire), 0);
+        drop(r_e);
+
+        // Part F (`B19-M2`):
+        // Early-firing `io_uring_timeout_work` completing a count-satisfied
+        // timeout with an attached deferred linked `NOP` MUST drain the linked
+        // chain immediately instead of leaving `pending_deferred_chains` stranded!
+        let r_f = make_test_io_uring_state(999_996, 8, 8);
+        cleanup.ring_ids.push(999_996);
+        let f_start = r_f.cq_non_timeout_seq.load(Ordering::Acquire);
+        let f_nop = [IoUringSqe {
+            opcode: IORING_OP_NOP,
+            user_data: 0x19_F202,
+            ..IoUringSqe::default()
+        }];
+        let f_chain = build_deferred_chain(&r_f, &f_nop, None, None, 0, false, None)
+            .expect("f_chain")
+            .expect("Some");
+        let f_tid = next_async_req_id().expect("f_tid");
+        // lint-fetch-add: allow
+        r_f.inflight_sqes.fetch_add(1, Ordering::AcqRel);
+        r_f.async_reqs
+            .lock()
+            .try_push(AsyncReqEntry {
+                req_id: f_tid,
+                user_data: 0x19_F201,
+                kind: AsyncReqKind::Timeout {
+                    deadline_ns: crate::time::monotonic_ns().saturating_add(60_000_000_000),
+                    start_cq_seq: f_start,
+                    target_events: 1,
+                    linked_target_id: None,
+                    timer_gen: 0,
+                    claimed_by_worker: false,
+                    satisfied_pending: false,
+                    completed_res: None,
+                    submitter: None,
+                },
+                poll_arm_gen: 0,
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: Some(f_chain),
+            })
+            .expect("push f_tid");
+        assert!(IO_URING_TIMEOUT_JOBS
+            .lock()
+            .try_insert(f_tid, r_f.id)
+            .is_ok());
+        // Advance `cq_non_timeout_seq` directly (simulating a concurrent
+        // completion that exited its drain right before `io_uring_timeout_work`).
+        assert!(write_cqe_slot_inner(&r_f, 0x19_F100, 0, 0, false).is_some());
+        io_uring_timeout_work(f_tid as usize);
+        assert!(
+            r_f.pending_deferred_chains.lock().is_empty(),
+            "B19-M2: timeout worker completing a count-satisfied timeout MUST drain its linked chain"
+        );
+        let mut f_cqes = alloc::vec::Vec::new();
+        while let Some(c) = pop_test_cqe(&r_f) {
+            f_cqes.push(c);
+        }
+        assert!(f_cqes.contains(&(0x19_F201, 0, 0)));
+        assert!(f_cqes.contains(&(0x19_F202, 0, 0)));
+        drop(r_f);
+
+        // Part G (`B19-M3`):
+        // With `iowq_max_workers = [1, 1]`, if the slot-holding dispatch rolls
+        // back (`TEST_IOWQ_AFTER_INSERT_HOOK`), `release_iowq_worker_slot` MUST
+        // pump a waiting `pending_iowq` job so it is NOT stranded!
+        let r_g = make_test_io_uring_state(999_997, 8, 8);
+        cleanup.ring_ids.push(999_997);
+        *r_g.iowq_max_workers.lock() = [1, 1];
+        static G19_RING: spin::Mutex<Option<Arc<IoUringState>>> = spin::Mutex::new(None);
+        fn g19_enqueue_waiter_while_slot_held(rid: u64, _req_id: u64) {
+            if rid == 999_997 {
+                if let Some(st) = G19_RING.lock().take() {
+                    let mut no_def = None;
+                    let waiter_sqe = IoUringSqe {
+                        opcode: IORING_OP_NOP,
+                        user_data: 0x19_7222,
+                        ..IoUringSqe::default()
+                    };
+                    let res =
+                        try_dispatch_iowq_sqe(&st, &waiter_sqe, true, None, &mut no_def, None);
+                    assert!(matches!(res, Ok(Some(_))));
+                    // Must have queued in `pending_iowq` because max_workers == 1 is occupied!
+                    assert_eq!(st.pending_iowq.lock().len(), 1);
+                }
+            }
+        }
+        *G19_RING.lock() = Some(Arc::clone(&r_g));
+        *TEST_IOWQ_AFTER_INSERT_HOOK.lock() = Some(g19_enqueue_waiter_while_slot_held);
+        let mut g_def = None;
+        let g_sqe = IoUringSqe {
+            opcode: IORING_OP_NOP,
+            user_data: 0x19_7111,
+            ..IoUringSqe::default()
+        };
+        let g_res = try_dispatch_iowq_sqe(&r_g, &g_sqe, true, None, &mut g_def, None);
+        *TEST_IOWQ_AFTER_INSERT_HOOK.lock() = None;
+        *G19_RING.lock() = None;
+        assert_eq!(g_res, Err(SyscallError::EAGAIN));
+        assert!(
+            r_g.pending_iowq.lock().is_empty(),
+            "B19-M3: rollback of slot-holding dispatch MUST pump waiting pending_iowq job"
+        );
+        if let Some(wq) = io_uring_wq() {
+            wq.run_pending_inline(8);
+        }
+        assert_eq!(pop_test_cqe(&r_g), Some((0x19_7222, 0, 0)));
+        assert_eq!(r_g.iowq_inflight.load(Ordering::Acquire), 0);
+        drop(r_g);
+
+        // Part H (`B19-M4`):
+        // Legacy provided buffer group retains capacity while `inflight_selections > 0`,
+        // blocks `register_pbuf_ring` on the same `bgid` with `EEXIST`, restores
+        // infallibly without heap growth, cleans up on commit, and rejects stale
+        // rollback after `purge_owner_mm` + `register_pbuf_ring` reuse!
+        let r_h = make_test_io_uring_state(999_998, 4, 4);
+        cleanup.ring_ids.push(999_998);
+        r_h.provided_buffers
+            .lock()
+            .provide(77, 0x3000_0000, 64, 1, 5, Some(owner.clone()))
+            .expect("provide bgid 77");
+        let picked_h =
+            pop_provided_or_pbuf_ring(&r_h, 77, Some(&owner)).expect("pop last legacy buf");
+        {
+            let mut tbl = r_h.provided_buffers.lock();
+            let grp = tbl.groups.get(&77).expect("group retained while in flight");
+            assert_eq!(grp.inflight_selections, 1);
+            assert!(grp.bufs.capacity() >= 1);
+            let pbuf_reg = IoUringBufReg {
+                ring_addr: 0x4000_0000,
+                ring_entries: 4,
+                bgid: 77,
+                flags: 0,
+                resv: [0, 0, 0],
+            };
+            assert_eq!(
+                tbl.register_pbuf_ring(&pbuf_reg, Some(owner.clone())),
+                Err(SyscallError::EEXIST)
+            );
+        }
+        restore_provided_or_pbuf_ring(&r_h, 77, picked_h);
+        let picked_h2 =
+            pop_provided_or_pbuf_ring(&r_h, 77, Some(&owner)).expect("re-pop restored buf");
+        assert_eq!(picked_h2.buf.bid, 5);
+        // Simulate exec purge + new pbuf ring claiming bgid 77 -> stale rollback must be ignored!
+        r_h.provided_buffers.lock().purge_owner_mm(
+            owner.pid,
+            owner.pid_gen,
+            owner.mm_ptr,
+            owner.mm_exec_gen,
+        );
+        let pbuf_reg = IoUringBufReg {
+            ring_addr: 0x4000_0000,
+            ring_entries: 4,
+            bgid: 77,
+            flags: 0,
+            resv: [0, 0, 0],
+        };
+        assert!(r_h
+            .provided_buffers
+            .lock()
+            .register_pbuf_ring(&pbuf_reg, Some(owner.clone()))
+            .is_ok());
+        restore_provided_or_pbuf_ring(&r_h, 77, picked_h2);
+        assert!(r_h.provided_buffers.lock().groups.get(&77).is_none());
+        assert!(r_h.provided_buffers.lock().pbuf_rings.get(&77).is_some());
+        drop(r_h);
+
+        // Part I (`B19-M5`):
+        // Mid-linked-batch `batch.try_push()` failure on a 2-SQE linked chain
+        // (`NOP(LINK) -> NOP`) MUST abort the entire batch without advancing
+        // `RING_OFF_SQ_HEAD` in BOTH `sys_io_uring_enter` AND `sqpoll_poll_once`!
+        let r_i_norm = make_non_sqpoll_ring(999_999, 8, 8);
+        cleanup.ring_ids.push(999_999);
+        let r_i_fd = {
+            let desc = crate::process::FileDescriptor::try_prepare(mm::HeapClass::SocketObject)
+                .expect("prep")
+                .finalize(IoUringFile {
+                    state: Arc::clone(&r_i_norm),
+                });
+            proc_arc.lock().allocate_fd(desc).expect("alloc i fd")
+        };
+        push_test_sqe(
+            &r_i_norm,
+            &IoUringSqe {
+                opcode: IORING_OP_NOP,
+                flags: IOSQE_IO_LINK,
+                user_data: 0x19_9001,
+                ..IoUringSqe::default()
+            },
+        );
+        push_test_sqe(
+            &r_i_norm,
+            &IoUringSqe {
+                opcode: IORING_OP_NOP,
+                user_data: 0x19_9002,
+                ..IoUringSqe::default()
+            },
+        );
+        TEST_FAIL_SQE_BATCH_PUSH_AT.store(1, Ordering::Release);
+        assert_eq!(
+            sys_io_uring_enter(r_i_fd as u32, 2, 0, 0, core::ptr::null(), 0),
+            Err(SyscallError::ENOMEM)
+        );
+        assert_eq!(
+            r_i_norm.ring_pages.load_u32_acquire(RING_OFF_SQ_HEAD),
+            Some(0),
+            "B19-M5: sys_io_uring_enter MUST NOT advance SQ_HEAD or split linked chain on OOM"
+        );
+        TEST_FAIL_SQE_BATCH_PUSH_AT.store(0, Ordering::Release);
+        assert_eq!(
+            sys_io_uring_enter(r_i_fd as u32, 2, 0, 0, core::ptr::null(), 0),
+            Ok(2)
+        );
+        assert_eq!(pop_test_cqe(&r_i_norm), Some((0x19_9001, 0, 0)));
+        assert_eq!(pop_test_cqe(&r_i_norm), Some((0x19_9002, 0, 0)));
+        let _ = proc_arc.lock().remove_fd(r_i_fd);
+        drop(r_i_norm);
+
+        let r_i_sqp = make_test_io_uring_state(999_989, 8, 8);
+        cleanup.ring_ids.push(999_989);
+        push_test_sqe(
+            &r_i_sqp,
+            &IoUringSqe {
+                opcode: IORING_OP_NOP,
+                flags: IOSQE_IO_LINK,
+                user_data: 0x19_9101,
+                ..IoUringSqe::default()
+            },
+        );
+        push_test_sqe(
+            &r_i_sqp,
+            &IoUringSqe {
+                opcode: IORING_OP_NOP,
+                user_data: 0x19_9102,
+                ..IoUringSqe::default()
+            },
+        );
+        TEST_FAIL_SQE_BATCH_PUSH_AT.store(1, Ordering::Release);
+        assert_eq!(sqpoll_poll_once(&r_i_sqp), 0);
+        assert!(r_i_sqp.sqpoll_cq_backpressure.load(Ordering::Acquire));
+        assert_eq!(
+            r_i_sqp.ring_pages.load_u32_acquire(RING_OFF_SQ_HEAD),
+            Some(0),
+            "B19-M5: sqpoll_poll_once MUST NOT advance SQ_HEAD or split linked chain on OOM"
+        );
+        TEST_FAIL_SQE_BATCH_PUSH_AT.store(0, Ordering::Release);
+        assert_eq!(sqpoll_poll_once(&r_i_sqp), 2);
+        if let Some(wq) = io_uring_wq() {
+            wq.run_pending_inline(8);
+        }
+        let mut sqp_cqes = alloc::vec::Vec::new();
+        while let Some(c) = pop_test_cqe(&r_i_sqp) {
+            sqp_cqes.push(c);
+        }
+        assert!(sqp_cqes.contains(&(0x19_9101, 0, 0)));
+        assert!(sqp_cqes.contains(&(0x19_9102, 0, 0)));
+        drop(r_i_sqp);
     }
 }
