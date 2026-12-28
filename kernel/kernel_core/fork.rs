@@ -2696,8 +2696,7 @@ fn fork_prepare_child_state(
             fork_inhibit: 0,
             fork_waiters: 0,
             uffd_inhibit: 0,
-            lazy_anon_cache_valid: false,
-            lazy_anon_region_count: 0,
+            lazy_anon_region_count: crate::process::LAZY_ANON_CACHE_INVALID,
             lazy_pt_bound_slots: 0,
             mdwe_flags: crate::process::inherit_mdwe_flags(u64::from(parent_mm.mdwe_flags)) as u8,
         };

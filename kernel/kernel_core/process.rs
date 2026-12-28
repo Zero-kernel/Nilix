@@ -4094,6 +4094,12 @@ impl SavedAuxv {
     }
 }
 
+/// Sentinel for `MmState::lazy_anon_region_count` marking the lazy-anon VMA
+/// cache invalid (eliminates a separate `bool` field so `MmState` stays within
+/// the 888-byte 1x boot `CoreProcess` budget alongside `uffd_inhibit` and
+/// `elf_unfaulted_pages`).
+pub(crate) const LAZY_ANON_CACHE_INVALID: u32 = u32::MAX;
+
 /// Bit 7 of `MmState::uffd_inhibit`: an MM-scoped `UFFDIO_REGISTER`
 /// publication/copyout transaction is in flight. While set, no other
 /// descriptor may register/unregister or replace `mm.uffd_ranges`, no
@@ -4648,10 +4654,10 @@ pub struct MmState {
     /// non-shared lazy-anon VMAs in `mmap_regions` so `reserve_shared_fault_pt`
     /// and `reclaim_empty_shared_fault_pt_capacity` run in O(1) on hot
     /// `mmap`/`munmap` loops instead of scanning `mmap_regions`.
-    /// Stored as `u32` (48-bit x86-64 user VA spans at most ~64M PT frames) so
-    /// adding `secret_locked_vm_bytes` keeps `MmState`/`MmLock` within the 1x
-    /// boot `CoreProcess` budget.
-    pub(crate) lazy_anon_cache_valid: bool,
+    /// `LAZY_ANON_CACHE_INVALID` (`u32::MAX`) marks the cache invalid so no
+    /// separate `bool` field is needed and `MmState` stays within the 888-byte
+    /// 1x boot `CoreProcess` budget. Stored as `u32` (48-bit x86-64 user VA
+    /// spans at most ~64M PT frames).
     pub(crate) lazy_anon_region_count: u32,
     pub(crate) lazy_pt_bound_slots: u32,
 
@@ -6446,7 +6452,6 @@ impl MmState {
             fork_inhibit: 0,
             fork_waiters: 0,
             uffd_inhibit: 0,
-            lazy_anon_cache_valid: true,
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,
             mdwe_flags: 0,
@@ -6603,20 +6608,24 @@ impl MmState {
     }
 
     #[inline]
+    fn is_lazy_anon_cache_valid(&self) -> bool {
+        self.lazy_anon_region_count != LAZY_ANON_CACHE_INVALID
+    }
+
+    #[inline]
     pub(crate) fn invalidate_lazy_anon_cache(&mut self) {
-        self.lazy_anon_cache_valid = false;
+        self.lazy_anon_region_count = LAZY_ANON_CACHE_INVALID;
     }
 
     #[inline]
     pub(crate) fn reset_lazy_anon_cache_empty(&mut self) {
         self.lazy_anon_region_count = 0;
         self.lazy_pt_bound_slots = 0;
-        self.lazy_anon_cache_valid = true;
     }
 
     #[inline]
     pub(crate) fn note_lazy_anon_inserted(&mut self, base: usize, length: usize) {
-        if !self.lazy_anon_cache_valid {
+        if !self.is_lazy_anon_cache_valid() {
             return;
         }
         if length > 0 {
@@ -6624,7 +6633,9 @@ impl MmState {
                 Self::shared_pt_bound(base, length).and_then(|b| u32::try_from(b).ok())
             {
                 if let (Some(next_count), Some(next_slots)) = (
-                    self.lazy_anon_region_count.checked_add(1),
+                    self.lazy_anon_region_count
+                        .checked_add(1)
+                        .filter(|&n| n != LAZY_ANON_CACHE_INVALID),
                     self.lazy_pt_bound_slots.checked_add(bound),
                 ) {
                     self.lazy_anon_region_count = next_count;
@@ -6632,13 +6643,13 @@ impl MmState {
                     return;
                 }
             }
-            self.lazy_anon_cache_valid = false;
+            self.invalidate_lazy_anon_cache();
         }
     }
 
     #[inline]
     pub(crate) fn note_lazy_anon_removed(&mut self, base: usize, length: usize) {
-        if !self.lazy_anon_cache_valid {
+        if !self.is_lazy_anon_cache_valid() {
             return;
         }
         if length > 0 {
@@ -6651,12 +6662,12 @@ impl MmState {
                     return;
                 }
             }
-            self.lazy_anon_cache_valid = false;
+            self.invalidate_lazy_anon_cache();
         }
     }
 
     fn sync_lazy_anon_cache(&mut self) -> Result<(), ()> {
-        if self.lazy_anon_cache_valid {
+        if self.is_lazy_anon_cache_valid() {
             return Ok(());
         }
         let mut count = 0u32;
@@ -6668,13 +6679,15 @@ impl MmState {
                     let bound = u32::try_from(Self::shared_pt_bound(base, length).ok_or(())?)
                         .map_err(|_| ())?;
                     slots = slots.checked_add(bound).ok_or(())?;
-                    count = count.checked_add(1).ok_or(())?;
+                    count = count
+                        .checked_add(1)
+                        .filter(|&n| n != LAZY_ANON_CACHE_INVALID)
+                        .ok_or(())?;
                 }
             }
         }
         self.lazy_anon_region_count = count;
         self.lazy_pt_bound_slots = slots;
-        self.lazy_anon_cache_valid = true;
         Ok(())
     }
 
@@ -6775,7 +6788,7 @@ impl MmState {
         if !self.shared_regions.is_empty() || self.has_demand_file_regions() {
             return;
         }
-        let no_lazy_regions = if self.lazy_anon_cache_valid {
+        let no_lazy_regions = if self.is_lazy_anon_cache_valid() {
             self.lazy_anon_region_count == 0
         } else {
             !self
