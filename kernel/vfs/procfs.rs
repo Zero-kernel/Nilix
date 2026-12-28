@@ -11933,7 +11933,7 @@ fn generate_limits(bound: &BoundProcess) -> Result<AdmittedString, FsError> {
 
     let rlimits = {
         let p = bound.lock();
-        p.rlimits
+        p.effective_rlimits()
     };
 
     let mut out = AdmittedString::new(HeapClass::Procfs);

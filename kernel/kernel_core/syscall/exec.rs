@@ -108,7 +108,13 @@ pub(super) fn drain_thread_group_for_exec(
     process: &crate::process::ProcessArc,
     pid: ProcessId,
     handoff_guard: Option<ExecDrainGuard>,
-) -> Result<Option<ExecDrainGuard>, SyscallError> {
+) -> Result<
+    (
+        Option<ExecDrainGuard>,
+        Option<crate::process::ExecNprocFreezeGuard>,
+    ),
+    SyscallError,
+> {
     use crate::process::{
         address_space_foreign_sharers, request_exit_group_atomic, tgid_reap_in_flight,
     };
@@ -126,14 +132,22 @@ pub(super) fn drain_thread_group_for_exec(
         guard
     } else {
         if group.members() <= 1 {
-            return Ok(None);
+            // Single-threaded exec: validate & freeze NPROC accounting before
+            // replacing user state so no concurrent transition can intervene.
+            crate::process::check_and_freeze_exec_nproc(process, &group)?;
+            return Ok((None, Some(crate::process::ExecNprocFreezeGuard::new(group))));
         }
         if tgid != pid {
             // Non-leaders hand their exec to the leader before reaching here.
             return Err(SyscallError::EBUSY);
         }
         wait_for_posted_group_exit(&group, pid)?;
-        claim_exec_drain(&group, pid)?
+        let guard = claim_exec_drain(&group, pid)?;
+        // Authoritative synchronized NPROC check + freeze BEFORE terminating
+        // any sibling thread. On EAGAIN, dropping `guard` releases `exec_drain`
+        // with zero sibling side effects.
+        crate::process::check_and_freeze_exec_nproc(process, &group)?;
+        guard
     };
     wait_for_posted_group_exit(&group, pid)?;
 
@@ -159,7 +173,7 @@ pub(super) fn drain_thread_group_for_exec(
             return Err(SyscallError::EINTR);
         }
         if group.members() == 1 && files.lock().owners() == 1 && !tgid_reap_in_flight(tgid) {
-            return Ok(Some(guard));
+            return Ok((Some(guard), None));
         }
         yield_and_halt();
     }
@@ -316,6 +330,10 @@ pub(super) fn begin_exec_handoff(
     };
     wait_for_posted_group_exit(&group, pid)?;
     let claim = claim_exec_drain(&group, pid)?;
+    // Authoritative NPROC eligibility check + accounting freeze BEFORE
+    // snapshotting `HandoffThreadState` or publishing the irreversible handoff
+    // to the leader. On EAGAIN, dropping `claim` releases `exec_drain` cleanly.
+    crate::process::check_and_freeze_exec_nproc(process, &group)?;
     if address_space_foreign_sharers(memory_space, &group) > 0 {
         return Err(SyscallError::EBUSY);
     }
@@ -402,6 +420,8 @@ pub(super) fn begin_exec_handoff(
             pending: 0,
             rt_sigqueue: crate::signal::RtSigQueue::new(),
             rlimits: proc.rlimits,
+            nproc_observed_epoch: proc.nproc_observed_epoch(),
+            nproc_exceeded: proc.nproc_exceeded(),
             allowed_cpus: proc.allowed_cpus,
             seccomp_state,
             seccomp_generation: proc.seccomp_generation,
@@ -844,6 +864,13 @@ pub(super) fn exec_from_bytes(
         return Err(SyscallError::EINVAL);
     }
 
+    // Enforce Linux `PF_NPROC_EXCEEDED`: for direct callers (not a non-leader
+    // handoff already validated & frozen before point of no return), reject
+    // early with `EAGAIN` before LSM checks, ELF validation, or sibling drain.
+    if !via_handoff {
+        crate::process::check_execve_nproc_exceeded(&process)?;
+    }
+
     // LSM hook uses SHA-256 of ELF content instead of argv[0]
     //
     // SECURITY: Previously used argv[0] (user-controlled) for policy checks,
@@ -991,8 +1018,9 @@ pub(super) fn exec_from_bytes(
 
     // (exec step 1): a group leader ends every other member first,
     // as Linux de_thread does. The guard keeps the group closed to new threads
-    // until this function returns; it drops after the exec guards below.
-    let _exec_drain = drain_thread_group_for_exec(&process, process_pid, handoff_guard)?;
+    // (and keeps NPROC accounting frozen) until this function returns.
+    let (_exec_drain, _exec_nproc_freeze) =
+        drain_thread_group_for_exec(&process, process_pid, handoff_guard)?;
 
     // Refuse exec while other threads share this address space.
     // Calling exec in a multithreaded process would free the page tables while
@@ -2797,6 +2825,9 @@ pub(super) fn sys_execve(
     let mut peak = acquire_exec_peak_blocking(pid)?;
 
     // FRONT-HALF user copy — runs EXACTLY ONCE; after this, kernel buffers only.
+    // Acquire and validate pathname BEFORE checking `PF_NPROC_EXCEEDED` so
+    // Linux pathname-error precedence (`EFAULT`/`ENOENT`/`EINVAL` before
+    // `EAGAIN`, `do_execveat_common`) is preserved.
     let path_bytes = copy_user_cstring(pathname)?; // NULL ptr => EFAULT
     let orig_path = utf8_path(&path_bytes)?; // non-UTF-8 => EINVAL
     if orig_path.is_empty() {
@@ -2805,6 +2836,7 @@ pub(super) fn sys_execve(
     if orig_path.len() > MAX_EXEC_PATH_LEN {
         return Err(SyscallError::EINVAL);
     }
+    crate::process::check_execve_nproc_exceeded(&process)?;
     // Preserve relative bytes: VFS resolves them through the process's owned
     // cwd/root handles, and exec retains those bindings after image replacement.
     let mut arg_env_bytes = 0usize;
@@ -2893,6 +2925,9 @@ pub(super) fn sys_execveat(
     validate_user_ptr(pathname, 1)?;
     let mut peak = acquire_exec_peak_blocking(pid)?;
 
+    // Acquire and validate pathname BEFORE checking `PF_NPROC_EXCEEDED` so
+    // Linux pathname-error precedence (`EFAULT`/`ENOENT`/`EINVAL` before
+    // `EAGAIN`, `do_execveat_common`) is preserved.
     let path_bytes = copy_user_cstring(pathname)?;
     let orig_path = utf8_path(&path_bytes)?;
     if orig_path.is_empty() && !empty_path {
@@ -2901,6 +2936,7 @@ pub(super) fn sys_execveat(
     if orig_path.len() > MAX_EXEC_PATH_LEN {
         return Err(SyscallError::EINVAL);
     }
+    crate::process::check_execve_nproc_exceeded(&process)?;
 
     let mut arg_env_bytes = 0usize;
     let mut arg_env_entries = 0usize;

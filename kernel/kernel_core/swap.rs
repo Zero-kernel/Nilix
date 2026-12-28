@@ -763,6 +763,18 @@ pub enum SwapInError {
     Fatal,
 }
 
+/// Detailed swap-in error for syscall callers that must distinguish allocation
+/// exhaustion (`ENOMEM`) from permanent invalid-mapping / I/O faults (`EFAULT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapInSyscallError {
+    /// Transient contention or reclaim succeeded; retry resolution.
+    Retry,
+    /// Physical frame or buffer allocation failed after bounded reclaim.
+    OutOfMemory,
+    /// Permanent swap I/O, `PROT_NONE` swap PTE, or metadata failure.
+    Fatal,
+}
+
 /// Internal swap-in error distinguishing transient memory exhaustion
 /// (`NeedsReclaim`) from permanent I/O / PTE faults (`Fatal`) (#445).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -868,6 +880,42 @@ pub fn handle_swap_in_fault(
         || swap_pte_still_matches(&process, page_base, expected_swap_pte),
         crate::fork::clear_pf_reclaim_streak,
     )
+}
+
+/// Syscall-oriented variant of [`handle_swap_in_fault`] that preserves
+/// allocation exhaustion as [`SwapInSyscallError::OutOfMemory`] instead of
+/// collapsing it into [`SwapInSyscallError::Fatal`].
+///
+/// # Safety / Caller Contract
+///
+/// MUST be called with **no kernel spinlocks held** and interrupts enabled (`IF=1`).
+pub fn handle_swap_in_fault_for_syscall(
+    pid: ProcessId,
+    fault_addr: usize,
+    expected_swap_pte: u64,
+) -> Result<(), SwapInSyscallError> {
+    let process = get_process(pid).ok_or(SwapInSyscallError::Fatal)?;
+    let page_base = fault_addr & !0xfff;
+    let outcome =
+        swap_in_page_for_process_inner(&process, page_base, expected_swap_pte, false, false);
+    match outcome {
+        Ok(_) => {
+            crate::fork::clear_pf_reclaim_streak(pid, fault_addr);
+            Ok(())
+        }
+        Err(SwapInInnerError::Retry) => Err(SwapInSyscallError::Retry),
+        Err(SwapInInnerError::NeedsReclaim) => {
+            if crate::fork::reclaim_for_page_fault_bounded(pid, fault_addr) {
+                Err(SwapInSyscallError::Retry)
+            } else if !swap_pte_still_matches(&process, page_base, expected_swap_pte) {
+                crate::fork::clear_pf_reclaim_streak(pid, fault_addr);
+                Ok(())
+            } else {
+                Err(SwapInSyscallError::OutOfMemory)
+            }
+        }
+        Err(SwapInInnerError::Fatal) => Err(SwapInSyscallError::Fatal),
+    }
 }
 
 #[inline]
