@@ -9099,8 +9099,11 @@ pub struct UnresolvedWeightSeg {
     pub end_ns: u64,
     pub cgroup_id: u64,
     pub target_gen: u64,
+    pub pub_seq: u64,
     pub old_weight_gen: u64,
     pub pre_weight: u64,
+    pub post_weight: u64,
+    pub post_scale: u64,
     pub policy: u32,
     pub nice: i8,
     pub placed: bool,
@@ -9114,8 +9117,11 @@ impl UnresolvedWeightSeg {
             end_ns: 0,
             cgroup_id: 0,
             target_gen: 0,
+            pub_seq: 0,
             old_weight_gen: 0,
             pre_weight: 0,
+            post_weight: 0,
+            post_scale: 0,
             policy: 0,
             nice: 0,
             placed: false,
@@ -9205,12 +9211,39 @@ pub struct ExecAcctExt {
     /// changes to recompute `eevdf.weight` without leaking uncommitted cgroup
     /// weights or overwriting unsettled weight transitions (A8-MAJOR-02 / A8-MAJOR-03 / B8-03).
     pub committed_cg_scale: u16,
-    /// Number of active self-contained commit-stage segments in `unresolved_segs`.
+    /// Number of active self-contained commit-stage segments in `unresolved_segs`
+    /// (used only during the brief IRQ-disabled window before staged `pub_mono_ns`
+    /// is published).
     pub unresolved_weight_len: u8,
-    /// Self-contained Fair/Idle execution segments buffered during
-    /// `CGROUP_WEIGHT_COMMIT_STAGE` (preserving noncontiguous gaps, migration
-    /// source cgroup, and execution-time nice/policy — A9-MAJOR-02..05).
+    /// Self-contained Fair/Idle execution segments buffered before staged
+    /// `pub_mono_ns` becomes visible (A8-MAJOR-01 / A9-MAJOR-02..05 / A10-MAJOR-02..03).
     pub unresolved_segs: [UnresolvedWeightSeg; MAX_UNRESOLVED_WEIGHT_SEGS],
+    /// Non-zero `target_gen` of exact staged commit-stage virtual-runtime totals
+    /// awaiting final commit or abort (`0` when empty). Handles unbounded
+    /// noncontiguous segments, parameter changes, and source-cgroup deletion
+    /// in O(1) space without mispricing (A10-MAJOR-02..03 / B10-04..05 / C10-M2..M3).
+    pub pending_commit_gen: u64,
+    /// Monotonic publication attempt sequence paired with `pending_commit_gen`
+    /// (prevents ABA if an aborted generation number is later reused).
+    pub pending_commit_seq: u64,
+    /// Cgroup ID whose live `eevdf.weight`/`weight_gen` should update to
+    /// `pending_commit_post_scale` when `pending_commit_gen` commits (only if
+    /// `proc.cgroup_id == pending_commit_cgid` at flush time).
+    pub pending_commit_cgid: u64,
+    /// Captured hierarchical cgroup scale for `pending_commit_cgid` at
+    /// `pending_commit_gen` (so replay never depends on surviving source history).
+    pub pending_commit_post_scale: u64,
+    /// Exact placed Fair/Idle virtual-runtime total if `pending_commit_gen` commits.
+    pub pending_placed_commit_vdelta_ns: u64,
+    /// Exact placed Fair/Idle virtual-runtime total if `pending_commit_gen` aborts.
+    pub pending_placed_abort_vdelta_ns: u64,
+    /// Exact unplaced Fair/Idle physical execution total accumulated during
+    /// `pending_commit_gen`.
+    pub pending_unplaced_phys_ns: u64,
+    /// Exact unplaced Fair/Idle virtual-runtime total if `pending_commit_gen` commits.
+    pub pending_unplaced_commit_vdelta_ns: u64,
+    /// Exact unplaced Fair/Idle virtual-runtime total if `pending_commit_gen` aborts.
+    pub pending_unplaced_abort_vdelta_ns: u64,
 }
 
 impl ExecAcctExt {
@@ -9236,7 +9269,21 @@ impl ExecAcctExt {
             committed_cg_scale: 0,
             unresolved_weight_len: 0,
             unresolved_segs: [UnresolvedWeightSeg::zeroed(); MAX_UNRESOLVED_WEIGHT_SEGS],
+            pending_commit_gen: 0,
+            pending_commit_seq: 0,
+            pending_commit_cgid: 0,
+            pending_commit_post_scale: 0,
+            pending_placed_commit_vdelta_ns: 0,
+            pending_placed_abort_vdelta_ns: 0,
+            pending_unplaced_phys_ns: 0,
+            pending_unplaced_commit_vdelta_ns: 0,
+            pending_unplaced_abort_vdelta_ns: 0,
         }
+    }
+
+    #[inline]
+    pub const fn has_unresolved_weight_work(&self) -> bool {
+        self.unresolved_weight_len > 0 || self.pending_commit_gen != 0
     }
 
     #[inline]
@@ -9250,6 +9297,9 @@ impl ExecAcctExt {
 
     #[inline]
     pub fn reset(&mut self) {
+        if self.has_unresolved_weight_work() {
+            crate::sched_policy::dec_unresolved_weight_pending();
+        }
         *self = Self::zeroed();
     }
 }
@@ -9318,9 +9368,14 @@ impl Drop for ExecAcctSlot {
     fn drop(&mut self) {
         let index = self.0 as usize;
         // SAFETY: `self` still exclusively owns `index` until its occupied bit
-        // is cleared below. Scrub to zero before release.
+        // is cleared below. Scrub to zero before release (balancing the global
+        // pending unresolved-weight counter if this PCB was dropped with pending work).
         unsafe {
-            *EXEC_ACCT_SLOTS[index].0.get() = ExecAcctExt::zeroed();
+            let slot = &mut *EXEC_ACCT_SLOTS[index].0.get();
+            if slot.has_unresolved_weight_work() {
+                crate::sched_policy::dec_unresolved_weight_pending();
+            }
+            *slot = ExecAcctExt::zeroed();
         }
         with_irq_safe_lock(&EXEC_ACCT_BANKS[index / 64], |occupied| {
             *occupied &= !(1u64 << (index % 64));
@@ -14121,6 +14176,7 @@ impl Process {
             ext.unresolved_segs[..len]
                 .iter()
                 .any(|s| s.cgroup_id == self.cgroup_id)
+                || (ext.pending_commit_gen != 0 && ext.pending_commit_cgid == self.cgroup_id)
         };
         if has_unresolved_for_self {
             // Unresolved commit-stage execution for `self.cgroup_id` is still

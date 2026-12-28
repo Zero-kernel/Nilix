@@ -962,6 +962,7 @@ mod cgroup_attach_exec_tests {
                 if let Some(id) = self.parent_id {
                     let _ = cgroup::delete_cgroup(id);
                 }
+                cgroup::reset_throttle_trackers_for_test();
             }
         }
 
@@ -969,6 +970,7 @@ mod cgroup_attach_exec_tests {
         let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         cgroup::init();
+        cgroup::reset_throttle_trackers_for_test();
         force_init_current_pid();
 
         let mut fx = AttachFixtureGuard {

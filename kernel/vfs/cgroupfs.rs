@@ -2991,6 +2991,8 @@ mod tests {
             for &cg_id in self.cgroups.iter().rev() {
                 let _ = cgroup::delete_cgroup(cg_id);
             }
+            cgroup::reset_throttle_tracker_on_cpu_for_test(0);
+            cgroup::reset_throttle_tracker_on_cpu_for_test(1);
         }
     }
 
@@ -3749,6 +3751,14 @@ mod tests {
                 ext.cpu_usage_sys_debt_ns = 50_000;
             }
         }
+        // Clear both CPU 0 and CPU 1 throttle trackers before testing the
+        // rollback notification and verify CPU 1 starts strictly empty (C10-M1).
+        cgroup::reset_throttle_tracker_on_cpu_for_test(0);
+        cgroup::reset_throttle_tracker_on_cpu_for_test(1);
+        assert!(
+            cgroup::earliest_throttle_expiry_ns(1).is_none(),
+            "remote CPU 1 throttle tracker must start empty before rollback check (C10-M1)"
+        );
         let blocked_procs = CgroupCtrlInode {
             fs_id: 0,
             ino: cgroup_ctrl_ino(blocked_dst.id(), CtrlKind::Procs.index()),
