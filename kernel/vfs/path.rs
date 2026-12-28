@@ -216,15 +216,18 @@ pub(crate) enum BatchClaim {
 pub(crate) enum DetachBatchClaim {
     /// Other logical owners remain; `idle_owners` were atomically released.
     NonFinal,
-    /// This `MNT_DETACH` batch owned the sole remaining logical owners (with no
-    /// active reboot sweep) and transitioned the lifecycle directly to
-    /// `FINALIZING(0)` so neither background `drain_pending_fs_shutdowns()` nor
-    /// a concurrent reboot sweep can claim and finalize this ancestor out of
-    /// topological order before its detached descendants finish (A-R23-MAJOR-1).
+    /// This `MNT_DETACH` batch owned the sole remaining logical owners and
+    /// transitioned the lifecycle directly to `FINALIZING(0)` (preserving any
+    /// active `REBOOT_BIT` until the in-flight reboot flush clears it). Neither
+    /// background `drain_pending_fs_shutdowns()` nor a concurrent reboot sweep
+    /// can claim and finalize this ancestor out of topological order before its
+    /// detached descendants finish (A-R23-MAJOR-1 / B-R24-1). Caller MUST call
+    /// [`FsLifecycle::wait_until_not_reboot_syncing`] before invoking
+    /// `shutdown_sync()`.
     ClaimedFinalizer,
-    /// A reboot sweep is already in flight (`REBOOT_BIT` set) on this sole-owner
-    /// lifecycle; leave detached mounts' `FsOwnerGuard`s armed so dropping them
-    /// transitions cleanly into `PENDING(0) | REBOOT_BIT`.
+    /// The lifecycle was not in `ACTIVE` with `>= idle_owners` (e.g., already
+    /// transitioning or busy); leave detached mounts' `FsOwnerGuard`s armed so
+    /// dropping them handles any remaining release cleanly.
     DeferToDrop,
 }
 
@@ -565,12 +568,13 @@ impl FsLifecycle {
 
     /// Atomically claim exclusive `FINALIZING(0)` ownership for a lazy-detach
     /// (`MNT_DETACH`) batch when `idle_owners` accounts for all remaining
-    /// logical owners and no reboot sweep is currently active, or release
-    /// `idle_owners` in place when other owners survive (`NonFinal`).
+    /// logical owners (preserving any active `REBOOT_BIT` so the caller waits
+    /// for an in-flight reboot flush before issuing final `shutdown_sync()`),
+    /// or release `idle_owners` in place when other owners survive (`NonFinal`).
     ///
     /// Prevents a concurrent `drain_pending_fs_shutdowns()` or reboot sweep
     /// from claiming a detached parent filesystem before its detached children
-    /// have completed `shutdown_sync()` (A-R23-MAJOR-1 / B-R23-1).
+    /// have completed `shutdown_sync()` (A-R23-MAJOR-1 / B-R23-1 / B-R24-1).
     pub(crate) fn try_claim_or_release_detach_batch(&self, idle_owners: u64) -> DetachBatchClaim {
         debug_assert!(idle_owners > 0);
         let mut cur = self.state.load(Ordering::Acquire);
@@ -594,11 +598,11 @@ impl FsLifecycle {
                     Err(actual) => cur = actual,
                 }
             } else {
-                // Sole remaining logical owners belong to this idle detach batch.
-                if reboot_bit != 0 {
-                    return DetachBatchClaim::DeferToDrop;
-                }
-                let next = LIFECYCLE_PHASE_FINALIZING | published_bit;
+                // Sole remaining logical owners belong to this idle detach
+                // batch. Transition directly to `FINALIZING(0) | reboot_bit`
+                // so neither `drain_pending_fs_shutdowns()` nor a finishing
+                // reboot sweep can steal finalization out of topological order.
+                let next = LIFECYCLE_PHASE_FINALIZING | reboot_bit | published_bit;
                 match self.state.compare_exchange_weak(
                     cur,
                     next,
@@ -698,7 +702,10 @@ impl FsLifecycle {
     }
 
     /// Finish a reboot flush of an `ACTIVE` filesystem. Returns `true` if the
-    /// last logical owner dropped into `PENDING` while reboot was flushing.
+    /// last logical owner transitioned into `PENDING` or `FINALIZING` (e.g.,
+    /// via concurrent `MNT_DETACH` claiming `FINALIZING(0) | REBOOT_BIT`) while
+    /// reboot was flushing, signalling the reboot loop to claim `PENDING` or
+    /// wait for the owning finalizer before returning (B-R24-1).
     pub(crate) fn finish_reboot_sync_active(&self) -> bool {
         let mut cur = self.state.load(Ordering::Acquire);
         loop {
@@ -707,7 +714,12 @@ impl FsLifecycle {
                 .state
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
             {
-                Ok(_) => return (next & LIFECYCLE_PHASE_MASK) == LIFECYCLE_PHASE_PENDING,
+                Ok(_) => {
+                    return matches!(
+                        next & LIFECYCLE_PHASE_MASK,
+                        LIFECYCLE_PHASE_PENDING | LIFECYCLE_PHASE_FINALIZING
+                    );
+                }
                 Err(actual) => cur = actual,
             }
         }
