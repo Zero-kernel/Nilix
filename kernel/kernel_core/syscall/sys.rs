@@ -3380,7 +3380,9 @@ pub(super) static AUDIT_EXPORT_LIMITER: spin::Mutex<AuditExportTokenBucket> =
 ///   - EFAULT: Invalid pointer
 ///   - ENOSPC: Buffer too small for header + ≥1 record
 ///   - EINVAL: `max_events == 0`
-///   - EAGAIN: Rate limited
+///   - EAGAIN: Rate limited or concurrent audit contention
+///   - ENOMEM: Out of memory reserving capture storage
+///   - ENOSYS: Audit subsystem not initialized
 pub(super) fn sys_audit_export(
     buf: *mut u8,
     buf_len: usize,
@@ -3450,6 +3452,10 @@ pub(super) fn sys_audit_export(
         Err(audit::AuditError::Uninitialized) => {
             AUDIT_EXPORT_LIMITER.lock().refund(reserved);
             return Err(SyscallError::ENOSYS);
+        }
+        Err(audit::AuditError::OutOfMemory | audit::AuditError::NoMemory) => {
+            AUDIT_EXPORT_LIMITER.lock().refund(reserved);
+            return Err(SyscallError::ENOMEM);
         }
         Err(_) => {
             AUDIT_EXPORT_LIMITER.lock().refund(reserved);

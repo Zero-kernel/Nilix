@@ -1275,16 +1275,18 @@ pub(super) fn sys_unix_connect(
     Ok(0)
 }
 
-/// Vectored `writev(2)` on an `AF_UNIX` socket: gathers all iovecs into a
-/// single message so `SOCK_DGRAM` / `SOCK_SEQPACKET` packet boundaries are
-/// preserved across multi-segment writes.
-pub(super) fn sys_unix_writev(
+/// Vectored `writev(2)` on an already-pinned `AF_UNIX` socket: gathers all
+/// iovecs into a single message without re-consulting the capability table
+/// (preserving capability validity across concurrent final `close(fd)`).
+pub(super) fn sys_unix_writev_resolved(
     cap_id: cap::CapId,
-    unix_id: u64,
+    entry: &cap::CapEntry,
+    sock: &Arc<unix_socket::UnixSocketState>,
     nonblock: bool,
+    cred: unix_socket::UnixPeerCred,
+    proc_ctx: &lsm::ProcessCtx,
     iovs: &[Iovec],
 ) -> SyscallResult {
-    let (entry, sock) = resolve_unix_socket(cap_id, unix_id)?;
     if !entry.rights.allows(cap::CapRights::WRITE) {
         return Err(SyscallError::EACCES);
     }
@@ -1307,14 +1309,12 @@ pub(super) fn sys_unix_writev(
         .map_err(|_| SyscallError::ENOMEM)?;
     drop(staging);
 
-    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
-    lsm::hook_net_send(&proc_ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
+    lsm::hook_net_send(proc_ctx, &lsm_ctx, data.len()).map_err(lsm_error_to_syscall)?;
 
-    let cred = current_host_peer_cred()?;
-    let timeout = resolve_unix_timeout(&sock, nonblock, 0, true);
+    let timeout = resolve_unix_timeout(sock, nonblock, 0, true);
     let res = unix_socket::send_unix_message(
-        &sock,
+        sock,
         None,
         data,
         AdmittedVec::new(HeapClass::SocketPayload),
@@ -1680,14 +1680,45 @@ pub(super) fn sys_unix_recvfrom_resolved(
     }
 }
 
-/// Tier-1 fast-leaf connected `AF_UNIX` (`SOCK_STREAM` / `SOCK_DGRAM`) non-blocking
-/// send (`sendto(fd, buf, len, flags, NULL, 0)` or `write(fd, buf, len)`).
+/// Tier-1 fast-leaf connected `AF_UNIX` (`SOCK_STREAM` / `SOCK_DGRAM`) send
+/// (`sendto(fd, buf, len, flags, NULL, 0)` or `write(fd, buf, len)`).
 ///
 /// Resolves `UnixSocketFile` + `CapRights::WRITE` under ONE `FilesTable` lock
 /// without `Process.lock()`, `PROCESS_TABLE.read()`, or `UNIX_TABLE.read()`,
 /// then copies directly from userspace into the peer's lock-free SPSC ring.
-/// Returns `None` whenever blocking, `EPIPE` (SIGPIPE delivery), `AF_INET`,
-/// non-connected, `SO_PASSCRED`, or slow-path `rx_queue` fallback is needed.
+/// Returns `None` only BEFORE pinning ownership (e.g. non-`AF_UNIX` FD,
+/// unsupported flags, or oversized `len`); once `(cap_id, entry, sock, owner)`
+/// is pinned, blocking/`SO_PASSCRED`/`rx_queue`/`SEQPACKET` fallbacks complete
+/// directly on that pinned description without a second numeric FD lookup.
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn finish_pinned_unix_send_fallback(
+    cap_id: cap::CapId,
+    entry: cap::CapEntry,
+    sock: Arc<UnixSocketState>,
+    nonblock: bool,
+    buf: *const u8,
+    len: usize,
+    flags: u32,
+) -> SyscallResult {
+    let proc_ctx = lsm_current_process_ctx().ok_or(SyscallError::ESRCH)?;
+    let cred = current_host_peer_cred()?;
+    sys_unix_sendto_resolved(
+        cap_id,
+        entry,
+        sock,
+        nonblock,
+        proc_ctx,
+        cred,
+        buf,
+        len,
+        flags,
+        core::ptr::null(),
+        0,
+    )
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sys_sendto_unix_fast_on_cpu(
@@ -1715,28 +1746,36 @@ pub(super) fn sys_sendto_unix_fast_on_cpu(
             let usf = fd_ref.as_any().downcast_ref::<UnixSocketFile>()?;
             let unix_id = usf.unix_id;
             let cap_id = usf.cap_id_val();
-            let rights = cap_table
+            let entry = cap_table
                 .with_entry(cap_id, |entry| {
                     if !matches!(&entry.object, cap::CapObject::UnixSocket(h) if h.socket_id == unix_id)
                     {
                         return Err(SyscallError::EBADF);
                     }
-                    Ok(entry.rights)
+                    Ok(cap::CapEntry::with_flags(
+                        entry.object.clone(),
+                        entry.rights,
+                        entry.flags,
+                    ))
                 })
                 .ok()?
                 .ok()?;
-            if !rights.allows(cap::CapRights::WRITE) {
+            if !entry.rights.allows(cap::CapRights::WRITE) {
                 return Some(Err(SyscallError::EACCES));
             }
             let sock = usf.cached_sock_upgrade()?;
             if sock.net_ns_id != net_ns_id {
                 return None;
             }
-            Some(Ok(sock))
+            // Pin logical socket ownership across the fast send (and any cold
+            // fallback) so a concurrent final close cannot publish peer EOF /
+            // FAST_CLOSED mid-copy or cause a second numeric FD lookup.
+            let owner = fd_ref.try_clone().ok()?;
+            Some(Ok((cap_id, entry, sock, owner)))
         })
     }?;
-    let sock = match resolved {
-        Ok(s) => s,
+    let (cap_id, entry, sock, _owner) = match resolved {
+        Ok(tuple) => tuple,
         Err(e) => return Some(Err(e)),
     };
     if len > 0 {
@@ -1744,7 +1783,8 @@ pub(super) fn sys_sendto_unix_fast_on_cpu(
             return Some(Err(e));
         }
     }
-    let nonblock = (sock.file_status_flags() & 0o4000) != 0 || (flags & MSG_DONTWAIT) != 0;
+    let fd_nonblock = (sock.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
+    let nonblock = fd_nonblock || (flags & MSG_DONTWAIT) != 0;
     let res = match sock.ty {
         UnixSockType::Stream => unix_socket::send_unix_stream_direct_non_yielding(
             &sock,
@@ -1767,14 +1807,34 @@ pub(super) fn sys_sendto_unix_fast_on_cpu(
                     .map_err(|_| SyscallError::EFAULT)
             })
         }
-        UnixSockType::SeqPacket => return None,
+        UnixSockType::SeqPacket => Ok(None),
     };
     match res {
         Ok(Some(n)) => Some(Ok(n)),
-        Ok(None) => None,
-        Err(SyscallError::EAGAIN) if !nonblock => None,
-        // EPIPE needs SIGPIPE delivery unless MSG_NOSIGNAL is set.
-        Err(SyscallError::EPIPE) if (flags & MSG_NOSIGNAL) == 0 => None,
+        Ok(None) => Some(finish_pinned_unix_send_fallback(
+            cap_id,
+            entry,
+            sock,
+            fd_nonblock,
+            buf,
+            len,
+            flags,
+        )),
+        Err(SyscallError::EAGAIN) if !nonblock => Some(finish_pinned_unix_send_fallback(
+            cap_id,
+            entry,
+            sock,
+            fd_nonblock,
+            buf,
+            len,
+            flags,
+        )),
+        // Deliver SIGPIPE directly here rather than falling back to a second
+        // numeric FD lookup after EPIPE on the already-pinned socket.
+        Err(SyscallError::EPIPE) => {
+            maybe_deliver_sigpipe(flags);
+            Some(Err(SyscallError::EPIPE))
+        }
         Err(e) => Some(Err(e)),
     }
 }

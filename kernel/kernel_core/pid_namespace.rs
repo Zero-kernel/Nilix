@@ -2417,6 +2417,9 @@ mod root_fast_path_tests {
         .unwrap();
         let code = crate::signal::signal_exit_code(crate::signal::Signal::SIGKILL);
         // Exhaust just the thread-local owner, leaving unrelated tests alone.
+        // Serialize with hosted CPU-context / owner-exhaustion tests so CPU 0
+        // stays in ordinary task context and global filler demand stays bounded.
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let owner = HeapOwner::try_new().unwrap();
         heap_admission::set_current_owner(Some(owner));
         let remaining = heap_admission::current_owner_non_exec_remaining().unwrap();
