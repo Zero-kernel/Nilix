@@ -29,6 +29,22 @@ static DIR_META_GEN: AtomicU64 = AtomicU64::new(1);
 /// pivot_root, direct `setup()`, or unlocked-fs notification) is active so
 /// in-transaction `resolve_at` calls do not repopulate `dcache`/`icache`.
 static UNTARGETED_WRITE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Pending icache epoch bumped by a targeted write transaction (e.g. OverlayFS
+/// full-cache invalidation under `topology::write_targeted()`), drained strictly
+/// outside `TOPOLOGY` in `WriteGuard::drop` so strong inode refs never drop
+/// under the topology write lock.
+static TARGETED_DEFERRED_ICACHE_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+/// Record an icache epoch bumped under `topology::write_targeted()` so
+/// `WriteGuard::drop` retires stale cached inodes strictly after releasing
+/// `TOPOLOGY`.
+#[inline]
+pub(crate) fn record_deferred_icache_epoch(epoch: u64) {
+    let _ =
+        TARGETED_DEFERRED_ICACHE_EPOCH.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+            Some(cur.max(epoch))
+        });
+}
 
 #[inline]
 pub(crate) fn is_untargeted_write_active() -> bool {
@@ -440,6 +456,13 @@ impl Drop for WriteGuard {
                 crate::cache::invalidate_dcache_all();
                 flush_icache_before_epoch = Some(crate::cache::bump_icache_epoch());
                 UNTARGETED_WRITE_ACTIVE.store(false, Ordering::Release);
+            }
+            let targeted_epoch = TARGETED_DEFERRED_ICACHE_EPOCH.swap(0, Ordering::AcqRel);
+            if targeted_epoch != 0 {
+                flush_icache_before_epoch = Some(match flush_icache_before_epoch {
+                    Some(e) => e.max(targeted_epoch),
+                    None => targeted_epoch,
+                });
             }
             // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
             TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);

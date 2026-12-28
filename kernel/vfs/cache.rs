@@ -2004,7 +2004,7 @@ fn invalidate_parent_raw(fs_id: u64, parent_ino: u64) {
 /// full cache invalidation so underlying mounts never observe stale entries.
 pub(crate) fn invalidate_for_create(fs: &Arc<dyn FileSystem>, parent_ino: u64, name: &str) {
     if fs.overlay_stack_depth() > 0 {
-        invalidate_all();
+        invalidate_all_deferred_under_topology();
         return;
     }
     if !fs.supports_vfs_cache() {
@@ -2036,7 +2036,7 @@ pub(crate) fn invalidate_for_unlink(
     victim_is_dir: bool,
 ) {
     if fs.overlay_stack_depth() > 0 {
-        invalidate_all();
+        invalidate_all_deferred_under_topology();
         return;
     }
     if !fs.supports_vfs_cache() {
@@ -2061,7 +2061,7 @@ pub(crate) fn invalidate_for_rename(
     overwritten_dest: Option<(u64, bool)>,
 ) {
     if fs.overlay_stack_depth() > 0 {
-        invalidate_all();
+        invalidate_all_deferred_under_topology();
         return;
     }
     if !fs.supports_vfs_cache() {
@@ -2088,7 +2088,7 @@ pub(crate) fn invalidate_for_rename_exchange(
     dest_dir_ino: Option<u64>,
 ) {
     if fs.overlay_stack_depth() > 0 {
-        invalidate_all();
+        invalidate_all_deferred_under_topology();
         return;
     }
     if !fs.supports_vfs_cache() {
@@ -2241,6 +2241,15 @@ pub(crate) fn invalidate_icache_all() {
             }
         }
     }
+}
+
+/// Flush `dcache` immediately and bump `ICACHE_EPOCH` so stale cached inodes
+/// become unreachable immediately while their strong `Arc<dyn Inode>` drops
+/// are deferred to `topology::WriteGuard::drop` strictly outside `TOPOLOGY`.
+pub(crate) fn invalidate_all_deferred_under_topology() {
+    invalidate_dcache_all();
+    let epoch = bump_icache_epoch();
+    crate::topology::record_deferred_icache_epoch(epoch);
 }
 
 /// Flush all entries from both `dcache` and `icache`.

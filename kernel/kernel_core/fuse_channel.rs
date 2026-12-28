@@ -180,6 +180,11 @@ enum CancelCleanup {
         /// `FUSE_CREATE` whose daemon reply arrives late both releases `fh` and
         /// forgets the newly created node after `FUSE_RELEASE` completes.
         forget_node: Option<FuseFinalForgetNode>,
+        /// Optional VFS late-reply hook invoked strictly outside `self.inner.lock()`
+        /// after compensating release/forget when an interrupted create later
+        /// receives a daemon reply (or dropped without invoking on pre-dispatch
+        /// cancel / channel abort).
+        late_cb: Option<Box<dyn FnOnce(i32) + Send>>,
     },
     /// Reserved zero-allocation compensating forget for entry-granting requests
     /// (`FUSE_LOOKUP`, `FUSE_MKDIR`, `FUSE_MKNOD`, `FUSE_SYMLINK`, `FUSE_LINK`).
@@ -190,6 +195,10 @@ enum CancelCleanup {
         /// reference that must be balanced (`true` for `FUSE_LOOKUP`, e.g.
         /// parent `".."` lookups returning root).
         allow_root: bool,
+        /// Optional VFS late-reply hook invoked strictly outside `self.inner.lock()`
+        /// after compensating forget when an interrupted entry creation later
+        /// receives a daemon reply.
+        late_cb: Option<Box<dyn FnOnce(i32) + Send>>,
     },
     /// Deferred VFS completion hook invoked strictly outside `self.inner.lock()`
     /// if a canceled in-flight namespace mutation later receives a daemon reply.
@@ -2237,7 +2246,25 @@ impl FuseChannel {
         gid: u32,
         pid: u32,
         payload: &[u8],
+        forget_res: FuseForgetReservation<'a>,
+    ) -> Result<(Vec<u8>, FuseForgetReservation<'a>), i32> {
+        self.call_entry_with_late_callback(opcode, nodeid, uid, gid, pid, payload, forget_res, None)
+    }
+
+    /// Like [`call_entry`](Self::call_entry), additionally attaching a VFS
+    /// late-reply callback that remains owned by the request until definitive
+    /// completion, pre-dispatch cancellation, or channel abort.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_entry_with_late_callback<'a>(
+        &'a self,
+        opcode: u32,
+        nodeid: u64,
+        uid: u32,
+        gid: u32,
+        pid: u32,
+        payload: &[u8],
         mut forget_res: FuseForgetReservation<'a>,
+        on_late_reply: Option<Box<dyn FnOnce(i32) + Send>>,
     ) -> Result<(Vec<u8>, FuseForgetReservation<'a>), i32> {
         forget_res.active = false;
         let allow_root = opcode == FUSE_LOOKUP;
@@ -2249,7 +2276,10 @@ impl FuseChannel {
             pid,
             payload,
             None,
-            Some(CancelCleanup::EntryForget { allow_root }),
+            Some(CancelCleanup::EntryForget {
+                allow_root,
+                late_cb: on_late_reply,
+            }),
         )?;
         if !matches!(returned_cleanup, Some(CancelCleanup::EntryForget { .. })) {
             return Err(-12);
@@ -2291,6 +2321,7 @@ impl FuseChannel {
             pid: 0,
             reservation: release_res,
             forget_node: None,
+            late_cb: None,
         };
         let (reply, returned_spec) =
             self.call_inner(opcode, nodeid, uid, gid, pid, payload, None, Some(spec))?;
@@ -2318,6 +2349,42 @@ impl FuseChannel {
         release_res: FuseReleaseReservation,
         forget_node: FuseFinalForgetNode,
     ) -> Result<(Vec<u8>, FuseReleaseReservation, FuseFinalForgetNode), i32> {
+        self.call_create_with_late_callback(
+            parent_nodeid,
+            uid,
+            gid,
+            pid,
+            payload,
+            fh_offset,
+            release_res,
+            forget_node,
+            None,
+        )
+        .map_err(|(e, _)| e)
+    }
+
+    /// Like [`call_create`](Self::call_create), additionally attaching a VFS
+    /// late-reply callback that remains owned by the request until definitive
+    /// completion, pre-dispatch cancellation, or channel abort. On a synchronous
+    /// daemon error (e.g. `-ENOSYS` triggering fallback to `FUSE_MKNOD`), the
+    /// uninvoked callback is returned alongside the error so the caller can
+    /// attach it to the fallback request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_create_with_late_callback(
+        &self,
+        parent_nodeid: u64,
+        uid: u32,
+        gid: u32,
+        pid: u32,
+        payload: &[u8],
+        fh_offset: usize,
+        release_res: FuseReleaseReservation,
+        forget_node: FuseFinalForgetNode,
+        on_late_reply: Option<Box<dyn FnOnce(i32) + Send>>,
+    ) -> Result<
+        (Vec<u8>, FuseReleaseReservation, FuseFinalForgetNode),
+        (i32, Option<Box<dyn FnOnce(i32) + Send>>),
+    > {
         let spec = CancelCleanup::Release {
             release_opcode: FUSE_RELEASE,
             nodeid: None,
@@ -2328,8 +2395,9 @@ impl FuseChannel {
             pid,
             reservation: release_res,
             forget_node: Some(forget_node),
+            late_cb: on_late_reply,
         };
-        let (reply, returned_spec) = self.call_inner(
+        let (reply, returned_spec) = match self.call_inner_returning_err_spec(
             FUSE_CREATE,
             parent_nodeid,
             uid,
@@ -2338,14 +2406,23 @@ impl FuseChannel {
             payload,
             None,
             Some(spec),
-        )?;
+        ) {
+            Ok(ok) => ok,
+            Err((e, err_spec)) => {
+                let returned_cb = match err_spec {
+                    Some(CancelCleanup::Release { late_cb, .. }) => late_cb,
+                    _ => None,
+                };
+                return Err((e, returned_cb));
+            }
+        };
         let Some(CancelCleanup::Release {
             reservation,
             forget_node: Some(forget),
             ..
         }) = returned_spec
         else {
-            return Err(-12);
+            return Err((-12, None));
         };
         Ok((reply, reservation, forget))
     }
@@ -2385,19 +2462,46 @@ impl FuseChannel {
         pid: u32,
         payload: &[u8],
         open_id: Option<u64>,
-        mut cancel_release: Option<CancelCleanup>,
+        cancel_release: Option<CancelCleanup>,
     ) -> Result<(Vec<u8>, Option<CancelCleanup>), i32> {
+        self.call_inner_returning_err_spec(
+            opcode,
+            nodeid,
+            uid,
+            gid,
+            pid,
+            payload,
+            open_id,
+            cancel_release,
+        )
+        .map_err(|(e, _)| e)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn call_inner_returning_err_spec(
+        &self,
+        opcode: u32,
+        nodeid: u64,
+        uid: u32,
+        gid: u32,
+        pid: u32,
+        payload: &[u8],
+        open_id: Option<u64>,
+        mut cancel_release: Option<CancelCleanup>,
+    ) -> Result<(Vec<u8>, Option<CancelCleanup>), (i32, Option<CancelCleanup>)> {
         let release_unsubmitted_entry_forget = |cleanup: &mut Option<CancelCleanup>| {
-            if matches!(cleanup.take(), Some(CancelCleanup::EntryForget { .. })) {
+            let taken = cleanup.take();
+            if matches!(taken, Some(CancelCleanup::EntryForget { .. })) {
                 let mut st = self.inner.lock();
                 st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
             }
+            drop(taken);
         };
 
         if opcode != FUSE_INIT {
             if let Err(e) = self.wait_for_init() {
                 release_unsubmitted_entry_forget(&mut cancel_release);
-                return Err(e);
+                return Err((e, None));
             }
         }
 
@@ -2405,7 +2509,7 @@ impl FuseChannel {
             Ok(u) => u,
             Err(_) => {
                 release_unsubmitted_entry_forget(&mut cancel_release);
-                return Err(-12); // -ENOMEM
+                return Err((-12, None)); // -ENOMEM
             }
         };
 
@@ -2424,7 +2528,7 @@ impl FuseChannel {
             Ok(r) => r,
             Err(e) => {
                 release_unsubmitted_entry_forget(&mut cancel_release);
-                return Err(if e == SyscallError::EINVAL { -22 } else { -12 });
+                return Err((if e == SyscallError::EINVAL { -22 } else { -12 }, None));
             }
         };
 
@@ -2433,7 +2537,7 @@ impl FuseChannel {
             if let Err(e) = st.queue_foreground(&req) {
                 drop(st);
                 release_unsubmitted_entry_forget(&mut cancel_release);
-                return Err(e);
+                return Err((e, None));
             }
             *req.cancel_release.lock() = cancel_release.take();
         }
@@ -2441,90 +2545,21 @@ impl FuseChannel {
         wait_key::notify_wait_key(WaitKey::FuseDev(self.conn_id));
 
         let reply_key = reply_wait_key(self.conn_id, unique);
-        let cancel_and_reap_late_open = |req: &Arc<FusePendingRequest>| {
-            self.cancel_request(unique);
-            // Extract both outcome and cleanup spec into owned locals strictly
-            // BEFORE matching/invoking/dropping so no spinlock guard stays live
-            // across callbacks or nested acquisitions.
+        loop {
             let outcome = { core::mem::replace(&mut *req.outcome.lock(), RequestOutcome::Pending) };
             match outcome {
+                RequestOutcome::Pending => {}
                 RequestOutcome::Completed(Ok(reply)) => {
-                    let reply = &reply.bytes;
                     let spec = { req.cancel_release.lock().take() };
-                    if let Some(spec) = spec {
-                        match spec {
-                            CancelCleanup::Release {
-                                release_opcode,
-                                nodeid: spec_nodeid,
-                                fh_offset,
-                                flags,
-                                uid,
-                                gid,
-                                pid,
-                                reservation,
-                                forget_node,
-                            } => {
-                                let target_nodeid = match spec_nodeid {
-                                    Some(id) => (id != 0).then_some(id),
-                                    None if reply.len() >= 8 => {
-                                        let id =
-                                            u64::from_le_bytes(reply[0..8].try_into().unwrap());
-                                        (id != 0).then_some(id)
-                                    }
-                                    None => None,
-                                };
-                                if let Some(tid) = target_nodeid {
-                                    if let Some(fh_end) = fh_offset.checked_add(8) {
-                                        if reply.len() >= fh_end {
-                                            let fh = u64::from_le_bytes(
-                                                reply[fh_offset..fh_end].try_into().unwrap(),
-                                            );
-                                            reservation.commit_release_with_creds(
-                                                release_opcode,
-                                                tid,
-                                                fh,
-                                                flags,
-                                                uid,
-                                                gid,
-                                                pid,
-                                            );
-                                        }
-                                    }
-                                    if let Some(fnode) = forget_node {
-                                        fnode.commit_forget(tid, 1);
-                                    }
-                                }
-                            }
-                            CancelCleanup::EntryForget { allow_root } => {
-                                let res = FuseForgetReservation {
-                                    channel: self,
-                                    active: true,
-                                };
-                                if reply.len() >= 8 {
-                                    let tid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
-                                    if tid != 0 && (allow_root || tid != FUSE_ROOT_ID) {
-                                        res.commit_forget_inner(tid, 1, allow_root);
-                                    }
-                                }
-                            }
-                            CancelCleanup::LateCallback(cb) => {
-                                cb(0);
-                            }
-                        }
-                    }
+                    return Ok((reply.bytes, spec));
                 }
-                RequestOutcome::Completed(Err(err)) => {
+                RequestOutcome::Completed(Err(e)) => {
                     let spec = { req.cancel_release.lock().take() };
-                    match spec {
-                        Some(CancelCleanup::EntryForget { .. }) => {
-                            let mut st = self.inner.lock();
-                            st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
-                        }
-                        Some(CancelCleanup::LateCallback(cb)) => {
-                            cb(err);
-                        }
-                        other => drop(other),
+                    if matches!(spec, Some(CancelCleanup::EntryForget { .. })) {
+                        let mut st = self.inner.lock();
+                        st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                     }
+                    return Err((e, spec));
                 }
                 RequestOutcome::Aborted => {
                     let spec = { req.cancel_release.lock().take() };
@@ -2533,45 +2568,13 @@ impl FuseChannel {
                         st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                     }
                     drop(spec);
-                }
-                RequestOutcome::Pending => {}
-            }
-        };
-        loop {
-            {
-                let mut out = req.outcome.lock();
-                match core::mem::replace(&mut *out, RequestOutcome::Pending) {
-                    RequestOutcome::Pending => {}
-                    RequestOutcome::Completed(Ok(reply)) => {
-                        let spec = req.cancel_release.lock().take();
-                        return Ok((reply.bytes, spec));
-                    }
-                    RequestOutcome::Completed(Err(e)) => {
-                        if matches!(
-                            req.cancel_release.lock().take(),
-                            Some(CancelCleanup::EntryForget { .. })
-                        ) {
-                            let mut st = self.inner.lock();
-                            st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
-                        }
-                        return Err(e);
-                    }
-                    RequestOutcome::Aborted => {
-                        if matches!(
-                            req.cancel_release.lock().take(),
-                            Some(CancelCleanup::EntryForget { .. })
-                        ) {
-                            let mut st = self.inner.lock();
-                            st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
-                        }
-                        return Err(-107);
-                    }
+                    return Err((-107, None));
                 }
             }
 
             if caller_has_deliverable_signal() {
-                cancel_and_reap_late_open(&req);
-                return Err(-4); // -EINTR
+                self.cancel_and_reap_request(&req);
+                return Err((-4, None)); // -EINTR
             }
 
             if let Some(wait_guard) = PollWaitGuard::try_acquire(&[reply_key]) {
@@ -2583,17 +2586,138 @@ impl FuseChannel {
                     }
                 }
                 if caller_has_deliverable_signal() {
-                    cancel_and_reap_late_open(&req);
-                    return Err(-4);
+                    self.cancel_and_reap_request(&req);
+                    return Err((-4, None));
                 }
                 let outcome = wait_guard.wait_with_timeout(None);
                 if matches!(outcome, net::WaitOutcome::Interrupted) {
-                    cancel_and_reap_late_open(&req);
-                    return Err(-4);
+                    self.cancel_and_reap_request(&req);
+                    return Err((-4, None));
                 }
             } else {
                 crate::scheduler_hook::force_reschedule();
             }
+        }
+    }
+
+    /// Cancel an in-flight/pending request and reconcile any daemon outcome that
+    /// raced ahead of cancellation, executing compensating release/forget ops
+    /// and any late-reply callback strictly outside all channel/request locks.
+    fn cancel_and_reap_request(&self, req: &Arc<FusePendingRequest>) {
+        self.cancel_request(req.unique);
+        // Extract both outcome and cleanup spec into owned locals strictly
+        // BEFORE matching/invoking/dropping so no spinlock guard stays live
+        // across callbacks or nested acquisitions.
+        let outcome = { core::mem::replace(&mut *req.outcome.lock(), RequestOutcome::Pending) };
+        match outcome {
+            RequestOutcome::Completed(Ok(reply)) => {
+                let reply = &reply.bytes;
+                let spec = { req.cancel_release.lock().take() };
+                if let Some(spec) = spec {
+                    match spec {
+                        CancelCleanup::Release {
+                            release_opcode,
+                            nodeid: spec_nodeid,
+                            fh_offset,
+                            flags,
+                            uid,
+                            gid,
+                            pid,
+                            reservation,
+                            forget_node,
+                            late_cb,
+                        } => {
+                            let target_nodeid = match spec_nodeid {
+                                Some(id) => (id != 0).then_some(id),
+                                None if reply.len() >= 8 => {
+                                    let id = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                                    (id != 0).then_some(id)
+                                }
+                                None => None,
+                            };
+                            if let Some(tid) = target_nodeid {
+                                if let Some(fh_end) = fh_offset.checked_add(8) {
+                                    if reply.len() >= fh_end {
+                                        let fh = u64::from_le_bytes(
+                                            reply[fh_offset..fh_end].try_into().unwrap(),
+                                        );
+                                        reservation.commit_release_with_creds(
+                                            release_opcode,
+                                            tid,
+                                            fh,
+                                            flags,
+                                            uid,
+                                            gid,
+                                            pid,
+                                        );
+                                    }
+                                }
+                                if let Some(fnode) = forget_node {
+                                    fnode.commit_forget(tid, 1);
+                                }
+                            }
+                            if let Some(cb) = late_cb {
+                                cb(0);
+                            }
+                        }
+                        CancelCleanup::EntryForget {
+                            allow_root,
+                            late_cb,
+                        } => {
+                            {
+                                let res = FuseForgetReservation {
+                                    channel: self,
+                                    active: true,
+                                };
+                                if reply.len() >= 8 {
+                                    let tid = u64::from_le_bytes(reply[0..8].try_into().unwrap());
+                                    if tid != 0 && (allow_root || tid != FUSE_ROOT_ID) {
+                                        res.commit_forget_inner(tid, 1, allow_root);
+                                    }
+                                }
+                            }
+                            if let Some(cb) = late_cb {
+                                cb(0);
+                            }
+                        }
+                        CancelCleanup::LateCallback(cb) => {
+                            cb(0);
+                        }
+                    }
+                }
+            }
+            RequestOutcome::Completed(Err(err)) => {
+                let spec = { req.cancel_release.lock().take() };
+                match spec {
+                    Some(CancelCleanup::EntryForget { late_cb, .. }) => {
+                        {
+                            let mut st = self.inner.lock();
+                            st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                        }
+                        if let Some(cb) = late_cb {
+                            cb(err);
+                        }
+                    }
+                    Some(CancelCleanup::Release { late_cb, .. }) => {
+                        if let Some(cb) = late_cb {
+                            cb(err);
+                        }
+                    }
+                    Some(CancelCleanup::LateCallback(cb)) => {
+                        cb(err);
+                    }
+                    None => {}
+                }
+            }
+            RequestOutcome::Aborted => {
+                let spec = { req.cancel_release.lock().take() };
+                if matches!(spec, Some(CancelCleanup::EntryForget { .. })) {
+                    let mut st = self.inner.lock();
+                    st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
+                }
+                drop(spec);
+            }
+            RequestOutcome::Pending => {}
         }
     }
 
@@ -3228,13 +3352,18 @@ impl FuseChannel {
                         let mut wake_dev = false;
                         if let Some(spec) = req.cancel_release.lock().take() {
                             match spec {
-                                CancelCleanup::EntryForget { allow_root } => {
+                                CancelCleanup::EntryForget {
+                                    allow_root,
+                                    late_cb,
+                                } => {
                                     st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                                     if error == 0 {
-                                        if let Some(target_nodeid) =
-                                            spec.extract_target_nodeid(payload_slice)
-                                        {
-                                            if (allow_root || target_nodeid != FUSE_ROOT_ID)
+                                        if payload_slice.len() >= 8 {
+                                            let target_nodeid = u64::from_le_bytes(
+                                                payload_slice[0..8].try_into().unwrap(),
+                                            );
+                                            if target_nodeid != 0
+                                                && (allow_root || target_nodeid != FUSE_ROOT_ID)
                                                 && st.push_forget_coalesced(
                                                     target_nodeid,
                                                     1,
@@ -3247,6 +3376,9 @@ impl FuseChannel {
                                             }
                                         }
                                     }
+                                    if let Some(cb) = late_cb {
+                                        late_callback = Some((cb, error));
+                                    }
                                 }
                                 CancelCleanup::Release {
                                     release_opcode,
@@ -3258,6 +3390,7 @@ impl FuseChannel {
                                     pid,
                                     reservation,
                                     forget_node,
+                                    late_cb,
                                 } => {
                                     if error == 0 {
                                         let target_nodeid = match spec_nodeid {
@@ -3308,6 +3441,9 @@ impl FuseChannel {
                                                 }
                                             }
                                         }
+                                    }
+                                    if let Some(cb) = late_cb {
+                                        late_callback = Some((cb, error));
                                     }
                                 }
                                 CancelCleanup::LateCallback(cb) => {

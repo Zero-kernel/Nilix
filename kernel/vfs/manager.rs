@@ -419,9 +419,19 @@ pub(crate) struct VfsSharedRegistry {
         RwLock<mm::AdmittedVec<alloc::sync::Weak<crate::path::ExecFileHandle>>>,
     pub(crate) unlocked_mutations: spin::Mutex<mm::AdmittedVec<operations::UnlockedEntryKey>>,
     /// Zero-allocation intrusive retirement list for `Arc<ExecFileHandle>` (and
-    /// their displaced `ResolvedPath`s) when `ForeignDetachGuard` encounters OOM
+    /// their displaced parent inodes) when `ForeignDetachGuard` encounters OOM
     /// on post-RPC publication; drained strictly outside `topology`.
     pub(crate) deferred_exec_retire: spin::Mutex<Option<Arc<crate::path::ExecFileHandle>>>,
+    /// Zero-allocation intrusive retirement list for `Arc<Mount>` carrying
+    /// displaced `CoveredEntry::parent_inode` references under OOM; drained
+    /// strictly outside `topology`.
+    pub(crate) deferred_mount_inode_retire: spin::Mutex<Option<Arc<crate::path::Mount>>>,
+    /// Lock-free flag set whenever `deferred_exec_retire` or
+    /// `deferred_mount_inode_retire` is non-empty, used by
+    /// `acquire_topology_write_draining` to ensure every `ExecFileHandle` and
+    /// `Mount` has a clear intrusive retirement slot before entering any
+    /// `topology::write()` mutation.
+    pub(crate) has_pending_intrusive_retire: core::sync::atomic::AtomicBool,
     pub(crate) _charge: mm::HeapCharge,
 }
 

@@ -19842,7 +19842,7 @@ impl FileSystem for Ext2Fs {
         must_be_dir: Option<bool>,
         context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
-        self.unlink_namespace(parent, name, expected_ino, must_be_dir, Some(context))
+        self.unlink_namespace(parent, name, expected_ino, must_be_dir, Some(context), None)
     }
 
     fn symlink(
@@ -20139,18 +20139,30 @@ impl FileSystem for Ext2Fs {
                     dest_ino_u64,
                     Some(false),
                     Some(context),
+                    None,
                 )?;
                 self.link_namespace(new_parent, new_name, &src_dyn)?;
-                if let Err(err) =
-                    self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false), None)
-                {
-                    let _ = self.unlink_namespace(
-                        new_parent,
-                        new_name,
-                        expected_src_ino,
-                        Some(false),
-                        None,
-                    );
+                let src_removed = AtomicBool::new(false);
+                if let Err(err) = self.unlink_namespace(
+                    old_parent,
+                    old_name,
+                    expected_src_ino,
+                    Some(false),
+                    None,
+                    Some(&src_removed),
+                ) {
+                    if src_removed.load(Ordering::Acquire) {
+                        context.mark_rename_committed();
+                    } else {
+                        let _ = self.unlink_namespace(
+                            new_parent,
+                            new_name,
+                            expected_src_ino,
+                            Some(false),
+                            None,
+                            None,
+                        );
+                    }
                     return Err(err);
                 }
                 context.mark_rename_committed();
@@ -20378,8 +20390,14 @@ impl FileSystem for Ext2Fs {
         // journaled `RENAME_DIR`; files/symlinks/sockets use journaled
         // `link_namespace` + `unlink_namespace`.
         if src_mode == EXT2_S_IFDIR {
-            return self
-                .rename_dir_namespace(old_parent, old_name, new_parent, new_name, source_ino);
+            return self.rename_dir_namespace(
+                old_parent,
+                old_name,
+                new_parent,
+                new_name,
+                source_ino,
+                Some(context),
+            );
         }
         if !matches!(src_mode, EXT2_S_IFREG | EXT2_S_IFLNK | EXT2_S_IFSOCK) {
             return Err(FsError::NotSupported);
@@ -20393,13 +20411,30 @@ impl FileSystem for Ext2Fs {
         self.require_verified_links()?;
         let src_dyn: Arc<dyn Inode> = src_inode.clone();
         self.link_namespace(new_parent, new_name, &src_dyn)?;
-        if let Err(err) =
-            self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false), None)
-        {
-            let _ =
-                self.unlink_namespace(new_parent, new_name, expected_src_ino, Some(false), None);
+        let src_removed = AtomicBool::new(false);
+        if let Err(err) = self.unlink_namespace(
+            old_parent,
+            old_name,
+            expected_src_ino,
+            Some(false),
+            None,
+            Some(&src_removed),
+        ) {
+            if src_removed.load(Ordering::Acquire) {
+                context.mark_rename_committed();
+            } else {
+                let _ = self.unlink_namespace(
+                    new_parent,
+                    new_name,
+                    expected_src_ino,
+                    Some(false),
+                    None,
+                    None,
+                );
+            }
             return Err(err);
         }
+        context.mark_rename_committed();
         Ok(())
     }
 }

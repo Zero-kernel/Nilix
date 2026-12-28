@@ -723,6 +723,15 @@ pub trait Inode: Send + Sync {
     /// Get file metadata
     fn stat(&self) -> Result<Stat, FsError>;
 
+    /// Mark an inode as definitively unlinked so backends whose final
+    /// reclamation runs asynchronously on `Drop` (e.g. `FuseInode`) retire
+    /// inode-scoped `inotify`/`fanotify` watches when the last strong
+    /// reference drops. Returns `true` iff this inode will handle watch
+    /// retirement on `Drop`.
+    fn mark_unlinked_for_watch_retire(&self) -> bool {
+        false
+    }
+
     /// Returns `true` iff `self.stat()` is pure in-memory leaf locking (never
     /// acquires `PROCESS_TABLE`, any `Process` lock, or blocking I/O locks),
     /// enabling the zero-allocation `FileOps::try_stat_fast()` path in `sys_fstat`.

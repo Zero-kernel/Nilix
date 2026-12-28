@@ -485,3 +485,154 @@ fn late_callback_delivers_success_error_and_drops_on_pre_dispatch_cancel_and_abo
     assert_eq!(cb4_calls.load(Ordering::Acquire), 0);
     assert_eq!(cb4_dropped.load(Ordering::Acquire), 1);
 }
+
+#[test]
+fn cancel_and_reap_race_delivers_ok_err_and_composable_entry_forget_unlocked() {
+    use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+
+    let ep = FuseDevEndpoint::open_new().expect("open fuse dev");
+    let ch = ep.channel().clone();
+    ch.bind_mount().expect("bind mount");
+    let mut buf = [0u8; 256];
+    ep.read(&mut buf, true).unwrap();
+    let init_unique = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    let mut init_reply = [0u8; FUSE_OUT_HEADER_LEN + 64];
+    let init_reply_len = init_reply.len() as u32;
+    init_reply[0..4].copy_from_slice(&init_reply_len.to_le_bytes());
+    init_reply[8..16].copy_from_slice(&init_unique.to_le_bytes());
+    init_reply[16..20].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+    init_reply[20..24].copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+    ep.write(&init_reply).unwrap();
+
+    // 1. Daemon writes Ok reply BEFORE caller invokes `cancel_and_reap_request`.
+    let calls1 = Arc::new(AtomicUsize::new(0));
+    let err1 = Arc::new(AtomicI32::new(999));
+    let c1 = Arc::clone(&calls1);
+    let e1 = Arc::clone(&err1);
+    let ch1 = Arc::clone(&ch);
+    let req1 = FusePendingRequest::try_new(
+        ch.alloc_unique().unwrap(),
+        FUSE_UNLINK,
+        FUSE_ROOT_ID,
+        0,
+        0,
+        1,
+        b"race_ok\0",
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+    *req1.cancel_release.lock() = Some(CancelCleanup::LateCallback(alloc::boxed::Box::new(
+        move |err| {
+            assert!(ch1.inner.try_lock().is_some());
+            // lint-fetch-add: allow
+            c1.fetch_add(1, Ordering::AcqRel);
+            e1.store(err, Ordering::Release);
+        },
+    )));
+    ch.inner.lock().queue_foreground(&req1).unwrap();
+    assert!(ep.read(&mut buf, true).is_ok());
+    let mut ok_reply = [0u8; FUSE_OUT_HEADER_LEN];
+    let ok_len = ok_reply.len() as u32;
+    ok_reply[0..4].copy_from_slice(&ok_len.to_le_bytes());
+    ok_reply[8..16].copy_from_slice(&req1.unique.to_le_bytes());
+    assert_eq!(ep.write(&ok_reply), Ok(ok_reply.len()));
+    // Reply won before cancellation: callback not yet invoked.
+    assert_eq!(calls1.load(Ordering::Acquire), 0);
+    ch.cancel_and_reap_request(&req1);
+    assert_eq!(calls1.load(Ordering::Acquire), 1);
+    assert_eq!(err1.load(Ordering::Acquire), 0);
+
+    // 2. Daemon writes Err(-5) reply BEFORE caller invokes `cancel_and_reap_request`.
+    let calls2 = Arc::new(AtomicUsize::new(0));
+    let err2 = Arc::new(AtomicI32::new(999));
+    let c2 = Arc::clone(&calls2);
+    let e2 = Arc::clone(&err2);
+    let ch2 = Arc::clone(&ch);
+    let req2 = FusePendingRequest::try_new(
+        ch.alloc_unique().unwrap(),
+        FUSE_UNLINK,
+        FUSE_ROOT_ID,
+        0,
+        0,
+        1,
+        b"race_err\0",
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+    *req2.cancel_release.lock() = Some(CancelCleanup::LateCallback(alloc::boxed::Box::new(
+        move |err| {
+            assert!(ch2.inner.try_lock().is_some());
+            // lint-fetch-add: allow
+            c2.fetch_add(1, Ordering::AcqRel);
+            e2.store(err, Ordering::Release);
+        },
+    )));
+    ch.inner.lock().queue_foreground(&req2).unwrap();
+    assert!(ep.read(&mut buf, true).is_ok());
+    let mut err_reply = [0u8; FUSE_OUT_HEADER_LEN];
+    let err_len = err_reply.len() as u32;
+    err_reply[0..4].copy_from_slice(&err_len.to_le_bytes());
+    err_reply[4..8].copy_from_slice(&(-5i32).to_le_bytes());
+    err_reply[8..16].copy_from_slice(&req2.unique.to_le_bytes());
+    assert_eq!(ep.write(&err_reply), Ok(err_reply.len()));
+    assert_eq!(calls2.load(Ordering::Acquire), 0);
+    ch.cancel_and_reap_request(&req2);
+    assert_eq!(calls2.load(Ordering::Acquire), 1);
+    assert_eq!(err2.load(Ordering::Acquire), -5);
+
+    // 3. Composable EntryForget + late_cb runs compensating FORGET AND invokes cb(0) outside lock.
+    let calls3 = Arc::new(AtomicUsize::new(0));
+    let err3 = Arc::new(AtomicI32::new(999));
+    let c3 = Arc::clone(&calls3);
+    let e3 = Arc::clone(&err3);
+    let ch3 = Arc::clone(&ch);
+    {
+        let mut st = ch.inner.lock();
+        st.reserved_forgets += 1;
+    }
+    let req3 = FusePendingRequest::try_new(
+        ch.alloc_unique().unwrap(),
+        FUSE_MKDIR,
+        FUSE_ROOT_ID,
+        0,
+        0,
+        1,
+        b"dir\0",
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+    *req3.cancel_release.lock() = Some(CancelCleanup::EntryForget {
+        allow_root: false,
+        late_cb: Some(alloc::boxed::Box::new(move |err| {
+            assert!(ch3.inner.try_lock().is_some());
+            // lint-fetch-add: allow
+            c3.fetch_add(1, Ordering::AcqRel);
+            e3.store(err, Ordering::Release);
+        })),
+    });
+    ch.inner.lock().queue_foreground(&req3).unwrap();
+    assert!(ep.read(&mut buf, true).is_ok());
+    let mut entry_reply = [0u8; FUSE_OUT_HEADER_LEN + 8];
+    let entry_len = entry_reply.len() as u32;
+    entry_reply[0..4].copy_from_slice(&entry_len.to_le_bytes());
+    entry_reply[8..16].copy_from_slice(&req3.unique.to_le_bytes());
+    entry_reply[16..24].copy_from_slice(&42u64.to_le_bytes());
+    assert_eq!(ep.write(&entry_reply), Ok(entry_reply.len()));
+    ch.cancel_and_reap_request(&req3);
+    assert_eq!(calls3.load(Ordering::Acquire), 1);
+    assert_eq!(err3.load(Ordering::Acquire), 0);
+    assert_eq!(ch.inner.lock().reserved_forgets, 0);
+    // Verify the compensating FUSE_FORGET(42, 1) was queued.
+    let n = ep.read(&mut buf, true).unwrap();
+    assert!(n >= 40);
+    let op = u32::from_le_bytes(buf[4..8].try_into().unwrap());
+    let nodeid = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+    assert_eq!(op, FUSE_FORGET);
+    assert_eq!(nodeid, 42);
+}

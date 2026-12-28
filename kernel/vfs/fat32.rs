@@ -2519,6 +2519,39 @@ impl Fat32Fs {
         Ok((start_slot, start_slot + needed - 1))
     }
 
+    /// Mark directory slots `[first_slot..=short_slot]` as deleted (`0xE5`),
+    /// returning `(short_slot_deleted, result)` so callers know authoritatively
+    /// whether the live 8.3 short entry was durably removed before any trailing
+    /// LFN cleanup error occurred.
+    fn mark_slots_deleted_tracked(
+        &self,
+        dir_cluster: u32,
+        first_slot: usize,
+        short_slot: usize,
+    ) -> (bool, Result<(), FsError>) {
+        let chain = match self.collect_chain(dir_cluster) {
+            Ok(c) => c,
+            Err(e) => return (false, Err(e)),
+        };
+        let mut short_deleted = false;
+        // Delete the 8.3 slot first so the entry disappears atomically from
+        // concurrent/crash readers before wiping LFN slots.
+        for slot_idx in (first_slot..=short_slot).rev() {
+            let mut raw = match self.read_dir_slot(&chain, slot_idx) {
+                Ok(r) => r,
+                Err(e) => return (short_deleted, Err(e)),
+            };
+            raw[0] = 0xE5;
+            if let Err(e) = self.write_dir_slot(&chain, slot_idx, &raw) {
+                return (short_deleted, Err(e));
+            }
+            if slot_idx == short_slot {
+                short_deleted = true;
+            }
+        }
+        (short_deleted, Ok(()))
+    }
+
     /// Mark directory slots `[first_slot..=short_slot]` as deleted (`0xE5`).
     fn mark_slots_deleted(
         &self,
@@ -2526,15 +2559,8 @@ impl Fat32Fs {
         first_slot: usize,
         short_slot: usize,
     ) -> Result<(), FsError> {
-        let chain = self.collect_chain(dir_cluster)?;
-        // Delete the 8.3 slot first so the entry disappears atomically from
-        // concurrent/crash readers before wiping LFN slots.
-        for slot_idx in (first_slot..=short_slot).rev() {
-            let mut raw = self.read_dir_slot(&chain, slot_idx)?;
-            raw[0] = 0xE5;
-            self.write_dir_slot(&chain, slot_idx, &raw)?;
-        }
-        Ok(())
+        self.mark_slots_deleted_tracked(dir_cluster, first_slot, short_slot)
+            .1
     }
 
     /// Persist updated metadata (`first_cluster`, `size`, `attr`, timestamps) to
@@ -3973,7 +3999,12 @@ impl FileSystem for Fat32Fs {
         }
 
         st.dir_cache = None;
-        self.mark_slots_deleted(dir_cluster, entry.first_slot, entry.short_slot)?;
+        let (short_deleted, del_res) =
+            self.mark_slots_deleted_tracked(dir_cluster, entry.first_slot, entry.short_slot);
+        if !short_deleted {
+            return del_res;
+        }
+        _context.mark_target_removed();
         st.loc_to_ino.remove(&loc);
         if is_dir && entry.first_cluster != 0 {
             st.dir_info.remove(&entry.first_cluster);
@@ -3985,6 +4016,7 @@ impl FileSystem for Fat32Fs {
             .inodes
             .get(&live_ino)
             .is_some_and(|w| w.strong_count() > 0);
+        let mut post_err = del_res.err();
         if still_live {
             if let Some(meta) = st.metas.get_mut(&live_ino) {
                 meta.unlinked = true;
@@ -3997,8 +4029,15 @@ impl FileSystem for Fat32Fs {
                 .map(|m| m.first_cluster)
                 .unwrap_or(entry.first_cluster);
             if cluster_to_free != 0 {
-                self.free_chain(&mut st, cluster_to_free)?;
+                if let Err(e) = self.free_chain(&mut st, cluster_to_free) {
+                    if post_err.is_none() {
+                        post_err = Some(e);
+                    }
+                }
             }
+        }
+        if let Some(e) = post_err {
+            return Err(e);
         }
         Ok(())
     }
@@ -4185,6 +4224,36 @@ impl FileSystem for Fat32Fs {
             ignore_len += 1;
         }
 
+        // Pre-reserve in-memory relocation bookkeeping and pre-read any
+        // cross-directory `..` cluster/slot BEFORE modifying on-disk entries so
+        // post-commit steps cannot fail with OOM or chain-read errors.
+        st.loc_to_ino.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        if src_is_dir && cur_cluster != 0 {
+            st.dir_info.try_reserve(1).map_err(|_| FsError::NoMem)?;
+        }
+        let prepared_dotdot = if src_is_dir && !same_dir && cur_cluster != 0 {
+            let child_chain = self.collect_chain(cur_cluster)?;
+            if !child_chain.is_empty() {
+                let mut dotdot = self.read_dir_slot(&child_chain, 1)?;
+                if &dotdot[..11] == b"..         " {
+                    let parent_clus = if new_dir_cluster == self.geom.root_cluster {
+                        0
+                    } else {
+                        new_dir_cluster
+                    };
+                    write_u16_le(&mut dotdot, 20, ((parent_clus >> 16) & 0x0FFF) as u16);
+                    write_u16_le(&mut dotdot, 26, (parent_clus & 0xFFFF) as u16);
+                    Some((child_chain, dotdot))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         // Insert the new destination entry FIRST so an ENOSPC/NoMem/Io failure
         // leaves BOTH the source and any existing destination completely intact.
         let slots = build_dir_entry_slots(
@@ -4202,67 +4271,21 @@ impl FileSystem for Fat32Fs {
             self.insert_dir_slots(&mut st, new_dir_cluster, &slots)?;
 
         // Delete the old source directory entry now that the destination exists.
-        // On I/O failure, roll back the newly inserted destination slots.
+        // Only roll back the newly inserted destination slots if the source's
+        // live 8.3 short entry was NOT durably deleted; once the source short
+        // entry is gone, the rename has committed and must never roll back.
         st.dir_cache = None;
-        if let Err(e) = self.mark_slots_deleted(old_dir_cluster, src_first_slot, src_short_slot) {
+        let (src_short_deleted, src_del_res) =
+            self.mark_slots_deleted_tracked(old_dir_cluster, src_first_slot, src_short_slot);
+        if !src_short_deleted {
             let _ = self.mark_slots_deleted(new_dir_cluster, new_first_slot, new_short_slot);
-            return Err(e);
+            return Err(src_del_res.err().unwrap_or(FsError::Io));
         }
+        _context.mark_rename_committed();
+        let mut post_commit_err: Option<FsError> = src_del_res.err();
 
-        // Now remove the replaced destination entry (if any) and free/defer its clusters.
-        if let Some((dst_first_slot, dst_short_slot, dst_first_cluster, dst_ino, dst_is_dir)) =
-            replacing_dst
-        {
-            self.mark_slots_deleted(new_dir_cluster, dst_first_slot, dst_short_slot)?;
-            _context.mark_target_removed();
-            st.loc_to_ino.remove(&DirEntryLoc {
-                parent_cluster: new_dir_cluster,
-                short_slot: dst_short_slot,
-            });
-            if dst_is_dir && dst_first_cluster != 0 {
-                st.dir_info.remove(&dst_first_cluster);
-            }
-            let dst_live = st
-                .inodes
-                .get(&dst_ino)
-                .is_some_and(|w| w.strong_count() > 0);
-            if dst_live {
-                if let Some(meta) = st.metas.get_mut(&dst_ino) {
-                    meta.unlinked = true;
-                }
-            } else {
-                st.inodes.remove(&dst_ino);
-                let to_free = st
-                    .metas
-                    .remove(&dst_ino)
-                    .map(|m| m.first_cluster)
-                    .unwrap_or(dst_first_cluster);
-                if to_free != 0 {
-                    let _ = self.free_chain(&mut st, to_free);
-                }
-            }
-        }
-
-        // Update `..` entry when moving a directory across parents.
-        if src_is_dir && !same_dir && cur_cluster != 0 {
-            let child_chain = self.collect_chain(cur_cluster)?;
-            if !child_chain.is_empty() {
-                let mut dotdot = self.read_dir_slot(&child_chain, 1)?;
-                if &dotdot[..11] == b"..         " {
-                    let parent_clus = if new_dir_cluster == self.geom.root_cluster {
-                        0
-                    } else {
-                        new_dir_cluster
-                    };
-                    write_u16_le(&mut dotdot, 20, ((parent_clus >> 16) & 0x0FFF) as u16);
-                    write_u16_le(&mut dotdot, 26, (parent_clus & 0xFFFF) as u16);
-                    self.write_dir_slot(&child_chain, 1, &dotdot)?;
-                }
-            }
-        }
-
-        // Update in-memory inode location & directory parent mapping so open
-        // handles and `..` / `getcwd` track the moved slot.
+        // Update in-memory source inode location immediately after source removal
+        // commits so subsequent errors never leave stale `loc_to_ino` state.
         st.loc_to_ino.remove(&src_loc);
         let new_loc = DirEntryLoc {
             parent_cluster: new_dir_cluster,
@@ -4273,9 +4296,7 @@ impl FileSystem for Fat32Fs {
             meta.first_slot = new_first_slot;
             meta.short_slot = new_short_slot;
             meta.parent_slot_cluster = None;
-            st.loc_to_ino
-                .try_insert(new_loc, src_ino)
-                .map_err(|_| FsError::NoMem)?;
+            let _ = st.loc_to_ino.try_insert(new_loc, src_ino);
         }
         if src_is_dir && cur_cluster != 0 {
             let _ = st.dir_info.try_insert(
@@ -4291,6 +4312,61 @@ impl FileSystem for Fat32Fs {
                     ctime,
                 },
             );
+        }
+
+        // Now remove the replaced destination entry (if any) and free/defer its clusters.
+        if let Some((dst_first_slot, dst_short_slot, dst_first_cluster, dst_ino, dst_is_dir)) =
+            replacing_dst
+        {
+            let (dst_short_deleted, dst_del_res) =
+                self.mark_slots_deleted_tracked(new_dir_cluster, dst_first_slot, dst_short_slot);
+            if dst_short_deleted {
+                _context.mark_target_removed();
+                st.loc_to_ino.remove(&DirEntryLoc {
+                    parent_cluster: new_dir_cluster,
+                    short_slot: dst_short_slot,
+                });
+                if dst_is_dir && dst_first_cluster != 0 {
+                    st.dir_info.remove(&dst_first_cluster);
+                }
+                let dst_live = st
+                    .inodes
+                    .get(&dst_ino)
+                    .is_some_and(|w| w.strong_count() > 0);
+                if dst_live {
+                    if let Some(meta) = st.metas.get_mut(&dst_ino) {
+                        meta.unlinked = true;
+                    }
+                } else {
+                    st.inodes.remove(&dst_ino);
+                    let to_free = st
+                        .metas
+                        .remove(&dst_ino)
+                        .map(|m| m.first_cluster)
+                        .unwrap_or(dst_first_cluster);
+                    if to_free != 0 {
+                        let _ = self.free_chain(&mut st, to_free);
+                    }
+                }
+            }
+            if let Err(e) = dst_del_res {
+                if post_commit_err.is_none() {
+                    post_commit_err = Some(e);
+                }
+            }
+        }
+
+        // Persist the prepared `..` entry when moving a directory across parents.
+        if let Some((child_chain, dotdot)) = prepared_dotdot {
+            if let Err(e) = self.write_dir_slot(&child_chain, 1, &dotdot) {
+                if post_commit_err.is_none() {
+                    post_commit_err = Some(e);
+                }
+            }
+        }
+
+        if let Some(e) = post_commit_err {
+            return Err(e);
         }
 
         Ok(())
