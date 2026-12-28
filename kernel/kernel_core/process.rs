@@ -31740,6 +31740,7 @@ fn live_group_member_locked(
         };
         let proc = arc.lock();
         if Arc::ptr_eq(&proc.thread_group, group)
+            && !proc.procfs_unpublished
             && !matches!(
                 proc.state,
                 ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
@@ -31756,15 +31757,23 @@ fn live_group_member_locked(
 /// its group's last thread (a multi-threaded namespace init), a live member of
 /// its group, as Linux moves `child_reaper` to a surviving thread. Caller holds
 /// PROCESS_TABLE and no PCB lock.
-fn resolve_reaper_locked(table: &[Option<ProcessArc>], cand: ProcessId) -> Option<ProcessId> {
+pub(crate) fn resolve_reaper_locked(
+    table: &[Option<ProcessArc>],
+    cand: ProcessId,
+) -> Option<ProcessId> {
     let arc = table.get(cand)?.as_ref()?;
     let group = {
         let proc = arc.lock();
+        if proc.procfs_unpublished {
+            return None;
+        }
         match proc.state {
             ProcessState::Zombie if proc.tgid == cand && proc.thread_group.live() > 0 => {
                 Arc::clone(&proc.thread_group)
             }
-            ProcessState::Zombie | ProcessState::Terminated => return None,
+            ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated => {
+                return None;
+            }
             _ => return Some(cand),
         }
     };
@@ -32104,11 +32113,13 @@ fn try_commit_reaper(
     };
     let (adopter_sigchld_ign, adopter_nocldwait) = {
         let mut adopter_proc = adopter.lock();
-        if matches!(
-            adopter_proc.state,
-            ProcessState::Zombie | ProcessState::Terminated
-        ) {
-            return None; // dead/Zombie adopter ⇒ advance the cursor
+        if adopter_proc.procfs_unpublished
+            || matches!(
+                adopter_proc.state,
+                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+            )
+        {
+            return None; // uncommitted/dead/Zombie adopter ⇒ advance the cursor
         }
         if !adopter_proc.children.contains(&child_pid)
             && adopter_proc.try_add_child(child_pid).is_err()
@@ -32284,9 +32295,6 @@ fn handle_namespace_init_death(
     // `force_remote_kill` (built on `request_process_exit`), which merely defers the
     // current task instead of self-halting it.
 
-    // SIGKILL's exit code, identical to send_signal_kernel(SIGKILL).
-    let sigkill_code = crate::signal::signal_exit_code(crate::signal::Signal::SIGKILL);
-
     // Check each namespace in the chain (root has no cascade).
     for membership in pid_ns_chain.iter() {
         if membership.ns.is_root() {
@@ -32296,26 +32304,39 @@ fn handle_namespace_init_death(
         if membership.ns.is_init(dying_pid) {
             // mark_shutting_down latches once: only the first init-death cascades.
             if membership.ns.mark_shutting_down() {
-                // Gate to prevent leaking namespace IDs + PIDs.
-                kprintln!(
-                    "[PID NS] Init death cascade: namespace {} is shutting down (init pid={})",
-                    membership.ns.id().raw(),
-                    dying_pid
-                );
-
-                // The latch excludes further publications in the whole
-                // subtree. Post deferred exits only after releasing map locks.
-                membership
-                    .ns
-                    .for_each_shutdown_victim(dying_pid, |victim_pid| {
-                        force_remote_kill(victim_pid, sigkill_code, &membership.ns);
-                    });
+                cascade_namespace_shutdown(dying_pid, &membership.ns);
             }
             // Only one namespace can have this process as init
             // (processes are init only in their owning namespace)
             break;
         }
     }
+}
+
+/// Run the deferred SIGKILL victim cascade for a PID namespace whose shutdown
+/// latch was just claimed by `dying_pid`.
+///
+/// Must be called with no PID mapping, namespace, `PROCESS_TABLE`, or PCB locks
+/// held. Uses the deferred, no-return-free `force_remote_kill` helper so it is
+/// safe both from `terminate_process` and from failed-fork init rollback.
+pub(crate) fn cascade_namespace_shutdown(
+    dying_pid: ProcessId,
+    shutting_namespace: &crate::pid_namespace::PidNamespaceArc,
+) {
+    // SIGKILL's exit code, identical to send_signal_kernel(SIGKILL).
+    let sigkill_code = crate::signal::signal_exit_code(crate::signal::Signal::SIGKILL);
+    // Gate to prevent leaking namespace IDs + PIDs.
+    kprintln!(
+        "[PID NS] Init death cascade: namespace {} is shutting down (init pid={})",
+        shutting_namespace.id().raw(),
+        dying_pid
+    );
+
+    // The latch excludes further publications in the whole
+    // subtree. Post deferred exits only after releasing map locks.
+    shutting_namespace.for_each_shutdown_victim(dying_pid, |victim_pid| {
+        force_remote_kill(victim_pid, sigkill_code, shutting_namespace);
+    });
 }
 
 /// Deferred, no-return-free remote kill used by the
@@ -32758,6 +32779,9 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                 note_process_table_remove_locked();
                 let mut proc = process.lock();
                 proc.state = ProcessState::Terminated;
+                // Clear any emergency-alloc privilege posted by a concurrent
+                // namespace shutdown cascade before the PID can be recycled.
+                unregister_emergency_alloc_pid(pid);
                 // Membership follows the table slot. A
                 // never-run thread leaves a group whose creator is still alive,
                 // so its removal can never be the group's last-member report.
