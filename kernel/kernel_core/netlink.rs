@@ -1295,6 +1295,7 @@ fn map_veth_err(err: net::veth::VethError) -> SyscallError {
         | net::veth::VethError::InvalidMtu => SyscallError::EINVAL,
         net::veth::VethError::NameExists | net::veth::VethError::AddrExists => SyscallError::EEXIST,
         net::veth::VethError::NotFound => SyscallError::ENODEV,
+        net::veth::VethError::Busy => SyscallError::EBUSY,
         net::veth::VethError::TableFull | net::veth::VethError::NoMemory => SyscallError::ENOMEM,
     }
 }
@@ -2937,18 +2938,19 @@ fn handle_nfnetlink_request(
                     userdata: owned_udata,
                 })
                 .map_err(|_| SyscallError::ENOMEM)?;
+            let prev_snap = net::nftables::snapshot_namespace(ns_id);
             if let Err(err) = sync_nft_datapath_locked(ns_id, st) {
                 let last = st.rules.len() - 1;
                 st.rules.remove(last);
                 return Err(err);
             }
-            st.bump_gen();
-            drop(map);
 
             // Optional bridge: if rule userdata carries a `"nilix:<cmd>"` directive,
             // forward it into `net::nat` / `net::firewall` strictly AFTER the
-            // nf_tables rule compilation/sync succeeded and `NFT_STATE` lock is dropped.
-            // If the bridge command itself fails, roll back the inserted rule cleanly.
+            // nf_tables rule compilation/sync succeeded while still holding
+            // `NFT_STATE` (lock order `NFT_STATE -> VIRTUAL_IFACE_ADMIN_LOCK ->
+            // NAT_STATE / firewall`). On failure, roll back the inserted rule and
+            // restore `prev_snap` with zero heap allocations.
             if let Ok(ud_str) = core::str::from_utf8(udata_slice) {
                 if let Some(cmd) = ud_str.trim_end_matches('\0').strip_prefix("nilix:") {
                     let bridge_res = if let Some(nat_res) =
@@ -2964,27 +2966,16 @@ fn handle_nfnetlink_request(
                         }
                     };
                     if let Err(err) = bridge_res {
-                        let mut rollback_map = NFT_STATE.write();
-                        if let Some(st) = rollback_map.get_mut(&ns_id) {
-                            if let Some(pos) =
-                                st.rules.as_slice().iter().position(|r| r.handle == handle)
-                            {
-                                if sync_nft_datapath_filtered(
-                                    ns_id,
-                                    st,
-                                    NftSyncFilter::ExcludeRuleHandle(family, table, chain, handle),
-                                )
-                                .is_ok()
-                                {
-                                    st.rules.remove(pos);
-                                    st.bump_gen();
-                                }
-                            }
-                        }
+                        let last = st.rules.len() - 1;
+                        st.rules.remove(last);
+                        net::nftables::restore_namespace_snapshot(ns_id, prev_snap);
                         return Err(err);
                     }
                 }
             }
+            st.bump_gen();
+            drop(map);
+            drop(prev_snap);
             if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
                 let ack = build_nlmsg_error(hdr, 0, port_id)?;
                 sock.enqueue_response(ack)?;
@@ -4152,7 +4143,14 @@ fn handle_rtm_newlink(
                 Ok(())
             })();
             if let Err(err) = apply_res {
-                let _ = net::bridge::delete_bridge(target_ns.id().0, br_idx);
+                if let Ok((cascade_vlans, _guard)) =
+                    net::bridge::delete_bridge(target_ns.id().0, br_idx)
+                {
+                    for &vidx in cascade_vlans.as_slice() {
+                        target_ns.cleanup_deleted_ifindex(vidx);
+                    }
+                    target_ns.cleanup_deleted_ifindex(br_idx);
+                }
                 return Err(err);
             }
             if let Ok(br_snap) = net::bridge::lookup_bridge_by_index(target_ns.id().0, br_idx) {
@@ -4256,7 +4254,9 @@ fn handle_rtm_newlink(
                 Ok(())
             })();
             if let Err(err) = apply_res {
-                let _ = net::vlan::delete_vlan(tns_id, vlan_idx);
+                if let Ok(_guard) = net::vlan::delete_vlan(tns_id, vlan_idx) {
+                    target_ns.cleanup_deleted_ifindex(vlan_idx);
+                }
                 return Err(err);
             }
             if let Ok(snap) = net::vlan::lookup_vlan_by_index(tns_id, vlan_idx) {
@@ -4376,7 +4376,22 @@ fn handle_rtm_newlink(
             Ok(())
         })();
         if let Err(err) = apply_res {
-            let _ = net::veth::delete_veth_link(ns_a_arc.id().0, idx_a);
+            if let Ok(deleted) = net::veth::delete_veth_link(ns_a_arc.id().0, idx_a) {
+                ns_a_arc.cleanup_deleted_ifindex(deleted.local_ifindex);
+                for &vidx in deleted.local_vlans.as_slice() {
+                    ns_a_arc.cleanup_deleted_ifindex(vidx);
+                }
+                crate::net_namespace::cleanup_deleted_ifindex_by_ns_id(
+                    deleted.peer_ns_id,
+                    deleted.peer_ifindex,
+                );
+                for &vidx in deleted.peer_vlans.as_slice() {
+                    crate::net_namespace::cleanup_deleted_ifindex_by_ns_id(
+                        deleted.peer_ns_id,
+                        vidx,
+                    );
+                }
+            }
             return Err(err);
         }
 
@@ -4443,18 +4458,31 @@ fn handle_rtm_newlink(
         }
         let mut active_ns = Arc::clone(ns);
         let mut moved_to_new_ns = false;
+        // Allocation-free ownership check in `active_ns` and destination-bridge
+        // preflight BEFORE committing an irreversible namespace migration.
+        if !net::veth::veth_exists_in_ns(active_ns.id().0, target_ifindex) {
+            return Err(SyscallError::ENODEV);
+        }
         // Move to target network namespace if `IFLA_NET_NS_FD` or `IFLA_NET_NS_PID` was provided.
         if let Some(target_ns) = resolve_target_net_ns(ns_fd, ns_pid)? {
             if target_ns.id() != active_ns.id() {
                 check_lsm_device_move(target_ifindex, active_ns.id().0, target_ns.id().0)?;
+                let target_master = master_ifindex.filter(|&m| m != 0);
                 let pre_move_snap =
                     net::veth::lookup_veth_by_index(active_ns.id().0, target_ifindex).ok();
-                let cascade_vlans =
-                    net::veth::move_veth_to_ns(active_ns.id().0, target_ifindex, target_ns.id().0)
-                        .map_err(map_veth_err)?;
-                active_ns.remove_routes_for_ifindex(target_ifindex);
+                let (cascade_vlans, _move_guard) = net::veth::move_veth_to_ns_with_master(
+                    active_ns.id().0,
+                    target_ifindex,
+                    target_ns.id().0,
+                    target_master,
+                )
+                .map_err(|err| match err {
+                    net::veth::VethMoveError::Veth(v) => map_veth_err(v),
+                    net::veth::VethMoveError::Bridge(b) => map_bridge_err(b),
+                })?;
+                active_ns.cleanup_deleted_ifindex(target_ifindex);
                 for &vidx in cascade_vlans.as_slice() {
-                    active_ns.remove_routes_for_ifindex(vidx);
+                    active_ns.cleanup_deleted_ifindex(vidx);
                 }
                 broadcast_drained_vlans(active_ns.id().0, &cascade_vlans);
                 if let Some(old_snap) = pre_move_snap {
@@ -4480,12 +4508,14 @@ fn handle_rtm_newlink(
                 moved_to_new_ns = true;
             }
         }
-        // Verify ownership in `active_ns` BEFORE applying master/MTU/flag mutations.
-        net::veth::lookup_veth_by_index(active_ns.id().0, target_ifindex).map_err(map_veth_err)?;
+        // Allocation-free ownership check in `active_ns` BEFORE applying master/MTU/flag mutations.
+        if !net::veth::veth_exists_in_ns(active_ns.id().0, target_ifindex) {
+            return Err(SyscallError::ENODEV);
+        }
         if let Some(master_idx) = master_ifindex {
             if master_idx == 0 {
                 net::bridge::detach_bridge_port_in_ns(active_ns.id().0, target_ifindex);
-            } else {
+            } else if !moved_to_new_ns {
                 net::bridge::add_bridge_port(active_ns.id().0, master_idx, target_ifindex)
                     .map_err(map_bridge_err)?;
             }
@@ -4690,19 +4720,22 @@ fn handle_rtm_dellink(
     if net::veth::is_veth_ifindex(target_ifindex) {
         let local_snap = net::veth::lookup_veth_by_index(ns_id, target_ifindex).ok();
         let deleted = net::veth::delete_veth_link(ns_id, target_ifindex).map_err(map_veth_err)?;
-        sock.net_ns.remove_routes_for_ifindex(deleted.local_ifindex);
+        sock.net_ns.cleanup_deleted_ifindex(deleted.local_ifindex);
         for &vidx in deleted.local_vlans.as_slice() {
-            sock.net_ns.remove_routes_for_ifindex(vidx);
+            sock.net_ns.cleanup_deleted_ifindex(vidx);
         }
         if deleted.peer_ns_id == ns_id {
-            sock.net_ns.remove_routes_for_ifindex(deleted.peer_ifindex);
+            sock.net_ns.cleanup_deleted_ifindex(deleted.peer_ifindex);
             for &vidx in deleted.peer_vlans.as_slice() {
-                sock.net_ns.remove_routes_for_ifindex(vidx);
+                sock.net_ns.cleanup_deleted_ifindex(vidx);
             }
-        } else if let Some(peer_ns) = lookup_net_ns(deleted.peer_ns_id) {
-            peer_ns.remove_routes_for_ifindex(deleted.peer_ifindex);
+        } else {
+            crate::net_namespace::cleanup_deleted_ifindex_by_ns_id(
+                deleted.peer_ns_id,
+                deleted.peer_ifindex,
+            );
             for &vidx in deleted.peer_vlans.as_slice() {
-                peer_ns.remove_routes_for_ifindex(vidx);
+                crate::net_namespace::cleanup_deleted_ifindex_by_ns_id(deleted.peer_ns_id, vidx);
             }
         }
         broadcast_drained_vlans(deleted.local_ns_id, &deleted.local_vlans);
@@ -4742,13 +4775,13 @@ fn handle_rtm_dellink(
         }
     } else if net::bridge::is_bridge_ifindex(target_ifindex) {
         let br_snap = net::bridge::lookup_bridge_by_index(ns_id, target_ifindex).ok();
-        let cascade_vlans =
+        let (cascade_vlans, _retire_guard) =
             net::bridge::delete_bridge(ns_id, target_ifindex).map_err(map_bridge_err)?;
         for &vidx in cascade_vlans.as_slice() {
-            sock.net_ns.remove_routes_for_ifindex(vidx);
+            sock.net_ns.cleanup_deleted_ifindex(vidx);
         }
         broadcast_drained_vlans(ns_id, &cascade_vlans);
-        sock.net_ns.remove_routes_for_ifindex(target_ifindex);
+        sock.net_ns.cleanup_deleted_ifindex(target_ifindex);
         if let Some(snap) = br_snap {
             broadcast_rtnl_link(
                 ns_id,
@@ -4765,8 +4798,8 @@ fn handle_rtm_dellink(
         }
     } else if net::vlan::is_vlan_ifindex(target_ifindex) {
         let snap = net::vlan::lookup_vlan_by_index(ns_id, target_ifindex).map_err(map_vlan_err)?;
-        net::vlan::delete_vlan(ns_id, target_ifindex).map_err(map_vlan_err)?;
-        sock.net_ns.remove_routes_for_ifindex(target_ifindex);
+        let _retire_guard = net::vlan::delete_vlan(ns_id, target_ifindex).map_err(map_vlan_err)?;
+        sock.net_ns.cleanup_deleted_ifindex(target_ifindex);
         broadcast_vlan_link_event(ns_id, RTM_DELLINK, &snap);
         emit_netdev_uevent(ns_id, "remove", snap.name_str(), snap.ifindex);
     } else {
@@ -4967,7 +5000,7 @@ fn handle_rtm_newaddr(
                     let _ = net::tuntap::del_tuntap_ipv4(ns_id, ifindex, ip, prefix_len);
                 }
                 return Err(
-                    if net::vlan::is_vlan_ifindex(ifindex) && e == net::RouteError::NotFound {
+                    if net::is_virtual_ifindex(ifindex) && e == net::RouteError::NotFound {
                         SyscallError::ENODEV
                     } else {
                         map_route_err(e)
@@ -5190,7 +5223,7 @@ fn handle_rtm_newroute(
             },
     };
     ns.add_v4_route(entry).map_err(|e| {
-        if (oif == net::IFINDEX_ETH0 || net::vlan::is_vlan_ifindex(oif))
+        if (oif == net::IFINDEX_ETH0 || net::is_virtual_ifindex(oif))
             && e == net::RouteError::NotFound
         {
             SyscallError::ENODEV
@@ -5314,7 +5347,8 @@ mod tests {
         assert_eq!(v0.peer_ifindex, v1.ifindex);
 
         // 2. Move veth1 to ns_b and bring both UP.
-        net::veth::move_veth_to_ns(ns_a.id().0, v1.ifindex, ns_b.id().0).expect("move veth1");
+        let _ =
+            net::veth::move_veth_to_ns(ns_a.id().0, v1.ifindex, ns_b.id().0).expect("move veth1");
 
         // 3. RTM_NEWADDR on veth0 (10.200.0.1/24) installs connected route.
         let mut areq = NlMsgBuilder::new();
