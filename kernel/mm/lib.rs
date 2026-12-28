@@ -84,15 +84,16 @@ pub use heap_admission::{
     NORMAL_UNADMITTED_RESERVE_BYTES, REGISTERED_FIXED_RESERVE_BYTES,
 };
 pub use heap_budget::{
-    budget_bytes, general_residual_bytes, hard_floor_bytes, hard_floors_sum_bytes,
-    is_published as heap_budgets_published, publish_and_assert as publish_heap_budgets,
-    reserved_headroom_bytes, run_heap_budget_self_test, runtime_general_residual_bytes,
-    runtime_hard_floors_sum_bytes, runtime_page_cache_meta_bytes, snapshot as heap_budget_snapshot,
-    transient_peak_bytes, transient_peak_holders, HeapBudgetId, HeapBudgetSnapshot,
-    TransientPeakGuard, AUDIT_RING_HARD_BYTES, CONNTRACK_HARD_BYTES, EXEC_IMAGE_PEAK_BYTES,
-    EXEC_TRANSACTION_PEAK_BYTES, FUTEX_HARD_BYTES, HARD_FLOORS_SUM_BYTES, HARD_FLOOR_BYTES,
-    HARD_FLOOR_COUNT, HARD_FLOOR_NAMES, PAGE_CACHE_META_HARD_BYTES, RESERVED_HEADROOM_BYTES,
-    TRANSIENT_PEAK_BYTES,
+    audit_ring_bytes_for_scale, budget_bytes, general_residual_bytes, hard_floor_bytes,
+    hard_floors_sum_bytes, is_published as heap_budgets_published,
+    publish_and_assert as publish_heap_budgets, reserved_headroom_bytes, run_heap_budget_self_test,
+    runtime_audit_ring_bytes, runtime_general_residual_bytes, runtime_hard_floors_sum_bytes,
+    runtime_page_cache_meta_bytes, snapshot as heap_budget_snapshot, transient_peak_bytes,
+    transient_peak_holders, HeapBudgetId, HeapBudgetSnapshot, TransientPeakGuard,
+    AUDIT_RING_EXTRA_PER_SCALE_BYTES, AUDIT_RING_HARD_BYTES, AUDIT_RING_MAX_BYTES,
+    CONNTRACK_HARD_BYTES, EXEC_IMAGE_PEAK_BYTES, EXEC_TRANSACTION_PEAK_BYTES, FUTEX_HARD_BYTES,
+    HARD_FLOORS_SUM_BYTES, HARD_FLOOR_BYTES, HARD_FLOOR_COUNT, HARD_FLOOR_NAMES,
+    PAGE_CACHE_META_HARD_BYTES, RESERVED_HEADROOM_BYTES, TRANSIENT_PEAK_BYTES,
 };
 pub use memory::{
     acpi_rsdp_address, boot_initramfs_region, compute_heap_scale_for_ram, copy_boot_e820_map,

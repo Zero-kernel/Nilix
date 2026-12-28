@@ -545,11 +545,15 @@ impl SignalFrameTracker {
     /// state has been attached yet). Nested frames delivered on the same
     /// alternate stack inherit the outer frame's `switched_from` link so a
     /// `siglongjmp()` directly out of a nested altstack handler retires both.
-    pub fn push(&mut self, interrupted_rsp: u64, mut rec: SignalFrameRecord) {
+    ///
+    /// Returns `(depth_before_push, depth_after_push)` after any implicit
+    /// `retire_unwound()` so probe XOL step stacks can unwind abandoned frames.
+    pub fn push(&mut self, interrupted_rsp: u64, mut rec: SignalFrameRecord) -> (u32, u32) {
         self.retire_unwound(interrupted_rsp);
+        let depth_before = self.depth();
         let Some(s) = self.state.as_deref_mut() else {
             self.inline_depth = self.inline_depth.saturating_add(1);
-            return;
+            return (depth_before, self.inline_depth);
         };
         if rec.caller_ceiling == 0 && s.overflow_depth == 0 && s.len > 0 {
             let prev = s.frames[(s.len - 1) as usize];
@@ -567,6 +571,7 @@ impl SignalFrameTracker {
         } else {
             s.overflow_depth = s.overflow_depth.saturating_add(1);
         }
+        (depth_before, self.depth())
     }
 
     /// Pop the active top frame on `rt_sigreturn`. Returns `false` if no frame

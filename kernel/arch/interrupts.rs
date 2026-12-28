@@ -2141,16 +2141,21 @@ extern "C" fn debug_handler(
         return;
     }
 
-    // Complete any pending Ring-3 uprobe single-step (`DR6.BS` bit 14) before
-    // ptrace `#DB` handling. Gated on `DR6.BS != 0` so a fault-class HW exec
-    // breakpoint (`BS == 0`) never prematurely consumes an unfinished uprobe step,
-    // and only returns early when no HW watchpoint bit (`DR6.B0..B3`) also fired.
-    if (raw_dr6 & (1u64 << 14)) != 0 && kernel_core::probes::has_active_int3_uprobes() {
+    // Complete any pending Ring-3 uprobe XOL step (`DR6.BS` bit 14 or trap-class
+    // data watchpoint `DR6.B0..B3`) before ptrace `#DB` handling so `PTRACE_SINGLESTEP`
+    // and data watchpoints observe the architectural continuation RIP (`user_va + insn_len`)
+    // instead of the internal XOL slot address. Fault-class HW exec breakpoints at `xol_va`
+    // do not match `xol_va + insn_len` and leave the step intact.
+    if (raw_dr6 & ((1u64 << 14) | 0x0f)) != 0 && kernel_core::probes::has_active_int3_uprobes() {
         if let Some(pid) = kernel_core::process::current_pid() {
+            let mut rip = stack_frame.instruction_pointer.as_u64();
             let mut rflags = stack_frame.cpu_flags.bits();
-            match kernel_core::probes::handle_uprobe_singlestep(pid as u64, &mut rflags) {
+            match kernel_core::probes::handle_uprobe_singlestep(pid as u64, &mut rip, &mut rflags) {
                 kernel_core::probes::UprobeStepOutcome::NotHandled => {}
                 kernel_core::probes::UprobeStepOutcome::Handled => {
+                    if rip < 0x0000_8000_0000_0000 {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                    }
                     stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
                         (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
                     );
@@ -2160,6 +2165,9 @@ extern "C" fn debug_handler(
                     }
                 }
                 kernel_core::probes::UprobeStepOutcome::HandledForwardToPtrace => {
+                    if rip < 0x0000_8000_0000_0000 {
+                        stack_frame.instruction_pointer = x86_64::VirtAddr::new(rip);
+                    }
                     stack_frame.cpu_flags = x86_64::registers::rflags::RFlags::from_bits_retain(
                         (rflags & crate::syscall::RFLAGS_USER_MASK) | 0x202,
                     );
@@ -3059,26 +3067,79 @@ extern "C" fn general_protection_fault_handler(
     panic!("General protection fault");
 }
 
-/// F12: the release-build `[PF ENTRY]` trace, for a fault that will not
-/// resolve (it ends in a kill or a panic). Error code only (X-8: CR2 could
-/// leak a kernel pointer).
-///
-/// Resolved faults are not traced in release builds. Under a fork-heavy load
-/// copy-on-write faults are routine, and a trace from one CPU used to split
-/// console lines that another CPU was writing (the stress protocol rejected
-/// runs on split markers). Debug builds still trace every fault at entry.
-/// Both traces take the serial console lock; they are not fatal
-/// paths (an unresolved user fault ends in a kill).
-#[inline(always)]
+/// arch-4: the fault handler runs with IF clear. Only reopen IRQs for a
+/// direct user trap, never for a kernel access (including guarded usercopy,
+/// which may have interrupted a lock holder).
+fn can_log_user_fault(cs: u16, flags: x86_64::registers::rflags::RFlags) -> bool {
+    cs & 3 == 3 && flags.contains(x86_64::registers::rflags::RFlags::INTERRUPT_FLAG)
+}
+
+/// Check the current CPU's private bucket before enabling IRQs. No other
+/// CPU uses this slot, and the check finishes before formatting or I/O.
+fn log_user_fault_at(
+    limit: &klog::RateLimitState,
+    now_ms: u64,
+    args: core::fmt::Arguments,
+    emit: impl FnOnce(core::fmt::Arguments),
+) {
+    if let klog::RateLimitDecision::Allow { suppressed_prev } = limit.check_at(now_ms) {
+        if suppressed_prev == 0 {
+            emit(args);
+        } else {
+            emit(format_args!(
+                "[#PF] {} messages suppressed\n{}",
+                suppressed_prev, args
+            ));
+        }
+    }
+}
+
+fn emit_user_fault(args: core::fmt::Arguments) {
+    // Normal klog drops on TX backpressure, but can still contend for
+    // console locks. Keep IRQs enabled throughout the call, then restore
+    // the handler's IF=0 contract before resuming fault processing.
+    x86_interrupts::enable();
+    klog::nonblocking_print(args);
+    x86_interrupts::disable();
+}
+
+macro_rules! log_user_fault {
+    ($frame:expr, $($arg:tt)+) => {{
+        if can_log_user_fault($frame.code_segment.0, $frame.cpu_flags) {
+            static LIMITS: [klog::RateLimitState; cpu_local::MAX_CPUS] =
+                [const { klog::RateLimitState::default_new() }; cpu_local::MAX_CPUS];
+            // A blocking fault resolution or ptrace stop can migrate the task.
+            let cpu = cpu_local::current_cpu_id();
+            log_user_fault_at(
+                &LIMITS[cpu],
+                kernel_core::time::current_timestamp_ms(),
+                format_args!("{}\n", format_args!($($arg)+)),
+                emit_user_fault,
+            );
+        }
+    }};
+}
+
+/// Release builds trace only unresolved faults. Omit CR2 and RIP here
+/// outside the dedicated CI image. Kernel panic diagnostics bypass the
+/// user budget even if a fault storm has exhausted it.
 fn trace_unresolved_page_fault(
     error_code: PageFaultErrorCode,
     stack_frame: &InterruptStackFrameValue,
     fault_addr: usize,
     cpu: usize,
 ) {
+    #[cfg(any(not(debug_assertions), feature = "ci_fault_diagnostics"))]
+    let trace = |args: core::fmt::Arguments| {
+        if stack_frame.code_segment.0 & 3 == 3 {
+            log_user_fault!(stack_frame, "{}", args);
+        } else {
+            drivers::vga_buffer::serial_print(format_args!("\n{}\n", args));
+        }
+    };
     #[cfg(feature = "ci_fault_diagnostics")]
-    drivers::vga_buffer::serial_print(format_args!(
-        "\n[PF-DETAIL] cpu={} cr2={:#018x} error={:#018x} rip={:#018x} cs={:#06x} rsp={:#018x} rflags={:#018x}\n",
+    trace(format_args!(
+        "[PF-DETAIL] cpu={} cr2={:#018x} error={:#018x} rip={:#018x} cs={:#06x} rsp={:#018x} rflags={:#018x}",
         cpu,
         fault_addr,
         error_code.bits(),
@@ -3088,12 +3149,7 @@ fn trace_unresolved_page_fault(
         stack_frame.cpu_flags.bits(),
     ));
     #[cfg(all(not(debug_assertions), not(feature = "ci_fault_diagnostics")))]
-    drivers::vga_buffer::serial_print(format_args!(
-        "\n[PF ENTRY] err={:#018x}\n",
-        error_code.bits()
-    ));
-    #[cfg(debug_assertions)]
-    let _ = (error_code, stack_frame, fault_addr, cpu);
+    trace(format_args!("[PF ENTRY] err={:#018x}", error_code.bits()));
 }
 
 /// #PF - Page Fault (页错误)
@@ -3126,22 +3182,22 @@ extern "C" fn page_fault_handler(
     /// 用户空间地址上界
     const USER_SPACE_TOP: usize = 0x0000_8000_0000_0000;
 
-    // Immediate serial output - before anything else
+    // Capture CR2 before any nested exception could overwrite it.
     let fault_addr_raw = unsafe {
         let mut addr: u64;
         core::arch::asm!("mov {}, cr2", out(reg) addr, options(nomem, nostack));
         addr
     };
 
-    // X-8 FIX: In release builds, avoid leaking kernel pointers over serial
+    // Debug builds also sample resolved user faults. Kernel faults print
+    // their address below only on the panic path.
     #[cfg(debug_assertions)]
-    drivers::vga_buffer::serial_print(format_args!(
-        "\n[PF ENTRY] CR2={:#018x} err={:#018x}\n",
+    log_user_fault!(
+        stack_frame,
+        "[PF ENTRY] CR2={:#018x} err={:#018x}",
         fault_addr_raw,
         error_code.bits()
-    ));
-    // Release builds trace only faults that do not resolve; see
-    // `trace_unresolved_page_fault`.
+    );
 
     let cpu = cpu_local::try_current_cpu_id_gs_fast().unwrap_or_else(cpu_local::current_cpu_id);
     INTERRUPT_STATS.page_fault.fetch_add(1, Ordering::Relaxed);
@@ -3285,7 +3341,8 @@ extern "C" fn page_fault_handler(
                         if reclaimed {
                             return;
                         }
-                        klog_force_ratelimited!(
+                        log_user_fault!(
+                            stack_frame,
                             "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
                             fault_addr,
                             pid
@@ -3293,7 +3350,8 @@ extern "C" fn page_fault_handler(
                     } else if usercopy::is_in_usercopy() {
                         usercopy::mark_usercopy_needs_reclaim();
                     } else {
-                        klog_force_ratelimited!(
+                        log_user_fault!(
+                            stack_frame,
                             "R186-10: COW resolution failed at {:#x} (pid {}): OutOfMemory",
                             fault_addr,
                             pid
@@ -3305,7 +3363,8 @@ extern "C" fn page_fault_handler(
                     // correct, but the reason must be recorded: the previous
                     // code reported allocator exhaustion and refcount
                     // corruption as "not a COW page", making both invisible.
-                    klog_force_ratelimited!(
+                    log_user_fault!(
+                        stack_frame,
                         "R186-10: COW resolution failed at {:#x} (pid {}): {:?}",
                         fault_addr,
                         pid,
@@ -3357,7 +3416,8 @@ extern "C" fn page_fault_handler(
                         match res {
                             Ok(()) | Err(kernel_core::swap::SwapInError::Retry) => return,
                             Err(kernel_core::swap::SwapInError::Fatal) => {
-                                klog_force_ratelimited!(
+                                log_user_fault!(
+                                    stack_frame,
                                     "MM: swap-in fault failed at {:#x} (pid {})",
                                     fault_addr,
                                     pid
@@ -3413,7 +3473,8 @@ extern "C" fn page_fault_handler(
                                 demand_file_sigbus = true;
                             }
                             Err(kernel_core::fork::ElfDemandFaultError::Fatal) => {
-                                klog_force_ratelimited!(
+                                log_user_fault!(
+                                    stack_frame,
                                     "MM: demand ELF fault failed at {:#x} (pid {})",
                                     fault_addr,
                                     pid
@@ -3472,7 +3533,8 @@ extern "C" fn page_fault_handler(
                         if reclaimed {
                             return;
                         }
-                        klog_force_ratelimited!(
+                        log_user_fault!(
+                            stack_frame,
                             "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory (reclaim exhausted)",
                             fault_addr,
                             pid
@@ -3480,7 +3542,8 @@ extern "C" fn page_fault_handler(
                     } else if usercopy::is_in_usercopy() {
                         usercopy::mark_usercopy_needs_reclaim();
                     } else {
-                        klog_force_ratelimited!(
+                        log_user_fault!(
+                            stack_frame,
                             "MM: demand fault resolution failed at {:#x} (pid {}): OutOfMemory",
                             fault_addr,
                             pid
@@ -3488,7 +3551,8 @@ extern "C" fn page_fault_handler(
                     }
                 }
                 kernel_core::fork::SharedFaultResult::Fatal(reason) => {
-                    klog_force_ratelimited!(
+                    log_user_fault!(
+                        stack_frame,
                         "MM: demand fault resolution failed at {:#x} (pid {}): {:?}",
                         fault_addr,
                         pid,
@@ -3507,7 +3571,6 @@ extern "C" fn page_fault_handler(
             return;
         }
 
-        trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cpu);
         // Fallback: no exception-table entry for this RIP.
         // Keep old kill behavior to avoid a user-triggerable kernel panic
         // if a non-annotated access slips in.
@@ -3522,6 +3585,8 @@ extern "C" fn page_fault_handler(
             kernel_core::process::terminate_self_and_halt(pid, 139);
         }
 
+        // Only the no-PID kernel panic may use the blocking diagnostic.
+        trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cpu);
         // 无法识别当前进程时仍保持 panic 以避免静默失败
         // X-8 FIX: Redact kernel pointers in release builds
         #[cfg(debug_assertions)]
@@ -5814,6 +5879,51 @@ extern "C" fn pmu_overflow_handler(stack_frame: &mut InterruptStackFrameValue) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arch4_user_fault_burst_reports_suppression_once_per_cpu() {
+        let limits = [const { klog::RateLimitState::new(100, 2) }; 2];
+        let mut output = alloc::string::String::new();
+        let mut fault = |cpu: usize, now| {
+            log_user_fault_at(&limits[cpu], now, format_args!("cpu{cpu}\n"), |args| {
+                use core::fmt::Write;
+                output.write_fmt(args).unwrap();
+            });
+        };
+
+        for _ in 0..1024 {
+            fault(0, 0);
+        }
+        fault(1, 50);
+        fault(0, 99);
+        fault(0, 100);
+        fault(0, 101);
+        assert_eq!(
+            output,
+            "cpu0\ncpu0\ncpu1\n[#PF] 1023 messages suppressed\ncpu0\ncpu0\n"
+        );
+    }
+
+    #[test]
+    fn arch4_user_fault_console_requires_interruptible_user_frame() {
+        use x86_64::registers::rflags::RFlags;
+
+        assert!(can_log_user_fault(0x23, RFlags::INTERRUPT_FLAG));
+        assert!(!can_log_user_fault(0x23, RFlags::empty()));
+        assert!(!can_log_user_fault(0x08, RFlags::INTERRUPT_FLAG));
+        assert!(!can_log_user_fault(0x08, RFlags::empty()));
+    }
+
+    #[test]
+    fn arch4_full_console_does_not_retry_or_bypass_the_burst_limit() {
+        let limit = klog::RateLimitState::default_new();
+        let mut attempts = 0;
+        for _ in 0..4096 {
+            // Model a saturated nonblocking sink that drops every record.
+            log_user_fault_at(&limit, 0, format_args!("fault"), |_| attempts += 1);
+        }
+        assert_eq!(attempts, klog::DEFAULT_RATELIMIT_BURST);
+    }
 
     #[test]
     fn arch3_sigframe_fpu_capture_never_fabricates_default_on_contention() {

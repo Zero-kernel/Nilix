@@ -935,7 +935,9 @@ impl<'a> LedgerGuard<'a> {
             if next_global > gl {
                 return Err(LedgerError::GlobalLimitExceeded);
             }
-            if (!same_principal || new_amount > self.amount)
+            let losing_root_reserve = self.principal.eligible_for_root_reserve()
+                && !new_principal.eligible_for_root_reserve();
+            if (new_amount > self.amount || losing_root_reserve)
                 && !new_principal.eligible_for_root_reserve()
                 && policy.root_reserve > 0
             {
@@ -995,12 +997,14 @@ impl<'a> LedgerGuard<'a> {
                 .ok_or(LedgerError::Overflow)?;
 
             // Check global limit & root reserve whenever global increases or
-            // ownership transitions to a less-privileged principal.
+            // ownership transitions out of the root-reserve privilege class.
             if let Some(gl) = policy.global_limit {
                 if next_global > gl {
                     return Err(LedgerError::GlobalLimitExceeded);
                 }
-                if (!same_principal || new_amount > self.amount)
+                let losing_root_reserve = self.principal.eligible_for_root_reserve()
+                    && !new_principal.eligible_for_root_reserve();
+                if (new_amount > self.amount || losing_root_reserve)
                     && !new_principal.eligible_for_root_reserve()
                     && policy.root_reserve > 0
                 {
@@ -1853,6 +1857,63 @@ mod tests {
         drop((g_a, g_b));
         assert_eq!(ledger.global_used(), 0);
         assert_eq!(ledger.tracked_owner_count(), 0);
+    }
+
+    #[test]
+    fn s7_ledger_transfer_respects_root_reserve_without_blocking_neutral_unpriv_transfers() {
+        let _serial = crate::heap_admission::TEST_LEDGER_LOCK.lock();
+        crate::publish_heap_budgets();
+        let ledger = ResourceLedger::new(ResourceClass::Custom("xfer_res"), HeapClass::CoreProcess);
+        let policy = QuotaPolicy::global_with_root_reserve(10, 2, 4)
+            .with_transfer_policy(TransferPolicy::Transferable);
+
+        let uid_a = ResourcePrincipal::real_host_uid(1000, true);
+        let uid_b = ResourcePrincipal::real_host_uid(1001, true);
+        let uid_c = ResourcePrincipal::real_host_uid(1002, true);
+        let root = ResourcePrincipal::real_host_uid(0, true);
+
+        // Fill unpriv cap (8) + 1 root reserve slot -> global = 9 > unpriv_cap (8).
+        let mut g_a = ledger.try_reserve(uid_a, 1, policy).expect("uid_a");
+        let _g_a_rest = ledger.try_reserve(uid_a, 3, policy).expect("uid_a_rest");
+        let _g_b = ledger.try_reserve(uid_b, 4, policy).expect("uid_b");
+        let mut g_root = ledger.try_reserve(root, 1, policy).expect("root reserve");
+        assert_eq!(ledger.global_used(), 9);
+
+        // Ordinary -> ordinary neutral transfer (amount unchanged) must succeed in both
+        // check_update and try_transfer, since it does not consume root reserve.
+        assert_eq!(g_a.check_update(uid_c, 1, policy), Ok(()));
+        assert_eq!(g_a.try_transfer(uid_c, policy), Ok(()));
+        assert_eq!(ledger.owner_used(uid_a.owner), 3);
+        assert_eq!(ledger.owner_used(uid_c.owner), 1);
+        assert_eq!(ledger.global_used(), 9);
+
+        // Ordinary -> ordinary transfer with size increase still blocked by root reserve.
+        assert_eq!(
+            g_a.check_update(uid_c, 2, policy),
+            Err(LedgerError::RootReserveProtected)
+        );
+        assert_eq!(
+            g_a.try_update(uid_c, 2, policy),
+            Err(LedgerError::RootReserveProtected)
+        );
+
+        // Initial-root -> ordinary transfer while above unpriv_cap must be rejected.
+        assert_eq!(
+            g_root.check_update(uid_c, 1, policy),
+            Err(LedgerError::RootReserveProtected)
+        );
+        assert_eq!(
+            g_root.try_transfer(uid_c, policy),
+            Err(LedgerError::RootReserveProtected)
+        );
+        assert_eq!(g_root.principal(), root);
+        assert_eq!(ledger.owner_used(uid_c.owner), 1);
+
+        // Ordinary -> initial-root transfer succeeds and frees ordinary per-owner count.
+        assert_eq!(g_a.check_update(root, 1, policy), Ok(()));
+        assert_eq!(g_a.try_transfer(root, policy), Ok(()));
+        assert_eq!(ledger.owner_used(uid_c.owner), 0);
+        assert_eq!(ledger.global_used(), 9);
     }
 
     #[test]
