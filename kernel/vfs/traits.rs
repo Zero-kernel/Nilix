@@ -4877,6 +4877,14 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 match copy_res {
                     Ok(copied) => {
                         let copied = copied.min(bytes.len());
+                        if (!self.seekable || self.is_special) && copied < bytes.len() {
+                            // Destructive/non-seekable stream inodes (such as console/tty
+                            // input) consume the entire peeked buffer when `commit` returns
+                            // `Ok(())`. Reject a short scatter copyout so unread suffix bytes
+                            // are aborted instead of silently discarded.
+                            commit_error = Some(SyscallError::EFAULT);
+                            return Err(FsError::Io);
+                        }
                         let advance = match u64::try_from(copied) {
                             Ok(advance) => advance,
                             Err(_) => {

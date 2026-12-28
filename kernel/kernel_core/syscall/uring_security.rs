@@ -2013,6 +2013,7 @@ fn io_uring_ctrl_wq() -> Option<&'static Arc<crate::workqueue::Workqueue>> {
         let cfg = crate::workqueue::WorkqueueConfig::unbound("io-ctrl", 2);
         match crate::workqueue::Workqueue::try_new(cfg) {
             Ok(wq) => {
+                let _ = wq.try_preallocate_pending(32);
                 #[cfg(not(feature = "host_harness"))]
                 {
                     if !matches!(wq.start_workers(), Ok(n) if n > 0) {
@@ -2024,6 +2025,9 @@ fn io_uring_ctrl_wq() -> Option<&'static Arc<crate::workqueue::Workqueue>> {
             Err(_) => None,
         }
     });
+    if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
+        let _ = sys_wq.try_preallocate_pending(32);
+    }
     slot.as_ref().or_else(crate::workqueue::system_unbound_wq)
 }
 
@@ -2181,9 +2185,13 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
 /// `io_uring` table and returns `false` on any contention so the caller retains
 /// its deferred retry flag (e.g. PSI `notify_pending`).
 fn io_uring_try_on_wait_key_notify(key: crate::wait_key::WaitKey) -> bool {
-    if matches!(key, crate::wait_key::WaitKey::IoUring(_)) {
+    if matches!(
+        key,
+        crate::wait_key::WaitKey::IoUring(_) | crate::wait_key::WaitKey::Workqueue(_)
+    ) {
         return true;
     }
+    let mut all_delivered = true;
     let mut last_rid: u64 = 0;
     loop {
         let mut ring_ids = [0u64; 16];
@@ -2216,6 +2224,9 @@ fn io_uring_try_on_wait_key_notify(key: crate::wait_key::WaitKey) -> bool {
             let Some(state) = state else {
                 continue;
             };
+            if state.closing.load(Ordering::Acquire) {
+                continue;
+            }
             let mut has_owner_multishot = false;
             {
                 let Some(mut reqs) = state.async_reqs.try_lock() else {
@@ -2253,10 +2264,14 @@ fn io_uring_try_on_wait_key_notify(key: crate::wait_key::WaitKey) -> bool {
                 }
             }
             if has_owner_multishot {
-                let _ = crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::IoUring(
+                if !crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::IoUring(
                     state.id,
-                ));
-                state.wake_sqpoll();
+                )) {
+                    all_delivered = false;
+                }
+                if !state.try_wake_sqpoll() {
+                    all_delivered = false;
+                }
             }
             if state
                 .poll_recheck_queued
@@ -2264,24 +2279,45 @@ fn io_uring_try_on_wait_key_notify(key: crate::wait_key::WaitKey) -> bool {
                 .is_ok()
             {
                 let mut queued = false;
+                let mut woken = false;
                 if let Some(wq) = IO_URING_CTRL_WQ.get().and_then(|o| o.as_ref()) {
-                    queued = wq
-                        .queue_work(io_uring_poll_recheck_work, rid as usize)
-                        .is_ok();
+                    if let Ok((_wid, w)) =
+                        wq.try_queue_work_nonblocking(io_uring_poll_recheck_work, rid as usize)
+                    {
+                        queued = true;
+                        woken = w;
+                    }
                 }
                 if !queued {
                     if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
-                        queued = sys_wq
-                            .queue_work(io_uring_poll_recheck_work, rid as usize)
-                            .is_ok();
+                        if let Ok((_wid, w)) = sys_wq
+                            .try_queue_work_nonblocking(io_uring_poll_recheck_work, rid as usize)
+                        {
+                            queued = true;
+                            woken = w;
+                        }
                     }
                 }
                 if !queued {
                     state.poll_recheck_queued.store(false, Ordering::Release);
-                    let _ = crate::wait_key::try_notify_wait_key(
-                        crate::wait_key::WaitKey::IoUring(rid),
-                    );
-                    state.wake_sqpoll();
+                    // Fail closed: no recheck worker accepted the item, so keep
+                    // the caller's deferred retry flag armed until a recheck is
+                    // durably scheduled.
+                    all_delivered = false;
+                } else if !woken {
+                    all_delivered = false;
+                }
+            } else {
+                // A recheck is already queued; ensure sleeping ctrl workers are
+                // woken non-blockingly if a prior wake contended.
+                let mut woke_any = false;
+                if let Some(wq) = IO_URING_CTRL_WQ.get().and_then(|o| o.as_ref()) {
+                    woke_any |= wq.try_notify_waiters_nonblocking();
+                } else if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
+                    woke_any |= sys_wq.try_notify_waiters_nonblocking();
+                }
+                if !woke_any {
+                    all_delivered = false;
                 }
             }
         }
@@ -2289,7 +2325,7 @@ fn io_uring_try_on_wait_key_notify(key: crate::wait_key::WaitKey) -> bool {
             break;
         }
     }
-    true
+    all_delivered
 }
 
 fn io_uring_poll_recheck_work(ring_id: usize) {
@@ -2678,6 +2714,15 @@ impl IoUringState {
     fn wake_sqpoll(&self) {
         if let Some(ref ctrl) = self.sqpoll_ctrl {
             ctrl.waitq.wake_all();
+        }
+    }
+
+    #[inline]
+    fn try_wake_sqpoll(&self) -> bool {
+        if let Some(ref ctrl) = self.sqpoll_ctrl {
+            crate::syscall::socket::try_wake_all_socket_waiters(&ctrl.waitq)
+        } else {
+            true
         }
     }
 
@@ -30830,6 +30875,7 @@ mod uring_wave4_tests {
     #[test]
     fn io_uring_round4_psi_deferred_notify_cqe_full_and_raw_partial_readv() {
         let _serial = IO_URING_TEST_LOCK.lock();
+        let _wk_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _cg_reg = crate::cgroup::HOSTED_CGROUP_REGISTRY_TEST_LOCK.lock();
         mm::publish_heap_budgets();
@@ -30940,9 +30986,10 @@ mod uring_wave4_tests {
             "raw partial-commit backend must consume ONLY the 512 copied bytes"
         );
 
-        // 2. [A4-M3 / C4-M5] `try_notify_wait_key` MUST dispatch
-        //    `io_uring_try_on_wait_key_notify` and mark armed PSI multishot polls
-        //    `notify_pending = true` even when `ACTIVE_EPOLL_SUBS == 0`!
+        // 2. [A5-M3/M4 / B5-M8/M9/m1 / C5-M8/M9/m1] RAII-guarded PSI + io_uring
+        //    non-blocking notification, workqueue rejection + recovery, AND real
+        //    CQ + overflow saturation preserving PSI trigger event_gen for
+        //    immediate, one-shot deferred, and multishot POLL_ADD.
         let cg = crate::cgroup::create_cgroup(0, crate::cgroup::CgroupControllers::IO)
             .expect("r4_uring_psi");
         let open_id = crate::cgroup::alloc_psi_open_id().expect("open_id");
@@ -30955,44 +31002,118 @@ mod uring_wave4_tests {
         )
         .expect("reg psi");
         let wk = crate::wait_key::WaitKey::CgroupPsi(open_id);
-        let ring = super::uring_wave4_tests::make_test_io_uring_state(9_401, 8, 16);
+        let ring = super::uring_wave4_tests::make_test_io_uring_state(9_401, 8, 8);
         let rid = ring.id;
+
+        struct RingPsiFixtureGuard {
+            ring: Arc<IoUringState>,
+            wk: crate::wait_key::WaitKey,
+            rid: u64,
+            cg_id: crate::cgroup::CgroupId,
+            sub_registered: bool,
+            poll_counted: bool,
+            ring_inserted: bool,
+            ctrl_wq: Option<&'static Arc<crate::workqueue::Workqueue>>,
+        }
+        impl Drop for RingPsiFixtureGuard {
+            fn drop(&mut self) {
+                let mut reqs = self.ring.async_reqs.lock();
+                let remaining_polls = reqs
+                    .as_slice()
+                    .iter()
+                    .filter(|r| matches!(r.kind, AsyncReqKind::Poll { .. }))
+                    .count();
+                reqs.clear();
+                drop(reqs);
+                {
+                    let mut ov = self.ring.cq_overflow.lock();
+                    while ov.pop_front_retaining_capacity().is_some() {}
+                }
+                if self.sub_registered {
+                    for _ in 0..remaining_polls {
+                        unregister_uring_poll_sub(self.wk, self.rid);
+                    }
+                }
+                if self.poll_counted {
+                    for _ in 0..remaining_polls {
+                        crate::wait_key::dec_active_io_uring_polls();
+                    }
+                }
+                if self.ring_inserted {
+                    let _ = IO_URING_RINGS.lock().remove(&self.rid);
+                }
+                if let Some(wq) = self.ctrl_wq {
+                    wq.clear_test_pending_items();
+                    wq.set_test_virtual_worker_ready(false);
+                }
+                let _ = crate::cgroup::delete_cgroup(self.cg_id);
+            }
+        }
+
+        let ctrl_wq = io_uring_ctrl_wq();
+        let mut fixture = RingPsiFixtureGuard {
+            ring: Arc::clone(&ring),
+            wk,
+            rid,
+            cg_id: cg.id(),
+            sub_registered: false,
+            poll_counted: false,
+            ring_inserted: false,
+            ctrl_wq,
+        };
         {
             let mut rings = IO_URING_RINGS.lock();
             rings
                 .try_insert(rid, Arc::downgrade(&ring))
                 .expect("insert ring");
         }
+        fixture.ring_inserted = true;
         assert!(register_uring_poll_sub(wk, rid));
+        fixture.sub_registered = true;
         crate::wait_key::inc_active_io_uring_polls();
-        {
-            let mut reqs = ring.async_reqs.lock();
-            reqs.try_push(AsyncReqEntry {
-                req_id: 1,
-                user_data: 0xAA01,
-                work_id: None,
-                linked_timeout_id: None,
-                deferred_chain: None,
-                kind: AsyncReqKind::Poll {
-                    fd: 3,
-                    fixed: false,
-                    watch_mask: crate::poll::POLLPRI,
-                    multishot: true,
-                    notify_pending: false,
-                    wait_key: Some(wk),
-                    kind: Arc::new(super::poll::FdKind::CgroupPsi {
-                        cgroup_id: cg.id(),
-                        resource: crate::cgroup::PsiResource::Io,
-                        trigger_id: open_id,
-                    }),
-                    file: None,
-                },
-            })
-            .expect("push poll req");
+        fixture.poll_counted = true;
+
+        let make_poll_req = |req_id: u64, user_data: u64, multishot: bool| AsyncReqEntry {
+            req_id,
+            user_data,
+            work_id: None,
+            linked_timeout_id: None,
+            deferred_chain: None,
+            kind: AsyncReqKind::Poll {
+                fd: 3,
+                fixed: false,
+                watch_mask: crate::poll::POLLPRI,
+                multishot,
+                notify_pending: false,
+                wait_key: Some(wk),
+                kind: Arc::new(super::poll::FdKind::CgroupPsi {
+                    cgroup_id: cg.id(),
+                    resource: crate::cgroup::PsiResource::Io,
+                    trigger_id: open_id,
+                }),
+                file: None,
+            },
+        };
+        ring.async_reqs
+            .lock()
+            .try_push(make_poll_req(1, 0xAA01, true))
+            .expect("push multishot");
+
+        // 2a. With NO live ctrl workers, `try_notify_wait_key` MUST return `false`
+        //     (preserving PSI retry obligation instead of silently dropping delivery),
+        //     while still marking the armed multishot request `notify_pending = true`.
+        if let Some(wq) = ctrl_wq {
+            wq.set_test_virtual_worker_ready(false);
         }
-        // Trigger real PSI threshold crossing via `try_notify_wait_key`:
-        assert!(crate::wait_key::try_notify_wait_key(wk));
-        let notified = ring.async_reqs.lock().as_slice().iter().any(|r| {
+        assert!(
+            !crate::wait_key::try_notify_wait_key(wk),
+            "failed recheck workqueue scheduling must return false so PSI retains notify_pending"
+        );
+        assert!(
+            !ring.poll_recheck_queued.load(Ordering::Acquire),
+            "failed enqueue must clear poll_recheck_queued for retry"
+        );
+        let marked_pending = ring.async_reqs.lock().as_slice().iter().any(|r| {
             matches!(
                 r.kind,
                 AsyncReqKind::Poll {
@@ -31001,18 +31122,147 @@ mod uring_wave4_tests {
                 }
             )
         });
-        assert!(
-            notified,
-            "deferred try_notify_wait_key must mark armed io_uring PSI multishot poll notify_pending=true"
-        );
-        // Clean up test ring subscription:
-        {
-            let mut reqs = ring.async_reqs.lock();
-            reqs.clear();
+        assert!(marked_pending);
+
+        // 2b. Once ctrl worker is live & preallocated, `try_notify_wait_key`
+        //     succeeds non-blockingly and schedules the recheck.
+        if let Some(wq) = ctrl_wq {
+            wq.try_preallocate_pending(32).expect("prealloc ctrl wq");
+            wq.set_test_virtual_worker_ready(true);
+            assert!(
+                crate::wait_key::try_notify_wait_key(wk),
+                "non-blocking try_notify_wait_key must succeed once ctrl worker is ready"
+            );
+            assert!(ring.poll_recheck_queued.load(Ordering::Acquire));
+            ring.poll_recheck_queued.store(false, Ordering::Release);
+            let _ = wq.poll_delayed_work_with_next(0);
         }
-        unregister_uring_poll_sub(wk, rid);
-        crate::wait_key::dec_active_io_uring_polls();
-        let _ = IO_URING_RINGS.lock().remove(&rid);
-        let _ = crate::cgroup::delete_cgroup(cg.id());
+
+        // 2c. Real threshold crossing + saturated CQ ring + saturated overflow queue:
+        //     - Multishot POLL_ADD: failed CQE publication MUST preserve PSI pending_gen
+        //       and re-arm notify_pending; after draining CQ, retry publishes CQE and
+        //       consumes PSI trigger once!
+        let fire_psi = |step: u64| {
+            let base = crate::get_ticks().saturating_mul(1_000_000) + step * 1_000_000_000;
+            // Advance idle timestamp to `base`, then inject a 10ms stall over `[base, base+10ms]`
+            // so the 500ms window cleanly crosses the 1ms threshold regardless of host tick value.
+            cg.record_io_psi_stall_at(0, 0, base);
+            cg.record_io_psi_stall_at(10_000_000, 0, base + 10_000_000);
+            let gen = cg
+                .probe_psi_trigger_gen(crate::cgroup::PsiResource::Io, open_id)
+                .flatten()
+                .expect("real PSI threshold crossing must arm pending_gen");
+            assert_ne!(gen, 0);
+            gen
+        };
+        let saturate_cq = || {
+            let _ = ring.ring_pages.store_u32_release(RING_OFF_CQ_HEAD, 0);
+            let _ = ring
+                .ring_pages
+                .store_u32_release(RING_OFF_CQ_TAIL, ring.cq_entries);
+            let mut ov = ring.cq_overflow.lock();
+            while ov.pop_front_retaining_capacity().is_some() {}
+            for i in 0..IORING_MAX_CQ_OVERFLOW {
+                ov.try_push_back((0xDEAD_0000 + i as u64, 0, 0))
+                    .expect("fill overflow");
+            }
+            ring.set_sq_cq_overflow(true);
+        };
+        let drain_cq = || {
+            {
+                let mut ov = ring.cq_overflow.lock();
+                while ov.pop_front_retaining_capacity().is_some() {}
+            }
+            ring.set_sq_cq_overflow(false);
+            let _ = ring.ring_pages.store_u32_release(RING_OFF_CQ_HEAD, 0);
+            let _ = ring.ring_pages.store_u32_release(RING_OFF_CQ_TAIL, 0);
+        };
+
+        // Multishot CQ-full preservation + retry consumption:
+        let gen1 = fire_psi(1);
+        saturate_cq();
+        assert_eq!(check_async_polls_and_timeouts(&ring), 0);
+        assert_eq!(
+            cg.probe_psi_trigger_gen(crate::cgroup::PsiResource::Io, open_id),
+            Some(Some(gen1)),
+            "saturated CQ must NOT consume PSI pending_gen on multishot POLL_ADD"
+        );
+        drain_cq();
+        assert_eq!(check_async_polls_and_timeouts(&ring), 1);
+        assert_eq!(
+            cg.probe_psi_trigger_gen(crate::cgroup::PsiResource::Io, open_id),
+            Some(None),
+            "drained CQ retry must publish multishot CQE and consume PSI trigger once"
+        );
+        assert_eq!(
+            ring.ring_pages.load_u32_acquire(RING_OFF_CQ_TAIL),
+            Some(1),
+            "multishot CQE must be written to CQ ring"
+        );
+
+        // One-shot async POLL_ADD CQ-full preservation + immediate POLL_ADD CQ-full preservation:
+        // Replace multishot req 1 with one-shot req 2 (reusing its single subscription + active poll count).
+        ring.async_reqs.lock().clear();
+        ring.async_reqs
+            .lock()
+            .try_push(make_poll_req(2, 0xAA02, false))
+            .expect("push oneshot");
+        let gen2 = fire_psi(2);
+        saturate_cq();
+        let _ = check_async_polls_and_timeouts(&ring);
+        assert_eq!(
+            cg.probe_psi_trigger_gen(crate::cgroup::PsiResource::Io, open_id),
+            Some(Some(gen2)),
+            "saturated CQ must NOT consume PSI pending_gen on one-shot async POLL_ADD"
+        );
+        // Immediate POLL_ADD publication under saturated CQ must also preserve `gen2`:
+        let dummy_sqe = IoUringSqe {
+            opcode: IORING_OP_POLL_ADD,
+            flags: 0,
+            ioprio: 0,
+            fd: 3,
+            off: 0,
+            addr: 0,
+            len: 0,
+            op_flags: crate::poll::POLLPRI as u32,
+            user_data: 0xAA03,
+            buf_index: 0,
+            personality: 0,
+            splice_fd_in: 0,
+            addr3: 0,
+            pad2: 0,
+        };
+        assert!(
+            !publish_sqe_cqe(
+                &ring,
+                &dummy_sqe,
+                crate::poll::POLLPRI as i32,
+                0,
+                false,
+                None
+            ),
+            "immediate publish_sqe_cqe must fail when CQ + overflow are saturated"
+        );
+        assert_eq!(
+            cg.probe_psi_trigger_gen(crate::cgroup::PsiResource::Io, open_id),
+            Some(Some(gen2)),
+            "failed immediate publish_sqe_cqe must preserve PSI pending_gen"
+        );
+        // Drain CQ and publish -> now consumes `gen2` once:
+        drain_cq();
+        assert!(publish_sqe_cqe(
+            &ring,
+            &dummy_sqe,
+            crate::poll::POLLPRI as i32,
+            0,
+            false,
+            None,
+        ));
+        assert!(cg.consume_psi_trigger_if_gen(crate::cgroup::PsiResource::Io, open_id, gen2));
+        assert_eq!(
+            cg.probe_psi_trigger_gen(crate::cgroup::PsiResource::Io, open_id),
+            Some(None)
+        );
+        drop(fixture);
     }
 }

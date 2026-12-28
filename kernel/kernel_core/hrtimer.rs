@@ -926,11 +926,11 @@ impl HrTimerSleepGuard {
 
     fn set_sleep_until_ns(&self, deadline_mono_ns: u64) {
         if let Some(pid) = self.pid {
+            let now_tick = crate::time::get_ticks();
             let _ = crate::process::with_process_ref(pid, |proc_arc| {
                 proc_arc
                     .lock()
-                    .sleep_until_ns
-                    .store(deadline_mono_ns, Ordering::Release);
+                    .set_sleep_until_ns_locked(deadline_mono_ns, now_tick);
             });
         }
     }

@@ -13817,6 +13817,66 @@ impl Process {
         self.active_sleep_deadline(now_tick).is_some()
     }
 
+    /// Returns `true` iff this task is effectively runnable for scheduler and
+    /// PSI `full` accounting: in `Running` or `Ready` state, not scheduler-stopped,
+    /// and not parked on an active sleep deadline (`sleep_until_tick` / `sleep_until_ns`).
+    #[inline]
+    pub fn is_effectively_runnable_at(&self, now_tick: u64) -> bool {
+        matches!(self.state, ProcessState::Running | ProcessState::Ready)
+            && !self.is_sched_stopped()
+            && self.active_sleep_deadline(now_tick).is_none()
+    }
+
+    /// Update `sleep_until_tick` under the PCB lock and notify PSI if this
+    /// task's effective runnable state transitions.
+    #[inline]
+    pub fn set_sleep_until_tick_locked(&self, wake_tick: u64, now_tick: u64) {
+        let was_runnable = self.is_effectively_runnable_at(now_tick);
+        self.sleep_until_tick.store(wake_tick, Ordering::Release);
+        let now_runnable = self.is_effectively_runnable_at(now_tick);
+        if was_runnable && !now_runnable {
+            crate::cgroup::on_task_left_runnable_pid_irqsafe(self.cgroup_id, Some(self.pid as u64));
+        } else if !was_runnable && now_runnable {
+            crate::cgroup::on_task_became_runnable_pid_irqsafe(
+                self.cgroup_id,
+                Some(self.pid as u64),
+            );
+        }
+    }
+
+    /// Update `sleep_until_ns` under the PCB lock and notify PSI if this
+    /// task's effective runnable state transitions.
+    #[inline]
+    pub fn set_sleep_until_ns_locked(&self, wake_ns: u64, now_tick: u64) {
+        let was_runnable = self.is_effectively_runnable_at(now_tick);
+        self.sleep_until_ns.store(wake_ns, Ordering::Release);
+        let now_runnable = self.is_effectively_runnable_at(now_tick);
+        if was_runnable && !now_runnable {
+            crate::cgroup::on_task_left_runnable_pid_irqsafe(self.cgroup_id, Some(self.pid as u64));
+        } else if !was_runnable && now_runnable {
+            crate::cgroup::on_task_became_runnable_pid_irqsafe(
+                self.cgroup_id,
+                Some(self.pid as u64),
+            );
+        }
+    }
+
+    /// Clear both `sleep_until_tick` and `sleep_until_ns` under the PCB lock
+    /// and notify PSI if the task becomes effectively runnable.
+    #[inline]
+    pub fn clear_sleep_deadlines_locked(&self, now_tick: u64) {
+        let was_runnable = self.is_effectively_runnable_at(now_tick);
+        self.sleep_until_tick.store(0, Ordering::Release);
+        self.sleep_until_ns.store(0, Ordering::Release);
+        self.clear_sleep_mode();
+        if !was_runnable && self.is_effectively_runnable_at(now_tick) {
+            crate::cgroup::on_task_became_runnable_pid_irqsafe(
+                self.cgroup_id,
+                Some(self.pid as u64),
+            );
+        }
+    }
+
     /// Returns `true` when in uninterruptible sleep mode (`sleep_mode == 2`).
     #[inline]
     pub fn is_sleep_uninterruptible(&self) -> bool {
@@ -14116,14 +14176,18 @@ impl Process {
     #[inline]
     pub fn enter_ready_at(&mut self, now_tick: u64) {
         let on_cpu = self.on_cpu.load(Ordering::Acquire);
+        let was_effectively_runnable = self.is_effectively_runnable_at(now_tick);
         let waking_from_non_runnable = matches!(
             self.state,
             ProcessState::Blocked | ProcessState::Sleeping | ProcessState::Stopped
         ) || self.stopped;
         let starts_new_epoch = self.state != ProcessState::Ready || self.stopped || on_cpu;
         self.state = ProcessState::Ready;
-        if waking_from_non_runnable {
-            crate::cgroup::on_task_became_runnable_irqsafe(self.cgroup_id);
+        if !was_effectively_runnable && self.is_effectively_runnable_at(now_tick) {
+            crate::cgroup::on_task_became_runnable_pid_irqsafe(
+                self.cgroup_id,
+                Some(self.pid as u64),
+            );
         }
         if !(self.is_sleep_uninterruptible() && self.active_sleep_deadline(now_tick).is_some()) {
             if let Some(ref wd) = self.watchdog_handle {
@@ -14148,8 +14212,15 @@ impl Process {
     /// Constructor/fork preparation time is not scheduler queue residence.
     #[inline]
     pub fn publish_ready_at(&mut self, now_tick: u64) {
+        let was_effectively_runnable = self.is_effectively_runnable_at(now_tick);
         self.state = ProcessState::Ready;
         self.procfs_unpublished = false;
+        if !was_effectively_runnable && self.is_effectively_runnable_at(now_tick) {
+            crate::cgroup::on_task_became_runnable_pid_irqsafe(
+                self.cgroup_id,
+                Some(self.pid as u64),
+            );
+        }
         self.wait_ticks = 0;
         self.wait_age_tick = now_tick;
         note_publication(self.pid);
@@ -14169,10 +14240,10 @@ impl Process {
     /// Mark a task blocked and exclude the blocked interval.
     #[inline]
     pub fn enter_blocked_at(&mut self, now_tick: u64) {
-        let leaving_runnable = matches!(self.state, ProcessState::Running | ProcessState::Ready);
+        let leaving_runnable = self.is_effectively_runnable_at(now_tick);
         self.state = ProcessState::Blocked;
         if leaving_runnable {
-            crate::cgroup::on_task_left_runnable_irqsafe(self.cgroup_id);
+            crate::cgroup::on_task_left_runnable_pid_irqsafe(self.cgroup_id, Some(self.pid as u64));
         }
         if self.sched_policy == crate::sched_policy::SCHED_DEADLINE {
             self.dl.needs_cbs_wakeup = true;
@@ -14184,14 +14255,29 @@ impl Process {
     /// Mark a task stopped and exclude the stopped interval.
     #[inline]
     pub fn enter_stopped_at(&mut self, now_tick: u64) {
-        let leaving_runnable = matches!(self.state, ProcessState::Running | ProcessState::Ready);
+        let leaving_runnable = self.is_effectively_runnable_at(now_tick);
         self.state = ProcessState::Stopped;
         self.stopped = true;
         if leaving_runnable {
-            crate::cgroup::on_task_left_runnable_irqsafe(self.cgroup_id);
+            crate::cgroup::on_task_left_runnable_pid_irqsafe(self.cgroup_id, Some(self.pid as u64));
         }
         self.wait_ticks = 0;
         self.wait_age_tick = now_tick;
+    }
+
+    /// Transition a task into `ProcessState::Stopped` for ptrace without mutating
+    /// job-control `self.stopped`, emitting the PSI runnable-departure hook if it
+    /// was previously effectively runnable.
+    #[inline]
+    pub(crate) fn transition_to_ptrace_stopped_locked(&mut self, set_ptrace_stopped: bool) {
+        let leaving_runnable = self.is_effectively_runnable_at(crate::get_ticks());
+        if set_ptrace_stopped {
+            self.ptrace_stopped = true;
+        }
+        self.state = ProcessState::Stopped;
+        if leaving_runnable {
+            crate::cgroup::on_task_left_runnable_pid_irqsafe(self.cgroup_id, Some(self.pid as u64));
+        }
     }
 
     /// Keep a fatal exit runnable through any blocking close or probe cleanup.
@@ -23232,13 +23318,12 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
                                         core::mem::take(&mut proc.ptrace_request_stop_sig);
                                     let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
                                     flush_current_fpu_for_ptrace_stop_locked(&mut proc);
-                                    proc.ptrace_stopped = true;
                                     proc.ptrace_in_signal_stop = false;
                                     proc.ptrace_stop_sig = req_sig;
                                     proc.ptrace_stop_event_code = req_ev;
                                     proc.ptrace_stop_pending = true;
                                     proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
-                                    proc.state = ProcessState::Stopped;
+                                    proc.transition_to_ptrace_stopped_locked(true);
                                     notify_tracer = Some((tpid, req_sig, req_ev));
                                 }
                             }
@@ -23247,7 +23332,7 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
                             && !proc.pending_kill.load(Ordering::Acquire)
                             && proc.state != ProcessState::Stopped
                         {
-                            proc.state = ProcessState::Stopped;
+                            proc.transition_to_ptrace_stopped_locked(false);
                         }
                         if refresh_uid_creds.is_some() {
                             StopBarrierState::Wait
@@ -23424,13 +23509,12 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
                                         core::mem::take(&mut proc.ptrace_request_stop_sig);
                                     let req_ev = core::mem::take(&mut proc.ptrace_stop_event_code);
                                     flush_current_fpu_for_ptrace_stop_locked(&mut proc);
-                                    proc.ptrace_stopped = true;
                                     proc.ptrace_in_signal_stop = false;
                                     proc.ptrace_stop_sig = req_sig;
                                     proc.ptrace_stop_event_code = req_ev;
                                     proc.ptrace_stop_pending = true;
                                     proc.ptrace_stop_seq = proc.ptrace_stop_seq.wrapping_add(1);
-                                    proc.state = ProcessState::Stopped;
+                                    proc.transition_to_ptrace_stopped_locked(true);
                                     notify_tracer = Some((tpid, req_sig, req_ev));
                                 }
                             }
@@ -23439,7 +23523,7 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
                             && !proc.pending_kill.load(Ordering::Acquire)
                             && proc.state != ProcessState::Stopped
                         {
-                            proc.state = ProcessState::Stopped;
+                            proc.transition_to_ptrace_stopped_locked(false);
                         }
                         evaluate_stop_barrier_and_sync_iretq_locked(&proc, pid, generation)
                     }
@@ -23878,10 +23962,10 @@ pub fn try_defer_pending_process_exit(pid: ProcessId) -> IrqExitDefer {
     // The queue's NONRUNNABLE claim already excludes scheduler admission.
     // Only after that claim succeeds may the IRQ path consume the request and
     // publish the provisional lifecycle state used by deferred teardown.
-    let leaving_runnable = matches!(proc.state, ProcessState::Running | ProcessState::Ready);
+    let leaving_runnable = proc.is_effectively_runnable_at(crate::get_ticks());
     proc.state = ProcessState::Zombie;
     if leaving_runnable {
-        crate::cgroup::on_task_left_runnable_irqsafe(proc.cgroup_id);
+        crate::cgroup::on_task_left_runnable_pid_irqsafe(proc.cgroup_id, Some(proc.pid as u64));
     }
     proc.dl.release_bandwidth();
     proc.exit_code = Some(exit_code);
@@ -31884,10 +31968,10 @@ fn claim_exit_locked(proc: &mut Process) -> bool {
 
 fn publish_zombie_locked(proc: &mut Process, exit_code: i32) {
     debug_assert!(proc.teardown_claimed.load(Ordering::Acquire));
-    let leaving_runnable = matches!(proc.state, ProcessState::Running | ProcessState::Ready);
+    let leaving_runnable = proc.is_effectively_runnable_at(crate::get_ticks());
     proc.state = ProcessState::Zombie;
     if leaving_runnable {
-        crate::cgroup::on_task_left_runnable_irqsafe(proc.cgroup_id);
+        crate::cgroup::on_task_left_runnable_pid_irqsafe(proc.cgroup_id, Some(proc.pid as u64));
     }
     proc.dl.release_bandwidth();
     proc.exit_code = Some(exit_code);

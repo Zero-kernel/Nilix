@@ -3166,20 +3166,24 @@ impl OverlayFs {
             let Some(my_id) = tx_id else {
                 return;
             };
-            let promo_if_owned = {
+            let (removed_promo, still_metacopy) = {
                 let mut promos = self.metacopy_promos.lock();
-                if promos.get(&upper_key).is_some_and(|p| p.tx_id == my_id)
-                    && is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper)
-                {
+                let removed = if promos.get(&upper_key).is_some_and(|p| p.tx_id == my_id) {
                     promos.remove(&upper_key)
                 } else {
                     None
-                }
+                };
+                (
+                    removed,
+                    is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper),
+                )
             };
-            if let Some(promo) = promo_if_owned {
-                let _ = cur_upper.truncate(0);
-                if let Some(attr) = restore.and_then(|a| build_promo_restore_attr(a, &promo)) {
-                    let _ = cur_upper.setattr(&attr, &mutation);
+            if let Some(promo) = removed_promo {
+                if still_metacopy {
+                    let _ = cur_upper.truncate(0);
+                    if let Some(attr) = restore.and_then(|a| build_promo_restore_attr(a, &promo)) {
+                        let _ = cur_upper.setattr(&attr, &mutation);
+                    }
                 }
             }
         };
@@ -3291,7 +3295,16 @@ impl OverlayFs {
                     }
                     Ok(_) => {}
                     Err(FsError::NoDevice) => {
-                        // ENXIO from SEEK_DATA: only a trailing hole remains until `staged_size`.
+                        // ENXIO from SEEK_DATA: verify the staged file has not shrunk
+                        // below `staged_size` before treating the suffix as a trailing hole.
+                        if staged
+                            .stat()
+                            .map(|st| st.size < staged_size)
+                            .unwrap_or(true)
+                        {
+                            cleanup_under_topology(Some(tx_id), Some(&restore_attr));
+                            return Err(FsError::Io);
+                        }
                         break;
                     }
                     Err(_) => {
@@ -3387,12 +3400,23 @@ impl OverlayFs {
                 let write_res: Result<(), FsError> = (|| {
                     let topology = crate::topology::write();
                     let mutation = topology.setup(uid, gid);
-                    let still_owner = self
-                        .metacopy_promos
-                        .lock()
-                        .get(&upper_key)
-                        .is_some_and(|p| p.tx_id == tx_id)
-                        && is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper);
+                    let still_metacopy =
+                        is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper);
+                    let still_owner = {
+                        let mut promos = self.metacopy_promos.lock();
+                        if promos.get(&upper_key).is_some_and(|p| p.tx_id == tx_id) {
+                            if still_metacopy {
+                                true
+                            } else {
+                                // Concurrent final unlink/rename-over cleared metacopy:
+                                // release our promotion ownership entry so it never leaks.
+                                let _ = promos.remove(&upper_key);
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
                     if !still_owner {
                         unlink_staged_locked(&mutation);
                         superseded = true;
@@ -3433,17 +3457,19 @@ impl OverlayFs {
         let topology = crate::topology::write();
         let mutation = topology.setup(uid, gid);
         unlink_staged_locked(&mutation);
-        let promo_if_owned = {
+        let (removed_promo, still_metacopy) = {
             let mut promos = self.metacopy_promos.lock();
-            if promos.get(&upper_key).is_some_and(|p| p.tx_id == tx_id)
-                && is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper)
-            {
+            let removed = if promos.get(&upper_key).is_some_and(|p| p.tx_id == tx_id) {
                 promos.remove(&upper_key)
             } else {
                 None
-            }
+            };
+            (
+                removed,
+                is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper),
+            )
         };
-        let Some(promo) = promo_if_owned else {
+        let Some(promo) = removed_promo.filter(|_| still_metacopy) else {
             return Ok(Arc::clone(cur_upper));
         };
         let final_size = staged_size.max(max_written_end);
@@ -4429,6 +4455,10 @@ impl FileSystem for OverlayFs {
                 if upper_target.stat().map(|s| s.nlink == 0).unwrap_or(false) {
                     clear_file_metacopy_cfg(&self.config, &upper_layer.fs, upper_target);
                     clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, upper_target);
+                    let _ = self
+                        .metacopy_promos
+                        .lock()
+                        .remove(&(upper_layer.fs.fs_id(), upper_target.ino()));
                     self.forget_ino(upper_layer.fs.fs_id(), upper_target.ino());
                 }
             }
@@ -4553,6 +4583,10 @@ impl FileSystem for OverlayFs {
                 if is_dir || upper_target.stat().map(|s| s.nlink == 0).unwrap_or(false) {
                     clear_file_metacopy_cfg(&self.config, &upper_layer.fs, upper_target);
                     clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, upper_target);
+                    let _ = self
+                        .metacopy_promos
+                        .lock()
+                        .remove(&(upper_layer.fs.fs_id(), upper_target.ino()));
                     self.forget_ino(upper_layer.fs.fs_id(), upper_target.ino());
                 }
             }
@@ -4935,6 +4969,10 @@ impl FileSystem for OverlayFs {
             if src_is_dir || dest_upper.stat().map(|s| s.nlink == 0).unwrap_or(false) {
                 clear_file_metacopy_cfg(&self.config, &upper_layer.fs, dest_upper);
                 clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, dest_upper);
+                let _ = self
+                    .metacopy_promos
+                    .lock()
+                    .remove(&(upper_layer.fs.fs_id(), dest_upper.ino()));
                 self.forget_ino(upper_layer.fs.fs_id(), dest_upper.ino());
             }
         }
@@ -8806,6 +8844,194 @@ mod tests {
             assert_eq!(
                 &readback, b"FRESH_DATA",
                 "superseded promotion rollback must NEVER truncate competing writer's committed data"
+            );
+        }
+
+        // 4. [A5-M8 / B5-M5 / B5-M6] Concurrent final unlink during active unlocked
+        //    metacopy promotion MUST release `metacopy_promos` (no leaked map entry),
+        //    AND unlocked sparse promotion MUST reject a shrunk staged inode on
+        //    `SEEK_DATA -> Err(NoDevice)` instead of publishing zero-filled holes!
+        {
+            // Create a fresh lower+metacopy file `unlink_me` to test concurrent unlink + shrink:
+            let lower_u = {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(0, 0);
+                let l = lower
+                    .create(
+                        &lower.root_inode(),
+                        "unlink_me",
+                        FileMode::regular(0o644),
+                        &ctx,
+                    )
+                    .expect("lower unlink_me");
+                assert_eq!(l.write_at(0, &[0x55; 4096]), Ok(4096));
+                l
+            };
+            drop(lower_u);
+            let ovl_u = ovl
+                .lookup(&ovl.root_inode(), "unlink_me")
+                .expect("lookup unlink_me");
+            {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(0, 0);
+                ovl_u
+                    .setattr(
+                        &SetAttr {
+                            mode: Some(0o600),
+                            uid: None,
+                            gid: None,
+                            atime: None,
+                            mtime: None,
+                            clear_setid: false,
+                        },
+                        &ctx,
+                    )
+                    .expect("metacopy copy-up unlink_me");
+            }
+            let ovl_u_node = ovl_u
+                .as_any()
+                .downcast_ref::<OverlayInode>()
+                .expect("overlay inode");
+            let cur_upper_u = ovl_u_node
+                .inner
+                .read()
+                .upper
+                .clone()
+                .expect("upper unlink_me");
+            assert!(ovl_u_node.inner.read().metacopy);
+
+            // 4a. [B5-M6] Unlocked sparse promotion rejects shrunk staged inode on SEEK_DATA -> NoDevice:
+            struct ShrinkingSeekStaged {
+                inner: Arc<dyn Inode>,
+            }
+            impl Inode for ShrinkingSeekStaged {
+                fn ino(&self) -> u64 {
+                    self.inner.ino()
+                }
+                fn fs_id(&self) -> u64 {
+                    self.inner.fs_id()
+                }
+                fn stat(&self) -> Result<Stat, FsError> {
+                    self.inner.stat()
+                }
+                fn open(
+                    self: Arc<Self>,
+                    flags: OpenFlags,
+                    prepared: PreparedFileHandle,
+                ) -> Result<FileDescriptor, FsError> {
+                    Arc::clone(&self.inner).open(flags, prepared)
+                }
+                fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize, FsError> {
+                    self.inner.read_at(o, b)
+                }
+                fn write_at(&self, o: u64, b: &[u8]) -> Result<usize, FsError> {
+                    self.inner.write_at(o, b)
+                }
+                fn seek_data(&self, _off: u64) -> Result<u64, FsError> {
+                    // Simulate staged file shrinking right before SEEK_DATA returns ENXIO:
+                    let _ = self.inner.truncate(0);
+                    Err(FsError::NoDevice)
+                }
+                fn as_any(&self) -> &dyn core::any::Any {
+                    self
+                }
+                fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                    self
+                }
+            }
+            let staged_shrink = {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(0, 0);
+                let work_layer = ovl.work_layer().expect("work layer");
+                let s = work_layer
+                    .fs
+                    .create(
+                        &work_layer.root,
+                        "rb_shrink",
+                        FileMode::regular(0o600),
+                        &ctx,
+                    )
+                    .expect("staged rb_shrink");
+                assert_eq!(s.write_at(0, &[0xCC; 4096]), Ok(4096));
+                s
+            };
+            // lint-fallible: BOUNDED(test-only fixture)
+            let hooked_shrink: Arc<dyn Inode> = Arc::new(ShrinkingSeekStaged {
+                inner: staged_shrink,
+            });
+            assert_eq!(
+                ovl.finalize_metacopy_from_staged_unlocked(
+                    ovl_u_node,
+                    &cur_upper_u,
+                    &hooked_shrink,
+                    "rb_shrink",
+                    0,
+                    0,
+                )
+                .err(),
+                Some(FsError::Io),
+                "unlocked sparse promotion must reject shrunk staged inode instead of publishing holes"
+            );
+            assert!(ovl_u_node.inner.read().metacopy);
+            assert!(
+                ovl.metacopy_promos.lock().is_empty(),
+                "failed promotion must release metacopy_promos entry"
+            );
+
+            // 4b. [A5-M8 / B5-M5] Concurrent final unlink clearing metacopy xattr mid-promotion
+            //     must NOT leak `metacopy_promos`!
+            let staged_unlink = {
+                let topo = crate::topology::write();
+                let ctx = topo.setup(0, 0);
+                let work_layer = ovl.work_layer().expect("work layer");
+                let s = work_layer
+                    .fs
+                    .create(
+                        &work_layer.root,
+                        "rb_unlink",
+                        FileMode::regular(0o600),
+                        &ctx,
+                    )
+                    .expect("staged rb_unlink");
+                assert_eq!(s.write_at(0, &[0xEE; 4096]), Ok(4096));
+                s
+            };
+            let ovl_cb = Arc::clone(&ovl);
+            let target_ino = ovl_u.ino();
+            // lint-fallible: BOUNDED(test-only fixture)
+            let hooked_unlink: Arc<dyn Inode> = Arc::new(HookedStaged {
+                inner: staged_unlink,
+                on_read: Mutex::new(Some(alloc::boxed::Box::new(move || {
+                    // Concurrent final unlink removes upper link and clears metacopy xattr:
+                    let topo = crate::topology::write();
+                    let ctx = topo.setup(0, 0);
+                    ovl_cb
+                        .unlink(
+                            &ovl_cb.root_inode(),
+                            "unlink_me",
+                            target_ino,
+                            Some(false),
+                            &ctx,
+                        )
+                        .expect("concurrent unlink");
+                    Err(FsError::Io)
+                }))),
+            });
+            assert_eq!(
+                ovl.finalize_metacopy_from_staged_unlocked(
+                    ovl_u_node,
+                    &cur_upper_u,
+                    &hooked_unlink,
+                    "rb_unlink",
+                    0,
+                    0,
+                )
+                .err(),
+                Some(FsError::Io)
+            );
+            assert!(
+                ovl.metacopy_promos.lock().is_empty(),
+                "concurrent final unlink during promotion must leave metacopy_promos empty"
             );
         }
     }

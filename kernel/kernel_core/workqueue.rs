@@ -1834,6 +1834,77 @@ impl WorkqueueCore {
         notify_wait_key(self.wait_key());
     }
 
+    /// Non-blocking, zero-allocation wake for worker threads sleeping on `wait_q`.
+    #[inline]
+    fn try_notify_waiters_nonblocking(&self) -> bool {
+        let q_ok = crate::syscall::try_wake_all_socket_waiters(&self.wait_q);
+        let k_ok = crate::wait_key::try_notify_wait_key(self.wait_key());
+        q_ok && k_ok
+    }
+
+    /// Pre-reserve `pending` deque capacity in task context so softirq /
+    /// deferred callers can enqueue items without allocating under locks.
+    fn try_preallocate_pending(&self, min_cap: usize) -> Result<(), WorkqueueError> {
+        let target = min_cap.min(self.config.max_pending);
+        let mut inner = self.inner.lock();
+        if inner.pending.capacity() < target {
+            let additional = target.saturating_sub(inner.pending.len());
+            inner
+                .pending
+                .try_reserve_exact(additional)
+                .map_err(|_| WorkqueueError::OutOfMemory)?;
+        }
+        Ok(())
+    }
+
+    /// Strictly non-blocking, zero-allocation work submission for softirq /
+    /// deferred wait-key notification hooks:
+    /// - Never spawns workers or blocks in `ensure_auto_workers()`.
+    /// - Never acquires blocking `self.inner.lock()`.
+    /// - Never allocates heap memory (requires preallocated `pending` capacity).
+    /// - Never invokes blocking `wake_all()` or `notify_wait_key()`.
+    ///
+    /// Returns `Ok((work_id, waiters_notified))` when the work item was durably
+    /// enqueued; returns `Err(WorkqueueError::QueueFull)` if workers are not
+    /// live, `self.inner` is contended, or preallocated capacity is exhausted.
+    fn try_queue_work_nonblocking(
+        self: &Arc<Self>,
+        func: WorkFn,
+        arg: usize,
+    ) -> Result<(WorkId, bool), WorkqueueError> {
+        if !self.workers_started.load(Ordering::Acquire) {
+            return Err(WorkqueueError::QueueFull);
+        }
+        let Some(mut inner) = self.inner.try_lock() else {
+            return Err(WorkqueueError::QueueFull);
+        };
+        if inner.draining {
+            return Err(WorkqueueError::Draining);
+        }
+        if inner.live_workers == 0
+            || inner.pending.len() >= self.config.max_pending
+            || inner.pending.len() >= inner.pending.capacity()
+        {
+            return Err(WorkqueueError::QueueFull);
+        }
+        let id = alloc_work_id()?;
+        inner.next_seq = inner.next_seq.saturating_add(1);
+        let seq = inner.next_seq;
+        inner
+            .pending
+            .try_push_back(PendingWork {
+                id,
+                seq,
+                eligible_at_ms: 0,
+                func,
+                arg,
+            })
+            .map_err(|_| WorkqueueError::OutOfMemory)?;
+        drop(inner);
+        let woken = self.try_notify_waiters_nonblocking();
+        Ok((id, woken))
+    }
+
     #[inline]
     pub fn workers_started(&self) -> bool {
         self.workers_started.load(Ordering::Acquire)
@@ -2424,6 +2495,45 @@ impl Workqueue {
     /// Enqueue an immediate work item. Fallible under backpressure or heap exhaustion.
     pub fn queue_work(&self, func: WorkFn, arg: usize) -> Result<WorkId, WorkqueueError> {
         self.core.queue_work(func, arg)
+    }
+
+    /// Pre-reserve immediate pending capacity in task context for non-blocking producers.
+    pub fn try_preallocate_pending(&self, min_cap: usize) -> Result<(), WorkqueueError> {
+        self.core.try_preallocate_pending(min_cap)
+    }
+
+    /// Strictly non-blocking, zero-allocation work submission for deferred/softirq hooks.
+    pub fn try_queue_work_nonblocking(
+        &self,
+        func: WorkFn,
+        arg: usize,
+    ) -> Result<(WorkId, bool), WorkqueueError> {
+        self.core.try_queue_work_nonblocking(func, arg)
+    }
+
+    /// Non-blocking, zero-allocation wake for sleeping workers.
+    pub fn try_notify_waiters_nonblocking(&self) -> bool {
+        self.core.try_notify_waiters_nonblocking()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_test_virtual_worker_ready(&self, ready: bool) {
+        let mut inner = self.core.inner.lock();
+        if ready {
+            if inner.live_workers == 0 {
+                inner.live_workers = 1;
+            }
+            self.core.workers_started.store(true, Ordering::Release);
+        } else {
+            inner.live_workers = 0;
+            self.core.workers_started.store(false, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_test_pending_items(&self) {
+        let mut inner = self.core.inner.lock();
+        while inner.pending.pop_front_retaining_capacity().is_some() {}
     }
 
     /// Enqueue a delayed work item to become runnable at `now_ms + delay_ms`.

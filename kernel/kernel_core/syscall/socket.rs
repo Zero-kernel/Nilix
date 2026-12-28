@@ -283,6 +283,45 @@ impl SocketWaiters {
         count
     }
 
+    pub(super) fn peek_batch(
+        &self,
+        queue_addr: usize,
+        out: &mut [(usize, ProcessId, u64)],
+    ) -> (usize, bool) {
+        if self.active_count == 0 || out.is_empty() {
+            return (0, false);
+        }
+        let mut count = 0usize;
+        let limit = self.high_water;
+        for i in 0..limit {
+            if self.slots[i].is_occupied() && self.slots[i].queue_addr == queue_addr {
+                if count >= out.len() {
+                    return (count, true);
+                }
+                out[count] = (i, self.slots[i].pid, self.slots[i].generation);
+                count += 1;
+            }
+        }
+        (count, false)
+    }
+
+    pub(super) fn clear_slot_if_matching(
+        &mut self,
+        idx: usize,
+        queue_addr: usize,
+        pid: ProcessId,
+        generation: u64,
+    ) {
+        if idx < self.slots.len()
+            && self.slots[idx].is_occupied()
+            && self.slots[idx].queue_addr == queue_addr
+            && self.slots[idx].pid == pid
+            && self.slots[idx].generation == generation
+        {
+            self.clear_slot(idx);
+        }
+    }
+
     /// Check and wake timed-out waiters. Called from the timer interrupt.
     pub(super) fn check_timeouts(&mut self, current_ticks: u64) {
         if self.active_count == 0 {
@@ -1500,6 +1539,91 @@ fn sleep_current_bounded_step(
 /// Called during kernel initialization after process module is ready.
 pub fn register_socket_hooks() {
     net::register_socket_wait_hooks(&KERNEL_SOCKET_WAIT_HOOKS);
+}
+
+/// Non-blocking, zero-allocation wake for a [`net::WaitQueue`].
+///
+/// Always bumps the queue's monotonic wake epoch (`SeqCst`), then uses strictly
+/// `try_lock()` / `try_get_process()` to wake queued waiters without spinning
+/// or re-entering blocking wait-key hooks. Returns `false` if any lock was
+/// contended (leaving unwoken waiters registered for deferred retry).
+pub(crate) fn try_wake_all_socket_waiters(queue: &net::WaitQueue) -> bool {
+    queue.bump_wake_epoch();
+    let mut all_ok = true;
+    if queue.has_waiters() {
+        let queue_addr = queue as *const _ as usize;
+        let now = crate::get_ticks();
+        let mut batch = [(0usize, 0usize, 0u64); 64];
+        let snap = x86_64::instructions::interrupts::without_interrupts(|| {
+            let waiters = SOCKET_WAITERS.try_lock()?;
+            Some(waiters.peek_batch(queue_addr, &mut batch))
+        });
+        let Some((count, truncated)) = snap else {
+            return false;
+        };
+        if truncated {
+            all_ok = false;
+        }
+        let mut cleared = [false; 64];
+        let mut any_cleared = false;
+        for i in 0..count {
+            let (_slot_idx, pid, wait_gen) = batch[i];
+            match crate::process::try_get_process(pid) {
+                None => {
+                    all_ok = false;
+                }
+                Some(None) => {
+                    cleared[i] = true;
+                    any_cleared = true;
+                }
+                Some(Some(proc_arc)) => {
+                    if let Some(mut proc) = proc_arc.try_lock() {
+                        if proc.state == ProcessState::Blocked
+                            && proc
+                                .active_socket_wait_gen
+                                .load(core::sync::atomic::Ordering::Relaxed)
+                                == wait_gen
+                        {
+                            proc.active_socket_wait_gen
+                                .store(0, core::sync::atomic::Ordering::Release);
+                            proc.enter_ready_at(now);
+                            cpu_local::current_cpu()
+                                .set_sched_pending_flag(cpu_local::SCHED_FLAG_WAKE_PREEMPT);
+                        }
+                        cleared[i] = true;
+                        any_cleared = true;
+                    } else {
+                        all_ok = false;
+                    }
+                }
+            }
+        }
+        if any_cleared {
+            let cleared_ok = x86_64::instructions::interrupts::without_interrupts(|| {
+                let Some(mut waiters) = SOCKET_WAITERS.try_lock() else {
+                    return false;
+                };
+                for i in 0..count {
+                    if cleared[i] {
+                        let (slot_idx, pid, wait_gen) = batch[i];
+                        waiters.clear_slot_if_matching(slot_idx, queue_addr, pid, wait_gen);
+                    }
+                }
+                SOCKET_WAITER_COUNT
+                    .store(waiters.active_count, core::sync::atomic::Ordering::Release);
+                true
+            });
+            if !cleared_ok {
+                all_ok = false;
+            }
+        }
+    }
+    let sid = queue.socket_id();
+    if sid != 0 && !crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::InetSocket(sid))
+    {
+        all_ok = false;
+    }
+    all_ok
 }
 
 /// Perform an epoch-aware uninterruptible wait on a [`net::WaitQueue`].
