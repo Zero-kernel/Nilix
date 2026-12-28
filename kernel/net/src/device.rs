@@ -183,8 +183,10 @@ pub enum TxError {
     /// does not return it for live namespaces — it parks the frame and
     /// probes instead (retransmit-on-learn, drop-on-expiry).
     NeighborUnresolved,
-    /// Buffer is invalid (too large, misaligned, etc.).
+    /// Buffer is invalid (malformed header, misaligned, etc.).
     InvalidBuffer,
+    /// Packet exceeds the egress interface or path MTU (`EMSGSIZE`).
+    MessageTooLarge,
     /// Ordinary heap/admission failed while preparing the packet owner.
     NoMemory,
     /// DMA/network buffer ownership could not be obtained.

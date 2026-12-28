@@ -3566,6 +3566,7 @@ pub(super) fn tx_error_to_syscall(err: net::TxError) -> SyscallError {
         // only through resolution seams and the pre-registration window.
         net::TxError::NeighborUnresolved => SyscallError::EHOSTUNREACH,
         net::TxError::InvalidBuffer => SyscallError::EINVAL,
+        net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
         net::TxError::NoMemory => SyscallError::ENOMEM,
         net::TxError::NoBuffers => SyscallError::ENOBUFS,
         net::TxError::IoError => SyscallError::EIO,
