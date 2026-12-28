@@ -80,7 +80,7 @@ fn map_block_err(err: BlockError) -> FsError {
     match err {
         BlockError::NoMem => FsError::NoMem,
         BlockError::Invalid => FsError::Invalid,
-        BlockError::Busy => FsError::Busy,
+        BlockError::Busy | BlockError::Suspended => FsError::Busy,
         BlockError::ReadOnly => FsError::ReadOnly,
         BlockError::NotSupported => FsError::NotSupported,
         _ => FsError::Io,
@@ -1592,6 +1592,10 @@ impl FileSystem for Iso9660Fs {
                     .is_some_and(|p| p.starts_with("loop")))
     }
 
+    fn visit_backing_block_devices(&self, visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {
+        visit(&self.dev);
+    }
+
     fn root_inode(&self) -> Arc<dyn Inode> {
         self.root_inode
             .lock()
@@ -2267,6 +2271,7 @@ mod tests {
     #[test]
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
     fn iso9660_rock_ridge_dirs_files_symlinks_and_2048b_sectors() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
         let total_blocks = 24u32;
         let mut img = alloc::vec![0u8; (total_blocks as usize) * ISO_BLOCK_SIZE];
         // Sector 16: PVD, Sector 17: Terminator, Sector 18: Root dir, Sector 19: Subdir `live`,
@@ -2417,6 +2422,7 @@ mod tests {
     #[test]
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
     fn iso9660_joliet_utf16be_fallback_on_512b_sectors() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
         let total_blocks = 24u32;
         let mut img = alloc::vec![0u8; (total_blocks as usize) * ISO_BLOCK_SIZE];
         // Sector 16: PVD (no Rock Ridge), Sector 17: Joliet SVD, Sector 18: Terminator
@@ -2492,6 +2498,7 @@ mod tests {
     #[test]
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
     fn iso9660_rejects_corrupt_pvd_and_oob_extents() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
         // Missing CD001 signature
         let bad_dev: Arc<dyn BlockDevice> = Arc::new(MemOpticalDisk {
             name: "sr_bad0",
@@ -2593,6 +2600,7 @@ mod tests {
     #[test]
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test for #466 vfs-otherfs-18)
     fn crafted_iso_ce_storm_is_bounded_by_ce_budget_name_filter_and_sector_cache() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
         use core::sync::atomic::{AtomicUsize, Ordering};
 
         struct CountingOpticalDisk {
