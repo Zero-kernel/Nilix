@@ -2024,46 +2024,77 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
 
     // Pass 2: apply new nice value and recompute scheduler priority while
     // preserving RT / SCHED_IDLE / SCHED_DEADLINE scheduling policies.
+    // Batch notifications in 64-PID slices (dropping `PROCESS_TABLE` between
+    // batches) so bulk `setpriority` over >64 matching tasks never drops
+    // `notify_sched_param_changed` or remote settlement reschedule kicks
+    // (A8-MAJOR-06).
     let mut any_changed = false;
-    let mut changed_pids = [0usize; 64];
-    let mut changed_len = 0usize;
-    for slot in table.iter() {
-        let Some(proc_arc) = slot else {
-            continue;
-        };
-        let mut p = proc_arc.lock();
-        if !process_matches_priority_target(&p, &ctx, &target) {
-            continue;
-        }
-        if p.nice != new_nice {
-            let _ = crate::process::settle_exec_for_sched_param_locked(&mut p);
-            any_changed = true;
-            p.nice = new_nice;
-            let sched_prio =
-                sched_compute_effective_priority(p.sched_policy, p.sched_rt_priority, new_nice);
-            p.priority = sched_prio;
-            p.base_dynamic_priority = sched_prio;
-            p.recompute_effective_priority();
-            p.refresh_eevdf_weight();
-            if matches!(
-                crate::sched_policy::classify_task(p.sched_policy, false),
-                crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
-            ) && !p.eevdf.needs_vruntime_place
-            {
-                p.eevdf.recompute_vdeadline_for_remaining();
+    let mut next_slot = 0usize;
+    let mut table_opt = Some(table);
+    while let Some(table) = table_opt.take() {
+        let mut changed_pids = [0usize; 64];
+        let mut changed_len = 0usize;
+        let mut kick_mask = 0u64;
+        let mut hit_batch_limit = false;
+        let now_mono_ns = crate::time::monotonic_ns();
+        let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+        for (slot_idx, slot) in table.iter().enumerate().skip(next_slot) {
+            let Some(proc_arc) = slot else {
+                continue;
+            };
+            let mut p = proc_arc.lock();
+            if !process_matches_priority_target(&p, &ctx, &target) {
+                continue;
             }
-            if changed_len < changed_pids.len() {
+            if p.nice != new_nice {
+                if let Some(outcome) =
+                    crate::process::settle_exec_for_sched_param_locked_at_with_outcome(
+                        &mut p,
+                        now_mono_ns,
+                        now_budget_ns,
+                    )
+                {
+                    if outcome.need_kick && outcome.owner_cpu < 64 {
+                        kick_mask |= 1u64 << outcome.owner_cpu;
+                    }
+                }
+                any_changed = true;
+                p.nice = new_nice;
+                let sched_prio =
+                    sched_compute_effective_priority(p.sched_policy, p.sched_rt_priority, new_nice);
+                p.priority = sched_prio;
+                p.base_dynamic_priority = sched_prio;
+                p.recompute_effective_priority();
+                p.refresh_eevdf_weight();
+                if matches!(
+                    crate::sched_policy::classify_task(p.sched_policy, false),
+                    crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
+                ) && !p.eevdf.needs_vruntime_place
+                {
+                    p.eevdf.recompute_vdeadline_for_remaining();
+                }
                 changed_pids[changed_len] = p.pid;
                 changed_len += 1;
+                if changed_len == changed_pids.len() {
+                    next_slot = slot_idx + 1;
+                    hit_batch_limit = true;
+                    break;
+                }
             }
         }
-    }
-    drop(table);
-    if any_changed {
-        crate::process::bump_syscall_slow_event_seq();
+        drop(table);
+        if kick_mask != 0 {
+            crate::process::notify_cpuset_kick_cpus(kick_mask);
+        }
         for &pid in &changed_pids[..changed_len] {
             crate::scheduler_hook::notify_sched_param_changed(pid);
         }
+        if hit_batch_limit {
+            table_opt = Some(crate::process::PROCESS_TABLE.lock());
+        }
+    }
+    if any_changed {
+        crate::process::bump_syscall_slow_event_seq();
     }
 
     Ok(0)
@@ -2551,10 +2582,12 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
         } else {
             t.reset_time_slice();
         }
-        t.refresh_eevdf_weight();
         if policy_or_prio_changed {
+            t.refresh_eevdf_weight();
             let old_base_class = crate::sched_policy::classify_task(old_policy, false);
             let new_base_class = crate::sched_policy::classify_task(base_policy, false);
+            let is_active_on_cpu =
+                t.eevdf.is_exec_active() && t.on_cpu.load(core::sync::atomic::Ordering::Acquire);
             if crate::sched_policy::is_rt_class_policy(base_policy) {
                 t.eevdf.rt_enqueue_seq = 0;
                 let ext = t.exec_ext_mut();
@@ -2565,10 +2598,24 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
                 if was_rt {
                     t.eevdf.vlag = 0;
                 }
+                let preserve_pi_fallback = is_active_on_cpu
+                    && !was_rt
+                    && matches!(
+                        old_base_class,
+                        crate::sched_policy::SchedClass::Fair
+                            | crate::sched_policy::SchedClass::Idle
+                    )
+                    && matches!(
+                        new_base_class,
+                        crate::sched_policy::SchedClass::Fair
+                            | crate::sched_policy::SchedClass::Idle
+                    );
                 let ext = t.exec_ext_mut();
                 ext.unplaced_fair_exec_ns = 0;
                 ext.unplaced_fair_vruntime_ns = 0;
-                ext.exec_pi_fallback_until_ns = 0;
+                if !preserve_pi_fallback {
+                    ext.exec_pi_fallback_until_ns = 0;
+                }
                 t.eevdf.needs_vruntime_place = true;
             } else if !t.eevdf.needs_vruntime_place {
                 // Class-preserving Fair-to-Fair transition (SCHED_OTHER <-> SCHED_BATCH):
@@ -2578,8 +2625,9 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
                 t.time_slice = (t.eevdf.slice_remaining_ns / 1_000_000).max(1) as u32;
             }
             // Rebuild PI-fallback throttle snapshot if this active task retains
-            // an RT PI donation across a base-class transition (A6-MAJOR-05 / B6-M01).
-            if t.eevdf.is_exec_active() && t.on_cpu.load(core::sync::atomic::Ordering::Acquire) {
+            // an RT PI donation across a base-class transition (A6-MAJOR-05 /
+            // B6-M01 / A8-MAJOR-04).
+            if is_active_on_cpu {
                 let owner_cpu = if crate::process::current_pid() == Some(t.pid) {
                     cpu_local::current_cpu_id()
                 } else {
@@ -2717,6 +2765,8 @@ fn apply_sched_setattr_queue_transition(
 ) {
     let old_base_class = crate::sched_policy::classify_task(old_policy, false);
     let new_base_class = crate::sched_policy::classify_task(new_policy, false);
+    let is_active_on_cpu =
+        t.eevdf.is_exec_active() && t.on_cpu.load(core::sync::atomic::Ordering::Acquire);
     if crate::sched_policy::is_rt_class_policy(new_policy) {
         if rt_order_changed {
             t.eevdf.rt_enqueue_seq = 0;
@@ -2734,10 +2784,22 @@ fn apply_sched_setattr_queue_transition(
         if was_rt {
             t.eevdf.vlag = 0;
         }
+        let preserve_pi_fallback = is_active_on_cpu
+            && !was_rt
+            && matches!(
+                old_base_class,
+                crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
+            )
+            && matches!(
+                new_base_class,
+                crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
+            );
         let ext = t.exec_ext_mut();
         ext.unplaced_fair_exec_ns = 0;
         ext.unplaced_fair_vruntime_ns = 0;
-        ext.exec_pi_fallback_until_ns = 0;
+        if !preserve_pi_fallback {
+            ext.exec_pi_fallback_until_ns = 0;
+        }
         t.eevdf.needs_vruntime_place = true;
     } else if !t.eevdf.needs_vruntime_place {
         // Class-preserving Fair-to-Fair transition (nice/uclamp or
@@ -2751,8 +2813,8 @@ fn apply_sched_setattr_queue_transition(
     // Rebuild PI-fallback throttle snapshot using the SAME settlement timestamp
     // (`rt_now_ns`) so a replenishment boundary between settlement and queue
     // transition can never erase an outstanding pre-replenishment Fair prefix
-    // (A6-MAJOR-05 / B6-M01 / A7-MAJOR-04 / B7-M01 / C7-M4).
-    if t.eevdf.is_exec_active() && t.on_cpu.load(core::sync::atomic::Ordering::Acquire) {
+    // (A6-MAJOR-05 / B6-M01 / A7-MAJOR-04 / B7-M01 / C7-M4 / A8-MAJOR-04).
+    if is_active_on_cpu {
         let owner_cpu = if crate::process::current_pid() == Some(t.pid) {
             cpu_local::current_cpu_id()
         } else {
@@ -3085,7 +3147,9 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
             } else {
                 t.reset_time_slice();
             }
-            t.refresh_eevdf_weight();
+            if policy_or_prio_changed || old_nice != new_nice {
+                t.refresh_eevdf_weight();
+            }
             if policy_or_prio_changed {
                 apply_sched_setattr_queue_transition(
                     t,
@@ -3400,7 +3464,9 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
         } else {
             t.reset_time_slice();
         }
-        t.refresh_eevdf_weight();
+        if policy_or_prio_changed || old_nice != new_nice {
+            t.refresh_eevdf_weight();
+        }
         if policy_or_prio_changed {
             apply_sched_setattr_queue_transition(
                 &mut t,

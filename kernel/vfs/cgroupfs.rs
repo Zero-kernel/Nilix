@@ -1671,18 +1671,24 @@ impl CgroupCtrlInode {
         pid: usize,
         sample_exec_clock: &mut impl FnMut() -> (u64, u64),
         sample_flush_clock: &mut impl FnMut() -> u64,
-    ) -> (bool, Option<usize>) {
+    ) -> (
+        bool,
+        Option<kernel_core::sched_policy::RemoteSettleOutcome>,
+        Option<u64>,
+    ) {
         let is_self = kernel_core::process::current_pid() == Some(pid);
         let (now_mono_ns, now_budget_ns) = sample_exec_clock();
-        let remote_cpu = kernel_core::process::settle_exec_for_cgroup_migrate_locked_at(
-            proc_guard,
-            now_mono_ns,
-            now_budget_ns,
-        );
+        let remote_outcome =
+            kernel_core::process::settle_exec_for_cgroup_migrate_locked_at_with_outcome(
+                proc_guard,
+                now_mono_ns,
+                now_budget_ns,
+            );
         let debts = kernel_core::process::take_cgroup_debts_locked(proc_guard);
         let flush_now_ns = sample_flush_clock();
-        kernel_core::process::flush_cgroup_debt_snapshot(debts, flush_now_ns);
-        (is_self, remote_cpu)
+        let source_throttled =
+            kernel_core::process::flush_cgroup_debt_snapshot_with_throttle(debts, flush_now_ns);
+        (is_self, remote_outcome, source_throttled)
     }
 
     fn write_content(&self, data: &str) -> Result<(), FsError> {
@@ -1961,17 +1967,38 @@ impl CgroupCtrlInode {
                 // synchronously flush deferred source debt BEFORE `migrate_task`
                 // releases `from_id`'s membership freeze so a concurrent rmdir
                 // cannot drop the source cgroup before its cpuacct/quota debt lands.
-                let (is_self, remote_cpu) = Self::settle_and_flush_source_cgroup_for_procs_locked(
-                    &mut proc_guard,
-                    pid,
-                    &mut sample_exec_clock,
-                    &mut sample_flush_clock,
-                );
+                let (is_self, remote_outcome, source_throttled) =
+                    Self::settle_and_flush_source_cgroup_for_procs_locked(
+                        &mut proc_guard,
+                        pid,
+                        &mut sample_exec_clock,
+                        &mut sample_flush_clock,
+                    );
 
                 if let Err(error) = cgroup::migrate_task(pid as u64, from_id, self.cgroup_id) {
                     cgroup::uncharge_memory(self.cgroup_id, total_charged_bytes);
                     cgroup::uncharge_fds(self.cgroup_id, fd_count);
                     drop(proc_guard);
+                    // Deliver any already-committed rescheduling obligation from
+                    // pre-migration settlement or source-cgroup debt flush even
+                    // though `migrate_task` failed (A8-MAJOR-05).
+                    if is_self {
+                        if source_throttled.is_some() {
+                            kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+                        }
+                    } else if let Some(out) = remote_outcome {
+                        if let Some(until) = source_throttled {
+                            cgroup::note_throttle_expiry_on_cpu(out.owner_cpu, until);
+                        }
+                        if out.need_kick || source_throttled.is_some() {
+                            if out.owner_cpu < 64 {
+                                kernel_core::process::notify_cpuset_kick_cpus(
+                                    1u64 << out.owner_cpu,
+                                );
+                            }
+                            kernel_core::scheduler_hook::notify_sched_param_changed(pid);
+                        }
+                    }
                     return Err(match error {
                         CgroupError::Busy => FsError::Busy,
                         CgroupError::PidsLimitExceeded => FsError::NoSpace,
@@ -1998,7 +2025,10 @@ impl CgroupCtrlInode {
                     // before returning to userspace, persisting across transient
                     // scheduler lock contention.
                     kernel_core::scheduler_hook::mark_mandatory_desched_retry();
-                } else if remote_cpu.is_some() {
+                } else if let Some(out) = remote_outcome {
+                    if out.need_kick && out.owner_cpu < 64 {
+                        kernel_core::process::notify_cpuset_kick_cpus(1u64 << out.owner_cpu);
+                    }
                     kernel_core::scheduler_hook::notify_sched_param_changed(pid);
                 }
                 cgroup::notify_task_migrated_cpuset(self.cgroup_id, is_self);

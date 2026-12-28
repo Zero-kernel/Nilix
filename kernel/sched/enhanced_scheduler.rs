@@ -3055,6 +3055,7 @@ impl Scheduler {
         let mut peer_idle_weight: u64 = 0;
         let mut all_idle: [(i64, u64); SELECT_VISIT_BUDGET] = [(0, 0); SELECT_VISIT_BUDGET];
         let mut all_idle_len = 0usize;
+        let mut had_placement_contention = false;
         for slot in observed.iter_mut().take(observed_len) {
             let mut drop_contended = false;
             if let Some((cand, pcb, needs_place)) = slot.as_mut() {
@@ -3076,6 +3077,7 @@ impl Scheduler {
                             if live_class != Some(cand.class) {
                                 transient_reject = true;
                                 drop_contended = true;
+                                had_placement_contention = true;
                             } else {
                                 if proc.eevdf.needs_vruntime_place {
                                     let _ = sched_policy::place_eevdf_and_apply_unplaced(
@@ -3089,6 +3091,7 @@ impl Scheduler {
                         } else {
                             transient_reject = true;
                             drop_contended = true;
+                            had_placement_contention = true;
                         }
                     } else {
                         cand.vruntime = target_avg;
@@ -3194,9 +3197,13 @@ impl Scheduler {
                         .store(post_place_idle_avg, Ordering::Release);
                 }
                 // Publish validated queued-only Fair/Idle load snapshot under
-                // `READY_QUEUE[cpu]` (A7-MINOR-04 / B7-M02). Only mark valid on
-                // a complete, unskipped scan; exclude `current_fair` because a
-                // running task can block in-place without bumping `mutation_seq`.
+                // `READY_QUEUE[cpu]` (A7-MINOR-04 / B7-M02 / A8-MINOR-01 /
+                // B8-M02). Only mark valid when THIS single pass visited every
+                // entry in `queue` (`visited == queue.len()`) with zero blind
+                // skips and zero placement drops; a multi-window wrap that sets
+                // `complete_cycle` only inspected the tail window! Exclude
+                // `current_fair` because a running task can block in-place
+                // without bumping `mutation_seq`.
                 let pub_rt_now_ns =
                     sched_policy::rt_clock_now_ns(kernel_core::time::monotonic_ns(), now_ns);
                 let queued_published_load = if all_fair_len > 0 {
@@ -3209,7 +3216,9 @@ impl Scheduler {
                 // SAFETY: caller holds `READY_QUEUE[cpu]`.
                 unsafe {
                     *RQ_PUBLISHED_FAIR_LOAD[cpu].0.get() = PublishedFairLoadSnapshot {
-                        valid: complete_cycle && !scan_had_blind_skip,
+                        valid: visited == queue.len()
+                            && !scan_had_blind_skip
+                            && !had_placement_contention,
                         load: queued_published_load,
                         mutation_seq: queue.mutation_seq,
                         wake_seq: steal_hint::hint().wake_seq(cpu),
@@ -10580,5 +10589,228 @@ mod exact_exec_integration_tests {
         assert_eq!(dst_stats.cpu_time_ns, 1_000_000);
         assert_eq!(dst_stats.cpu_system_ns, 1_000_000);
         assert_eq!(dst_stats.cpu_user_ns, 0);
+
+        // C8-M4: Also exercise the EXACT production migration helper
+        // `process::settle_exec_for_cgroup_migrate_locked_at` (`defer_cgroup_for_blocking_flush = true`)
+        // across two consecutive migrations (`cg_src2` -> `cg_mid2` -> `cg_dst2`),
+        // verifying `cpu_quota_debt_ns == 1_000_000` and
+        // `cpu_quota_unclassified_debt_ns == 1_000_000` before `take_cgroup_debts_locked`,
+        // exact snapshot split, flush, and non-duplicated `(sys, user)` attribution!
+        let cg_src2 = cgroup::create_cgroup(0, cgroup::CgroupControllers::CPU).expect("cg src2");
+        let _g_src2 = CgroupCleanupGuard(cg_src2.id());
+        let cg_mid2 = cgroup::create_cgroup(0, cgroup::CgroupControllers::CPU).expect("cg mid2");
+        let _g_mid2 = CgroupCleanupGuard(cg_mid2.id());
+        let cg_dst2 = cgroup::create_cgroup(0, cgroup::CgroupControllers::CPU).expect("cg dst2");
+        let _g_dst2 = CgroupCleanupGuard(cg_dst2.id());
+
+        let pcb2 = Process::try_new_pcb(
+            30_031,
+            0,
+            ProcessNameSnapshot::from_parts("mig_prod", ""),
+            120,
+        )
+        .expect("mig prod pcb");
+        let gen2 = pcb2.lock().generation;
+        {
+            let mut proc = pcb2.lock();
+            proc.cgroup_id = cg_src2.id();
+            proc.state = ProcessState::Running;
+            proc.last_cpu = 0;
+            proc.on_cpu.store(true, Ordering::Release);
+            proc.eevdf.arm_exec(40_000_000);
+        }
+        unsafe {
+            *TICK_DEBT[0].0.get() = (30_031, gen2, 1, 1);
+        }
+        TICK_DEBT_MIRROR_PID[0].store(30_031, Ordering::Relaxed);
+        TICK_DEBT_MIRROR_SAMPLES[0].store((1u64 << 32) | 1u64, Ordering::Relaxed);
+        TICK_DEBT_MIRROR_GEN[0].store(gen2, Ordering::Release);
+        TICK_DEBT_PENDING[0].store(true, Ordering::Release);
+
+        // Migration 1 via production `settle_exec_for_cgroup_migrate_locked_at`
+        // (`defer_cgroup_for_blocking_flush = true`):
+        let snap_p1 = {
+            let mut proc = pcb2.lock();
+            assert_eq!(
+                process::settle_exec_for_cgroup_migrate_locked_at(
+                    &mut proc, 41_000_000, 41_000_000
+                ),
+                Some(0)
+            );
+            assert_eq!(proc.cpu_quota_debt_ns, 1_000_000);
+            assert_eq!(proc.exec_ext().cpu_quota_unclassified_debt_ns, 1_000_000);
+            let s = process::take_cgroup_debts_locked(&mut proc);
+            assert_eq!(s.quota_ns, 1_000_000);
+            assert_eq!(s.quota_sys_ns, 1_000_000);
+            assert_eq!(proc.exec_ext().mode_peeked_sys_samples, 1);
+            assert_eq!(proc.exec_ext().mode_peeked_user_samples, 0);
+            proc.cgroup_id = cg_mid2.id();
+            s
+        };
+        process::flush_cgroup_debt_snapshot(snap_p1, 41_000_000);
+        let src2_st = cg_src2.get_stats();
+        assert_eq!(src2_st.cpu_time_ns, 1_000_000);
+        assert_eq!(src2_st.cpu_system_ns, 1_000_000);
+        assert_eq!(src2_st.cpu_user_ns, 0);
+
+        // Migration 2 via production `settle_exec_for_cgroup_migrate_locked_at`:
+        let snap_p2 = {
+            let mut proc = pcb2.lock();
+            assert_eq!(
+                process::settle_exec_for_cgroup_migrate_locked_at(
+                    &mut proc, 42_000_000, 42_000_000
+                ),
+                Some(0)
+            );
+            assert_eq!(proc.cpu_quota_debt_ns, 1_000_000);
+            assert_eq!(proc.exec_ext().cpu_quota_unclassified_debt_ns, 1_000_000);
+            let s = process::take_cgroup_debts_locked(&mut proc);
+            assert_eq!(s.quota_ns, 1_000_000);
+            assert_eq!(s.quota_sys_ns, 0);
+            assert_eq!(proc.exec_ext().mode_peeked_sys_samples, 1);
+            assert_eq!(proc.exec_ext().mode_peeked_user_samples, 1);
+            proc.cgroup_id = cg_dst2.id();
+            s
+        };
+        process::flush_cgroup_debt_snapshot(snap_p2, 42_000_000);
+        let mid2_st = cg_mid2.get_stats();
+        assert_eq!(mid2_st.cpu_time_ns, 1_000_000);
+        assert_eq!(mid2_st.cpu_system_ns, 0);
+        assert_eq!(mid2_st.cpu_user_ns, 1_000_000);
+
+        // Owner drains `TICK_DEBT` (1 user, 1 sys), clearing peek counters cleanly,
+        // then runs 1 ms sys in `cg_dst2`:
+        {
+            let (u_debt, s_debt) = take_current_tick_debt(30_031, gen2);
+            assert_eq!((u_debt, s_debt), (1, 1));
+            let mut proc = pcb2.lock();
+            let _ = sched_policy::settle_current_exec_locked_with_samples(
+                &mut proc,
+                0,
+                42_000_000,
+                42_000_000,
+                TICK_NS,
+                u_debt,
+                s_debt,
+                sched_policy::ExecDisarmMode::KeepArmed,
+            );
+            assert_eq!(proc.exec_ext().mode_peeked_user_samples, 0);
+            assert_eq!(proc.exec_ext().mode_peeked_sys_samples, 0);
+            let _ = sched_policy::settle_current_exec_locked_with_samples(
+                &mut proc,
+                0,
+                43_000_000,
+                43_000_000,
+                TICK_NS,
+                0,
+                1,
+                sched_policy::ExecDisarmMode::Disarm,
+            );
+        }
+        let dst2_st = cg_dst2.get_stats();
+        assert_eq!(dst2_st.cpu_time_ns, 1_000_000);
+        assert_eq!(dst2_st.cpu_system_ns, 1_000_000);
+        assert_eq!(dst2_st.cpu_user_ns, 0);
+    }
+
+    #[test]
+    fn multi_window_cursor_wrap_never_publishes_valid_zero_fair_load_snapshot() {
+        // C8-m2 / A8-MINOR-01 / B8-M02: A 17-entry queue (`> SELECT_VISIT_BUDGET = 16`)
+        // with a runnable Fair peer in window 1 (entries 0..16) and only a non-Fair
+        // task in window 2 (entry 16) sets `complete_cycle == true` on window 2
+        // with `all_fair_len == 0`, yet MUST NOT publish `valid == true`!
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let _guard = SchedTestGuard::new(0);
+        install_sched_test_callbacks();
+
+        let mut queue = ReadyQueues::new();
+        let mut cursor = SelectionCursorState::new();
+        // Entry 0: resident Fair task (priority 120) in window 1 — initially
+        // Blocked during pass 1 so pass 1 ends without selecting a candidate,
+        // then wakes in-place to Ready before pass 2 without mutating `queue`!
+        let fair_pcb = Process::try_new_pcb(
+            30_100,
+            0,
+            ProcessNameSnapshot::from_parts("mw_fair", ""),
+            120,
+        )
+        .expect("mw fair pcb");
+        {
+            let mut p = fair_pcb.lock();
+            p.state = ProcessState::Blocked;
+            p.sched_policy = sched_policy::SCHED_OTHER;
+            p.eevdf.place(10_000_000, false);
+        }
+        queue
+            .bucket_mut(120)
+            .try_insert(30_100, fair_pcb.clone())
+            .expect("insert mw fair");
+
+        // Entries 1..=16: 16 blocked tasks (priority 121) so total queue
+        // length = 17 > SELECT_VISIT_BUDGET (16).
+        for i in 1..=16usize {
+            let pid = 30_100 + i;
+            let pcb =
+                Process::try_new_pcb(pid, 0, ProcessNameSnapshot::from_parts("mw_blk", ""), 121)
+                    .expect("mw blk pcb");
+            {
+                let mut p = pcb.lock();
+                p.state = ProcessState::Blocked;
+                p.sched_policy = sched_policy::SCHED_OTHER;
+            }
+            queue
+                .bucket_mut(121)
+                .try_insert(pid, pcb)
+                .expect("insert mw blk");
+        }
+        assert_eq!(queue.len(), 17);
+
+        let q0 = Scheduler::ready_queue_for_cpu(0).expect("rq 0");
+        let _q0_guard = q0.lock();
+
+        // Pass 1 (window 1): visits 16 entries, no runnable candidate ->
+        // preserves `cycle_start = Some((120, 30_100))`, `complete_cycle == false`.
+        let sel1 = Scheduler::select_next_with_cursor_in_queue(
+            &queue,
+            Some(0),
+            0,
+            None,
+            &mut cursor,
+            queue.mutation_seq,
+            SELECT_VISIT_BUDGET,
+            false,
+            None,
+        );
+        assert!(!sel1.complete_cycle);
+        assert_eq!(sel1.visited, SELECT_VISIT_BUDGET);
+        let pub1 = unsafe { *RQ_PUBLISHED_FAIR_LOAD[0].0.get() };
+        assert!(
+            !pub1.valid,
+            "partial window 1 (16/17) must not publish valid snapshot"
+        );
+
+        // Resident Fair peer `30_100` in window 1 wakes in-place before pass 2!
+        fair_pcb.lock().state = ProcessState::Ready;
+
+        // Pass 2 (window 2): visits ONLY the remaining 1 entry (blocked 30_116),
+        // wraps back to `cycle_start` -> `complete_cycle == true` with `all_fair_len == 0`!
+        let sel2 = Scheduler::select_next_with_cursor_in_queue(
+            &queue,
+            Some(0),
+            0,
+            None,
+            &mut cursor,
+            queue.mutation_seq,
+            SELECT_VISIT_BUDGET,
+            false,
+            None,
+        );
+        assert!(sel2.complete_cycle);
+        assert_eq!(sel2.visited, 1);
+        let pub2 = unsafe { *RQ_PUBLISHED_FAIR_LOAD[0].0.get() };
+        assert!(
+            !pub2.valid,
+            "multi-window tail wrap (visited=1 < queue.len()=17) must NEVER publish valid=true zero load (A8-MINOR-01 / B8-M02 / C8-m2)"
+        );
     }
 }

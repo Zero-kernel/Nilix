@@ -9147,6 +9147,20 @@ pub struct ExecAcctExt {
     /// Deferred `TICK_DEBT` kernel-mode samples already consumed for source-cgroup
     /// mode attribution by remote migration (A6-MINOR-01 / B6-01 / C6-M5).
     pub mode_peeked_sys_samples: u32,
+    /// Last committed hierarchical cgroup `cpu.weight` scale (`1..=10_000`, `0`
+    /// means default `100`) applied to `eevdf.weight`, allowing nice/policy
+    /// changes to recompute `eevdf.weight` without leaking uncommitted cgroup
+    /// weights or overwriting unsettled weight transitions (A8-MAJOR-02 / A8-MAJOR-03 / B8-03).
+    pub committed_cg_scale: u16,
+    /// Monotonic start timestamp of a buffered Fair/Idle execution interval
+    /// observed during a `CGROUP_WEIGHT_COMMIT_STAGE` window before `pub_mono_ns`
+    /// became visible (A8-MAJOR-01 / B8-01 / C8-M3).
+    pub unresolved_weight_start_ns: u64,
+    /// Monotonic end timestamp (`> unresolved_weight_start_ns` when active) of
+    /// the buffered commit-stage Fair/Idle execution interval.
+    pub unresolved_weight_end_ns: u64,
+    /// Commit-stage target generation associated with the buffered interval.
+    pub unresolved_weight_gen: u64,
 }
 
 impl ExecAcctExt {
@@ -9169,6 +9183,19 @@ impl ExecAcctExt {
             weight_gen: 0,
             mode_peeked_user_samples: 0,
             mode_peeked_sys_samples: 0,
+            committed_cg_scale: 0,
+            unresolved_weight_start_ns: 0,
+            unresolved_weight_end_ns: 0,
+            unresolved_weight_gen: 0,
+        }
+    }
+
+    #[inline]
+    pub fn committed_cg_scale_or_default(&self) -> u64 {
+        if self.committed_cg_scale == 0 {
+            100
+        } else {
+            self.committed_cg_scale as u64
         }
     }
 
@@ -13403,12 +13430,29 @@ impl Process {
     /// A shared table is never re-pointed: cgroup migration is refused while
     /// the address space (and so any CLONE_FILES table) is shared.
     pub fn set_cgroup_id(&mut self, cgroup_id: crate::cgroup::CgroupId) {
+        let _ = crate::sched_policy::flush_unresolved_fair_weight_exec(self, 1_000_000);
+        {
+            let ext = self.exec_ext_mut();
+            ext.unresolved_weight_start_ns = 0;
+            ext.unresolved_weight_end_ns = 0;
+            ext.unresolved_weight_gen = 0;
+        }
         self.cgroup_id = cgroup_id;
         self.files.lock().charge_cgroup = cgroup_id;
         if current_pid() == Some(self.pid) {
             set_current_cgroup_id_fast(cgroup_id);
         }
-        self.refresh_eevdf_weight();
+        // Install the destination cgroup's exact committed scale even if an
+        // unrelated cgroup's publication is paused mid-flight (A8-MAJOR-02 /
+        // B8-03 / C8-M2).
+        if let Some((cg_scale, com_gen)) =
+            crate::cgroup::try_effective_committed_cpu_weight_scale(cgroup_id)
+        {
+            self.apply_eevdf_weight_scale(cg_scale, com_gen);
+        } else {
+            self.exec_ext_mut().weight_gen = 0;
+            self.apply_eevdf_weight_scale(100, 0);
+        }
         self.bump_task_slow_event_seq();
     }
 
@@ -13970,14 +14014,19 @@ impl Process {
     pub fn apply_eevdf_weight_scale(&mut self, cg_scale: u64, weight_gen: u64) {
         let old_weight = self.eevdf.weight;
         let old_slice = self.eevdf.slice_ns;
+        let clamped_scale = cg_scale.clamp(1, 10_000);
         let weight = crate::sched_policy::effective_fair_weight(
             self.sched_policy,
             self.nice.clamp(-20, 19) as i8,
-            cg_scale,
+            clamped_scale,
         );
         self.eevdf.update_weight(weight);
-        if weight_gen != 0 {
-            self.exec_ext_mut().weight_gen = weight_gen;
+        {
+            let ext = self.exec_ext_mut();
+            ext.committed_cg_scale = clamped_scale as u16;
+            if weight_gen != 0 {
+                ext.weight_gen = weight_gen;
+            }
         }
         let base_slice = crate::sched_policy::uclamp_adjusted_slice_ns(
             crate::sched_policy::DEFAULT_SLICE_NS,
@@ -13999,40 +14048,62 @@ impl Process {
 
     /// Recompute cached EEVDF load weight from current policy, nice, and hierarchical cgroup weight.
     ///
-    /// Preserves the last validated effective weight if `CGROUP_REGISTRY` is
-    /// transiently contended OR if a live `cpu.weight` publication is mid-flight
-    /// (`cpu_weight_publishing_generation() != cpu_weight_generation()`), so
-    /// uncommitted weights never leak into `eevdf.weight` or prematurely advance
-    /// `weight_gen` before transition commit (A7-MAJOR-01 / B7-01 / C7-M1).
+    /// - Uses `try_effective_committed_cpu_weight_scale` so root `0` and
+    ///   unrelated cgroups (and nice changes on any cgroup) NEVER stall behind
+    ///   an unrelated paused weight publication and NEVER observe uncommitted
+    ///   weights (A8-MAJOR-02 / B8-03 / C8-M2).
+    /// - If this task is currently ON-CPU with active exec clock and has an
+    ///   unsettled committed cgroup weight transition pending in
+    ///   `(old_weight_gen..=committed_gen]`, preserves `committed_cg_scale` and
+    ///   `weight_gen` so the pending pre-boundary execution is not silently
+    ///   mispriced while still recomputing `eevdf.weight` for any policy/nice
+    ///   change (A8-MAJOR-03 / B8-02).
     #[inline]
     pub fn refresh_eevdf_weight(&mut self) {
-        let pub_before = crate::cgroup::cpu_weight_publishing_generation();
-        let com_before = crate::cgroup::cpu_weight_generation();
-        if pub_before == com_before {
-            if let Some(cg_scale) = crate::cgroup::try_effective_cpu_weight_scale(self.cgroup_id) {
-                if crate::cgroup::cpu_weight_publishing_generation() == com_before {
-                    self.apply_eevdf_weight_scale(cg_scale, com_before);
+        let saved_scale = self.exec_ext().committed_cg_scale_or_default();
+        let old_weight_gen = self.exec_ext().weight_gen;
+        let is_running_nonroot = self.on_cpu.load(Ordering::Acquire)
+            && self.eevdf.is_exec_active()
+            && self.cgroup_id != 0;
+        if is_running_nonroot && old_weight_gen != 0 {
+            let com_before = crate::cgroup::cpu_weight_generation();
+            if old_weight_gen < com_before {
+                let mut probe = [crate::cgroup::WeightTransition::default(); 1];
+                let (n, complete) = crate::cgroup::collect_weight_transitions_after(
+                    self.cgroup_id,
+                    old_weight_gen,
+                    com_before,
+                    &mut probe,
+                );
+                if n > 0 || !complete {
+                    self.apply_eevdf_weight_scale(saved_scale, 0);
                     return;
                 }
             }
         }
-        let old_slice = self.eevdf.slice_ns;
-        let base_slice = crate::sched_policy::uclamp_adjusted_slice_ns(
-            crate::sched_policy::DEFAULT_SLICE_NS,
-            self.sched_util_min,
-            self.sched_util_max,
-        );
-        self.eevdf.slice_ns = self.eevdf.adaptive_slice_ns(base_slice);
-        if self.eevdf.slice_ns != old_slice
-            && matches!(
-                crate::sched_policy::classify_task(self.sched_policy, false),
-                crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
-            )
-            && !self.eevdf.needs_vruntime_place
+        if let Some((cg_scale, com_gen)) =
+            crate::cgroup::try_effective_committed_cpu_weight_scale(self.cgroup_id)
         {
-            self.eevdf.slice_remaining_ns = self.eevdf.slice_remaining_ns.min(self.eevdf.slice_ns);
-            self.eevdf.recompute_vdeadline_for_remaining();
+            if is_running_nonroot && old_weight_gen != 0 && old_weight_gen < com_gen {
+                let mut probe = [crate::cgroup::WeightTransition::default(); 1];
+                let (n, complete) = crate::cgroup::collect_weight_transitions_after(
+                    self.cgroup_id,
+                    old_weight_gen,
+                    com_gen,
+                    &mut probe,
+                );
+                if n > 0 || !complete {
+                    self.apply_eevdf_weight_scale(saved_scale, 0);
+                    return;
+                }
+            }
+            self.apply_eevdf_weight_scale(cg_scale, com_gen);
+            return;
         }
+        // Transient registry contention fallback: keep last committed cgroup
+        // scale & weight_gen, but still recompute `eevdf.weight` from current
+        // `sched_policy` & `nice`.
+        self.apply_eevdf_weight_scale(saved_scale, 0);
     }
 
     /// Full 64-bit kernel-mode CPU ticks (`1 ms` per tick), never saturating at
@@ -24632,17 +24703,30 @@ pub fn take_cgroup_debts_locked(proc: &mut Process) -> CgroupDebtSnapshot {
 /// `cpu_user_ns` / `cpu_system_ns` without double-charging `cpu_time_ns` or quota.
 #[inline]
 pub fn flush_cgroup_debt_snapshot(debts: CgroupDebtSnapshot, now_ns: u64) {
+    let _ = flush_cgroup_debt_snapshot_with_throttle(debts, now_ns);
+}
+
+/// Synchronously flush a [`CgroupDebtSnapshot`] in process context and return
+/// `Some(throttle_until_ns)` if flushing quota-bearing debt tripped any
+/// ancestor's finite `cpu.max` quota (A8-MAJOR-05).
+#[inline]
+pub fn flush_cgroup_debt_snapshot_with_throttle(
+    debts: CgroupDebtSnapshot,
+    now_ns: u64,
+) -> Option<u64> {
     if debts.usage_ns > 0 {
         crate::cgroup::flush_cpu_usage_debt_split(debts.cgid, debts.usage_ns, debts.usage_sys_ns);
     }
-    if debts.quota_ns > 0 {
-        crate::cgroup::flush_cpu_quota_debt_split(
+    let throttled_until = if debts.quota_ns > 0 {
+        crate::cgroup::flush_cpu_quota_debt_split_returning_throttle(
             debts.cgid,
             debts.quota_ns,
             debts.quota_sys_ns,
             now_ns,
-        );
-    }
+        )
+    } else {
+        None
+    };
     if debts.mode_user_ns > 0 || debts.mode_sys_ns > 0 {
         crate::cgroup::flush_cpu_mode_split(debts.mode_cgid, debts.mode_user_ns, debts.mode_sys_ns);
     }
@@ -24653,6 +24737,7 @@ pub fn flush_cgroup_debt_snapshot(debts: CgroupDebtSnapshot, now_ns: u64) {
             debts.remote_mode_sys_ns,
         );
     }
+    throttled_until
 }
 
 /// Settle outstanding execution on `proc` while its PCB lock is already held,
@@ -24795,12 +24880,15 @@ pub fn settle_exec_for_sched_param_locked(proc: &mut Process) -> Option<usize> {
     settle_exec_for_sched_param_locked_at(proc, now_mono_ns, now_budget_ns)
 }
 
-/// Deterministic-timestamp core of [`settle_exec_for_cgroup_migrate_locked`].
-pub fn settle_exec_for_cgroup_migrate_locked_at(
+/// Deterministic-timestamp core of [`settle_exec_for_cgroup_migrate_locked`]
+/// returning full [`crate::sched_policy::RemoteSettleOutcome`] so failed
+/// migrations still deliver any committed reschedule kicks to the owning CPU
+/// (A8-MAJOR-05).
+pub fn settle_exec_for_cgroup_migrate_locked_at_with_outcome(
     proc: &mut Process,
     now_mono_ns: u64,
     now_budget_ns: u64,
-) -> Option<usize> {
+) -> Option<crate::sched_policy::RemoteSettleOutcome> {
     if !proc.on_cpu.load(Ordering::Acquire) {
         return None;
     }
@@ -24814,7 +24902,7 @@ pub fn settle_exec_for_cgroup_migrate_locked_at(
         );
         None
     } else {
-        crate::sched_policy::settle_remote_exec_locked(
+        crate::sched_policy::settle_remote_exec_locked_with_outcome(
             proc,
             now_mono_ns,
             now_budget_ns,
@@ -24822,6 +24910,26 @@ pub fn settle_exec_for_cgroup_migrate_locked_at(
             true,
         )
     }
+}
+
+/// Deterministic-timestamp core of [`settle_exec_for_cgroup_migrate_locked`].
+pub fn settle_exec_for_cgroup_migrate_locked_at(
+    proc: &mut Process,
+    now_mono_ns: u64,
+    now_budget_ns: u64,
+) -> Option<usize> {
+    settle_exec_for_cgroup_migrate_locked_at_with_outcome(proc, now_mono_ns, now_budget_ns)
+        .map(|o| o.owner_cpu)
+}
+
+/// Live-clock variant of [`settle_exec_for_cgroup_migrate_locked_at_with_outcome`]
+/// (A8-MAJOR-05).
+pub fn settle_exec_for_cgroup_migrate_locked_with_outcome(
+    proc: &mut Process,
+) -> Option<crate::sched_policy::RemoteSettleOutcome> {
+    let now_mono_ns = crate::time::monotonic_ns();
+    let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+    settle_exec_for_cgroup_migrate_locked_at_with_outcome(proc, now_mono_ns, now_budget_ns)
 }
 
 /// Settle active execution on `proc` (whether executing locally OR remotely)
@@ -24835,9 +24943,7 @@ pub fn settle_exec_for_cgroup_migrate_locked_at(
 ///
 /// Returns `Some(remote_cpu)` when a remotely executing task was settled.
 pub fn settle_exec_for_cgroup_migrate_locked(proc: &mut Process) -> Option<usize> {
-    let now_mono_ns = crate::time::monotonic_ns();
-    let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
-    settle_exec_for_cgroup_migrate_locked_at(proc, now_mono_ns, now_budget_ns)
+    settle_exec_for_cgroup_migrate_locked_with_outcome(proc).map(|o| o.owner_cpu)
 }
 
 /// Production exit accounting sequence executed under `proc`'s PCB lock during
