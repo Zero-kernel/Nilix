@@ -126,7 +126,7 @@ fn inherited_dac_origins_keep_true_host_ids_before_and_after_uid_map() {
     assert_eq!(after_map.gid, 1000);
     assert_eq!(after_map.user_ns_id, child_ns_id);
 
-    let nonblocking = try_audit_subject_for_pid(pid).expect("uncontended try_audit_subject");
+    let nonblocking = crate::retry_hosted_contention(|| try_audit_subject_for_pid(pid));
     assert_eq!(nonblocking.uid, 1000);
     assert_eq!(nonblocking.gid, 1000);
     assert_eq!(nonblocking.user_ns_id, child_ns_id);
