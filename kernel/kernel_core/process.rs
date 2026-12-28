@@ -394,14 +394,16 @@ type SchedulerCleanupCallback = fn(ProcessId, u64);
 type IpcCleanupCallback = fn(ProcessId, ProcessId, cap::NamespaceId, u64); // (pid, tgid, ipc_ns_id, generation)
 
 /// Exit-time robust-futex callback. Normally invoked immediately after
-/// publishing `Zombie`; for PID 1, `terminate_process()` invokes it earlier—
-/// strictly after `claim_exit_locked()` publishes `teardown_claimed` and
-/// strictly before dirty `MAP_SHARED` harvest and `invoke_vfs_shutdown_sync()`—
-/// while the dying task's address space is still retained. The callback
-/// receives the generation-bound identity plus the TID as observed in the
-/// task's owning PID namespace (captured before teardown detaches that
-/// namespace chain), so the userspace owner word can be matched without leaking
-/// or guessing a global PID.
+/// publishing `Zombie`; invoked earlier—strictly after `claim_exit_locked()`
+/// publishes `teardown_claimed` and while the dying task's address space is
+/// still retained—on both PID 1's pre-Zombie durability flush (before dirty
+/// `MAP_SHARED` harvest and `invoke_vfs_shutdown_sync()`) and any last-live
+/// task emitting process accounting before `Zombie` publication (so an exiting
+/// task cannot hold a robust or PI futex while blocked on a userspace FUSE
+/// accounting daemon). The callback receives the generation-bound identity plus
+/// the TID as observed in the task's owning PID namespace (captured before
+/// teardown detaches that namespace chain), so the userspace owner word can be
+/// matched without leaking or guessing a global PID.
 pub type RobustFutexCleanupCallback = fn(ProcessId, ProcessId, u64, ProcessId); // (pid, tgid, generation, owner_tid)
 
 /// identity-bound token for a pre-staged scheduler admission.
@@ -11513,6 +11515,15 @@ pub struct Process {
     /// guard for exactly-once, while a pre-set Zombie no longer suppresses it.
     pub teardown_claimed: core::sync::atomic::AtomicBool,
 
+    /// Published (Release) once exit-time robust-futex and PI-futex ownership
+    /// cleanup (`notify_robust_futex_cleanup` -> `walk_dying_robust_list` +
+    /// `release_pi_states_of`) has COMPLETED for this task. Allows a
+    /// `FUTEX_LOCK_PI` waiter spinning in `wait_for_pi_owner_exit()` (such as a
+    /// userspace FUSE accounting daemon) to observe `PiOwnerLiveness::Dead` and
+    /// retry immediately once futex ownership is released, without waiting for
+    /// `teardown_done` across blocking accounting or shutdown-sync I/O.
+    pub futex_cleanup_done: core::sync::atomic::AtomicBool,
+
     /// Published (Release) when heavy teardown has COMPLETED. A
     /// Zombie is reapable ONLY when this is set — this blocks the reaper
     /// (`wait_process`/`cleanup_zombie`/`sys_wait4`) from freeing the PCB before
@@ -12412,6 +12423,7 @@ impl Process {
                 seccomp_generation: _,
                 watchdog_handle: _,
                 teardown_claimed: _,
+                futex_cleanup_done: _,
                 teardown_done: _,
                 socket_timeout_marker: _,
                 wq_timeout_marker: _,
@@ -12659,6 +12671,7 @@ impl Process {
         addr_of_mut!((*dst).watchdog_handle).write(None);
         // Teardown bookkeeping starts unclaimed / not-done.
         addr_of_mut!((*dst).teardown_claimed).write(core::sync::atomic::AtomicBool::new(false));
+        addr_of_mut!((*dst).futex_cleanup_done).write(core::sync::atomic::AtomicBool::new(false));
         addr_of_mut!((*dst).teardown_done).write(core::sync::atomic::AtomicBool::new(false));
         // KCOV: coverage not initialized at birth
         #[cfg(feature = "kcov")]
@@ -16263,6 +16276,7 @@ fn try_pop_recycled_pcb_for_fork(
                 seccomp_generation: _,
                 watchdog_handle: _,
                 teardown_claimed: _,
+                futex_cleanup_done: _,
                 teardown_done: _,
                 socket_timeout_marker: _,
                 wq_timeout_marker: _,
@@ -16434,6 +16448,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.seccomp_generation = 0;
         proc.watchdog_handle = None;
         proc.teardown_claimed.store(false, Ordering::Release);
+        proc.futex_cleanup_done.store(false, Ordering::Release);
         proc.teardown_done.store(false, Ordering::Release);
         proc.socket_timeout_marker.store(0, Ordering::Release);
         proc.wq_timeout_marker.store(0, Ordering::Release);
@@ -26856,12 +26871,14 @@ fn notify_ipc_process_cleanup(
     }
 }
 
-/// Invoke the robust-futex walker during exit teardown (immediately after
-/// publishing `Zombie` for normal tasks, or after `claim_exit_locked()` and
-/// before `invoke_vfs_shutdown_sync()` for PID 1). No PCB lock is held here;
-/// the callback may snapshot user-memory metadata and temporarily switch to the
-/// target address space. A missing callback is a safe no-op during early boot,
-/// before the IPC subsystem has registered its implementation.
+/// Invoke the robust-futex walker and PI-owner release during exit teardown
+/// (immediately after publishing `Zombie` for normal non-accounting tasks, or
+/// after `claim_exit_locked()` and before blocking I/O on both PID 1's
+/// pre-Zombie durability flush and last-live pre-Zombie process accounting). No
+/// PCB lock is held here; the callback may snapshot user-memory metadata and
+/// temporarily switch to the target address space. A missing callback is a safe
+/// no-op during early boot, before the IPC subsystem has registered its
+/// implementation.
 fn notify_robust_futex_cleanup(
     pid: ProcessId,
     tgid: ProcessId,
@@ -29569,24 +29586,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // last-live sibling must find a non-last leader's Zombie and
             // exit identity together when it takes the leader PCB lock.
             if last_live {
-                let (
-                    acct_has_robust,
-                    acct_clear_child_tid,
-                    acct_gen,
-                    acct_owner_tid,
-                    acct_mm_space,
-                ) = {
-                    let owner_tid =
-                        crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
-                            .unwrap_or(pid);
-                    (
-                        proc.robust_list_head != 0,
-                        proc.clear_child_tid,
-                        proc.generation,
-                        owner_tid,
-                        proc.memory_space,
-                    )
-                };
                 drop(proc);
                 crate::probes::cleanup_uprobes_for_tgid(tgid);
                 // Emit process accounting for EVERY authoritative last-live
@@ -29596,29 +29595,22 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 // `AcctWriteGuard` never run in `Zombie` state.
                 //
                 // Strictly BEFORE blocking in `record_process_exit()`, release
-                // any userspace robust-futex and PI-futex ownership (plus
-                // `clear_child_tid`) so a dying task cannot hold a futex needed
-                // by a userspace FUSE accounting daemon while waiting on its
-                // write reply. Guard on `!pid1_sync_done` so once PID 1's
+                // any userspace robust-futex and PI-futex ownership, publish
+                // `futex_cleanup_done` (so a FUSE accounting daemon waiting in
+                // `wait_for_pi_owner_exit()` unblocks immediately), and clear
+                // `clear_child_tid`. Guard on `!pid1_sync_done` so once PID 1's
                 // shutdown sync has already completed, a concurrently enabled
                 // accounting target never writes after sync.
                 if !pid1_acct_emitted && !pid1_sync_done && crate::acct::is_active() {
-                    notify_robust_futex_cleanup(pid, tgid, acct_gen, acct_owner_tid);
-                    if acct_has_robust {
-                        process.lock().robust_list_head = 0;
-                    }
-                    if acct_clear_child_tid != 0 && acct_mm_space != 0 {
-                        perform_exit_clear_child_tid(
-                            &process,
-                            pid,
-                            tgid,
-                            acct_clear_child_tid,
-                            acct_mm_space,
-                        );
-                    }
-                    if let Some(info) = stage_acct_exit_info(&process, pid, exit_code) {
-                        crate::acct::record_process_exit(&info);
-                    }
+                    run_last_live_pre_zombie_acct_with(
+                        &process,
+                        pid,
+                        tgid,
+                        exit_code,
+                        notify_robust_futex_cleanup,
+                        perform_exit_clear_child_tid,
+                        crate::acct::record_process_exit,
+                    );
                 }
                 if tgid == 1 && !pid1_sync_done {
                     crate::syscall::invoke_vfs_shutdown_sync();
@@ -29865,6 +29857,10 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // post-reap IPC callback cannot safely dereference the user list.
         if has_robust_list {
             notify_robust_futex_cleanup(pid, tgid, generation, robust_owner_tid);
+            process
+                .lock()
+                .futex_cleanup_done
+                .store(true, Ordering::Release);
         }
 
         // N-8: Reclaim thread, process, and unshared session keyrings on exit.
@@ -34348,8 +34344,12 @@ fn run_pid1_pre_zombie_flush_with(
         )
     };
     on_robust(pid, tgid, p1_gen, p1_owner_tid);
-    if p1_has_robust {
-        process.lock().robust_list_head = 0;
+    {
+        let mut proc = process.lock();
+        if p1_has_robust {
+            proc.robust_list_head = 0;
+        }
+        proc.futex_cleanup_done.store(true, Ordering::Release);
     }
     if p1_clear_child_tid != 0 && p1_mm_space != 0 {
         on_clear_tid(process, pid, tgid, p1_clear_child_tid, p1_mm_space);
@@ -34387,10 +34387,52 @@ fn run_pid1_pre_zombie_flush_with(
     }
 }
 
+/// Release userspace robust-futex and PI-futex ownership, publish
+/// `futex_cleanup_done`, clear `clear_child_tid`, and emit the process
+/// accounting record for an authoritative last-live exit strictly BEFORE
+/// publishing `Zombie`.
+fn run_last_live_pre_zombie_acct_with(
+    process: &ProcessArc,
+    pid: ProcessId,
+    tgid: ProcessId,
+    exit_code: i32,
+    mut on_robust: impl FnMut(ProcessId, ProcessId, u64, ProcessId),
+    mut on_clear_tid: impl FnMut(&ProcessArc, ProcessId, ProcessId, u64, usize),
+    mut on_acct: impl FnMut(&crate::acct::AcctExitInfo),
+) {
+    let (has_robust, clear_child_tid, gen, owner_tid, mm_space) = {
+        let proc = process.lock();
+        let owner_tid =
+            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(pid);
+        (
+            proc.robust_list_head != 0,
+            proc.clear_child_tid,
+            proc.generation,
+            owner_tid,
+            proc.memory_space,
+        )
+    };
+    on_robust(pid, tgid, gen, owner_tid);
+    {
+        let mut proc = process.lock();
+        if has_robust {
+            proc.robust_list_head = 0;
+        }
+        proc.futex_cleanup_done.store(true, Ordering::Release);
+    }
+    if clear_child_tid != 0 && mm_space != 0 {
+        on_clear_tid(process, pid, tgid, clear_child_tid, mm_space);
+    }
+    if let Some(info) = stage_acct_exit_info(process, pid, exit_code) {
+        on_acct(&info);
+    }
+}
+
 /// Clear `clear_child_tid` in `process`'s address space and wake one futex
-/// waiter on success. Used both on the normal post-Zombie exit path and on
-/// PID 1's pre-Zombie flush path (strictly before dirty `MAP_SHARED` harvest
-/// and `invoke_vfs_shutdown_sync()`).
+/// waiter on success. Used on the normal post-Zombie exit path as well as both
+/// pre-Zombie paths (PID 1's durability flush strictly before dirty `MAP_SHARED`
+/// harvest and `invoke_vfs_shutdown_sync()`, and last-live pre-Zombie process
+/// accounting strictly before `record_process_exit()`).
 fn perform_exit_clear_child_tid(
     process: &ProcessArc,
     pid: ProcessId,
@@ -39309,6 +39351,7 @@ mod cap_clone_reconcile_tests {
             let mut p = pcb.lock();
             p.group_live = true;
             p.thread_group.live.store(2, Ordering::Release);
+            p.futex_cleanup_done.store(false, Ordering::Release);
         }
         let non_last_stages: spin::Mutex<alloc::vec::Vec<&'static str>> =
             spin::Mutex::new(alloc::vec::Vec::new());
@@ -39318,9 +39361,15 @@ mod cap_clone_reconcile_tests {
             1,
             7,
             || true,
-            |_, _, _, _| {},
+            |_, _, _, _| non_last_stages.lock().push("robust"),
             |_, _, _, _, _| {},
-            |_| non_last_stages.lock().push("harvest"),
+            |proc_arc| {
+                assert!(
+                    proc_arc.lock().futex_cleanup_done.load(Ordering::Acquire),
+                    "futex_cleanup_done must be published immediately after unconditional robust/PI cleanup"
+                );
+                non_last_stages.lock().push("harvest");
+            },
             |_| non_last_stages.lock().push("acct"),
             || non_last_stages.lock().push("sync"),
         );
@@ -39328,12 +39377,83 @@ mod cap_clone_reconcile_tests {
             !outcome_non_last.claimed_last_live && !outcome_non_last.acct_emitted,
             "non-last-live PID 1 thread must defer accounting and sync to actual last live member"
         );
-        assert_eq!(non_last_stages.lock().as_slice(), &["harvest"]);
+        assert_eq!(non_last_stages.lock().as_slice(), &["robust", "harvest"]);
+        assert!(
+            pcb.lock().futex_cleanup_done.load(Ordering::Acquire),
+            "unconditional robust/PI cleanup must run even with zero robust_list_head"
+        );
         assert!(
             pcb.lock().group_live,
             "non-last-live thread must keep group_live=true for leave_live()"
         );
         assert_eq!(pcb.lock().thread_group.live(), 2);
+
+        // A-R11-MAJOR-1 / C-MINOR-2: Non-init last-live pre-Zombie accounting
+        // must release robust+PI futexes, publish `futex_cleanup_done`, and
+        // clear `clear_child_tid` strictly BEFORE blocking in `on_acct` (while
+        // still `Running`), including when `robust_list_head == 0` (PI-only).
+        for (case_robust_head, case_ctid, expected_stages) in [
+            (
+                0x7000_2000u64,
+                0x7000_3000u64,
+                &["robust", "clear_tid", "acct"][..],
+            ),
+            (0u64, 0u64, &["robust", "acct"][..]),
+        ] {
+            let non_init = Process::try_new_pcb(
+                42,
+                1,
+                ProcessNameSnapshot::from_parts("acct-order-test", ""),
+                120,
+            )
+            .expect("alloc non-init test pcb");
+            {
+                let mut p = non_init.lock();
+                p.state = ProcessState::Running;
+                p.teardown_claimed.store(true, Ordering::Release);
+                p.memory_space = 0x6000;
+                p.robust_list_head = case_robust_head;
+                p.clear_child_tid = case_ctid;
+            }
+            let acct_stages: spin::Mutex<alloc::vec::Vec<&'static str>> =
+                spin::Mutex::new(alloc::vec::Vec::new());
+            run_last_live_pre_zombie_acct_with(
+                &non_init,
+                42,
+                42,
+                9,
+                |pid, tgid, _gen, owner_tid| {
+                    assert_eq!((pid, tgid, owner_tid), (42, 42, 42));
+                    assert_eq!(non_init.lock().state, ProcessState::Running);
+                    assert!(
+                        !non_init.lock().futex_cleanup_done.load(Ordering::Acquire),
+                        "futex_cleanup_done must remain false until robust/PI cleanup finishes"
+                    );
+                    acct_stages.lock().push("robust");
+                },
+                |proc_arc, pid, tgid, ctid, mm_space| {
+                    assert_eq!((pid, tgid, ctid, mm_space), (42, 42, case_ctid, 0x6000));
+                    assert_eq!(proc_arc.lock().robust_list_head, 0);
+                    assert!(proc_arc.lock().futex_cleanup_done.load(Ordering::Acquire));
+                    proc_arc.lock().clear_child_tid = 0;
+                    acct_stages.lock().push("clear_tid");
+                },
+                |info| {
+                    assert_eq!(info.pid, 42);
+                    assert_eq!(info.exit_code, 9 << 8);
+                    let p = non_init.lock();
+                    assert_eq!(p.state, ProcessState::Running);
+                    assert!(
+                        p.futex_cleanup_done.load(Ordering::Acquire),
+                        "futex_cleanup_done must be visible before blocking in record_process_exit"
+                    );
+                    assert_eq!(p.robust_list_head, 0);
+                    assert_eq!(p.clear_child_tid, 0);
+                    acct_stages.lock().push("acct");
+                },
+            );
+            assert_eq!(acct_stages.lock().as_slice(), expected_stages);
+        }
 
         // A-MAJOR-4: PID 1 CI-EXIT marker coordinator must wait for BOTH
         // leader teardown AND last-live group shutdown, emit exactly once, and

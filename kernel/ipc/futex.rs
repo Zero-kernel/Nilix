@@ -2629,8 +2629,8 @@ fn walk_robust_list_with_fault(
 }
 
 /// Predicate deciding whether exit-time robust-futex cleanup may run for the
-/// inspected PCB snapshot (`Zombie`, or `teardown_claimed` for PID 1's
-/// pre-Zombie durability flush).
+/// inspected PCB snapshot (`Zombie`, or `teardown_claimed` for pre-Zombie
+/// cleanup on PID 1's durability flush and accounting-enabled last-live exits).
 #[inline]
 fn exit_robust_futexes_should_run(
     proc_generation: u64,
@@ -2648,20 +2648,22 @@ fn exit_robust_futexes_should_run(
 /// Exit-time robust-futex cleanup entry point with an explicit owner TID. The
 /// process subsystem captures the namespace-local TID before detaching the
 /// PCB's PID-namespace chain. Normally this runs immediately after publishing
-/// `Zombie`; for PID 1, `terminate_process()` invokes it earlier—strictly after
+/// `Zombie`; `terminate_process()` invokes it earlier—strictly after
 /// `claim_exit_locked()` publishes `teardown_claimed` (which already classifies
-/// PID 1 as `Exiting` in [`pi_owner_liveness`] so no new PI waiters can attach)
-/// and strictly before harvesting dirty `MAP_SHARED` pages and running
-/// `invoke_vfs_shutdown_sync()`—so exit-time `OWNER_DIED` writes reach durable
-/// media before `CI-EXIT`.
+/// the task as `Exiting` in [`pi_owner_liveness`] so no new PI waiters can
+/// attach)—on both PID 1's pre-Zombie durability flush (before dirty
+/// `MAP_SHARED` harvest and `invoke_vfs_shutdown_sync()`) and any last-live
+/// task emitting process accounting before `Zombie` publication (so an exiting
+/// task never holds a robust/PI futex while blocked on a FUSE accounting daemon).
 ///
 /// PI parity: after the robust walk (which publishes OWNER_DIED in the
 /// words of the robust mutexes the task held), every PI futex the dying task
 /// owns in the kernel's view is handed to its top waiter, as Linux's
 /// `futex_cleanup` runs `exit_robust_list` and then `exit_pi_state_list`.
-/// This runs whether or not the task registered a robust list, and before
-/// `teardown_done`, which a FUTEX_LOCK_PI caller waits for when the word
-/// names an exiting owner.
+/// This runs whether or not the task registered a robust list, and completes
+/// before `futex_cleanup_done` (and `teardown_done`), allowing a
+/// `FUTEX_LOCK_PI` caller waiting in [`wait_for_pi_owner_exit`] to proceed as
+/// soon as futex ownership has been released.
 ///
 /// PI review D2-1: the release passes spin on `FUTEX_TABLE`, bucket,
 /// wait-queue and PCB locks. They run with interrupts enabled on every exit
@@ -4577,12 +4579,15 @@ fn owner_mm_maps_shared_futex(
 /// futexes, after dropping PCB, bucket -> MmLock -> drop -> PCB). A task's exit
 /// callback (robust walk, then [`release_pi_states_of`]) runs strictly after
 /// `claim_exit_locked()` publishes `teardown_claimed` (either pre-Zombie for
-/// PID 1 before `invoke_vfs_shutdown_sync()`, or immediately after publishing
-/// `Zombie` for all other tasks) and strictly before `teardown_done`. Classifying
-/// any `teardown_claimed` or `Zombie`/`Terminated` task as `Exiting` (until
-/// `teardown_done` flips it to `Dead`) guarantees that a task seen `Live` here
-/// has not started its PI hand-off yet, so no new PI waiter can attach behind
-/// an exiting owner after [`release_pi_states_of`] has already run.
+/// PID 1's durability flush and accounting-enabled last-live exits, or
+/// immediately after publishing `Zombie` for other tasks) and strictly before
+/// `futex_cleanup_done` / `teardown_done`. Classifying any `teardown_claimed`
+/// or `Zombie`/`Terminated` task as `Exiting` until `futex_cleanup_done` or
+/// `teardown_done` flips it to `Dead` guarantees that a task seen `Live` here
+/// has not started its PI hand-off yet (so no new PI waiter can attach behind
+/// an exiting owner after [`release_pi_states_of`] has run), while unblocking
+/// `wait_for_pi_owner_exit()` as soon as futex cleanup finishes—preventing a
+/// FUSE accounting daemon from deadlocking waiting on `teardown_done`.
 fn pi_owner_liveness(
     pid: ProcessId,
     generation: u64,
@@ -4602,7 +4607,9 @@ fn pi_owner_liveness(
             process::ProcessState::Zombie | process::ProcessState::Terminated
         ) || proc.teardown_claimed.load(Ordering::Acquire)
         {
-            return if proc.teardown_done.load(Ordering::Acquire) {
+            return if proc.teardown_done.load(Ordering::Acquire)
+                || proc.futex_cleanup_done.load(Ordering::Acquire)
+            {
                 PiOwnerLiveness::Dead
             } else {
                 PiOwnerLiveness::Exiting
@@ -4649,7 +4656,9 @@ fn pi_owner_liveness(
         process::ProcessState::Zombie | process::ProcessState::Terminated
     ) || proc.teardown_claimed.load(Ordering::Acquire)
     {
-        if proc.teardown_done.load(Ordering::Acquire) {
+        if proc.teardown_done.load(Ordering::Acquire)
+            || proc.futex_cleanup_done.load(Ordering::Acquire)
+        {
             PiOwnerLiveness::Dead
         } else {
             PiOwnerLiveness::Exiting
@@ -11145,6 +11154,21 @@ mod tests {
             "teardown_claimed Running task must classify as Exiting before Zombie"
         );
 
+        // 2b) A-R11-MAJOR-1: Publishing `futex_cleanup_done` while still
+        //     `Running` (before `Zombie` / `teardown_done`) MUST immediately
+        //     flip liveness to `Dead` so a `FUTEX_LOCK_PI` waiter (e.g. a FUSE
+        //     accounting daemon) unblocks from `wait_for_pi_owner_exit()`
+        //     without waiting for `teardown_done` across blocking accounting I/O.
+        pcb.lock().futex_cleanup_done.store(true, Ordering::Release);
+        assert_eq!(
+            pi_owner_liveness(pid, gen, key, None),
+            PiOwnerLiveness::Dead,
+            "task must classify as Dead once futex_cleanup_done is published before Zombie"
+        );
+        pcb.lock()
+            .futex_cleanup_done
+            .store(false, Ordering::Release);
+
         // 3) Transitioning to Zombie before `teardown_done` remains `Exiting`.
         pcb.lock().state = process::ProcessState::Zombie;
         assert_eq!(
@@ -11169,6 +11193,7 @@ mod tests {
             let mut p = pcb.lock();
             p.state = process::ProcessState::Running;
             p.teardown_claimed.store(false, Ordering::Release);
+            p.futex_cleanup_done.store(false, Ordering::Release);
             p.teardown_done.store(false, Ordering::Release);
         }
         let shared_pages =
