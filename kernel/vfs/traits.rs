@@ -1036,6 +1036,20 @@ pub trait Inode: Send + Sync {
         None
     }
 
+    /// Pin the concrete data-bearing backing inode before `io.max` admission so
+    /// overlayfs reads cannot attribute to the lower device and then read from
+    /// an upper device created by a concurrent copy-up.
+    fn pin_data_backing(&self) -> Option<Arc<dyn Inode>> {
+        None
+    }
+
+    /// Perform any required overlayfs data copy-up OUTSIDE `topology::write()`
+    /// so `rename`/`link`/`setattr` never sleep under the global topology spinlock
+    /// when `io.max` throttles copy-up I/O. Returns `Ok(true)` if copy-up ran.
+    fn prepare_io_copy_up_unlocked(&self, _data_required: bool) -> Result<bool, FsError> {
+        Ok(false)
+    }
+
     /// Write data at given offset (synchronous / direct inode mutation).
     ///
     /// Default implementation returns NotSupported. Regular files should override.
@@ -3279,7 +3293,7 @@ fn estimate_read_charge_bytes(
     };
     let bounded_by_size = match st.mode.file_type {
         FileType::Regular => !is_special,
-        FileType::BlockDevice => st.size > 0,
+        FileType::BlockDevice => true,
         _ => false,
     };
     if !bounded_by_size {
@@ -3293,6 +3307,36 @@ fn estimate_read_charge_bytes(
         rem.div_ceil(align).saturating_mul(align).min(req_len)
     } else {
         rem
+    }
+}
+
+/// Strictly non-blocking cgroup v2 `io.max` admission for contexts holding a
+/// spinlock (e.g. overlayfs `copy_file_data_sparse` under `topology::write()`).
+/// Never sleeps or yields; returns `Err((FsError::Again, wait_until_ns))` when throttled.
+#[inline]
+pub(crate) fn cgroup_io_begin_nonblocking_dyn(
+    inode: &dyn Inode,
+    bytes: usize,
+    op: kernel_core::cgroup::IoDirection,
+    respect_pre_admitted: bool,
+) -> Result<Option<kernel_core::cgroup::IoChargeLease>, (FsError, u64)> {
+    if bytes == 0
+        || (respect_pre_admitted && kernel_core::cgroup::has_pre_admitted_io_scope())
+        || !inode_is_block_io_throttled_dyn(inode, op)
+    {
+        return Ok(None);
+    }
+    let dev = inode_io_device_key_dyn(inode, op);
+    match kernel_core::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
+        bytes as u64,
+        op,
+        dev,
+    ) {
+        Ok(lease) => Ok(Some(lease)),
+        Err((kernel_core::cgroup::IoThrottleStatus::Interrupted, _)) => {
+            Err((FsError::Interrupted, 0))
+        }
+        Err((_, wait_until_ns)) => Err((FsError::Again, wait_until_ns)),
     }
 }
 
@@ -3621,10 +3665,14 @@ impl FileHandle {
                 return Ok(count);
             }
         }
+        let read_inode = self
+            .inode
+            .pin_data_backing()
+            .unwrap_or_else(|| Arc::clone(&self.inode));
         let charge_len =
-            if inode_is_block_io_throttled(&self.inode, kernel_core::cgroup::IoDirection::Read) {
+            if inode_is_block_io_throttled(&read_inode, kernel_core::cgroup::IoDirection::Read) {
                 estimate_read_charge_bytes(
-                    &self.inode,
+                    &read_inode,
                     offset,
                     buf.len(),
                     None,
@@ -3637,7 +3685,7 @@ impl FileHandle {
             return Ok(0);
         }
         let io_lease = cgroup_io_begin(
-            &self.inode,
+            &read_inode,
             charge_len,
             kernel_core::cgroup::IoDirection::Read,
             true,
@@ -3648,8 +3696,7 @@ impl FileHandle {
             commit(bytes)
         };
         let res =
-            self.inode
-                .read_at_with_commit(offset, &mut buf[..charge_len], &mut wrapped_commit);
+            read_inode.read_at_with_commit(offset, &mut buf[..charge_len], &mut wrapped_commit);
         drop(wrapped_commit);
         match res {
             Ok(n) => {
@@ -3771,13 +3818,17 @@ impl FileHandle {
         }
 
         let flags = self.flags();
+        let read_inode = self
+            .inode
+            .pin_data_backing()
+            .unwrap_or_else(|| Arc::clone(&self.inode));
         let direct_align = if flags.is_direct() {
-            self.inode.direct_io_align()
+            read_inode.direct_io_align()
         } else {
             None
         };
         let throttled =
-            inode_is_block_io_throttled(&self.inode, kernel_core::cgroup::IoDirection::Read);
+            inode_is_block_io_throttled(&read_inode, kernel_core::cgroup::IoDirection::Read);
         let mut snap_off = *self.offset.lock();
         if let Some(align) = direct_align {
             if !buf.is_empty()
@@ -3789,7 +3840,7 @@ impl FileHandle {
         let (read_start, n) = loop {
             let charge_len = if throttled {
                 estimate_read_charge_bytes(
-                    &self.inode,
+                    &read_inode,
                     snap_off,
                     buf.len(),
                     direct_align,
@@ -3800,7 +3851,7 @@ impl FileHandle {
             };
             let io_lease = if charge_len > 0 {
                 cgroup_io_begin(
-                    &self.inode,
+                    &read_inode,
                     charge_len,
                     kernel_core::cgroup::IoDirection::Read,
                     true,
@@ -3826,7 +3877,7 @@ impl FileHandle {
             }
             if throttled && charge_len == 0 && !buf.is_empty() {
                 let live_est = estimate_read_charge_bytes(
-                    &self.inode,
+                    &read_inode,
                     read_start,
                     buf.len(),
                     direct_align,
@@ -3848,9 +3899,9 @@ impl FileHandle {
                 {
                     return Err(FsError::Invalid);
                 }
-                self.inode.read_direct_at(read_start, slice)?
+                read_inode.read_direct_at(read_start, slice)?
             } else {
-                self.inode.read_at(read_start, slice)?
+                read_inode.read_at(read_start, slice)?
             };
             if self.seekable && n > 0 {
                 *self.offset.lock() = read_start.saturating_add(n as u64);
@@ -4566,13 +4617,17 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !cur_flags.is_readable() {
             return Err(SyscallError::EBADF);
         }
+        let read_inode = self
+            .inode
+            .pin_data_backing()
+            .unwrap_or_else(|| Arc::clone(&self.inode));
         let direct_align = if cur_flags.is_direct() {
-            self.inode.direct_io_align()
+            read_inode.direct_io_align()
         } else {
             None
         };
         let throttled =
-            inode_is_block_io_throttled(&self.inode, kernel_core::cgroup::IoDirection::Read);
+            inode_is_block_io_throttled(&read_inode, kernel_core::cgroup::IoDirection::Read);
         let mut snap_off = *self.offset.lock();
         if let Some(align) = direct_align {
             if !buf.is_empty()
@@ -4581,11 +4636,12 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 return Err(SyscallError::EINVAL);
             }
         }
-        let mut nested_fault_retries = 0u32;
+        let mut no_progress_retries = 0u32;
+        let mut total_prefault_retries = 0u32;
         let (read_start, count) = loop {
             let charge_len = if throttled {
                 estimate_read_charge_bytes(
-                    &self.inode,
+                    &read_inode,
                     snap_off,
                     buf.len(),
                     direct_align,
@@ -4596,7 +4652,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             };
             let io_lease = if charge_len > 0 {
                 cgroup_io_begin(
-                    &self.inode,
+                    &read_inode,
                     charge_len,
                     kernel_core::cgroup::IoDirection::Read,
                     true,
@@ -4606,22 +4662,18 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 None
             };
 
-            // Exact transactional copyout-before-offset-advance contract
-            // matching `ipc::fd_read_callback`, serialized via the sleepable
-            // per-OFD `pos_lock` (never holding the `SharedFileOffset` spinlock
-            // across blocking I/O or faulting userspace `copyout`).
-            // Declared AFTER `io_lease` so `_pos_guard` always drops first.
-            let _pos_guard = if self.seekable {
-                Some(self.offset.lock_pos())
+            // Acquire `NonBlockingIoThrottleGuard` BEFORE `_pos_guard` (failing
+            // closed with `EAGAIN` if scope slots are exhausted) so no nested
+            // demand-paging fault inside `copyout` can ever sleep while holding
+            // the OFD position lock. Declared AFTER `io_lease` so `_pos_guard`
+            // and `no_sleep_guard` always drop before `io_lease`.
+            let no_sleep_guard = if self.seekable {
+                Some(kernel_core::cgroup::NonBlockingIoThrottleGuard::try_enter()?)
             } else {
                 None
             };
-            // While holding the OFD position lock, prevent any nested demand-
-            // paging fault inside `copyout` from sleeping on `io.max`; if
-            // throttled, drop `_pos_guard` first, resolve outside the lock,
-            // and retry cleanly.
-            let no_sleep_guard = if self.seekable {
-                kernel_core::cgroup::NonBlockingIoThrottleGuard::try_enter().ok()
+            let _pos_guard = if self.seekable {
+                Some(self.offset.lock_pos())
             } else {
                 None
             };
@@ -4636,7 +4688,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             }
             if throttled && charge_len == 0 && !buf.is_empty() {
                 let live_est = estimate_read_charge_bytes(
-                    &self.inode,
+                    &read_inode,
                     read_start,
                     buf.len(),
                     direct_align,
@@ -4644,9 +4696,11 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 );
                 if live_est == 0 {
                     drop(_pos_guard);
+                    drop(no_sleep_guard);
                     return Ok(0);
                 }
                 drop(_pos_guard);
+                drop(no_sleep_guard);
                 snap_off = read_start;
                 continue;
             }
@@ -4687,7 +4741,10 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                         return Err(FsError::Io);
                     }
                 };
-                match copyout(bytes) {
+                let _suspend_pre_admitted = kernel_core::cgroup::SuspendPreAdmittedIoGuard::enter();
+                let copy_res = copyout(bytes);
+                drop(_suspend_pre_admitted);
+                match copy_res {
                     Ok(()) => {
                         committed_len = Some(bytes.len());
                         committed_next_offset = Some(next_offset);
@@ -4700,7 +4757,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 }
             };
             let count_result = if direct_align.is_some() {
-                match self.inode.read_direct_at(read_start, slice) {
+                match read_inode.read_direct_at(read_start, slice) {
                     Ok(n) => {
                         let n = n.min(slice.len());
                         if n > 0 {
@@ -4712,27 +4769,30 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     Err(e) => Err(e),
                 }
             } else {
-                self.inode
-                    .read_at_with_commit(read_start, slice, &mut commit)
+                read_inode.read_at_with_commit(read_start, slice, &mut commit)
             };
             drop(commit);
             let deferred_nested = no_sleep_guard.as_ref().and_then(|g| g.take_deferred());
-            drop(no_sleep_guard);
             if let Some(error) = commit_error {
                 drop(_pos_guard);
+                drop(no_sleep_guard);
                 // Backing read succeeded before copyout failed: retain the
                 // charge for transferred backing bytes (consistent with pread).
                 if backing_read_len > 0 {
                     cgroup_io_finish(io_lease, backing_read_len);
                 }
                 if let Some(def) = deferred_nested {
-                    if nested_fault_retries < 64 {
-                        nested_fault_retries += 1;
-                        if let Some((va, len, is_write)) = def.user_range {
-                            let _ = kernel_core::usercopy::prefault_user_range_blocking(
-                                va, len, is_write,
-                            )?;
+                    if no_progress_retries < 64 && total_prefault_retries < 1088 {
+                        total_prefault_retries += 1;
+                        let faulted = if let Some((va, len, is_write)) = def.user_range {
+                            kernel_core::usercopy::prefault_user_range_blocking(va, len, is_write)?
                         } else {
+                            0
+                        };
+                        if faulted > 0 {
+                            no_progress_retries = 0;
+                        } else {
+                            no_progress_retries += 1;
                             kernel_core::cgroup::sleep_deferred_io_throttle_outside_locks(
                                 def.wait_until_ns,
                             )
@@ -4761,6 +4821,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 }
             }
             drop(_pos_guard);
+            drop(no_sleep_guard);
             cgroup_io_finish(io_lease, count);
             break (read_start, count);
         };
@@ -4784,13 +4845,17 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !cur_flags.is_readable() {
             return Err(SyscallError::EBADF);
         }
+        let read_inode = self
+            .inode
+            .pin_data_backing()
+            .unwrap_or_else(|| Arc::clone(&self.inode));
         let direct_align = if cur_flags.is_direct() {
-            self.inode.direct_io_align()
+            read_inode.direct_io_align()
         } else {
             None
         };
         let throttled =
-            inode_is_block_io_throttled(&self.inode, kernel_core::cgroup::IoDirection::Read);
+            inode_is_block_io_throttled(&read_inode, kernel_core::cgroup::IoDirection::Read);
         let mut snap_off = *self.offset.lock();
         if let Some(align) = direct_align {
             if !buf.is_empty()
@@ -4799,11 +4864,12 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 return Err(SyscallError::EINVAL);
             }
         }
-        let mut nested_fault_retries = 0u32;
+        let mut no_progress_retries = 0u32;
+        let mut total_prefault_retries = 0u32;
         let (read_start, count) = loop {
             let charge_len = if throttled {
                 estimate_read_charge_bytes(
-                    &self.inode,
+                    &read_inode,
                     snap_off,
                     buf.len(),
                     direct_align,
@@ -4814,7 +4880,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             };
             let io_lease = if charge_len > 0 {
                 cgroup_io_begin(
-                    &self.inode,
+                    &read_inode,
                     charge_len,
                     kernel_core::cgroup::IoDirection::Read,
                     true,
@@ -4823,13 +4889,13 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             } else {
                 None
             };
-            let _pos_guard = if self.seekable {
-                Some(self.offset.lock_pos())
+            let no_sleep_guard = if self.seekable {
+                Some(kernel_core::cgroup::NonBlockingIoThrottleGuard::try_enter()?)
             } else {
                 None
             };
-            let no_sleep_guard = if self.seekable {
-                kernel_core::cgroup::NonBlockingIoThrottleGuard::try_enter().ok()
+            let _pos_guard = if self.seekable {
+                Some(self.offset.lock_pos())
             } else {
                 None
             };
@@ -4844,7 +4910,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             }
             if throttled && charge_len == 0 && !buf.is_empty() {
                 let live_est = estimate_read_charge_bytes(
-                    &self.inode,
+                    &read_inode,
                     read_start,
                     buf.len(),
                     direct_align,
@@ -4852,9 +4918,11 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 );
                 if live_est == 0 {
                     drop(_pos_guard);
+                    drop(no_sleep_guard);
                     return Ok(0);
                 }
                 drop(_pos_guard);
+                drop(no_sleep_guard);
                 snap_off = read_start;
                 continue;
             }
@@ -4895,7 +4963,10 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                         return Err(FsError::Io);
                     }
                 };
-                match copyout(bytes) {
+                let _suspend_pre_admitted = kernel_core::cgroup::SuspendPreAdmittedIoGuard::enter();
+                let copy_res = copyout(bytes);
+                drop(_suspend_pre_admitted);
+                match copy_res {
                     Ok(()) => {
                         committed_len = Some(bytes.len());
                         committed_next_offset = Some(next_offset);
@@ -4915,7 +4986,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                         slice.as_mut_ptr().cast::<u8>(),
                         slice.len(),
                     );
-                    match self.inode.read_direct_at(read_start, raw_slice) {
+                    match read_inode.read_direct_at(read_start, raw_slice) {
                         Ok(n) => {
                             let n = n.min(raw_slice.len());
                             if n > 0 {
@@ -4928,25 +4999,28 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     }
                 }
             } else {
-                self.inode
-                    .read_at_uninit_with_commit(read_start, slice, &mut commit)
+                read_inode.read_at_uninit_with_commit(read_start, slice, &mut commit)
             };
             drop(commit);
             let deferred_nested = no_sleep_guard.as_ref().and_then(|g| g.take_deferred());
-            drop(no_sleep_guard);
             if let Some(error) = commit_error {
                 drop(_pos_guard);
+                drop(no_sleep_guard);
                 if backing_read_len > 0 {
                     cgroup_io_finish(io_lease, backing_read_len);
                 }
                 if let Some(def) = deferred_nested {
-                    if nested_fault_retries < 64 {
-                        nested_fault_retries += 1;
-                        if let Some((va, len, is_write)) = def.user_range {
-                            let _ = kernel_core::usercopy::prefault_user_range_blocking(
-                                va, len, is_write,
-                            )?;
+                    if no_progress_retries < 64 && total_prefault_retries < 1088 {
+                        total_prefault_retries += 1;
+                        let faulted = if let Some((va, len, is_write)) = def.user_range {
+                            kernel_core::usercopy::prefault_user_range_blocking(va, len, is_write)?
                         } else {
+                            0
+                        };
+                        if faulted > 0 {
+                            no_progress_retries = 0;
+                        } else {
+                            no_progress_retries += 1;
                             kernel_core::cgroup::sleep_deferred_io_throttle_outside_locks(
                                 def.wait_until_ns,
                             )
@@ -4975,6 +5049,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 }
             }
             drop(_pos_guard);
+            drop(no_sleep_guard);
             cgroup_io_finish(io_lease, count);
             break (read_start, count);
         };
@@ -5136,8 +5211,12 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         if !self.seekable {
             return Err(SyscallError::ESPIPE);
         }
+        let read_inode = self
+            .inode
+            .pin_data_backing()
+            .unwrap_or_else(|| Arc::clone(&self.inode));
         let direct_align = if cur_flags.is_direct() {
-            self.inode.direct_io_align()
+            read_inode.direct_io_align()
         } else {
             None
         };
@@ -5149,9 +5228,9 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             }
         }
         let charge_len =
-            if inode_is_block_io_throttled(&self.inode, kernel_core::cgroup::IoDirection::Read) {
+            if inode_is_block_io_throttled(&read_inode, kernel_core::cgroup::IoDirection::Read) {
                 estimate_read_charge_bytes(
-                    &self.inode,
+                    &read_inode,
                     offset,
                     buf.len(),
                     direct_align,
@@ -5164,7 +5243,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             return Ok(0);
         }
         let io_lease = cgroup_io_begin(
-            &self.inode,
+            &read_inode,
             charge_len,
             kernel_core::cgroup::IoDirection::Read,
             true,
@@ -5172,11 +5251,11 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         .map_err(SyscallError::from)?;
         let slice = &mut buf[..charge_len];
         let count = if direct_align.is_some() {
-            self.inode
+            read_inode
                 .read_direct_at(offset, slice)
                 .map_err(SyscallError::from)?
         } else {
-            self.inode
+            read_inode
                 .read_at(offset, slice)
                 .map_err(SyscallError::from)?
         };
@@ -5395,7 +5474,7 @@ impl FileOps for FileHandle {
         // before waiting on io.max (ext2 still re-validates atomically on write).
         let mut append_eof_checked = false;
         let mut total = 0usize;
-        for &(_, len) in iovecs {
+        for &(base, len) in iovecs {
             if len == 0 {
                 continue;
             }
@@ -5406,7 +5485,7 @@ impl FileOps for FileHandle {
                 break;
             }
             if let Some(align) = direct_align {
-                if !len.is_multiple_of(align) {
+                if !len.is_multiple_of(align) || (align > 1 && !base.is_multiple_of(align)) {
                     if total > 0 {
                         break;
                     }
@@ -6523,6 +6602,7 @@ impl FileOps for FileHandle {
             || self.offset.fuse_end().is_some()
             || self.offset.evdev_end().is_some()
             || self.inode.is_console_device()
+            || self.inode.cgroup_psi_poll_arm().is_some()
             || crate::devfs::is_drm_card_inode(self.inode.as_ref())
         {
             return None;
@@ -6875,9 +6955,13 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+        let read_inode = self
+            .inode
+            .pin_data_backing()
+            .unwrap_or_else(|| Arc::clone(&self.inode));
         let charge_len =
-            if inode_is_block_io_throttled(&self.inode, kernel_core::cgroup::IoDirection::Read) {
-                estimate_read_charge_bytes(&self.inode, offset, buf.len(), None, false)
+            if inode_is_block_io_throttled(&read_inode, kernel_core::cgroup::IoDirection::Read) {
+                estimate_read_charge_bytes(&read_inode, offset, buf.len(), None, false)
             } else {
                 buf.len()
             };
@@ -6888,15 +6972,14 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
         // accounting even if an outer `io_uring` operation established
         // `PreAdmittedIoScopeGuard` for a different target file descriptor.
         let io_lease = cgroup_io_begin_inner(
-            &self.inode,
+            &read_inode,
             charge_len,
             kernel_core::cgroup::IoDirection::Read,
             false,
             false,
         )
         .map_err(SyscallError::from)?;
-        let n = self
-            .inode
+        let n = read_inode
             .read_at(offset, &mut buf[..charge_len])
             .map_err(SyscallError::from)?;
         cgroup_io_finish(io_lease, n);
@@ -6997,18 +7080,21 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
     fn get_or_load_page(&self, page_index: u64) -> Result<Arc<mm::PageCacheEntry>, SyscallError> {
         // Lock-safe boundary: all callers (`fault_shared_file_page` and
         // `populate_file_shared_pages`) invoke this outside Process/MM/shared_fault locks.
-        // Under Nilix's aggregate logical-I/O contract, each shared-mapping page
-        // acquisition charges one full 4 KiB page matching `mmap_get_page`'s
-        // page-granular load/lookup unit.
-        let io_lease = cgroup_io_begin(
-            &self.inode,
+        // Demand-fault loads MUST ignore any outer `PreAdmittedIoScopeGuard` from an
+        // unrelated `io_uring` target FD so mmap buffer faults are always charged.
+        let read_inode = self
+            .inode
+            .pin_data_backing()
+            .unwrap_or_else(|| Arc::clone(&self.inode));
+        let io_lease = cgroup_io_begin_inner(
+            &read_inode,
             mm::PAGE_SIZE,
             kernel_core::cgroup::IoDirection::Read,
             false,
+            false,
         )
         .map_err(SyscallError::from)?;
-        let entry = self
-            .inode
+        let entry = read_inode
             .mmap_get_page(page_index)
             .map_err(SyscallError::from)?;
         cgroup_io_finish(io_lease, mm::PAGE_SIZE);
@@ -9086,6 +9172,164 @@ mod durability_tests {
             4096,
             "overlay copy-up must charge upper disk write bytes"
         );
+
+        drop(_ov);
+        let _ = kernel_core::cgroup::delete_cgroup(cg.id());
+    }
+
+    #[test]
+    fn vfs_io_max_round2_zero_cap_blkdev_nonblock_copyup_and_mmap_shared_page_charge() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+
+        // 1. [B-m1] Zero-capacity `FileType::BlockDevice` (`st.size == 0`) estimates 0 bytes.
+        struct ZeroCapBlkInode;
+        impl Inode for ZeroCapBlkInode {
+            fn ino(&self) -> u64 {
+                9201
+            }
+            fn fs_id(&self) -> u64 {
+                93
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                let mut st = Stat::default();
+                st.ino = 9201;
+                st.mode = FileMode::new(FileType::BlockDevice, 0o600);
+                st.size = 0;
+                Ok(st)
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Ok(prepared.finalize(self, flags, true))
+            }
+            fn is_io_throttled(&self, _op: kernel_core::cgroup::IoDirection) -> bool {
+                true
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+        // lint-fallible: BOUNDED(test-only fixture)
+        let zero_blk: Arc<dyn Inode> = Arc::new(ZeroCapBlkInode);
+        assert_eq!(
+            estimate_read_charge_bytes(&zero_blk, 0, 4096, None, true),
+            0,
+            "zero-capacity block device must reserve 0 bytes"
+        );
+
+        // 2. [B1] `copy_file_data_sparse(..., allow_yield_and_signals = false)` under an
+        //    exhausted `io.max` bucket MUST return `Err(FsError::Again)` immediately without sleeping.
+        struct ThrottledCopyInode {
+            ino: u64,
+            dev: kernel_core::cgroup::IoDeviceKey,
+        }
+        impl Inode for ThrottledCopyInode {
+            fn ino(&self) -> u64 {
+                self.ino
+            }
+            fn fs_id(&self) -> u64 {
+                94
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                let mut st = Stat::default();
+                st.ino = self.ino;
+                st.mode = FileMode::regular(0o644);
+                st.size = 4096;
+                Ok(st)
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Ok(prepared.finalize(self, flags, true))
+            }
+            fn read_at(&self, _offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+                buf.fill(0x33);
+                Ok(buf.len())
+            }
+            fn write_at(&self, _offset: u64, data: &[u8]) -> Result<usize, FsError> {
+                Ok(data.len())
+            }
+            fn is_io_throttled(&self, _op: kernel_core::cgroup::IoDirection) -> bool {
+                true
+            }
+            fn io_device_key(
+                &self,
+                _op: kernel_core::cgroup::IoDirection,
+            ) -> kernel_core::cgroup::IoDeviceKey {
+                self.dev
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+        let cg = kernel_core::cgroup::create_cgroup(0, kernel_core::cgroup::CgroupControllers::IO)
+            .expect("cg_ovl_r2");
+        let dev_lower = kernel_core::cgroup::IoDeviceKey::new(8, 16);
+        let dev_upper = kernel_core::cgroup::IoDeviceKey::new(8, 32);
+        // Set 100 B/s (400B burst < 4096B file) on lower device so nonblocking copy-up MUST return Again:
+        cg.set_io_max_device_limit(dev_lower, Some(Some(100)), None, None, None)
+            .expect("set lower rbps=100");
+        let _ov = kernel_core::process::IoCgroupOverrideGuard::try_enter(cg.id()).expect("ov");
+        let lower = ThrottledCopyInode {
+            ino: 9202,
+            dev: dev_lower,
+        };
+        let upper = ThrottledCopyInode {
+            ino: 9203,
+            dev: dev_upper,
+        };
+        assert_eq!(
+            crate::overlayfs::copy_file_data_sparse(&lower, &upper, 4096, false),
+            Err(FsError::Again),
+            "copy_file_data_sparse under topology lock must never sleep; must return Again"
+        );
+
+        // 3. [B-M1] `VfsMmapBacking::get_or_load_page` ignores outer `PreAdmittedIoScopeGuard`
+        //    so demand-paging shared mmap pages still charges `io.max` (returns EAGAIN when
+        //    nonblocking throttle scope is active and bucket is exhausted).
+        struct MockFs94(Arc<dyn Inode>);
+        impl FileSystem for MockFs94 {
+            fn fs_id(&self) -> u64 {
+                94
+            }
+            fn fs_type(&self) -> &'static str {
+                "ext2"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                Arc::clone(&self.0)
+            }
+            fn lookup(&self, _p: &Arc<dyn Inode>, _n: &str) -> Result<Arc<dyn Inode>, FsError> {
+                Err(FsError::NotFound)
+            }
+        }
+        // lint-fallible: BOUNDED(test-only fixture)
+        let lower_arc: Arc<dyn Inode> = Arc::new(lower);
+        // lint-fallible: BOUNDED(test-only fixture)
+        let fs_arc: Arc<dyn FileSystem> = Arc::new(MockFs94(Arc::clone(&lower_arc)));
+        let backing = VfsMmapBacking::new_for_test(Arc::clone(&lower_arc), fs_arc, false);
+        {
+            let _pre = kernel_core::cgroup::PreAdmittedIoScopeGuard::try_enter().expect("pre");
+            let _nb = kernel_core::cgroup::NonBlockingIoThrottleGuard::try_enter().expect("nb");
+            assert_eq!(
+                kernel_core::process::MmapFileBacking::get_or_load_page(&*backing, 0).err(),
+                Some(SyscallError::EAGAIN),
+                "get_or_load_page must charge io.max even inside outer PreAdmittedIoScopeGuard"
+            );
+            assert!(
+                kernel_core::cgroup::has_deferred_nonblocking_io_throttle(),
+                "throttled get_or_load_page must record deferred nonblocking throttle"
+            );
+        }
 
         drop(_ov);
         let _ = kernel_core::cgroup::delete_cgroup(cg.id());

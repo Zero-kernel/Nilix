@@ -800,13 +800,23 @@ pub(crate) fn copy_file_data_sparse(
         if read_req == 0 {
             break;
         }
-        let read_lease = crate::traits::cgroup_io_begin_dyn(
-            lower_inode,
-            read_req,
-            kernel_core::cgroup::IoDirection::Read,
-            true,
-            true,
-        )?;
+        let read_lease = if allow_yield_and_signals {
+            crate::traits::cgroup_io_begin_dyn(
+                lower_inode,
+                read_req,
+                kernel_core::cgroup::IoDirection::Read,
+                true,
+                true,
+            )?
+        } else {
+            crate::traits::cgroup_io_begin_nonblocking_dyn(
+                lower_inode,
+                read_req,
+                kernel_core::cgroup::IoDirection::Read,
+                true,
+            )
+            .map_err(|(err, _)| err)?
+        };
         match lower_inode.read_at(offset, &mut buf_slice[..read_req]) {
             Ok(0) => {
                 crate::traits::cgroup_io_finish(read_lease, 0);
@@ -845,13 +855,23 @@ pub(crate) fn copy_file_data_sparse(
                     let mut written = 0usize;
                     while written < run.len() {
                         let rem = &run[written..];
-                        let write_lease = crate::traits::cgroup_io_begin_dyn(
-                            dst_inode,
-                            rem.len(),
-                            kernel_core::cgroup::IoDirection::Write,
-                            true,
-                            true,
-                        )?;
+                        let write_lease = if allow_yield_and_signals {
+                            crate::traits::cgroup_io_begin_dyn(
+                                dst_inode,
+                                rem.len(),
+                                kernel_core::cgroup::IoDirection::Write,
+                                true,
+                                true,
+                            )?
+                        } else {
+                            crate::traits::cgroup_io_begin_nonblocking_dyn(
+                                dst_inode,
+                                rem.len(),
+                                kernel_core::cgroup::IoDirection::Write,
+                                true,
+                            )
+                            .map_err(|(err, _)| err)?
+                        };
                         match dst_inode.write_at(offset + (run_start + written) as u64, rem) {
                             Ok(0) => {
                                 crate::traits::cgroup_io_finish(write_lease, 0);
@@ -2867,11 +2887,16 @@ impl OverlayFs {
     /// Finalize a live multi-link or parentless metacopy upper inode in place
     /// under `topology::write()` using the already-staged `workdir` copy so a
     /// potentially blocking lower layer is never re-read under `topology::write()`.
+    ///
+    /// On `FsError::Again` (non-blocking `io.max` throttle under `topology::write()`),
+    /// keeps `staged` intact in `workdir` so `copy_up_data_standalone` can drop
+    /// `topology::write()` and finish chunk-by-chunk with blocking `io.max` admission
+    /// outside all spinlocks.
     fn finalize_metacopy_from_staged(
         &self,
         node: &OverlayInode,
         cur_upper: &Arc<dyn Inode>,
-        staged: Arc<dyn Inode>,
+        staged: &Arc<dyn Inode>,
         tmp_name: &str,
         context: &MutationContext<'_>,
     ) -> Result<Arc<dyn Inode>, FsError> {
@@ -2886,7 +2911,6 @@ impl OverlayFs {
         };
         if !is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper) {
             unlink_staged(context);
-            drop(staged);
             let mut guard = node.inner.write();
             guard.metacopy = false;
             return Ok(Arc::clone(cur_upper));
@@ -2911,15 +2935,227 @@ impl OverlayFs {
             unlink_staged(context);
             return Err(e);
         }
-        let copy_res = copy_file_data_sparse(&*staged, &**cur_upper, staged_size, false);
+        let copy_res = copy_file_data_sparse(&**staged, &**cur_upper, staged_size, false);
+        if matches!(copy_res, Err(FsError::Again)) {
+            let _ = cur_upper.truncate(0);
+            let _ = cur_upper.setattr(&restore_attr, context);
+            return Err(FsError::Again);
+        }
         unlink_staged(context);
-        drop(staged);
         if let Err(e) = copy_res {
             let _ = cur_upper.truncate(0);
             let _ = cur_upper.setattr(&restore_attr, context);
             return Err(e);
         }
         if let Err(e) = cur_upper.setattr(&restore_attr, context) {
+            let _ = cur_upper.truncate(0);
+            return Err(e);
+        }
+        clear_file_metacopy_cfg(&self.config, &upper_layer.fs, cur_upper);
+        clear_redirect_xattr_cfg(&self.config, &upper_layer.fs, cur_upper);
+        let mut guard = node.inner.write();
+        guard.metacopy = false;
+        Ok(Arc::clone(cur_upper))
+    }
+
+    /// Fallback for `finalize_metacopy_from_staged` when `io.max` throttles under
+    /// `topology::write()`: performs blocking killable `io.max` admission OUTSIDE
+    /// `topology::write()` per chunk, holding `topology::write()` only briefly for
+    /// each already-admitted chunk transfer and final metadata flip.
+    fn finalize_metacopy_from_staged_unlocked(
+        &self,
+        node: &OverlayInode,
+        cur_upper: &Arc<dyn Inode>,
+        staged: &Arc<dyn Inode>,
+        tmp_name: &str,
+        uid: u32,
+        gid: u32,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        const COPY_BUF_LARGE: usize = 64 * 1024;
+        const COPY_BUF_SMALL: usize = 4096;
+        let upper_layer = self.upper_layer()?;
+        let work_layer = self.work_layer()?;
+        let staged_ino = staged.ino();
+        let cleanup_under_topology = |restore: Option<&SetAttr>| {
+            let topology = crate::topology::write();
+            let mutation = topology.setup(uid, gid);
+            crate::xattr::purge_inode_xattrs(upper_layer.fs.fs_id(), staged_ino);
+            let _ = work_layer.fs.unlink(
+                &work_layer.root,
+                tmp_name,
+                staged_ino,
+                Some(false),
+                &mutation,
+            );
+            if let Some(attr) = restore {
+                let _ = cur_upper.truncate(0);
+                let _ = cur_upper.setattr(attr, &mutation);
+            }
+        };
+
+        let mut buf = match AdmittedVec::<u8>::try_zeroed(HeapClass::Vfs, COPY_BUF_LARGE)
+            .or_else(|_| AdmittedVec::<u8>::try_zeroed(HeapClass::Vfs, COPY_BUF_SMALL))
+        {
+            Ok(b) => b,
+            Err(_) => {
+                cleanup_under_topology(None);
+                return Err(FsError::NoMem);
+            }
+        };
+        let buf_slice = buf.as_mut_slice();
+        let staged_size = staged.stat().map(|s| s.size).unwrap_or(0);
+        let mut offset = 0u64;
+        let mut max_written_end = 0u64;
+        let mut truncated = false;
+        let mut restore_attr_opt: Option<SetAttr> = None;
+
+        while offset < staged_size {
+            if let Some(pid) = kernel_core::current_pid() {
+                if kernel_core::signal::pending_fatal_signal(pid).is_some() {
+                    cleanup_under_topology(restore_attr_opt.as_ref());
+                    return Err(FsError::Interrupted);
+                }
+            }
+            let chunk_len = staged_size
+                .saturating_sub(offset)
+                .min(buf_slice.len() as u64) as usize;
+            if chunk_len == 0 {
+                break;
+            }
+            // Acquire blocking `io.max` leases strictly OUTSIDE `topology::write()`.
+            let read_lease = match crate::traits::cgroup_io_begin(
+                staged,
+                chunk_len,
+                kernel_core::cgroup::IoDirection::Read,
+                true,
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    cleanup_under_topology(restore_attr_opt.as_ref());
+                    return Err(e);
+                }
+            };
+            let write_lease = match crate::traits::cgroup_io_begin(
+                cur_upper,
+                chunk_len,
+                kernel_core::cgroup::IoDirection::Write,
+                true,
+            ) {
+                Ok(l) => l,
+                Err(e) => {
+                    drop(read_lease);
+                    cleanup_under_topology(restore_attr_opt.as_ref());
+                    return Err(e);
+                }
+            };
+
+            let step_res: Result<(usize, usize, bool), FsError> = (|| {
+                let topology = crate::topology::write();
+                let mutation = topology.setup(uid, gid);
+                if !is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper) {
+                    crate::xattr::purge_inode_xattrs(upper_layer.fs.fs_id(), staged_ino);
+                    let _ = work_layer.fs.unlink(
+                        &work_layer.root,
+                        tmp_name,
+                        staged_ino,
+                        Some(false),
+                        &mutation,
+                    );
+                    let mut guard = node.inner.write();
+                    guard.metacopy = false;
+                    return Ok((0, 0, true));
+                }
+                if !truncated {
+                    let st = cur_upper.stat()?;
+                    restore_attr_opt = Some(SetAttr {
+                        mode: Some(st.mode.perm),
+                        uid: Some(st.uid),
+                        gid: Some(st.gid),
+                        atime: Some(st.atime),
+                        mtime: Some(st.mtime),
+                        clear_setid: false,
+                    });
+                    cur_upper.truncate(0)?;
+                    truncated = true;
+                }
+                let n = staged
+                    .read_at(offset, &mut buf_slice[..chunk_len])?
+                    .min(chunk_len);
+                if n == 0 {
+                    return Ok((0, 0, false));
+                }
+                let mut written = 0usize;
+                while written < n {
+                    let w = cur_upper.write_at(offset + written as u64, &buf_slice[written..n])?;
+                    if w == 0 {
+                        return Err(FsError::Io);
+                    }
+                    written += w;
+                }
+                Ok((n, written, false))
+            })();
+
+            match step_res {
+                Ok((r, w, already_done)) => {
+                    crate::traits::cgroup_io_finish(read_lease, r);
+                    crate::traits::cgroup_io_finish(write_lease, w);
+                    if already_done {
+                        return Ok(Arc::clone(cur_upper));
+                    }
+                    if r == 0 {
+                        break;
+                    }
+                    offset = offset.saturating_add(r as u64);
+                    if offset > max_written_end {
+                        max_written_end = offset;
+                    }
+                }
+                Err(e) => {
+                    drop(write_lease);
+                    drop(read_lease);
+                    cleanup_under_topology(restore_attr_opt.as_ref());
+                    return Err(e);
+                }
+            }
+        }
+
+        let topology = crate::topology::write();
+        let mutation = topology.setup(uid, gid);
+        crate::xattr::purge_inode_xattrs(upper_layer.fs.fs_id(), staged_ino);
+        let _ = work_layer.fs.unlink(
+            &work_layer.root,
+            tmp_name,
+            staged_ino,
+            Some(false),
+            &mutation,
+        );
+        if !is_metacopy_file_cfg(&self.config, &upper_layer.fs, cur_upper) {
+            let mut guard = node.inner.write();
+            guard.metacopy = false;
+            return Ok(Arc::clone(cur_upper));
+        }
+        let restore_attr = match restore_attr_opt {
+            Some(a) => a,
+            None => {
+                let st = cur_upper.stat()?;
+                SetAttr {
+                    mode: Some(st.mode.perm),
+                    uid: Some(st.uid),
+                    gid: Some(st.gid),
+                    atime: Some(st.atime),
+                    mtime: Some(st.mtime),
+                    clear_setid: false,
+                }
+            }
+        };
+        if !truncated {
+            cur_upper.truncate(0)?;
+        }
+        let final_size = staged_size.max(max_written_end);
+        if final_size > max_written_end {
+            cur_upper.truncate(final_size)?;
+        }
+        if let Err(e) = cur_upper.setattr(&restore_attr, &mutation) {
             let _ = cur_upper.truncate(0);
             return Err(e);
         }
@@ -3133,13 +3369,28 @@ impl OverlayFs {
             None => {
                 if let Some(ref cur_upper) = cur_metacopy_upper {
                     if cur_upper.stat().is_ok_and(|s| s.nlink > 0) {
-                        return self.finalize_metacopy_from_staged(
+                        match self.finalize_metacopy_from_staged(
                             node,
                             cur_upper,
-                            staged,
+                            &staged,
                             tmp_name.as_str(),
                             &mutation,
-                        );
+                        ) {
+                            Err(FsError::Again) => {
+                                let cur_upper_arc = Arc::clone(cur_upper);
+                                drop(mutation);
+                                drop(topology);
+                                return self.finalize_metacopy_from_staged_unlocked(
+                                    node,
+                                    &cur_upper_arc,
+                                    &staged,
+                                    tmp_name.as_str(),
+                                    uid,
+                                    gid,
+                                );
+                            }
+                            other => return other,
+                        }
                     }
                 }
                 cleanup_staged(&mutation);
@@ -3170,13 +3421,28 @@ impl OverlayFs {
                 // Pre-existing multi-link metacopy upper: finalize in place from
                 // the already-staged `workdir` copy so a blocking lower layer is
                 // never re-read under `topology::write()`.
-                return self.finalize_metacopy_from_staged(
+                match self.finalize_metacopy_from_staged(
                     node,
                     cur_upper,
-                    staged,
+                    &staged,
                     tmp_name.as_str(),
                     &mutation,
-                );
+                ) {
+                    Err(FsError::Again) => {
+                        let cur_upper_arc = Arc::clone(cur_upper);
+                        drop(mutation);
+                        drop(topology);
+                        return self.finalize_metacopy_from_staged_unlocked(
+                            node,
+                            &cur_upper_arc,
+                            &staged,
+                            tmp_name.as_str(),
+                            uid,
+                            gid,
+                        );
+                    }
+                    other => return other,
+                }
             }
             if let Err(e) =
                 copy_non_overlay_xattrs_cfg(&self.config, &upper_layer.fs, cur_upper, &staged)
@@ -3249,13 +3515,29 @@ impl OverlayFs {
                 self.forget_ino(upper_layer.fs.fs_id(), staged_ino);
                 drop(_parent_dir_guard);
                 if cur_upper.stat().is_ok_and(|s| s.nlink > 0) {
-                    return self.finalize_metacopy_from_staged(
+                    match self.finalize_metacopy_from_staged(
                         node,
                         cur_upper,
-                        staged,
+                        &staged,
                         tmp_name.as_str(),
                         &mutation,
-                    );
+                    ) {
+                        Err(FsError::Again) => {
+                            let cur_upper_arc = Arc::clone(cur_upper);
+                            drop(_invalidate_upper);
+                            drop(mutation);
+                            drop(topology);
+                            return self.finalize_metacopy_from_staged_unlocked(
+                                node,
+                                &cur_upper_arc,
+                                &staged,
+                                tmp_name.as_str(),
+                                uid,
+                                gid,
+                            );
+                        }
+                        other => return other,
+                    }
                 }
                 cleanup_staged(&mutation);
                 return Err(FsError::NotFound);
@@ -5521,6 +5803,33 @@ impl Inode for OverlayInode {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
         let backing = self.data_backing()?;
         backing.read_at(offset, buf)
+    }
+
+    fn pin_data_backing(&self) -> Option<Arc<dyn Inode>> {
+        let b = self.data_backing().ok()?;
+        Some(b.pin_data_backing().unwrap_or(b))
+    }
+
+    fn prepare_io_copy_up_unlocked(&self, data_required: bool) -> Result<bool, FsError> {
+        if self.file_type != FileType::Regular {
+            return Ok(false);
+        }
+        let fs = self.upgrade_fs()?;
+        let needs_data_copy = {
+            let guard = self.inner.read();
+            if guard.removed {
+                return Err(FsError::NotFound);
+            }
+            match guard.upper {
+                Some(_) => data_required && guard.metacopy,
+                None => data_required || !fs.config.metacopy,
+            }
+        };
+        if !needs_data_copy {
+            return Ok(false);
+        }
+        fs.copy_up_data_standalone(self, false)?;
+        Ok(true)
     }
 
     fn is_io_throttled(&self, op: kernel_core::cgroup::IoDirection) -> bool {

@@ -5185,6 +5185,11 @@ pub enum ElfDemandFaultError {
     /// Concurrent `fork`, `execve`, cgroup migration, or PT contention;
     /// caller should retry cleanly.
     Retry,
+    /// Non-blocking cgroup `io.max` admission deferred sleeping under an outer
+    /// [`crate::cgroup::NonBlockingIoThrottleGuard`]; caller MUST unwind
+    /// immediately without retrying so the outer lock holder can release locks
+    /// and wait outside.
+    DeferredIoThrottle,
     /// Blocking backing I/O (e.g. cgroup `io.max` throttle wait) was interrupted
     /// by a pending fatal signal (`SIGKILL`) or `exec_handoff`.
     Interrupted,
@@ -5279,7 +5284,9 @@ pub(crate) fn populate_locked_shared_file(
         }
         if !ok {
             return Err(match last_err {
-                ElfDemandFaultError::Retry => SyscallError::EAGAIN,
+                ElfDemandFaultError::Retry | ElfDemandFaultError::DeferredIoThrottle => {
+                    SyscallError::EAGAIN
+                }
                 ElfDemandFaultError::Interrupted => SyscallError::EINTR,
                 _ => SyscallError::ENOMEM,
             });
@@ -5317,7 +5324,13 @@ fn fault_shared_file_page(
             }
             pages.get_or_load_page(index).map_err(|err| match err {
                 crate::syscall::SyscallError::EINTR => Interrupted,
-                crate::syscall::SyscallError::EAGAIN => Retry,
+                crate::syscall::SyscallError::EAGAIN => {
+                    if crate::cgroup::has_deferred_nonblocking_io_throttle() {
+                        ElfDemandFaultError::DeferredIoThrottle
+                    } else {
+                        Retry
+                    }
+                }
                 _ => Bus,
             })?
         }
@@ -5883,7 +5896,11 @@ fn handle_elf_demand_page_fault_inner(
                 }
                 Err(crate::syscall::SyscallError::EAGAIN) => {
                     frame_alloc.deallocate_frame(frame);
-                    return Err(ElfDemandFaultError::Retry);
+                    return Err(if crate::cgroup::has_deferred_nonblocking_io_throttle() {
+                        ElfDemandFaultError::DeferredIoThrottle
+                    } else {
+                        ElfDemandFaultError::Retry
+                    });
                 }
                 _ => {
                     frame_alloc.deallocate_frame(frame);
@@ -6239,7 +6256,7 @@ fn try_fault_in_elf_demand_range_inner(
     let mut scan_va = page_start;
     let mut batches_run = 0usize;
 
-    while scan_va < page_end && batches_run < max_batches {
+    'outer: while scan_va < page_end && batches_run < max_batches {
         batches_run += 1;
         let mut batch = [0usize; 64];
         let mut batch_len = 0usize;
@@ -6336,6 +6353,10 @@ fn try_fault_in_elf_demand_range_inner(
                         total_faulted += 1;
                         break;
                     }
+                    Err(ElfDemandFaultError::DeferredIoThrottle) => {
+                        crate::cgroup::note_nonblocking_io_throttle_user_range(va, 4096, is_write);
+                        break 'outer;
+                    }
                     Err(ElfDemandFaultError::Retry) if retries < 512 => {
                         retries += 1;
                         crate::scheduler_hook::force_reschedule();
@@ -6399,7 +6420,7 @@ pub fn materialize_elf_demand_range(
                         retries += 1;
                         crate::scheduler_hook::force_reschedule();
                     }
-                    Err(ElfDemandFaultError::Retry) => {
+                    Err(ElfDemandFaultError::Retry | ElfDemandFaultError::DeferredIoThrottle) => {
                         return Err(crate::syscall::SyscallError::EAGAIN);
                     }
                     Err(ElfDemandFaultError::Interrupted) => {

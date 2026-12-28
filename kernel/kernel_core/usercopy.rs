@@ -1817,9 +1817,12 @@ fn try_fault_in_user_range_with_last_fault(
     // the faulting page before our range scan.
     let fault_va = slot.last_fault_addr.swap(0, Ordering::Relaxed);
     let swapped = resolve_user_range_with_last_fault(base, len, fault_va, |scan_base, scan_len| {
+        if crate::cgroup::has_deferred_nonblocking_io_throttle() {
+            return 0;
+        }
         try_fault_in_user_range(pid, scan_base, scan_len, is_write)
     });
-    if swapped == 0 && crate::cgroup::in_nonblocking_io_throttle_scope() {
+    if swapped == 0 && crate::cgroup::has_deferred_nonblocking_io_throttle() {
         let target_base = if fault_va >= MMAP_MIN_ADDR && fault_va < USER_SPACE_TOP {
             fault_va & !0xfff
         } else {

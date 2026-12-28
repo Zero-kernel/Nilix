@@ -6772,14 +6772,14 @@ fn advance_iowq_io_admission(
             job.io_throttle = None;
             return IoWqThrottleAdmission::Unthrottled(owner_cgid);
         }
+        let cur_dev = job
+            .file
+            .as_ref()
+            .map(|f| f.io_device_key(op))
+            .unwrap_or(crate::cgroup::IoDeviceKey::WILDCARD);
         if job.io_throttle.is_none() {
-            let dev = job
-                .file
-                .as_ref()
-                .map(|f| f.io_device_key(op))
-                .unwrap_or(crate::cgroup::IoDeviceKey::WILDCARD);
             let Ok(boxed) = alloc::boxed::Box::try_new(
-                crate::cgroup::AsyncIoReservation::new_for_device(bytes, op, dev),
+                crate::cgroup::AsyncIoReservation::new_for_device(bytes, op, cur_dev),
             ) else {
                 return IoWqThrottleAdmission::Error(SyscallError::ENOMEM);
             };
@@ -6789,23 +6789,32 @@ fn advance_iowq_io_admission(
             .io_throttle
             .as_deref_mut()
             .expect("io_throttle initialized");
+        // Re-target if overlayfs copy-up transitioned the backing device while parked.
+        if res.dev() != cur_dev {
+            res.retarget_device_at(cur_dev, now_ns);
+        }
         match res.try_advance_at(owner_cgid, now_ns) {
             crate::cgroup::AsyncIoStep::Admitted(lease) => {
-                job.io_throttle = None;
-                // Revalidate owner identity & membership right before leaving
-                // admission so a concurrent exit/exec/migration is observed.
+                // Revalidate owner identity, cgroup membership, and backing device
+                // BEFORE dropping `job.io_throttle` so a post-admission migration
+                // or overlay copy-up retry preserves request-level throttle dedup.
+                let post_dev = job
+                    .file
+                    .as_ref()
+                    .map(|f| f.io_device_key(op))
+                    .unwrap_or(crate::cgroup::IoDeviceKey::WILDCARD);
                 match owner.verify_live_cgroup_id() {
-                    Ok(live_cgid) if live_cgid == owner_cgid => {
+                    Ok(live_cgid) if live_cgid == owner_cgid && post_dev == cur_dev => {
+                        job.io_throttle = None;
                         return IoWqThrottleAdmission::Admitted(lease, owner_cgid);
                     }
                     Ok(_) => {
-                        // Owner migrated in the window after admission: refund
-                        // `lease` cleanly and restart under the new cgroup.
                         drop(lease);
                         continue;
                     }
                     Err(e) => {
                         drop(lease);
+                        job.io_throttle = None;
                         return IoWqThrottleAdmission::Error(e);
                     }
                 }
@@ -9550,21 +9559,16 @@ fn fixed_file_readv_slice(
         return Err(SyscallError::EINVAL);
     }
     let direct = desc.direct_rw_arm().ok_or(SyscallError::EOPNOTSUPP)?;
-    if let Some(align) = direct.direct_io_align() {
-        if align > 1 {
-            if offset != u64::MAX && !offset.is_multiple_of(align as u64) {
-                return Err(SyscallError::EINVAL);
-            }
-            for &(base, len) in iovecs {
-                if len != 0 && (!base.is_multiple_of(align) || !len.is_multiple_of(align)) {
-                    return Err(SyscallError::EINVAL);
-                }
-            }
+    let direct_align = direct.direct_io_align().filter(|&a| a > 1);
+    if let Some(align) = direct_align {
+        if offset != u64::MAX && !offset.is_multiple_of(align as u64) {
+            return Err(SyscallError::EINVAL);
         }
     }
     // Validate the first non-empty destination range BEFORE EOF preflight or
-    // I/O admission so an invalid pointer on an empty disk file still returns
-    // `EFAULT` and never wastes backing I/O or cgroup tokens.
+    // I/O admission so an invalid pointer or misaligned first O_DIRECT element
+    // still returns the right error without wasting backing I/O or tokens, while
+    // preserving aligned-prefix semantics when a later element is misaligned.
     let mut first_nonempty_idx = None;
     for (idx, &(base, len)) in iovecs.iter().enumerate() {
         if len == 0 {
@@ -9572,6 +9576,11 @@ fn fixed_file_readv_slice(
         }
         if len > MAX_RW_SIZE {
             return Err(SyscallError::E2BIG);
+        }
+        if let Some(align) = direct_align {
+            if !base.is_multiple_of(align) || !len.is_multiple_of(align) {
+                return Err(SyscallError::EINVAL);
+            }
         }
         validate_out(base, len)?;
         first_nonempty_idx = Some(idx);
@@ -9608,6 +9617,110 @@ fn fixed_file_readv_slice(
         (usize::MAX, None)
     };
 
+    // Shared-offset (`offset == u64::MAX`) `READV`: execute as ONE contiguous
+    // `direct.read_with_commit` transaction so concurrent OFD readers cannot
+    // interleave between iovecs and partial copyout faults never advance the OFD
+    // offset prematurely.
+    if offset == u64::MAX {
+        let mut combined_len = 0usize;
+        let mut prefix_end = iovecs.len();
+        let max_combined = admitted_cap.min(MAX_RW_SIZE);
+        for (idx, &(base, len)) in iovecs.iter().enumerate() {
+            if len == 0 {
+                continue;
+            }
+            let rem_budget = max_combined.saturating_sub(combined_len);
+            if rem_budget == 0 {
+                prefix_end = idx;
+                break;
+            }
+            if len > MAX_RW_SIZE {
+                prefix_end = idx;
+                break;
+            }
+            let step_len = if is_throttled {
+                len.min(rem_budget)
+            } else if len > rem_budget {
+                prefix_end = idx;
+                break;
+            } else {
+                len
+            };
+            if let Some(align) = direct_align {
+                if !base.is_multiple_of(align) || !step_len.is_multiple_of(align) {
+                    prefix_end = idx;
+                    break;
+                }
+            }
+            if idx != first_idx && validate_out(base, step_len).is_err() {
+                prefix_end = idx;
+                break;
+            }
+            combined_len = combined_len.saturating_add(step_len);
+        }
+        if combined_len == 0 {
+            return Ok(0);
+        }
+        let mut tmp = match IoScratchBuffer::try_zeroed(combined_len) {
+            Ok(b) => b,
+            Err(e) => {
+                // Fall back to the first non-empty element if the combined scratch
+                // buffer exceeds heap budget while a single element fits.
+                let first_len = iovecs[first_idx].1.min(admitted_cap);
+                if first_len > 0 && first_len < combined_len {
+                    prefix_end = first_idx + 1;
+                    combined_len = first_len;
+                    IoScratchBuffer::try_zeroed(first_len)?
+                } else {
+                    return Err(e);
+                }
+            }
+        };
+        let mut backing_total = 0usize;
+        let _pre_scope = if io_lease.is_some() {
+            Some(crate::cgroup::PreAdmittedIoScopeGuard::try_enter()?)
+        } else {
+            None
+        };
+        let res = direct.read_with_commit(tmp.as_mut_slice(), &mut |chunk| {
+            backing_total = chunk.len();
+            let mut off = 0usize;
+            for &(base, len) in &iovecs[..prefix_end] {
+                if len == 0 || off >= chunk.len() {
+                    continue;
+                }
+                let take = len
+                    .min(combined_len.saturating_sub(off))
+                    .min(chunk.len().saturating_sub(off));
+                if take == 0 {
+                    break;
+                }
+                copy_out(base, &chunk[off..off + take])?;
+                off += take;
+            }
+            Ok(())
+        });
+        drop(_pre_scope);
+        match res {
+            Ok(n) => {
+                if let Some(lease) = io_lease {
+                    if backing_total > 0 || n > 0 {
+                        lease.finish(backing_total.max(n) as u64);
+                    }
+                }
+                return Ok(n);
+            }
+            Err(e) => {
+                if backing_total > 0 {
+                    if let Some(lease) = io_lease {
+                        lease.finish(backing_total as u64);
+                    }
+                }
+                return Err(e);
+            }
+        }
+    }
+
     let mut total = 0usize;
     let mut backing_total = 0usize;
     let mut cur_off = offset;
@@ -9636,6 +9749,14 @@ fn fixed_file_readv_slice(
         } else {
             len
         };
+        if let Some(align) = direct_align {
+            if !base.is_multiple_of(align) || !step_len.is_multiple_of(align) {
+                if total > 0 {
+                    break;
+                }
+                return Err(SyscallError::EINVAL);
+            }
+        }
         if idx != first_idx {
             if let Err(e) = validate_out(base, step_len) {
                 if let Some(lease) = io_lease {
@@ -9657,7 +9778,9 @@ fn fixed_file_readv_slice(
                 return if total > 0 { Ok(total) } else { Err(e) };
             }
         };
-        let step = if cur_off == u64::MAX {
+        // Keep `PreAdmittedIoScopeGuard` tightly scoped around the backing
+        // `pread` so copyout page faults are never suppressed.
+        let pread_res = {
             let _pre_scope = if io_lease.is_some() {
                 match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
                     Ok(g) => Some(g),
@@ -9673,46 +9796,20 @@ fn fixed_file_readv_slice(
             } else {
                 None
             };
-            direct.read_with_commit(tmp.as_mut_slice(), &mut |chunk| {
-                backing_total = backing_total.saturating_add(chunk.len());
-                copy_out(base, chunk)
-            })
-        } else {
-            // Keep `PreAdmittedIoScopeGuard` tightly scoped around the backing
-            // `pread` so copyout page faults are never suppressed.
-            let pread_res = {
-                let _pre_scope = if io_lease.is_some() {
-                    match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
-                        Ok(g) => Some(g),
-                        Err(e) => {
-                            if let Some(lease) = io_lease {
-                                if backing_total > 0 || total > 0 {
-                                    lease.finish(backing_total.max(total) as u64);
-                                }
-                            }
-                            return if total > 0 { Ok(total) } else { Err(e) };
-                        }
-                    }
-                } else {
-                    None
-                };
-                direct.pread(cur_off, tmp.as_mut_slice())
-            };
-            pread_res.and_then(|n| {
-                let n = n.min(tmp.len());
-                backing_total = backing_total.saturating_add(n);
-                if n > 0 {
-                    copy_out(base, &tmp.as_slice()[..n])?;
-                }
-                Ok(n)
-            })
+            direct.pread(cur_off, tmp.as_mut_slice())
         };
+        let step = pread_res.and_then(|n| {
+            let n = n.min(tmp.len());
+            backing_total = backing_total.saturating_add(n);
+            if n > 0 {
+                copy_out(base, &tmp.as_slice()[..n])?;
+            }
+            Ok(n)
+        });
         match step {
             Ok(n) => {
                 total = total.saturating_add(n);
-                if cur_off != u64::MAX {
-                    cur_off = cur_off.saturating_add(n as u64);
-                }
+                cur_off = cur_off.saturating_add(n as u64);
                 if n < step_len {
                     break;
                 }
@@ -9749,20 +9846,12 @@ fn fixed_file_writev_slice(
         return Err(SyscallError::EINVAL);
     }
     let direct = desc.direct_rw_arm().ok_or(SyscallError::EOPNOTSUPP)?;
-    if let Some(align) = direct.direct_io_align() {
-        if align > 1 {
-            if offset != u64::MAX && !offset.is_multiple_of(align as u64) {
-                return Err(SyscallError::EINVAL);
-            }
-            for &(base, len) in iovecs {
-                if len != 0 && (!base.is_multiple_of(align) || !len.is_multiple_of(align)) {
-                    return Err(SyscallError::EINVAL);
-                }
-            }
-        }
-    }
+    let direct_align = direct.direct_io_align().filter(|&a| a > 1);
     let is_throttled = desc.is_io_throttled(crate::cgroup::IoDirection::Write);
     let (admitted_cap, io_lease) = if is_throttled {
+        // Delegate offset/`O_APPEND` EOF alignment and aligned-prefix sizing to
+        // `io_uring_preflight_iov` so `O_DIRECT | O_APPEND` with a misaligned
+        // `offset` is never spuriously rejected and aligned prefixes succeed.
         let est = desc.io_uring_preflight_iov(
             crate::cgroup::IoDirection::Write,
             offset,
@@ -9788,53 +9877,131 @@ fn fixed_file_writev_slice(
         (usize::MAX, None)
     };
 
+    // Gather contiguous valid iovecs into a single `IoScratchBuffer` (up to
+    // `MAX_RW_SIZE` per backing write) so shared-offset (`offset == u64::MAX`)
+    // and `O_APPEND` `WRITEV` execute as ONE atomic backing write matching the
+    // single aggregate `io.max` lease.
     let mut total = 0usize;
     let mut cur_off = offset;
-    for &(base, len) in iovecs {
-        if len == 0 {
-            continue;
-        }
+    let mut next_idx = 0usize;
+    while next_idx < iovecs.len() {
         let rem_budget = admitted_cap.saturating_sub(total);
         if is_throttled && rem_budget == 0 {
             break;
         }
-        if len > MAX_RW_SIZE {
-            if let Some(lease) = io_lease {
-                if total > 0 {
-                    lease.finish(total as u64);
+        let batch_cap = rem_budget.min(MAX_RW_SIZE);
+        let mut batch_len = 0usize;
+        let mut batch_end = next_idx;
+        let mut batch_err: Option<SyscallError> = None;
+        while batch_end < iovecs.len() {
+            let (base, len) = iovecs[batch_end];
+            if len == 0 {
+                batch_end += 1;
+                continue;
+            }
+            if len > MAX_RW_SIZE {
+                if batch_len == 0 && total == 0 {
+                    batch_err = Some(SyscallError::E2BIG);
+                }
+                break;
+            }
+            let avail = batch_cap.saturating_sub(batch_len);
+            if avail == 0 {
+                break;
+            }
+            let step_len = if is_throttled {
+                len.min(avail)
+            } else if len > avail {
+                if batch_len > 0 {
+                    break;
+                }
+                len
+            } else {
+                len
+            };
+            if let Some(align) = direct_align {
+                if !base.is_multiple_of(align) || !step_len.is_multiple_of(align) {
+                    if batch_len == 0 && total == 0 {
+                        batch_err = Some(SyscallError::EINVAL);
+                    }
+                    break;
                 }
             }
-            return if total > 0 {
-                Ok(total)
-            } else {
-                Err(SyscallError::E2BIG)
-            };
+            batch_len = batch_len.saturating_add(step_len);
+            batch_end += 1;
+            if is_throttled && step_len < len {
+                break;
+            }
         }
-        let step_len = if is_throttled {
-            len.min(rem_budget)
-        } else {
-            len
-        };
-        let mut tmp = match IoScratchBuffer::try_zeroed(step_len) {
+        if let Some(e) = batch_err {
+            return Err(e);
+        }
+        if batch_len == 0 {
+            break;
+        }
+        let mut tmp = match IoScratchBuffer::try_zeroed(batch_len) {
             Ok(buf) => buf,
             Err(e) => {
-                if let Some(lease) = io_lease {
-                    if total > 0 {
-                        lease.finish(total as u64);
+                // If gathering multiple elements exceeded heap budget, retry the
+                // single first non-empty element in this batch.
+                let first_nonempty = iovecs[next_idx..batch_end]
+                    .iter()
+                    .enumerate()
+                    .find(|(_, &(_, l))| l > 0);
+                if let Some((rel_i, &(_, first_len))) = first_nonempty {
+                    let single_len = first_len.min(batch_cap);
+                    if single_len < batch_len {
+                        batch_end = next_idx + rel_i + 1;
+                        batch_len = single_len;
+                        match IoScratchBuffer::try_zeroed(single_len) {
+                            Ok(buf) => buf,
+                            Err(err) => {
+                                if let Some(lease) = io_lease {
+                                    if total > 0 {
+                                        lease.finish(total as u64);
+                                    }
+                                }
+                                return if total > 0 { Ok(total) } else { Err(err) };
+                            }
+                        }
+                    } else {
+                        if let Some(lease) = io_lease {
+                            if total > 0 {
+                                lease.finish(total as u64);
+                            }
+                        }
+                        return if total > 0 { Ok(total) } else { Err(e) };
                     }
+                } else {
+                    if let Some(lease) = io_lease {
+                        if total > 0 {
+                            lease.finish(total as u64);
+                        }
+                    }
+                    return if total > 0 { Ok(total) } else { Err(e) };
                 }
-                return if total > 0 { Ok(total) } else { Err(e) };
             }
         };
         // Copy from user BEFORE entering `PreAdmittedIoScopeGuard` so demand
         // faults on file-backed user source buffers are never suppressed.
-        if let Err(e) = copy_in(base, tmp.as_mut_slice()) {
-            if let Some(lease) = io_lease {
-                if total > 0 {
-                    lease.finish(total as u64);
-                }
+        let mut filled = 0usize;
+        let mut copy_in_stopped = false;
+        for &(base, len) in &iovecs[next_idx..batch_end] {
+            if len == 0 || filled >= batch_len {
+                continue;
             }
-            return if total > 0 { Ok(total) } else { Err(e) };
+            let take = len.min(batch_len - filled);
+            if let Err(e) = copy_in(base, &mut tmp.as_mut_slice()[filled..filled + take]) {
+                if filled == 0 && total == 0 {
+                    return Err(e);
+                }
+                copy_in_stopped = true;
+                break;
+            }
+            filled += take;
+        }
+        if filled == 0 {
+            break;
         }
         let step = {
             let _pre_scope = if io_lease.is_some() {
@@ -9853,9 +10020,9 @@ fn fixed_file_writev_slice(
                 None
             };
             if cur_off == u64::MAX {
-                direct.write(tmp.as_slice())
+                direct.write(&tmp.as_slice()[..filled])
             } else {
-                direct.pwrite(cur_off, tmp.as_slice())
+                direct.pwrite(cur_off, &tmp.as_slice()[..filled])
             }
         };
         match step {
@@ -9864,13 +10031,14 @@ fn fixed_file_writev_slice(
                 if cur_off != u64::MAX {
                     cur_off = cur_off.saturating_add(n as u64);
                 }
-                if n < step_len {
+                if n < filled || copy_in_stopped || cur_off == u64::MAX {
                     break;
                 }
             }
             Err(_) if total > 0 => break,
             Err(e) => return Err(e),
         }
+        next_idx = batch_end;
     }
     if let Some(lease) = io_lease {
         if total > 0 {
@@ -29621,5 +29789,293 @@ mod uring_wave4_tests {
         for (i, kb) in flood_keys.iter().take(LIVE_KEYS).enumerate().skip(1) {
             assert_eq!(map1.find_hash_pos(kb), Some(i));
         }
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn io_uring_round2_direct_append_prefix_shared_offset_atomicity_and_retarget() {
+        let _serial = IO_URING_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 1. [B-M6 / B-M7]
+        //    - Shared-offset `fixed_file_readv_slice` (`offset == u64::MAX`) across 2 iovecs
+        //      issues ONE single `read_with_commit` transaction.
+        //    - `O_DIRECT | O_APPEND` `fixed_file_writev_slice` with misaligned `offset`
+        //      succeeds (delegating alignment to `io_uring_preflight_iov`) and transfers
+        //      the aligned prefix when a later iovec is misaligned!
+        // lint-fallible: BOUNDED(test-only fixture)
+        let read_calls = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        // lint-fallible: BOUNDED(test-only fixture)
+        let write_calls = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+        // lint-fallible: BOUNDED(test-only fixture)
+        let last_write_len = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+
+        struct AtomicVectorDirect {
+            read_calls: Arc<core::sync::atomic::AtomicUsize>,
+            write_calls: Arc<core::sync::atomic::AtomicUsize>,
+            last_write_len: Arc<core::sync::atomic::AtomicUsize>,
+            direct_align: Option<usize>,
+        }
+        impl crate::poll::DirectRwInline for AtomicVectorDirect {
+            fn direct_io_align(&self) -> Option<usize> {
+                self.direct_align
+            }
+            fn read_with_commit(
+                &self,
+                buf: &mut [u8],
+                copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+            ) -> Result<usize, SyscallError> {
+                // lint-fetch-add: allow (test call counter)
+                self.read_calls.fetch_add(1, Ordering::Relaxed);
+                for (i, b) in buf.iter_mut().enumerate() {
+                    *b = (i as u8).wrapping_add(1);
+                }
+                copyout(buf)?;
+                Ok(buf.len())
+            }
+            fn write(&self, data: &[u8]) -> Result<usize, SyscallError> {
+                // lint-fetch-add: allow (test call counter)
+                self.write_calls.fetch_add(1, Ordering::Relaxed);
+                self.last_write_len.store(data.len(), Ordering::Relaxed);
+                Ok(data.len())
+            }
+            fn pread(&self, _off: u64, buf: &mut [u8]) -> Result<usize, SyscallError> {
+                buf.fill(0x22);
+                Ok(buf.len())
+            }
+            fn pwrite(&self, _off: u64, data: &[u8]) -> Result<usize, SyscallError> {
+                // lint-fetch-add: allow (test call counter)
+                self.write_calls.fetch_add(1, Ordering::Relaxed);
+                self.last_write_len.store(data.len(), Ordering::Relaxed);
+                Ok(data.len())
+            }
+        }
+        struct AtomicVectorFile {
+            read_calls: Arc<core::sync::atomic::AtomicUsize>,
+            write_calls: Arc<core::sync::atomic::AtomicUsize>,
+            last_write_len: Arc<core::sync::atomic::AtomicUsize>,
+            direct_align: Option<usize>,
+            dev_minor: Arc<core::sync::atomic::AtomicU32>,
+        }
+        impl crate::process::FileOps for AtomicVectorFile {
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(
+                    AtomicVectorFile {
+                        read_calls: Arc::clone(&self.read_calls),
+                        write_calls: Arc::clone(&self.write_calls),
+                        last_write_len: Arc::clone(&self.last_write_len),
+                        direct_align: self.direct_align,
+                        dev_minor: Arc::clone(&self.dev_minor),
+                    },
+                    mm::HeapClass::CoreProcess,
+                )
+                .map_err(|_| ())
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "atomic_vector_file"
+            }
+            fn is_io_throttled(&self, _op: crate::cgroup::IoDirection) -> bool {
+                true
+            }
+            fn io_device_key(&self, _op: crate::cgroup::IoDirection) -> crate::cgroup::IoDeviceKey {
+                crate::cgroup::IoDeviceKey::new(8, self.dev_minor.load(Ordering::Acquire))
+            }
+            fn io_uring_preflight_iov(
+                &self,
+                _op: crate::cgroup::IoDirection,
+                _offset: u64,
+                iovecs: &[(usize, usize)],
+                _max_elem_len: usize,
+            ) -> Result<usize, SyscallError> {
+                let mut total = 0usize;
+                for &(base, len) in iovecs {
+                    if len == 0 {
+                        continue;
+                    }
+                    if let Some(a) = self.direct_align {
+                        if !base.is_multiple_of(a) || !len.is_multiple_of(a) {
+                            if total > 0 {
+                                break;
+                            }
+                            return Err(SyscallError::EINVAL);
+                        }
+                    }
+                    total = total.saturating_add(len);
+                }
+                Ok(total)
+            }
+            fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+                Some(crate::poll::OwnedDirectRw::from_inline_ops(
+                    AtomicVectorDirect {
+                        read_calls: Arc::clone(&self.read_calls),
+                        write_calls: Arc::clone(&self.write_calls),
+                        last_write_len: Arc::clone(&self.last_write_len),
+                        direct_align: self.direct_align,
+                    },
+                ))
+            }
+        }
+
+        let cg = crate::cgroup::create_cgroup(0, crate::cgroup::CgroupControllers::IO)
+            .expect("create cg");
+        cg.set_limit(crate::cgroup::CgroupLimits {
+            io_max_bytes_per_sec: Some(1_000_000),
+            ..Default::default()
+        })
+        .expect("set limit");
+        let _ov = crate::process::IoCgroupOverrideGuard::try_enter(cg.id()).expect("ov");
+        // lint-fallible: BOUNDED(test-only fixture)
+        let dev_minor = Arc::new(core::sync::atomic::AtomicU32::new(16));
+        let fd = FileDescriptor::try_new(
+            AtomicVectorFile {
+                read_calls: Arc::clone(&read_calls),
+                write_calls: Arc::clone(&write_calls),
+                last_write_len: Arc::clone(&last_write_len),
+                direct_align: Some(512),
+                dev_minor: Arc::clone(&dev_minor),
+            },
+            mm::HeapClass::CoreProcess,
+        )
+        .expect("fd");
+
+        // Shared-offset READV with two 512B aligned iovecs -> ONE single read_with_commit!
+        let mut out_a = [0u8; 512];
+        let mut out_b = [0u8; 512];
+        let iovs_r = [(0x1000usize, 512usize), (0x2000usize, 512usize)];
+        let got = fixed_file_readv_slice(
+            &fd,
+            &iovs_r,
+            u64::MAX,
+            |_, _| Ok(()),
+            |base, src| {
+                if base == 0x1000 {
+                    out_a.copy_from_slice(src);
+                } else {
+                    out_b.copy_from_slice(src);
+                }
+                Ok(())
+            },
+        )
+        .expect("shared-offset readv");
+        assert_eq!(got, 1024);
+        assert_eq!(
+            read_calls.load(Ordering::Relaxed),
+            1,
+            "shared-offset READV across 2 iovecs must run in ONE read_with_commit transaction"
+        );
+        assert_eq!(out_a[0], 1);
+        assert_eq!(out_b[0], 1);
+
+        // O_DIRECT | O_APPEND WRITEV with misaligned offset (13) and [aligned 512B, misaligned 100B]:
+        // must accept the misaligned offset (O_APPEND ignores offset) and write the 512B aligned prefix!
+        let iovs_w = [(0x1000usize, 512usize), (0x2000usize, 100usize)];
+        let wrote = fixed_file_writev_slice(&fd, &iovs_w, 13, |_base, dst| {
+            dst.fill(0xAA);
+            Ok(())
+        })
+        .expect("O_DIRECT | O_APPEND aligned prefix writev");
+        assert_eq!(wrote, 512);
+        assert_eq!(write_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(last_write_len.load(Ordering::Relaxed), 512);
+
+        // 2. [B-M5] `advance_iowq_io_admission` detects backing device change (overlay copy-up
+        //    while parked) and re-targets the reservation to the new device!
+        let dev_lower = crate::cgroup::IoDeviceKey::new(8, 16);
+        let dev_upper = crate::cgroup::IoDeviceKey::new(8, 32);
+        cg.set_io_max_device_limit(dev_lower, Some(Some(10)), None, None, None)
+            .expect("throttle 8:16");
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        let proc_arc = crate::process::Process::try_new_pcb(
+            pid,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("ovl-retarget", ""),
+            120,
+        )
+        .expect("pcb");
+        proc_arc.lock().cgroup_id = cg.id();
+        let owner = {
+            let p = proc_arc.lock();
+            let mm_exec_gen = p.mm.lock().mm_exec_gen;
+            IoUringOwnerCtx {
+                pid,
+                proc_weak: Arc::downgrade(&proc_arc),
+                mm_ptr: Arc::as_ptr(&p.mm) as usize,
+                root_phys: p.memory_space as u64,
+                mm_exec_gen,
+                user_ns: Arc::clone(&p.user_ns),
+                audit_tgid: p.tgid as u32,
+                audit_euid: 0,
+                audit_egid: 0,
+            }
+        };
+        let t0 = 75_000 * 1_000_000_000u64;
+        assert_eq!(
+            crate::cgroup::charge_io_for_device(
+                cg.id(),
+                dev_lower,
+                40,
+                crate::cgroup::IoDirection::Read,
+                t0
+            ),
+            crate::cgroup::IoThrottleStatus::Allowed
+        );
+        let mut job = IoWqJob {
+            ring_id: 1,
+            sqe: IoUringSqe::default(),
+            file: Some(fd),
+            picked_buf: None,
+            iovecs: None,
+            owner: Some(owner.clone()),
+            slot_acquired: false,
+            subscription: None,
+            io_throttle: None,
+            io_admitted_len: None,
+            io_throttle_parked_at_ns: 0,
+        };
+        // First step on lower device (8:16) parks because 8:16 is exhausted:
+        assert!(matches!(
+            advance_iowq_io_admission(
+                &mut job,
+                &owner,
+                true,
+                20,
+                crate::cgroup::IoDirection::Read,
+                t0
+            ),
+            IoWqThrottleAdmission::Pending(_)
+        ));
+        assert_eq!(job.io_throttle.as_deref().map(|r| r.dev()), Some(dev_lower));
+        // Simulate overlay copy-up changing backing device from 8:16 -> 8:32 (unlimited):
+        dev_minor.store(32, Ordering::Release);
+        match advance_iowq_io_admission(
+            &mut job,
+            &owner,
+            true,
+            20,
+            crate::cgroup::IoDirection::Read,
+            t0 + 1_000,
+        ) {
+            IoWqThrottleAdmission::Admitted(lease, _) => {
+                lease.finish(20);
+                let snap = cg.io_device_stats_snapshot();
+                assert!(
+                    snap.iter()
+                        .flatten()
+                        .any(|e| e.dev == dev_upper && e.rbytes == 20),
+                    "re-targeted io-wq admission must attribute completion to new device 8:32"
+                );
+            }
+            _ => panic!("re-targeted io-wq job on unlimited 8:32 must admit immediately"),
+        }
+
+        drop(_ov);
+        let _ = crate::cgroup::delete_cgroup(cg.id());
     }
 }

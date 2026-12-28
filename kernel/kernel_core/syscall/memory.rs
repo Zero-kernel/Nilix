@@ -17345,6 +17345,9 @@ fn madvise_populate_range(
                             false,
                         ) {
                             Ok(_) => continue,
+                            Err(ElfDemandFaultError::DeferredIoThrottle) => {
+                                return Err(SyscallError::EAGAIN);
+                            }
                             Err(ElfDemandFaultError::Retry) => {
                                 crate::scheduler_hook::force_reschedule();
                                 continue;

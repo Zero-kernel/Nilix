@@ -3682,7 +3682,11 @@ extern "C" fn page_fault_handler(
                         }
                         x86_64::instructions::interrupts::disable();
                         match res {
-                            Ok(_) | Err(kernel_core::fork::ElfDemandFaultError::Retry) => return,
+                            Ok(_)
+                            | Err(
+                                kernel_core::fork::ElfDemandFaultError::Retry
+                                | kernel_core::fork::ElfDemandFaultError::DeferredIoThrottle,
+                            ) => return,
                             Err(kernel_core::fork::ElfDemandFaultError::Interrupted) => return,
                             Err(kernel_core::fork::ElfDemandFaultError::Bus) => {
                                 demand_file_sigbus = true;

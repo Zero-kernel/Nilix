@@ -1101,6 +1101,9 @@ fn peek_tracee_word(
                     target_pid, target_gen, page_base, exec_gen, false, false,
                 ) {
                     Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::DeferredIoThrottle) => {
+                        return Err(SyscallError::EAGAIN);
+                    }
                     Err(crate::fork::ElfDemandFaultError::Retry) => {
                         if wait_should_abort(caller_pid) {
                             return Err(SyscallError::EINTR);
@@ -1748,6 +1751,9 @@ fn poke_tracee_word(
                     target_pid, target_gen, page_base, exec_gen, false, false,
                 ) {
                     Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::DeferredIoThrottle) => {
+                        break Err(SyscallError::EAGAIN);
+                    }
                     Err(crate::fork::ElfDemandFaultError::Retry) => {
                         if wait_should_abort(caller_pid) {
                             break Err(SyscallError::EINTR);
@@ -6599,6 +6605,12 @@ fn read_remote_vm_chunk(
                     target_pid, target_gen, page_base, exec_gen, false, false,
                 ) {
                     Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::DeferredIoThrottle) => {
+                        crate::cgroup::note_nonblocking_io_throttle_user_range(
+                            page_base, 4096, false,
+                        );
+                        return Err(SyscallError::EAGAIN);
+                    }
                     Err(crate::fork::ElfDemandFaultError::Retry) => {
                         if let Some(pid) = current_pid() {
                             if wait_should_abort(pid) {
@@ -7305,6 +7317,13 @@ fn write_remote_vm_chunk(
                     target_pid, target_gen, page_base, exec_gen, req_write, false,
                 ) {
                     Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::DeferredIoThrottle) => {
+                        crate::cgroup::note_nonblocking_io_throttle_user_range(
+                            page_base, 4096, req_write,
+                        );
+                        loop_outcome = Err(SyscallError::EAGAIN);
+                        break;
+                    }
                     Err(crate::fork::ElfDemandFaultError::Retry) => {
                         if wait_should_abort(caller_pid) {
                             loop_outcome = if written > 0 {

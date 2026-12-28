@@ -218,12 +218,14 @@ fn classify_epoll_target_from_files(
         crate::poll::PollArm::CgroupPsi {
             cgroup_id,
             resource,
+            trigger_id,
         } => Ok((
             owner_tgid,
-            WaitKey::CgroupPsi(cgroup_id),
+            WaitKey::CgroupPsi(trigger_id),
             EpollTarget::CgroupPsi {
                 cgroup_id,
                 resource,
+                trigger_id,
             },
         )),
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => cap_table
@@ -558,12 +560,14 @@ fn classify_epoll_target_locked(
         crate::poll::PollArm::CgroupPsi {
             cgroup_id,
             resource,
+            trigger_id,
         } => Ok((
             owner_tgid,
-            WaitKey::CgroupPsi(cgroup_id),
+            WaitKey::CgroupPsi(trigger_id),
             EpollTarget::CgroupPsi {
                 cgroup_id,
                 resource,
+                trigger_id,
             },
         )),
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => {

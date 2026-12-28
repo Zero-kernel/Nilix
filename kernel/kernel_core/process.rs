@@ -13468,6 +13468,15 @@ impl Process {
                 }
                 return Some(effective_wake);
             }
+            3 => {
+                if self.pending_kill.load(Ordering::Acquire)
+                    || (self.wait_pending_bits() & crate::signal::Signal::SIGKILL.bit()) != 0
+                    || self.exec_handoff.is_some()
+                {
+                    return None;
+                }
+                return Some(effective_wake);
+            }
             _ => {}
         }
         if self.pending_kill.load(Ordering::Acquire)
@@ -13500,11 +13509,19 @@ impl Process {
             .store(if uninterruptible { 2 } else { 0 }, Ordering::Release);
     }
 
-    /// Set or clear killable sleep mode (`1` vs `0`).
+    /// Set or clear killable sleep mode (`1` = wakes on fatal/SIGKILL + ptrace
+    /// stop, `3` = wakes on fatal/SIGKILL only, `0` = normal interruptible).
     #[inline]
     pub fn set_sleep_killable(&self, killable: bool) {
         self.sleep_mode
             .store(if killable { 1 } else { 0 }, Ordering::Release);
+    }
+
+    /// Set killable sleep mode with explicit ptrace-stop wake control.
+    #[inline]
+    pub fn set_sleep_killable_with_ptrace(&self, allow_ptrace_stop: bool) {
+        self.sleep_mode
+            .store(if allow_ptrace_stop { 1 } else { 3 }, Ordering::Release);
     }
 
     /// Clear any special sleep mode back to normal interruptible (`0`).
@@ -13514,14 +13531,14 @@ impl Process {
     }
 
     /// Returns `true` if a ptrace stop request or an unblocked signal awaiting
-    /// ptrace delivery is pending on this task. Shared across killable sleep
-    /// deadlines, IRQ-disabled halt checks, and shared-signal retargeting so
-    /// traced signals never miss an immediate wakeup.
+    /// ptrace delivery is pending on this task. Strictly aligned with
+    /// `syscall::ptrace::has_pending_ptrace_wait_stop` so every ptrace wake
+    /// condition has a corresponding stop/consumption handler.
     #[inline]
     pub(crate) fn has_pending_ptrace_wakeup(&self) -> bool {
-        self.ptrace_request_stop_sig != 0
-            || (self.tracer_pid.is_some()
-                && ((self.wait_pending_bits() | self.ptrace_pending_bits()) & !self.blocked) != 0)
+        self.tracer_pid.is_some()
+            && (self.ptrace_request_stop_sig != 0
+                || (self.wait_pending_bits() & !self.blocked) != 0)
     }
 
     /// Returns `true` if an active sleep ignores ordinary non-fatal signals
@@ -23582,9 +23599,11 @@ pub fn try_current_io_fatal_pending() -> Option<bool> {
         return None;
     };
     let proc = arc.try_lock()?;
+    let wake_ptrace =
+        proc.sleep_mode.load(Ordering::Acquire) == 1 && proc.has_pending_ptrace_wakeup();
     let fatal = wait_abort_locked(&proc)
         || (proc.wait_pending_bits() & crate::signal::Signal::SIGKILL.bit()) != 0
-        || proc.has_pending_ptrace_wakeup();
+        || wake_ptrace;
     Some(fatal)
 }
 
@@ -23604,10 +23623,11 @@ impl IoCgroupOverrideGuard {
         let pid = io_task_slot_pid().ok_or(crate::syscall::SyscallError::ESRCH)?;
         let frame_id = NEXT_IO_CGROUP_OVERRIDE_ID
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                let next = cur.wrapping_add(1);
-                Some(if next == 0 { 1 } else { next })
+                cur.checked_add(1)
             })
-            .unwrap_or(1);
+            .map_err(|_| crate::syscall::SyscallError::EAGAIN)?
+            .checked_add(1)
+            .ok_or(crate::syscall::SyscallError::EAGAIN)?;
         let mut table = IO_CGROUP_OVERRIDES.lock();
         // Ensure uniqueness even across theoretical 64-bit wraparound.
         if table.iter().any(|&(fid, _, _)| fid == frame_id) {

@@ -172,6 +172,7 @@ pub enum EpollTarget {
     CgroupPsi {
         cgroup_id: u64,
         resource: crate::cgroup::PsiResource,
+        trigger_id: u64,
     },
     Epoll {
         epoll_id: u64,
@@ -501,9 +502,11 @@ fn probe_epoll_target_visited(
         EpollTarget::CgroupPsi {
             cgroup_id,
             resource,
+            trigger_id,
         } => {
-            let fired = crate::cgroup::lookup_cgroup(*cgroup_id)
-                .is_some_and(|cg| cg.has_fired_psi_trigger(*resource));
+            let fired = *trigger_id != 0
+                && crate::cgroup::lookup_cgroup(*cgroup_id)
+                    .is_some_and(|cg| cg.poll_psi_trigger(*resource, *trigger_id, false));
             let mut bits = EPOLLIN | EPOLLRDNORM;
             if fired {
                 bits |= EPOLLPRI;
@@ -884,7 +887,6 @@ impl EpollInstance {
                     return Err(SyscallError::EAGAIN);
                 }
                 let computed = EpollProbeScan::new(crate::current_pid()).probe(&target, 0)?;
-                drop(target);
                 let masked = mask_epoll_events(events, computed);
                 if masked == 0 {
                     return Ok(0);
@@ -894,6 +896,7 @@ impl EpollInstance {
                     data,
                 };
                 commit_fn(&out[..1])?;
+                consume_delivered_psi_trigger(&target, masked);
                 return Ok(1);
             }
             // Fall back before claiming any event or copying to user memory.
@@ -1063,6 +1066,18 @@ impl EpollInstance {
                 let computed = scan.probe(&s.target, 0)?;
                 let masked = mask_epoll_events(s.events, computed);
                 let data = s.data;
+                let psi_target = if (masked & EPOLLPRI) != 0 {
+                    match s.target {
+                        EpollTarget::CgroupPsi {
+                            cgroup_id,
+                            resource,
+                            trigger_id,
+                        } if trigger_id != 0 => Some((cgroup_id, resource, trigger_id)),
+                        _ => None,
+                    }
+                } else {
+                    None
+                };
                 drop(snaps);
                 if masked == 0 {
                     return Ok(0);
@@ -1072,6 +1087,11 @@ impl EpollInstance {
                     data,
                 };
                 commit_fn(&out[..1])?;
+                if let Some((cgroup_id, resource, trigger_id)) = psi_target {
+                    if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
+                        let _ = cg.poll_psi_trigger(resource, trigger_id, true);
+                    }
+                }
                 return Ok(1);
             }
         }
@@ -1223,6 +1243,9 @@ impl EpollInstance {
 
         let mut delivered_count = 0usize;
         let mut next_cursor = start_cursor;
+        let mut stack_psi = [None; EPOLL_STACK_WATCHES];
+        let mut stack_psi_len = 0usize;
+        let mut heap_psi: Option<AdmittedVec<(u64, crate::cgroup::PsiResource, u64)>> = None;
 
         {
             let mut inner = self.inner.lock();
@@ -1337,6 +1360,25 @@ impl EpollInstance {
                     events: live_masked,
                     data: w.data,
                 };
+                if (live_masked & EPOLLPRI) != 0 {
+                    if let EpollTarget::CgroupPsi {
+                        cgroup_id,
+                        resource,
+                        trigger_id,
+                    } = w.target
+                    {
+                        if trigger_id != 0 {
+                            if stack_psi_len < stack_psi.len() {
+                                stack_psi[stack_psi_len] = Some((cgroup_id, resource, trigger_id));
+                                stack_psi_len += 1;
+                            } else {
+                                let v = heap_psi
+                                    .get_or_insert_with(|| AdmittedVec::new(HeapClass::BlockingIo));
+                                let _ = v.try_push((cgroup_id, resource, trigger_id));
+                            }
+                        }
+                    }
+                }
                 delivered_count += 1;
                 next_cursor = (p.idx + 1) % total;
             }
@@ -1384,6 +1426,21 @@ impl EpollInstance {
                 self.wait_q.wake_all();
             }
             return Err(err);
+        }
+
+        for (cgroup_id, resource, trigger_id) in
+            stack_psi[..stack_psi_len].iter().flatten().copied()
+        {
+            if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
+                let _ = cg.poll_psi_trigger(resource, trigger_id, true);
+            }
+        }
+        if let Some(ref extra) = heap_psi {
+            for &(cgroup_id, resource, trigger_id) in extra.as_slice() {
+                if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
+                    let _ = cg.poll_psi_trigger(resource, trigger_id, true);
+                }
+            }
         }
 
         Ok(delivered_count)
@@ -2418,13 +2475,54 @@ pub fn detach_watches_for_evdev_client(client_id: u64) {
 pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, write_end: bool) {
     // Evdev clients share `WaitKey::Evdev(0)` across independent opens; their
     // watches detach per open file description in `EvdevClientInner::drop`.
-    if matches!(wait_key, WaitKey::Evdev(_) | WaitKey::CgroupPsi(_)) || !has_active_watches() {
+    // Unregistered PSI opens (`WaitKey::CgroupPsi(0)`) have no trigger ID yet;
+    // registered PSI opens have unique per-open `trigger_id != 0`.
+    if matches!(wait_key, WaitKey::Evdev(_) | WaitKey::CgroupPsi(0)) || !has_active_watches() {
         return;
     }
 
     detach_watches_for_key_matching(wait_key, |w| {
         w.owner_tgid == owner_tgid && w.wait_key == wait_key && w.target.is_write_end() == write_end
     });
+}
+
+/// Detach all epoll watches referencing a per-open PSI `trigger_id` globally
+/// when the last open file description owning that PSI trigger closes.
+///
+/// MUST be called strictly outside `Process` and cgroup PSI locks.
+pub fn detach_watches_for_psi_trigger(trigger_id: u64) {
+    if trigger_id == 0 || !has_active_watches() {
+        return;
+    }
+    let key = WaitKey::CgroupPsi(trigger_id);
+    detach_watches_for_key_matching(key, |w| {
+        matches!(
+            w.target,
+            EpollTarget::CgroupPsi {
+                trigger_id: tid,
+                ..
+            } if tid == trigger_id
+        )
+    });
+}
+
+#[inline]
+fn consume_delivered_psi_trigger(target: &EpollTarget, delivered_events: u32) {
+    if (delivered_events & EPOLLPRI) == 0 {
+        return;
+    }
+    if let EpollTarget::CgroupPsi {
+        cgroup_id,
+        resource,
+        trigger_id,
+    } = target
+    {
+        if *trigger_id != 0 {
+            if let Some(cg) = crate::cgroup::lookup_cgroup(*cgroup_id) {
+                let _ = cg.poll_psi_trigger(*resource, *trigger_id, true);
+            }
+        }
+    }
 }
 
 /// Detach all epoll watches referencing `(wait_key, write_end)` globally when

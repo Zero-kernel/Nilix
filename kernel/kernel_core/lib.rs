@@ -516,6 +516,7 @@ pub use cgroup::{
     get_effective_cpu_weight,
     // Replaced update_memory_usage with read-only get_memory_usage
     get_memory_usage,
+    has_deferred_nonblocking_io_throttle,
     in_nonblocking_io_throttle_scope,
     init as init_cgroup,
     lookup_cgroup,
@@ -527,6 +528,7 @@ pub use cgroup::{
     root_cgroup,
     sleep_deferred_io_throttle_outside_locks,
     try_acquire_io_lease_nonblocking,
+    try_acquire_io_lease_nonblocking_current_for_device,
     try_acquire_io_lease_nonblocking_for_device,
     try_charge_memory,
     uncharge_memory,
@@ -553,6 +555,7 @@ pub use cgroup::{
     IoThrottleStatus,
     NonBlockingIoThrottleGuard,
     PreAdmittedIoScopeGuard,
+    SuspendPreAdmittedIoGuard,
     CGROUP_REGISTRY,
     MAX_CGROUPS,
     MAX_CGROUP_DEPTH,

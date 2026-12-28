@@ -1890,6 +1890,22 @@ impl WorkqueueCore {
     /// slots are pre-reserved so subsequent [`Self::queue_work_nonblocking`]
     /// calls neither block nor allocate heap memory.
     fn prepare_nonblocking(self: &Arc<Self>, min_capacity: usize) -> Result<(), WorkqueueError> {
+        // Reserve pending queue capacity BEFORE starting dedicated workers so
+        // an allocation failure never leaks newly spawned worker kthreads.
+        {
+            let mut inner = self.inner.lock();
+            if inner.draining {
+                return Err(WorkqueueError::Draining);
+            }
+            let target = min_capacity.min(self.config.max_pending);
+            if inner.pending.capacity() < target {
+                let additional = target.saturating_sub(inner.pending.len());
+                inner
+                    .pending
+                    .try_reserve(additional)
+                    .map_err(|_| WorkqueueError::OutOfMemory)?;
+            }
+        }
         if self.auto_start_workers {
             self.ensure_auto_workers()?;
         } else {
@@ -1904,25 +1920,16 @@ impl WorkqueueCore {
             }
             #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
             {
+                // Hosted test queues have no real kernel worker thread, so mark
+                // `ever_started_workers` for non-blocking enqueue admission while
+                // leaving `workers_started == false` so `flush_inner()` keeps
+                // executing pending work inline rather than waiting forever.
                 let mut inner = self.inner.lock();
                 if inner.draining {
                     return Err(WorkqueueError::Draining);
                 }
                 inner.ever_started_workers = true;
-                self.workers_started.store(true, Ordering::Release);
             }
-        }
-        let mut inner = self.inner.lock();
-        if inner.draining {
-            return Err(WorkqueueError::Draining);
-        }
-        let target = min_capacity.min(self.config.max_pending);
-        if inner.pending.capacity() < target {
-            let additional = target.saturating_sub(inner.pending.len());
-            inner
-                .pending
-                .try_reserve(additional)
-                .map_err(|_| WorkqueueError::OutOfMemory)?;
         }
         Ok(())
     }
@@ -2566,8 +2573,8 @@ impl Workqueue {
 
     #[cfg(test)]
     pub(crate) fn run_worker_idle_cycle_for_test(&self) -> bool {
-        if crate::acct::has_retired_prune_pending() {
-            return crate::acct::prune_retired_targets_if_pending();
+        if self.core.has_idle_maintenance_pending() {
+            return self.core.poll_worker_idle_maintenance();
         }
         false
     }

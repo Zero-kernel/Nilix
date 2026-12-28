@@ -1164,9 +1164,16 @@ mod tests {
             "dual scheduling failure must advance worker wait epoch so sleeping workers wake"
         );
         assert!(slot_drops.iter().all(|d| d.load(Ordering::SeqCst) == 0));
-        // Worker enters idle cycle with 0 pending callbacks -> pre-park maintenance prunes!
+        // Manual dedicated queue (`auto_start_workers == false`) MUST leave
+        // global accounting maintenance untouched so unrelated workqueues never
+        // race with accounting tests, while an auto-starting system queue's
+        // production idle maintenance hook prunes all 3 retired targets!
         assert_eq!(wq.run_pending_inline(8), 0);
-        assert!(wq.run_worker_idle_cycle_for_test());
+        assert!(!wq.run_worker_idle_cycle_for_test());
+        assert!(ACCT_RETIRED_PRUNE_PENDING.load(Ordering::SeqCst));
+        let _ = crate::workqueue::init_system_workqueues();
+        let sys_wq = crate::workqueue::system_unbound_wq().expect("system_unbound_wq");
+        assert!(sys_wq.run_worker_idle_cycle_for_test());
         assert!(!ACCT_RETIRED_PRUNE_PENDING.load(Ordering::SeqCst));
         assert_eq!(slot_drops[0].load(Ordering::SeqCst), 1);
         assert_eq!(slot_drops[1].load(Ordering::SeqCst), 1);
@@ -1204,7 +1211,7 @@ mod tests {
         // Simulate a stale pending prune flag while gen 120 legitimately still has a queued record.
         ACCT_RETIRED_PRUNE_PENDING.store(true, Ordering::SeqCst);
         assert!(
-            !wq.run_worker_idle_cycle_for_test(),
+            !sys_wq.run_worker_idle_cycle_for_test(),
             "maintenance with no reclaimable target must return false (no busy-spin)"
         );
         assert!(

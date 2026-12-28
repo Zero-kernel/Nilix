@@ -734,6 +734,7 @@ pub enum PollArm {
     CgroupPsi {
         cgroup_id: u64,
         resource: crate::cgroup::PsiResource,
+        trigger_id: u64,
     },
 }
 
@@ -768,7 +769,9 @@ impl PollArm {
             }),
             Self::FuseDev { conn_id } => Some(WaitKey::FuseDev(*conn_id)),
             Self::Evdev { .. } => Some(WaitKey::Evdev(0)),
-            Self::CgroupPsi { cgroup_id, .. } => Some(WaitKey::CgroupPsi(*cgroup_id)),
+            Self::CgroupPsi { trigger_id, .. } => {
+                (*trigger_id != 0).then_some(WaitKey::CgroupPsi(*trigger_id))
+            }
         }
     }
 

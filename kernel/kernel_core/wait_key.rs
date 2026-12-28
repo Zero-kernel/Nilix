@@ -1687,18 +1687,16 @@ mod tests {
         guard.update_keys(&[key, collision]);
         assert!(try_notify_wait_key(collision));
         assert!(queue.try_consume_wakeup());
-        let many: [WaitKey; POLL_SLOT_MAX_KEYS + 1] =
-            core::array::from_fn(|i| WaitKey::Fifo(i as u64));
-        guard.update_keys(&many);
-        notify_wait_key(WaitKey::ConsoleOut);
-        assert!(queue.try_consume_wakeup());
         guard.update_keys(&[collision]);
-        // Drain any concurrent parallel-test wakeup that arrived while `guard`
-        // was temporarily in `watch_all` mode before probing non-matching `key`.
         guard.prepare_scan();
         notify_wait_key(key);
         assert!(!queue.try_consume_wakeup());
         notify_wait_key(collision);
+        assert!(queue.try_consume_wakeup());
+        let many: [WaitKey; POLL_SLOT_MAX_KEYS + 1] =
+            core::array::from_fn(|i| WaitKey::Fifo(i as u64));
+        guard.update_keys(&many);
+        notify_wait_key(WaitKey::ConsoleOut);
         assert!(queue.try_consume_wakeup());
         // Keep ownership while checking removal so another test cannot reuse the slot.
         guard.update_keys(&[]);

@@ -70,10 +70,11 @@ pub(super) enum FdKind {
     Evdev {
         client_id: u64,
     },
-    /// A cgroup v2 PSI pressure control file (`POLLPRI` when a registered trigger fires).
+    /// A cgroup v2 PSI pressure control file (`POLLPRI` when its per-open trigger fires).
     CgroupPsi {
         cgroup_id: u64,
         resource: crate::cgroup::PsiResource,
+        trigger_id: u64,
     },
     /// A live epoll fd (cap validated under the Process lock).
     Epoll {
@@ -126,7 +127,9 @@ impl FdKind {
             Self::TunTap { dev_id, .. } => (*dev_id != 0).then_some(WaitKey::TunTap(*dev_id)),
             Self::FuseDev { conn_id } => Some(WaitKey::FuseDev(*conn_id)),
             Self::Evdev { .. } => Some(WaitKey::Evdev(0)),
-            Self::CgroupPsi { cgroup_id, .. } => Some(WaitKey::CgroupPsi(*cgroup_id)),
+            Self::CgroupPsi { trigger_id, .. } => {
+                (*trigger_id != 0).then_some(WaitKey::CgroupPsi(*trigger_id))
+            }
             Self::Epoll { epoll_id } => Some(WaitKey::Epoll(*epoll_id)),
             Self::EventFd { eventfd_id } => Some(WaitKey::EventFd(*eventfd_id)),
             Self::TimerFd { timerfd_id } => Some(WaitKey::TimerFd(*timerfd_id)),
@@ -257,9 +260,11 @@ pub(super) fn poll_classify_ops(
         crate::poll::PollArm::CgroupPsi {
             cgroup_id,
             resource,
+            trigger_id,
         } => FdKind::CgroupPsi {
             cgroup_id,
             resource,
+            trigger_id,
         },
         crate::poll::PollArm::Pty { pty_gen, is_master } => FdKind::Pty { pty_gen, is_master },
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
@@ -487,9 +492,11 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
         FdKind::CgroupPsi {
             cgroup_id,
             resource,
+            trigger_id,
         } => {
-            let fired = crate::cgroup::lookup_cgroup(*cgroup_id)
-                .is_some_and(|cg| cg.has_fired_psi_trigger(*resource));
+            let fired = *trigger_id != 0
+                && crate::cgroup::lookup_cgroup(*cgroup_id)
+                    .is_some_and(|cg| cg.poll_psi_trigger(*resource, *trigger_id, false));
             let mut bits = crate::poll::POLLIN | crate::poll::POLLRDNORM;
             if fired {
                 bits |= crate::poll::POLLPRI;
@@ -550,6 +557,20 @@ pub(super) fn poll_scan_with_proc(
             kind => poll_probe(kind),
         };
         e.revents = crate::poll::mask_revents(e.events, computed);
+        if (e.revents & crate::poll::POLLPRI) != 0 {
+            if let FdKind::CgroupPsi {
+                cgroup_id,
+                resource,
+                trigger_id,
+            } = e.kind
+            {
+                if trigger_id != 0 {
+                    if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
+                        let _ = cg.poll_psi_trigger(resource, trigger_id, true);
+                    }
+                }
+            }
+        }
         if e.revents != 0 {
             n += 1;
         }
