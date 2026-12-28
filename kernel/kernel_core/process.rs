@@ -13765,10 +13765,15 @@ impl Process {
     /// an uninterruptible kernel fallback sleep.
     #[inline]
     pub fn active_sleep_deadline(&self, now_tick: u64) -> Option<u64> {
+        self.active_sleep_deadline_at(now_tick, crate::time::monotonic_ns())
+    }
+
+    #[inline]
+    pub fn active_sleep_deadline_at(&self, now_tick: u64, now_ns: u64) -> Option<u64> {
         let wake_tick = self.sleep_until_tick.load(Ordering::Acquire);
         let tick_sleeping = wake_tick != 0 && now_tick < wake_tick;
         let wake_ns = self.sleep_until_ns.load(Ordering::Acquire);
-        let ns_sleeping = wake_ns != 0 && crate::time::monotonic_ns() < wake_ns;
+        let ns_sleeping = wake_ns != 0 && now_ns < wake_ns;
         if !tick_sleeping && !ns_sleeping {
             return None;
         }
@@ -13859,46 +13864,85 @@ impl Process {
         was_psi_sleeping: bool,
         now_tick: u64,
     ) {
+        self.finish_runnable_transition_locked_at(
+            was_runnable,
+            was_psi_sleeping,
+            now_tick,
+            crate::time::monotonic_ns(),
+        );
+    }
+
+    #[inline]
+    fn finish_runnable_transition_locked_at(
+        &self,
+        was_runnable: bool,
+        was_psi_sleeping: bool,
+        now_tick: u64,
+        now_ns: u64,
+    ) {
         let was_accounted_runnable = was_runnable && !was_psi_sleeping;
-        let now_runnable = self.is_effectively_runnable_at(now_tick);
+        let now_runnable = self.is_effectively_runnable_at_ns(now_tick, now_ns);
         if was_accounted_runnable && !now_runnable {
             crate::cgroup::on_task_left_runnable_pid_irqsafe(self.cgroup_id, Some(self.pid as u64));
-        } else if !was_accounted_runnable && now_runnable {
-            crate::cgroup::on_task_became_runnable_pid_irqsafe(
-                self.cgroup_id,
-                Some(self.pid as u64),
-            );
+        } else if now_runnable {
+            let still_psi_sleeping = self.take_psi_sleeping_bit();
+            if !was_accounted_runnable || still_psi_sleeping {
+                crate::cgroup::on_task_became_runnable_pid_irqsafe(
+                    self.cgroup_id,
+                    Some(self.pid as u64),
+                );
+            }
         }
     }
 
-    /// Returns `true` iff this task is effectively runnable for scheduler and
-    /// PSI `full` accounting: in `Running` or `Ready` state, not scheduler-stopped,
-    /// and not parked on an active sleep deadline (`sleep_until_tick` / `sleep_until_ns`).
+    /// Returns `true` iff this task is effectively runnable for scheduler
+    /// dispatch at `(now_tick, now_ns)`: in `Running` or `Ready` state, not
+    /// scheduler-stopped, and not parked on an active sleep deadline.
     #[inline]
-    pub fn is_effectively_runnable_at(&self, now_tick: u64) -> bool {
+    pub fn is_effectively_runnable_at_ns(&self, now_tick: u64, now_ns: u64) -> bool {
         matches!(self.state, ProcessState::Running | ProcessState::Ready)
             && !self.is_sched_stopped()
-            && self.active_sleep_deadline(now_tick).is_none()
+            && self.active_sleep_deadline_at(now_tick, now_ns).is_none()
+    }
+
+    /// Returns `true` iff this task is effectively runnable for scheduler
+    /// dispatch at `now_tick` (reading `monotonic_ns()` once).
+    #[inline]
+    pub fn is_effectively_runnable_at(&self, now_tick: u64) -> bool {
+        self.is_effectively_runnable_at_ns(now_tick, crate::time::monotonic_ns())
+    }
+
+    /// Returns `true` iff this task is currently accounted as runnable by PSI
+    /// `full` tracking at `(now_tick, now_ns)`: matches
+    /// `is_effectively_runnable_at_ns` AND has no un-reconciled
+    /// `SLEEP_MODE_PSI_SLEEPING_BIT` whose paired arrival has not yet been emitted.
+    ///
+    /// Coordinating `io_psi_count_other_runnable_outside_lock` with this
+    /// predicate guarantees that an expired sleeper with `SLEEP_MODE_PSI_SLEEPING_BIT`
+    /// still set is never counted by a sample BEFORE its single paired arrival is
+    /// emitted on scheduler selection or migration reconciliation.
+    #[inline]
+    pub fn is_psi_accounted_runnable_at(&self, now_tick: u64, now_ns: u64) -> bool {
+        (self.sleep_mode.load(Ordering::Acquire) & Self::SLEEP_MODE_PSI_SLEEPING_BIT) == 0
+            && self.is_effectively_runnable_at_ns(now_tick, now_ns)
     }
 
     /// Update `sleep_until_tick` under the PCB lock and notify PSI if this
-    /// task's effective runnable state transitions (including natural expiry).
+    /// task's PSI-accounted runnable state transitions (using a single
+    /// `(now_tick, now_ns)` clock observation).
     #[inline]
     pub fn set_sleep_until_tick_locked(&self, wake_tick: u64, now_tick: u64) {
-        let was_runnable = self.is_effectively_runnable_at(now_tick);
+        let now_ns = crate::time::monotonic_ns();
+        let was_accounted = self.is_psi_accounted_runnable_at(now_tick, now_ns);
         self.sleep_until_tick.store(wake_tick, Ordering::Release);
-        let now_runnable = self.is_effectively_runnable_at(now_tick);
-        if was_runnable && !now_runnable {
+        let now_runnable = self.is_effectively_runnable_at_ns(now_tick, now_ns);
+        if was_accounted && !now_runnable {
             self.sleep_mode
                 .fetch_or(Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel);
             crate::cgroup::on_task_left_runnable_pid_irqsafe(self.cgroup_id, Some(self.pid as u64));
         } else if now_runnable {
-            let was_psi_sleeping = (self
-                .sleep_mode
-                .fetch_and(!Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel)
-                & Self::SLEEP_MODE_PSI_SLEEPING_BIT)
-                != 0;
-            if !was_runnable || was_psi_sleeping {
+            let was_psi_sleeping = self.take_psi_sleeping_bit();
+            if !was_accounted || was_psi_sleeping {
                 crate::cgroup::on_task_became_runnable_pid_irqsafe(
                     self.cgroup_id,
                     Some(self.pid as u64),
@@ -13908,23 +13952,21 @@ impl Process {
     }
 
     /// Update `sleep_until_ns` under the PCB lock and notify PSI if this
-    /// task's effective runnable state transitions (including natural expiry).
+    /// task's PSI-accounted runnable state transitions (using a single
+    /// `(now_tick, now_ns)` clock observation).
     #[inline]
     pub fn set_sleep_until_ns_locked(&self, wake_ns: u64, now_tick: u64) {
-        let was_runnable = self.is_effectively_runnable_at(now_tick);
+        let now_ns = crate::time::monotonic_ns();
+        let was_accounted = self.is_psi_accounted_runnable_at(now_tick, now_ns);
         self.sleep_until_ns.store(wake_ns, Ordering::Release);
-        let now_runnable = self.is_effectively_runnable_at(now_tick);
-        if was_runnable && !now_runnable {
+        let now_runnable = self.is_effectively_runnable_at_ns(now_tick, now_ns);
+        if was_accounted && !now_runnable {
             self.sleep_mode
                 .fetch_or(Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel);
             crate::cgroup::on_task_left_runnable_pid_irqsafe(self.cgroup_id, Some(self.pid as u64));
         } else if now_runnable {
-            let was_psi_sleeping = (self
-                .sleep_mode
-                .fetch_and(!Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel)
-                & Self::SLEEP_MODE_PSI_SLEEPING_BIT)
-                != 0;
-            if !was_runnable || was_psi_sleeping {
+            let was_psi_sleeping = self.take_psi_sleeping_bit();
+            if !was_accounted || was_psi_sleeping {
                 crate::cgroup::on_task_became_runnable_pid_irqsafe(
                     self.cgroup_id,
                     Some(self.pid as u64),
@@ -13934,22 +13976,30 @@ impl Process {
     }
 
     /// Reconcile an expired-but-not-yet-cleared sleep deadline under the PCB lock
-    /// prior to cgroup migration and return the exact PSI-accounted runnable state.
-    ///
-    /// If the task previously emitted a sleep departure (`SLEEP_MODE_PSI_SLEEPING_BIT`)
-    /// and its deadline has already elapsed (`active_sleep_deadline(now_tick).is_none()`),
-    /// this clears the expired deadline + sleeping bit and settles the paired arrival
-    /// on the source cgroup ONCE before migration transfers runnable ownership, so a
-    /// subsequent scheduler `clear_sleep_deadlines_locked()` cannot double-count an
-    /// arrival on the destination cgroup.
+    /// prior to cgroup migration using ONE `(now_tick, now_ns)` deadline
+    /// observation, and return the exact PSI-accounted runnable state.
     #[inline]
     pub fn reconcile_runnable_for_migration_locked(&self, now_tick: u64) -> bool {
-        if self.active_sleep_deadline(now_tick).is_none()
+        let now_ns = crate::time::monotonic_ns();
+        let deadline = self.active_sleep_deadline_at(now_tick, now_ns);
+        if deadline.is_none()
             && (self.sleep_mode.load(Ordering::Acquire) & Self::SLEEP_MODE_PSI_SLEEPING_BIT) != 0
         {
-            self.clear_sleep_deadlines_locked(now_tick);
+            self.clear_sleep_deadlines_locked_at(now_tick, now_ns);
         }
-        self.is_effectively_runnable_at(now_tick)
+        matches!(self.state, ProcessState::Running | ProcessState::Ready)
+            && !self.is_sched_stopped()
+            && deadline.is_none()
+    }
+
+    #[inline]
+    fn clear_sleep_deadlines_locked_at(&self, now_tick: u64, now_ns: u64) {
+        let was_runnable = self.is_effectively_runnable_at_ns(now_tick, now_ns);
+        let was_psi_sleeping = self.take_psi_sleeping_bit();
+        self.sleep_until_tick.store(0, Ordering::Release);
+        self.sleep_until_ns.store(0, Ordering::Release);
+        self.clear_sleep_mode();
+        self.finish_runnable_transition_locked_at(was_runnable, was_psi_sleeping, now_tick, now_ns);
     }
 
     /// Clear both `sleep_until_tick` and `sleep_until_ns` under the PCB lock
@@ -13957,16 +14007,8 @@ impl Process {
     /// natural deadline expiration where `active_sleep_deadline` already returned `None`).
     #[inline]
     pub fn clear_sleep_deadlines_locked(&self, now_tick: u64) {
-        let was_runnable = self.is_effectively_runnable_at(now_tick);
-        let was_psi_sleeping = (self
-            .sleep_mode
-            .fetch_and(!Self::SLEEP_MODE_PSI_SLEEPING_BIT, Ordering::AcqRel)
-            & Self::SLEEP_MODE_PSI_SLEEPING_BIT)
-            != 0;
-        self.sleep_until_tick.store(0, Ordering::Release);
-        self.sleep_until_ns.store(0, Ordering::Release);
-        self.clear_sleep_mode();
-        self.finish_runnable_transition_locked(was_runnable, was_psi_sleeping, now_tick);
+        let now_ns = crate::time::monotonic_ns();
+        self.clear_sleep_deadlines_locked_at(now_tick, now_ns);
     }
 
     /// Returns `true` when in uninterruptible sleep mode (`sleep_mode == 2`).
