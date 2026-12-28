@@ -2893,11 +2893,6 @@ pub struct RamFsInode {
     /// files, not just memfds) so `ExecImageCache` stays coherent across direct
     /// userspace stores.
     writable_shared_maps: AtomicU32,
-    /// Number of live loop block devices currently backed by this inode.
-    /// While non-zero, `swap_out_cold_pages` skips this inode so stacked
-    /// filesystem -> DM -> loop I/O beneath spinlocks can never trigger
-    /// recursive `swap_in_kernel_page` re-entry.
-    loop_backing_pins: AtomicU32,
     /// Linux `i_writecount`: `> 0` for writable open FDs, `< 0` while write-denied
     /// by active demand-paged executable mappings.
     write_count: core::sync::atomic::AtomicI32,
@@ -2906,6 +2901,12 @@ pub struct RamFsInode {
     /// updated under `self.meta.write()` in `setattr()` for zero-lock directory
     /// traversal DAC checks (`dac_meta()`).
     dac_perm: core::sync::atomic::AtomicU16,
+    /// Active loop-device residency pins (`u16` fits in existing sub-word
+    /// alignment padding so `size_of::<RamFsInode>()` stays unchanged).
+    /// While non-zero, `swap_out_cold_pages` skips this inode so stacked
+    /// filesystem -> DM -> loop I/O beneath spinlocks can never recurse into
+    /// `swap_in_kernel_page`.
+    loop_backing_pins: core::sync::atomic::AtomicU16,
     dac_uid_gid: AtomicU64,
     /// Cached millisecond timestamp of the last `write_at` metadata update
     /// (`u64::MAX` = invalidated) so same-ms in-place overwrites skip `meta.write()`.
@@ -3467,10 +3468,10 @@ impl RamFsInode {
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicU32::new(0),
-            loop_backing_pins: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -3535,10 +3536,10 @@ impl RamFsInode {
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicU32::new(0),
-            loop_backing_pins: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -3590,10 +3591,10 @@ impl RamFsInode {
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicU32::new(0),
-            loop_backing_pins: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(meta),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -3936,7 +3937,7 @@ impl RamFsInode {
 
     #[cfg(test)]
     pub(crate) fn loop_backing_pin_count(&self) -> u32 {
-        self.loop_backing_pins.load(Ordering::Acquire)
+        u32::from(self.loop_backing_pins.load(Ordering::Acquire))
     }
 
     /// Create an anonymous `memfd_create(2)` regular-file inode with sealing state.
@@ -3973,10 +3974,10 @@ impl RamFsInode {
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicU32::new(0),
-            loop_backing_pins: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -4028,10 +4029,10 @@ impl RamFsInode {
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicU32::new(0),
-            loop_backing_pins: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -4080,10 +4081,10 @@ impl RamFsInode {
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicU32::new(0),
-            loop_backing_pins: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -4143,10 +4144,10 @@ impl RamFsInode {
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicU32::new(0),
-            loop_backing_pins: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -4213,10 +4214,10 @@ impl RamFsInode {
             mmap_invalidate: spin::Mutex::new(()),
             provisional_fault_page: AtomicU64::new(u64::MAX),
             writable_shared_maps: AtomicU32::new(0),
-            loop_backing_pins: AtomicU32::new(0),
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
