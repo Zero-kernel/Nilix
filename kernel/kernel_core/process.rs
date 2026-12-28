@@ -9146,7 +9146,9 @@ impl UnresolvedWeightSeg {
 /// preserving full 64-bit accounting fields. Accessed exclusively through `&Process`
 /// (`exec_ext()`) and `&mut Process` (`exec_ext_mut()`) while holding the PCB lock —
 /// zero extra mutexes, zero heap allocations, zero aliasing.
-#[derive(Debug, Clone, Copy, Default)]
+/// Intentionally non-`Copy` and non-`Clone` because it owns an intrusive
+/// `UNRESOLVED_WEIGHT_OVERFLOW` chain and PI-fallback handle (`A24-7`).
+#[derive(Debug, Default)]
 pub struct ExecAcctExt {
     /// Kernel-mode portion (`<= cpu_quota_debt_ns`) of `Process::cpu_quota_debt_ns`
     /// for hierarchical cgroup v2 `cpu.stat` (`system_usec` / `user_usec`) parity (B-M3-02).
