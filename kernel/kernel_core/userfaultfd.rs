@@ -559,7 +559,8 @@ impl UserfaultfdState {
             if nonblock {
                 return Err(SyscallError::EAGAIN);
             }
-            if crate::signal::has_deliverable_signal(pid) {
+            if crate::process::wait_should_abort(pid) || crate::signal::has_deliverable_signal(pid)
+            {
                 return Err(SyscallError::EINTR);
             }
             let guard = PollWaitGuard::try_acquire(&wait_keys);
@@ -579,10 +580,18 @@ impl UserfaultfdState {
                 if self.is_closed() {
                     return Ok(0);
                 }
-                if crate::signal::has_deliverable_signal(pid) {
+                if crate::process::wait_should_abort(pid)
+                    || crate::signal::has_deliverable_signal(pid)
+                {
                     return Err(SyscallError::EINTR);
                 }
-                let _ = g.wait_with_timeout(Some(50_000_000));
+                match g.wait_with_timeout(Some(50_000_000)) {
+                    net::WaitOutcome::Interrupted => return Err(SyscallError::EINTR),
+                    net::WaitOutcome::Woken | net::WaitOutcome::TimedOut => {}
+                    net::WaitOutcome::Closed | net::WaitOutcome::NoProcess => {
+                        crate::scheduler_hook::force_reschedule();
+                    }
+                }
             } else {
                 crate::scheduler_hook::force_reschedule();
             }
@@ -3437,6 +3446,133 @@ mod tests {
                 alloc::vec![101, 102, 103],
                 "overlapping read rollbacks (drop_a_first={drop_a_first}) must preserve exact FIFO order"
             );
+        }
+
+        // 8. Blocking empty-queue `read_events` must abort with `EINTR` on both
+        //    `pending_kill` (`cgroup.kill`) and sibling `exec_handoff` without
+        //    stalling teardown or exec drain.
+        {
+            struct CurrentPidRestore(Option<ProcessId>);
+            impl Drop for CurrentPidRestore {
+                fn drop(&mut self) {
+                    crate::process::set_current_pid(self.0);
+                }
+            }
+            let prev_pid = current_pid();
+            let _pid_restore = CurrentPidRestore(prev_pid);
+            crate::process::set_current_pid(Some(pid));
+
+            let st_blk = UserfaultfdState::try_new(91, pid, Weak::new(), 0, false).expect("uffd");
+            st_blk.api_initialized.store(true, Ordering::Release);
+            let (_, sibling_pid) = fixture.pids();
+
+            for use_exec_handoff in [false, true] {
+                assert!(!fixture.parent.lock().pending_kill.load(Ordering::Acquire));
+                assert!(fixture.parent.lock().exec_handoff.is_none());
+                let started = Arc::new(AtomicBool::new(false));
+                let cancel = Arc::new(AtomicBool::new(false));
+                let started_w = Arc::clone(&started);
+                let cancel_w = Arc::clone(&cancel);
+                let st_w = Arc::clone(&st_blk);
+                let parent_w = Arc::clone(&fixture.parent);
+                let handle = std::thread::spawn(move || -> bool {
+                    struct ReaderUnblockOnDrop {
+                        uffd: Arc<UserfaultfdState>,
+                        parent: ProcessArc,
+                        disarmed: bool,
+                    }
+                    impl Drop for ReaderUnblockOnDrop {
+                        fn drop(&mut self) {
+                            if !self.disarmed {
+                                self.parent
+                                    .lock()
+                                    .pending_kill
+                                    .store(true, Ordering::Release);
+                                notify_wait_key(WaitKey::Userfaultfd(self.uffd.id));
+                            }
+                        }
+                    }
+                    let mut guard = ReaderUnblockOnDrop {
+                        uffd: Arc::clone(&st_w),
+                        parent: Arc::clone(&parent_w),
+                        disarmed: false,
+                    };
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while !started_w.load(Ordering::Acquire) {
+                        if cancel_w.load(Ordering::Acquire) || std::time::Instant::now() >= deadline
+                        {
+                            return false;
+                        }
+                        std::thread::yield_now();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                    if use_exec_handoff {
+                        parent_w.lock().exec_handoff = Some(
+                            crate::process::ExecHandoff::test_dummy_for_wait_abort(sibling_pid),
+                        );
+                    } else {
+                        parent_w.lock().pending_kill.store(true, Ordering::Release);
+                    }
+                    notify_wait_key(WaitKey::Userfaultfd(st_w.id));
+                    guard.disarmed = true;
+                    true
+                });
+
+                struct ReaderWorkerJoin {
+                    cancel: Arc<AtomicBool>,
+                    uffd: Arc<UserfaultfdState>,
+                    parent: ProcessArc,
+                    handle: Option<std::thread::JoinHandle<bool>>,
+                    finished: bool,
+                }
+                impl Drop for ReaderWorkerJoin {
+                    fn drop(&mut self) {
+                        if self.finished {
+                            return;
+                        }
+                        self.cancel.store(true, Ordering::Release);
+                        self.parent
+                            .lock()
+                            .pending_kill
+                            .store(true, Ordering::Release);
+                        notify_wait_key(WaitKey::Userfaultfd(self.uffd.id));
+                        if let Some(h) = self.handle.take() {
+                            let _ = h.join();
+                        }
+                    }
+                }
+                let mut worker = ReaderWorkerJoin {
+                    cancel,
+                    uffd: Arc::clone(&st_blk),
+                    parent: Arc::clone(&fixture.parent),
+                    handle: Some(handle),
+                    finished: false,
+                };
+
+                let mut buf = [0u8; 32];
+                started.store(true, Ordering::Release);
+                let res = st_blk.read_events(&mut buf, &mut |_| Ok(()));
+                worker.finished = true;
+                worker.cancel.store(true, Ordering::Release);
+                let ran = worker
+                    .handle
+                    .take()
+                    .expect("reader worker handle")
+                    .join()
+                    .expect("reader worker join");
+                assert!(ran, "reader abort worker must execute before timeout");
+                assert_eq!(
+                    res,
+                    Err(SyscallError::EINTR),
+                    "blocking empty-queue UFFD reader (use_exec_handoff={use_exec_handoff}) must abort with EINTR"
+                );
+                fixture
+                    .parent
+                    .lock()
+                    .pending_kill
+                    .store(false, Ordering::Release);
+                fixture.parent.lock().exec_handoff = None;
+            }
         }
     }
 }

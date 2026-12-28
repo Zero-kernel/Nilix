@@ -1713,18 +1713,20 @@ mod credential_preparation_tests {
         let page_va: usize = 0x7123_4000;
         clear_pf_reclaim_streak(pid, page_va);
 
-        // Simulate `PreparedUserWordWrites` tracking `page_va` BEFORE calling
-        // `resolve_unresolved_page_sw`, then immediately failing on the first
-        // reclaim attempt (`pf_reclaim_streak_allow` incremented streak -> 1,
-        // reclaim returned false -> `Err(ENOMEM)`).
+        // Drive the exact production `resolve_page_with_reclaim_guard` helper
+        // with an injected resolver that consumes the first reclaim attempt
+        // (`pf_reclaim_streak_allow` increments streak -> 1) and returns
+        // `SwPageResolve::Failed(ENOMEM)`. Reverting the production tracking
+        // order would leave the streak uncleared and fail the loop below.
         let failed_attempt = || -> Result<(), crate::syscall::SyscallError> {
             let mut guard = ReclaimStreakGuard::new(pid);
-            guard.track(page_va);
-            assert!(
-                pf_reclaim_streak_allow(pid, page_va),
-                "first reclaim attempt must be permitted"
-            );
-            Err(crate::syscall::SyscallError::ENOMEM)
+            resolve_page_with_reclaim_guard(&mut guard, page_va, || {
+                assert!(
+                    pf_reclaim_streak_allow(pid, page_va),
+                    "first reclaim attempt must be permitted"
+                );
+                SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+            })
         };
         assert_eq!(failed_attempt(), Err(crate::syscall::SyscallError::ENOMEM));
 
@@ -2272,6 +2274,37 @@ impl Drop for ReclaimStreakGuard {
     }
 }
 
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+enum SwPageResolve {
+    Progressed,
+    Retry,
+    Failed(crate::syscall::SyscallError),
+}
+
+/// Production tracking-and-resolution step shared by `PreparedUserWordWrites`
+/// and hosted unit tests: tracks `page_va` in `reclaim_guard` *before* invoking
+/// `resolve` so even a first-attempt reclaim failure clears its streak on exit.
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+fn resolve_page_with_reclaim_guard<F>(
+    reclaim_guard: &mut ReclaimStreakGuard,
+    page_va: usize,
+    resolve: F,
+) -> Result<(), crate::syscall::SyscallError>
+where
+    F: FnOnce() -> SwPageResolve,
+{
+    reclaim_guard.track(page_va);
+    match resolve() {
+        SwPageResolve::Progressed => {
+            clear_pf_reclaim_streak(reclaim_guard.pid, page_va);
+            reclaim_guard.clear_page(page_va);
+            Ok(())
+        }
+        SwPageResolve::Retry => Ok(()),
+        SwPageResolve::Failed(err) => Err(err),
+    }
+}
+
 impl PreparedUserWordWrites {
     /// Stage up to 3 `(user_va, value)` 32-bit writes (`user_va == 0` entries
     /// are skipped). Performs all faultable demand/COW page-in and MM pinning
@@ -2358,13 +2391,6 @@ impl PreparedUserWordWrites {
             NonPresent,
             UffdWp,
             Cow,
-        }
-
-        #[cfg(target_os = "none")]
-        enum SwPageResolve {
-            Progressed,
-            Retry,
-            Failed(crate::syscall::SyscallError),
         }
 
         #[cfg(target_os = "none")]
@@ -2700,23 +2726,10 @@ impl PreparedUserWordWrites {
                 // wait) is observed live rather than acting on a stale snapshot.
                 drop(mm_pin);
                 let (page_va, kind) = unresolved[0];
-                // Track BEFORE invoking `resolve_unresolved_page_sw` so even a
-                // first-attempt reclaim failure (`SwPageResolve::Failed(ENOMEM)`)
-                // clears the streak incremented by `pf_reclaim_streak_allow`.
-                reclaim_guard.track(page_va);
-                match resolve_unresolved_page_sw(mm, root_phys, current_pid, page_va, kind) {
-                    SwPageResolve::Progressed => {
-                        clear_pf_reclaim_streak(current_pid, page_va);
-                        reclaim_guard.clear_page(page_va);
-                        saw_transient = true;
-                    }
-                    SwPageResolve::Retry => {
-                        saw_transient = true;
-                    }
-                    SwPageResolve::Failed(err) => {
-                        return Err(err);
-                    }
-                }
+                resolve_page_with_reclaim_guard(&mut reclaim_guard, page_va, || {
+                    resolve_unresolved_page_sw(mm, root_phys, current_pid, page_va, kind)
+                })?;
+                saw_transient = true;
                 continue;
             }
 
