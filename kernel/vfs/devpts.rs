@@ -120,7 +120,7 @@ pub(crate) fn verify_tracked_ptmx_leaf(
                     None => return Err(FsError::NoSuchDevice),
                 }
             }
-            Ok(_) | Err(FsError::NotFound) => {
+            Ok(_) | Err(FsError::NotFound | FsError::NotDir) => {
                 if track
                     .current_leaf_with_gen()
                     .is_some_and(|(gen2, _)| gen2 != gen)
@@ -129,8 +129,7 @@ pub(crate) fn verify_tracked_ptmx_leaf(
                 }
                 return Err(FsError::NoSuchDevice);
             }
-            Err(err @ (FsError::PermDenied | FsError::NoMem | FsError::Io)) => return Err(err),
-            Err(_) => return Err(FsError::NoSuchDevice),
+            Err(err) => return Err(err),
         }
     }
     Err(FsError::NoSuchDevice)

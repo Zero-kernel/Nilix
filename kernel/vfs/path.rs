@@ -1884,6 +1884,9 @@ impl MountView {
                     if let Some(track) = source.covered_leaf_track() {
                         replacement.set_covered_leaf_track(track);
                     }
+                    if let Some(pdir) = source.covered_parent() {
+                        replacement.set_covered_parent(pdir);
+                    }
                 }
                 next.mounts
                     .try_insert(child_id, replacement)
@@ -2046,6 +2049,9 @@ impl NamespaceMountTable {
                 }
                 if let Some(track) = src_mount.covered_leaf_track() {
                     cloned.set_covered_leaf_track(track);
+                }
+                if let Some(pdir) = src_mount.covered_parent() {
+                    cloned.set_covered_parent(pdir);
                 }
                 view.mounts
                     .try_insert(cur_id, cloned)
@@ -3670,42 +3676,191 @@ fn check_bind_parent(
     Ok(())
 }
 
-/// Verify that directory `dir` remains connected beneath `mount`'s root inode.
-/// For subtree bind mounts (`mount.root != fs.root`), walks `..` via
-/// [`is_beneath_counted`] so a host-side rename moving a directory outside the
-/// bind subtree is rejected; for full-filesystem mounts, verifies `dir` is
-/// still linked (`nlink > 0`) without breaking FUSE mounts whose
-/// `directory_parent` intentionally returns `Ok(None)`.
-pub(crate) fn is_inode_beneath_mount_root_locks(
-    mount: &Arc<Mount>,
+/// Bounded forward BFS checking whether directory `dir` is reachable beneath
+/// `mount_root` on `fs`. Used as a fallback on subtree bind mounts whose
+/// filesystem does not implement `directory_parent` (such as FUSE, which
+/// intentionally returns `Ok(None)`). Returns `Err(FsError::Again)` if the
+/// bounded directory budget is exhausted without reaching `dir`.
+fn is_dir_reachable_from_root_unlocked(
+    fs: &Arc<dyn FileSystem>,
+    mount_root: &Arc<dyn Inode>,
     dir: &Arc<dyn Inode>,
-    locks: &mut ViewLock<'_>,
 ) -> Result<bool, FsError> {
-    let mount_root_ino = mount.root_inode().ino();
-    if !dir.is_dir() || dir.fs_id() != mount.fs.fs_id() {
+    const DEFAULT_MAX_SCAN_DIRS: usize = 512;
+    #[cfg(test)]
+    let max_scan_dirs = {
+        let override_limit = TEST_PARENT_SEARCH_MAX_DIRS.load(Ordering::Acquire);
+        if override_limit > 0 {
+            override_limit
+        } else {
+            DEFAULT_MAX_SCAN_DIRS
+        }
+    };
+    #[cfg(not(test))]
+    let max_scan_dirs = DEFAULT_MAX_SCAN_DIRS;
+
+    let target_fs_id = dir.fs_id();
+    let target_ino = dir.ino();
+    if !mount_root.is_dir() || mount_root.fs_id() != target_fs_id {
+        return Ok(false);
+    }
+    if mount_root.ino() == target_ino {
+        return Ok(true);
+    }
+    let blocking = fs.is_userspace_blocking();
+    let mut queue: mm::AdmittedVec<Arc<dyn Inode>> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+    let mut visited: mm::AdmittedSet<u64> = mm::AdmittedSet::new(mm::HeapClass::Vfs);
+    visited
+        .try_insert(mount_root.ino())
+        .map_err(|_| FsError::NoMem)?;
+    queue
+        .try_push(Arc::clone(mount_root))
+        .map_err(|_| FsError::NoMem)?;
+    let mut cursor = 0usize;
+    let mut hit_limit = false;
+    while cursor < queue.len() {
+        let cur = Arc::clone(&queue.as_slice()[cursor]);
+        cursor += 1;
+        let scan_dir = match cur.open_dir_scan(&cur) {
+            Ok(d) => d,
+            Err(FsError::NotFound | FsError::NotDir) => continue,
+            Err(err) => return Err(err),
+        };
+        let mut offset = 0usize;
+        let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
+        loop {
+            match scan_dir.readdir(offset) {
+                Ok(Some((next_off, entry))) => {
+                    if !cycle.step(offset, next_off) {
+                        hit_limit = true;
+                        break;
+                    }
+                    offset = next_off;
+                    if entry.name == "." || entry.name == ".." {
+                        continue;
+                    }
+                    let maybe_dir = blocking
+                        || entry.file_type == crate::types::FileType::Directory
+                        || entry.ino == target_ino
+                        || entry.ino == 0
+                        || entry.ino == u64::MAX;
+                    if !maybe_dir {
+                        continue;
+                    }
+                    match fs.lookup(&cur, &entry.name) {
+                        Ok(resolved) => {
+                            if resolved.fs_id() == target_fs_id && resolved.ino() == target_ino {
+                                return Ok(true);
+                            }
+                            if resolved.is_dir()
+                                && resolved.fs_id() == target_fs_id
+                                && !visited.contains(&resolved.ino())
+                            {
+                                if queue.len() < max_scan_dirs {
+                                    visited
+                                        .try_insert(resolved.ino())
+                                        .map_err(|_| FsError::NoMem)?;
+                                    queue.try_push(resolved).map_err(|_| FsError::NoMem)?;
+                                } else {
+                                    hit_limit = true;
+                                }
+                            }
+                        }
+                        Err(FsError::NotFound) => continue,
+                        Err(err) => return Err(err),
+                    }
+                }
+                Ok(None) => break,
+                Err(FsError::NotFound | FsError::NotDir) => break,
+                Err(err) => return Err(err),
+            }
+        }
+    }
+    if hit_limit {
+        Err(FsError::Again)
+    } else {
+        Ok(false)
+    }
+}
+
+/// Verify that directory `dir` remains connected beneath `mount_root` on `fs`
+/// without holding topology/view locks (safe for blocking filesystems when
+/// called outside spinlocks, or for non-blocking filesystems under locks).
+///
+/// - For full-filesystem mounts (`mount_root == fs.root`), verifies `dir` is
+///   still linked (`stat().nlink > 0`), accepting `Err(FsError::NotSupported)`
+///   when a filesystem does not implement `stat()`.
+/// - For subtree bind mounts (`mount_root != fs.root`), walks `..` via
+///   `fs.directory_parent()` so host-side renames escaping the bind subtree are
+///   rejected; when `directory_parent()` returns `Ok(None)` or
+///   `Err(FsError::NotSupported)` (e.g., FUSE), falls back to bounded forward
+///   reachability from `mount_root`.
+pub(crate) fn is_dir_beneath_root_unlocked(
+    fs: &Arc<dyn FileSystem>,
+    mount_root: &Arc<dyn Inode>,
+    dir: &Arc<dyn Inode>,
+) -> Result<bool, FsError> {
+    let mount_root_ino = mount_root.ino();
+    if !dir.is_dir() || dir.fs_id() != fs.fs_id() || mount_root.fs_id() != fs.fs_id() {
         return Ok(false);
     }
     if dir.ino() == mount_root_ino {
         return Ok(true);
     }
-    if mount_root_ino == mount.fs.root_inode().ino() {
-        let blocking = mount.fs.is_userspace_blocking();
-        return match locks.with_released_if(blocking, || dir.stat()) {
-            Ok(st) => Ok(st.nlink > 0),
-            Err(FsError::NotFound) => Ok(false),
-            Err(FsError::NotSupported) => Ok(true),
-            Err(err) => Err(err),
-        };
+    match dir.stat() {
+        Ok(st) if st.nlink == 0 => return Ok(false),
+        Ok(_) | Err(FsError::NotSupported) => {}
+        Err(FsError::NotFound) => return Ok(false),
+        Err(err) => return Err(err),
     }
-    let epoch = locks.view().epoch;
-    let dir_rp = ResolvedPath {
-        mount: Arc::clone(mount),
-        inode: Arc::clone(dir),
-        epoch,
-    };
-    let mount_root = mount.root(epoch);
-    let mut work = ParentWork::new(false);
-    is_beneath_counted(&mut work, &dir_rp, &mount_root, locks, false)
+    let fs_root_ino = fs.root_inode().ino();
+    if mount_root_ino == fs_root_ino {
+        return Ok(true);
+    }
+    const MAX_PARENT_STEPS: usize = 256;
+    let mut cur = Arc::clone(dir);
+    for _ in 0..MAX_PARENT_STEPS {
+        match fs.directory_parent(&cur) {
+            Ok(Some(parent)) => {
+                if parent.inode.fs_id() != fs.fs_id() {
+                    return Ok(false);
+                }
+                if parent.inode.ino() == mount_root_ino {
+                    return Ok(true);
+                }
+                if parent.inode.ino() == fs_root_ino || parent.inode.ino() == cur.ino() {
+                    return Ok(false);
+                }
+                cur = parent.inode;
+            }
+            Ok(None) | Err(FsError::NotSupported) => {
+                return is_dir_reachable_from_root_unlocked(fs, mount_root, dir);
+            }
+            Err(FsError::NotFound | FsError::NotDir) => return Ok(false),
+            Err(err) => return Err(err),
+        }
+    }
+    Err(FsError::Again)
+}
+
+/// Verify that directory `dir` remains connected beneath `mount`'s root inode.
+///
+/// Releases `locks` around blocking filesystem calls via `with_released_if`.
+/// For full-filesystem mounts, checks `stat().nlink > 0` (accepting
+/// `Err(FsError::NotSupported)`); for subtree bind mounts, walks `..` via
+/// `directory_parent()` and falls back to bounded forward reachability from
+/// `mount.root` when `directory_parent()` returns `Ok(None)` or
+/// `Err(FsError::NotSupported)` (such as FUSE).
+pub(crate) fn is_inode_beneath_mount_root_locks(
+    mount: &Arc<Mount>,
+    dir: &Arc<dyn Inode>,
+    locks: &mut ViewLock<'_>,
+) -> Result<bool, FsError> {
+    let mount_root = mount.root_inode();
+    let blocking = mount.fs.is_userspace_blocking();
+    locks.with_released_if(blocking, || {
+        is_dir_beneath_root_unlocked(&mount.fs, &mount_root, dir)
+    })
 }
 
 fn cross_down(
@@ -3993,7 +4148,9 @@ pub(crate) enum ParentLeafSearch {
     NotFound,
     /// Destination inode has multiple hard links without a verified pinned `(parent, leaf)`.
     Ambiguous,
-    /// Bounded directory search exhausted its directory budget before finding the destination.
+    /// Bounded directory search exhausted its directory budget before finding
+    /// the destination or before proving a single match is unique (for example,
+    /// when `stat()` cannot confirm `nlink == 1` or on a blocking filesystem).
     LimitExceeded,
 }
 
@@ -4070,23 +4227,24 @@ pub(crate) fn find_unique_child_leaf_in_parent_unlocked(
 }
 
 /// Recover a unique verified `(parent_dir, leaf)` for non-directory `child`
-/// inside `mount` when an empty-path destination FD (`O_RDONLY` with IMA
-/// disabled) did not retain a valid `(parent_dir, parent_leaf)`.
+/// beneath `root` on `fs` when a single-file destination lacks a verified
+/// single-link proof (e.g., `O_RDONLY` FD without saved parent or a filesystem
+/// whose `stat()` returns `NotSupported`).
 ///
-/// Rejects unlinked inodes (`NotFound`), multi-hard-link inodes without a
-/// pinned entry (`Ambiguous`), and search-budget exhaustion (`LimitExceeded`),
-/// and propagates operational errors (`Interrupted`, `Again`, `Io`, `NoMem`,
-/// `PermDenied`, etc.). Early-returns on the first match ONLY when `stat()`
-/// explicitly confirmed `nlink == 1` on a non-blocking filesystem; otherwise
-/// scans the full bounded tree to prove uniqueness.
-pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
-    mount: &Arc<Mount>,
+/// Rejects unlinked inodes (`NotFound`), multi-hard-link inodes (`Ambiguous`),
+/// and search-budget exhaustion (`LimitExceeded`), and propagates operational
+/// errors (`Interrupted`, `Again`, `Io`, `NoMem`, `PermDenied`, etc.).
+/// Early-returns on the first match ONLY when `stat()` explicitly confirmed
+/// `nlink == 1` on a non-blocking filesystem; otherwise scans the full bounded
+/// tree to prove uniqueness.
+pub(crate) fn find_parent_and_leaf_in_root_unlocked(
+    fs: &Arc<dyn FileSystem>,
+    root: &Arc<dyn Inode>,
     child: &Arc<dyn Inode>,
 ) -> Result<ParentLeafSearch, FsError> {
     if child.is_dir() {
         return Ok(ParentLeafSearch::NotFound);
     }
-    let root = mount.root_inode();
     let child_fs_id = child.fs_id();
     let child_ino = child.ino();
     if !root.is_dir() || root.fs_id() != child_fs_id {
@@ -4119,11 +4277,13 @@ pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
     #[cfg(not(test))]
     let max_scan_dirs = DEFAULT_MAX_SCAN_DIRS;
 
-    let blocking = mount.fs.is_userspace_blocking();
+    let blocking = fs.is_userspace_blocking();
     let mut queue: mm::AdmittedVec<Arc<dyn Inode>> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
     let mut visited: mm::AdmittedSet<u64> = mm::AdmittedSet::new(mm::HeapClass::Vfs);
     visited.try_insert(root.ino()).map_err(|_| FsError::NoMem)?;
-    queue.try_push(root).map_err(|_| FsError::NoMem)?;
+    queue
+        .try_push(Arc::clone(root))
+        .map_err(|_| FsError::NoMem)?;
     let mut cursor = 0usize;
     let mut hit_limit = false;
     let mut found: Option<(Arc<dyn Inode>, crate::traits::PinnedLeafName)> = None;
@@ -4159,7 +4319,7 @@ pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
                     if !maybe_child && !maybe_dir {
                         continue;
                     }
-                    match mount.fs.lookup(&dir, &entry.name) {
+                    match fs.lookup(&dir, &entry.name) {
                         Ok(resolved) => {
                             if resolved.fs_id() == child_fs_id && resolved.ino() == child_ino {
                                 let Some(leaf) =
@@ -4210,6 +4370,16 @@ pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
     } else {
         Ok(ParentLeafSearch::NotFound)
     }
+}
+
+/// Convenience wrapper around [`find_parent_and_leaf_in_root_unlocked`] for a
+/// mounted [`Mount`].
+pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
+    mount: &Arc<Mount>,
+    child: &Arc<dyn Inode>,
+) -> Result<ParentLeafSearch, FsError> {
+    let root = mount.root_inode();
+    find_parent_and_leaf_in_root_unlocked(&mount.fs, &root, child)
 }
 
 pub(crate) fn walk_landlock_ancestors(
