@@ -64,17 +64,20 @@ pub fn admission_scale() -> usize {
 
 /// Runtime-admitted normal-heap byte pool for the discovered physical RAM size.
 /// Equals [`ADMITTED_HEAP_BYTES`] when `admission_scale() == 1`.
-/// Accounts for N3.1c RAM-scaled `PageCacheMeta` reserve (`64 KiB * scale`).
+/// Accounts for RAM-scaled `PageCacheMeta` and `AuditRing` reserves.
 #[inline]
 pub fn runtime_admitted_heap_bytes() -> usize {
     let scale = admission_scale();
     let normal = HEAP_SIZE_BYTES * scale - EMERGENCY_HEAP_SIZE_BYTES;
     let extra_page_cache_meta = crate::heap_budget::page_cache_meta_bytes_for_scale(scale)
         - crate::heap_budget::PAGE_CACHE_META_HARD_BYTES;
+    let extra_audit_ring = crate::heap_budget::audit_ring_bytes_for_scale(scale)
+        - crate::heap_budget::AUDIT_RING_HARD_BYTES;
     normal
         - NORMAL_UNADMITTED_RESERVE_BYTES
         - REGISTERED_FIXED_RESERVE_BYTES
         - extra_page_cache_meta
+        - extra_audit_ring
 }
 
 /// Configure runtime global and class admission ceilings from the
@@ -2746,6 +2749,8 @@ mod tests {
                 - REGISTERED_FIXED_RESERVE_BYTES
                 - (crate::heap_budget::page_cache_meta_bytes_for_scale(16)
                     - crate::heap_budget::PAGE_CACHE_META_HARD_BYTES)
+                - (crate::heap_budget::audit_ring_bytes_for_scale(16)
+                    - crate::heap_budget::AUDIT_RING_HARD_BYTES)
         );
         // Futex scales up to FUTEX_MAX_RUNTIME_SCALE (24x = 3 MiB); at 16x it is 16x.
         assert_eq!(

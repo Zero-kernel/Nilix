@@ -71,7 +71,7 @@ pub(super) fn runtime_max_arg_count() -> usize {
 mod abi;
 mod aio_legacy_compat;
 mod cgroups;
-pub(crate) use compat_keyring_numa::cleanup_process_keyrings;
+pub(crate) use compat_keyring_numa::{cleanup_process_keyrings, retire_user_ns_keyrings};
 mod compat_keyring_numa;
 mod epoll;
 mod event_fd;
@@ -106,6 +106,8 @@ mod pty_ioctl;
 mod sandbox;
 mod signal;
 mod socket;
+#[cfg(test)]
+pub(crate) use socket::probe_legacy_iptables_getsockopt_in_ns;
 pub(crate) use socket::{wake_unix_queue_all_sync, wake_unix_queue_one_sync};
 mod sys;
 mod time;
@@ -520,6 +522,7 @@ pub enum SyscallError {
     ENOMSG = -42, // 无所需类型的消息
     EIDRM = -43,  // IPC 标识符已删除
     // Keyring service (Linux ENOKEY = 126, EKEYEXPIRED = 127, EKEYREVOKED = 128)
+    EDQUOT = -122,      // Key quota exceeded
     ENOKEY = -126,      // 所需密钥不可用
     EKEYEXPIRED = -127, // 密钥已过期
     EKEYREVOKED = -128, // 密钥已被撤销
@@ -7791,6 +7794,19 @@ fn finish_syscall(
         fast_clean_tail && dispatched && !voluntary_yield,
         entry_event_seq,
     )
+}
+
+/// Hosted integration-test entrypoint invoking the production `audit_syscall_exit`
+/// dispatch boundary from an isolated integration binary that owns `AUDIT_RING`.
+#[cfg(feature = "host_harness")]
+pub fn host_test_audit_syscall_exit(
+    syscall_num: u64,
+    args: &[u64; 6],
+    audit_pid: ProcessId,
+    audit_ids: Option<(u32, u32, u64)>,
+    result: &SyscallResult,
+) {
+    audit_syscall_exit(syscall_num, args, audit_pid, audit_ids, None, result);
 }
 
 /// Audit record and LSM exit hook for a dispatched call.
