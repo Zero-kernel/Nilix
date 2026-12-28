@@ -310,6 +310,47 @@ impl FatSectorCache {
             }
         }
     }
+
+    /// Strict zero-allocation cache update for scratch-backed FAT rollback
+    /// reads: only refreshes a matching slot or reuses an already-allocated
+    /// LRU slot of matching length, never calling `alloc_zero_vec()`.
+    fn cache_sector_if_epoch_noalloc(
+        &mut self,
+        fat_sector: u64,
+        sector_data: &[u8],
+        expected_epoch: u64,
+    ) {
+        if self.write_epoch != expected_epoch {
+            return;
+        }
+        let tick = self.next_tick();
+        let mut lru_idx: Option<usize> = None;
+        let mut lru_tick = u64::MAX;
+
+        for (i, slot) in self.slots.iter_mut().enumerate() {
+            if let Some(entry) = slot.as_mut() {
+                if entry.fat_sector == fat_sector {
+                    if entry.data.len() == sector_data.len() {
+                        entry.data.copy_from_slice(sector_data);
+                        entry.last_use = tick;
+                    }
+                    return;
+                }
+                if entry.data.len() == sector_data.len() && entry.last_use < lru_tick {
+                    lru_tick = entry.last_use;
+                    lru_idx = Some(i);
+                }
+            }
+        }
+
+        if let Some(idx) = lru_idx {
+            if let Some(victim) = self.slots[idx].as_mut() {
+                victim.fat_sector = fat_sector;
+                victim.last_use = tick;
+                victim.data.copy_from_slice(sector_data);
+            }
+        }
+    }
 }
 
 /// Persistent per-inode FAT chain cursor carrying Brent cycle-detection state
@@ -506,7 +547,16 @@ fn write_u32_le(buf: &mut [u8], off: usize, val: u32) {
     buf[off..off + 4].copy_from_slice(&val.to_le_bytes());
 }
 
+#[cfg(test)]
+static FAT32_ALLOC_ZERO_VEC_CALLS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
 fn alloc_zero_vec(len: usize) -> Result<mm::AdmittedVec<u8>, FsError> {
+    #[cfg(test)]
+    {
+        // lint-fetch-add: allow (test-only allocation-attempt counter)
+        FAT32_ALLOC_ZERO_VEC_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
     mm::AdmittedVec::try_zeroed(mm::HeapClass::FilesystemIo, len).map_err(|_| FsError::NoMem)
 }
 
@@ -1502,6 +1552,21 @@ impl Fat32Fs {
         )
     }
 
+    /// Read raw bytes using the pre-admitted mount-time physical-sector scratch
+    /// buffer so sub-sector reads during metadata/directory-entry rollback
+    /// never depend on fresh `HeapClass::FilesystemIo` admission.
+    fn read_bytes_noalloc(&self, byte_off: u64, out: &mut [u8]) -> Result<(), FsError> {
+        let mut scratch = self.rmw_lock.lock();
+        read_raw_bytes_with_scratch(
+            self.dev.as_ref(),
+            self.geom.dev_sector_size,
+            self.geom.volume_bytes,
+            byte_off,
+            out,
+            Some(scratch.dev_sec.as_mut_slice()),
+        )
+    }
+
     fn write_bytes(&self, byte_off: u64, data: &[u8]) -> Result<(), FsError> {
         if self.is_inherently_readonly() {
             return Err(FsError::ReadOnly);
@@ -1570,9 +1635,11 @@ impl Fat32Fs {
             &mut scratch.fat_sec[..bps],
             Some(scratch.dev_sec.as_mut_slice()),
         )?;
-        self.fat_cache
-            .lock()
-            .cache_sector_if_epoch(fat_sec, &scratch.fat_sec[..bps], epoch);
+        self.fat_cache.lock().cache_sector_if_epoch_noalloc(
+            fat_sec,
+            &scratch.fat_sec[..bps],
+            epoch,
+        );
         Ok(read_u32_le(&scratch.fat_sec[..bps], off_in_sec))
     }
 
@@ -2503,7 +2570,7 @@ impl Fat32Fs {
             Err(e) => return (false, Err(e)),
         };
         let mut raw = [0u8; DIR_ENTRY_SIZE];
-        if let Err(e) = self.read_bytes(off, &mut raw) {
+        if let Err(e) = self.read_bytes_noalloc(off, &mut raw) {
             return (false, Err(e));
         }
         raw[11] = meta.attr;
@@ -5285,7 +5352,12 @@ mod tests {
         inner: Arc<MemBlockDevice>,
         probe_fs: Mutex<Option<Weak<Fat32Fs>>>,
         data_start_sector: AtomicU64,
+        /// When non-zero, only fail writes targeting this exact sector; when 0,
+        /// fail the first write targeting `sector >= data_start_sector`.
+        exact_target_sector: AtomicU64,
         failed_sector: AtomicU64,
+        last_non_root_data_sector: AtomicU64,
+        alloc_calls_at_trigger: core::sync::atomic::AtomicUsize,
         armed: AtomicBool,
         triggered: AtomicBool,
         held: Mutex<alloc::vec::Vec<mm::HeapReservation>>,
@@ -5334,18 +5406,33 @@ mod tests {
         }
 
         fn write_sync(&self, sector: u64, buf: &[u8]) -> Result<usize, BlockError> {
+            let data_start = self.data_start_sector.load(Ordering::SeqCst);
+            let exact = self.exact_target_sector.load(Ordering::SeqCst);
+            if exact != 0 && sector > exact {
+                self.last_non_root_data_sector
+                    .store(sector, Ordering::SeqCst);
+            }
+            let matches_target = if exact != 0 {
+                sector == exact
+            } else {
+                sector >= data_start
+            };
             if self.armed.load(Ordering::SeqCst)
-                && sector >= self.data_start_sector.load(Ordering::SeqCst)
+                && matches_target
                 && !self.triggered.swap(true, Ordering::SeqCst)
             {
                 self.failed_sector.store(sector, Ordering::SeqCst);
                 if let Some(fs) = self.probe_fs.lock().as_ref().and_then(Weak::upgrade) {
                     // Evict every cached FAT sector before exhausting the
-                    // FilesystemIo budget so `free_chain_slice` rollback MUST
-                    // survive a cold FAT cache miss with 0 free FilesystemIo bytes.
+                    // FilesystemIo budget so rollback MUST survive a cold FAT
+                    // cache miss with 0 free FilesystemIo bytes and 0 alloc calls.
                     fs.fat_cache.lock().invalidate_all();
                 }
                 *self.held.lock() = drain_filesystem_io_budget();
+                self.alloc_calls_at_trigger.store(
+                    FAT32_ALLOC_ZERO_VEC_CALLS.load(Ordering::SeqCst),
+                    Ordering::SeqCst,
+                );
                 return Err(BlockError::Io);
             }
             self.inner.write_sync(sector, buf)
@@ -5357,7 +5444,7 @@ mod tests {
     }
 
     #[test]
-    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying FAT32 detached-chain rollback under FilesystemIo admission exhaustion)
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying FAT32 detached-chain and Phase 5 dir-entry rollback under FilesystemIo admission exhaustion)
     fn test_fat32_acct_append_rollback_under_filesystem_io_exhaustion() {
         let _lock = crate::HEAP_TEST_LOCK.lock();
 
@@ -5367,7 +5454,10 @@ mod tests {
             inner: mem,
             probe_fs: Mutex::new(None),
             data_start_sector: AtomicU64::new(0),
+            exact_target_sector: AtomicU64::new(0),
             failed_sector: AtomicU64::new(0),
+            last_non_root_data_sector: AtomicU64::new(0),
+            alloc_calls_at_trigger: core::sync::atomic::AtomicUsize::new(0),
             armed: AtomicBool::new(false),
             triggered: AtomicBool::new(false),
             held: Mutex::new(alloc::vec::Vec::new()),
@@ -5412,7 +5502,8 @@ mod tests {
         // Case 2: Let Phase 1 allocate a detached cluster, then evict the FAT
         // cache, exhaust 100% of FilesystemIo budget, AND fail the Phase 2
         // data-cluster write so `free_chain_slice` rollback executes across a
-        // cold FAT cache miss with 0 remaining FilesystemIo bytes.
+        // cold FAT cache miss with 0 remaining FilesystemIo bytes AND 0 fresh
+        // `alloc_zero_vec` attempts.
         dev.armed.store(true, Ordering::SeqCst);
         let err = file
             .append_write_aligned(&[0xCCu8; 512], 64)
@@ -5421,6 +5512,12 @@ mod tests {
         assert!(
             dev.triggered.load(Ordering::SeqCst),
             "hook must have fired on Phase 2 data-cluster write"
+        );
+        let allocs_after_case2 = FAT32_ALLOC_ZERO_VEC_CALLS.load(Ordering::SeqCst);
+        assert_eq!(
+            allocs_after_case2,
+            dev.alloc_calls_at_trigger.load(Ordering::SeqCst),
+            "Phase 2 detached-chain rollback must perform zero fresh alloc_zero_vec attempts"
         );
         let failed_sector = dev.failed_sector.load(Ordering::SeqCst);
         assert!(failed_sector >= fs.geom.first_data_sector);
@@ -5435,14 +5532,102 @@ mod tests {
             pre_bfree,
             "detached cluster rollback must restore exact free cluster count even on a cold FAT cache miss with 0 FilesystemIo budget"
         );
-        // Evict FAT cache once more and read directly from the backing image
-        // to verify the on-disk FAT0 entry was cleared to FAT32_FREE.
         fs.fat_cache.lock().invalidate_all();
         assert_eq!(
             fs.read_fat_entry(detached_cluster)
                 .expect("read rolled-back FAT0 entry from disk"),
             FAT32_FREE,
             "rolled-back detached cluster must be FAT32_FREE on disk"
+        );
+
+        // Case 3 (Phase 5 directory-entry rollback on empty file under 0
+        // FilesystemIo budget + cold FAT cache): allocate first cluster,
+        // succeed Phase 2 data write, then fail the Phase 5 directory-entry
+        // write into the root directory sector while exhausting FilesystemIo.
+        let empty_file = fs
+            .create(&root, "empty.log", FileMode::regular(0o644), &ctx)
+            .expect("create empty.log");
+        assert_eq!(empty_file.stat().expect("empty stat").size, 0);
+        let pre_bfree_3 = fs.statfs().expect("statfs before case 3").f_bfree;
+        let root_sector = fs
+            .geom
+            .cluster_byte_offset(fs.geom.root_cluster)
+            .expect("root cluster offset")
+            / u64::from(fs.geom.bytes_per_sector);
+
+        dev.armed.store(false, Ordering::SeqCst);
+        dev.triggered.store(false, Ordering::SeqCst);
+        dev.last_non_root_data_sector.store(0, Ordering::SeqCst);
+        dev.exact_target_sector.store(root_sector, Ordering::SeqCst);
+        dev.armed.store(true, Ordering::SeqCst);
+
+        let err3 = empty_file
+            .append_write_aligned(&[0xDDu8; 64], 64)
+            .expect_err("Phase 5 directory-entry I/O error must propagate");
+        assert_eq!(err3, FsError::Io);
+        assert!(
+            dev.triggered.load(Ordering::SeqCst),
+            "hook must have fired on Phase 5 root directory-entry write"
+        );
+        let allocs_after_case3 = FAT32_ALLOC_ZERO_VEC_CALLS.load(Ordering::SeqCst);
+        assert_eq!(
+            allocs_after_case3,
+            dev.alloc_calls_at_trigger.load(Ordering::SeqCst),
+            "Phase 5 directory-entry + FAT rollback must perform zero fresh alloc_zero_vec attempts"
+        );
+        let phase5_data_sector = dev.last_non_root_data_sector.load(Ordering::SeqCst);
+        assert!(
+            phase5_data_sector > root_sector,
+            "Phase 2 must have written the newly allocated first cluster before Phase 5 failed"
+        );
+        let phase5_cluster = ((phase5_data_sector - fs.geom.first_data_sector)
+            / u64::from(fs.geom.sectors_per_cluster)) as u32
+            + 2;
+        dev.held.lock().clear();
+
+        assert_eq!(
+            empty_file.stat().expect("stat after Phase 5 rollback").size,
+            0,
+            "empty file size must remain 0 after Phase 5 rollback"
+        );
+        assert_eq!(
+            fs.statfs().expect("statfs after Phase 5 rollback").f_bfree,
+            pre_bfree_3,
+            "Phase 5 rollback must restore exact free cluster count under 0 FilesystemIo budget"
+        );
+        fs.fat_cache.lock().invalidate_all();
+        assert_eq!(
+            fs.read_fat_entry(phase5_cluster)
+                .expect("read Phase 5 rolled-back FAT0 entry from disk"),
+            FAT32_FREE,
+            "Phase 5 rolled-back first cluster must be FAT32_FREE on disk"
+        );
+        // Verify on-disk directory entry persists first_cluster == 0 and size == 0
+        // by dropping the mounted instance and remounting read-only.
+        drop(empty_file);
+        drop(file);
+        drop(root);
+        drop(fs);
+        let remount = Fat32Fs::mount(dev.inner.clone()).expect("remount");
+        let remount_root = remount.root_inode();
+        let remount_empty = remount
+            .lookup(&remount_root, "empty.log")
+            .expect("lookup empty.log on remount");
+        assert_eq!(
+            remount_empty.stat().expect("remount stat").size,
+            0,
+            "on-disk directory entry size must remain 0 after Phase 5 rollback"
+        );
+        assert_eq!(
+            remount
+                .state
+                .lock()
+                .metas
+                .get(&remount_empty.ino())
+                .expect("remount empty meta")
+                .first_cluster,
+            0,
+            "on-disk directory entry first_cluster must remain 0 after Phase 5 rollback"
         );
     }
 }

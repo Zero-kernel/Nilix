@@ -1745,12 +1745,16 @@ mod tests {
 
         struct WorkerJoinGuard {
             release: Arc<AtomicBool>,
-            handle: Option<std::thread::JoinHandle<()>>,
+            worker: Option<std::thread::JoinHandle<()>>,
+            flusher: Option<std::thread::JoinHandle<()>>,
         }
         impl Drop for WorkerJoinGuard {
             fn drop(&mut self) {
                 self.release.store(true, Ordering::Release);
-                if let Some(h) = self.handle.take() {
+                if let Some(h) = self.worker.take() {
+                    let _ = h.join();
+                }
+                if let Some(h) = self.flusher.take() {
                     let _ = h.join();
                 }
             }
@@ -1792,9 +1796,9 @@ mod tests {
         assert!(admit_test_record(2002).is_some());
         assert_eq!(ACCT_STATE.lock().enqueued_seq, 2);
 
-        let mut worker_guard = WorkerJoinGuard {
+        let mut join_guard = WorkerJoinGuard {
             release: Arc::clone(&release_b),
-            handle: Some(std::thread::spawn(move || {
+            worker: Some(std::thread::spawn(move || {
                 ACCT_STATE.lock().drainer_active = true;
                 let _ = drain_batch_as_owner_with(ACCT_RING_CAP, |fd, _| {
                     if fd_tag(fd) == 200 {
@@ -1806,30 +1810,51 @@ mod tests {
                     Ok(64)
                 });
             })),
+            flusher: None,
         };
 
-        // Wait until A (seq 1) has completed and B (seq 2) is actively stalled in-flight.
+        // Wait (with bounded timeout) until A (seq 1) has completed and B (seq 2)
+        // is actively stalled in-flight.
+        let start_deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
         while !b_started.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < start_deadline,
+                "worker did not reach stalled target B append before timeout"
+            );
             std::thread::yield_now();
         }
         assert_eq!(ACCT_STATE.lock().completed_seq, 1);
         assert_eq!(ACCT_STATE.lock().in_flight_seq, Some(2));
 
-        // Rotation flush for A (`target_seq == 1`) MUST return immediately
-        // without blocking on B's stalled append (`in_flight_seq == Some(2)`).
-        flush_to_seq_with(1, |_, _| Ok(64));
-        assert!(
-            !release_b.load(Ordering::Acquire),
-            "flush for retired target A must complete while target B is still blocked"
-        );
+        // Run `flush_to_seq_with(1)` on a bounded helper thread so a future
+        // regression can never deadlock `ACCT_TEST_LOCK`: on timeout or unwind,
+        // `join_guard` releases B and joins both threads cleanly.
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        join_guard.flusher = Some(std::thread::spawn(move || {
+            flush_to_seq_with(1, |_, _| Ok(64));
+            let _ = done_tx.send(());
+        }));
+        let flush_res = done_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let completed_while_b_blocked = flush_res.is_ok() && !release_b.load(Ordering::Acquire);
 
         release_b.store(true, Ordering::Release);
-        worker_guard
-            .handle
+        join_guard
+            .flusher
+            .take()
+            .expect("flusher handle")
+            .join()
+            .expect("flusher join");
+        join_guard
+            .worker
             .take()
             .expect("worker handle")
             .join()
             .expect("worker join");
+
+        assert!(
+            completed_while_b_blocked,
+            "flush for retired target A must complete promptly while target B is still blocked"
+        );
         assert_eq!(ACCT_STATE.lock().completed_seq, 2);
         assert_eq!(ACCT_STATE.lock().in_flight_seq, None);
     }

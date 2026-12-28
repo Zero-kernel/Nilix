@@ -6508,19 +6508,44 @@ impl MmState {
 
     /// Snapshot total virtual address-space size in KiB for BSD process
     /// accounting (`struct acct_v3.ac_mem`, matching Linux `acct_collect`).
+    ///
+    /// Computes pure virtual address-space spans (`mmap_regions`, `brk`,
+    /// page-aligned non-overlapping `elf_segments`, committed user stack, and
+    /// mapped `vvar`/`vDSO` pages) directly so demand faults for ELF/BSS or
+    /// read-only `MAP_SHARED` files never perturb or double-count virtual size.
     #[inline]
     pub fn sample_acct_vsize_kb(&self) -> u64 {
         const PAGE_SIZE: usize = 0x1000;
+        const PAGE_MASK: usize = PAGE_SIZE - 1;
         let mut total_bytes = 0u64;
         for (_base, entry) in self.mmap_regions.iter() {
             let len = crate::syscall::mmap_region_len(*entry) as u64;
             total_bytes = total_bytes.saturating_add(len);
         }
-        let brk_aligned = (self.brk + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-        let brk_start_aligned = (self.brk_start + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
+        let brk_aligned = self.brk.saturating_add(PAGE_MASK) & !PAGE_MASK;
+        let brk_start_aligned = self.brk_start.saturating_add(PAGE_MASK) & !PAGE_MASK;
         let heap_bytes = brk_aligned.saturating_sub(brk_start_aligned) as u64;
         total_bytes = total_bytes.saturating_add(heap_bytes);
-        total_bytes = total_bytes.saturating_add(self.elf_as_bytes());
+        if let Some(segs) = self.elf_segments.as_deref() {
+            for &(seg_start, seg_end) in segs {
+                if seg_start < seg_end {
+                    let page_start = seg_start & !PAGE_MASK;
+                    let page_end = seg_end.saturating_add(PAGE_MASK) & !PAGE_MASK;
+                    total_bytes =
+                        total_bytes.saturating_add(page_end.saturating_sub(page_start) as u64);
+                }
+            }
+        }
+        if self.stack_floor_committed != 0 && self.stack_top > self.stack_floor_committed {
+            let stack_bytes = self.stack_top.saturating_sub(self.stack_floor_committed) as u64;
+            total_bytes = total_bytes.saturating_add(stack_bytes);
+        }
+        if self.vvar_va != 0 {
+            total_bytes = total_bytes.saturating_add(PAGE_SIZE as u64);
+        }
+        if self.vdso_va != 0 {
+            total_bytes = total_bytes.saturating_add(PAGE_SIZE as u64);
+        }
         total_bytes / 1024
     }
 
@@ -29358,6 +29383,18 @@ pub fn terminate_group_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
     if let Some(process) = get_process(pid) {
         let mut p = process.lock();
         p.group_fatal = true;
+        // Every `terminate_group_self_and_halt()` caller is a fatal signal /
+        // exception / seccomp-kill termination passing `128 + sig` (never a
+        // plain `SYS_exit` / `SYS_exit_group` numeric exit code). Populate
+        // both `p.term_sig` and `ThreadGroup::group_term_sig` unconditionally
+        // so `NotDeliverable` exception paths and `RLIMIT_CORE == 0` never
+        // lose fatal signal identity for a later last-live sibling.
+        if p.term_sig == 0 && exit_code > 128 && exit_code <= 128 + 64 {
+            p.term_sig = (exit_code - 128) as u8;
+        }
+        if p.term_sig != 0 {
+            p.thread_group.record_term_sig_if_unset(p.term_sig as u32);
+        }
     }
     // Write ELF core dump (if signal is core-dumping, RLIMIT_CORE > 0, and dumpable)
     // with interrupts enabled and all L5 locks released before teardown destroys VMAs.
@@ -29726,6 +29763,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 }
                 if proc.term_sig != 0 {
                     acct_bits |= crate::acct::AXSIG;
+                    proc.thread_group
+                        .record_term_sig_if_unset(proc.term_sig as u32);
                 }
                 if proc.tgid == pid {
                     let (grp_sig, grp_dumped) = proc.thread_group.coredump_outcome();
@@ -30123,7 +30162,22 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // Keep PID 1 completion oracles and abnormal exits always
         // logged; downgrade routine non-init clean exits to Debug to eliminate
         // IRQ-masked global serial spinlock contention on thread-churn bursts.
-        if should_klog_process_exit_always(pid, exit_code) {
+        // For thread group 1, reserve the canonical `Process 1 terminated with
+        // exit code <N>` completion line strictly for the last-live group exit
+        // (matching `CI-EXIT pid=1 code=<N>`) so an early normal leader exit
+        // followed by a late-fatal sibling never emits conflicting CI evidence.
+        if is_pid1_group_exit {
+            klog_always!(
+                "Process 1 terminated with exit code {}",
+                pid1_group_exit_code
+            );
+        } else if pid == 1 {
+            klog!(
+                Debug,
+                "Thread group 1 leader thread finished with code {}",
+                exit_code
+            );
+        } else if should_klog_process_exit_always(pid, exit_code) {
             klog_always!("Process {} terminated with exit code {}", pid, exit_code);
         } else {
             klog!(
@@ -30136,7 +30190,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // Record the IRQ-masked serial holds for the gates
         // (cycles per ms from the TSC over the BSP's serviced ticks; masked
         // intervals that lose ticks make this an upper bound).
-        if pid == 1 {
+        if is_pid1_group_exit {
             if let Some(stats) = drivers::vga_buffer::serial_hold_stats() {
                 let per_ms = crate::time::tsc_since_boot() / crate::time::get_ticks().max(1);
                 klog_always!(
@@ -39282,17 +39336,50 @@ mod cap_clone_reconcile_tests {
         assert_eq!(compute_pid1_group_exit_code(139, 11, 0, Some(0)), 139);
         assert_eq!(compute_pid1_group_exit_code(0, 0, 11, Some(0)), 139);
 
-        // 4. `sample_acct_vsize_kb` includes unfaulted ELF/BSS pages via
-        // `elf_as_bytes()` and remains invariant when a reserved ELF demand
-        // page faults in.
+        // 3b. Three-thread group with RLIMIT_CORE == 0: leader A exits 0,
+        // non-leader B dies of SIGSEGV (publishing `record_term_sig_if_unset`),
+        // and sibling C becomes the last live member with `term_sig == 0`
+        // (received via `pending_exit_code = 139`). Both `CI-EXIT` completion
+        // code AND accounting exit status MUST reflect SIGSEGV (139 / 11).
+        let tg = ThreadGroup::new();
+        tg.record_acct_leader_exit(0, 0, 0);
+        tg.record_term_sig_if_unset(11);
+        let (grp_sig, grp_dumped) = tg.coredump_outcome();
+        assert_eq!(grp_sig, 11);
+        assert!(!grp_dumped);
+        assert_eq!(
+            compute_pid1_group_exit_code(139, 0, grp_sig, tg.acct_leader_raw_exit_code()),
+            139
+        );
+        let acct_exit_code = if grp_sig != 0 {
+            (grp_sig as i32) | if grp_dumped { 0x80 } else { 0 }
+        } else {
+            tg.acct_leader_wait_status().unwrap_or(0)
+        };
+        assert_eq!(acct_exit_code, 11);
+
+        // 4. `sample_acct_vsize_kb` sums pure virtual spans (ELF segments
+        // including unfaulted BSS/demand pages, stack, vvar/vDSO, brk, and
+        // mmap_regions), so faulting EITHER a reserved ELF demand page OR a
+        // read-only `MAP_SHARED` file page leaves virtual size invariant.
         let proc = Process::new(102, 1, alloc::string::String::from("vsize"), 10);
         let mut mm = proc.mm.lock();
         let base_kb = mm.sample_acct_vsize_kb();
-        mm.elf_charged_bytes = 4 * 4096;
+        mm.elf_segments = Some(Arc::new(alloc::vec![
+            (0x40_0000, 0x40_4000), // 4 pages (16 KiB)
+            (0x60_0000, 0x60_C000), // 12 pages (48 KiB, e.g. demand BSS)
+        ]));
+        mm.stack_top = 0x7fff_0000;
+        mm.stack_floor_committed = 0x7ffe_c000; // 4 pages (16 KiB)
+        mm.vvar_va = 0x7fff_1000; // 4 KiB
+        mm.vdso_va = 0x7fff_2000; // 4 KiB
+        mm.elf_charged_bytes = 8 * 4096;
         mm.elf_unfaulted_pages = 12;
         let before_fault = mm.sample_acct_vsize_kb();
-        assert_eq!(before_fault, base_kb + 16 * 4);
+        assert_eq!(before_fault, base_kb + 16 + 48 + 16 + 4 + 4);
         mm.commit_elf_demand_page_charge(true);
+        assert_eq!(mm.sample_acct_vsize_kb(), before_fault);
+        mm.commit_elf_demand_page_charge(false);
         assert_eq!(mm.sample_acct_vsize_kb(), before_fault);
     }
 }

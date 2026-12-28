@@ -20,7 +20,20 @@ pub(super) fn sys_exit(exit_code: i32) -> SyscallResult {
         // Keep PID 1 completion oracles and abnormal exits always
         // logged; downgrade routine non-init clean exits to Debug to eliminate
         // IRQ-masked global serial spinlock contention on thread-churn bursts.
-        if crate::process::should_klog_process_exit_always(pid, exit_code) {
+        // When thread group 1 has live sibling threads, do not emit the
+        // canonical `Process 1 exited with code <N>` line on an early leader
+        // `SYS_exit`, because a later sibling's fatal termination can change
+        // the final group completion code logged in `CI-EXIT`.
+        let early_pid1_leader_exit = pid == 1
+            && crate::process::with_process_ref(pid, |p| p.lock().thread_group.live() > 1)
+                .unwrap_or(false);
+        if early_pid1_leader_exit {
+            klog!(
+                Debug,
+                "Thread group 1 leader exited early with code {}",
+                exit_code
+            );
+        } else if crate::process::should_klog_process_exit_always(pid, exit_code) {
             klog_always!("Process {} exited with code {}", pid, exit_code);
         } else {
             klog!(Debug, "Process {} exited with code {}", pid, exit_code);

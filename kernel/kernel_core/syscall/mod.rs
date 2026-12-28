@@ -5193,6 +5193,7 @@ fn try_dispatch_tier1_leaf(
                         && setgroups_allowed
                         && (cap_eff & (1u64 << 6)) != 0
                     {
+                        crate::process::mark_current_acct_su();
                         Ok(0)
                     } else {
                         sys_setgroups(arg0 as usize, arg1 as *const u32)

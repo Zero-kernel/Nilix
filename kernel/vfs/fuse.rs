@@ -2976,12 +2976,16 @@ mod tests {
 
         pub(super) struct AcctMutatorGuard {
             pub(super) stop: std::sync::Arc<core::sync::atomic::AtomicBool>,
+            pub(super) req_tx: Option<std::sync::mpsc::Sender<Option<u64>>>,
             pub(super) handle: Option<std::thread::JoinHandle<()>>,
         }
 
         impl Drop for AcctMutatorGuard {
             // lint-fallible-fn: INFALLIBLE-OK(hosted unit test unwind guard joining mutator thread)
             fn drop(&mut self) {
+                // Disconnect any pending handshake channel BEFORE setting `stop`
+                // and joining so a panic in either thread never deadlocks Drop.
+                drop(self.req_tx.take());
                 self.stop.store(true, Ordering::Release);
                 if let Some(h) = self.handle.take() {
                     let _ = h.join();
@@ -3194,23 +3198,33 @@ mod tests {
 
         let stop = StdArc::new(core::sync::atomic::AtomicBool::new(false));
         let mutator_ops = StdArc::new(core::sync::atomic::AtomicUsize::new(0));
-        let barrier = StdArc::new(std::sync::Barrier::new(2));
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<Option<u64>>();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
         let stop_t = StdArc::clone(&stop);
         let ops_t = StdArc::clone(&mutator_ops);
-        let barrier_t = StdArc::clone(&barrier);
         let inode_t = Arc::clone(&race_inode);
         let mut guard = acct_test_support::AcctMutatorGuard {
             stop: StdArc::clone(&stop),
+            req_tx: Some(req_tx),
             handle: Some(std::thread::spawn(move || {
-                // Coordinated handshake phase: deterministically expose both
-                // aligned (64) and misaligned (33) EOF states from the live
-                // mutator thread without relying on scheduler timing luck.
-                inode_t.truncate(64).expect("handshake aligned truncate");
-                barrier_t.wait();
-                barrier_t.wait();
-                inode_t.truncate(33).expect("handshake misaligned truncate");
-                barrier_t.wait();
-                barrier_t.wait();
+                // Coordinated handshake phase via disconnectable channels:
+                // deterministically expose both aligned (64) and misaligned (33)
+                // EOF states from the live mutator thread without barrier
+                // deadlocks on unwind. `None` transitions to unconstrained stress.
+                while let Ok(cmd) = req_rx.recv() {
+                    match cmd {
+                        Some(len) => {
+                            inode_t.truncate(len).expect("handshake truncate");
+                            if ack_tx.send(()).is_err() {
+                                return;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                if stop_t.load(Ordering::Acquire) {
+                    return;
+                }
 
                 // Unconstrained concurrent stress phase.
                 let mut i = 0u32;
@@ -3227,21 +3241,44 @@ mod tests {
             })),
         };
 
+        let handshake_timeout = std::time::Duration::from_secs(2);
         // Handshake 1: observe aligned EOF set by mutator thread.
-        barrier.wait();
+        guard
+            .req_tx
+            .as_ref()
+            .expect("req_tx")
+            .send(Some(64))
+            .expect("send aligned handshake");
+        ack_rx
+            .recv_timeout(handshake_timeout)
+            .expect("aligned handshake ack");
         assert_eq!(
             race_inode.append_write_aligned(&[0x99; 64], 64),
             Ok((64, 128))
         );
-        barrier.wait();
 
         // Handshake 2: observe misaligned EOF set by mutator thread.
-        barrier.wait();
+        guard
+            .req_tx
+            .as_ref()
+            .expect("req_tx")
+            .send(Some(33))
+            .expect("send misaligned handshake");
+        ack_rx
+            .recv_timeout(handshake_timeout)
+            .expect("misaligned handshake ack");
         assert_eq!(
             race_inode.append_write_aligned(&[0x99; 64], 64),
             Err(FsError::Io)
         );
-        barrier.wait();
+
+        // Release mutator into unconstrained concurrent stress phase.
+        guard
+            .req_tx
+            .take()
+            .expect("req_tx")
+            .send(None)
+            .expect("start stress phase");
 
         // Unconstrained concurrent stress phase: verify every append either
         // lands on a 64-byte boundary or cleanly fails with `FsError::Io`,
