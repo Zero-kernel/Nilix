@@ -14,7 +14,7 @@
 //! - Rejects reserved VLAN IDs `0` and `4095`, rejects `lo` and nested VLAN-on-VLAN
 //!   parents, and cascades deletion when a parent interface is removed or moved.
 
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, Ordering};
 use spin::RwLock;
 
 use crate::admitted::{AdmittedMap, AdmittedVec};
@@ -110,7 +110,9 @@ impl VlanSnapshot {
 #[derive(Debug, Clone, Copy)]
 pub struct VlanTxTarget {
     pub vlan_ifindex: u32,
+    pub link_gen: u64,
     pub parent_ifindex: u32,
+    pub parent_link_gen: u64,
     pub vlan_id: u16,
     pub mtu: u32,
     pub mac: EthAddr,
@@ -119,9 +121,11 @@ pub struct VlanTxTarget {
 
 struct VlanEntry {
     ifindex: u32,
+    link_gen: u64,
     quota_owner: Option<u32>,
     net_ns_id: u64,
     parent_ifindex: u32,
+    parent_link_gen: u64,
     vlan_id: u16,
     name: [u8; 16],
     name_len: usize,
@@ -164,30 +168,53 @@ impl VlanEntry {
 
 struct VlanRegistry {
     by_index: AdmittedMap<u32, VlanEntry>,
+    next_ifindex_hint: u32,
 }
 
 impl VlanRegistry {
     const fn new() -> Self {
         Self {
             by_index: AdmittedMap::new(HeapClass::SocketObject),
+            next_ifindex_hint: VLAN_IFINDEX_MIN,
         }
+    }
+
+    /// Allocate the lowest free VLAN interface index at or after
+    /// `self.next_ifindex_hint`, wrapping cleanly across
+    /// `[VLAN_IFINDEX_MIN, VLAN_IFINDEX_MAX)`.
+    fn alloc_ifindex(&mut self) -> Result<u32, VlanError> {
+        self.alloc_ifindex_with(crate::is_ifindex_retiring)
+    }
+
+    fn alloc_ifindex_with(&mut self, is_retiring: impl Fn(u32) -> bool) -> Result<u32, VlanError> {
+        let range_len = VLAN_IFINDEX_MAX - VLAN_IFINDEX_MIN;
+        let mut candidate = if self.next_ifindex_hint >= VLAN_IFINDEX_MIN
+            && self.next_ifindex_hint < VLAN_IFINDEX_MAX
+        {
+            self.next_ifindex_hint
+        } else {
+            VLAN_IFINDEX_MIN
+        };
+        for _ in 0..range_len {
+            if !self.by_index.contains_key(&candidate) && !is_retiring(candidate) {
+                self.next_ifindex_hint = if candidate + 1 < VLAN_IFINDEX_MAX {
+                    candidate + 1
+                } else {
+                    VLAN_IFINDEX_MIN
+                };
+                return Ok(candidate);
+            }
+            candidate = if candidate + 1 < VLAN_IFINDEX_MAX {
+                candidate + 1
+            } else {
+                VLAN_IFINDEX_MIN
+            };
+        }
+        Err(VlanError::NoMemory)
     }
 }
 
 static VLAN_REGISTRY: RwLock<VlanRegistry> = RwLock::new(VlanRegistry::new());
-static NEXT_VLAN_IFINDEX: AtomicU32 = AtomicU32::new(VLAN_IFINDEX_MIN);
-
-fn alloc_vlan_ifindex() -> Result<u32, VlanError> {
-    NEXT_VLAN_IFINDEX
-        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
-            if cur >= VLAN_IFINDEX_MAX {
-                None
-            } else {
-                cur.checked_add(1)
-            }
-        })
-        .map_err(|_| VlanError::NoMemory)
-}
 
 fn validate_vlan_name(name: &str) -> Result<([u8; 16], usize), VlanError> {
     crate::veth::validate_ifname(name).map_err(|e| match e {
@@ -212,12 +239,18 @@ pub fn vlan_name_exists_in_ns(net_ns_id: u64, name: &str) -> bool {
 
 /// Zero-allocation check whether VLAN `ifindex` currently exists in `net_ns_id`.
 pub fn vlan_exists_in_ns(net_ns_id: u64, ifindex: u32) -> bool {
-    let reg = VLAN_REGISTRY.read();
-    let found = reg
+    vlan_link_gen_in_ns(net_ns_id, ifindex).is_some()
+}
+
+/// Allocation-free lookup of the live monotonic link generation for VLAN `ifindex` in `net_ns_id`.
+#[inline]
+pub fn vlan_link_gen_in_ns(net_ns_id: u64, ifindex: u32) -> Option<u64> {
+    VLAN_REGISTRY
+        .read()
         .by_index
         .get(&ifindex)
-        .is_some_and(|e| e.net_ns_id == net_ns_id);
-    found
+        .filter(|e| e.net_ns_id == net_ns_id)
+        .map(|e| e.link_gen)
 }
 
 /// Update the inherited hardware MAC address on all VLAN interfaces in
@@ -282,6 +315,8 @@ pub fn create_vlan(
     if !parent_valid {
         return Err(VlanError::NotFound);
     }
+    let parent_link_gen =
+        crate::ifindex_link_generation(net_ns_id, parent_ifindex).ok_or(VlanError::NotFound)?;
 
     // Verify namespace-wide name uniqueness across sibling virtual registries
     // using zero-allocation checks (never bypassed by OOM) before locking VLAN_REGISTRY.
@@ -293,7 +328,12 @@ pub fn create_vlan(
     }
 
     let mut reg = VLAN_REGISTRY.write();
-    if reg.by_index.len() >= MAX_VLANS_TOTAL {
+    if reg
+        .by_index
+        .len()
+        .saturating_add(crate::retiring_count_for_kind(crate::RetireKind::Vlan))
+        >= MAX_VLANS_TOTAL
+    {
         return Err(VlanError::NoMemory);
     }
     let mut ns_count = 0usize;
@@ -310,13 +350,19 @@ pub fn create_vlan(
         }
     }
     let quota_owner = crate::socket::quota_owner(net_ns_id);
-    // Keep the existing per-namespace bound for root and DrainedVlans.
-    if ns_count >= MAX_VLANS_PER_NS
-        || !crate::socket::link_share_fits(
+    let (retiring_tenants, retiring_counts) =
+        crate::retiring_share_counts(crate::RetireKind::Vlan, [quota_owner, None]);
+    let retiring_ns_count =
+        crate::retiring_count_for_kind_in_ns(crate::RetireKind::Vlan, net_ns_id);
+    // Keep the per-namespace bound (live + retiring) for root and DrainedVlans.
+    if ns_count.saturating_add(retiring_ns_count) >= MAX_VLANS_PER_NS
+        || !crate::socket::link_share_fits_with_retiring(
             reg.by_index.values().map(|vlan| vlan.quota_owner),
             [quota_owner, None],
             MAX_VLANS_PER_NS,
             MAX_VLANS_TOTAL - VLAN_ROOT_RESERVE,
+            retiring_tenants,
+            retiring_counts,
         )
     {
         return Err(VlanError::NoMemory);
@@ -325,7 +371,7 @@ pub fn create_vlan(
     reg.by_index
         .ensure_capacity_for(1)
         .map_err(|_| VlanError::NoMemory)?;
-    let ifindex = alloc_vlan_ifindex()?;
+    let ifindex = reg.alloc_ifindex()?;
     let mac = if parent_mac.is_zero() {
         let idx_bytes = ifindex.to_be_bytes();
         EthAddr([
@@ -344,8 +390,10 @@ pub fn create_vlan(
     let entry = VlanEntry {
         quota_owner,
         ifindex,
+        link_gen: crate::alloc_virtual_link_gen(),
         net_ns_id,
         parent_ifindex,
+        parent_link_gen,
         vlan_id,
         name: name_buf,
         name_len,
@@ -359,24 +407,30 @@ pub fn create_vlan(
         rx_packets: AtomicU64::new(0),
         rx_bytes: AtomicU64::new(0),
     };
-    let _ = reg.by_index.insert_unique_reserved(ifindex, entry);
+    reg.by_index
+        .insert_unique_reserved(ifindex, entry)
+        .map_err(|_| VlanError::NoMemory)?;
     Ok(ifindex)
 }
 
 /// Fixed-capacity stack result for zero-allocation [`delete_vlans_for_parent`].
 ///
-/// Compact (`264` bytes) so it fits safely inside Nilix's 16 KiB guarded kernel
-/// stack even when embedded twice inside `DeletedVethPair`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Compact (`272` bytes) so it fits safely inside Nilix's 16 KiB guarded kernel
+/// stack even when embedded twice inside `DeletedVethPair`. Holds a non-`Copy`
+/// [`crate::IfindexRetireGuard`] keeping removed VLAN `ifindex` values reserved
+/// until the caller completes route and XDP cleanup and drops this value.
+#[derive(Debug)]
 pub struct DrainedVlans {
     ifindices: [u32; MAX_VLANS_PER_NS],
     len: usize,
+    _retire_guard: crate::IfindexRetireGuard,
 }
 
 impl DrainedVlans {
     pub const EMPTY: Self = Self {
         ifindices: [0u32; MAX_VLANS_PER_NS],
         len: 0,
+        _retire_guard: crate::IfindexRetireGuard::EMPTY,
     };
 
     #[inline]
@@ -396,19 +450,21 @@ impl DrainedVlans {
 }
 
 /// Delete a VLAN interface by `ifindex` in `net_ns_id`.
-pub fn delete_vlan(net_ns_id: u64, ifindex: u32) -> Result<(), VlanError> {
+///
+/// Returns an [`crate::IfindexRetireGuard`] that keeps `ifindex` unavailable
+/// for recycling until the caller finishes external route and XDP cleanup.
+pub fn delete_vlan(net_ns_id: u64, ifindex: u32) -> Result<crate::IfindexRetireGuard, VlanError> {
     let mut removed_ips = [Ipv4Addr::UNSPECIFIED; MAX_VLAN_ADDRS];
     let mut removed_ip_len = 0usize;
-    {
+    let guard = {
         let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
         let mut reg = VLAN_REGISTRY.write();
-        let owned = reg
-            .by_index
-            .get(&ifindex)
-            .is_some_and(|e| e.net_ns_id == net_ns_id);
-        if !owned {
-            return Err(VlanError::NotFound);
-        }
+        let quota_owner = match reg.by_index.get(&ifindex) {
+            Some(e) if e.net_ns_id == net_ns_id => e.quota_owner,
+            _ => return Err(VlanError::NotFound),
+        };
+        let guard = crate::IfindexRetireGuard::new_token();
+        guard.reserve_deleted(crate::RetireKind::Vlan, ifindex, net_ns_id, quota_owner);
         if let Some(entry) = reg.by_index.remove(&ifindex) {
             for a in entry.addrs[..entry.addr_count].iter().flatten() {
                 if removed_ip_len < removed_ips.len() {
@@ -417,21 +473,23 @@ pub fn delete_vlan(net_ns_id: u64, ifindex: u32) -> Result<(), VlanError> {
                 }
             }
         }
-    }
-    crate::nat::nat_purge_ifindex(net_ns_id, ifindex);
+        guard
+    };
+    crate::purge_deleted_ifindex_refs(net_ns_id, ifindex);
     for &ip in &removed_ips[..removed_ip_len] {
         crate::nat::nat_purge_ip(net_ns_id, ip);
     }
-    Ok(())
+    Ok(guard)
 }
 
-/// Cascade-delete all VLAN interfaces attached to `parent_ifindex` in `net_ns_id`.
+/// Phase 1 parent-cascade VLAN removal for callers that ALREADY hold
+/// `VIRTUAL_IFACE_ADMIN_LOCK`.
 ///
-/// Performs zero heap allocations and bounded stack batching so parent teardown
-/// can never orphan VLANs under OOM or overflow the 16 KiB guarded kernel stack.
-/// Returns removed VLAN ifindexes so callers can purge routes and emit netlink
-/// notifications.
-pub fn delete_vlans_for_parent(net_ns_id: u64, parent_ifindex: u32) -> DrainedVlans {
+/// Reserves every removed VLAN's `ifindex` inside the returned [`DrainedVlans`]
+/// guard before removing it from `VLAN_REGISTRY` and purges local NAT IPs,
+/// while deferring socket/multicast/packet-socket reference purges to
+/// [`purge_drained_vlan_refs`] strictly outside `VIRTUAL_IFACE_ADMIN_LOCK`.
+pub(crate) fn remove_vlans_for_parent_locked(net_ns_id: u64, parent_ifindex: u32) -> DrainedVlans {
     let mut drained = DrainedVlans::EMPTY;
     loop {
         let mut batch = [0u32; 8];
@@ -449,7 +507,17 @@ pub fn delete_vlans_for_parent(net_ns_id: u64, parent_ifindex: u32) -> DrainedVl
                     }
                 }
             }
+            if batch_len > 0 && drained._retire_guard.token() == 0 {
+                drained._retire_guard = crate::IfindexRetireGuard::new_token();
+            }
             for &idx in &batch[..batch_len] {
+                let owner = reg.by_index.get(&idx).and_then(|e| e.quota_owner);
+                drained._retire_guard.reserve_deleted(
+                    crate::RetireKind::Vlan,
+                    idx,
+                    net_ns_id,
+                    owner,
+                );
                 if let Some(entry) = reg.by_index.remove(&idx) {
                     if drained.len < drained.ifindices.len() {
                         drained.ifindices[drained.len] = idx;
@@ -467,9 +535,6 @@ pub fn delete_vlans_for_parent(net_ns_id: u64, parent_ifindex: u32) -> DrainedVl
         if batch_len == 0 {
             break;
         }
-        for &idx in &batch[..batch_len] {
-            crate::nat::nat_purge_ifindex(net_ns_id, idx);
-        }
         for &ip in &batch_ips[..batch_ip_len] {
             crate::nat::nat_purge_ip(net_ns_id, ip);
         }
@@ -477,8 +542,41 @@ pub fn delete_vlans_for_parent(net_ns_id: u64, parent_ifindex: u32) -> DrainedVl
     drained
 }
 
+/// Phase 1 parent-cascade VLAN removal for callers that do NOT hold
+/// `VIRTUAL_IFACE_ADMIN_LOCK` (e.g. physical NIC moves holding `eth0_config_lock`).
+///
+/// Callers MUST invoke [`purge_drained_vlan_refs`] strictly outside
+/// `eth0_config_lock` and `VIRTUAL_IFACE_ADMIN_LOCK` before dropping the
+/// returned [`DrainedVlans`].
+pub fn remove_vlans_for_parent(net_ns_id: u64, parent_ifindex: u32) -> DrainedVlans {
+    let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+    remove_vlans_for_parent_locked(net_ns_id, parent_ifindex)
+}
+
+/// Phase 2 cached-reference purge for VLANs returned by [`remove_vlans_for_parent`]
+/// or [`remove_vlans_for_parent_locked`]. Must be called outside
+/// `VIRTUAL_IFACE_ADMIN_LOCK` and `eth0_config_lock` while `drained` is alive.
+pub fn purge_drained_vlan_refs(net_ns_id: u64, drained: &DrainedVlans) {
+    for &idx in drained.as_slice() {
+        crate::purge_deleted_ifindex_refs(net_ns_id, idx);
+    }
+}
+
+/// Cascade-delete all VLAN interfaces attached to `parent_ifindex` in `net_ns_id`.
+///
+/// Performs zero heap allocations and bounded stack batching so parent teardown
+/// can never orphan VLANs under OOM or overflow the 16 KiB guarded kernel stack.
+/// Returns removed VLAN ifindexes (holding their retiring reservations) so
+/// callers can purge routes, detach XDP, and emit netlink notifications.
+pub fn delete_vlans_for_parent(net_ns_id: u64, parent_ifindex: u32) -> DrainedVlans {
+    let drained = remove_vlans_for_parent(net_ns_id, parent_ifindex);
+    purge_drained_vlan_refs(net_ns_id, &drained);
+    drained
+}
+
 /// Remove all VLAN interfaces owned by `net_ns_id` during namespace teardown.
 pub fn vlan_drain_ns(net_ns_id: u64) {
+    let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
     let mut reg = VLAN_REGISTRY.write();
     reg.by_index.retain(|_, e| e.net_ns_id != net_ns_id);
 }
@@ -621,29 +719,76 @@ pub fn lookup_vlan_by_parent_and_vid(
     parent_ifindex: u32,
     vlan_id: u16,
 ) -> Option<u32> {
+    lookup_vlan_by_parent_and_vid_gen(net_ns_id, parent_ifindex, vlan_id).map(|(idx, _)| idx)
+}
+
+pub fn lookup_vlan_by_parent_and_vid_gen(
+    net_ns_id: u64,
+    parent_ifindex: u32,
+    vlan_id: u16,
+) -> Option<(u32, u64)> {
+    lookup_vlan_by_parent_and_vid_checked(net_ns_id, parent_ifindex, None, vlan_id, None)
+}
+
+/// Look up an UP VLAN sub-interface by `(net_ns_id, parent_ifindex, vlan_id)`,
+/// optionally verifying `expected_parent_gen` and `expected_vlan` (`(vlan_ifindex, vlan_link_gen)`)
+/// under the same `VLAN_REGISTRY` read guard.
+pub fn lookup_vlan_by_parent_and_vid_checked(
+    net_ns_id: u64,
+    parent_ifindex: u32,
+    expected_parent_gen: Option<u64>,
+    vlan_id: u16,
+    expected_vlan: Option<(u32, u64)>,
+) -> Option<(u32, u64)> {
     let reg = VLAN_REGISTRY.read();
     for entry in reg.by_index.values() {
         if entry.net_ns_id == net_ns_id
             && entry.parent_ifindex == parent_ifindex
             && entry.vlan_id == vlan_id
             && (entry.flags & IFF_UP) != 0
+            && expected_parent_gen.map_or(true, |pg| entry.parent_link_gen == pg)
+            && expected_vlan.map_or(true, |(vi, vg)| entry.ifindex == vi && entry.link_gen == vg)
         {
-            return Some(entry.ifindex);
+            return Some((entry.ifindex, entry.link_gen));
         }
     }
     None
 }
 
 /// Fast-path TX lookup: resolve parent, VLAN ID, MTU, MAC, and primary IP for an UP VLAN.
+/// Allocation-free lookup of `(mac, parent_ifindex)` for VLAN `ifindex` in `net_ns_id`.
+pub fn vlan_mac_and_parent(net_ns_id: u64, ifindex: u32) -> Option<(EthAddr, u32)> {
+    let reg = VLAN_REGISTRY.read();
+    reg.by_index
+        .get(&ifindex)
+        .filter(|e| e.net_ns_id == net_ns_id)
+        .map(|e| (e.mac, e.parent_ifindex))
+}
+
 pub fn resolve_vlan_tx(net_ns_id: u64, ifindex: u32) -> Option<VlanTxTarget> {
+    resolve_vlan_tx_gen(net_ns_id, ifindex, None)
+}
+
+/// Resolve TX metadata for VLAN `ifindex` in `net_ns_id`, optionally verifying
+/// `expected_gen` under the same `VLAN_REGISTRY` read guard.
+pub fn resolve_vlan_tx_gen(
+    net_ns_id: u64,
+    ifindex: u32,
+    expected_gen: Option<u64>,
+) -> Option<VlanTxTarget> {
     let reg = VLAN_REGISTRY.read();
     let entry = reg.by_index.get(&ifindex)?;
-    if entry.net_ns_id != net_ns_id || (entry.flags & IFF_UP) == 0 {
+    if entry.net_ns_id != net_ns_id
+        || (entry.flags & IFF_UP) == 0
+        || expected_gen.is_some_and(|g| entry.link_gen != g)
+    {
         return None;
     }
     Some(VlanTxTarget {
         vlan_ifindex: entry.ifindex,
+        link_gen: entry.link_gen,
         parent_ifindex: entry.parent_ifindex,
+        parent_link_gen: entry.parent_link_gen,
         vlan_id: entry.vlan_id,
         mtu: entry.mtu,
         mac: entry.mac,
@@ -711,6 +856,10 @@ pub fn record_vlan_rx(net_ns_id: u64, ifindex: u32, bytes: usize) {
         }
     }
 }
+
+/// Serializes hosted tests that manipulate VLANs in the root namespace (`ns == 0`).
+#[cfg(test)]
+pub(crate) static ROOT_VLAN_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
 #[cfg(test)]
 mod tests {
@@ -791,5 +940,101 @@ mod tests {
             Some(VlanError::NotFound)
         );
         assert!(!is_local_vlan_ip(ns, Ipv4Addr::new(10, 100, 0, 1)));
+    }
+
+    #[test]
+    fn vlan_ifindex_wraps_and_skips_live_entries() {
+        mm::publish_heap_budgets();
+        let mut reg = VlanRegistry::new();
+        reg.next_ifindex_hint = VLAN_IFINDEX_MAX - 1;
+        assert_eq!(reg.alloc_ifindex_with(|_| false), Ok(VLAN_IFINDEX_MAX - 1));
+        assert_eq!(reg.alloc_ifindex_with(|_| false), Ok(VLAN_IFINDEX_MIN));
+
+        let occupied = VLAN_IFINDEX_MIN + 1;
+        let mut name = [0u8; 16];
+        name[..4].copy_from_slice(b"vlk0");
+        let entry = VlanEntry {
+            ifindex: occupied,
+            link_gen: crate::alloc_virtual_link_gen(),
+            quota_owner: None,
+            net_ns_id: 903_001,
+            parent_ifindex: crate::route::IFINDEX_ETH0,
+            parent_link_gen: 0,
+            vlan_id: 10,
+            name,
+            name_len: 4,
+            mac: EthAddr([0x02, 0x81, 0, 0, 0, 1]),
+            mtu: 1500,
+            flags: IFF_BROADCAST,
+            addrs: [None; MAX_VLAN_ADDRS],
+            addr_count: 0,
+            tx_packets: AtomicU64::new(0),
+            tx_bytes: AtomicU64::new(0),
+            rx_packets: AtomicU64::new(0),
+            rx_bytes: AtomicU64::new(0),
+        };
+        reg.by_index.ensure_capacity_for(1).unwrap();
+        let _ = reg.by_index.insert_unique_reserved(occupied, entry);
+        assert_eq!(reg.alloc_ifindex_with(|_| false), Ok(VLAN_IFINDEX_MIN + 2));
+
+        reg.by_index.remove(&occupied);
+        reg.next_ifindex_hint = occupied;
+        assert_eq!(reg.alloc_ifindex_with(|_| false), Ok(occupied));
+    }
+
+    #[test]
+    fn vlan_root_live_plus_retiring_quota_enforced() {
+        mm::publish_heap_budgets();
+        let _root_lock = ROOT_VLAN_TEST_LOCK.lock();
+
+        struct CleanupRootVlans(alloc::vec::Vec<u32>);
+        impl Drop for CleanupRootVlans {
+            fn drop(&mut self) {
+                for &idx in &self.0 {
+                    let _ = delete_vlan(0, idx);
+                }
+            }
+        }
+
+        let mut created = CleanupRootVlans(alloc::vec::Vec::new());
+        let mac = EthAddr([0x02, 0x81, 0x00, 0x00, 0x77, 0x01]);
+        let mut vid = 3000u16;
+        // Fill root namespace up to `MAX_VLANS_PER_NS`.
+        loop {
+            let name = alloc::format!("rq{}", vid);
+            match create_vlan(0, &name, crate::route::IFINDEX_ETH0, vid, mac, 1500) {
+                Ok(idx) => {
+                    created.0.push(idx);
+                    vid += 1;
+                }
+                Err(VlanError::NoMemory) => break,
+                Err(other) => panic!("unexpected create_vlan error: {:?}", other),
+            }
+            assert!(
+                created.0.len() <= MAX_VLANS_PER_NS,
+                "root VLAN creation exceeded MAX_VLANS_PER_NS"
+            );
+        }
+        assert!(
+            !created.0.is_empty(),
+            "must create at least one root VLAN to test retiring boundary"
+        );
+
+        // Delete one root VLAN but hold its retirement guard; live + retiring
+        // must still hit `MAX_VLANS_PER_NS` and reject a replacement creation.
+        let retired_idx = created.0.pop().unwrap();
+        let retire_guard = delete_vlan(0, retired_idx).expect("delete root vlan");
+        let extra_name = alloc::format!("rq{}", vid);
+        assert_eq!(
+            create_vlan(0, &extra_name, crate::route::IFINDEX_ETH0, vid, mac, 1500),
+            Err(VlanError::NoMemory),
+            "retiring root VLAN must continue counting against MAX_VLANS_PER_NS"
+        );
+
+        // Once the retirement guard drops, the freed slot becomes available again.
+        drop(retire_guard);
+        let replacement = create_vlan(0, &extra_name, crate::route::IFINDEX_ETH0, vid, mac, 1500)
+            .expect("root VLAN creation succeeds after retire guard drops");
+        created.0.push(replacement);
     }
 }
