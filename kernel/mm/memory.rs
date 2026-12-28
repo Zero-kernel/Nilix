@@ -2201,10 +2201,17 @@ std::thread_local! {
         const { core::cell::RefCell::new(None) };
 }
 
-/// O(zones) lock-free lookup of the per-frame anonymous mapcount metadata slot
-/// for any managed physical page address across all published zones. Survives
-/// bounded rmap-table saturation so `/proc/vmstat` anonymous residency stays
-/// exact across arbitrary physical RAM sizes.
+/// O(zones) lock-free lookup of the per-frame 64-bit anonymous mapcount and
+/// overflow metadata slot for any managed physical page address across all
+/// published zones (two 29-bit `anon_4k`/`anon_2m` counters plus sticky
+/// overflow, `META_FLAG_UNTRACKED_ANON`, `META_FLAG_UNTRACKED_FILE_4K`,
+/// `META_FLAG_UNTRACKED_FILE_2M`, and `META_FLAG_ACCOUNTED_4K` flags).
+///
+/// Keeps `/proc/vmstat` anonymous residency accurate across bounded rmap-table
+/// saturation, falling back to conservative residency retention (until
+/// `rmap_remove_all_for_frame` or physical frame release) only when mixed
+/// uncached anonymous/file aliases coexist on the same frame or a 29-bit
+/// counter saturates.
 #[inline]
 pub fn anon_mapcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::atomic::AtomicU64> {
     if phys & (PAGE_SIZE - 1) != 0 {

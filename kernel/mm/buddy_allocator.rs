@@ -132,7 +132,12 @@ pub enum FreeError {
     /// Issue #109 §1.3: COW/shared-anon `PAGE_REF_COUNT` slot is still non-zero;
     /// refusing reclamation closes any UAF window before the frame can enter PCP.
     PageStillReferenced,
-    /// Non-blocking free could not acquire the buddy allocator lock without spinning.
+    /// Deallocation could not complete in the current context without blocking:
+    /// either a non-blocking free could not acquire the buddy allocator lock
+    /// without spinning, or a published frame still carries non-zero per-frame
+    /// rmap/LRU metadata that requires a blocking two-phase reconciliation
+    /// outside `GLOBAL_BUDDY`. Ownership remains with the caller until a
+    /// blocking release succeeds.
     Busy,
     MetadataCorrupt,
     AllocatorPoisoned,
@@ -1777,27 +1782,30 @@ impl BuddyAllocator {
         self.try_free_pages_internal(frame, order, FreePhase::FinishReconciled)
     }
 
-    /// Validate a direct non-PCP block and, when `self.clear_rmap_on_free` is
-    /// enabled and any page in `[frame, frame + pages * 4096)` has non-zero
-    /// per-frame rmap metadata, either fail closed with `FreeError::Busy`
-    /// (`reject_dirty_as_busy == true` for strictly nonblocking frees) or
-    /// atomically claim the block into `PAGE_FREEING` so the caller can drop
-    /// `GLOBAL_BUDDY`, run authoritative rmap/LRU reconciliation without
-    /// lock-order inversion, and finish committing.
+    /// Validate a direct non-PCP block (including COW refcounts) and, when
+    /// `self.clear_rmap_on_free` is enabled and any page in
+    /// `[frame, frame + pages * 4096)` has non-zero per-frame rmap metadata,
+    /// either fail closed with `FreeError::Busy` (`reject_dirty_as_busy == true`
+    /// for strictly nonblocking frees) or atomically claim the block into
+    /// `PAGE_FREEING` so the caller can drop `GLOBAL_BUDDY`, run authoritative
+    /// rmap/LRU reconciliation without lock-order inversion, and finish
+    /// committing.
     ///
-    /// Always validates `poisoned`, `order`, alignment, zone range, allocation
-    /// start/order, and tail states BEFORE scanning per-frame rmap metadata so
-    /// invalid requests return their exact validation error in O(1) without
-    /// scanning unbounded ranges or masking `OrderMismatch` with `Busy`.
-    fn try_claim_pages_for_reconcile(
+    /// Always validates `poisoned`, `order`, alignment, zone range, and
+    /// allocation start/order in O(1), followed by O(2^order) tail-state and
+    /// COW refcount checks BEFORE scanning per-frame rmap metadata, so invalid
+    /// requests return their exact validation error without scanning unbounded
+    /// ranges or masking `OrderMismatch` with `PageStillReferenced` or `Busy`.
+    fn try_claim_pages_for_reconcile<FRef>(
         &mut self,
         frame: PhysFrame,
         order: usize,
         reject_dirty_as_busy: bool,
-    ) -> Result<bool, FreeError> {
-        if !self.clear_rmap_on_free {
-            return Ok(false);
-        }
+        read_refcount: &FRef,
+    ) -> Result<bool, FreeError>
+    where
+        FRef: Fn(u64, usize) -> u32,
+    {
         if self.poisoned {
             return Err(FreeError::AllocatorPoisoned);
         }
@@ -1853,6 +1861,17 @@ impl BuddyAllocator {
         }) {
             self.poisoned = true;
             return Err(FreeError::MetadataCorrupt);
+        }
+
+        for offset_pages in 0..pages {
+            let page_phys = addr.as_u64() + (offset_pages as u64) * PAGE_SIZE as u64;
+            if read_refcount(page_phys, block_idx + offset_pages) != 0 {
+                return Err(FreeError::PageStillReferenced);
+            }
+        }
+
+        if !self.clear_rmap_on_free {
+            return Ok(false);
         }
 
         if !crate::rmap::rmap_frame_range_needs_reconcile(addr.as_u64(), pages) {
@@ -2955,18 +2974,23 @@ impl BuddyZoneSet {
         res
     }
 
-    fn try_claim_pages_for_reconcile(
+    fn try_claim_pages_for_reconcile<FRef>(
         &mut self,
         frame: PhysFrame,
         order: usize,
         reject_dirty_as_busy: bool,
-    ) -> Result<bool, FreeError> {
+        read_refcount: &FRef,
+    ) -> Result<bool, FreeError>
+    where
+        FRef: Fn(u64, usize) -> u32,
+    {
         let phys = frame.start_address().as_u64();
         if phys % PAGE_SIZE as u64 != 0 {
             return Err(FreeError::AddressMisaligned);
         }
         let zone = self.zone_for_phys_mut(phys)?;
-        let res = zone.try_claim_pages_for_reconcile(frame, order, reject_dirty_as_busy);
+        let res =
+            zone.try_claim_pages_for_reconcile(frame, order, reject_dirty_as_busy, read_refcount);
         if let Err(err) = res {
             if err.is_metadata_corruption() {
                 self.mark_all_poisoned();
@@ -3302,31 +3326,6 @@ impl PcpBuddyPool {
         } else {
             Err(FreeError::RangeOutOfBounds)
         }
-    }
-
-    #[inline]
-    fn zone_slice_for_range(&self, phys: u64, pages: usize) -> Option<(&[AtomicU8], usize)> {
-        let count = self.zone_count.load(Ordering::Acquire);
-        if count == 0 || phys % PAGE_SIZE as u64 != 0 {
-            return None;
-        }
-        for idx in 0..count {
-            let view = &self.zone_views[idx];
-            let base = view.base.load(Ordering::Relaxed);
-            let len = view.pages.load(Ordering::Relaxed);
-            if phys >= base {
-                let start_idx = ((phys - base) / PAGE_SIZE as u64) as usize;
-                if start_idx.checked_add(pages).is_some_and(|end| end <= len) {
-                    let ptr = view.page_state_ptr.load(Ordering::Relaxed) as *const AtomicU8;
-                    if ptr.is_null() {
-                        return None;
-                    }
-                    let slice = unsafe { core::slice::from_raw_parts(ptr, len) };
-                    return Some((slice, start_idx));
-                }
-            }
-        }
-        None
     }
 
     #[inline]
@@ -5193,18 +5192,8 @@ impl PcpBuddyPool {
         }
         let addr = frame.start_address().as_u64();
         let pages = 1usize << order;
-        if let Some((_states, start_idx)) = self.zone_slice_for_range(addr, pages) {
-            for offset_pages in 0..pages {
-                let page_phys = addr + (offset_pages as u64) * PAGE_SIZE as u64;
-                if read_refcount(page_phys, start_idx + offset_pages) != 0 {
-                    self.stat_refcount_rejections
-                        .fetch_add(1, Ordering::Relaxed);
-                    return Err(FreeError::PageStillReferenced);
-                }
-            }
-        }
         let phase1 = |guard: &mut BuddyZoneSet| -> Result<bool, FreeError> {
-            match guard.try_claim_pages_for_reconcile(frame, order, nonblocking) {
+            match guard.try_claim_pages_for_reconcile(frame, order, nonblocking, &read_refcount) {
                 Ok(true) => Ok(true),
                 Ok(false) => {
                     let res = guard.try_free_pages(frame, order);
@@ -5217,7 +5206,10 @@ impl PcpBuddyPool {
                     res.map(|()| false)
                 }
                 Err(err) => {
-                    if err.is_metadata_corruption() {
+                    if err == FreeError::PageStillReferenced {
+                        self.stat_refcount_rejections
+                            .fetch_add(1, Ordering::Relaxed);
+                    } else if err.is_metadata_corruption() {
                         self.poisoned.store(true, Ordering::Release);
                     }
                     Err(err)
@@ -6955,7 +6947,10 @@ pub(crate) fn try_alloc_physical_pages_blocking_no_oom(
 
 /// Strictly non-blocking checked deallocation for interrupt-masked or
 /// fault-path transient-cache reclaim. Returns `Err(FreeError::Busy)` without
-/// spinning whenever the global buddy lock is contended.
+/// spinning whenever either the global buddy lock is contended OR any page in
+/// the span still carries non-zero per-frame rmap/LRU metadata requiring
+/// blocking reconciliation outside `GLOBAL_BUDDY`. Ownership remains with the
+/// caller until a blocking release succeeds.
 pub fn try_free_physical_pages_nonblocking(
     frame: PhysFrame,
     count: usize,
@@ -8716,6 +8711,47 @@ mod tests {
                 Err(FreeError::OrderMismatch),
                 "wrong-order free on LRU-accounted frame must report OrderMismatch"
             );
+            // Wrong-order free spanning a neighboring page with nonzero COW
+            // refcount MUST still report `OrderMismatch` (not `PageStillReferenced`),
+            // while a valid-order free of a referenced page reports `PageStillReferenced`.
+            let ref_rej_before = pool.pcp_stats().refcount_rejections;
+            let f_ord1_a = pool
+                .try_alloc_multi_with(1, 2, 1, false, AllocClass::Kernel)
+                .expect("alloc order-1 a for refcount precedence");
+            let f_ord1_b = pool
+                .try_alloc_multi_with(1, 2, 1, false, AllocClass::Kernel)
+                .expect("alloc order-1 b for refcount precedence");
+            let aligned_ord1 = if ((f_ord1_a.start_address().as_u64() - TEST_BASE) / 4096) & 3 == 0
+            {
+                f_ord1_a
+            } else {
+                f_ord1_b
+            };
+            let p_aligned = aligned_ord1.start_address().as_u64();
+            assert_eq!(((p_aligned - TEST_BASE) / 4096) & 3, 0);
+            // Requesting order-2 free on an order-2-aligned order-1 block where
+            // neighboring pages report refcount = 1 must return `OrderMismatch`.
+            assert_eq!(
+                pool.try_free_multi_with_phys(aligned_ord1, 2, |phys, _| {
+                    u32::from(phys >= p_aligned + 2 * 4096)
+                }),
+                Err(FreeError::OrderMismatch),
+                "wrong-order free must return OrderMismatch before scanning neighbor refcounts"
+            );
+            assert_eq!(pool.pcp_stats().refcount_rejections, ref_rej_before);
+            // Valid order-1 free with interior page refcount != 0 reports PageStillReferenced.
+            assert_eq!(
+                pool.try_free_multi_with_phys(aligned_ord1, 1, |phys, _| {
+                    u32::from(phys == p_aligned + 4096)
+                }),
+                Err(FreeError::PageStillReferenced)
+            );
+            assert_eq!(pool.pcp_stats().refcount_rejections, ref_rej_before + 1);
+            pool.try_free_multi_with_phys(f_ord1_a, 1, |_, _| 0)
+                .expect("free f_ord1_a once unreferenced");
+            pool.try_free_multi_with_phys(f_ord1_b, 1, |_, _| 0)
+                .expect("free f_ord1_b once unreferenced");
+
             assert_eq!(
                 pool.try_free_multi_nonblocking_with_phys(f_dirty, 1, |_, _| 0),
                 Err(FreeError::Busy),

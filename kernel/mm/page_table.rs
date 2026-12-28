@@ -3950,6 +3950,13 @@ impl PageTableManager {
         // Atomically replace the single 2 MiB rmap entry with 512 4 KiB entries
         // under `split_state` protection (preserving backing classification) and
         // notify `hugetlb` that this span was split into order-0 pages.
+        //
+        // All current user 2 MiB PDEs installed via `map_user_huge_2m_no_flush`
+        // are anonymous, so defaulting to `RMAP_FLAG_ANON` on an uncached lookup
+        // miss preserves anonymous classification; if a mixed uncached 2 MiB file
+        // alias ever coexists (`META_FLAG_UNTRACKED_FILE_2M`), `rmap_split_huge_2m`
+        // conservatively suppresses the inferred 2 MiB anonymous debit. Any future
+        // file-backed huge PDE path should pass authoritative VMA backing here.
         let va_2m = (addr_u & !0x1f_ffff) as usize;
         let sub_rflags = crate::rmap::rmap_lookup_flags(base_phys, self.root_phys, va_2m)
             .unwrap_or(crate::rmap::RMAP_FLAG_ANON)
@@ -4047,6 +4054,8 @@ impl PageTableManager {
         let pde_atomic = unsafe { &*(pde as *mut PageTableEntry as *const AtomicU64) };
         pde_atomic.store(new_pde_raw, Ordering::Release);
 
+        // Same anonymous-only huge-PDE invariant and `META_FLAG_UNTRACKED_FILE_2M`
+        // conservative split safeguard as `split_user_2m_to_4k_no_flush`.
         let va_2m = (addr_u & !0x1f_ffff) as usize;
         let sub_rflags = crate::rmap::rmap_lookup_flags(base_phys, self.root_phys, va_2m)
             .unwrap_or(crate::rmap::RMAP_FLAG_ANON)

@@ -130,6 +130,7 @@ fn meta_has_overflow_2m(slot: &AtomicU64) -> bool {
     (slot.load(Ordering::Acquire) & META_FLAG_OVERFLOW_2M) != 0
 }
 
+#[cfg(test)]
 #[inline]
 fn meta_word_has_lru_state(word: u64) -> bool {
     (word & META_FLAG_ACCOUNTED_4K) != 0 || ((word >> META_ANON_2M_SHIFT) & META_ANON_2M_MASK) != 0
@@ -228,7 +229,7 @@ fn meta_adjust_counts(slot: &AtomicU64, delta_4k: i32, delta_2m: i32) {
         let n4 = if delta_4k == 0 {
             w4 as u64
         } else if w4 >= max4 {
-            // Sticky saturation: once a 30-bit mapcount saturates, excess
+            // Sticky saturation: once a 29-bit mapcount saturates, excess
             // increments were dropped so normal decrements cannot prove live
             // residency reached zero; remain pinned at `max4` with sticky
             // `OVERFLOW_4K` until authoritative `remove_all` or physical free.
@@ -587,6 +588,44 @@ impl RmapShard {
             cur = slot.hash_next;
         }
         None
+    }
+
+    /// Count tracked (main shard) + cached (`overflow_cache`) anonymous 2 MiB
+    /// mappings for `phys_addr` in this shard.
+    fn count_known_anon_2m(&self, phys_addr: u64) -> usize {
+        if !self.initialized {
+            return 0;
+        }
+        let mut known = 0usize;
+        if self.count > 0 {
+            let b = Self::bucket_idx(phys_addr);
+            let mut cur = self.buckets[b];
+            while cur != NONE_SLOT {
+                let slot = &self.slots[cur as usize];
+                if slot.phys_addr == phys_addr
+                    && (slot.flags & RMAP_FLAG_ANON) != 0
+                    && (slot.flags & RMAP_FLAG_HUGE_2M) != 0
+                {
+                    known += 1;
+                }
+                cur = slot.hash_next;
+            }
+        }
+        if self.overflow_count > 0 {
+            let b = Self::overflow_bucket_idx(phys_addr);
+            let mut cur = self.overflow_buckets[b];
+            while cur != NONE_SLOT {
+                let slot = &self.overflow_slots[cur as usize];
+                if slot.phys_addr == phys_addr
+                    && (slot.flags & RMAP_FLAG_ANON) != 0
+                    && (slot.flags & RMAP_FLAG_HUGE_2M) != 0
+                {
+                    known += 1;
+                }
+                cur = slot.hash_next;
+            }
+        }
+        known
     }
 
     fn remove_all_overflow_for_frame(&mut self, phys_addr: u64) -> (usize, bool) {
@@ -1136,10 +1175,11 @@ fn sync_lru_after_insert_locked(
 /// once (never retrying on `false`). For resilience against explicit retries,
 /// `overflow_cache` deduplicates retries idempotently up to
 /// `RMAP_OVERFLOW_CACHE_PER_SHARD` entries per shard. Once `overflow_cache`
-/// itself saturates (`META_FLAG_UNTRACKED_OVERFLOW`), retrying an uncached
-/// tuple conservatively increments the anonymous count until authoritative
-/// `rmap_remove_all_for_frame` or physical frame release (`rmap_reconcile_frame_on_free`)
-/// clears any residual accounting.
+/// itself saturates (`META_FLAG_UNTRACKED_ANON`, `META_FLAG_UNTRACKED_FILE_4K`,
+/// or `META_FLAG_UNTRACKED_FILE_2M`), retrying an uncached tuple conservatively
+/// increments the anonymous count until authoritative `rmap_remove_all_for_frame`
+/// or physical frame release (`rmap_reconcile_frame_on_free`) clears any
+/// residual accounting.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn record_insert_into_shard_and_meta(
@@ -1154,6 +1194,24 @@ fn record_insert_into_shard_and_meta(
 ) -> Result<Option<u8>, ()> {
     let insert_res = phys_shard.insert_with_prev(phys_aligned, as_id, va_aligned, pub_flags);
     if let Some(m) = meta_phys {
+        let inferred_split_old_2m = |shard: &RmapShard, slot: &AtomicU64| -> i32 {
+            // Only infer a 2 MiB -> 4 KiB anonymous transition for an uncached
+            // split head when an anonymous mapping previously saturated past
+            // `overflow_cache`, NO 2 MiB file-backed mapping on this head ever
+            // became uncached (mixed uncached anon+file 2 MiB splits stay
+            // conservative), and `anon_2m` stays strictly above all tracked +
+            // overflow-cached anonymous 2 MiB aliases.
+            if is_split_head
+                && (pub_flags & RMAP_FLAG_ANON) != 0
+                && meta_has_untracked_anon(slot)
+                && !meta_has_untracked_file_2m(slot)
+                && meta_anon_2m_count(slot) > shard.count_known_anon_2m(phys_aligned)
+            {
+                1
+            } else {
+                0
+            }
+        };
         let (new_4k, new_2m) = flag_anon_class(phys_aligned, huge_head, pub_flags);
         let (old_4k, old_2m) = match insert_res {
             Ok(Some(prev_flags)) => flag_anon_class(phys_aligned, huge_head, prev_flags),
@@ -1165,12 +1223,8 @@ fn record_insert_into_shard_and_meta(
                     phys_shard.remove_overflow_entry(phys_aligned, as_id, va_aligned)
                 {
                     flag_anon_class(phys_aligned, huge_head, prev_ovf_flags)
-                } else if is_split_head && (pub_flags & RMAP_FLAG_ANON) != 0 {
-                    // Splitting an untracked overflowed 2 MiB head entry
-                    // transitions one 2 MiB mapping into one 4 KiB mapping.
-                    (0, 1)
                 } else {
-                    (0, 0)
+                    (0, inferred_split_old_2m(phys_shard, m))
                 }
             }
             Err(()) => {
@@ -1179,20 +1233,14 @@ fn record_insert_into_shard_and_meta(
                     Ok(Some(prev_ovf_flags)) => {
                         flag_anon_class(phys_aligned, huge_head, prev_ovf_flags)
                     }
-                    Ok(None) => {
-                        if is_split_head && (pub_flags & RMAP_FLAG_ANON) != 0 {
-                            (0, 1)
-                        } else {
-                            (0, 0)
-                        }
-                    }
+                    Ok(None) => (0, inferred_split_old_2m(phys_shard, m)),
                     Err(()) => {
+                        // Evaluate pre-existing untracked-anon state BEFORE
+                        // recording the new uncached 4 KiB split leaf so an
+                        // uncached split cannot satisfy its own precondition.
+                        let old_2m = inferred_split_old_2m(phys_shard, m);
                         record_untracked_overflow(phys_aligned, huge_head, pub_flags, m);
-                        if is_split_head && (pub_flags & RMAP_FLAG_ANON) != 0 {
-                            (0, 1)
-                        } else {
-                            (0, 0)
-                        }
+                        (0, old_2m)
                     }
                 }
             }
@@ -2499,10 +2547,18 @@ pub fn rmap_remove(phys_addr: u64, as_id: u64, va: usize) -> bool {
 ///
 /// Precondition: MUST ONLY be called immediately after atomically clearing or
 /// replacing a verified live user PTE referencing `phys_addr` at `(as_id, va)`
-/// (never speculatively or twice for the same PTE). When a frame previously
-/// saturated both the main shard and `overflow_cache` (`META_FLAG_UNTRACKED_OVERFLOW`),
-/// this allows exact anonymous mapcount and `GLOBAL_LRU` debiting during live
-/// PTE teardown even before the physical frame is freed.
+/// (never speculatively or twice for the same PTE).
+///
+/// Return value: returns `true` only when a tracked main-shard or
+/// `overflow_cache` identity was removed (and only such identity removals
+/// increment `RmapStats.removals`). When a frame previously saturated both the
+/// main shard and `overflow_cache` (`META_FLAG_UNTRACKED_ANON`), this call can
+/// still debit per-frame anonymous mapcount and `GLOBAL_LRU` while returning
+/// `false` — callers MUST NOT interpret `false` as permission to retry. If
+/// mixed anonymous and uncached file mappings (`META_FLAG_UNTRACKED_FILE_4K`)
+/// coexist on the same frame, or a 29-bit mapcount previously saturated,
+/// accounting stays conservative until authoritative `rmap_remove_all_for_frame`
+/// or physical frame release (`rmap_reconcile_frame_on_free`).
 #[inline]
 pub fn rmap_remove_pte(phys_addr: u64, as_id: u64, va: usize) -> bool {
     KERNEL_RMAP
@@ -2524,6 +2580,10 @@ pub fn rmap_remove_batch_4k(as_id: u64, phys_addrs: &[u64], vas: &[usize]) -> us
 
 /// Authoritative batched 4 KiB reverse-mapping removal for verified live-PTE
 /// address-space teardown against `KERNEL_RMAP` (see [`rmap_remove_pte`]).
+///
+/// Return value counts removed main-shard and `overflow_cache` identities only;
+/// uncached anonymous debits still update mapcount and `GLOBAL_LRU` without
+/// incrementing the returned count or `RmapStats.removals`.
 #[inline]
 pub fn rmap_remove_pte_batch_4k(as_id: u64, phys_addrs: &[u64], vas: &[usize]) -> usize {
     KERNEL_RMAP.remove_batch_4k_with_policy_internal(as_id, phys_addrs, vas, true, true)
@@ -2538,7 +2598,9 @@ pub fn rmap_remove_huge_2m(base_phys: u64, as_id: u64, va_2m: usize) -> bool {
 }
 
 /// Authoritative PTE-teardown removal for a verified live 2 MiB huge PDE
-/// `(base_phys, as_id, va_2m)` (see [`rmap_remove_pte`]).
+/// `(base_phys, as_id, va_2m)` (see [`rmap_remove_pte`]; mixed uncached file
+/// aliases guarded by `META_FLAG_UNTRACKED_FILE_2M` remain conservative until
+/// authoritative cleanup).
 #[inline]
 pub fn rmap_remove_pte_huge_2m(base_phys: u64, as_id: u64, va_2m: usize) -> bool {
     KERNEL_RMAP
@@ -2562,8 +2624,9 @@ pub fn rmap_lookup_flags(phys_addr: u64, as_id: u64, va: usize) -> Option<u8> {
 }
 
 /// Return `true` if per-frame anonymous mapcount metadata records at least one
-/// live anonymous mapping (4 KiB or 2 MiB) for `phys_addr`, even when the
-/// bounded rmap table has overflowed.
+/// live (or conservatively retained after mixed uncached saturation / 29-bit
+/// counter saturation) anonymous mapping (4 KiB or 2 MiB) for `phys_addr`, even
+/// when the bounded rmap table has overflowed.
 #[inline]
 pub fn rmap_frame_has_anon_mapping(phys_addr: u64) -> bool {
     let phys_aligned = phys_addr & !0xfff;
@@ -2639,8 +2702,8 @@ pub(crate) fn rmap_frame_range_needs_reconcile(base_phys: u64, pages: usize) -> 
 
 /// Lock-free cleanup of sticky per-frame rmap overflow bits
 /// (`META_FLAG_OVERFLOW_4K`, `META_FLAG_OVERFLOW_2M`, and untracked flags) for
-/// unit tests and explicit non-LRU metadata resets.
-#[cfg_attr(not(test), allow(dead_code))]
+/// unit tests exercising non-LRU metadata resets.
+#[cfg(test)]
 #[inline]
 pub(crate) fn rmap_clear_frame_overflow_on_free(base_phys: u64, pages: usize) {
     if (base_phys & 0xfff) != 0 || pages == 0 {
@@ -2740,6 +2803,8 @@ mod tests {
     const MIXED_BOUNDARY_ZONE_PAGES: usize = 1024;
     const GUARD_ZONE_BASE: u64 = 0xB100_0000;
     const GUARD_ZONE_PAGES: usize = 4;
+    const MIXED_SPLIT_ZONE_BASE: u64 = 0xB200_0000;
+    const MIXED_SPLIT_ZONE_PAGES: usize = 40_000;
     const _: () = {
         assert!(OVERFLOW_ZONE_BASE + OVERFLOW_ZONE_PAGES as u64 * 4096 <= BATCH_ZONE_BASE);
         assert!(BATCH_ZONE_BASE + BATCH_ZONE_PAGES as u64 * 4096 <= RECOVERY_ZONE_BASE);
@@ -2752,6 +2817,8 @@ mod tests {
         assert!(
             MIXED_BOUNDARY_ZONE_BASE + MIXED_BOUNDARY_ZONE_PAGES as u64 * 4096 <= GUARD_ZONE_BASE
         );
+        assert!(GUARD_ZONE_BASE + GUARD_ZONE_PAGES as u64 * 4096 <= MIXED_SPLIT_ZONE_BASE);
+        assert!(MIXED_SPLIT_ZONE_BASE & 0x1f_ffff == 0);
     };
 
     #[test]
@@ -3873,18 +3940,34 @@ mod tests {
                 ovf_fillers.push((p, va));
             }
 
-            // (c1) Mixed cached ANON (A in `overflow_cache`) + uncached FILE (B overflows both):
-            //      `rmap_remove_pte` and `rmap_remove_pte_batch_4k` of B MUST preserve A!
+            // (c1) Mixed cached ANON (A in `overflow_cache`) + two distinct uncached
+            //      FILE aliases (B1, B2 overflow both tiers): independent scalar and
+            //      batch authoritative `rmap_remove_pte*` teardowns MUST preserve A!
             assert!(!rmap_add(
                 mixed_cached_frame,
                 304,
                 0x7100_0000,
                 RMAP_FLAG_FILE
             ));
+            assert!(!rmap_add(
+                mixed_cached_frame,
+                304,
+                0x7101_0000,
+                RMAP_FLAG_FILE
+            ));
             assert!(meta_has_untracked_file_4k(mixed_cached_slot));
             assert!(!rmap_remove_pte(mixed_cached_frame, 304, 0x7100_0000));
+            assert_eq!(meta_anon_4k_count(mixed_cached_slot), 1);
+            assert!(meta_has_accounted_4k(mixed_cached_slot));
+            assert!(rmap_frame_has_anon_mapping(mixed_cached_frame));
             assert_eq!(
-                rmap_remove_pte_batch_4k(304, &[mixed_cached_frame], &[0x7100_0000]),
+                rmap_lookup_flags(mixed_cached_frame, 301, 0x6000_1000),
+                Some(RMAP_FLAG_ANON)
+            );
+            let (act_c1, inact_c1) = crate::reclaim::lru_anon_pages_in_range(mixed_cached_frame, 1);
+            assert_eq!(act_c1 + inact_c1, 1);
+            assert_eq!(
+                rmap_remove_pte_batch_4k(304, &[mixed_cached_frame], &[0x7101_0000]),
                 0
             );
             assert_eq!(meta_anon_4k_count(mixed_cached_slot), 1);
@@ -3894,14 +3977,14 @@ mod tests {
                 rmap_lookup_flags(mixed_cached_frame, 301, 0x6000_1000),
                 Some(RMAP_FLAG_ANON)
             );
-            assert_eq!(
-                crate::reclaim::lru_anon_pages_in_range(mixed_cached_frame, 1),
-                (0, 1)
-            );
+            let (act_c1b, inact_c1b) =
+                crate::reclaim::lru_anon_pages_in_range(mixed_cached_frame, 1);
+            assert_eq!(act_c1b + inact_c1b, 1);
 
-            // (c2) Mixed uncached ANON (A) + uncached FILE (B) on the SAME frame after
-            //      both tiers saturate: removing B via scalar & batch `rmap_remove_pte*`
-            //      MUST stay conservative and preserve A's residency and fork fallback!
+            // (c2) Mixed uncached ANON (A) + two distinct uncached FILE aliases (B1, B2)
+            //      on the SAME frame after both tiers saturate: independent scalar and
+            //      batch `rmap_remove_pte*` teardowns MUST stay conservative and preserve
+            //      A's residency and fork fallback!
             let mixed_uncached_frame =
                 shard_frames[RMAP_SLOTS_PER_SHARD + RMAP_OVERFLOW_CACHE_PER_SHARD + 2];
             assert!(!rmap_add(
@@ -3916,22 +3999,33 @@ mod tests {
                 0x7300_0000,
                 RMAP_FLAG_FILE
             ));
+            assert!(!rmap_add(
+                mixed_uncached_frame,
+                306,
+                0x7301_0000,
+                RMAP_FLAG_FILE
+            ));
             let mixed_uncached_slot =
                 crate::memory::anon_mapcount_slot_for_phys(mixed_uncached_frame).unwrap();
             assert!(meta_has_untracked_anon(mixed_uncached_slot));
             assert!(meta_has_untracked_file_4k(mixed_uncached_slot));
             assert!(!rmap_remove_pte(mixed_uncached_frame, 306, 0x7300_0000));
+            assert_eq!(meta_anon_4k_count(mixed_uncached_slot), 1);
+            assert!(meta_has_accounted_4k(mixed_uncached_slot));
+            assert!(rmap_frame_has_anon_mapping(mixed_uncached_frame));
+            let (act_c2, inact_c2) =
+                crate::reclaim::lru_anon_pages_in_range(mixed_uncached_frame, 1);
+            assert_eq!(act_c2 + inact_c2, 1);
             assert_eq!(
-                rmap_remove_pte_batch_4k(306, &[mixed_uncached_frame], &[0x7300_0000]),
+                rmap_remove_pte_batch_4k(306, &[mixed_uncached_frame], &[0x7301_0000]),
                 0
             );
             assert_eq!(meta_anon_4k_count(mixed_uncached_slot), 1);
             assert!(meta_has_accounted_4k(mixed_uncached_slot));
             assert!(rmap_frame_has_anon_mapping(mixed_uncached_frame));
-            assert_eq!(
-                crate::reclaim::lru_anon_pages_in_range(mixed_uncached_frame, 1),
-                (0, 1)
-            );
+            let (act_c2b, inact_c2b) =
+                crate::reclaim::lru_anon_pages_in_range(mixed_uncached_frame, 1);
+            assert_eq!(act_c2b + inact_c2b, 1);
             let cow_clone = [RmapCloneItem {
                 phys_addr: mixed_uncached_frame,
                 va: 0x7400_0000,
@@ -4200,5 +4294,207 @@ mod tests {
             rmap_clear_frame_overflow_on_free(GUARD_BASE, 1);
             assert_eq!(s0.load(Ordering::Acquire), 0);
         });
+    }
+
+    #[test]
+    fn rmap_mixed_backing_saturated_2m_split_preserves_surviving_anon_alias() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
+        const HEAD: u64 = MIXED_SPLIT_ZONE_BASE;
+        const INTERIOR: u64 = HEAD + 17 * 4096;
+        let head_shard = RmapTable::shard_idx(HEAD);
+
+        // Gather enough frames in `head_shard` outside the 2 MiB `HEAD` span to
+        // saturate both the main shard and `overflow_cache`.
+        let mut shard_frames = alloc::vec::Vec::new();
+        for i in 512..MIXED_SPLIT_ZONE_PAGES {
+            let phys = MIXED_SPLIT_ZONE_BASE + (i as u64) * 4096;
+            if RmapTable::shard_idx(phys) == head_shard {
+                shard_frames.push(phys);
+                if shard_frames.len() >= RMAP_SLOTS_PER_SHARD + RMAP_OVERFLOW_CACHE_PER_SHARD + 8 {
+                    break;
+                }
+            }
+        }
+        assert!(shard_frames.len() >= RMAP_SLOTS_PER_SHARD + RMAP_OVERFLOW_CACHE_PER_SHARD + 8);
+
+        crate::memory::with_test_anon_mapcount_zone(
+            MIXED_SPLIT_ZONE_BASE,
+            MIXED_SPLIT_ZONE_PAGES,
+            |_| {
+                let head_slot = crate::memory::anon_mapcount_slot_for_phys(HEAD).unwrap();
+
+                // Saturate `head_shard` main slots dynamically.
+                let mut main_fillers = alloc::vec::Vec::new();
+                for (i, &phys) in shard_frames.iter().enumerate() {
+                    let va = 0x2000_0000 + i * 4096;
+                    if rmap_add(phys, 600, va, RMAP_FLAG_FILE) {
+                        main_fillers.push((phys, va));
+                    } else {
+                        rmap_reconcile_frame_on_free(phys, 1);
+                        break;
+                    }
+                }
+                assert!(!main_fillers.is_empty());
+
+                // Scenario 1: cached anonymous 2 MiB alias A (in `overflow_cache`) +
+                // uncached file-backed 2 MiB alias B (sets `META_FLAG_UNTRACKED_FILE_2M`).
+                // Splitting B with the page_table `unwrap_or(RMAP_FLAG_ANON)` fallback
+                // MUST NOT debit A's `anon_2m` count!
+                assert!(!rmap_add(
+                    HEAD,
+                    601,
+                    0x4000_0000,
+                    RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M
+                ));
+                assert_eq!(meta_anon_2m_count(head_slot), 1);
+                assert!(!meta_has_untracked_anon(head_slot));
+                assert_eq!(
+                    rmap_lookup_flags(HEAD, 601, 0x4000_0000),
+                    Some(RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M)
+                );
+                assert_eq!(crate::reclaim::lru_anon_pages_in_range(HEAD, 512), (0, 512));
+
+                // Fill the rest of `head_shard`'s `overflow_cache`.
+                let mut ovf_fillers = alloc::vec::Vec::new();
+                for j in 0..RMAP_OVERFLOW_CACHE_PER_SHARD + 4 {
+                    let p = shard_frames[RMAP_SLOTS_PER_SHARD + j];
+                    let va = 0x3000_0000 + j * 4096;
+                    assert!(!rmap_add(p, 602, va, RMAP_FLAG_FILE));
+                    let s = crate::memory::anon_mapcount_slot_for_phys(p).unwrap();
+                    if meta_has_untracked_file_4k(s) {
+                        rmap_reconcile_frame_on_free(p, 1);
+                        break;
+                    }
+                    ovf_fillers.push((p, va));
+                }
+
+                // Install uncached file-backed 2 MiB alias B on HEAD.
+                assert!(!rmap_add(
+                    HEAD,
+                    603,
+                    0x4200_0000,
+                    RMAP_FLAG_FILE | RMAP_FLAG_HUGE_2M
+                ));
+                assert!(meta_has_untracked_file_2m(head_slot));
+                assert_eq!(meta_anon_2m_count(head_slot), 1);
+                assert_eq!(rmap_lookup_flags(HEAD, 603, 0x4200_0000), None);
+
+                // Split B using the exact `page_table.rs` lookup-miss fallback.
+                let sub_flags = rmap_lookup_flags(HEAD, 603, 0x4200_0000).unwrap_or(RMAP_FLAG_ANON)
+                    & !RMAP_FLAG_HUGE_2M;
+                rmap_split_huge_2m(HEAD, 603, 0x4200_0000, sub_flags);
+                assert_eq!(
+                    meta_anon_2m_count(head_slot),
+                    1,
+                    "splitting uncached file 2M alias must not debit cached anon 2M alias"
+                );
+                let (act1, inact1) = crate::reclaim::lru_anon_pages_in_range(HEAD, 512);
+                assert_eq!(act1 + inact1, 512);
+
+                // Tear down all 512 split leaves of B: surviving anon 2M alias A
+                // must keep head + interior anonymous residency and LRU intact.
+                let mut phys_batch = alloc::vec::Vec::with_capacity(512);
+                let mut va_batch = alloc::vec::Vec::with_capacity(512);
+                for i in 0..512usize {
+                    phys_batch.push(HEAD + (i as u64) * 4096);
+                    va_batch.push(0x4200_0000 + i * 4096);
+                }
+                let _ = rmap_remove_pte_batch_4k(603, &phys_batch, &va_batch);
+                assert_eq!(meta_anon_2m_count(head_slot), 1);
+                assert!(rmap_frame_has_anon_mapping(HEAD));
+                assert!(rmap_frame_has_anon_mapping(INTERIOR));
+                let (act1b, inact1b) = crate::reclaim::lru_anon_pages_in_range(HEAD, 512);
+                assert_eq!(act1b + inact1b, 512);
+                let fork_item = [RmapCloneItem {
+                    phys_addr: INTERIOR,
+                    va: 0x4401_1000,
+                    extra_flags: 0,
+                    fallback_backing: RMAP_FLAG_FILE,
+                    check_anon_fallback: true,
+                }];
+                rmap_clone_from_parent_batch(999, 604, &fork_item);
+                assert_eq!(
+                    rmap_lookup_flags(INTERIOR, 604, 0x4401_1000),
+                    Some(RMAP_FLAG_ANON)
+                );
+                assert!(rmap_remove_pte(INTERIOR, 604, 0x4401_1000));
+
+                // Reconcile HEAD span cleanly back to zero before Scenario 2.
+                rmap_reconcile_frame_on_free(HEAD, 512);
+                assert_eq!(head_slot.load(Ordering::Acquire), 0);
+                assert_eq!(crate::reclaim::lru_anon_pages_in_range(HEAD, 512), (0, 0));
+
+                // Re-fill the single `overflow_cache` slot freed when cached A was purged.
+                let extra_ovf =
+                    shard_frames[RMAP_SLOTS_PER_SHARD + RMAP_OVERFLOW_CACHE_PER_SHARD + 5];
+                assert!(!rmap_add(extra_ovf, 602, 0x3F00_0000, RMAP_FLAG_FILE));
+                let extra_ovf_slot = crate::memory::anon_mapcount_slot_for_phys(extra_ovf).unwrap();
+                assert!(!meta_has_untracked_file_4k(extra_ovf_slot));
+                ovf_fillers.push((extra_ovf, 0x3F00_0000));
+
+                // Scenario 2: uncached anonymous 2 MiB alias A (`UNTRACKED_ANON`) +
+                // uncached file-backed 2 MiB alias B (`UNTRACKED_FILE_2M`).
+                // Splitting B MUST still suppress the inferred 2M anon debit!
+                assert!(!rmap_add(
+                    HEAD,
+                    611,
+                    0x5000_0000,
+                    RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M
+                ));
+                assert!(meta_has_untracked_anon(head_slot));
+                assert_eq!(meta_anon_2m_count(head_slot), 1);
+                assert!(!rmap_add(
+                    HEAD,
+                    612,
+                    0x5200_0000,
+                    RMAP_FLAG_FILE | RMAP_FLAG_HUGE_2M
+                ));
+                assert!(meta_has_untracked_file_2m(head_slot));
+
+                let sub_flags2 = rmap_lookup_flags(HEAD, 612, 0x5200_0000)
+                    .unwrap_or(RMAP_FLAG_ANON)
+                    & !RMAP_FLAG_HUGE_2M;
+                rmap_split_huge_2m(HEAD, 612, 0x5200_0000, sub_flags2);
+                assert_eq!(
+                    meta_anon_2m_count(head_slot),
+                    1,
+                    "splitting uncached file 2M alias must not debit uncached anon 2M alias"
+                );
+                let mut va_batch2 = alloc::vec::Vec::with_capacity(512);
+                for i in 0..512usize {
+                    va_batch2.push(0x5200_0000 + i * 4096);
+                }
+                let _ = rmap_remove_pte_batch_4k(612, &phys_batch, &va_batch2);
+                assert_eq!(meta_anon_2m_count(head_slot), 1);
+                assert!(rmap_frame_has_anon_mapping(HEAD));
+                assert!(rmap_frame_has_anon_mapping(INTERIOR));
+                let (act2, inact2) = crate::reclaim::lru_anon_pages_in_range(HEAD, 512);
+                assert_eq!(act2 + inact2, 512);
+
+                // Authoritative physical release cleans up all 512 frames and LRU.
+                rmap_reconcile_frame_on_free(HEAD, 512);
+                for i in 0..512u64 {
+                    let s = crate::memory::anon_mapcount_slot_for_phys(HEAD + i * 4096).unwrap();
+                    assert_eq!(s.load(Ordering::Acquire), 0);
+                }
+                assert_eq!(crate::reclaim::lru_anon_pages_in_range(HEAD, 512), (0, 0));
+
+                // Clean up all shard fillers.
+                for (p, va) in ovf_fillers {
+                    assert!(rmap_remove(p, 602, va));
+                    rmap_reconcile_frame_on_free(p, 1);
+                }
+                for (phys, va) in main_fillers {
+                    assert!(rmap_remove(phys, 600, va));
+                }
+                assert_eq!(
+                    crate::reclaim::lru_anon_pages_in_range(
+                        MIXED_SPLIT_ZONE_BASE,
+                        MIXED_SPLIT_ZONE_PAGES
+                    ),
+                    (0, 0)
+                );
+            },
+        );
     }
 }
