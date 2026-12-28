@@ -792,10 +792,10 @@ pub fn try_dispatch_tier0_leaf(
 
 /// Ultra-compact zero-spill, zero-call Tier-0 inline fast path.
 ///
-/// Checks ALL 6 global fast-path blockers (GS identity, LSM permissive, audit
-/// mode != All, deferred work == 0, port uncharges == 0, pending IRETQ == 0) in
-/// ONE single 64-bit load (`cpu_local::syscall_fast_blockers() == 0`) on the
-/// exact same cache line as `slow_event_seq`.
+/// Checks all global fast-path blockers (GS identity, LSM permissive, audit
+/// mode != All, deferred work == 0, port uncharges == 0) in ONE single 64-bit
+/// load (`cpu_local::syscall_fast_blockers() == 0`), then validates per-CPU
+/// periodic tick, IRETQ overlay, resched flags, and combined slow-event epoch.
 #[cfg(not(feature = "kcov"))]
 #[inline(always)]
 pub fn try_dispatch_tier0_leaf(
@@ -931,7 +931,9 @@ pub fn try_dispatch_tier0_leaf(
     // checking `verify_seqlock`, `slow_event_seq`, and `per_cpu` flags ONCE here
     // (after the tag dispatch) keeps live register pressure low (zero spills).
     if !slot.verify_seqlock()
-        || cpu_local::syscall_slow_event_seq() != slot.event_seq
+        || cpu_local::syscall_slow_event_seq_on_cpu(per_cpu) != slot.event_seq
+        || per_cpu.has_periodic_tick_pending()
+        || per_cpu.has_syscall_iretq_pending()
         || per_cpu
             .need_resched
             .load(core::sync::atomic::Ordering::Acquire)
@@ -1339,10 +1341,11 @@ fn try_dispatch_tier1_leaf(
         }
         204 if arg0 == 0 => {
             let allowed = slot.allowed_cpus();
+            let cgroup_id = slot.cgroup_id();
             if !slot.verify_seqlock() {
                 return None;
             }
-            sys_sched_getaffinity_self_fast(arg1 as usize, arg2 as *mut u8, allowed)
+            sys_sched_getaffinity_self_fast(arg1 as usize, arg2 as *mut u8, allowed, cgroup_id)
         }
         9 if arg0 == 0
             && arg1 == 0x1000
@@ -5982,7 +5985,8 @@ fn try_dispatch_tier1_leaf(
         // SAFETY: `SYSCALL_BLOCKER_NOT_GS_IDENTITY == 0` verified above guarantees
         // `IdentityMethod::GsBase` is permanently active on this CPU.
         && unsafe { cpu_local::try_current_cpu_id_and_data_gs_unchecked() }.is_some_and(|(_, p)| {
-            !p.need_resched.load(core::sync::atomic::Ordering::Acquire)
+            !p.has_periodic_tick_pending()
+                && !p.need_resched.load(core::sync::atomic::Ordering::Acquire)
                 && p.sched_pending_flags
                     .load(core::sync::atomic::Ordering::Acquire)
                     == 0

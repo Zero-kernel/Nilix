@@ -4653,7 +4653,9 @@ impl Inode for ProcPidCommInode {
         let mut s = alloc::string::String::new();
         s.try_reserve(text.len()).map_err(|_| FsError::NoMem)?;
         s.push_str(text);
-        process.lock().name = s;
+        let mut proc = process.lock();
+        proc.name = s;
+        proc.bump_task_slow_event_seq();
         Ok(data.len())
     }
 

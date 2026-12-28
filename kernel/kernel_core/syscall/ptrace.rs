@@ -498,6 +498,9 @@ pub(crate) fn write_tracee_regs(
         f.r11 = new_r11;
         proc.ptrace_irq_rip_rflags
             .set_syscall(new_rip, safe_rflags, frame_ptr as u64);
+        if current_pid() == Some(proc.pid) {
+            cpu_local::current_cpu().set_syscall_iretq_pending(true);
+        }
     } else {
         f.rcx = new_rip;
         f.r11 = safe_rflags;
@@ -649,6 +652,9 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
                 if (rflags & RFLAGS_TF) != 0 {
                     proc.ptrace_irq_rip_rflags
                         .set_syscall(rip, rflags, frame_ptr as u64);
+                    if current_pid() == Some(proc.pid) {
+                        cpu_local::current_cpu().set_syscall_iretq_pending(true);
+                    }
                 }
             }
         }
@@ -676,6 +682,9 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
         // instruction first. Promote every `TF=1` syscall exit to `IRETQ`.
         proc.ptrace_irq_rip_rflags
             .set_syscall(f.rcx, new_rflags, frame_ptr as u64);
+        if current_pid() == Some(proc.pid) {
+            cpu_local::current_cpu().set_syscall_iretq_pending(true);
+        }
         proc.ptrace_single_step = true;
         Ok(())
     } else {
@@ -688,10 +697,18 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
 /// `IRETQ` instead of `SYSRETQ` whenever `RCX`/`R11` diverged from `RIP`/`RFLAGS`,
 /// even if a reschedule (`sched_yield`/preemption) cleared the per-CPU frame slot.
 pub fn take_current_syscall_iretq() -> Option<(u64, u64, u64)> {
-    let pid = current_pid()?;
-    let proc_arc = get_process(pid)?;
+    let Some(pid) = current_pid() else {
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
+        return None;
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
+        return None;
+    };
     let mut proc = proc_arc.lock();
-    proc.ptrace_irq_rip_rflags.take_syscall()
+    let taken = proc.ptrace_irq_rip_rflags.take_syscall();
+    cpu_local::current_cpu().set_syscall_iretq_pending(false);
+    taken
 }
 
 /// Translate a sender's global PID (`sender_global_tgid`) into the tracee's
@@ -4678,6 +4695,33 @@ pub(crate) fn maybe_deliver_ptrace_exit_event(pid: ProcessId, exit_code: i32) {
     }
 }
 
+/// Roll back a `PTRACE_TRACEME` attachment when the parent exited between
+/// reservation and commit. Preserves any outstanding `ptrace_irq_rip_rflags`
+/// syscall return overlay as well as any already-approved `ptrace_injected_sig`
+/// / `ptrace_injected_siginfo` pending delivery on syscall return (matching
+/// successful `PTRACE_TRACEME` and normal tracer-exit detach).
+fn rollback_traceme_attachment_locked(p: &mut Process, ppid: ProcessId, parent_gen: u64) -> bool {
+    if p.tracer_pid == Some(ppid) && p.tracer_generation == parent_gen {
+        p.tracer_pid = None;
+        p.tracer_generation = 0;
+        p.ptrace_privileged_attach = false;
+        p.ptrace_seized = false;
+        p.ptrace_options = 0;
+        p.ptrace_syscall_stop = false;
+        p.ptrace_single_step = false;
+        p.ptrace_forced_tf = false;
+        p.ptrace_disarm_tf = false;
+        p.ptrace_request_stop_sig = 0;
+        p.ptrace_stop_event_code = 0;
+        p.ptrace_stopped = false;
+        p.ptrace_stop_pending = false;
+        p.ptrace_stop_sig = 0;
+        true
+    } else {
+        false
+    }
+}
+
 /// Linux `ptrace(2)` (syscall 101): process tracing and debugging.
 pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> SyscallResult {
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
@@ -4898,24 +4942,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         };
         if parent_exited {
             let mut p = caller_arc.lock();
-            if p.tracer_pid == Some(ppid) && p.tracer_generation == parent_gen {
-                p.tracer_pid = None;
-                p.tracer_generation = 0;
-                p.ptrace_privileged_attach = false;
-                p.ptrace_seized = false;
-                p.ptrace_options = 0;
-                p.ptrace_syscall_stop = false;
-                p.ptrace_single_step = false;
-                p.ptrace_forced_tf = false;
-                p.ptrace_disarm_tf = false;
-                p.ptrace_request_stop_sig = 0;
-                p.ptrace_stop_event_code = 0;
-                p.ptrace_stopped = false;
-                p.ptrace_stop_pending = false;
-                p.ptrace_stop_sig = 0;
-                p.ptrace_irq_rip_rflags.clear();
-                p.ptrace_injected_sig = None;
-                p.ptrace_injected_siginfo = None;
+            if rollback_traceme_attachment_locked(&mut p, ppid, parent_gen) {
                 dec_active_ptrace_count();
             }
         }
@@ -8372,14 +8399,30 @@ mod ptrace_tests {
         frame.rcx = 0x40_1000;
         frame.r11 = RFLAGS_BASE;
         proc.ptrace_irq_rip_rflags.clear();
-        let mut poke_rcx = read_tracee_regs(&proc).expect("read syscall regs");
-        poke_rcx.words[11] = 0x1111_2222_3333_4444; // POKEUSER(RCX, ...)
-        write_tracee_regs(&mut proc, &poke_rcx).expect("POKEUSER RCX at syscall stop");
-        let after_rcx = read_tracee_regs(&proc).expect("PEEKUSER after RCX edit");
-        assert_eq!(after_rcx.words[11], 0x1111_2222_3333_4444, "RCX preserved");
-        assert_eq!(after_rcx.words[16], 0x40_1000, "RIP unchanged");
-        assert!(proc.ptrace_irq_rip_rflags.is_syscall());
-        assert!(crate::process::has_pending_syscall_iretq());
+        let after_rcx = {
+            let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+            cpu_local::current_cpu().set_syscall_iretq_pending(false);
+            let mut poke_rcx = read_tracee_regs(&proc).expect("read syscall regs");
+            poke_rcx.words[11] = 0x1111_2222_3333_4444; // POKEUSER(RCX, ...)
+            write_tracee_regs(&mut proc, &poke_rcx).expect("POKEUSER RCX at syscall stop");
+            let after_rcx = read_tracee_regs(&proc).expect("PEEKUSER after RCX edit");
+            assert_eq!(after_rcx.words[11], 0x1111_2222_3333_4444, "RCX preserved");
+            assert_eq!(after_rcx.words[16], 0x40_1000, "RIP unchanged");
+            assert!(proc.ptrace_irq_rip_rflags.is_syscall());
+            assert!(
+                !crate::process::has_pending_syscall_iretq(),
+                "off-CPU tracee IRETQ overlay must not set current CPU's syscall_iretq_pending"
+            );
+            // When the tracee resumes immediately on its CPU without a context switch,
+            // `sync_current_cpu_iretq_pending_locked` must arm `has_pending_syscall_iretq`.
+            crate::process::sync_current_cpu_iretq_pending_locked(&proc);
+            assert!(
+                crate::process::has_pending_syscall_iretq(),
+                "immediate ptrace resume must arm current CPU's syscall_iretq_pending"
+            );
+            cpu_local::current_cpu().set_syscall_iretq_pending(false);
+            after_rcx
+        };
         let mut poke_r11 = after_rcx;
         poke_r11.words[6] = 0x5555_6666_7777_8888; // POKEUSER(R11, ...)
         write_tracee_regs(&mut proc, &poke_r11).expect("POKEUSER R11 at syscall stop");
@@ -8393,6 +8436,46 @@ mod ptrace_tests {
         );
         assert_eq!(frame.rcx, 0x1111_2222_3333_4444);
         assert_eq!(frame.r11, 0x5555_6666_7777_8888);
+
+        // Rolling back a `PTRACE_TRACEME` attachment after parent exit must
+        // clear tracer state while preserving an outstanding syscall IRETQ
+        // overlay and any detach-approved injected signal + siginfo.
+        proc.tracer_pid = Some(1);
+        proc.tracer_generation = 77;
+        proc.ptrace_stopped = true;
+        proc.ptrace_irq_rip_rflags
+            .set_syscall(0x40_1234, RFLAGS_BASE, expected_fp);
+        let injected_si = crate::signal::SigInfo {
+            signo: Signal::SIGUSR1.as_i32(),
+            errno: 0,
+            code: 0,
+            pid: 1,
+            uid: 0,
+            value: 0x1234_5678,
+            addr: 0,
+        };
+        proc.ptrace_injected_sig = Some(Signal::SIGUSR1);
+        proc.ptrace_injected_siginfo = Some(injected_si);
+        assert!(rollback_traceme_attachment_locked(&mut proc, 1, 77));
+        assert_eq!(proc.tracer_pid, None);
+        assert!(!proc.ptrace_stopped);
+        assert_eq!(
+            proc.ptrace_irq_rip_rflags.take_syscall(),
+            Some((0x40_1234, RFLAGS_BASE, expected_fp)),
+            "TRACEME rollback must preserve outstanding syscall IRETQ overlay"
+        );
+        assert_eq!(
+            proc.ptrace_injected_sig,
+            Some(Signal::SIGUSR1),
+            "TRACEME rollback must preserve pending detach-injected signal"
+        );
+        assert_eq!(
+            proc.ptrace_injected_siginfo,
+            Some(injected_si),
+            "TRACEME rollback must preserve pending detach-injected siginfo"
+        );
+        proc.ptrace_injected_sig = None;
+        proc.ptrace_injected_siginfo = None;
 
         // On `#DB` / IRQ stops, `ptrace_irq_rip_rflags` keeps user RCX and R11
         // completely separate from hardware RIP and RFLAGS across GETREGS/SETREGS/TF.

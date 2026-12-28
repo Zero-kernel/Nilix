@@ -9285,6 +9285,19 @@ impl ThreadGroup {
         self.id.load(Ordering::Acquire)
     }
 
+    /// Cache-line-isolated slow-event sequence bucket for this thread group.
+    #[inline]
+    pub fn slow_event_slot(&self) -> u16 {
+        ((self.id() as usize) & (cpu_local::TG_SLOW_EVENT_SLOTS - 1)) as u16
+    }
+
+    /// Invalidate syscall fast-path caches for tasks belonging to this thread
+    /// group without touching global `GLOBAL_SYSCALL_SLOW_EVENT_SEQ`.
+    #[inline]
+    pub fn bump_slow_event_seq(&self) {
+        cpu_local::bump_tg_syscall_slow_event_seq(self.slow_event_slot());
+    }
+
     /// Reset a uniquely owned `ThreadGroup` (whose `heap_owner` has zero live
     /// charges and `strong_count == 1`) back to clean single-member birth state
     /// before parking its PCB in the recycle pool.
@@ -9785,7 +9798,7 @@ impl ThreadGroup {
 
     pub(crate) fn set_job(&self, next: JobGroup) {
         self.job.with_job(|job| *job = next);
-        bump_syscall_slow_event_seq();
+        self.bump_slow_event_seq();
     }
 
     #[inline]
@@ -10137,7 +10150,7 @@ impl ThreadGroup {
     /// G7: queue a process-directed signal for the whole group.
     pub(crate) fn queue_shared(&self, bit: u64) {
         self.shared_pending.fetch_or(bit, Ordering::AcqRel);
-        bump_syscall_slow_event_seq();
+        self.bump_slow_event_seq();
     }
 
     /// G7: drop `mask` from the group set.
@@ -10215,7 +10228,7 @@ impl ThreadGroup {
             }
         }
         self.shared_pending.fetch_or(signal.bit(), Ordering::AcqRel);
-        bump_syscall_slow_event_seq();
+        self.bump_slow_event_seq();
         Ok(())
     }
 
@@ -10241,7 +10254,7 @@ impl ThreadGroup {
             }
         }
         self.shared_pending.fetch_or(signal.bit(), Ordering::AcqRel);
-        bump_syscall_slow_event_seq();
+        self.bump_slow_event_seq();
         Ok(())
     }
 
@@ -10287,7 +10300,7 @@ impl ThreadGroup {
         }
         self.shared_pending.fetch_or(signal.bit(), Ordering::AcqRel);
         if bump_slow_seq {
-            bump_syscall_slow_event_seq();
+            self.bump_slow_event_seq();
         } else {
             bump_blocked_signal_seq();
         }
@@ -10352,7 +10365,7 @@ impl ThreadGroup {
         src.drain_mask_into(mask, &mut q);
         self.shared_pending.fetch_or(mask, Ordering::AcqRel);
         if mask != 0 {
-            bump_syscall_slow_event_seq();
+            self.bump_slow_event_seq();
         }
     }
 
@@ -10436,7 +10449,7 @@ impl ThreadGroup {
         self.live
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_add(1))
             .expect("GAP-5 G8: live member count overflow");
-        bump_syscall_slow_event_seq();
+        self.bump_slow_event_seq();
     }
 
     /// Drop a member removed from PROCESS_TABLE; returns the remaining count.
@@ -10447,7 +10460,7 @@ impl ThreadGroup {
             previous >= 1,
             "GAP-5 G1: thread group member count underflow"
         );
-        bump_syscall_slow_event_seq();
+        self.bump_slow_event_seq();
         (previous - 1) as usize
     }
 
@@ -12846,7 +12859,14 @@ impl Process {
             set_current_cgroup_id_fast(cgroup_id);
         }
         self.refresh_eevdf_weight();
-        bump_syscall_slow_event_seq();
+        self.bump_task_slow_event_seq();
+    }
+
+    /// Advance this process's thread-group slow-event sequence without touching
+    /// global `GLOBAL_SYSCALL_SLOW_EVENT_SEQ`.
+    #[inline]
+    pub fn bump_task_slow_event_seq(&self) {
+        self.thread_group.bump_slow_event_seq();
     }
 
     /// Cgroup that owns this task's `files.max` charges.
@@ -14199,6 +14219,7 @@ impl Process {
                 let _ = self.rt_sigqueue.push_entry(e);
             }
             self.pending_signals.set(signal);
+            self.bump_task_slow_event_seq();
             self.group_claimed |= signal.bit();
             return true;
         }
@@ -14215,6 +14236,7 @@ impl Process {
                 let _ = self.rt_sigqueue.push_entry_no_alloc(e);
             }
             self.pending_signals.set(signal);
+            self.bump_task_slow_event_seq();
             self.group_claimed |= signal.bit();
             return true;
         }
@@ -14447,6 +14469,7 @@ impl Process {
             }
         }
         self.pending_signals.set(signal);
+        self.bump_task_slow_event_seq();
     }
 
     /// Re-queue an uncharged signal popped by `signalfd(2)` read if user
@@ -14496,12 +14519,14 @@ impl Process {
                 return false;
             }
             self.pending_signals.set(signal);
+            self.bump_task_slow_event_seq();
             true
         } else {
             if !self.rt_sigqueue.has_signal(signal) && self.rt_sigqueue.push(info).is_err() {
                 return false;
             }
             self.pending_signals.set(signal);
+            self.bump_task_slow_event_seq();
             true
         }
     }
@@ -19599,6 +19624,9 @@ pub fn discard_exec_handoff(holder: &ProcessArc, mut handoff: Box<ExecHandoff>) 
                 .drain_mask_into(u64::MAX, &mut proc.rt_sigqueue);
             let merged_pending = proc.pending_signals.bits() | handoff.thread.pending;
             proc.pending_signals.replace_bits(merged_pending);
+            if merged_pending != 0 {
+                proc.bump_task_slow_event_seq();
+            }
         }
     }
     drop(handoff);
@@ -19702,7 +19730,7 @@ pub fn publish_exec_handoff(
             return Err((handoff, HandoffRefusal::LeaderGone));
         }
         leader.exec_handoff = Some(handoff);
-        bump_syscall_slow_event_seq();
+        leader.bump_task_slow_event_seq();
         // lint-fetch-add: allow (at most one pending handoff per group)
         EXEC_HANDOFFS_PENDING.fetch_add(1, Ordering::AcqRel);
         ready_for_exec_handoff_locked(&mut leader, now_tick)
@@ -19815,6 +19843,9 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
         // the new image still receives them.
         let _ = proc.return_claimed_signals(u64::MAX);
         proc.pending_signals.replace_bits(thread.pending);
+        if thread.pending != 0 {
+            proc.bump_task_slow_event_seq();
+        }
         let old_rt_sigqueue = core::mem::replace(&mut proc.rt_sigqueue, thread.rt_sigqueue);
         proc.debug_regs = None;
         proc.rlimits = thread.rlimits;
@@ -20103,14 +20134,34 @@ pub fn blocked_signal_seq() -> u64 {
 }
 
 /// Advance the global syscall slow-event epoch (`SeqCst`).
-/// Backed by `cpu_local::GLOBAL_SYSCALL_FAST_STATE` so `blockers` and
-/// `slow_event_seq` share one 64-byte cache line on Tier-0/Tier-1 syscalls.
+/// Reserved for cross-process invalidations (process teardown, shared
+/// credentials/namespace changes). Task/thread-group-local mutations should use
+/// [`Process::bump_task_slow_event_seq`] or [`bump_current_task_slow_event_seq`].
 #[inline]
 pub fn bump_syscall_slow_event_seq() {
     cpu_local::bump_syscall_slow_event_seq();
 }
 
-/// Read the current global syscall slow-event epoch (`Acquire`).
+/// Advance the currently executing task's thread-group slow-event sequence
+/// without touching global `GLOBAL_SYSCALL_SLOW_EVENT_SEQ`. Falls back to the
+/// global epoch if this CPU has no bound thread-group slot (e.g. synthetic tests).
+#[inline]
+pub fn bump_current_task_slow_event_seq() {
+    let slot = cpu_local::current_cpu().tg_slow_event_slot();
+    if (slot as usize) < cpu_local::TG_SLOW_EVENT_SLOTS {
+        cpu_local::bump_tg_syscall_slow_event_seq(slot);
+    } else {
+        cpu_local::bump_syscall_slow_event_seq();
+    }
+}
+
+/// Bind this CPU's active thread-group slow-event sequence slot on context switch.
+#[inline]
+pub fn set_current_tg_slow_event_slot(slot: u16) {
+    cpu_local::current_cpu().set_tg_slow_event_slot(slot);
+}
+
+/// Read the current CPU's combined (global + thread-group) syscall slow-event epoch (`Acquire`).
 #[inline(always)]
 pub fn syscall_slow_event_seq() -> u64 {
     cpu_local::syscall_slow_event_seq()
@@ -20221,9 +20272,10 @@ fn syscall_needs_extended_entry_cache(syscall_num: u64) -> bool {
 }
 
 /// Snapshot of extended read-only task metadata validated under `SYSCALL_ENTRY_CACHE`
-/// (or captured on a clean single-threaded miss). Every field is invalidated globally
-/// via `bump_syscall_slow_event_seq()` whenever its underlying PCB/ThreadGroup/Credentials
-/// state mutates.
+/// (or captured on a clean single-threaded miss). Every field is invalidated via
+/// either `proc.bump_task_slow_event_seq()` (thread-group-scoped bucket) or
+/// `bump_syscall_slow_event_seq()` (global epoch) whenever its underlying
+/// PCB/ThreadGroup/Credentials state mutates.
 #[derive(Debug, Clone, Copy)]
 pub struct SyscallEntryFastCache {
     pub suid: u32,
@@ -20280,19 +20332,24 @@ struct SyscallEntryLine2 {
     personality: u64,
 }
 
-/// 192-byte (3 cache lines, 64-byte aligned) per-CPU seqlock cache for clean
-/// single-threaded tasks (no seccomp/pledge filters, no custom signal handlers,
-/// no pending signals/kill/rseq/exec_handoff/poll_restore_blocked).
+/// 320-byte (5 cache lines, 64-byte aligned) per-CPU seqlock cache for clean
+/// single-threaded tasks (no seccomp/pledge filters, no pending signals/kill/
+/// rseq/exec_handoff/poll_restore_blocked; custom signal handlers are permitted
+/// and tracked via `sigactions_non_dfl_mask`).
 ///
 /// Cache line 0 holds core identity & credentials (read on every syscall).
 /// Cache line 1 holds extended read-only query fields (read ONLY for `need_line1`).
 /// Cache line 2 holds `brk(0)`, capabilities, task `comm`, CPU affinity, and
 /// the non-owning `OwnerCpuMutex<Process>` pointer (read ONLY for `need_line2`).
+/// Cache line 3 holds shared-table pointers, netns, blocked-signal seq, and personality.
+/// Cache line 4 holds non-root user-ns audit identity and task `generation`
+/// (validated on switch-in to prevent PID-reuse aliasing across thread-group buckets).
 ///
 /// Writers run ONLY on the owning CPU under `interrupts::without_interrupts`
-/// (on a cache miss), so two writers can never race. Readers perform a lock-free
-/// seqlock snapshot with zero `cli`, zero `lock` RMWs, and zero writes, and
-/// validate both `pid == cached_pid` and `event_seq == SYSCALL_SLOW_EVENT_SEQ`.
+/// (on a cache miss or switch-time generation invalidation), so two writers can
+/// never race. Readers perform a lock-free seqlock snapshot with zero `cli`,
+/// zero `lock` RMWs, and zero writes, validating `pid == cached_pid` and
+/// `event_seq == syscall_slow_event_seq()` (combined global + thread-group epoch).
 #[repr(align(64))]
 struct SyscallEntryCacheSlot {
     // Cache line 0 (64 bytes)
@@ -20331,9 +20388,10 @@ struct SyscallEntryCacheSlot {
     blocked_sig_seq: AtomicU64,
     sigactions_non_dfl_mask: AtomicU64,
     personality: AtomicU64,
-    // Cache line 4 (64 bytes, touched only for non-root user namespaces)
+    // Cache line 4 (64 bytes, touched only for non-root user namespaces and switch-time generation checks)
     audit_host_euid_egid: AtomicU64,
     audit_user_ns_id: AtomicU64,
+    generation: AtomicU64,
 }
 
 const _: () = assert!(core::mem::size_of::<SyscallEntryCacheSlot>() == 320);
@@ -20375,6 +20433,7 @@ impl SyscallEntryCacheSlot {
             personality: AtomicU64::new(0),
             audit_host_euid_egid: AtomicU64::new(0),
             audit_user_ns_id: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
         }
     }
 }
@@ -20617,12 +20676,23 @@ fn try_read_syscall_entry_cache(
     })
 }
 
+#[inline]
+fn invalidate_syscall_entry_cache_slot(slot: &SyscallEntryCacheSlot) {
+    let s = slot.seq.load(Ordering::Relaxed);
+    slot.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+    core::sync::atomic::fence(Ordering::Release);
+    slot.pid.store(u64::MAX, Ordering::Relaxed);
+    slot.generation.store(0, Ordering::Relaxed);
+    slot.seq.store(s.wrapping_add(2), Ordering::Release);
+}
+
 #[cfg(target_os = "none")]
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn populate_syscall_entry_cache(
     event_seq: u64,
     pid: ProcessId,
+    generation: u64,
     tgid: ProcessId,
     ns_tgid: usize,
     ns_tid: usize,
@@ -20642,6 +20712,7 @@ fn populate_syscall_entry_cache(
             core::sync::atomic::fence(Ordering::Release);
             slot.event_seq.store(event_seq, Ordering::Relaxed);
             slot.pid.store(pid as u64, Ordering::Relaxed);
+            slot.generation.store(generation, Ordering::Relaxed);
             slot.tgid.store(tgid as u64, Ordering::Relaxed);
             slot.ns_tgid.store(ns_tgid as u64, Ordering::Relaxed);
             slot.ns_tid.store(ns_tid as u64, Ordering::Relaxed);
@@ -20755,7 +20826,7 @@ pub enum SyscallEntryState {
         /// `finish_syscall_tail` to skip the second PCB lock whenever
         /// `SYSCALL_SLOW_EVENT_SEQ` remains equal to `entry_event_seq`.
         fast_clean_tail: bool,
-        /// Global `SYSCALL_SLOW_EVENT_SEQ` snapshot paired with `fast_clean_tail`.
+        /// Combined global + thread-group `syscall_slow_event_seq()` snapshot paired with `fast_clean_tail`.
         entry_event_seq: u64,
         /// True iff this specific task currently has a ptrace tracer attached,
         /// keeping unrelated tasks on the lock-free per-CPU entry fast path.
@@ -21432,8 +21503,8 @@ impl FastLeafSlot {
 }
 
 /// Lock-free per-CPU seqlock borrow for Tier-0 leaf syscalls that validates
-/// `slot.event_seq == syscall_slow_event_seq()` ONCE at exit (same cache line
-/// as `blockers`) rather than loading `slow_event_seq` twice.
+/// `slot.event_seq == syscall_slow_event_seq_on_cpu(per_cpu)` ONCE at exit
+/// rather than loading `slow_event_seq` twice.
 #[inline(always)]
 pub fn try_borrow_fast_leaf_slot_tier0(cpu: usize, pid: ProcessId) -> Option<FastLeafSlot> {
     #[cfg(target_os = "none")]
@@ -21821,6 +21892,10 @@ pub fn syscall_entry_prepare(
         populate_current_task_proc_cache(entry_lifetime_seq, pid, Arc::as_ptr(proc_ref) as usize);
     }
     let mut proc = proc_ref.lock();
+    // Ensure this CPU is bound to `proc`'s thread-group slow-event slot before
+    // snapshotting `entry_event_seq` (covers both context switches and direct
+    // hosted-test `set_current_pid` calls).
+    cpu_local::current_cpu().set_tg_slow_event_slot(proc.thread_group.slow_event_slot());
     // Snapshot `SYSCALL_SLOW_EVENT_SEQ` under `proc.lock()` BEFORE inspecting
     // any task state so any concurrent writer (signal, kill, exec_handoff,
     // credentials, seccomp) that races after we release `proc.lock()` is
@@ -22007,11 +22082,7 @@ pub fn syscall_entry_prepare(
                     }
                     _ => u32::MAX,
                 };
-                let brk_current = if Arc::strong_count(&proc.mm) == 1 {
-                    proc.mm.try_lock().map(|m| m.brk as u64).unwrap_or(0)
-                } else {
-                    0
-                };
+                let brk_current = private_mm_brk_for_entry_cache(&proc);
                 let mut comm_bytes = [0u8; 16];
                 let name_bytes = proc.name.as_bytes();
                 let n = name_bytes.len().min(15);
@@ -22096,6 +22167,7 @@ pub fn syscall_entry_prepare(
         None
     };
 
+    let entry_generation = proc.generation;
     let fast_clean_tail = entry_clean && syscall_clean_tail_eligible_with_args(syscall_num, args);
     if fast_clean_tail {
         drop(proc);
@@ -22139,6 +22211,7 @@ pub fn syscall_entry_prepare(
             populate_syscall_entry_cache(
                 entry_event_seq,
                 pid,
+                entry_generation,
                 tgid,
                 ntgid,
                 ntid,
@@ -22148,6 +22221,8 @@ pub fn syscall_entry_prepare(
                 line2,
             );
         }
+        #[cfg(not(target_os = "none"))]
+        let _ = entry_generation;
         return SyscallEntryState::Ready {
             proc_arc: None,
             exec_handoff: false,
@@ -22214,6 +22289,7 @@ pub fn syscall_entry_prepare(
         populate_syscall_entry_cache(
             entry_event_seq,
             pid,
+            entry_generation,
             tgid,
             ntgid,
             ntid,
@@ -22223,6 +22299,8 @@ pub fn syscall_entry_prepare(
             line2,
         );
     }
+    #[cfg(not(target_os = "none"))]
+    let _ = entry_generation;
     SyscallEntryState::Ready {
         proc_arc: Some(proc_arc),
         exec_handoff,
@@ -22420,7 +22498,7 @@ pub(crate) fn request_process_exit_locked(
     }
     proc.pending_kill.store(true, Ordering::Release);
     register_emergency_alloc_pid(proc.pid);
-    bump_syscall_slow_event_seq();
+    proc.bump_task_slow_event_seq();
 
     let transitioned = needs_ready || (proc.state == ProcessState::Ready && was_stopped);
     if transitioned {
@@ -22561,6 +22639,74 @@ enum StopBarrierState {
     Fatal(i32),
 }
 
+/// Return `mm.brk` for the per-CPU syscall entry cache iff `proc` is the sole
+/// owner of its `MmState` (`Arc::strong_count(&proc.mm) == 1`); otherwise return
+/// `0` so `brk(0)` falls back to the live `MmState`.
+#[inline]
+fn private_mm_brk_for_entry_cache(proc: &Process) -> u64 {
+    if Arc::strong_count(&proc.mm) == 1 {
+        proc.mm.try_lock().map(|m| m.brk as u64).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// Share `parent.mm` with `child` under the parent's `Process` lock (e.g.
+/// `CLONE_VM`), releasing any displaced child MM charge. When `child` lives in
+/// a separate thread group (`CLONE_VM` without `CLONE_THREAD`), transitioning
+/// `Arc::strong_count(&parent.mm)` past 1 must invalidate `parent`'s cached
+/// private-MM `brk(0)` immediately so future child `brk()` bumps to the child's
+/// thread-group bucket cannot leave `parent` returning a stale break.
+pub(crate) fn share_parent_mm_locked(
+    parent: &Process,
+    child: &mut Process,
+    separate_thread_group: bool,
+) {
+    if !Arc::ptr_eq(&child.mm, &parent.mm) {
+        let live_mm = Arc::clone(&parent.mm);
+        let displaced_mm = core::mem::replace(&mut child.mm, live_mm);
+        let freed = drop_displaced(displaced_mm);
+        child.release_displaced_charge(freed);
+        if separate_thread_group {
+            parent.bump_task_slow_event_seq();
+        }
+    }
+}
+
+#[inline]
+pub(crate) fn sync_current_cpu_iretq_pending_locked(proc: &Process) {
+    cpu_local::current_cpu().set_syscall_iretq_pending(proc.ptrace_irq_rip_rflags.is_syscall());
+}
+
+#[inline]
+fn evaluate_ptrace_barrier_and_sync_iretq_locked(
+    proc: &Process,
+    pid: ProcessId,
+    generation: u64,
+) -> StopBarrierState {
+    let barrier = ptrace_barrier_state(proc, pid, generation);
+    if barrier == StopBarrierState::Resumed {
+        // A remote tracer may have staged a `PtraceRipRflags::Syscall` overlay
+        // and resumed this tracee before `prepare_switch()` ran; mirror the
+        // PCB overlay onto this CPU before returning.
+        sync_current_cpu_iretq_pending_locked(proc);
+    }
+    barrier
+}
+
+#[inline]
+fn evaluate_stop_barrier_and_sync_iretq_locked(
+    proc: &Process,
+    pid: ProcessId,
+    generation: u64,
+) -> StopBarrierState {
+    let barrier = stop_barrier_state(proc, pid, generation);
+    if barrier == StopBarrierState::Resumed {
+        sync_current_cpu_iretq_pending_locked(proc);
+    }
+    barrier
+}
+
 fn stop_barrier_state(proc: &Process, pid: ProcessId, generation: u64) -> StopBarrierState {
     // The executing stack pins this live identity through on_cpu / pending-prev.
     // Losing it cannot be recovered by returning to its old user frame.
@@ -22660,7 +22806,7 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
                         if refresh_uid_creds.is_some() {
                             StopBarrierState::Wait
                         } else {
-                            ptrace_barrier_state(&proc, pid, generation)
+                            evaluate_ptrace_barrier_and_sync_iretq_locked(&proc, pid, generation)
                         }
                     }
                     None => StopBarrierState::Wait,
@@ -22808,7 +22954,7 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
                         {
                             proc.state = ProcessState::Stopped;
                         }
-                        stop_barrier_state(&proc, pid, generation)
+                        evaluate_stop_barrier_and_sync_iretq_locked(&proc, pid, generation)
                     }
                     None => StopBarrierState::Wait,
                 };
@@ -23211,10 +23357,50 @@ pub fn set_current_pid(pid: Option<ProcessId>) {
     let raw = pid.unwrap_or(0);
     let cpu = cpu_local::current_cpu_id();
     let idx = if cpu < cpu_local::MAX_CPUS { cpu } else { 0 };
+    if pid.is_some() {
+        if let Some(slot) = SYSCALL_ENTRY_CACHE.get(idx) {
+            #[cfg(all(target_os = "none", not(feature = "host_harness")))]
+            x86_64::instructions::interrupts::without_interrupts(|| {
+                invalidate_syscall_entry_cache_slot(slot);
+            });
+            #[cfg(not(all(target_os = "none", not(feature = "host_harness"))))]
+            invalidate_syscall_entry_cache_slot(slot);
+        }
+    }
     CURRENT_PID[idx].pid.store(raw, Ordering::Relaxed);
+    let per_cpu = cpu_local::current_cpu();
+    per_cpu.set_tg_slow_event_slot(cpu_local::TG_SLOW_EVENT_SLOT_NONE);
+    per_cpu.set_syscall_iretq_pending(false);
     if raw == 0 {
         CURRENT_CGROUP_ID[idx].cgroup_id.store(0, Ordering::Relaxed);
     }
+}
+
+/// Atomically publish the incoming task's per-CPU execution context during an
+/// IRQ-disabled scheduler switch (`prepare_switch`), invalidating any cached
+/// `SYSCALL_ENTRY_CACHE` entry whose PID was recycled under a new `generation`
+/// (preventing combined `global + tg_seq` epoch aliasing across distinct
+/// thread-group buckets) while keeping same-task caches warm across idle hops.
+#[inline]
+pub fn set_current_task_context(
+    pid: ProcessId,
+    generation: u64,
+    tg_slow_event_slot: u16,
+    has_syscall_iretq: bool,
+) {
+    let cpu = cpu_local::current_cpu_id();
+    let idx = if cpu < cpu_local::MAX_CPUS { cpu } else { 0 };
+    if let Some(slot) = SYSCALL_ENTRY_CACHE.get(idx) {
+        if slot.pid.load(Ordering::Relaxed) == pid as u64
+            && slot.generation.load(Ordering::Relaxed) != generation
+        {
+            invalidate_syscall_entry_cache_slot(slot);
+        }
+    }
+    CURRENT_PID[idx].pid.store(pid, Ordering::Relaxed);
+    let per_cpu = cpu_local::current_cpu();
+    per_cpu.set_tg_slow_event_slot(tg_slow_event_slot);
+    per_cpu.set_syscall_iretq_pending(has_syscall_iretq);
 }
 
 /// Lock-free update of the current CPU's cached cgroup ID (called on context
@@ -27613,7 +27799,7 @@ impl Process {
             }
         }
         self.has_seccomp_or_pledge.store(active, Ordering::Release);
-        bump_syscall_slow_event_seq();
+        self.bump_task_slow_event_seq();
     }
 }
 
@@ -33247,28 +33433,20 @@ pub(crate) fn wake_thread_group_for_restored_wait_event(
 /// when no process is being traced.
 static ACTIVE_PTRACE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-/// Global count of tasks carrying a divergent `PtraceRipRflags::Syscall`
-/// overlay requiring an `IRETQ` syscall exit so normal syscalls pay a single
-/// atomic load and untaken branch.
+/// Per-CPU check for whether the task currently executing on THIS CPU carries
+/// a divergent `PtraceRipRflags::Syscall` overlay requiring an `IRETQ` syscall
+/// exit (replaces the old global blocker counter so ptrace/sigreturn on one CPU
+/// never penalizes other CPUs).
 #[inline(always)]
 pub fn has_pending_syscall_iretq() -> bool {
     cpu_local::has_pending_syscall_iretq()
 }
 
-#[inline]
-fn inc_pending_syscall_iretq() {
-    cpu_local::inc_pending_syscall_iretq();
-}
-
-#[inline]
-fn dec_pending_syscall_iretq() {
-    cpu_local::dec_pending_syscall_iretq();
-}
-
 /// Independent `(rip, rflags)` overlay separated from `SyscallFrame.{rcx, r11}`.
 ///
-/// `Drop` automatically maintains `PENDING_SYSCALL_IRETQ_COUNT` so a `Syscall`
-/// overlay can never leak its fast-path guard across exit, recycle, or teardown.
+/// The active CPU's `PerCpuData::syscall_iretq_pending` mirrors whether the
+/// currently scheduled task carries `Self::Syscall`, synchronized on context
+/// switch, `rt_sigreturn`, and `take_current_syscall_iretq()`.
 #[derive(Debug, PartialEq, Eq)]
 pub enum PtraceRipRflags {
     None,
@@ -33340,7 +33518,6 @@ impl PtraceRipRflags {
                 *frame_ptr = new_frame_ptr;
             }
             _ => {
-                inc_pending_syscall_iretq();
                 *self = Self::Syscall {
                     rip: new_rip,
                     rflags: new_rflags,
@@ -33387,14 +33564,6 @@ impl PtraceRipRflags {
             }
         } else {
             None
-        }
-    }
-}
-
-impl Drop for PtraceRipRflags {
-    fn drop(&mut self) {
-        if matches!(self, Self::Syscall { .. }) {
-            dec_pending_syscall_iretq();
         }
     }
 }
@@ -34125,7 +34294,7 @@ pub(crate) fn retarget_shared_signals_mask(
         }
     }
     if retargeted_any {
-        bump_syscall_slow_event_seq();
+        group.bump_slow_event_seq();
     }
     if kick {
         let _ = crate::signal::kernel_kick_published();
@@ -34866,7 +35035,7 @@ fn try_commit_reaper(
             child.exit_signal = crate::signal::Signal::SIGCHLD.as_u8();
             child.ptrace_exited_to_parent = false;
         }
-        bump_syscall_slow_event_seq();
+        child.bump_task_slow_event_seq();
         let reportable = child.state == ProcessState::Zombie
             && child.teardown_done.load(Ordering::Acquire)
             && child.tgid == child_pid
@@ -34971,7 +35140,7 @@ fn reparent_logged_leak(child_arc: &ProcessArc, child_pid: ProcessId, fallback_p
     {
         let mut child = child_arc.lock();
         child.ppid = fallback_pid;
-        bump_syscall_slow_event_seq();
+        child.bump_task_slow_event_seq();
     }
     klog_force!(
         "R171-S: orphan {} has no live reaper; ppid set to {} (logged leak)",
@@ -39935,6 +40104,322 @@ mod process_hotpath_tests {
         drop(fast_only_guard);
         assert!(!mm_arc.lock().has_uffd_inhibit());
         assert_eq!(mm_arc.lock().uffd_ranges.capacity(), 0);
+    }
+
+    #[test]
+    fn cpu_local3_foreign_thread_group_mutations_do_not_invalidate_peer_seq() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let p0 = Process::new(9801, 1, alloc::string::String::from("tenant0"), 120);
+        let p1 = Process::new(9802, 1, alloc::string::String::from("tenant1"), 120);
+        let slot0 = p0.thread_group.slow_event_slot();
+        let slot1 = p1.thread_group.slow_event_slot();
+        assert_ne!(
+            slot0, slot1,
+            "adjacent newly allocated thread groups must map to distinct slow-event buckets"
+        );
+
+        let local_cpu0 = cpu_local::PerCpuData::new();
+        local_cpu0.set_tg_slow_event_slot(slot0);
+
+        // Retry across a short uncontaminated global-epoch window so an
+        // unrelated parallel test bumping `GLOBAL_SYSCALL_SLOW_EVENT_SEQ`
+        // cannot flake this check, while any regression where tenant 1 bumps
+        // the global epoch itself fails every retry deterministically.
+        let mut verified_clean_interval = false;
+        for _ in 0..64 {
+            let tg0_before = cpu_local::tg_syscall_slow_event_seq(slot0);
+            let tg1_before = cpu_local::tg_syscall_slow_event_seq(slot1);
+            let global_before = cpu_local::global_syscall_slow_event_seq();
+            let combined0_before = cpu_local::syscall_slow_event_seq_on_cpu(&local_cpu0);
+
+            // Tenant 1 mutates its own thread-group state (signals, job control, task bump).
+            p1.bump_task_slow_event_seq();
+            p1.thread_group
+                .queue_shared(crate::signal::Signal::SIGUSR1.bit());
+
+            assert_eq!(
+                cpu_local::tg_syscall_slow_event_seq(slot0),
+                tg0_before,
+                "tenant 1 mutations must not advance tenant 0's thread-group slow-event bucket"
+            );
+            assert!(
+                cpu_local::tg_syscall_slow_event_seq(slot1).wrapping_sub(tg1_before) >= 2,
+                "tenant 1 mutations must advance tenant 1's own bucket"
+            );
+
+            let combined0_after = cpu_local::syscall_slow_event_seq_on_cpu(&local_cpu0);
+            let global_after = cpu_local::global_syscall_slow_event_seq();
+            if global_after == global_before {
+                assert_eq!(
+                    combined0_after, combined0_before,
+                    "tenant 1 queue_shared/task bump must not advance tenant 0's combined epoch"
+                );
+                verified_clean_interval = true;
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        assert!(
+            verified_clean_interval,
+            "tenant 1 mutations must leave GLOBAL_SYSCALL_SLOW_EVENT_SEQ unchanged"
+        );
+
+        // Tenant 0's own mutation advances its observed bucket and combined epoch immediately.
+        let tg0_before = cpu_local::tg_syscall_slow_event_seq(slot0);
+        let combined_before = cpu_local::syscall_slow_event_seq_on_cpu(&local_cpu0);
+        p0.bump_task_slow_event_seq();
+        assert!(cpu_local::tg_syscall_slow_event_seq(slot0).wrapping_sub(tg0_before) >= 1);
+        let combined_after = cpu_local::syscall_slow_event_seq_on_cpu(&local_cpu0);
+        assert!(
+            combined_after.wrapping_sub(combined_before) >= 1,
+            "local CPU bound to slot0 must observe its own thread-group increment"
+        );
+    }
+
+    #[test]
+    fn cpu_local3_thread_directed_signal_bumps_target_group_slow_event_seq() {
+        mm::publish_heap_budgets();
+        let target_arc = Process::try_new_pcb(
+            9803,
+            1,
+            ProcessNameSnapshot::from_parts("sigtarget", ""),
+            120,
+        )
+        .expect("sigtarget pcb");
+        let slot = {
+            let mut proc = target_arc.lock();
+            proc.blocked = crate::signal::Signal::SIGUSR1.bit();
+            proc.thread_group.slow_event_slot()
+        };
+
+        let tg_before = cpu_local::tg_syscall_slow_event_seq(slot);
+        let res = crate::signal::send_signal_full_for_test_arc(
+            &target_arc,
+            crate::signal::Signal::SIGUSR1,
+            false,
+            crate::signal::SignalScope::Thread,
+            None,
+            false,
+        );
+        assert!(
+            res.is_ok(),
+            "thread-directed SIGUSR1 should enqueue cleanly"
+        );
+        assert!(
+            target_arc
+                .lock()
+                .pending_signals
+                .is_pending(crate::signal::Signal::SIGUSR1),
+            "SIGUSR1 must be privately pending on target"
+        );
+        assert!(
+            cpu_local::tg_syscall_slow_event_seq(slot) > tg_before,
+            "thread-directed signal enqueue must advance target's thread-group slow_event_seq"
+        );
+    }
+
+    #[test]
+    fn cpu_local3_pid_reuse_with_matching_combined_seq_invalidates_entry_cache() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let cpu = cpu_local::current_cpu_id();
+        let idx = if cpu < cpu_local::MAX_CPUS { cpu } else { 0 };
+        let cache = SYSCALL_ENTRY_CACHE
+            .get(idx)
+            .expect("current cpu cache slot");
+
+        let reused_pid: ProcessId = 9804;
+        let old_gen = 1001u64;
+        let new_gen = 1002u64;
+        // Establish an authentic `global_old + tg_a == global_new + tg_b`
+        // combined-epoch collision without mutating `cache.event_seq` after
+        // seeding. Retry if an unrelated parallel test advances the global
+        // epoch during the microsecond setup window.
+        let slot_a = 1020u16;
+        let slot_b = 1021u16;
+        let probe_cpu_b = cpu_local::PerCpuData::new();
+        probe_cpu_b.set_tg_slow_event_slot(slot_b);
+
+        let mut verified_collision = false;
+        for _ in 0..64 {
+            let mut tg_a = cpu_local::tg_syscall_slow_event_seq(slot_a);
+            let tg_b = cpu_local::tg_syscall_slow_event_seq(slot_b);
+            while tg_a <= tg_b {
+                cpu_local::bump_tg_syscall_slow_event_seq(slot_a);
+                tg_a = cpu_local::tg_syscall_slow_event_seq(slot_a);
+            }
+            let delta = tg_a - tg_b;
+            let global_old = cpu_local::global_syscall_slow_event_seq();
+            let combined_old = global_old.wrapping_add(tg_a);
+
+            // Populate CPU cache as if process A (reused_pid, old_gen, slot_a) ran here.
+            let s = cache.seq.load(Ordering::Relaxed);
+            cache.seq.store(s.wrapping_add(1), Ordering::Relaxed);
+            cache.event_seq.store(combined_old, Ordering::Relaxed);
+            cache.pid.store(reused_pid as u64, Ordering::Relaxed);
+            cache.generation.store(old_gen, Ordering::Relaxed);
+            cache.seq.store(s.wrapping_add(2), Ordering::Release);
+
+            // Switching to idle and back to the SAME (pid, old_gen) preserves the warm cache.
+            set_current_pid(None);
+            set_current_task_context(reused_pid, old_gen, slot_a, false);
+            assert_eq!(cache.pid.load(Ordering::Relaxed), reused_pid as u64);
+            assert_eq!(cache.generation.load(Ordering::Relaxed), old_gen);
+
+            // Advance global seq by `delta` so slot_b's combined epoch equals `combined_old`
+            // solely via `global_new + tg_b == global_old + tg_a`.
+            for _ in 0..delta {
+                bump_syscall_slow_event_seq();
+            }
+            let combined_b_now = cpu_local::syscall_slow_event_seq_on_cpu(&probe_cpu_b);
+            if combined_b_now != combined_old {
+                // Concurrent unrelated global bump during setup: retry cleanly.
+                set_current_pid(None);
+                core::hint::spin_loop();
+                continue;
+            }
+            assert_eq!(
+                cache.event_seq.load(Ordering::Acquire),
+                combined_b_now,
+                "collision precondition: originally seeded event_seq must equal incoming task's combined epoch"
+            );
+
+            // Switch onto recycled PID with a new generation and slot_b: cache MUST be invalidated
+            // solely because `generation` changed, despite identical `(pid, event_seq)`.
+            set_current_task_context(reused_pid, new_gen, slot_b, false);
+            let combined_b_after = cpu_local::syscall_slow_event_seq_on_cpu(&probe_cpu_b);
+            assert_eq!(
+                cache.pid.load(Ordering::Relaxed),
+                u64::MAX,
+                "recycled PID with new generation must invalidate stale SYSCALL_ENTRY_CACHE slot"
+            );
+            assert_eq!(cache.generation.load(Ordering::Relaxed), 0);
+            set_current_pid(None);
+            if combined_b_after != combined_old {
+                // Global epoch moved between setup and switch: retry for an
+                // end-to-end uncontaminated collision across the switch.
+                core::hint::spin_loop();
+                continue;
+            }
+            verified_collision = true;
+            break;
+        }
+        assert!(
+            verified_collision,
+            "failed to establish uncontaminated combined-epoch collision window"
+        );
+    }
+
+    #[test]
+    fn cpu_local3_immediate_ptrace_resume_syncs_current_cpu_iretq_flag() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let pid: ProcessId = 9805;
+        let mut proc = Process::new(pid, 1, alloc::string::String::from("tracee"), 120);
+        let gen = proc.generation;
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
+        assert!(!has_pending_syscall_iretq());
+
+        // 1. Stopped tracee with staged syscall IRETQ overlay -> `Wait`, does NOT arm CPU flag yet.
+        proc.ptrace_stopped = true;
+        proc.ptrace_irq_rip_rflags
+            .set_syscall(0x40_2000, 0x346, 0xdead_beef);
+        assert_eq!(
+            evaluate_ptrace_barrier_and_sync_iretq_locked(&proc, pid, gen),
+            StopBarrierState::Wait
+        );
+        assert!(
+            !has_pending_syscall_iretq(),
+            "stopped tracee must not arm executing CPU flag before resume"
+        );
+
+        // 2. Remote tracer resumes tracee -> production barrier helper returns `Resumed`
+        //    and immediately mirrors the PCB syscall IRETQ overlay onto current CPU!
+        proc.ptrace_stopped = false;
+        assert_eq!(
+            evaluate_ptrace_barrier_and_sync_iretq_locked(&proc, pid, gen),
+            StopBarrierState::Resumed
+        );
+        assert!(
+            has_pending_syscall_iretq(),
+            "immediate ptrace resume must mirror PCB syscall IRETQ overlay onto current CPU"
+        );
+
+        // 3. Job-control stop barrier (`Wait` -> `Resumed` -> `Fatal`) exercises the exact
+        //    same production sync path, and clearing overlay resets the per-CPU flag.
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
+        proc.stopped = true;
+        assert_eq!(
+            evaluate_stop_barrier_and_sync_iretq_locked(&proc, pid, gen),
+            StopBarrierState::Wait
+        );
+        assert!(!has_pending_syscall_iretq());
+        proc.stopped = false;
+        assert_eq!(
+            evaluate_stop_barrier_and_sync_iretq_locked(&proc, pid, gen),
+            StopBarrierState::Resumed
+        );
+        assert!(has_pending_syscall_iretq());
+
+        // Pending kill transitions barrier to `Fatal` without re-arming cleared flag.
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
+        proc.pending_exit_code.store(137, Ordering::Release);
+        proc.pending_kill.store(true, Ordering::Release);
+        assert_eq!(
+            evaluate_ptrace_barrier_and_sync_iretq_locked(&proc, pid, gen),
+            StopBarrierState::Fatal(137)
+        );
+        assert_eq!(
+            evaluate_stop_barrier_and_sync_iretq_locked(&proc, pid, gen),
+            StopBarrierState::Fatal(137)
+        );
+        assert!(!has_pending_syscall_iretq());
+
+        // Clearing overlay and syncing resets the per-CPU flag.
+        proc.pending_kill.store(false, Ordering::Release);
+        proc.ptrace_irq_rip_rflags.clear();
+        assert_eq!(
+            evaluate_ptrace_barrier_and_sync_iretq_locked(&proc, pid, gen),
+            StopBarrierState::Resumed
+        );
+        assert!(!has_pending_syscall_iretq());
+    }
+
+    #[test]
+    fn cpu_local3_clone_vm_separate_group_invalidates_parent_private_brk_cache() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let parent = Process::new(9806, 1, alloc::string::String::from("clonevm_p"), 120);
+        let mut child = Process::new(9807, 9806, alloc::string::String::from("clonevm_c"), 120);
+        parent.mm.lock().brk = 0x0060_0000;
+
+        // Before CLONE_VM, parent owns its MM exclusively -> private brk(0) is cacheable.
+        assert_eq!(Arc::strong_count(&parent.mm), 1);
+        assert_eq!(private_mm_brk_for_entry_cache(&parent), 0x0060_0000);
+
+        let parent_slot = parent.thread_group.slow_event_slot();
+        let parent_cpu = cpu_local::PerCpuData::new();
+        parent_cpu.set_tg_slow_event_slot(parent_slot);
+        let parent_tg_before = cpu_local::tg_syscall_slow_event_seq(parent_slot);
+        let parent_combined_before = cpu_local::syscall_slow_event_seq_on_cpu(&parent_cpu);
+
+        // Exercise production `share_parent_mm_locked` for CLONE_VM without CLONE_THREAD:
+        // must bump parent's thread-group slow_event_seq and disable private-MM brk caching.
+        share_parent_mm_locked(&parent, &mut child, true);
+        assert!(Arc::ptr_eq(&parent.mm, &child.mm));
+        assert_eq!(Arc::strong_count(&parent.mm), 2);
+        assert!(
+            cpu_local::tg_syscall_slow_event_seq(parent_slot).wrapping_sub(parent_tg_before) >= 1,
+            "separate-group CLONE_VM must advance parent's thread-group slow_event_seq"
+        );
+        assert!(
+            cpu_local::syscall_slow_event_seq_on_cpu(&parent_cpu)
+                .wrapping_sub(parent_combined_before)
+                >= 1,
+            "separate-group CLONE_VM must invalidate parent's combined slow_event_seq"
+        );
+        assert_eq!(
+            private_mm_brk_for_entry_cache(&parent),
+            0,
+            "shared MM must no longer populate private-MM brk(0) cache"
+        );
     }
 
     #[test]
