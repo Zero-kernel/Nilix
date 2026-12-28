@@ -1238,18 +1238,18 @@ const TIER1_BITMAP: [u64; 8] = {
         90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100, 101, 103, 105, 106, 109, 112, 113, 114, 116,
         117, 118, 119, 120, 122, 123, 125, 126, 127, 128, 129, 131, 132, 134, 135, 136, 137, 138,
         139, 141, 142, 143, 144, 145, 146, 147, 148, 151, 152, 153, 154, 155, 156, 157, 158, 160,
-        161, 163, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179,
-        180, 181, 182, 183, 184, 185, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198,
-        199, 200, 201, 202, 203, 204, 205, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218,
-        219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 232, 233, 234, 235, 236, 237,
-        238, 239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 257, 258,
-        260, 261, 262, 263, 264, 265, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278,
-        279, 280, 281, 282, 283, 284, 285, 286, 287, 289, 290, 291, 292, 293, 294, 295, 296, 297,
-        298, 299, 300, 301, 302, 303, 304, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316,
-        317, 318, 320, 321, 323, 324, 326, 327, 328, 329, 330, 331, 332, 333, 334, 336, 424, 426,
-        427, 428, 429, 430, 431, 432, 433, 434, 436, 437, 438, 439, 441, 442, 443, 444, 445, 446,
-        447, 448, 449, 450, 451, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, 463, 464,
-        465, 466, 467, 468, 469, 470, 471, 472,
+        161, 164, 165, 166, 167, 168, 169, 170, 171, 172, 173, 174, 175, 176, 177, 178, 179, 180,
+        181, 182, 183, 184, 185, 187, 188, 189, 190, 191, 192, 193, 194, 195, 196, 197, 198, 199,
+        200, 201, 202, 203, 204, 205, 208, 209, 210, 211, 212, 213, 214, 215, 216, 217, 218, 219,
+        220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 232, 233, 234, 235, 236, 237, 238,
+        239, 240, 241, 242, 243, 244, 245, 246, 247, 248, 249, 250, 251, 252, 253, 257, 258, 260,
+        261, 262, 263, 264, 265, 267, 268, 269, 270, 271, 272, 273, 274, 275, 276, 277, 278, 279,
+        280, 281, 282, 283, 284, 285, 286, 287, 289, 290, 291, 292, 293, 294, 295, 296, 297, 298,
+        299, 300, 301, 302, 303, 304, 306, 307, 308, 309, 310, 311, 312, 313, 314, 315, 316, 317,
+        318, 320, 321, 323, 324, 326, 327, 328, 329, 330, 331, 332, 333, 334, 336, 424, 426, 427,
+        428, 429, 430, 431, 432, 433, 434, 436, 437, 438, 439, 441, 442, 443, 444, 445, 446, 447,
+        448, 449, 450, 451, 452, 453, 454, 455, 456, 457, 458, 459, 460, 461, 462, 463, 464, 465,
+        466, 467, 468, 469, 470, 471, 472,
     ];
     let mut bm = [0u64; 8];
     let mut i = 0;
@@ -5125,6 +5125,9 @@ fn try_dispatch_tier1_leaf(
                         && target == suid
                         && fsuid_eq_euid
                     {
+                        if (cap_eff & (1u64 << crate::process::CAP_SETUID)) != 0 {
+                            crate::process::mark_current_acct_su();
+                        }
                         Ok(0)
                     } else {
                         sys_setuid(target)
@@ -5138,6 +5141,9 @@ fn try_dispatch_tier1_leaf(
                         && target == sgid
                         && fsgid_eq_egid
                     {
+                        if (cap_eff & (1u64 << crate::process::CAP_SETGID)) != 0 {
+                            crate::process::mark_current_acct_su();
+                        }
                         Ok(0)
                     } else {
                         sys_setgid(target)
@@ -5200,6 +5206,7 @@ fn try_dispatch_tier1_leaf(
                         && setgroups_allowed
                         && (cap_eff & (1u64 << 6)) != 0
                     {
+                        crate::process::mark_current_acct_su();
                         Ok(0)
                     } else {
                         sys_setgroups(arg0 as usize, arg1 as *const u32)
@@ -5704,26 +5711,6 @@ fn try_dispatch_tier1_leaf(
                 Err(SyscallError::EPERM)
             } else {
                 Err(SyscallError::EOPNOTSUPP)
-            }
-        }
-        163 => {
-            let (cap_eff, _, _) = slot.caps();
-            let root_ns = slot.is_root_user_ns();
-            if !slot.verify_seqlock() {
-                return None;
-            }
-            if !root_ns || (cap_eff & (1u64 << 20)) == 0 {
-                Err(SyscallError::EPERM)
-            } else if arg0 == 0 {
-                Ok(0)
-            } else {
-                match validate_short_user_cstr_on_cpu(cpu, pid, arg0 as *const u8) {
-                    Some(Ok(_)) => Err(SyscallError::EOPNOTSUPP),
-                    Some(Err(e)) => Err(e),
-                    None => {
-                        with_user_path_str(arg0 as *const u8, |_| Err(SyscallError::EOPNOTSUPP))
-                    }
-                }
             }
         }
         164 => sys_settimeofday_on_cpu(cpu, pid, arg0 as *const TimeVal, arg1 as *const u8),
@@ -6293,7 +6280,7 @@ fn syscall_dispatcher_full(
                     }
                     ptrace::PtraceSyscallEntryOutcome::Fatal(exit_code) => {
                         increment_counter(TraceCounter::SyscallExit, 1);
-                        terminate_self_and_halt(pid, exit_code);
+                        crate::process::terminate_pending_exit_and_halt(pid, exit_code);
                     }
                 }
             } else {
@@ -6330,9 +6317,9 @@ fn syscall_dispatcher_full(
             // reaping can reclaim the PCB allocation and its admission slot.
             drop(entry_proc);
             if matches!(verdict.action, seccomp::SeccompAction::KillProcess) {
-                crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+                crate::process::terminate_group_with_signal_and_halt(pid, 31);
             } else {
-                terminate_self_and_halt(pid, 128 + 31);
+                crate::process::terminate_thread_with_signal_and_halt(pid, 31);
             }
         }
         seccomp::SeccompAction::Trap(trap_data) => {
@@ -7959,7 +7946,7 @@ fn finish_syscall_tail_raw(
                     ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val, &mut restart_nr)
                 {
                     increment_counter(TraceCounter::SyscallExit, 1);
-                    terminate_self_and_halt(pid, exit_code);
+                    crate::process::terminate_pending_exit_and_halt(pid, exit_code);
                 }
             }
         }
@@ -8018,7 +8005,7 @@ fn finish_syscall_tail_raw(
                             &mut no_restart,
                         ) {
                             increment_counter(TraceCounter::SyscallExit, 1);
-                            terminate_self_and_halt(pid, exit_code);
+                            crate::process::terminate_pending_exit_and_halt(pid, exit_code);
                         }
                     }
                     if let Some(handoff_arc) = get_process(pid) {
@@ -9531,6 +9518,11 @@ mod extended_syscall_tests {
             );
             assert!(seccomp::syscall_table::DispatchedSyscall::from_nr(nr).is_some());
         }
+        // Regression guard: `acct(163)` must never be short-circuited by the
+        // Tier-1 fast-leaf dispatcher (which previously stubbed it with
+        // `EOPNOTSUPP` / no-op `Ok(0)`).
+        #[cfg(not(feature = "kcov"))]
+        assert_eq!(TIER1_BITMAP[163 >> 6] & (1u64 << (163 & 63)), 0);
     }
 
     #[test]

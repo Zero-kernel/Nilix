@@ -301,9 +301,12 @@ pub fn enter_epoll_wait() -> EpollWaiterGuard {
     EpollWaiterGuard { _private: () }
 }
 
-/// IRQ-safe epoch bump: pure lock-free atomic increment for all non-epoll keys,
-/// and non-blocking `EPOLL_TABLE.try_read()` + atomic per-instance `watch_epoch`
-/// increment for `WaitKey::Epoll(_)`.
+#[cfg(test)]
+#[inline]
+pub(crate) fn active_epoll_waiters_for_test() -> usize {
+    ACTIVE_EPOLL_WAITERS.load(Ordering::SeqCst)
+}
+
 #[cfg(test)]
 static CONSOLE_STDIN_NOTIFY_COUNT: AtomicUsize = AtomicUsize::new(0);
 
@@ -312,6 +315,9 @@ pub(crate) fn console_stdin_notify_count_for_test() -> usize {
     CONSOLE_STDIN_NOTIFY_COUNT.load(Ordering::Acquire)
 }
 
+/// IRQ-safe epoch bump: pure lock-free atomic increment for all non-epoll keys,
+/// and non-blocking `EPOLL_TABLE.try_read()` + atomic per-instance `watch_epoch`
+/// increment for `WaitKey::Epoll(_)`.
 #[inline]
 pub fn bump_wait_key_epoch_irq(key: WaitKey) -> u64 {
     if let WaitKey::Epoll(ep_id) = key {

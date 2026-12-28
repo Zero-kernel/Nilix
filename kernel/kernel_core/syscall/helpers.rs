@@ -2827,7 +2827,10 @@ pub(super) fn get_vfs_lease_handle_callbacks(
 pub struct VfsCoredumpCallbacks {
     pub open: fn(&str) -> Result<crate::process::FileDescriptor, SyscallError>,
     pub write: fn(&crate::process::FileDescriptor, &[u8]) -> Result<usize, SyscallError>,
-    pub unlink: fn(&str) -> Result<(), SyscallError>,
+    /// Atomically unlink `path` ONLY if the directory entry still resolves to
+    /// the same `(fs_id, ino)` as the open coredump descriptor, preventing
+    /// removal of an unrelated replacement file if raced with rename/create.
+    pub unlink: fn(&str, &crate::process::FileDescriptor) -> Result<(), SyscallError>,
 }
 
 static VFS_COREDUMP_CALLBACKS: spin::Once<VfsCoredumpCallbacks> = spin::Once::new();
