@@ -8627,6 +8627,9 @@ pub(crate) struct BlockMountLease {
     /// Optional mounted partition `BlockDevice` handle whose open/mount holder
     /// count prevents concurrent `BLKRRPART` retirement until unmount.
     part_holder: Option<Arc<dyn BlockDevice>>,
+    /// Whether dropping this lease notifies loop autoclear (`true` for real
+    /// mounts/rescans; `false` for transient loop configuration guards).
+    notify_on_drop: bool,
 }
 
 static ACTIVE_BLOCK_MOUNTS: Mutex<[(usize, usize); 64]> = Mutex::new([(0usize, 0usize); 64]);
@@ -8643,6 +8646,34 @@ impl BlockMountLease {
         Self::acquire_inner(key, 0, None, None, exclude_single_self_writer)
     }
 
+    /// Acquire a transient mount-exclusion lease for a loop device control
+    /// transition (`LOOP_SET_FD`, `LOOP_CONFIGURE`, `LOOP_SET_STATUS64`,
+    /// `LOOP_SET_CAPACITY`, `LOOP_SET_BLOCK_SIZE`, loop `BLKRRPART`).
+    ///
+    /// Rejects any mounted filesystem on `key` or its child partitions while
+    /// permitting the caller's own `O_RDWR` loop control descriptor, and does
+    /// not spuriously trigger `LO_FLAGS_AUTOCLEAR` on drop.
+    pub(crate) fn acquire_for_loop_transition(key: usize) -> Result<Self, FsError> {
+        if key == 0 {
+            return Err(FsError::Invalid);
+        }
+        let mut slots = ACTIVE_BLOCK_MOUNTS.lock();
+        if Self::slots_contain_tree(&slots, key) {
+            return Err(FsError::Busy);
+        }
+        let Some(empty) = slots.iter_mut().find(|slot| slot.0 == 0) else {
+            return Err(FsError::NoMem);
+        };
+        *empty = (key, 0);
+        Ok(Self {
+            key,
+            parent_key: 0,
+            dm_holder: None,
+            part_holder: None,
+            notify_on_drop: false,
+        })
+    }
+
     pub(crate) fn acquire_with_parent(key: usize, parent_key: usize) -> Result<Self, FsError> {
         Self::acquire_inner(key, parent_key, None, None, false)
     }
@@ -8657,7 +8688,7 @@ impl BlockMountLease {
         key: usize,
         parent_key: usize,
     ) -> Result<Self, FsError> {
-        let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
+        let _rescan_guard = crate::loopdev::lock_block_rescan();
         if dev.as_dm_device().is_none() {
             let dm_reg = block::dm::GLOBAL_DM_REGISTRY.lock();
             if dm_reg.is_device_referenced(dev.name())
@@ -8769,6 +8800,7 @@ impl BlockMountLease {
             parent_key,
             dm_holder,
             part_holder,
+            notify_on_drop: true,
         })
     }
 
@@ -8814,8 +8846,13 @@ impl Drop for BlockMountLease {
                 }
             }
         }
-        crate::loopdev::on_block_mount_released(self.key, self.parent_key);
+        // Release partition and DM mount holders strictly BEFORE notifying
+        // loop autoclear so `try_begin_retire()` observes zero holders on the
+        // just-unmounted partition.
         Self::release_holders(&self.dm_holder, &self.part_holder);
+        if self.notify_on_drop {
+            crate::loopdev::on_block_mount_released(self.key, self.parent_key);
+        }
     }
 }
 
@@ -19407,6 +19444,10 @@ impl FileSystem for Ext2Fs {
         } else {
             tree_max.min(i64::MAX as u64)
         }
+    }
+
+    fn visit_backing_block_devices(&self, visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {
+        visit(&self.dev);
     }
 
     fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
