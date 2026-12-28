@@ -5967,10 +5967,12 @@ impl IoWqJob {
     /// successful prefix or an error returned by the user copy itself.
     fn read_once(
         &self,
+        owner: &IoUringOwnerCtx,
         desc: &FileDescriptor,
         direct: &crate::poll::OwnedDirectRw,
         buf: &mut [u8],
         blocked: &mut bool,
+        fanotify_batch_files: &mut Option<Arc<crate::process::FilesTable>>,
         copy: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
     ) -> Result<usize, SyscallError> {
         use crate::wait_key::WaitKey;
@@ -5996,9 +5998,18 @@ impl IoWqJob {
             WaitKey::Inotify(id) => crate::fs_notify::get_inotify(id)
                 .ok_or(SyscallError::EBADF)?
                 .read_with_commit_mode(buf.len(), true, &mut commit),
-            WaitKey::Fanotify(id) => crate::fs_notify::get_fanotify(id)
-                .ok_or(SyscallError::EBADF)?
-                .read_with_commit_mode(buf.len(), true, &mut commit),
+            WaitKey::Fanotify(id) => {
+                let owner_proc = owner.verify_live()?;
+                crate::fs_notify::get_fanotify(id)
+                    .ok_or(SyscallError::EBADF)?
+                    .read_with_commit_for_process_in_files(
+                        buf.len(),
+                        true,
+                        Some(owner_proc),
+                        fanotify_batch_files,
+                        &mut commit,
+                    )
+            }
             WaitKey::Userfaultfd(_) => desc
                 .as_any()
                 .downcast_ref::<crate::userfaultfd::UserfaultfdFile>()
@@ -6165,9 +6176,16 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob, blocked: &mut bool
                 return (SyscallError::ENOMEM as i32, 0);
             };
             let res = if sqe.off == u64::MAX {
-                job.read_once(desc, &direct, tmp.as_mut_slice(), blocked, &mut |chunk| {
-                    owner.copy_to_user_bytes(dst_addr, chunk)
-                })
+                let mut fanotify_batch_files = None;
+                job.read_once(
+                    owner,
+                    desc,
+                    &direct,
+                    tmp.as_mut_slice(),
+                    blocked,
+                    &mut fanotify_batch_files,
+                    &mut |chunk| owner.copy_to_user_bytes(dst_addr, chunk),
+                )
             } else if (sqe.off as i64) < 0 {
                 Err(SyscallError::EINVAL)
             } else {
@@ -6237,6 +6255,7 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob, blocked: &mut bool
             };
             let mut total = 0usize;
             let mut cur_off = sqe.off;
+            let mut fanotify_batch_files = None;
             for &(base, len) in iovecs.as_slice() {
                 if len == 0 {
                     continue;
@@ -6262,9 +6281,15 @@ fn execute_iowq_job_body(state: &IoUringState, job: &IoWqJob, blocked: &mut bool
                     );
                 };
                 let step = if cur_off == u64::MAX {
-                    job.read_once(desc, &direct, tmp.as_mut_slice(), blocked, &mut |chunk| {
-                        owner.copy_to_user_bytes(base, chunk)
-                    })
+                    job.read_once(
+                        owner,
+                        desc,
+                        &direct,
+                        tmp.as_mut_slice(),
+                        blocked,
+                        &mut fanotify_batch_files,
+                        &mut |chunk| owner.copy_to_user_bytes(base, chunk),
+                    )
                 } else if (cur_off as i64) < 0 {
                     Err(SyscallError::EINVAL)
                 } else {
