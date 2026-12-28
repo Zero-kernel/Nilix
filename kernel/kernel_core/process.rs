@@ -8990,6 +8990,57 @@ static JOB_BANKS: [Mutex<JobBank>; JOB_BANK_COUNT] = [const {
     })
 }; JOB_BANK_COUNT];
 
+/// Per-thread-group BSD process accounting (`acct(2)`) accumulators stored
+/// out-of-line in `.bss` indexed by the group's unique `JobSlot(u16)` so
+/// `ThreadGroup` stays within the 168-byte 1x boot `CoreProcess` PCB budget
+/// while keeping every accounting update lock-free and synchronized via
+/// `leave_live()` (`AcqRel`).
+struct AcctGroupAtomics {
+    start_time_ms: AtomicU64,
+    utime_ticks: AtomicU64,
+    stime_ticks: AtomicU64,
+    leader_ppid: core::sync::atomic::AtomicU32,
+    /// Bit 31 marks valid leader wait status; low 16 bits store wait status.
+    leader_wait_status: core::sync::atomic::AtomicU32,
+    /// Raw signed `i32` exit code supplied by the thread-group leader.
+    leader_raw_exit_code: core::sync::atomic::AtomicI32,
+    leader_raw_exit_valid: AtomicBool,
+    flags: core::sync::atomic::AtomicU8,
+    forked: AtomicBool,
+}
+
+impl AcctGroupAtomics {
+    const fn new() -> Self {
+        Self {
+            start_time_ms: AtomicU64::new(0),
+            utime_ticks: AtomicU64::new(0),
+            stime_ticks: AtomicU64::new(0),
+            leader_ppid: core::sync::atomic::AtomicU32::new(0),
+            leader_wait_status: core::sync::atomic::AtomicU32::new(0),
+            leader_raw_exit_code: core::sync::atomic::AtomicI32::new(0),
+            leader_raw_exit_valid: AtomicBool::new(false),
+            flags: core::sync::atomic::AtomicU8::new(0),
+            forked: AtomicBool::new(false),
+        }
+    }
+
+    #[inline]
+    fn reset(&self, start_time_ms: u64) {
+        self.start_time_ms.store(start_time_ms, Ordering::Release);
+        self.utime_ticks.store(0, Ordering::Release);
+        self.stime_ticks.store(0, Ordering::Release);
+        self.leader_ppid.store(0, Ordering::Release);
+        self.leader_wait_status.store(0, Ordering::Release);
+        self.leader_raw_exit_code.store(0, Ordering::Release);
+        self.leader_raw_exit_valid.store(false, Ordering::Release);
+        self.flags.store(0, Ordering::Release);
+        self.forked.store(false, Ordering::Release);
+    }
+}
+
+static ACCT_GROUP_SLOTS: [AcctGroupAtomics; PROCESS_ARC_CHARGE_SLOTS] =
+    [const { AcctGroupAtomics::new() }; PROCESS_ARC_CHARGE_SLOTS];
+
 #[derive(Debug)]
 struct JobSlot(u16);
 
@@ -9007,10 +9058,16 @@ impl JobSlot {
                 Some(Self((bank * 64 + bit) as u16))
             });
             if let Some(slot) = slot {
+                slot.acct().reset(time::current_timestamp_ms());
                 return Ok(slot);
             }
         }
         Err(mm::HeapAdmissionError::ClassLimit)
+    }
+
+    #[inline]
+    fn acct(&self) -> &'static AcctGroupAtomics {
+        &ACCT_GROUP_SLOTS[self.0 as usize]
     }
 
     #[inline]
@@ -9025,6 +9082,7 @@ impl JobSlot {
 impl Drop for JobSlot {
     fn drop(&mut self) {
         let index = self.0 as usize;
+        ACCT_GROUP_SLOTS[index].reset(0);
         with_irq_safe_lock(&JOB_BANKS[index / 64], |state| {
             let bit = index % 64;
             state.jobs[bit] = JobGroup::NONE;
@@ -9235,22 +9293,6 @@ pub struct ThreadGroup {
     children_maxrss_kb: core::sync::atomic::AtomicU32,
     /// Peak resident memory (KiB) captured for this thread group before teardown.
     exit_maxrss_kb: core::sync::atomic::AtomicU32,
-    /// BSD process accounting (`acct(2)`) thread-group accumulators synchronized
-    /// via `leave_live()` (`AcqRel`) so the last live member observes complete
-    /// group CPU time, leader birth time, flags, and exit status.
-    acct_start_time_ms: AtomicU64,
-    acct_utime_ticks: AtomicU64,
-    acct_stime_ticks: AtomicU64,
-    acct_leader_ppid: core::sync::atomic::AtomicU32,
-    /// Bit 31 marks valid leader wait status; low 16 bits store wait status.
-    acct_leader_wait_status: core::sync::atomic::AtomicU32,
-    /// Raw signed `i32` exit code supplied by the thread-group leader (separate
-    /// from Linux's 8-bit wait-status byte so PID 1's `CI-EXIT` completion code
-    /// matches `Process 1 exited/terminated with code <N>` for all `i32` values).
-    acct_leader_raw_exit_code: core::sync::atomic::AtomicI32,
-    acct_leader_raw_exit_valid: AtomicBool,
-    acct_flags: core::sync::atomic::AtomicU8,
-    acct_forked: AtomicBool,
     /// Owner-bound deferred CPU-itimer tick debt (milliseconds) accumulated when
     /// an IRQ tick contended on `CPU_ITIMER_SLOTS[slot].state`:
     /// low 16 bits = `ITIMER_VIRTUAL` ms, high 16 bits = `ITIMER_PROF` ms.
@@ -9321,15 +9363,6 @@ impl ThreadGroup {
             children_stime_ticks: core::sync::atomic::AtomicU32::new(0),
             children_maxrss_kb: core::sync::atomic::AtomicU32::new(0),
             exit_maxrss_kb: core::sync::atomic::AtomicU32::new(0),
-            acct_start_time_ms: AtomicU64::new(time::current_timestamp_ms()),
-            acct_utime_ticks: AtomicU64::new(0),
-            acct_stime_ticks: AtomicU64::new(0),
-            acct_leader_ppid: core::sync::atomic::AtomicU32::new(0),
-            acct_leader_wait_status: core::sync::atomic::AtomicU32::new(0),
-            acct_leader_raw_exit_code: core::sync::atomic::AtomicI32::new(0),
-            acct_leader_raw_exit_valid: AtomicBool::new(false),
-            acct_flags: core::sync::atomic::AtomicU8::new(0),
-            acct_forked: AtomicBool::new(false),
             itimer_debt_ms: core::sync::atomic::AtomicU32::new(0),
             cpu_itimer_slot: core::sync::atomic::AtomicU8::new(CPU_ITIMER_SLOT_NONE),
             itimer_pending_sigs: core::sync::atomic::AtomicU8::new(0),
@@ -9384,17 +9417,7 @@ impl ThreadGroup {
         self.children_stime_ticks.store(0, Ordering::Release);
         self.children_maxrss_kb.store(0, Ordering::Release);
         self.exit_maxrss_kb.store(0, Ordering::Release);
-        self.acct_start_time_ms
-            .store(time::current_timestamp_ms(), Ordering::Release);
-        self.acct_utime_ticks.store(0, Ordering::Release);
-        self.acct_stime_ticks.store(0, Ordering::Release);
-        self.acct_leader_ppid.store(0, Ordering::Release);
-        self.acct_leader_wait_status.store(0, Ordering::Release);
-        self.acct_leader_raw_exit_code.store(0, Ordering::Release);
-        self.acct_leader_raw_exit_valid
-            .store(false, Ordering::Release);
-        self.acct_flags.store(0, Ordering::Release);
-        self.acct_forked.store(false, Ordering::Release);
+        self.job.acct().reset(time::current_timestamp_ms());
         self.disarm_cpu_itimers();
     }
 
@@ -9885,9 +9908,10 @@ impl ThreadGroup {
         self.ctty.store(parent.ctty_raw(), Ordering::Release);
         if !core::ptr::eq(self, parent) {
             self.has_execed.store(false, Ordering::Release);
-            self.acct_forked.store(true, Ordering::Release);
-            self.acct_flags.store(0, Ordering::Release);
-            self.acct_start_time_ms
+            let acct = self.job.acct();
+            acct.forked.store(true, Ordering::Release);
+            acct.flags.store(0, Ordering::Release);
+            acct.start_time_ms
                 .store(time::current_timestamp_ms(), Ordering::Release);
         }
         self.job_wait_state.store(0, Ordering::Release);
@@ -9931,52 +9955,59 @@ impl ThreadGroup {
     #[inline]
     pub fn mark_execed(&self) {
         self.has_execed.store(true, Ordering::Release);
-        self.acct_forked.store(false, Ordering::Release);
+        self.job.acct().forked.store(false, Ordering::Release);
     }
 
     #[cfg(test)]
     #[inline]
     pub fn set_acct_start_time_ms(&self, created_ms: u64) {
-        self.acct_start_time_ms.store(created_ms, Ordering::Release);
+        self.job
+            .acct()
+            .start_time_ms
+            .store(created_ms, Ordering::Release);
     }
 
     #[inline]
     pub fn acct_start_time_ms(&self) -> u64 {
-        self.acct_start_time_ms.load(Ordering::Acquire)
+        self.job.acct().start_time_ms.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn mark_acct_su(&self) {
-        self.acct_flags.fetch_or(crate::acct::ASU, Ordering::AcqRel);
+        self.job
+            .acct()
+            .flags
+            .fetch_or(crate::acct::ASU, Ordering::AcqRel);
     }
 
     #[inline]
     pub fn record_acct_flags(&self, bits: u8) {
-        self.acct_flags.fetch_or(bits, Ordering::AcqRel);
+        self.job.acct().flags.fetch_or(bits, Ordering::AcqRel);
     }
 
     #[inline]
     pub fn acct_flags(&self) -> u8 {
-        self.acct_flags.load(Ordering::Acquire)
+        self.job.acct().flags.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn is_acct_forked(&self) -> bool {
-        self.acct_forked.load(Ordering::Acquire)
+        self.job.acct().forked.load(Ordering::Acquire)
     }
 
     #[inline]
     pub fn record_acct_member_ticks(&self, user_ticks: u64, sys_ticks: u64) {
+        let acct = self.job.acct();
         if user_ticks != 0 {
-            let _ = self
-                .acct_utime_ticks
+            let _ = acct
+                .utime_ticks
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                     Some(v.saturating_add(user_ticks))
                 });
         }
         if sys_ticks != 0 {
-            let _ = self
-                .acct_stime_ticks
+            let _ = acct
+                .stime_ticks
                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                     Some(v.saturating_add(sys_ticks))
                 });
@@ -9985,33 +10016,33 @@ impl ThreadGroup {
 
     #[inline]
     pub fn acct_ticks(&self) -> (u64, u64) {
+        let acct = self.job.acct();
         (
-            self.acct_utime_ticks.load(Ordering::Acquire),
-            self.acct_stime_ticks.load(Ordering::Acquire),
+            acct.utime_ticks.load(Ordering::Acquire),
+            acct.stime_ticks.load(Ordering::Acquire),
         )
     }
 
     #[inline]
     pub fn record_acct_leader_exit(&self, ppid: ProcessId, wait_status: i32, raw_exit_code: i32) {
-        self.acct_leader_ppid
+        let acct = self.job.acct();
+        acct.leader_ppid
             .store(ppid.min(u32::MAX as usize) as u32, Ordering::Release);
         let encoded = (1u32 << 31) | ((wait_status as u32) & 0xffff);
-        self.acct_leader_wait_status
-            .store(encoded, Ordering::Release);
-        self.acct_leader_raw_exit_code
+        acct.leader_wait_status.store(encoded, Ordering::Release);
+        acct.leader_raw_exit_code
             .store(raw_exit_code, Ordering::Release);
-        self.acct_leader_raw_exit_valid
-            .store(true, Ordering::Release);
+        acct.leader_raw_exit_valid.store(true, Ordering::Release);
     }
 
     #[inline]
     pub fn acct_leader_ppid(&self) -> ProcessId {
-        self.acct_leader_ppid.load(Ordering::Acquire) as ProcessId
+        self.job.acct().leader_ppid.load(Ordering::Acquire) as ProcessId
     }
 
     #[inline]
     pub fn acct_leader_wait_status(&self) -> Option<i32> {
-        let raw = self.acct_leader_wait_status.load(Ordering::Acquire);
+        let raw = self.job.acct().leader_wait_status.load(Ordering::Acquire);
         if (raw & (1u32 << 31)) != 0 {
             Some((raw & 0xffff) as i32)
         } else {
@@ -10021,8 +10052,9 @@ impl ThreadGroup {
 
     #[inline]
     pub fn acct_leader_raw_exit_code(&self) -> Option<i32> {
-        if self.acct_leader_raw_exit_valid.load(Ordering::Acquire) {
-            Some(self.acct_leader_raw_exit_code.load(Ordering::Acquire))
+        let acct = self.job.acct();
+        if acct.leader_raw_exit_valid.load(Ordering::Acquire) {
+            Some(acct.leader_raw_exit_code.load(Ordering::Acquire))
         } else {
             None
         }
@@ -38743,6 +38775,10 @@ mod process_hotpath_tests {
         assert!(
             core::mem::size_of::<MmState>() <= 888,
             "MmState size must stay within the 888-byte 1x boot CoreProcess budget"
+        );
+        assert!(
+            core::mem::size_of::<ThreadGroup>() <= 168,
+            "ThreadGroup size must stay within the 168-byte 1x boot CoreProcess budget"
         );
     }
 
