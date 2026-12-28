@@ -144,7 +144,12 @@ impl FsWriteState {
 const LIFECYCLE_PHASE_SHIFT: u32 = 62;
 const LIFECYCLE_REBOOT_BIT: u64 = 1u64 << 61;
 const LIFECYCLE_PUBLISHED_BIT: u64 = 1u64 << 60;
-const LIFECYCLE_OWNER_MASK: u64 = (1u64 << 60) - 1;
+/// Set exclusively on `PENDING -> FINALIZING` claims ([`FsLifecycle::try_claim_pending`])
+/// so [`Vfs::drain_pending_fs_shutdowns`] distinguishes pending-derived finalizers
+/// (which carry a live FIFO `pending_seq`) from direct `ACTIVE -> FINALIZING` batch
+/// claims (ordinary `umount` / idle `MNT_DETACH`).
+const LIFECYCLE_FROM_PENDING_BIT: u64 = 1u64 << 59;
+const LIFECYCLE_OWNER_MASK: u64 = (1u64 << 59) - 1;
 const LIFECYCLE_PHASE_MASK: u64 = 3u64 << LIFECYCLE_PHASE_SHIFT;
 const LIFECYCLE_PHASE_ACTIVE: u64 = 0u64 << LIFECYCLE_PHASE_SHIFT;
 const LIFECYCLE_PHASE_FINALIZING: u64 = 1u64 << LIFECYCLE_PHASE_SHIFT;
@@ -475,11 +480,12 @@ impl FsLifecycle {
         NEXT_PENDING_SHUTDOWN_SEQ.load(Ordering::Acquire)
     }
 
-    /// Classify the lifecycle phase and `LIFECYCLE_REBOOT_BIT` from a single
-    /// `Acquire` load so concurrent drainers cannot miss a `PENDING -> FINALIZING`
-    /// transition between separate phase reads.
+    /// Classify the lifecycle phase, `LIFECYCLE_REBOOT_BIT`, and
+    /// `LIFECYCLE_FROM_PENDING_BIT` from a single `Acquire` load so concurrent
+    /// drainers cannot miss a `PENDING -> FINALIZING` transition or confuse a
+    /// direct `ACTIVE -> FINALIZING` batch claim with a pending-derived finalizer.
     #[inline]
-    pub(crate) fn phase_snapshot(&self) -> (LifecyclePhaseSnapshot, bool) {
+    pub(crate) fn phase_snapshot(&self) -> (LifecyclePhaseSnapshot, bool, bool) {
         let raw = self.state.load(Ordering::Acquire);
         let phase = match raw & LIFECYCLE_PHASE_MASK {
             LIFECYCLE_PHASE_ACTIVE => LifecyclePhaseSnapshot::Active,
@@ -487,7 +493,11 @@ impl FsLifecycle {
             LIFECYCLE_PHASE_FINALIZING => LifecyclePhaseSnapshot::Finalizing,
             _ => LifecyclePhaseSnapshot::Finalized,
         };
-        (phase, (raw & LIFECYCLE_REBOOT_BIT) != 0)
+        (
+            phase,
+            (raw & LIFECYCLE_REBOOT_BIT) != 0,
+            (raw & LIFECYCLE_FROM_PENDING_BIT) != 0,
+        )
     }
 
     #[inline]
@@ -523,21 +533,22 @@ impl FsLifecycle {
                 .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
                 .map(|_| ());
         };
-        // Increment `pending_counter` and stamp monotonic `pending_seq` BEFORE
-        // publishing `PENDING(0)` via Release CAS so any reader observing
-        // `is_pending()` sees a strictly ordered non-zero `pending_seq` and
-        // `pending_counter` never underflows on concurrent claim.
+        // Increment `pending_counter` BEFORE publishing `PENDING(0)` via
+        // Release CAS so `pending_counter` never underflows on concurrent claim,
+        // and stamp `pending_seq` ONLY AFTER winning the CAS so a losing/failed
+        // CAS can never leave a stale non-zero `pending_seq` on an `ACTIVE`
+        // lifecycle or overwrite a later winning sequence.
         counter.inc();
-        // Order-only FIFO sequence for deferred shutdown draining, never an identity.
-        // lint-fetch-add: allow
-        let seq = NEXT_PENDING_SHUTDOWN_SEQ.fetch_add(1, Ordering::AcqRel);
-        self.pending_seq.store(seq, Ordering::Relaxed);
         let next = LIFECYCLE_PHASE_PENDING | LIFECYCLE_PUBLISHED_BIT | reboot_bit;
         match self
             .state
             .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
         {
             Ok(_) => {
+                // Order-only FIFO sequence for deferred shutdown draining, never an identity.
+                // lint-fetch-add: allow
+                let seq = NEXT_PENDING_SHUTDOWN_SEQ.fetch_add(1, Ordering::AcqRel);
+                self.pending_seq.store(seq, Ordering::Release);
                 kernel_core::bdi_flush::note_pending_fs_shutdown();
                 Ok(())
             }
@@ -944,9 +955,18 @@ impl FsLifecycle {
                     if reboot_bit != 0 || self.has_detach_order_hold() {
                         return PendingClaim::WaitBusy;
                     }
+                    // Wait for the sole `-> PENDING` CAS winner's immediate
+                    // `pending_seq` stamp before transitioning to `FINALIZING`.
+                    if self.pending_seq.load(Ordering::Acquire) == 0 {
+                        core::hint::spin_loop();
+                        cur = self.state.load(Ordering::Acquire);
+                        continue;
+                    }
                     match self.state.compare_exchange_weak(
                         cur,
-                        LIFECYCLE_PHASE_FINALIZING | LIFECYCLE_PUBLISHED_BIT,
+                        LIFECYCLE_PHASE_FINALIZING
+                            | LIFECYCLE_PUBLISHED_BIT
+                            | LIFECYCLE_FROM_PENDING_BIT,
                         Ordering::AcqRel,
                         Ordering::Acquire,
                     ) {

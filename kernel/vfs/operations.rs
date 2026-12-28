@@ -3528,10 +3528,14 @@ impl Vfs {
                 let mut best_pending: Option<(u64, Arc<dyn FileSystem>, Arc<path::FsLifecycle>)> =
                     None;
                 let mut min_finalizing: Option<(u64, Arc<path::FsLifecycle>)> = None;
+                let mut saw_unstamped_pending = false;
                 for entry in registry.values() {
-                    let (phase, reboot_syncing) = entry.lifecycle.phase_snapshot();
+                    let (phase, reboot_syncing, from_pending) = entry.lifecycle.phase_snapshot();
                     match phase {
                         path::LifecyclePhaseSnapshot::Finalizing => {
+                            if !from_pending {
+                                continue;
+                            }
                             let seq = entry.lifecycle.pending_seq();
                             if seq != 0
                                 && min_finalizing
@@ -3545,18 +3549,20 @@ impl Vfs {
                             if entry.lifecycle.has_detach_order_hold() {
                                 continue;
                             }
+                            let seq = entry.lifecycle.pending_seq();
+                            if seq == 0 {
+                                saw_unstamped_pending = true;
+                                continue;
+                            }
                             if reboot_syncing {
-                                let seq = entry.lifecycle.pending_seq();
-                                if seq != 0
-                                    && min_finalizing
-                                        .as_ref()
-                                        .is_none_or(|(fin_seq, _)| seq < *fin_seq)
+                                if min_finalizing
+                                    .as_ref()
+                                    .is_none_or(|(fin_seq, _)| seq < *fin_seq)
                                 {
                                     min_finalizing = Some((seq, Arc::clone(&entry.lifecycle)));
                                 }
                                 continue;
                             }
-                            let seq = entry.lifecycle.pending_seq();
                             if best_pending
                                 .as_ref()
                                 .is_none_or(|(best_seq, _, _)| seq < *best_seq)
@@ -3579,7 +3585,7 @@ impl Vfs {
                         | path::LifecyclePhaseSnapshot::Finalized => {}
                     }
                 }
-                if path::FsLifecycle::current_pending_seq() != seq_before {
+                if saw_unstamped_pending || path::FsLifecycle::current_pending_seq() != seq_before {
                     DrainStep::Retry
                 } else {
                     match best_pending {
@@ -67937,15 +67943,15 @@ mod tests {
             // lint-fallible: INFALLIBLE-OK(hosted unit test thread join)
             t_rb.join().expect("join reboot A");
             vfs.drain_pending_fs_shutdowns();
-            let entries = log.lock();
-            let pos_c = entries.iter().position(|&t| t == "C").expect("C synced");
-            let last_a = entries.iter().rposition(|&t| t == "A").expect("A synced");
-            assert!(
-                pos_c < last_a,
-                "child C must finish before ancestor A terminal shutdown: {:?}",
-                *entries
+            assert_eq!(
+                log.lock().as_slice(),
+                &["Q", "C", "A", "A"],
+                "Q must drain reentrantly, C must complete before A active+terminal shutdowns"
             );
-            assert!(entries.contains(&"Q"), "unrelated Q must also finalize");
+            assert!(
+                a_lc.is_finalized(),
+                "ancestor A must reach FINALIZED after terminal shutdown"
+            );
         }
 
         // 15. Round-5 Angle A MAJOR #2: Dropping a recursive `PinnedMountTree`
