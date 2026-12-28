@@ -7489,7 +7489,7 @@ impl Inode for ProcSysKernelDirInode {
                 19,
                 DirEntry {
                     name: crate::types::try_dirent_name("perf_event_paranoid")?,
-                    ino: 85,
+                    ino: PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO,
                     file_type: FileType::Regular,
                 },
             ))),
@@ -7506,7 +7506,11 @@ impl Inode for ProcSysKernelDirInode {
     }
 }
 
-/// `/proc/sys/kernel/perf_event_paranoid` sysctl file (inode 85).
+/// Unique procfs inode number for `/proc/sys/kernel/perf_event_paranoid`
+/// (distinct from `/proc/sys/user/max_*_namespaces` inodes 85..=92).
+const PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO: u64 = 93;
+
+/// `/proc/sys/kernel/perf_event_paranoid` sysctl file.
 struct ProcPerfEventParanoidInode {
     fs_id: u64,
     _heap_charge: Option<HeapCharge>,
@@ -7514,7 +7518,7 @@ struct ProcPerfEventParanoidInode {
 
 impl Inode for ProcPerfEventParanoidInode {
     fn ino(&self) -> u64 {
-        85
+        PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO
     }
 
     fn fs_id(&self) -> u64 {
@@ -7524,7 +7528,7 @@ impl Inode for ProcPerfEventParanoidInode {
     fn stat(&self) -> Result<Stat, FsError> {
         Ok(Stat {
             dev: self.fs_id,
-            ino: 85,
+            ino: PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO,
             mode: FileMode::regular(0o644),
             nlink: 1,
             uid: 0,
@@ -14776,5 +14780,49 @@ mod thread_listing_tests {
                 table[pid] = None;
             }
         }
+    }
+
+    #[test]
+    fn proc_sys_kernel_perf_event_paranoid_has_unique_inode_identity() {
+        let fs = ProcFs::try_new().expect("procfs");
+        let root = fs.root_inode();
+        let sys = fs.lookup(&root, "sys").expect("lookup sys");
+        let kernel_dir = fs.lookup(&sys, "kernel").expect("lookup kernel");
+        let user_dir = fs.lookup(&sys, "user").expect("lookup user");
+
+        let paranoid_inode = fs
+            .lookup(&kernel_dir, "perf_event_paranoid")
+            .expect("lookup perf_event_paranoid");
+        let userns_inode = fs
+            .lookup(&user_dir, "max_user_namespaces")
+            .expect("lookup max_user_namespaces");
+
+        let paranoid_stat = paranoid_inode.stat().expect("stat perf_event_paranoid");
+        let userns_stat = userns_inode.stat().expect("stat max_user_namespaces");
+
+        assert_eq!(
+            paranoid_inode.ino(),
+            PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO
+        );
+        assert_eq!(paranoid_stat.ino, PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO);
+        assert_ne!(
+            (paranoid_stat.dev, paranoid_stat.ino),
+            (userns_stat.dev, userns_stat.ino),
+            "/proc/sys/kernel/perf_event_paranoid must not collide with /proc/sys/user/max_user_namespaces"
+        );
+
+        let mut found_dirent_ino = None;
+        let mut off = 0usize;
+        while let Some((next, entry)) = kernel_dir.readdir(off).expect("readdir kernel") {
+            if entry.name == "perf_event_paranoid" {
+                found_dirent_ino = Some(entry.ino);
+                break;
+            }
+            off = next;
+        }
+        assert_eq!(
+            found_dirent_ino,
+            Some(PROC_SYS_KERNEL_PERF_EVENT_PARANOID_INO)
+        );
     }
 }

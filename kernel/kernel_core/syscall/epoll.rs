@@ -75,12 +75,15 @@ fn resolve_epoll_fd(
 /// Classify a watched target `fd` under an already-held `Process` lock, returning
 /// `(owner_tgid, WaitKey, EpollTarget, Option<Arc<PerfEventFdOwner>>)`.
 ///
-/// The optional fourth element pins the `PerfEventFdOwner` obtained from the exact
-/// same FD-table snapshot as `EpollTarget` (only when `pin_perf_owner == true` and
-/// the target is a `PerfEventFile`) so the epoll watch keeps the perf event owner
-/// alive across individual FD closures until `PerfEventFdOwner::drop` runs
-/// `detach_watches_for_wait_key` on final owner destruction. Rejects regular
-/// files/directories (`PollArm::AlwaysReady`) with `EPERM` per Linux `epoll_ctl(2)`.
+/// The optional fourth element is a temporary classification pin obtained from
+/// the exact same FD-table snapshot as `EpollTarget` (only when
+/// `pin_perf_owner == true` and the target is a `PerfEventFile`) so a racing
+/// `close(perf_fd)` cannot invoke `PerfEventFdOwner::drop` /
+/// `detach_watches_for_wait_key` until `epoll_ctl_add()` finishes installing
+/// the watch; the pin is dropped immediately after `epoll_ctl_add()`, while the
+/// installed `OwnedPollProbe` retains only a `Weak<PerfEventState>`. Rejects
+/// regular files/directories (`PollArm::AlwaysReady`) with `EPERM` per Linux
+/// `epoll_ctl(2)`.
 type ClassifiedEpollTarget = (
     ProcessId,
     WaitKey,

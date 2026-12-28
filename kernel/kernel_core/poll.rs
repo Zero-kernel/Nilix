@@ -96,6 +96,8 @@ pub struct OwnedPollProbe {
     clone_owner: unsafe fn(*const ()) -> *const (),
     drop_owner: unsafe fn(*const ()),
     readiness_epoch: Option<unsafe fn(*const ()) -> u64>,
+    readiness_snapshot: Option<unsafe fn(*const ()) -> (PollStatus, u64)>,
+    terminal_retire_gen: Option<unsafe fn(*const ()) -> Option<u64>>,
     lockfree: bool,
 }
 
@@ -128,6 +130,8 @@ impl OwnedPollProbe {
             clone_owner,
             drop_owner,
             readiness_epoch: None,
+            readiness_snapshot: None,
+            terminal_retire_gen: None,
             lockfree: false,
         }
     }
@@ -157,6 +161,8 @@ impl OwnedPollProbe {
             clone_owner,
             drop_owner,
             readiness_epoch: None,
+            readiness_snapshot: None,
+            terminal_retire_gen: None,
             lockfree: true,
         }
     }
@@ -178,9 +184,60 @@ impl OwnedPollProbe {
         self
     }
 
+    /// Attach a coherent single-load `(PollStatus, exact_monotonic_epoch)`
+    /// snapshot callback so `EPOLLET` edge detection and readiness bits always
+    /// come from one atomic state observation (eliminating publication skew
+    /// between ring head / terminal HUP and generation counters).
+    ///
+    /// # Safety
+    ///
+    /// `readiness_snapshot` must operate solely on the same live allocation as
+    /// `ptr` and perform only lock-free atomic loads.
+    #[inline]
+    pub unsafe fn with_readiness_snapshot(
+        mut self,
+        readiness_snapshot: unsafe fn(*const ()) -> (PollStatus, u64),
+    ) -> Self {
+        self.readiness_snapshot = Some(readiness_snapshot);
+        self
+    }
+
+    /// Attach a lock-free terminal retirement detector returning `Some(retire_gen)`
+    /// strictly when the underlying object has permanently retired (and `None`
+    /// while live, even if an unmapped perf ring currently reports `POLLHUP`).
+    ///
+    /// # Safety
+    ///
+    /// `terminal_retire_gen` must operate solely on the same live allocation as
+    /// `ptr` and perform only lock-free atomic loads.
+    #[inline]
+    pub unsafe fn with_terminal_retire_gen(
+        mut self,
+        terminal_retire_gen: unsafe fn(*const ()) -> Option<u64>,
+    ) -> Self {
+        self.terminal_retire_gen = Some(terminal_retire_gen);
+        self
+    }
+
     #[inline]
     pub fn readiness_epoch(&self) -> Option<u64> {
         self.readiness_epoch.map(|f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn has_exact_monotonic_epoch(&self) -> bool {
+        self.readiness_snapshot.is_some() || self.readiness_epoch.is_some()
+    }
+
+    #[inline]
+    pub fn poll_status_read_with_epoch(&self) -> Option<(PollStatus, u64)> {
+        self.readiness_snapshot.map(|f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn terminal_retire_gen(&self) -> Option<u64> {
+        self.terminal_retire_gen
+            .and_then(|f| unsafe { f(self.ptr) })
     }
 
     #[inline]
@@ -210,6 +267,8 @@ impl Clone for OwnedPollProbe {
             clone_owner: self.clone_owner,
             drop_owner: self.drop_owner,
             readiness_epoch: self.readiness_epoch,
+            readiness_snapshot: self.readiness_snapshot,
+            terminal_retire_gen: self.terminal_retire_gen,
             lockfree: self.lockfree,
         }
     }

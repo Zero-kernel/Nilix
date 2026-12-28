@@ -1034,6 +1034,11 @@ struct WorkqueueCore {
     /// Dedicated wait queue owned by this workqueue for worker sleep, `flush`,
     /// `cancel_work_sync`, and `drain_and_destroy` waits.
     wait_q: net::WaitQueue,
+    /// Lock-free deferred worker-wake latch set by `try_queue_work_nosleep`
+    /// and drained in sleepable process context by `drain_deferred_workqueue_wakes`
+    /// so `try_queue_work_nosleep` NEVER invokes blocking `wait_q.wake_all()`
+    /// (`SOCKET_WAITERS`/`PROCESS_TABLE`/`Process` locks).
+    deferred_wake_pending: AtomicBool,
     workers_started: AtomicBool,
     starting_workers: AtomicBool,
     /// Set when the last backing worker exited abnormally while work remained,
@@ -1063,6 +1068,9 @@ static NEXT_WORK_ID: AtomicU64 = AtomicU64::new(1);
 /// Earliest known delayed-work deadline across all registered workqueues
 /// (`u64::MAX` when no delayed work is armed). Read lock-free from timer IRQ.
 static NEXT_DELAYED_DEADLINE_MS: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Global lock-free hint that at least one workqueue has a pending deferred
+/// process-context worker wakeup from `try_queue_work_nosleep`.
+static WORKQUEUE_DEFERRED_WAKES_PENDING: AtomicBool = AtomicBool::new(false);
 
 struct RespawnEntry {
     core: Arc<WorkqueueCore>,
@@ -1593,6 +1601,7 @@ impl WorkqueueCore {
             auto_start_workers,
             inner: Mutex::new(inner),
             wait_q: net::WaitQueue::new(HeapClass::Scheduler),
+            deferred_wake_pending: AtomicBool::new(false),
             workers_started: AtomicBool::new(false),
             starting_workers: AtomicBool::new(false),
             needs_worker_respawn: AtomicBool::new(false),
@@ -1919,9 +1928,13 @@ impl WorkqueueCore {
     ///
     /// Never calls `ensure_auto_workers()`, never spawns or waits for worker
     /// kthreads, never blocks on `self.inner`, never allocates heap storage
-    /// (requires pre-reserved capacity), and never invokes blocking wait-key
-    /// notification. Returns an error if any precondition is not met so the
-    /// caller can retain a deferred retry bit.
+    /// (requires pre-reserved capacity), and NEVER invokes blocking
+    /// `self.wait_q.wake_all()` (`SOCKET_WAITERS`/`PROCESS_TABLE`/`Process`
+    /// locks). Advances `self.wait_q`'s lock-free epoch immediately, performs
+    /// non-blocking `try_notify_wait_key`, and arms a deferred process-context
+    /// worker wakeup drained by `drain_deferred_workqueue_wakes()`. Returns an
+    /// error if any precondition is not met so the caller can retain a deferred
+    /// retry bit.
     fn try_queue_work_nosleep(
         self: &Arc<Self>,
         func: WorkFn,
@@ -1957,8 +1970,17 @@ impl WorkqueueCore {
                 })
                 .map_err(|_| WorkqueueError::OutOfMemory)?;
         }
-        self.wait_q.wake_all();
+        // Strictly lock-free wake epoch bump + non-blocking wait-key notify +
+        // deferred process-context `wait_q.wake_all()` handoff (never touches
+        // blocking `SOCKET_WAITERS`, `PROCESS_TABLE`, or `Process` locks).
+        self.wait_q.bump_wake_epoch();
         let _ = crate::wait_key::try_notify_wait_key(self.wait_key());
+        self.deferred_wake_pending.store(true, Ordering::Release);
+        WORKQUEUE_DEFERRED_WAKES_PENDING.store(true, Ordering::Release);
+        crate::scheduler_hook::notify_deferred_work(
+            crate::scheduler_hook::DEFERRED_BIT_PERF_PROCESS_WORK,
+        );
+        crate::request_resched_from_irq();
         Ok(id)
     }
 
@@ -2740,6 +2762,38 @@ fn poll_delayed_registry_at(registry: &Mutex<DelayedWqRegistry>, now_ms: u64) ->
     }
 }
 
+/// Drain any deferred worker wakeups armed by IRQ/softirq callers of
+/// `try_queue_work_nosleep` strictly in sleepable process context (called from
+/// `scheduler_hook::reschedule_if_needed_inner` with IRQs enabled).
+pub(crate) fn drain_deferred_workqueue_wakes() {
+    if !WORKQUEUE_DEFERRED_WAKES_PENDING.swap(false, Ordering::AcqRel) {
+        return;
+    }
+    let mut to_wake: [Option<Arc<WorkqueueCore>>; MAX_DELAYED_WORKQUEUES] =
+        [const { None }; MAX_DELAYED_WORKQUEUES];
+    let mut count = 0usize;
+    {
+        let mut reg = DELAYED_WQ_REGISTRY.lock();
+        for slot in reg.slots.iter_mut() {
+            if let Some(weak) = slot {
+                if let Some(strong) = weak.upgrade() {
+                    if strong.deferred_wake_pending.swap(false, Ordering::AcqRel)
+                        && count < MAX_DELAYED_WORKQUEUES
+                    {
+                        to_wake[count] = Some(strong);
+                        count += 1;
+                    }
+                } else {
+                    *slot = None;
+                }
+            }
+        }
+    }
+    for entry in to_wake.iter().take(count).flatten() {
+        entry.wait_q.wake_all();
+    }
+}
+
 /// Soft-progress callback invoked with `IF = 1` under `SoftProgressGuard`.
 ///
 /// - Reaps detached exited kthread zombies safely after their final context switch.
@@ -3089,6 +3143,7 @@ mod tests {
                 auto_start_workers: false,
                 inner: Mutex::new(WorkqueueInner::new()),
                 wait_q: net::WaitQueue::new(HeapClass::Scheduler),
+                deferred_wake_pending: AtomicBool::new(false),
                 workers_started: AtomicBool::new(false),
                 starting_workers: AtomicBool::new(false),
                 needs_worker_respawn: AtomicBool::new(false),
@@ -3113,6 +3168,7 @@ mod tests {
             auto_start_workers: false,
             inner: Mutex::new(WorkqueueInner::new()),
             wait_q: net::WaitQueue::new(HeapClass::Scheduler),
+            deferred_wake_pending: AtomicBool::new(false),
             workers_started: AtomicBool::new(false),
             starting_workers: AtomicBool::new(false),
             needs_worker_respawn: AtomicBool::new(false),
@@ -3891,8 +3947,9 @@ mod tests {
         assert!(!wq.workers_started());
 
         // Once workers are marked live, pre-reserved MEM_RECLAIM capacity allows
-        // non-blocking, zero-allocation enqueue, and rejects cleanly under lock
-        // contention without spinning.
+        // non-blocking, zero-allocation enqueue, rejects cleanly under `inner`
+        // lock contention without spinning, and NEVER blocks on `PROCESS_TABLE`
+        // (because `wait_q.wake_all()` is deferred to process context).
         wq.core.workers_started.store(true, Ordering::Release);
         wq.core.inner.lock().live_workers = 1;
         {
@@ -3902,7 +3959,24 @@ mod tests {
                 Err(WorkqueueError::QueueFull)
             );
         }
-        assert!(wq.try_queue_work_nosleep(noop_work, 1).is_ok());
+        let epoch_before = wq.core.wait_q.wake_epoch();
+        {
+            // Hold `PROCESS_TABLE` write lock across `try_queue_work_nosleep`:
+            // if the wake path entered blocking `wait_q.wake_all()` ->
+            // `PROCESS_TABLE.read()`, this would deadlock immediately.
+            let _pt_guard = crate::process::PROCESS_TABLE.lock();
+            assert!(wq.try_queue_work_nosleep(noop_work, 1).is_ok());
+        }
+        assert!(
+            wq.core.wait_q.wake_epoch() > epoch_before,
+            "try_queue_work_nosleep must advance lock-free wait_q epoch immediately"
+        );
+        assert!(
+            wq.core.deferred_wake_pending.load(Ordering::Acquire),
+            "try_queue_work_nosleep must arm deferred process-context worker wake"
+        );
+        drain_deferred_workqueue_wakes();
+        assert!(!wq.core.deferred_wake_pending.load(Ordering::Acquire));
         assert_eq!(wq.run_pending_inline(8), 1);
     }
 }

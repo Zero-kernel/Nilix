@@ -191,9 +191,15 @@ fn with_irq_disabled<R>(f: impl FnOnce() -> R) -> R {
 /// epoch against its last-delivered epoch to detect new events reliably.
 static WAIT_KEY_EPOCHS: [AtomicU64; EPOCH_SLOTS] = [ZERO_EPOCH; EPOCH_SLOTS];
 
-/// Read the current monotonic transition epoch for `key` (lock-free `Acquire`).
+/// Read the current monotonic transition epoch for `key`.
+/// `WaitKey::Epoll(id)` reads its exact, collision-free per-instance
+/// `EpollInstance::watch_epoch` so nested `EPOLLET` watches never observe
+/// spurious hash collisions from unrelated wait keys.
 #[inline]
 pub fn current_epoch(key: WaitKey) -> u64 {
+    if let WaitKey::Epoll(ep_id) = key {
+        return crate::epoll::epoll_instance_watch_epoch(ep_id);
+    }
     WAIT_KEY_EPOCHS[key.epoch_slot()].load(Ordering::Acquire)
 }
 
@@ -245,10 +251,24 @@ pub fn enter_epoll_wait() -> EpollWaiterGuard {
 /// IRQ-safe epoch bump (100% lock-free, safe from keyboard/serial/timer ISRs).
 #[inline]
 pub fn bump_wait_key_epoch_irq(key: WaitKey) -> u64 {
+    if let WaitKey::Epoll(ep_id) = key {
+        if let Some(v) = crate::epoll::try_bump_epoll_watch_epoch(ep_id) {
+            return v;
+        }
+        return 0;
+    }
     WAIT_KEY_EPOCHS[key.epoch_slot()]
         // Monotonic readiness-transition epoch, never an identity. lint-fetch-add: allow
         .fetch_add(1, Ordering::SeqCst)
         .wrapping_add(1)
+}
+
+#[inline]
+fn bump_wait_key_epoch_blocking(key: WaitKey) -> u64 {
+    if let WaitKey::Epoll(ep_id) = key {
+        return crate::epoll::bump_epoll_watch_epoch(ep_id);
+    }
+    bump_wait_key_epoch_irq(key)
 }
 
 // ============================================================================
@@ -386,12 +406,40 @@ pub fn register_io_uring_deferred_wait_key_hook(hook: fn(WaitKey)) {
     IO_URING_DEFERRED_WAIT_KEY_HOOK.store(hook as usize, Ordering::Release);
 }
 
+/// True iff the current CPU is in sleepable process context where synchronous
+/// `io_uring` wait-key delivery (`Weak<IoUringState>::upgrade()` and potential
+/// final `Arc<IoUringState>` drop -> `kthread_stop()`) is legal.
+///
+/// Any hard-IRQ, softirq, `local_bh_disable()`, or IRQ-off context MUST route
+/// both direct and derived `io_uring` notifications to the lock-free deferred
+/// hook so final `IoUringState` destruction never runs inside softirq/IRQ.
+#[inline]
+pub(crate) fn can_run_sync_io_uring_hook() -> bool {
+    if crate::softirq::in_softirq() || cpu_local::current_cpu().in_irq() {
+        return false;
+    }
+    #[cfg(all(target_os = "none", target_arch = "x86_64"))]
+    {
+        x86_64::instructions::interrupts::are_enabled()
+    }
+    #[cfg(not(all(target_os = "none", target_arch = "x86_64")))]
+    {
+        true
+    }
+}
+
 #[inline]
 fn dispatch_io_uring_wait_key_hook<const TRY: bool>(key: WaitKey) {
     if ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) == 0 {
         return;
     }
-    let fn_ptr = if TRY {
+    let use_deferred = TRY || !can_run_sync_io_uring_hook();
+    if use_deferred {
+        if let WaitKey::Epoll(ep_id) = key {
+            let _ = crate::epoll::try_mark_epoll_uring_deferred_pending(ep_id);
+        }
+    }
+    let fn_ptr = if use_deferred {
         IO_URING_DEFERRED_WAIT_KEY_HOOK.load(Ordering::Acquire)
     } else {
         IO_URING_WAIT_KEY_HOOK.load(Ordering::Acquire)
@@ -1130,7 +1178,7 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
     // 1. EPOLLET / poll scans always observe a monotonic edge transition, and
     // 2. The SeqCst RMW establishes a full Dekker barrier between the producer's
     //    prior state publication and the `ACTIVE_*` waiter-count loads below.
-    let _ = bump_wait_key_epoch_irq(key);
+    let _ = bump_wait_key_epoch_blocking(key);
 
     let poll_active = ACTIVE_POLL_WAITERS.load(Ordering::SeqCst) != 0;
     let epoll_active = ACTIVE_EPOLL_SUBS.load(Ordering::SeqCst) != 0;
@@ -1145,14 +1193,11 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
     }
 
     // 1b. Dispatch async io_uring POLL_ADD readiness recheck (strictly outside
-    //     any WaitKey or file lock; hook enqueues a deduplicated work item).
+    //     any WaitKey or file lock; routes to the lock-free deferred hook when
+    //     called from softirq/BH/hard-IRQ context so final `IoUringState` drop
+    //     never executes inside softirq/IRQ).
     if uring_active {
-        let raw = IO_URING_WAIT_KEY_HOOK.load(Ordering::Acquire);
-        if raw != 0 {
-            // SAFETY: `raw` was published by `register_io_uring_wait_key_hook` from a `fn(WaitKey)`.
-            let hook: fn(WaitKey) = unsafe { core::mem::transmute(raw) };
-            hook(key);
-        }
+        dispatch_io_uring_wait_key_hook::<false>(key);
     }
 
     // 2. Wake matching epoll instances (plus nested parent epolls up to depth 5).
@@ -1221,7 +1266,8 @@ fn notify_wait_key_inner(key: WaitKey, invoke_uring_hook: bool) {
                         exclusive_woken = true;
                     }
                     let ep_key = WaitKey::Epoll(sub.epoll_id);
-                    let _ = bump_wait_key_epoch_irq(ep_key);
+                    // `notify_epoll_instance_ref` / `notify_epoll_instance` above
+                    // already advanced `ep.watch_epoch` atomically with `notify_seq`.
                     if invoke_uring_hook {
                         dispatch_io_uring_wait_key_hook::<false>(ep_key);
                     }
@@ -1316,7 +1362,9 @@ fn notify_subscribers<const TRY: bool, const CALL_IO_URING: bool>(
 ) -> bool {
     let mut exclusive_woken = false;
     let mut after: Option<(u64, bool)> = None;
-    let mark_uring = TRY && CALL_IO_URING && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0;
+    let mark_uring = CALL_IO_URING
+        && (TRY || !can_run_sync_io_uring_hook())
+        && ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0;
     loop {
         let mut batch = [(0u64, false, false); SUB_CHUNK];
         let Some((len, more)) = read_subscribers::<TRY, _>(|table| {
@@ -1340,7 +1388,7 @@ fn notify_subscribers<const TRY: bool, const CALL_IO_URING: bool>(
             if exclusive && exclusive_woken {
                 continue;
             }
-            let (woke, first_delivery) = if TRY {
+            let (woke, first_epoch_delivery, first_uring_delivery) = if TRY {
                 let Some(res) = crate::epoll::try_notify_epoll_instance_dedup(
                     id, exclusive, notif_id, mark_uring,
                 ) else {
@@ -1348,12 +1396,17 @@ fn notify_subscribers<const TRY: bool, const CALL_IO_URING: bool>(
                 };
                 res
             } else {
-                (crate::epoll::notify_epoll_instance(id, exclusive), true)
+                let woke = crate::epoll::notify_epoll_instance(id, exclusive);
+                if mark_uring {
+                    let _ = crate::epoll::try_mark_epoll_uring_deferred_pending(id);
+                }
+                (woke, true, true)
             };
             exclusive_woken |= exclusive && woke;
             let ep_key = WaitKey::Epoll(id);
-            if first_delivery {
-                bump_wait_key_epoch_irq(ep_key);
+            if first_epoch_delivery {
+                // `try_notify_epoll_instance_dedup` / `notify_epoll_instance`
+                // above already advanced `ep.watch_epoch` exactly once.
                 #[cfg(test)]
                 TEST_NOTIFY_ORDER.with(|log| {
                     if let Some(ref mut v) = *log.borrow_mut() {
@@ -1361,11 +1414,19 @@ fn notify_subscribers<const TRY: bool, const CALL_IO_URING: bool>(
                     }
                 });
             }
+            // Dispatch derived `io_uring` notification BEFORE fallible
+            // `wake_poll_slots_for::<TRY>(ep_key)` and acknowledge its
+            // independent `last_uring_dedup_notif_id` only after dispatch so
+            // poll-slot contention can NEVER strand an undelivered `io_uring`
+            // wake across retries.
+            if CALL_IO_URING && first_uring_delivery {
+                dispatch_io_uring_wait_key_hook::<TRY>(ep_key);
+                if TRY && notif_id != 0 {
+                    crate::epoll::mark_epoll_uring_dedup_done(id, notif_id);
+                }
+            }
             if !wake_poll_slots_for::<TRY>(ep_key) {
                 return false;
-            }
-            if CALL_IO_URING && first_delivery {
-                dispatch_io_uring_wait_key_hook::<TRY>(ep_key);
             }
             if has_parent && !enqueue(id) {
                 return false;
@@ -1683,18 +1744,25 @@ fn try_notify_wait_key_inner<const BUMP_EPOCH: bool>(key: WaitKey, notif_id: u64
                 if exclusive && exclusive_woken {
                     continue;
                 }
-                let Some((woke, first_delivery)) = crate::epoll::try_notify_epoll_instance_dedup(
-                    epoll_id, exclusive, notif_id, mark_uring,
-                ) else {
+                let Some((woke, first_epoch_delivery, first_uring_delivery)) =
+                    crate::epoll::try_notify_epoll_instance_dedup(
+                        epoll_id, exclusive, notif_id, mark_uring,
+                    )
+                else {
                     return false;
                 };
                 if exclusive && woke {
                     exclusive_woken = true;
                 }
-                if first_delivery {
-                    let ep_key = WaitKey::Epoll(epoll_id);
-                    let _ = bump_wait_key_epoch_irq(ep_key);
+                let ep_key = WaitKey::Epoll(epoll_id);
+                // `try_notify_epoll_instance_dedup` already advanced `ep.watch_epoch`
+                // iff `first_epoch_delivery` is true.
+                let _ = first_epoch_delivery;
+                if first_uring_delivery {
                     dispatch_io_uring_wait_key_hook::<true>(ep_key);
+                    if notif_id != 0 {
+                        crate::epoll::mark_epoll_uring_dedup_done(epoll_id, notif_id);
+                    }
                 }
             }
             return true;

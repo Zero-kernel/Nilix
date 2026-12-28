@@ -31104,7 +31104,9 @@ pub(crate) fn commit_exec_memory_space_swap(
             mm.apply_exec_access(at_secure, &proc.user_ns);
         }
         // Only mutate perf revocation generation AFTER the fallible MM lock
-        // retry above has succeeded (zero partial retries).
+        // retry above has succeeded (zero partial retries). Captures task
+        // generation, old exec_gen, revocation generation, and CPU-time cutoff
+        // for deferred ledger draining in `syscall/exec.rs` outside PCB locks.
         let exec_proc_gen = proc.generation;
         let exec_cpu_ns = proc.cpu_time.saturating_mul(1_000_000);
         let new_revocation_gen = if at_secure {

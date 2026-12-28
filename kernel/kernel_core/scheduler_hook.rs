@@ -258,6 +258,10 @@ pub const DEFERRED_BIT_BALANCE_DUE: u32 = 1 << 10;
 pub const DEFERRED_BIT_SOFTIRQ: u32 = 1 << 11;
 pub(crate) const DEFERRED_BIT_IPC_RETIREMENT: u32 = 1 << 12;
 const DEFERRED_BIT_ORPHAN_DISPATCH: u32 = 1 << 13;
+/// Process-context sleepable deferred drain for non-sleeping workqueue worker
+/// wakes (`try_queue_work_nosleep`) and cold-start perf/io_uring workqueue
+/// handoffs.
+pub(crate) const DEFERRED_BIT_PERF_PROCESS_WORK: u32 = 1 << 14;
 pub(crate) const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
 const DEFERRED_WORK_CLEAR_MASK: u32 = !DEFERRED_BIT_NOT_READY;
 
@@ -698,6 +702,10 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     // job control may park the claimant there for an arbitrary duration.
     if claimed_bits & DEFERRED_BIT_IPC_RETIREMENT != 0 {
         crate::ipc_namespace::drain_ipc_retirements();
+    }
+    if claimed_bits & DEFERRED_BIT_PERF_PROCESS_WORK != 0 {
+        crate::workqueue::drain_deferred_workqueue_wakes();
+        crate::syscall::uring_security::drain_deferred_perf_process_ctx();
     }
     if claimed_bits & (DEFERRED_BIT_ORPHAN_DISPATCH | DEFERRED_BIT_PERIODIC_TICK) != 0 {
         if let Some(dispatch) = ORPHAN_DISPATCH.get() {

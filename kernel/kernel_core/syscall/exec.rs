@@ -2155,8 +2155,10 @@ pub(super) fn exec_from_bytes(
     );
     // Detach any unprivileged perf_event samplers/counters targeting this task
     // before committing post-exec credentials on a setuid/setgid or AT_SECURE
-    // image transition. Ledgers and revocation generation were captured
-    // atomically inside `commit_exec_memory_space_swap`.
+    // image transition. The target generation, revocation generation, and
+    // pre-exec CPU-time cutoff were captured atomically inside
+    // `commit_exec_memory_space_swap`, and the task perf ledger is drained here
+    // outside `PROCESS_TABLE` / `Process` locks.
     super::uring_security::detach_unpriv_perf_events_for_exec(&mut exec_perf_detach);
     // P-1: Disarm any POSIX mq_notify registrations owned by this process
     // before committing post-exec credentials so an unprivileged pre-exec
@@ -2207,9 +2209,10 @@ pub(super) fn exec_from_bytes(
         crate::probes::cleanup_pending_uprobe_step_for_tid(tid);
     }
     crate::probes::cleanup_uprobes_for_exec(exec_tgid, old_space as u64, !owns_old_space);
-    // Retire all image-bound uprobe perf_event descriptors drained at image
-    // commit now that old-AS `int3` instructions have been disarmed (and
-    // restored in a surviving vfork parent AS when `!owns_old_space`).
+    // Retire all image-bound uprobe perf_event descriptors using the generation
+    // and cutoff metadata captured at image commit now that old-AS `int3`
+    // instructions have been disarmed (and restored in a surviving vfork parent
+    // AS when `!owns_old_space`).
     super::uring_security::detach_uprobe_perf_events_for_exec(exec_perf_detach);
 
     // Drop the closed CLOEXEC

@@ -501,6 +501,20 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
     }
 }
 
+/// Fallible readiness probe for asynchronous consumers (`io_uring` `POLL_ADD`):
+/// propagates `Err(SyscallError::ENOMEM)` when an `FdKind::Epoll` readiness
+/// snapshot allocation fails under memory pressure instead of silently
+/// reporting `0` and losing a pending notification edge.
+pub(crate) fn try_poll_probe(kind: &FdKind) -> Result<i16, SyscallError> {
+    if let FdKind::Epoll { epoll_id } = kind {
+        return match crate::epoll::get_epoll_instance(*epoll_id) {
+            None => Ok(crate::poll::POLLIN | crate::poll::POLLERR | crate::poll::POLLHUP),
+            Some(ep) => Ok(crate::poll::status_to_bits(&ep.try_poll_readiness()?)),
+        };
+    }
+    Ok(poll_probe(kind))
+}
+
 /// One readiness scan: re-snapshot kinds, probe each, mask against interest.
 /// Returns the count of fds with non-zero revents.
 pub(super) fn poll_scan(pid: ProcessId, entries: &mut [PollEntry]) -> Result<usize, SyscallError> {

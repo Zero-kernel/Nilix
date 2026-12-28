@@ -3389,9 +3389,11 @@ pub fn remove_int3_uprobe_or_defer(slot_id: u64) {
 /// `slot_id` so queue saturation can never lose cleanup ownership or affect a
 /// reused slot with a different ID.
 ///
-/// Returns `true` when cleanup ownership was transferred to the slot (or the
-/// slot is already absent/disarming), or `false` if the slot currently holds a
-/// different pending deferred-remove ID and the caller must retain ownership.
+/// Infallible for any live matching slot: while `slot.id == slot_id` and
+/// `slot.state == SLOT_ARMED`, any other value in `deferred_remove_id` is
+/// either `0` or a stale marker from a retired earlier occupant of that slot,
+/// so a bounded CAS loop always publishes `slot_id` (or observes concurrent
+/// slot disarm/reuse and exits cleanly).
 pub(crate) fn mark_int3_probe_deferred_remove(is_uprobe: bool, slot_id: u64) -> bool {
     if slot_id == 0 {
         return true;
@@ -3400,23 +3402,26 @@ pub(crate) fn mark_int3_probe_deferred_remove(is_uprobe: bool, slot_id: u64) -> 
         if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id {
             return None;
         }
-        match deferred.compare_exchange(0, slot_id, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => {}
-            Err(existing) if existing == slot_id => {}
-            Err(existing) => {
-                // If `existing` is stale (belongs to an older retired probe no
-                // longer occupying this slot), replace it atomically with `slot_id`.
-                if existing != id.load(Ordering::Acquire) {
-                    if deferred
-                        .compare_exchange(existing, slot_id, Ordering::AcqRel, Ordering::Acquire)
-                        .is_err()
-                    {
-                        return Some(false);
-                    }
-                } else {
-                    return Some(false);
-                }
+        loop {
+            if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id
+            {
+                // Concurrently disarmed or reused while we attempted to tag it.
+                return Some(true);
             }
+            let existing = deferred.load(Ordering::Acquire);
+            if existing == slot_id {
+                break;
+            }
+            // While `state == SLOT_ARMED && id == slot_id`, the live occupant
+            // of this slot is strictly `slot_id`, so any other value (`0` or an
+            // earlier retired occupant's stale ID) can be replaced atomically.
+            if deferred
+                .compare_exchange_weak(existing, slot_id, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                break;
+            }
+            core::hint::spin_loop();
         }
         // Revalidate slot identity after publishing `deferred_remove_id`; if
         // the slot was concurrently disarmed/reused, revoke ONLY our `slot_id`.
