@@ -3661,11 +3661,37 @@ fn check_async_polls(state: &IoUringState) -> usize {
             let Some(kind) = item.3.take() else {
                 continue;
             };
-            let revents = super::poll::poll_probe(&kind) & watch_mask;
+            let (probed_bits, psi_consume) = match &*kind {
+                super::poll::FdKind::CgroupPsi {
+                    cgroup_id,
+                    resource,
+                    trigger_id,
+                } => {
+                    let (bits, gen) =
+                        super::poll::poll_probe_cgroup_psi(*cgroup_id, *resource, *trigger_id);
+                    let consume = if gen != 0 {
+                        Some((*cgroup_id, *resource, *trigger_id, gen))
+                    } else {
+                        None
+                    };
+                    (bits, consume)
+                }
+                _ => (super::poll::poll_probe(&kind), None),
+            };
+            let revents = probed_bits & watch_mask;
             drop(kind);
             if revents == 0 {
                 continue;
             }
+            let consume_psi = || {
+                if (revents & crate::poll::POLLPRI) != 0 {
+                    if let Some((cgid, res, tid, gen)) = psi_consume {
+                        if let Some(cg) = crate::cgroup::lookup_cgroup(cgid) {
+                            let _ = cg.consume_psi_trigger_if_gen(res, tid, gen);
+                        }
+                    }
+                }
+            };
             if multishot {
                 // Multishot poll stays armed unless `POLLHUP`/`POLLERR`/`POLLNVAL` terminal condition.
                 let terminal = (revents
@@ -3681,6 +3707,7 @@ fn check_async_polls(state: &IoUringState) -> usize {
                     };
                     if let Some(entry) = removed {
                         finalize_removed_async_req(state, entry, (revents as u16) as i32, 0);
+                        consume_psi();
                         completed += 1;
                     }
                 } else {
@@ -3715,6 +3742,7 @@ fn check_async_polls(state: &IoUringState) -> usize {
                         }
                     };
                     if posted {
+                        consume_psi();
                         notify_cqe_published(state, true);
                         complete_count_reached_timeouts(state);
                         completed += 1;
@@ -3730,6 +3758,7 @@ fn check_async_polls(state: &IoUringState) -> usize {
                 };
                 if let Some(entry) = removed {
                     finalize_removed_async_req(state, entry, (revents as u16) as i32, 0);
+                    consume_psi();
                     completed += 1;
                 }
             }
@@ -5245,8 +5274,14 @@ fn uring_poll_reaches(start: &IoUringState, target_ring_id: u64) -> bool {
 
 /// Outcome of attempting to arm `IORING_OP_POLL_ADD`.
 enum PollAddOutcome {
-    /// Already ready synchronously (oneshot, non-`IOSQE_ASYNC`): immediate CQE.
-    Immediate(i32, u32),
+    /// Already ready synchronously (oneshot, non-`IOSQE_ASYNC`): immediate CQE,
+    /// plus optional PSI trigger `(cgroup_id, resource, trigger_id, event_gen)`
+    /// to consume strictly after CQE publication.
+    Immediate(
+        i32,
+        u32,
+        Option<(u64, crate::cgroup::PsiResource, u64, u64)>,
+    ),
     /// Armed asynchronously in `state.async_reqs` with assigned `req_id`.
     Armed(u64),
 }
@@ -5299,10 +5334,36 @@ fn arm_async_poll_add(
     // Fast path for non-multishot, non-IOSQE_ASYNC already-ready descriptors
     // (still reject ring-to-ring cycles before probing or arming).
     if !is_ring_target && !multishot && !force_async {
-        let revents = super::poll::poll_probe(&kind) & watch;
+        let (probed_bits, psi_consume) = match &kind {
+            super::poll::FdKind::CgroupPsi {
+                cgroup_id,
+                resource,
+                trigger_id,
+            } => {
+                let (bits, gen) =
+                    super::poll::poll_probe_cgroup_psi(*cgroup_id, *resource, *trigger_id);
+                let consume = if gen != 0 {
+                    Some((*cgroup_id, *resource, *trigger_id, gen))
+                } else {
+                    None
+                };
+                (bits, consume)
+            }
+            _ => (super::poll::poll_probe(&kind), None),
+        };
+        let revents = probed_bits & watch;
         if revents != 0 {
+            let consume = if (revents & crate::poll::POLLPRI) != 0 {
+                psi_consume
+            } else {
+                None
+            };
             drop(file);
-            return Ok(PollAddOutcome::Immediate((revents as u16) as i32, 0));
+            return Ok(PollAddOutcome::Immediate(
+                (revents as u16) as i32,
+                0,
+                consume,
+            ));
         }
     }
 
@@ -5327,7 +5388,7 @@ fn arm_async_poll_add(
             if revents != 0 {
                 drop(g);
                 drop(file);
-                return Ok(PollAddOutcome::Immediate((revents as u16) as i32, 0));
+                return Ok(PollAddOutcome::Immediate((revents as u16) as i32, 0, None));
             }
         }
         Some(g)
@@ -6981,17 +7042,19 @@ fn execute_iowq_job_body(
                 return (SyscallError::EBADF as i32, 0);
             };
             let mut backing_read_bytes = 0usize;
+            let mut outer_lease_used = true;
             let res = if sqe.off == u64::MAX {
                 let mut fanotify_batch_files = None;
-                let _pre_scope = if io_lease.is_some() {
-                    match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                let pre_scope = if let Some(ref lease) = io_lease {
+                    match crate::cgroup::PreAdmittedIoScopeGuard::try_enter_for_device(lease.dev())
+                    {
                         Ok(g) => Some(g),
                         Err(e) => return (e as i32, 0),
                     }
                 } else {
                     None
                 };
-                job.read_once(
+                let r = job.read_once(
                     owner,
                     desc,
                     &direct,
@@ -6999,23 +7062,37 @@ fn execute_iowq_job_body(
                     blocked,
                     &mut fanotify_batch_files,
                     &mut |chunk| {
-                        backing_read_bytes = backing_read_bytes.saturating_add(chunk.len());
+                        if backing_read_bytes == 0 {
+                            backing_read_bytes = chunk.len();
+                        }
                         owner.copy_to_user_bytes(dst_addr, chunk)
                     },
-                )
+                );
+                if let Some(g) = pre_scope {
+                    outer_lease_used = !g.was_mismatched();
+                    drop(g);
+                }
+                r
             } else if (sqe.off as i64) < 0 {
                 Err(SyscallError::EINVAL)
             } else {
                 let pread_res = {
-                    let _pre_scope = if io_lease.is_some() {
-                        match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                    let pre_scope = if let Some(ref lease) = io_lease {
+                        match crate::cgroup::PreAdmittedIoScopeGuard::try_enter_for_device(
+                            lease.dev(),
+                        ) {
                             Ok(g) => Some(g),
                             Err(e) => return (e as i32, 0),
                         }
                     } else {
                         None
                     };
-                    direct.pread(sqe.off, tmp.as_mut_slice())
+                    let r = direct.pread(sqe.off, tmp.as_mut_slice());
+                    if let Some(g) = pre_scope {
+                        outer_lease_used = !g.was_mismatched();
+                        drop(g);
+                    }
+                    r
                 };
                 pread_res.and_then(|n| {
                     let n = n.min(tmp.len());
@@ -7028,13 +7105,15 @@ fn execute_iowq_job_body(
             };
             match res {
                 Ok(n) => {
-                    if let Some(lease) = io_lease {
-                        lease.finish(n as u64);
+                    if outer_lease_used {
+                        if let Some(lease) = io_lease {
+                            lease.finish(backing_read_bytes.max(n) as u64);
+                        }
                     }
                     (n as i32, cqe_flags)
                 }
                 Err(e) => {
-                    if backing_read_bytes > 0 {
+                    if outer_lease_used && backing_read_bytes > 0 {
                         if let Some(lease) = io_lease {
                             lease.finish(backing_read_bytes as u64);
                         }
@@ -7115,25 +7194,34 @@ fn execute_iowq_job_body(
             let Some(ref desc) = job.file else {
                 return (SyscallError::EBADF as i32, 0);
             };
+            let mut outer_lease_used = true;
             let res = {
-                let _pre_scope = if io_lease.is_some() {
-                    match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                let pre_scope = if let Some(ref lease) = io_lease {
+                    match crate::cgroup::PreAdmittedIoScopeGuard::try_enter_for_device(lease.dev())
+                    {
                         Ok(g) => Some(g),
                         Err(e) => return (e as i32, 0),
                     }
                 } else {
                     None
                 };
-                if sqe.off == u64::MAX {
+                let r = if sqe.off == u64::MAX {
                     job.write_once(desc, &direct, tmp.as_slice(), blocked)
                 } else {
                     direct.pwrite(sqe.off, tmp.as_slice())
+                };
+                if let Some(g) = pre_scope {
+                    outer_lease_used = !g.was_mismatched();
+                    drop(g);
                 }
+                r
             };
             match res {
                 Ok(n) => {
-                    if let Some(lease) = io_lease {
-                        lease.finish(n as u64);
+                    if outer_lease_used {
+                        if let Some(lease) = io_lease {
+                            lease.finish(n as u64);
+                        }
                     }
                     (n as i32, 0)
                 }
@@ -7199,6 +7287,10 @@ fn execute_iowq_job_body(
                         break;
                     }
                     total_req = total_req.saturating_add(len);
+                    if sqe.off == u64::MAX && total_req >= MAX_RW_SIZE {
+                        total_req = MAX_RW_SIZE;
+                        break;
+                    }
                 }
                 total_req
             };
@@ -7238,8 +7330,131 @@ fn execute_iowq_job_body(
             let Some(ref iovecs) = job.iovecs else {
                 return (SyscallError::EINVAL as i32, 0);
             };
+            // Shared-offset (`sqe.off == u64::MAX`) async `READV` on regular/block
+            // files executes as ONE atomic `read_with_partial_commit` transaction
+            // (up to `MAX_RW_SIZE`) so concurrent OFD readers cannot interleave
+            // between elements and partial copyout faults commit the exact prefix.
+            if sqe.off == u64::MAX && job.subscription.is_none() {
+                let direct_align = direct.direct_io_align();
+                let mut combined_len = 0usize;
+                let mut prefix_end = iovecs.len();
+                let max_combined = admitted_cap.min(MAX_RW_SIZE);
+                let mut first_nonempty = None;
+                for (idx, &(base, len)) in iovecs.as_slice().iter().enumerate() {
+                    if len == 0 {
+                        continue;
+                    }
+                    if first_nonempty.is_none() {
+                        first_nonempty = Some(idx);
+                    }
+                    let rem_budget = max_combined.saturating_sub(combined_len);
+                    if rem_budget == 0 {
+                        prefix_end = idx;
+                        break;
+                    }
+                    if len > MAX_RW_SIZE {
+                        if combined_len == 0 {
+                            return (SyscallError::E2BIG as i32, 0);
+                        }
+                        prefix_end = idx;
+                        break;
+                    }
+                    let step_len = if is_throttled {
+                        len.min(rem_budget)
+                    } else if len > rem_budget {
+                        prefix_end = idx;
+                        break;
+                    } else {
+                        len
+                    };
+                    if let Some(align) = direct_align {
+                        if !base.is_multiple_of(align) || !step_len.is_multiple_of(align) {
+                            if combined_len == 0 {
+                                return (SyscallError::EINVAL as i32, 0);
+                            }
+                            prefix_end = idx;
+                            break;
+                        }
+                    }
+                    combined_len = combined_len.saturating_add(step_len);
+                }
+                if combined_len == 0 {
+                    return (0, 0);
+                }
+                let Ok(mut tmp) = IoScratchBuffer::try_zeroed(combined_len).or_else(|e| {
+                    if let Some(fi) = first_nonempty {
+                        let fl = iovecs.as_slice()[fi].1.min(max_combined);
+                        if fl > 0 && fl < combined_len {
+                            prefix_end = fi + 1;
+                            combined_len = fl;
+                            return IoScratchBuffer::try_zeroed(fl);
+                        }
+                    }
+                    Err(e)
+                }) else {
+                    return (SyscallError::ENOMEM as i32, 0);
+                };
+                let mut backing_total = 0usize;
+                let pre_scope = if let Some(ref lease) = io_lease {
+                    match crate::cgroup::PreAdmittedIoScopeGuard::try_enter_for_device(lease.dev())
+                    {
+                        Ok(g) => Some(g),
+                        Err(e) => return (e as i32, 0),
+                    }
+                } else {
+                    None
+                };
+                let res = direct.read_with_partial_commit(tmp.as_mut_slice(), &mut |chunk| {
+                    if backing_total == 0 {
+                        backing_total = chunk.len();
+                    }
+                    let mut off = 0usize;
+                    for &(base, len) in &iovecs.as_slice()[..prefix_end] {
+                        if len == 0 || off >= chunk.len() {
+                            continue;
+                        }
+                        let take = len
+                            .min(combined_len.saturating_sub(off))
+                            .min(chunk.len().saturating_sub(off));
+                        if take == 0 {
+                            break;
+                        }
+                        if let Err(e) = owner.copy_to_user_bytes(base, &chunk[off..off + take]) {
+                            if off > 0 {
+                                return Ok(off);
+                            }
+                            return Err(e);
+                        }
+                        off += take;
+                    }
+                    Ok(off)
+                });
+                let outer_lease_used = pre_scope.as_ref().map_or(true, |g| !g.was_mismatched());
+                drop(pre_scope);
+                return match res {
+                    Ok(n) => {
+                        if outer_lease_used {
+                            if let Some(lease) = io_lease {
+                                if backing_total > 0 || n > 0 {
+                                    lease.finish(backing_total.max(n) as u64);
+                                }
+                            }
+                        }
+                        (n as i32, 0)
+                    }
+                    Err(e) => {
+                        if outer_lease_used && backing_total > 0 {
+                            if let Some(lease) = io_lease {
+                                lease.finish(backing_total as u64);
+                            }
+                        }
+                        (e as i32, 0)
+                    }
+                };
+            }
             let mut total = 0usize;
             let mut backing_total = 0usize;
+            let mut outer_lease_used = false;
             let mut cur_off = sqe.off;
             let mut fanotify_batch_files = None;
             for &(base, len) in iovecs.as_slice() {
@@ -7251,9 +7466,11 @@ fn execute_iowq_job_body(
                     break;
                 }
                 if len > MAX_RW_SIZE {
-                    if let Some(lease) = io_lease {
-                        if backing_total > 0 || total > 0 {
-                            lease.finish(backing_total.max(total) as u64);
+                    if outer_lease_used {
+                        if let Some(lease) = io_lease {
+                            if backing_total > 0 || total > 0 {
+                                lease.finish(backing_total.max(total) as u64);
+                            }
                         }
                     }
                     return (
@@ -7271,9 +7488,11 @@ fn execute_iowq_job_body(
                     len
                 };
                 let Ok(mut tmp) = IoScratchBuffer::try_zeroed(step_len) else {
-                    if let Some(lease) = io_lease {
-                        if backing_total > 0 || total > 0 {
-                            lease.finish(backing_total.max(total) as u64);
+                    if outer_lease_used {
+                        if let Some(lease) = io_lease {
+                            if backing_total > 0 || total > 0 {
+                                lease.finish(backing_total.max(total) as u64);
+                            }
                         }
                     }
                     return (
@@ -7286,13 +7505,17 @@ fn execute_iowq_job_body(
                     );
                 };
                 let step = if cur_off == u64::MAX {
-                    let _pre_scope = if io_lease.is_some() {
-                        match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                    let pre_scope = if let Some(ref lease) = io_lease {
+                        match crate::cgroup::PreAdmittedIoScopeGuard::try_enter_for_device(
+                            lease.dev(),
+                        ) {
                             Ok(g) => Some(g),
                             Err(e) => {
-                                if let Some(lease) = io_lease {
-                                    if backing_total > 0 || total > 0 {
-                                        lease.finish(backing_total.max(total) as u64);
+                                if outer_lease_used {
+                                    if let Some(lease) = io_lease {
+                                        if backing_total > 0 || total > 0 {
+                                            lease.finish(backing_total.max(total) as u64);
+                                        }
                                     }
                                 }
                                 return (if total > 0 { total as i32 } else { e as i32 }, 0);
@@ -7301,7 +7524,8 @@ fn execute_iowq_job_body(
                     } else {
                         None
                     };
-                    job.read_once(
+                    let mut elem_backing = 0usize;
+                    let r = job.read_once(
                         owner,
                         desc,
                         &direct,
@@ -7309,21 +7533,37 @@ fn execute_iowq_job_body(
                         blocked,
                         &mut fanotify_batch_files,
                         &mut |chunk| {
-                            backing_total = backing_total.saturating_add(chunk.len());
+                            if elem_backing == 0 {
+                                elem_backing = chunk.len();
+                            }
                             owner.copy_to_user_bytes(base, chunk)
                         },
-                    )
+                    );
+                    if let Some(g) = pre_scope {
+                        if !g.was_mismatched() {
+                            outer_lease_used = true;
+                            backing_total = backing_total.saturating_add(elem_backing);
+                        }
+                        drop(g);
+                    } else {
+                        backing_total = backing_total.saturating_add(elem_backing);
+                    }
+                    r
                 } else if (cur_off as i64) < 0 {
                     Err(SyscallError::EINVAL)
                 } else {
                     let pread_res = {
-                        let _pre_scope = if io_lease.is_some() {
-                            match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                        let pre_scope = if let Some(ref lease) = io_lease {
+                            match crate::cgroup::PreAdmittedIoScopeGuard::try_enter_for_device(
+                                lease.dev(),
+                            ) {
                                 Ok(g) => Some(g),
                                 Err(e) => {
-                                    if let Some(lease) = io_lease {
-                                        if backing_total > 0 || total > 0 {
-                                            lease.finish(backing_total.max(total) as u64);
+                                    if outer_lease_used {
+                                        if let Some(lease) = io_lease {
+                                            if backing_total > 0 || total > 0 {
+                                                lease.finish(backing_total.max(total) as u64);
+                                            }
                                         }
                                     }
                                     return (if total > 0 { total as i32 } else { e as i32 }, 0);
@@ -7332,11 +7572,20 @@ fn execute_iowq_job_body(
                         } else {
                             None
                         };
-                        direct.pread(cur_off, tmp.as_mut_slice())
+                        let r = direct.pread(cur_off, tmp.as_mut_slice());
+                        if let Some(g) = pre_scope {
+                            if !g.was_mismatched() {
+                                outer_lease_used = true;
+                            }
+                            drop(g);
+                        }
+                        r
                     };
                     pread_res.and_then(|n| {
                         let n = n.min(tmp.len());
-                        backing_total = backing_total.saturating_add(n);
+                        if outer_lease_used {
+                            backing_total = backing_total.saturating_add(n);
+                        }
                         if n > 0 {
                             owner.copy_to_user_bytes(base, &tmp.as_slice()[..n])?;
                         }
@@ -7355,7 +7604,7 @@ fn execute_iowq_job_body(
                     }
                     Err(_) if total > 0 => break,
                     Err(e) => {
-                        if backing_total > 0 {
+                        if outer_lease_used && backing_total > 0 {
                             if let Some(lease) = io_lease {
                                 lease.finish(backing_total as u64);
                             }
@@ -7364,8 +7613,10 @@ fn execute_iowq_job_body(
                     }
                 }
             }
-            if let Some(lease) = io_lease {
-                lease.finish(backing_total.max(total) as u64);
+            if outer_lease_used {
+                if let Some(lease) = io_lease {
+                    lease.finish(backing_total.max(total) as u64);
+                }
             }
             (total as i32, 0)
         }
@@ -7428,6 +7679,11 @@ fn execute_iowq_job_body(
                         break;
                     }
                     total_req = total_req.saturating_add(len);
+                    if (sqe.off == u64::MAX || direct.is_append_mode()) && total_req >= MAX_RW_SIZE
+                    {
+                        total_req = MAX_RW_SIZE;
+                        break;
+                    }
                 }
                 total_req
             };
@@ -7467,40 +7723,81 @@ fn execute_iowq_job_body(
             let Some(ref iovecs) = job.iovecs else {
                 return (SyscallError::EINVAL as i32, 0);
             };
+            let single_tx = sqe.off == u64::MAX || direct.is_append_mode();
+            let direct_align = direct.direct_io_align();
             let mut total = 0usize;
+            let mut outer_lease_used = false;
             let mut cur_off = sqe.off;
-            for &(base, len) in iovecs.as_slice() {
-                if len == 0 {
-                    continue;
-                }
+            let mut next_idx = 0usize;
+            let mut next_iov_off = 0usize;
+            while next_idx < iovecs.len() {
                 let rem_budget = admitted_cap.saturating_sub(total);
                 if is_throttled && rem_budget == 0 {
                     break;
                 }
-                if len > MAX_RW_SIZE {
-                    if let Some(lease) = io_lease {
-                        if total > 0 {
-                            lease.finish(total as u64);
+                let batch_cap = rem_budget.min(MAX_RW_SIZE);
+                let mut batch_len = 0usize;
+                let mut scan_idx = next_idx;
+                let mut scan_off = next_iov_off;
+                let mut batch_err: Option<SyscallError> = None;
+                while scan_idx < iovecs.len() {
+                    let (base, len) = iovecs.as_slice()[scan_idx];
+                    if len == 0 || scan_off >= len {
+                        scan_idx += 1;
+                        scan_off = 0;
+                        continue;
+                    }
+                    if len > MAX_RW_SIZE {
+                        if batch_len == 0 && total == 0 {
+                            batch_err = Some(SyscallError::E2BIG);
+                        }
+                        break;
+                    }
+                    let rem_elem = len - scan_off;
+                    let avail = batch_cap.saturating_sub(batch_len);
+                    if avail == 0 {
+                        break;
+                    }
+                    let step_len = if is_throttled || single_tx {
+                        rem_elem.min(avail)
+                    } else if rem_elem > avail {
+                        if batch_len > 0 {
+                            break;
+                        }
+                        rem_elem
+                    } else {
+                        rem_elem
+                    };
+                    if let Some(align) = direct_align {
+                        if !base.wrapping_add(scan_off).is_multiple_of(align)
+                            || !step_len.is_multiple_of(align)
+                        {
+                            if batch_len == 0 && total == 0 {
+                                batch_err = Some(SyscallError::EINVAL);
+                            }
+                            break;
                         }
                     }
-                    return (
-                        if total > 0 {
-                            total as i32
-                        } else {
-                            SyscallError::E2BIG as i32
-                        },
-                        0,
-                    );
+                    batch_len = batch_len.saturating_add(step_len);
+                    if step_len < rem_elem {
+                        scan_off += step_len;
+                        break;
+                    }
+                    scan_idx += 1;
+                    scan_off = 0;
                 }
-                let step_len = if is_throttled {
-                    len.min(rem_budget)
-                } else {
-                    len
-                };
-                let Ok(mut tmp) = IoScratchBuffer::try_zeroed(step_len) else {
-                    if let Some(lease) = io_lease {
-                        if total > 0 {
-                            lease.finish(total as u64);
+                if let Some(e) = batch_err {
+                    return (e as i32, 0);
+                }
+                if batch_len == 0 {
+                    break;
+                }
+                let Ok(mut tmp) = IoScratchBuffer::try_zeroed(batch_len) else {
+                    if outer_lease_used {
+                        if let Some(lease) = io_lease {
+                            if total > 0 {
+                                lease.finish(total as u64);
+                            }
                         }
                     }
                     return (
@@ -7512,23 +7809,50 @@ fn execute_iowq_job_body(
                         0,
                     );
                 };
-                // Copy from user BEFORE entering `PreAdmittedIoScopeGuard`.
-                if let Err(e) = owner.copy_from_user_bytes(base, tmp.as_mut_slice()) {
-                    if let Some(lease) = io_lease {
-                        if total > 0 {
-                            lease.finish(total as u64);
-                        }
+                let mut filled = 0usize;
+                let mut copy_in_stopped = false;
+                let mut ci_idx = next_idx;
+                let mut ci_off = next_iov_off;
+                while ci_idx < iovecs.len() && filled < batch_len {
+                    let (base, len) = iovecs.as_slice()[ci_idx];
+                    if len == 0 || ci_off >= len {
+                        ci_idx += 1;
+                        ci_off = 0;
+                        continue;
                     }
-                    return (if total > 0 { total as i32 } else { e as i32 }, 0);
+                    let take = (len - ci_off).min(batch_len - filled);
+                    if let Err(e) = owner.copy_from_user_bytes(
+                        base.wrapping_add(ci_off),
+                        &mut tmp.as_mut_slice()[filled..filled + take],
+                    ) {
+                        if filled == 0 && total == 0 {
+                            return (e as i32, 0);
+                        }
+                        copy_in_stopped = true;
+                        break;
+                    }
+                    filled += take;
+                    if ci_off + take < len {
+                        break;
+                    }
+                    ci_idx += 1;
+                    ci_off = 0;
+                }
+                if filled == 0 {
+                    break;
                 }
                 let step = {
-                    let _pre_scope = if io_lease.is_some() {
-                        match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                    let pre_scope = if let Some(ref lease) = io_lease {
+                        match crate::cgroup::PreAdmittedIoScopeGuard::try_enter_for_device(
+                            lease.dev(),
+                        ) {
                             Ok(g) => Some(g),
                             Err(e) => {
-                                if let Some(lease) = io_lease {
-                                    if total > 0 {
-                                        lease.finish(total as u64);
+                                if outer_lease_used {
+                                    if let Some(lease) = io_lease {
+                                        if total > 0 {
+                                            lease.finish(total as u64);
+                                        }
                                     }
                                 }
                                 return (if total > 0 { total as i32 } else { e as i32 }, 0);
@@ -7537,11 +7861,18 @@ fn execute_iowq_job_body(
                     } else {
                         None
                     };
-                    if cur_off == u64::MAX {
-                        job.write_once(desc, &direct, tmp.as_slice(), blocked)
+                    let r = if cur_off == u64::MAX {
+                        job.write_once(desc, &direct, &tmp.as_slice()[..filled], blocked)
                     } else {
-                        direct.pwrite(cur_off, tmp.as_slice())
+                        direct.pwrite(cur_off, &tmp.as_slice()[..filled])
+                    };
+                    if let Some(g) = pre_scope {
+                        if !g.was_mismatched() {
+                            outer_lease_used = true;
+                        }
+                        drop(g);
                     }
+                    r
                 };
                 match step {
                     Ok(n) => {
@@ -7549,16 +7880,20 @@ fn execute_iowq_job_body(
                         if cur_off != u64::MAX {
                             cur_off = cur_off.saturating_add(n as u64);
                         }
-                        if n < step_len {
+                        if n < filled || copy_in_stopped || single_tx {
                             break;
                         }
                     }
                     Err(_) if total > 0 => break,
                     Err(e) => return (e as i32, 0),
                 }
+                next_idx = scan_idx;
+                next_iov_off = scan_off;
             }
-            if let Some(lease) = io_lease {
-                lease.finish(total as u64);
+            if outer_lease_used {
+                if let Some(lease) = io_lease {
+                    lease.finish(total as u64);
+                }
             }
             (total as i32, 0)
         }
@@ -8745,7 +9080,7 @@ fn submit_sqe_batch_inner(
                     idx += 1;
                     continue;
                 }
-                Ok(PollAddOutcome::Immediate(r, cf)) => {
+                Ok(PollAddOutcome::Immediate(r, cf, psi_consume)) => {
                     restore_deferred_chain_snapshots(
                         deferred,
                         deferred_tail_start,
@@ -8753,6 +9088,11 @@ fn submit_sqe_batch_inner(
                         preimported_meta.as_deref_mut(),
                     );
                     publish_sqe_cqe(state, sqe, r, cf, from_async_ctx, owner_ctx);
+                    if let Some((cgid, res, tid, gen)) = psi_consume {
+                        if let Some(cg) = crate::cgroup::lookup_cgroup(cgid) {
+                            let _ = cg.consume_psi_trigger_if_gen(res, tid, gen);
+                        }
+                    }
                     if r < 0 && is_link && !is_hardlink {
                         link_broken = true;
                     }
@@ -9681,13 +10021,18 @@ fn fixed_file_readv_slice(
             }
         };
         let mut backing_total = 0usize;
-        let _pre_scope = if io_lease.is_some() {
-            Some(crate::cgroup::PreAdmittedIoScopeGuard::try_enter()?)
+        let pre_scope = if let Some(ref lease) = io_lease {
+            Some(crate::cgroup::PreAdmittedIoScopeGuard::try_enter_for_device(lease.dev())?)
         } else {
             None
         };
-        let res = direct.read_with_commit(tmp.as_mut_slice(), &mut |chunk| {
-            backing_total = chunk.len();
+        let res = direct.read_with_partial_commit(tmp.as_mut_slice(), &mut |chunk| {
+            // Only charge the outer lease for the first backing read attempt;
+            // retries after deferred copyout prefaults acquire & settle their
+            // own independent `io.max` leases inside `read_with_partial_commit`.
+            if backing_total == 0 {
+                backing_total = chunk.len();
+            }
             let mut off = 0usize;
             for &(base, len) in &iovecs[..prefix_end] {
                 if len == 0 || off >= chunk.len() {
@@ -9699,23 +10044,34 @@ fn fixed_file_readv_slice(
                 if take == 0 {
                     break;
                 }
-                copy_out(base, &chunk[off..off + take])?;
+                if let Err(e) = copy_out(base, &chunk[off..off + take]) {
+                    if off > 0 {
+                        // Partial scatter prefix succeeded: commit `off` bytes
+                        // and advance the OFD offset by `off` rather than
+                        // failing after mutating earlier destination buffers.
+                        return Ok(off);
+                    }
+                    return Err(e);
+                }
                 off += take;
             }
-            Ok(())
+            Ok(off)
         });
-        drop(_pre_scope);
+        let outer_lease_used = pre_scope.as_ref().map_or(true, |g| !g.was_mismatched());
+        drop(pre_scope);
         match res {
             Ok(n) => {
-                if let Some(lease) = io_lease {
-                    if backing_total > 0 || n > 0 {
-                        lease.finish(backing_total.max(n) as u64);
+                if outer_lease_used {
+                    if let Some(lease) = io_lease {
+                        if backing_total > 0 || n > 0 {
+                            lease.finish(backing_total.max(n) as u64);
+                        }
                     }
                 }
                 return Ok(n);
             }
             Err(e) => {
-                if backing_total > 0 {
+                if outer_lease_used && backing_total > 0 {
                     if let Some(lease) = io_lease {
                         lease.finish(backing_total as u64);
                     }
@@ -9727,6 +10083,7 @@ fn fixed_file_readv_slice(
 
     let mut total = 0usize;
     let mut backing_total = 0usize;
+    let mut outer_lease_used = false;
     let mut cur_off = offset;
     for (idx, &(base, len)) in iovecs.iter().enumerate() {
         if len == 0 {
@@ -9785,13 +10142,15 @@ fn fixed_file_readv_slice(
         // Keep `PreAdmittedIoScopeGuard` tightly scoped around the backing
         // `pread` so copyout page faults are never suppressed.
         let pread_res = {
-            let _pre_scope = if io_lease.is_some() {
-                match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+            let pre_scope = if let Some(ref lease) = io_lease {
+                match crate::cgroup::PreAdmittedIoScopeGuard::try_enter_for_device(lease.dev()) {
                     Ok(g) => Some(g),
                     Err(e) => {
-                        if let Some(lease) = io_lease {
-                            if backing_total > 0 || total > 0 {
-                                lease.finish(backing_total.max(total) as u64);
+                        if outer_lease_used {
+                            if let Some(lease) = io_lease {
+                                if backing_total > 0 || total > 0 {
+                                    lease.finish(backing_total.max(total) as u64);
+                                }
                             }
                         }
                         return if total > 0 { Ok(total) } else { Err(e) };
@@ -9800,11 +10159,20 @@ fn fixed_file_readv_slice(
             } else {
                 None
             };
-            direct.pread(cur_off, tmp.as_mut_slice())
+            let r = direct.pread(cur_off, tmp.as_mut_slice());
+            if let Some(g) = pre_scope {
+                if !g.was_mismatched() {
+                    outer_lease_used = true;
+                }
+                drop(g);
+            }
+            r
         };
         let step = pread_res.and_then(|n| {
             let n = n.min(tmp.len());
-            backing_total = backing_total.saturating_add(n);
+            if outer_lease_used {
+                backing_total = backing_total.saturating_add(n);
+            }
             if n > 0 {
                 copy_out(base, &tmp.as_slice()[..n])?;
             }
@@ -9820,7 +10188,7 @@ fn fixed_file_readv_slice(
             }
             Err(_) if total > 0 => break,
             Err(e) => {
-                if backing_total > 0 {
+                if outer_lease_used && backing_total > 0 {
                     if let Some(lease) = io_lease {
                         lease.finish(backing_total as u64);
                     }
@@ -9829,9 +10197,11 @@ fn fixed_file_readv_slice(
             }
         }
     }
-    if let Some(lease) = io_lease {
-        if backing_total > 0 || total > 0 {
-            lease.finish(backing_total.max(total) as u64);
+    if outer_lease_used {
+        if let Some(lease) = io_lease {
+            if backing_total > 0 || total > 0 {
+                lease.finish(backing_total.max(total) as u64);
+            }
         }
     }
     Ok(total)
@@ -9882,12 +10252,17 @@ fn fixed_file_writev_slice(
     };
 
     // Gather contiguous valid iovecs into a single `IoScratchBuffer` (up to
-    // `MAX_RW_SIZE` per backing write) so shared-offset (`offset == u64::MAX`)
-    // and `O_APPEND` `WRITEV` execute as ONE atomic backing write matching the
-    // single aggregate `io.max` lease.
+    // `MAX_RW_SIZE` per backing write) with an exact intra-iovec cursor
+    // `(next_idx, next_iov_off)` so partially consumed elements at batch
+    // boundaries are continued cleanly on the next positioned batch, while
+    // shared-offset (`offset == u64::MAX`) and `O_APPEND` `WRITEV` commit in
+    // ONE atomic backing write matching the single aggregate `io.max` lease.
+    let single_tx = offset == u64::MAX || direct.is_append_mode();
     let mut total = 0usize;
+    let mut outer_lease_used = false;
     let mut cur_off = offset;
     let mut next_idx = 0usize;
+    let mut next_iov_off = 0usize;
     while next_idx < iovecs.len() {
         let rem_budget = admitted_cap.saturating_sub(total);
         if is_throttled && rem_budget == 0 {
@@ -9895,12 +10270,14 @@ fn fixed_file_writev_slice(
         }
         let batch_cap = rem_budget.min(MAX_RW_SIZE);
         let mut batch_len = 0usize;
-        let mut batch_end = next_idx;
+        let mut scan_idx = next_idx;
+        let mut scan_off = next_iov_off;
         let mut batch_err: Option<SyscallError> = None;
-        while batch_end < iovecs.len() {
-            let (base, len) = iovecs[batch_end];
-            if len == 0 {
-                batch_end += 1;
+        while scan_idx < iovecs.len() {
+            let (base, len) = iovecs[scan_idx];
+            if len == 0 || scan_off >= len {
+                scan_idx += 1;
+                scan_off = 0;
                 continue;
             }
             if len > MAX_RW_SIZE {
@@ -9909,22 +10286,25 @@ fn fixed_file_writev_slice(
                 }
                 break;
             }
+            let rem_elem = len - scan_off;
             let avail = batch_cap.saturating_sub(batch_len);
             if avail == 0 {
                 break;
             }
-            let step_len = if is_throttled {
-                len.min(avail)
-            } else if len > avail {
+            let step_len = if is_throttled || single_tx {
+                rem_elem.min(avail)
+            } else if rem_elem > avail {
                 if batch_len > 0 {
                     break;
                 }
-                len
+                rem_elem
             } else {
-                len
+                rem_elem
             };
             if let Some(align) = direct_align {
-                if !base.is_multiple_of(align) || !step_len.is_multiple_of(align) {
+                if !base.wrapping_add(scan_off).is_multiple_of(align)
+                    || !step_len.is_multiple_of(align)
+                {
                     if batch_len == 0 && total == 0 {
                         batch_err = Some(SyscallError::EINVAL);
                     }
@@ -9932,10 +10312,12 @@ fn fixed_file_writev_slice(
                 }
             }
             batch_len = batch_len.saturating_add(step_len);
-            batch_end += 1;
-            if is_throttled && step_len < len {
+            if step_len < rem_elem {
+                scan_off += step_len;
                 break;
             }
+            scan_idx += 1;
+            scan_off = 0;
         }
         if let Some(e) = batch_err {
             return Err(e);
@@ -9947,39 +10329,54 @@ fn fixed_file_writev_slice(
             Ok(buf) => buf,
             Err(e) => {
                 // If gathering multiple elements exceeded heap budget, retry the
-                // single first non-empty element in this batch.
-                let first_nonempty = iovecs[next_idx..batch_end]
-                    .iter()
-                    .enumerate()
-                    .find(|(_, &(_, l))| l > 0);
-                if let Some((rel_i, &(_, first_len))) = first_nonempty {
-                    let single_len = first_len.min(batch_cap);
+                // single first non-empty element remainder in this batch.
+                let mut f_idx = next_idx;
+                let mut f_off = next_iov_off;
+                while f_idx < iovecs.len() && (iovecs[f_idx].1 == 0 || f_off >= iovecs[f_idx].1) {
+                    f_idx += 1;
+                    f_off = 0;
+                }
+                if f_idx < iovecs.len() {
+                    let rem_first = iovecs[f_idx].1 - f_off;
+                    let single_len = rem_first.min(batch_cap);
                     if single_len < batch_len {
-                        batch_end = next_idx + rel_i + 1;
+                        if single_len < rem_first {
+                            scan_idx = f_idx;
+                            scan_off = f_off + single_len;
+                        } else {
+                            scan_idx = f_idx + 1;
+                            scan_off = 0;
+                        }
                         batch_len = single_len;
                         match IoScratchBuffer::try_zeroed(single_len) {
                             Ok(buf) => buf,
                             Err(err) => {
-                                if let Some(lease) = io_lease {
-                                    if total > 0 {
-                                        lease.finish(total as u64);
+                                if outer_lease_used {
+                                    if let Some(lease) = io_lease {
+                                        if total > 0 {
+                                            lease.finish(total as u64);
+                                        }
                                     }
                                 }
                                 return if total > 0 { Ok(total) } else { Err(err) };
                             }
                         }
                     } else {
-                        if let Some(lease) = io_lease {
-                            if total > 0 {
-                                lease.finish(total as u64);
+                        if outer_lease_used {
+                            if let Some(lease) = io_lease {
+                                if total > 0 {
+                                    lease.finish(total as u64);
+                                }
                             }
                         }
                         return if total > 0 { Ok(total) } else { Err(e) };
                     }
                 } else {
-                    if let Some(lease) = io_lease {
-                        if total > 0 {
-                            lease.finish(total as u64);
+                    if outer_lease_used {
+                        if let Some(lease) = io_lease {
+                            if total > 0 {
+                                lease.finish(total as u64);
+                            }
                         }
                     }
                     return if total > 0 { Ok(total) } else { Err(e) };
@@ -9990,12 +10387,20 @@ fn fixed_file_writev_slice(
         // faults on file-backed user source buffers are never suppressed.
         let mut filled = 0usize;
         let mut copy_in_stopped = false;
-        for &(base, len) in &iovecs[next_idx..batch_end] {
-            if len == 0 || filled >= batch_len {
+        let mut ci_idx = next_idx;
+        let mut ci_off = next_iov_off;
+        while ci_idx < iovecs.len() && filled < batch_len {
+            let (base, len) = iovecs[ci_idx];
+            if len == 0 || ci_off >= len {
+                ci_idx += 1;
+                ci_off = 0;
                 continue;
             }
-            let take = len.min(batch_len - filled);
-            if let Err(e) = copy_in(base, &mut tmp.as_mut_slice()[filled..filled + take]) {
+            let take = (len - ci_off).min(batch_len - filled);
+            if let Err(e) = copy_in(
+                base.wrapping_add(ci_off),
+                &mut tmp.as_mut_slice()[filled..filled + take],
+            ) {
                 if filled == 0 && total == 0 {
                     return Err(e);
                 }
@@ -10003,18 +10408,25 @@ fn fixed_file_writev_slice(
                 break;
             }
             filled += take;
+            if ci_off + take < len {
+                break;
+            }
+            ci_idx += 1;
+            ci_off = 0;
         }
         if filled == 0 {
             break;
         }
         let step = {
-            let _pre_scope = if io_lease.is_some() {
-                match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+            let pre_scope = if let Some(ref lease) = io_lease {
+                match crate::cgroup::PreAdmittedIoScopeGuard::try_enter_for_device(lease.dev()) {
                     Ok(g) => Some(g),
                     Err(e) => {
-                        if let Some(lease) = io_lease {
-                            if total > 0 {
-                                lease.finish(total as u64);
+                        if outer_lease_used {
+                            if let Some(lease) = io_lease {
+                                if total > 0 {
+                                    lease.finish(total as u64);
+                                }
                             }
                         }
                         return if total > 0 { Ok(total) } else { Err(e) };
@@ -10023,11 +10435,18 @@ fn fixed_file_writev_slice(
             } else {
                 None
             };
-            if cur_off == u64::MAX {
+            let r = if cur_off == u64::MAX {
                 direct.write(&tmp.as_slice()[..filled])
             } else {
                 direct.pwrite(cur_off, &tmp.as_slice()[..filled])
+            };
+            if let Some(g) = pre_scope {
+                if !g.was_mismatched() {
+                    outer_lease_used = true;
+                }
+                drop(g);
             }
+            r
         };
         match step {
             Ok(n) => {
@@ -10035,18 +10454,21 @@ fn fixed_file_writev_slice(
                 if cur_off != u64::MAX {
                     cur_off = cur_off.saturating_add(n as u64);
                 }
-                if n < filled || copy_in_stopped || cur_off == u64::MAX {
+                if n < filled || copy_in_stopped || single_tx {
                     break;
                 }
             }
             Err(_) if total > 0 => break,
             Err(e) => return Err(e),
         }
-        next_idx = batch_end;
+        next_idx = scan_idx;
+        next_iov_off = scan_off;
     }
-    if let Some(lease) = io_lease {
-        if total > 0 {
-            lease.finish(total as u64);
+    if outer_lease_used {
+        if let Some(lease) = io_lease {
+            if total > 0 {
+                lease.finish(total as u64);
+            }
         }
     }
     if total > 0 && direct.is_buffered_file() {
@@ -30078,6 +30500,209 @@ mod uring_wave4_tests {
             }
             _ => panic!("re-targeted io-wq job on unlimited 8:32 must admit immediately"),
         }
+
+        drop(_ov);
+        let _ = crate::cgroup::delete_cgroup(cg.id());
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn io_uring_round3_positioned_writev_split_iovec_and_shared_readv_partial_prefix() {
+        let _serial = IO_URING_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 1. [A3-B2 / B3-B1] Positioned throttled `WRITEV` across 3 iovecs of
+        //    ¾M, ½M, ¼M (total 1.5 MiB spanning `MAX_RW_SIZE` = 1 MiB boundary)
+        //    MUST preserve the exact contiguous stream without skipping the
+        //    unconsumed ¼M suffix of the second iovec!
+        const Q: usize = MAX_RW_SIZE / 4; // 256 KiB
+        const LEN_A: usize = Q * 3; // 768 KiB
+        const LEN_B: usize = Q * 2; // 512 KiB
+        const LEN_C: usize = Q; // 256 KiB
+        const TOTAL_LEN: usize = LEN_A + LEN_B + LEN_C; // 1.5 MiB
+
+        // lint-fallible: BOUNDED(test-only fixture)
+        let sink = Arc::new(spin::Mutex::new(alloc::vec![0u8; TOTAL_LEN]));
+        // lint-fallible: BOUNDED(test-only fixture)
+        let ofd_off = Arc::new(core::sync::atomic::AtomicUsize::new(0));
+
+        struct RecordingVectorDirect {
+            sink: Arc<spin::Mutex<alloc::vec::Vec<u8>>>,
+            ofd_off: Arc<core::sync::atomic::AtomicUsize>,
+        }
+        impl crate::poll::DirectRwInline for RecordingVectorDirect {
+            fn read_with_commit(
+                &self,
+                buf: &mut [u8],
+                copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+            ) -> Result<usize, SyscallError> {
+                self.read_with_partial_commit(buf, &mut |chunk| {
+                    copyout(chunk)?;
+                    Ok(chunk.len())
+                })
+            }
+            fn read_with_partial_commit(
+                &self,
+                buf: &mut [u8],
+                copyout: &mut dyn FnMut(&[u8]) -> Result<usize, SyscallError>,
+            ) -> Result<usize, SyscallError> {
+                let start = self.ofd_off.load(Ordering::Acquire);
+                let data = self.sink.lock();
+                let avail = data.len().saturating_sub(start).min(buf.len());
+                buf[..avail].copy_from_slice(&data[start..start + avail]);
+                drop(data);
+                let copied = copyout(&buf[..avail])?.min(avail);
+                self.ofd_off.store(start + copied, Ordering::Release);
+                Ok(copied)
+            }
+            fn write(&self, data: &[u8]) -> Result<usize, SyscallError> {
+                let start = self.ofd_off.load(Ordering::Acquire);
+                let mut dst = self.sink.lock();
+                let n = data.len().min(dst.len().saturating_sub(start));
+                dst[start..start + n].copy_from_slice(&data[..n]);
+                self.ofd_off.store(start + n, Ordering::Release);
+                Ok(n)
+            }
+            fn pwrite(&self, off: u64, data: &[u8]) -> Result<usize, SyscallError> {
+                let start = off as usize;
+                let mut dst = self.sink.lock();
+                let n = data.len().min(dst.len().saturating_sub(start));
+                dst[start..start + n].copy_from_slice(&data[..n]);
+                Ok(n)
+            }
+        }
+
+        struct RecordingVectorFile {
+            sink: Arc<spin::Mutex<alloc::vec::Vec<u8>>>,
+            ofd_off: Arc<core::sync::atomic::AtomicUsize>,
+        }
+        impl crate::process::FileOps for RecordingVectorFile {
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(
+                    RecordingVectorFile {
+                        sink: Arc::clone(&self.sink),
+                        ofd_off: Arc::clone(&self.ofd_off),
+                    },
+                    mm::HeapClass::CoreProcess,
+                )
+                .map_err(|_| ())
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "RecordingVectorFile"
+            }
+            fn is_io_throttled(&self, _op: crate::cgroup::IoDirection) -> bool {
+                true
+            }
+            fn io_device_key(&self, _op: crate::cgroup::IoDirection) -> crate::cgroup::IoDeviceKey {
+                crate::cgroup::IoDeviceKey::new(8, 16)
+            }
+            fn io_uring_preflight_iov(
+                &self,
+                _op: crate::cgroup::IoDirection,
+                offset: u64,
+                iovecs: &[(usize, usize)],
+                max_elem_len: usize,
+            ) -> Result<usize, SyscallError> {
+                let cap = if offset == u64::MAX {
+                    max_elem_len
+                } else {
+                    usize::MAX
+                };
+                let mut total = 0usize;
+                for &(_, len) in iovecs {
+                    total = total.saturating_add(len).min(cap);
+                }
+                Ok(total)
+            }
+            fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+                Some(crate::poll::OwnedDirectRw::from_inline_ops(
+                    RecordingVectorDirect {
+                        sink: Arc::clone(&self.sink),
+                        ofd_off: Arc::clone(&self.ofd_off),
+                    },
+                ))
+            }
+        }
+
+        let cg =
+            crate::cgroup::create_cgroup(0, crate::cgroup::CgroupControllers::IO).expect("r3_cg");
+        cg.set_limit(crate::cgroup::CgroupLimits {
+            io_max_bytes_per_sec: Some(100_000_000),
+            ..Default::default()
+        })
+        .expect("set limit");
+        let _ov = crate::process::IoCgroupOverrideGuard::try_enter(cg.id()).expect("ov");
+        let fd = FileDescriptor::try_new(
+            RecordingVectorFile {
+                sink: Arc::clone(&sink),
+                ofd_off: Arc::clone(&ofd_off),
+            },
+            mm::HeapClass::CoreProcess,
+        )
+        .expect("fd");
+
+        let iovs_w = [
+            (0x10_0000usize, LEN_A),
+            (0x20_0000usize, LEN_B),
+            (0x30_0000usize, LEN_C),
+        ];
+        let written = fixed_file_writev_slice(&fd, &iovs_w, 0, |base, dst| {
+            // Fill distinct byte patterns per source iovec + intra-iovec half:
+            let pat = if base >= 0x30_0000 {
+                0xCCu8
+            } else if base >= 0x20_0000 + Q {
+                0xB2u8 // second half of B (previously silently skipped!)
+            } else if base >= 0x20_0000 {
+                0xB1u8 // first half of B
+            } else {
+                0xAAu8
+            };
+            dst.fill(pat);
+            Ok(())
+        })
+        .expect("3-iovec positioned WRITEV must succeed");
+        assert_eq!(written, TOTAL_LEN);
+        {
+            let data = sink.lock();
+            assert!(data[..LEN_A].iter().all(|&b| b == 0xAA));
+            assert!(data[LEN_A..LEN_A + Q].iter().all(|&b| b == 0xB1));
+            assert!(
+                data[LEN_A + Q..LEN_A + LEN_B].iter().all(|&b| b == 0xB2),
+                "second half of split iovec B must be written contiguously at offset 1 MiB"
+            );
+            assert!(data[LEN_A + LEN_B..TOTAL_LEN].iter().all(|&b| b == 0xCC));
+        }
+
+        // 2. [B3-M6] Shared-offset `READV` partial scatter commit:
+        //    iovec[0] (512 B) succeeds, iovec[1] (512 B) faults with `EFAULT` ->
+        //    MUST commit and return `Ok(512)` and advance OFD offset by `512`!
+        let mut out0 = [0u8; 512];
+        let iovs_r = [(0x40_0000usize, 512usize), (0x50_0000usize, 512usize)];
+        let got = fixed_file_readv_slice(
+            &fd,
+            &iovs_r,
+            u64::MAX,
+            |_, _| Ok(()),
+            |base, src| {
+                if base == 0x40_0000 {
+                    out0[..src.len()].copy_from_slice(src);
+                    Ok(())
+                } else {
+                    Err(SyscallError::EFAULT)
+                }
+            },
+        )
+        .expect("shared-offset READV with partial copyout fault must commit prefix");
+        assert_eq!(got, 512);
+        assert_eq!(ofd_off.load(Ordering::Acquire), 512);
+        assert!(out0.iter().all(|&b| b == 0xAA));
 
         drop(_ov);
         let _ = crate::cgroup::delete_cgroup(cg.id());

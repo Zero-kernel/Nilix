@@ -8290,6 +8290,7 @@ pub(super) fn sys_recvmmsg(
                                 events: crate::poll::POLLIN,
                                 revents: 0,
                                 kind: FdKind::Nval,
+                                psi_event_gen: 0,
                             }];
                             match poll_wait_loop(pid, &mut entry, Some(rem_ms), false, None) {
                                 Ok(0) => {

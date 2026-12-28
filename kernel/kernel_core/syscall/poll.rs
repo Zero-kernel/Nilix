@@ -151,6 +151,9 @@ pub(super) struct PollEntry {
     pub(super) events: i16,
     pub(super) revents: i16,
     pub(super) kind: FdKind,
+    /// Captured PSI trigger event generation when `revents & POLLPRI != 0`
+    /// so consumption happens strictly AFTER successful writeback to userspace.
+    pub(super) psi_event_gen: u64,
 }
 
 pub(super) fn poll_classify(process: &crate::process::Process, fd: i32) -> FdKind {
@@ -494,13 +497,7 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
             resource,
             trigger_id,
         } => {
-            let fired = *trigger_id != 0
-                && crate::cgroup::lookup_cgroup(*cgroup_id)
-                    .is_some_and(|cg| cg.poll_psi_trigger(*resource, *trigger_id, false));
-            let mut bits = crate::poll::POLLIN | crate::poll::POLLRDNORM;
-            if fired {
-                bits |= crate::poll::POLLPRI;
-            }
+            let (bits, _) = poll_probe_cgroup_psi(*cgroup_id, *resource, *trigger_id);
             bits
         }
         FdKind::Pty { pty_gen, is_master } => {
@@ -549,33 +546,75 @@ pub(super) fn poll_scan_with_proc(
     let mut scan = crate::epoll::EpollProbeScan::new(Some(pid));
     for e in entries.iter_mut() {
         scan.step()?;
-        let computed = match &e.kind {
+        let (computed, psi_gen) = match &e.kind {
             FdKind::Epoll { epoll_id } => match crate::epoll::get_epoll_instance(*epoll_id) {
-                Some(ep) => crate::poll::status_to_bits(&scan.poll(&ep)?),
-                None => crate::poll::POLLIN | crate::poll::POLLERR | crate::poll::POLLHUP,
+                Some(ep) => (crate::poll::status_to_bits(&scan.poll(&ep)?), 0u64),
+                None => (
+                    crate::poll::POLLIN | crate::poll::POLLERR | crate::poll::POLLHUP,
+                    0u64,
+                ),
             },
-            kind => poll_probe(kind),
+            FdKind::CgroupPsi {
+                cgroup_id,
+                resource,
+                trigger_id,
+            } => poll_probe_cgroup_psi(*cgroup_id, *resource, *trigger_id),
+            kind => (poll_probe(kind), 0u64),
         };
         e.revents = crate::poll::mask_revents(e.events, computed);
-        if (e.revents & crate::poll::POLLPRI) != 0 {
+        e.psi_event_gen = if (e.revents & crate::poll::POLLPRI) != 0 {
+            psi_gen
+        } else {
+            0
+        };
+        if e.revents != 0 {
+            n += 1;
+        }
+    }
+    Ok(n)
+}
+
+/// Probe a cgroup PSI descriptor according to Linux `psi_trigger_poll()` semantics
+/// without consuming any pending event. Returns `(poll_bits, event_gen)`.
+pub(super) fn poll_probe_cgroup_psi(
+    cgroup_id: u64,
+    resource: crate::cgroup::PsiResource,
+    trigger_id: u64,
+) -> (i16, u64) {
+    let default_mask = crate::poll::POLLIN
+        | crate::poll::POLLRDNORM
+        | crate::poll::POLLOUT
+        | crate::poll::POLLWRNORM;
+    match crate::cgroup::lookup_cgroup(cgroup_id)
+        .and_then(|cg| cg.probe_psi_trigger_gen(resource, trigger_id))
+    {
+        None => (
+            default_mask | crate::poll::POLLERR | crate::poll::POLLPRI,
+            0,
+        ),
+        Some(Some(gen)) => (default_mask | crate::poll::POLLPRI, gen),
+        Some(None) => (default_mask, 0),
+    }
+}
+
+/// Consume delivered PSI trigger event generations strictly AFTER successful
+/// userspace writeback (preserving events on `EFAULT` and keeping duplicate
+/// `pollfd` entries consistent across a single scan).
+pub(super) fn poll_consume_delivered_psi(entries: &[PollEntry]) {
+    for e in entries {
+        if e.psi_event_gen != 0 {
             if let FdKind::CgroupPsi {
                 cgroup_id,
                 resource,
                 trigger_id,
             } = e.kind
             {
-                if trigger_id != 0 {
-                    if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
-                        let _ = cg.poll_psi_trigger(resource, trigger_id, true);
-                    }
+                if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
+                    let _ = cg.consume_psi_trigger_if_gen(resource, trigger_id, e.psi_event_gen);
                 }
             }
         }
-        if e.revents != 0 {
-            n += 1;
-        }
     }
-    Ok(n)
 }
 
 /// Collect up to `POLL_SLOT_MAX_KEYS + 1` unique wait-keys from the current
@@ -1030,6 +1069,7 @@ pub(super) fn poll_copyin_pollfds(
                 events: 0,
                 revents: 0,
                 kind: FdKind::Skip,
+                psi_event_gen: 0,
             }),
             len: 0,
         });
@@ -1047,6 +1087,7 @@ pub(super) fn poll_copyin_pollfds(
                     events: pfds[i].events,
                     revents: 0,
                     kind: FdKind::Skip,
+                    psi_event_gen: 0,
                 }
             } else {
                 PollEntry {
@@ -1054,6 +1095,7 @@ pub(super) fn poll_copyin_pollfds(
                     events: 0,
                     revents: 0,
                     kind: FdKind::Skip,
+                    psi_event_gen: 0,
                 }
             }
         });
@@ -1075,6 +1117,7 @@ pub(super) fn poll_copyin_pollfds(
             events: pf.events,
             revents: 0,
             kind: FdKind::Skip,
+            psi_event_gen: 0,
         });
     }
     Ok(SmallPollEntries::Heap(entries))
@@ -1088,6 +1131,7 @@ pub(super) fn poll_writeback_revents(fds: u64, entries: &[PollEntry]) -> Result<
         // lint-repr-c-copy: allow (2-byte pollfd.revents write; kernel→user)
         copy_to_user(dst, &e.revents.to_ne_bytes())?;
     }
+    poll_consume_delivered_psi(entries);
     Ok(())
 }
 
@@ -1239,12 +1283,14 @@ pub(super) fn sys_poll(
             events,
             revents: 0,
             kind: FdKind::Skip,
+            psi_event_gen: 0,
         }];
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
         let n0 = poll_scan_with_proc(pid, entry_proc, &mut single)?;
         if n0 > 0 || timeout_ms == Some(0) {
             let rev = single[0].revents.to_ne_bytes();
             copy_to_user((fds as usize).wrapping_add(6) as *mut u8, &rev)?;
+            poll_consume_delivered_psi(&single);
             return Ok(n0);
         }
         let preflight = Some(PollWritePreflight::Poll { fds, bytes });
@@ -1259,6 +1305,7 @@ pub(super) fn sys_poll(
             Ok(n) => {
                 let rev = single[0].revents.to_ne_bytes();
                 copy_to_user((fds as usize).wrapping_add(6) as *mut u8, &rev)?;
+                poll_consume_delivered_psi(&single);
                 Ok(n)
             }
             Err(SyscallError::EINTR) => {
@@ -1350,6 +1397,7 @@ pub(super) fn sys_ppoll(
             events,
             revents: 0,
             kind: FdKind::Skip,
+            psi_event_gen: 0,
         }];
         let pid = current_pid().ok_or(SyscallError::ESRCH)?;
         let n0 = poll_scan_with_proc(pid, entry_proc, &mut single)?;
@@ -1362,6 +1410,7 @@ pub(super) fn sys_ppoll(
             }
             let rev = single[0].revents.to_ne_bytes();
             copy_to_user((fds as usize).wrapping_add(6) as *mut u8, &rev)?;
+            poll_consume_delivered_psi(&single);
             return Ok(n0);
         }
         let start = if !tmo.is_null() && timeout_ms.is_some() {
@@ -1382,6 +1431,7 @@ pub(super) fn sys_ppoll(
             Ok(n) => {
                 let rev = single[0].revents.to_ne_bytes();
                 copy_to_user((fds as usize).wrapping_add(6) as *mut u8, &rev)?;
+                poll_consume_delivered_psi(&single);
                 Ok(n)
             }
             Err(SyscallError::EINTR) => {
@@ -1605,6 +1655,7 @@ pub(super) fn select_build_entries(
             events: 0,
             revents: 0,
             kind: FdKind::Skip,
+            psi_event_gen: 0,
         });
         let mut len = 0usize;
         for w in 0..words {
@@ -1635,6 +1686,7 @@ pub(super) fn select_build_entries(
                     events,
                     revents: 0,
                     kind: FdKind::Skip,
+                    psi_event_gen: 0,
                 };
                 len += 1;
             }
@@ -1671,6 +1723,7 @@ pub(super) fn select_build_entries(
                 events,
                 revents: 0,
                 kind: FdKind::Skip,
+                psi_event_gen: 0,
             });
         }
     }
@@ -1735,6 +1788,7 @@ pub(super) fn select_writeback_sets(
     if has_e {
         copy_out(exceptfds, oeset.as_slice())?;
     }
+    poll_consume_delivered_psi(entries);
     Ok(total)
 }
 
@@ -1804,6 +1858,7 @@ fn try_select_single_word_fast(
             events,
             revents: 0,
             kind: FdKind::Skip,
+            psi_event_gen: 0,
         }];
         let ready = poll_scan_with_proc(pid, entry_proc, &mut single)?;
         if single[0].revents & crate::poll::POLLNVAL != 0 {
@@ -1831,6 +1886,7 @@ fn try_select_single_word_fast(
         }
         crate::usercopy::copy_to_user_u64_opt_triple(readfds, orw, writefds, oww, exceptfds, oew)
             .map_err(|_| SyscallError::EFAULT)?;
+        poll_consume_delivered_psi(&single);
         return Ok(Some((total, true)));
     }
 
@@ -1839,6 +1895,7 @@ fn try_select_single_word_fast(
         events: 0,
         revents: 0,
         kind: FdKind::Skip,
+        psi_event_gen: 0,
     });
     let mut len = 0usize;
     while combined != 0 {
@@ -1860,6 +1917,7 @@ fn try_select_single_word_fast(
             events,
             revents: 0,
             kind: FdKind::Skip,
+            psi_event_gen: 0,
         };
         len += 1;
     }
@@ -1897,6 +1955,7 @@ fn try_select_single_word_fast(
     }
     crate::usercopy::copy_to_user_u64_opt_triple(readfds, orw, writefds, oww, exceptfds, oew)
         .map_err(|_| SyscallError::EFAULT)?;
+    poll_consume_delivered_psi(&buf[..len]);
     Ok(Some((total, true)))
 }
 

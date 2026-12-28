@@ -3472,11 +3472,8 @@ fn send_signal_inner_with_arc(
                     DeliveryMode::AnyUnblocked,
                 )
                 .is_some();
-            let sleep_blocks = if signal == Signal::SIGKILL || wake_for_ptrace {
-                proc.is_sleep_uninterruptible()
-            } else {
-                proc.sleep_blocks_nonfatal_signal()
-            };
+            let sleep_blocks =
+                proc.sleep_blocks_signal_wake(signal == Signal::SIGKILL, wake_for_ptrace);
             let wake_sleeping =
                 proc.is_sleep_armed() && !sleep_blocks && !proc.stopped && !proc.ptrace_stopped;
             let sigwait_match = (proc.sigwait_mask & signal.bit()) != 0;
@@ -3508,7 +3505,8 @@ fn send_signal_inner_with_arc(
                 // Wave 4 (Linux ptrace(2)): Ignored signals still stop a traced
                 // thread for debugger observation/substitution before disposition
                 // is applied. Retain pending and wake interruptible/killable sleepers.
-                let is_sleeping = proc.is_sleep_armed() && !proc.is_sleep_uninterruptible();
+                let ptrace_sleep_blocks = proc.sleep_blocks_signal_wake(false, true);
+                let is_sleeping = proc.is_sleep_armed() && !ptrace_sleep_blocks;
                 if (proc.blocked & signal.bit() == 0
                     || uncatchable_mask() & signal.bit() != 0
                     || proc.sigwait_mask & signal.bit() != 0)
@@ -3516,7 +3514,7 @@ fn send_signal_inner_with_arc(
                     && !proc.stopped
                     && !proc.ptrace_stopped
                 {
-                    if !proc.is_sleep_uninterruptible() {
+                    if !ptrace_sleep_blocks {
                         proc.sleep_until_tick.store(0, Ordering::Release);
                         proc.sleep_until_ns.store(0, Ordering::Release);
                     }
@@ -3542,12 +3540,13 @@ fn send_signal_inner_with_arc(
                 // MUST stop for ptrace signal-delivery-stop BEFORE applying its
                 // default Terminate/Stop disposition, allowing the debugger to
                 // observe, modify, or suppress the signal.
-                let is_sleeping = proc.is_sleep_armed() && !proc.is_sleep_uninterruptible();
+                let ptrace_sleep_blocks = proc.sleep_blocks_signal_wake(false, true);
+                let is_sleeping = proc.is_sleep_armed() && !ptrace_sleep_blocks;
                 if (proc.state == ProcessState::Blocked || is_sleeping)
                     && !proc.stopped
                     && !proc.ptrace_stopped
                 {
-                    if !proc.is_sleep_uninterruptible() {
+                    if !ptrace_sleep_blocks {
                         proc.sleep_until_tick.store(0, Ordering::Release);
                         proc.sleep_until_ns.store(0, Ordering::Release);
                     }

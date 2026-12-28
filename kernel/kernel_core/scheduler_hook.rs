@@ -794,6 +794,7 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         }
         if periodic
             || (claimed_bits & (DEFERRED_BIT_STDIN_WAKES | DEFERRED_BIT_SOCKET_WAITER_CLEANUP)) != 0
+            || crate::cgroup::has_deferred_psi_notifications()
         {
             softirq_mask |= SoftirqVec::IrqPoll.bit();
         }

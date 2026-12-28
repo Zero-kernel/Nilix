@@ -504,14 +504,18 @@ fn probe_epoll_target_visited(
             resource,
             trigger_id,
         } => {
-            let fired = *trigger_id != 0
-                && crate::cgroup::lookup_cgroup(*cgroup_id)
-                    .is_some_and(|cg| cg.poll_psi_trigger(*resource, *trigger_id, false));
-            let mut bits = EPOLLIN | EPOLLRDNORM;
-            if fired {
-                bits |= EPOLLPRI;
+            // Linux `psi_trigger_poll()` semantics:
+            // - Unconfigured monitor (no trigger registered on this open FD):
+            //   `DEFAULT_POLLMASK | EPOLLERR | EPOLLPRI`
+            // - Configured monitor: `DEFAULT_POLLMASK` plus `EPOLLPRI` when fired.
+            let default_mask = EPOLLIN | EPOLLRDNORM | EPOLLOUT | EPOLLWRNORM;
+            match crate::cgroup::lookup_cgroup(*cgroup_id)
+                .and_then(|cg| cg.probe_psi_trigger_gen(*resource, *trigger_id))
+            {
+                None => default_mask | EPOLLERR | EPOLLPRI,
+                Some(Some(_)) => default_mask | EPOLLPRI,
+                Some(None) => default_mask,
             }
-            bits
         }
         EpollTarget::Pty { pty_gen, is_master } => {
             poll_status_to_epoll_bits(&crate::pty::poll_status_by_generation(*pty_gen, *is_master))
@@ -937,6 +941,7 @@ impl EpollInstance {
             console_in_epoch: u64,
             console_out_epoch: u64,
             masked: u32,
+            psi_event_gen: u64,
         }
 
         #[derive(Clone, Copy)]
@@ -1063,16 +1068,32 @@ impl EpollInstance {
                 && (s.events & (EPOLLET | EPOLLONESHOT)) == 0
                 && s.last_ready_bits == 0
             {
-                let computed = scan.probe(&s.target, 0)?;
+                let (computed, psi_gen) = match s.target {
+                    EpollTarget::CgroupPsi {
+                        cgroup_id,
+                        resource,
+                        trigger_id,
+                    } => {
+                        let default_mask = EPOLLIN | EPOLLRDNORM | EPOLLOUT | EPOLLWRNORM;
+                        match crate::cgroup::lookup_cgroup(cgroup_id)
+                            .and_then(|cg| cg.probe_psi_trigger_gen(resource, trigger_id))
+                        {
+                            None => (default_mask | EPOLLERR | EPOLLPRI, 0u64),
+                            Some(Some(gen)) => (default_mask | EPOLLPRI, gen),
+                            Some(None) => (default_mask, 0u64),
+                        }
+                    }
+                    _ => (scan.probe(&s.target, 0)?, 0u64),
+                };
                 let masked = mask_epoll_events(s.events, computed);
                 let data = s.data;
-                let psi_target = if (masked & EPOLLPRI) != 0 {
+                let psi_target = if (masked & EPOLLPRI) != 0 && psi_gen != 0 {
                     match s.target {
                         EpollTarget::CgroupPsi {
                             cgroup_id,
                             resource,
                             trigger_id,
-                        } if trigger_id != 0 => Some((cgroup_id, resource, trigger_id)),
+                        } if trigger_id != 0 => Some((cgroup_id, resource, trigger_id, psi_gen)),
                         _ => None,
                     }
                 } else {
@@ -1087,9 +1108,9 @@ impl EpollInstance {
                     data,
                 };
                 commit_fn(&out[..1])?;
-                if let Some((cgroup_id, resource, trigger_id)) = psi_target {
+                if let Some((cgroup_id, resource, trigger_id, expected_gen)) = psi_target {
                     if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
-                        let _ = cg.poll_psi_trigger(resource, trigger_id, true);
+                        let _ = cg.consume_psi_trigger_if_gen(resource, trigger_id, expected_gen);
                     }
                 }
                 return Ok(1);
@@ -1103,6 +1124,7 @@ impl EpollInstance {
             console_in_epoch: 0,
             console_out_epoch: 0,
             masked: 0,
+            psi_event_gen: 0,
         };
         let mut stack_probed = [zero_probe; EPOLL_STACK_WATCHES];
         let mut stack_probed_len = 0usize;
@@ -1156,7 +1178,23 @@ impl EpollInstance {
                     0,
                 )
             };
-            let computed = scan.probe(&s.target, pre_epoch)?;
+            let (computed, psi_event_gen) = match s.target {
+                EpollTarget::CgroupPsi {
+                    cgroup_id,
+                    resource,
+                    trigger_id,
+                } => {
+                    let default_mask = EPOLLIN | EPOLLRDNORM | EPOLLOUT | EPOLLWRNORM;
+                    match crate::cgroup::lookup_cgroup(cgroup_id)
+                        .and_then(|cg| cg.probe_psi_trigger_gen(resource, trigger_id))
+                    {
+                        None => (default_mask | EPOLLERR | EPOLLPRI, 0u64),
+                        Some(Some(gen)) => (default_mask | EPOLLPRI, gen),
+                        Some(None) => (default_mask, 0u64),
+                    }
+                }
+                _ => (scan.probe(&s.target, pre_epoch)?, 0u64),
+            };
             let masked = mask_epoll_events(s.events, computed);
 
             if masked == 0 {
@@ -1169,6 +1207,7 @@ impl EpollInstance {
                         console_in_epoch,
                         console_out_epoch,
                         masked: 0,
+                        psi_event_gen: 0,
                     };
                     if let Some(ref mut v) = heap_probed {
                         let _ = v.try_push(res);
@@ -1198,6 +1237,11 @@ impl EpollInstance {
                 console_in_epoch,
                 console_out_epoch,
                 masked,
+                psi_event_gen: if (masked & EPOLLPRI) != 0 {
+                    psi_event_gen
+                } else {
+                    0
+                },
             };
             if let Some(ref mut v) = heap_probed {
                 let _ = v.try_push(res);
@@ -1245,7 +1289,17 @@ impl EpollInstance {
         let mut next_cursor = start_cursor;
         let mut stack_psi = [None; EPOLL_STACK_WATCHES];
         let mut stack_psi_len = 0usize;
-        let mut heap_psi: Option<AdmittedVec<(u64, crate::cgroup::PsiResource, u64)>> = None;
+        // Pre-reserve PSI consumption tracking capacity BEFORE modifying watch
+        // delivery state so memory pressure can never deliver a PSI event
+        // without consuming its event generation afterward.
+        let mut heap_psi: Option<AdmittedVec<(u64, crate::cgroup::PsiResource, u64, u64)>> =
+            if cap > EPOLL_STACK_WATCHES {
+                let mut v = AdmittedVec::new(HeapClass::BlockingIo);
+                v.try_reserve_exact(cap).map_err(|_| SyscallError::ENOMEM)?;
+                Some(v)
+            } else {
+                None
+            };
 
         {
             let mut inner = self.inner.lock();
@@ -1360,7 +1414,7 @@ impl EpollInstance {
                     events: live_masked,
                     data: w.data,
                 };
-                if (live_masked & EPOLLPRI) != 0 {
+                if (live_masked & EPOLLPRI) != 0 && p.psi_event_gen != 0 {
                     if let EpollTarget::CgroupPsi {
                         cgroup_id,
                         resource,
@@ -1369,12 +1423,12 @@ impl EpollInstance {
                     {
                         if trigger_id != 0 {
                             if stack_psi_len < stack_psi.len() {
-                                stack_psi[stack_psi_len] = Some((cgroup_id, resource, trigger_id));
+                                stack_psi[stack_psi_len] =
+                                    Some((cgroup_id, resource, trigger_id, p.psi_event_gen));
                                 stack_psi_len += 1;
-                            } else {
-                                let v = heap_psi
-                                    .get_or_insert_with(|| AdmittedVec::new(HeapClass::BlockingIo));
-                                let _ = v.try_push((cgroup_id, resource, trigger_id));
+                            } else if let Some(ref mut v) = heap_psi {
+                                let _ =
+                                    v.try_push((cgroup_id, resource, trigger_id, p.psi_event_gen));
                             }
                         }
                     }
@@ -1428,17 +1482,17 @@ impl EpollInstance {
             return Err(err);
         }
 
-        for (cgroup_id, resource, trigger_id) in
+        for (cgroup_id, resource, trigger_id, expected_gen) in
             stack_psi[..stack_psi_len].iter().flatten().copied()
         {
             if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
-                let _ = cg.poll_psi_trigger(resource, trigger_id, true);
+                let _ = cg.consume_psi_trigger_if_gen(resource, trigger_id, expected_gen);
             }
         }
         if let Some(ref extra) = heap_psi {
-            for &(cgroup_id, resource, trigger_id) in extra.as_slice() {
+            for &(cgroup_id, resource, trigger_id, expected_gen) in extra.as_slice() {
                 if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
-                    let _ = cg.poll_psi_trigger(resource, trigger_id, true);
+                    let _ = cg.consume_psi_trigger_if_gen(resource, trigger_id, expected_gen);
                 }
             }
         }
@@ -2473,11 +2527,11 @@ pub fn detach_watches_for_evdev_client(client_id: u64) {
 ///
 /// MUST be called strictly outside `Process` lock.
 pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, write_end: bool) {
-    // Evdev clients share `WaitKey::Evdev(0)` across independent opens; their
-    // watches detach per open file description in `EvdevClientInner::drop`.
-    // Unregistered PSI opens (`WaitKey::CgroupPsi(0)`) have no trigger ID yet;
-    // registered PSI opens have unique per-open `trigger_id != 0`.
-    if matches!(wait_key, WaitKey::Evdev(_) | WaitKey::CgroupPsi(0)) || !has_active_watches() {
+    // Evdev clients and cgroup PSI opens detach exclusively when the LAST
+    // open file description closes (`EvdevClientInner::drop` /
+    // `CgroupPsiOpenInode::drop`), matching Linux epoll(7) OFD lifetime across
+    // `fork()` + parent close while child retains the shared description.
+    if matches!(wait_key, WaitKey::Evdev(_) | WaitKey::CgroupPsi(_)) || !has_active_watches() {
         return;
     }
 

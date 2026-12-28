@@ -13823,6 +13823,24 @@ impl Process {
         self.sleep_mode.load(Ordering::Acquire) == 2
     }
 
+    /// Centralized mode-aware wake eligibility predicate: returns `true` when
+    /// the current sleep mode blocks wakeup by a signal with the given
+    /// `(is_sigkill, is_ptrace_wake)` attributes.
+    ///
+    /// - Mode 0 (interruptible): never blocks
+    /// - Mode 1 (killable + ptrace): allows `SIGKILL` or ptrace wake
+    /// - Mode 2 (uninterruptible): blocks all signals
+    /// - Mode 3 (strict killable, no ptrace): allows `SIGKILL` only
+    #[inline]
+    pub fn sleep_blocks_signal_wake(&self, is_sigkill: bool, is_ptrace_wake: bool) -> bool {
+        match self.sleep_mode.load(Ordering::Acquire) {
+            2 => true,
+            3 => !is_sigkill,
+            1 => !(is_sigkill || is_ptrace_wake),
+            _ => false,
+        }
+    }
+
     /// Set or clear uninterruptible sleep mode (`2` vs `0`).
     #[inline]
     pub fn set_sleep_uninterruptible(&self, uninterruptible: bool) {
@@ -14104,6 +14122,9 @@ impl Process {
         ) || self.stopped;
         let starts_new_epoch = self.state != ProcessState::Ready || self.stopped || on_cpu;
         self.state = ProcessState::Ready;
+        if waking_from_non_runnable {
+            crate::cgroup::on_task_became_runnable_irqsafe(self.cgroup_id);
+        }
         if !(self.is_sleep_uninterruptible() && self.active_sleep_deadline(now_tick).is_some()) {
             if let Some(ref wd) = self.watchdog_handle {
                 let _ = trace::watchdog::try_pause_uninterruptible(wd);
@@ -35480,11 +35501,7 @@ pub(crate) fn retarget_shared_signals_mask(
             retargeted_any = true;
             let sigkill_in_accepted = (accepted & crate::signal::Signal::SIGKILL.bit()) != 0;
             let wake_for_ptrace = proc.tracer_pid.is_some() && (accepted & !proc.blocked) != 0;
-            let sleep_blocks = if sigkill_in_accepted || wake_for_ptrace {
-                proc.is_sleep_uninterruptible()
-            } else {
-                proc.sleep_blocks_nonfatal_signal()
-            };
+            let sleep_blocks = proc.sleep_blocks_signal_wake(sigkill_in_accepted, wake_for_ptrace);
             let is_sleeping = proc.is_sleep_armed() && !sleep_blocks;
             if (proc.state == ProcessState::Blocked || is_sleeping)
                 && !proc.stopped

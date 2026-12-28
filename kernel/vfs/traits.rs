@@ -3272,8 +3272,14 @@ impl Drop for FileHandle {
 
 #[inline]
 pub(crate) fn block_device_io_key(
-    dev: &dyn block::BlockDevice,
+    mut dev: &dyn block::BlockDevice,
 ) -> kernel_core::cgroup::IoDeviceKey {
+    // Resolve partition devices to their parent whole disk so whole-disk
+    // `io.max` limits govern I/O through filesystems mounted on partitions
+    // (matching Linux `blk-cgroup` whole-disk enforcement).
+    while let Some(part) = dev.as_partition_device() {
+        dev = part.parent().as_ref();
+    }
     let major = dev.dev_major();
     let minor = dev
         .dev_minor_override()
@@ -3373,13 +3379,13 @@ pub(crate) fn cgroup_io_begin_nonblocking_dyn(
     op: kernel_core::cgroup::IoDirection,
     respect_pre_admitted: bool,
 ) -> Result<Option<kernel_core::cgroup::IoChargeLease>, (FsError, u64)> {
-    if bytes == 0
-        || (respect_pre_admitted && kernel_core::cgroup::has_pre_admitted_io_scope())
-        || !inode_is_block_io_throttled_dyn(inode, op)
-    {
+    if bytes == 0 || !inode_is_block_io_throttled_dyn(inode, op) {
         return Ok(None);
     }
     let dev = inode_io_device_key_dyn(inode, op);
+    if respect_pre_admitted && kernel_core::cgroup::has_pre_admitted_io_scope_for_device(dev) {
+        return Ok(None);
+    }
     match kernel_core::cgroup::try_acquire_io_lease_nonblocking_current_for_device(
         bytes as u64,
         op,
@@ -3402,13 +3408,13 @@ pub(crate) fn cgroup_io_begin_dyn(
     allow_ptrace_stop: bool,
     respect_pre_admitted: bool,
 ) -> Result<Option<kernel_core::cgroup::IoChargeLease>, FsError> {
-    if bytes == 0
-        || (respect_pre_admitted && kernel_core::cgroup::has_pre_admitted_io_scope())
-        || !inode_is_block_io_throttled_dyn(inode, op)
-    {
+    if bytes == 0 || !inode_is_block_io_throttled_dyn(inode, op) {
         return Ok(None);
     }
     let dev = inode_io_device_key_dyn(inode, op);
+    if respect_pre_admitted && kernel_core::cgroup::has_pre_admitted_io_scope_for_device(dev) {
+        return Ok(None);
+    }
     match kernel_core::cgroup::acquire_io_lease_current_for_device(
         bytes as u64,
         op,
@@ -4702,10 +4708,27 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
         }
     }
 
+    fn is_append_mode(&self) -> bool {
+        let status = self.offset.status().load(Ordering::Relaxed);
+        let cur_flags = OpenFlags::new((self.flags.0 & !FILE_STATUS_MUTABLE) | status);
+        cur_flags.is_append()
+    }
+
     fn read_with_commit(
         &self,
         buf: &mut [u8],
         copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+    ) -> Result<usize, SyscallError> {
+        self.read_with_partial_commit(buf, &mut |bytes| {
+            copyout(bytes)?;
+            Ok(bytes.len())
+        })
+    }
+
+    fn read_with_partial_commit(
+        &self,
+        buf: &mut [u8],
+        copyout: &mut dyn FnMut(&[u8]) -> Result<usize, SyscallError>,
     ) -> Result<usize, SyscallError> {
         if !self.seekable && self.inode.is_dir() {
             return Err(SyscallError::EISDIR);
@@ -4734,8 +4757,15 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 return Err(SyscallError::EINVAL);
             }
         }
+        let max_progress_retries = buf
+            .len()
+            .div_ceil(4096)
+            .saturating_add(1)
+            .max(2048)
+            .saturating_add(64) as u32;
         let mut no_progress_retries = 0u32;
         let mut total_prefault_retries = 0u32;
+        let mut backing_attempt = 0u32;
         let (read_start, count) = loop {
             let charge_len = if throttled {
                 estimate_read_charge_bytes(
@@ -4748,12 +4778,16 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             } else {
                 buf.len()
             };
+            // Only the first backing read attempt may use an outer pre-admitted
+            // scope; retries after deferred copyout prefaults MUST acquire and
+            // settle an independent `io.max` lease for each repeated backing read.
             let io_lease = if charge_len > 0 {
-                cgroup_io_begin(
+                cgroup_io_begin_inner(
                     &read_inode,
                     charge_len,
                     kernel_core::cgroup::IoDirection::Read,
                     true,
+                    backing_attempt == 0,
                 )
                 .map_err(SyscallError::from)?
             } else {
@@ -4825,26 +4859,27 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     return Err(FsError::Io);
                 }
                 backing_read_len = bytes.len();
-                let advance = match u64::try_from(bytes.len()) {
-                    Ok(advance) => advance,
-                    Err(_) => {
-                        commit_error = Some(SyscallError::EOVERFLOW);
-                        return Err(FsError::Io);
-                    }
-                };
-                let next_offset = match read_start.checked_add(advance) {
-                    Some(next) => next,
-                    None => {
-                        commit_error = Some(SyscallError::EOVERFLOW);
-                        return Err(FsError::Io);
-                    }
-                };
                 let _suspend_pre_admitted = kernel_core::cgroup::SuspendPreAdmittedIoGuard::enter();
                 let copy_res = copyout(bytes);
                 drop(_suspend_pre_admitted);
                 match copy_res {
-                    Ok(()) => {
-                        committed_len = Some(bytes.len());
+                    Ok(copied) => {
+                        let copied = copied.min(bytes.len());
+                        let advance = match u64::try_from(copied) {
+                            Ok(advance) => advance,
+                            Err(_) => {
+                                commit_error = Some(SyscallError::EOVERFLOW);
+                                return Err(FsError::Io);
+                            }
+                        };
+                        let next_offset = match read_start.checked_add(advance) {
+                            Some(next) => next,
+                            None => {
+                                commit_error = Some(SyscallError::EOVERFLOW);
+                                return Err(FsError::Io);
+                            }
+                        };
+                        committed_len = Some(copied);
                         committed_next_offset = Some(next_offset);
                         Ok(())
                     }
@@ -4880,10 +4915,13 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     cgroup_io_finish(io_lease, backing_read_len);
                 }
                 if let Some(def) = deferred_nested {
-                    if no_progress_retries < 64 && total_prefault_retries < 1088 {
+                    if no_progress_retries < 64 && total_prefault_retries < max_progress_retries {
                         total_prefault_retries += 1;
+                        backing_attempt = backing_attempt.saturating_add(1);
                         let faulted = if let Some((va, len, is_write)) = def.user_range {
-                            kernel_core::usercopy::prefault_user_range_blocking(va, len, is_write)?
+                            kernel_core::usercopy::prefault_user_range_blocking_for_target(
+                                def.target, va, len, is_write,
+                            )?
                         } else {
                             0
                         };
@@ -4920,7 +4958,7 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
             }
             drop(_pos_guard);
             drop(no_sleep_guard);
-            cgroup_io_finish(io_lease, count);
+            cgroup_io_finish(io_lease, backing_read_len.max(count));
             break (read_start, count);
         };
         if count > 0 && direct_align.is_none() && self.seekable && !self.is_special && !self.is_dir
@@ -4962,8 +5000,15 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 return Err(SyscallError::EINVAL);
             }
         }
+        let max_progress_retries = buf
+            .len()
+            .div_ceil(4096)
+            .saturating_add(1)
+            .max(2048)
+            .saturating_add(64) as u32;
         let mut no_progress_retries = 0u32;
         let mut total_prefault_retries = 0u32;
+        let mut backing_attempt = 0u32;
         let (read_start, count) = loop {
             let charge_len = if throttled {
                 estimate_read_charge_bytes(
@@ -4977,11 +5022,12 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                 buf.len()
             };
             let io_lease = if charge_len > 0 {
-                cgroup_io_begin(
+                cgroup_io_begin_inner(
                     &read_inode,
                     charge_len,
                     kernel_core::cgroup::IoDirection::Read,
                     true,
+                    backing_attempt == 0,
                 )
                 .map_err(SyscallError::from)?
             } else {
@@ -5108,10 +5154,13 @@ impl kernel_core::poll::DirectRwInline for FileDirectRw {
                     cgroup_io_finish(io_lease, backing_read_len);
                 }
                 if let Some(def) = deferred_nested {
-                    if no_progress_retries < 64 && total_prefault_retries < 1088 {
+                    if no_progress_retries < 64 && total_prefault_retries < max_progress_retries {
                         total_prefault_retries += 1;
+                        backing_attempt = backing_attempt.saturating_add(1);
                         let faulted = if let Some((va, len, is_write)) = def.user_range {
-                            kernel_core::usercopy::prefault_user_range_blocking(va, len, is_write)?
+                            kernel_core::usercopy::prefault_user_range_blocking_for_target(
+                                def.target, va, len, is_write,
+                            )?
                         } else {
                             0
                         };
@@ -5570,11 +5619,16 @@ impl FileOps for FileHandle {
         // authoritative target position is EOF; pre-check live EOF alignment when
         // there is any non-zero element so obviously misaligned appends fail
         // before waiting on io.max (ext2 still re-validates atomically on write).
+        let single_tx_cap =
+            offset == u64::MAX || (op == kernel_core::cgroup::IoDirection::Write && append);
         let mut append_eof_checked = false;
         let mut total = 0usize;
         for &(base, len) in iovecs {
             if len == 0 {
                 continue;
+            }
+            if single_tx_cap && total >= max_elem_len {
+                break;
             }
             if len > max_elem_len {
                 if total == 0 {
@@ -5582,8 +5636,13 @@ impl FileOps for FileHandle {
                 }
                 break;
             }
+            let elem_len = if single_tx_cap {
+                len.min(max_elem_len.saturating_sub(total))
+            } else {
+                len
+            };
             if let Some(align) = direct_align {
-                if !len.is_multiple_of(align) || (align > 1 && !base.is_multiple_of(align)) {
+                if !elem_len.is_multiple_of(align) || (align > 1 && !base.is_multiple_of(align)) {
                     if total > 0 {
                         break;
                     }
@@ -5610,24 +5669,24 @@ impl FileOps for FileHandle {
                     let step = estimate_read_charge_bytes(
                         &self.inode,
                         effective_off,
-                        len,
+                        elem_len,
                         direct_align,
                         self.is_special_cached(),
                     )
-                    .min(len);
+                    .min(elem_len);
                     if step == 0 {
                         break;
                     }
                     total = total.saturating_add(step);
                     effective_off = effective_off.saturating_add(step as u64);
-                    if step < len {
+                    if step < elem_len {
                         break;
                     }
                 }
                 kernel_core::cgroup::IoDirection::Write => {
-                    total = total.saturating_add(len);
+                    total = total.saturating_add(elem_len);
                     if !append {
-                        effective_off = effective_off.saturating_add(len as u64);
+                        effective_off = effective_off.saturating_add(elem_len as u64);
                     }
                 }
             }
@@ -9429,6 +9488,233 @@ mod durability_tests {
             );
         }
 
+        drop(_ov);
+        let _ = kernel_core::cgroup::delete_cgroup(cg.id());
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn vfs_io_max_round3_partition_key_preflight_cap_and_device_scoped_pre_admit() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+
+        // 1. [C3-M1] `block_device_io_key` resolves a `PartitionBlockDevice` to its
+        //    parent whole disk's `(major, minor)` so whole-disk `io.max` covers partition I/O.
+        struct WholeDiskMock;
+        impl block::BlockDevice for WholeDiskMock {
+            fn name(&self) -> &str {
+                "r3disk"
+            }
+            fn sector_size(&self) -> u32 {
+                512
+            }
+            fn capacity_sectors(&self) -> u64 {
+                2048
+            }
+            fn dev_major(&self) -> u32 {
+                8
+            }
+            fn dev_minor_override(&self) -> Option<u32> {
+                Some(0)
+            }
+            fn submit_bio(&self, _bio: block::Bio) -> Result<(), block::BlockError> {
+                Ok(())
+            }
+        }
+        // lint-fallible: BOUNDED(test-only fixture)
+        let whole: Arc<dyn block::BlockDevice> = Arc::new(WholeDiskMock);
+        let part_desc = block::partition::PartitionDescriptor {
+            number: 1,
+            start_lba: 64,
+            sector_count: 1024,
+            scheme: block::partition::PartitionScheme::Mbr,
+            mbr_type: 0x83,
+            gpt_type_guid: [0u8; 16],
+            gpt_unique_guid: [0u8; 16],
+        };
+        let part = block::partition::PartitionBlockDevice::try_new(Arc::clone(&whole), part_desc)
+            .expect("wrap partition");
+        assert_eq!(
+            block_device_io_key(whole.as_ref()),
+            kernel_core::cgroup::IoDeviceKey::new(8, 0)
+        );
+        assert_eq!(
+            block_device_io_key(&part),
+            kernel_core::cgroup::IoDeviceKey::new(8, 0),
+            "partition device must resolve to parent whole-disk throttle key"
+        );
+
+        // 2. [A3-M6 / B3-M9] `FileHandle::io_uring_preflight_iov` caps shared-offset
+        //    `READV`/`WRITEV` and `O_APPEND` `WRITEV` at `max_elem_len` (`MAX_RW_SIZE`)
+        //    so huge multi-element vectors never reserve un-transferable bytes.
+        struct LargeThrottledInode;
+        impl Inode for LargeThrottledInode {
+            fn ino(&self) -> u64 {
+                9301
+            }
+            fn fs_id(&self) -> u64 {
+                95
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                Ok(Stat {
+                    dev: 9301,
+                    ino: 9301,
+                    mode: FileMode::regular(0o644),
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    size: 16 * 1024 * 1024,
+                    blksize: 4096,
+                    blocks: 32768,
+                    atime: TimeSpec::now(),
+                    mtime: TimeSpec::now(),
+                    ctime: TimeSpec::now(),
+                })
+            }
+            fn is_dir(&self) -> bool {
+                false
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                Ok(prepared.finalize(self, flags, true))
+            }
+            fn is_io_throttled(&self, _op: kernel_core::cgroup::IoDirection) -> bool {
+                true
+            }
+            fn io_device_key(
+                &self,
+                _op: kernel_core::cgroup::IoDirection,
+            ) -> kernel_core::cgroup::IoDeviceKey {
+                kernel_core::cgroup::IoDeviceKey::new(8, 32)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+        struct MockFs95(Arc<dyn Inode>);
+        impl FileSystem for MockFs95 {
+            fn fs_id(&self) -> u64 {
+                95
+            }
+            fn fs_type(&self) -> &'static str {
+                "mock95"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                Arc::clone(&self.0)
+            }
+            fn lookup(
+                &self,
+                _parent: &Arc<dyn Inode>,
+                _name: &str,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                Err(FsError::NotFound)
+            }
+        }
+        // lint-fallible: BOUNDED(test-only fixture)
+        let inode_arc: Arc<dyn Inode> = Arc::new(LargeThrottledInode);
+        // lint-fallible: BOUNDED(test-only fixture)
+        let mock_fs: Arc<dyn FileSystem> = Arc::new(MockFs95(Arc::clone(&inode_arc)));
+        let fd_shared = PreparedFileHandle::try_new()
+            .expect("prep shared")
+            .bind_filesystem(Arc::clone(&mock_fs))
+            .finalize(
+                Arc::clone(&inode_arc),
+                OpenFlags::new(OpenFlags::O_RDWR),
+                true,
+            );
+        let fd_append = PreparedFileHandle::try_new()
+            .expect("prep append")
+            .bind_filesystem(Arc::clone(&mock_fs))
+            .finalize(
+                Arc::clone(&inode_arc),
+                OpenFlags::new(OpenFlags::O_WRONLY | OpenFlags::O_APPEND),
+                true,
+            );
+        let fh_shared = fd_shared
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle shared");
+        let fh_append = fd_append
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle append");
+        const MAX_TX: usize = 1024 * 1024;
+        let big_iovs = [(0x1000usize, 768 * 1024usize); 4]; // 3 MiB across 4 valid iovecs
+        assert_eq!(
+            kernel_core::process::FileOps::io_uring_preflight_iov(
+                fh_shared,
+                kernel_core::cgroup::IoDirection::Read,
+                u64::MAX,
+                &big_iovs,
+                MAX_TX,
+            ),
+            Ok(MAX_TX),
+            "shared-offset READV preflight must cap at MAX_RW_SIZE"
+        );
+        assert_eq!(
+            kernel_core::process::FileOps::io_uring_preflight_iov(
+                fh_shared,
+                kernel_core::cgroup::IoDirection::Write,
+                u64::MAX,
+                &big_iovs,
+                MAX_TX,
+            ),
+            Ok(MAX_TX),
+            "shared-offset WRITEV preflight must cap at MAX_RW_SIZE"
+        );
+        assert_eq!(
+            kernel_core::process::FileOps::io_uring_preflight_iov(
+                fh_append,
+                kernel_core::cgroup::IoDirection::Write,
+                0,
+                &big_iovs,
+                MAX_TX,
+            ),
+            Ok(MAX_TX),
+            "O_APPEND positioned WRITEV preflight must cap at MAX_RW_SIZE"
+        );
+
+        // 3. [B3-M4] Device-scoped `PreAdmittedIoScopeGuard`: outer scope for 8:16
+        //    must NOT suppress inner `cgroup_io_begin` when overlay copy-up switches
+        //    the backing device to 8:32, and must flag `was_mismatched()`.
+        let cg = kernel_core::cgroup::create_cgroup(0, kernel_core::cgroup::CgroupControllers::IO)
+            .expect("r3_dev_scope");
+        let dev_old = kernel_core::cgroup::IoDeviceKey::new(8, 16);
+        let dev_new = kernel_core::cgroup::IoDeviceKey::new(8, 32);
+        let _ov = kernel_core::process::IoCgroupOverrideGuard::try_enter(cg.id()).expect("ov");
+        let scope = kernel_core::cgroup::PreAdmittedIoScopeGuard::try_enter_for_device(dev_old)
+            .expect("pre_dev");
+        assert!(!scope.was_mismatched());
+        let lease_new = cgroup_io_begin(
+            &inode_arc,
+            4096,
+            kernel_core::cgroup::IoDirection::Read,
+            true,
+        )
+        .expect("begin on retargeted dev 8:32");
+        assert!(
+            lease_new.is_some(),
+            "device mismatch (8:32 vs 8:16) must acquire a real inner lease on 8:32"
+        );
+        assert!(
+            scope.was_mismatched(),
+            "outer PreAdmittedIoScopeGuard must report mismatch so stale 8:16 lease refunds"
+        );
+        cgroup_io_finish(lease_new, 4096);
+        drop(scope);
+        let snap = cg.io_device_stats_snapshot();
+        assert!(
+            snap.iter()
+                .flatten()
+                .any(|e| e.dev == dev_new && e.rbytes == 4096),
+            "retargeted inner lease must attribute 4096B to new device 8:32"
+        );
         drop(_ov);
         let _ = kernel_core::cgroup::delete_cgroup(cg.id());
     }

@@ -2136,7 +2136,13 @@ impl CgroupCtrlInode {
                     return Err(FsError::Invalid);
                 }
                 let spec = parse_io_max_device_spec(data)?;
-                if block::get_device_by_major_minor(spec.dev.major, spec.dev.minor).is_none() {
+                let Some(dev) = block::get_device_by_major_minor(spec.dev.major, spec.dev.minor)
+                else {
+                    return Err(FsError::NoSuchDevice);
+                };
+                // Linux `blkg_conf_open_bdev()` rejects partitions for block cgroup limits;
+                // limits must be configured on the parent whole disk.
+                if dev.as_partition_device().is_some() {
                     return Err(FsError::NoSuchDevice);
                 }
                 if is_delegate {
@@ -2344,6 +2350,35 @@ impl CgroupCtrlInode {
 
     /// Validate and register a PSI trigger for `self.kind`, enforcing Linux's
     /// unprivileged 2-second-multiple window rule and returning the unique `trigger_id`.
+    fn register_psi_trigger_with_id_checked(
+        &self,
+        trigger_id: u64,
+        data: &str,
+        cgroup: &CgroupArc,
+        is_privileged: bool,
+    ) -> Result<(), FsError> {
+        let data = data.trim();
+        if data.is_empty() || data.len() > 64 {
+            return Err(FsError::Invalid);
+        }
+        let (is_full, stall_us, window_us) =
+            cgroup::parse_psi_trigger(data).map_err(|_| FsError::Invalid)?;
+        if self.kind == CtrlKind::CpuPressure && self.cgroup_id == 0 && is_full {
+            return Err(FsError::Invalid);
+        }
+        if !is_privileged && (window_us % 2_000_000 != 0) {
+            return Err(FsError::Invalid);
+        }
+        let res = self.psi_resource().ok_or(FsError::Invalid)?;
+        cgroup
+            .register_psi_trigger_with_id(res, trigger_id, is_full, stall_us, window_us)
+            .map_err(|e| match e {
+                CgroupError::OutOfMemory => FsError::NoMem,
+                CgroupError::Busy => FsError::Busy,
+                _ => FsError::Invalid,
+            })
+    }
+
     fn register_psi_trigger_checked(
         &self,
         data: &str,
@@ -2452,9 +2487,11 @@ impl Inode for CgroupCtrlInode {
                 self.kind,
                 CtrlKind::CpuPressure | CtrlKind::MemoryPressure | CtrlKind::IoPressure
             ) {
+                let open_id = cgroup::alloc_psi_open_id().map_err(|_| FsError::NoMem)?;
                 try_new_cgroupfs_arc(|charge| CgroupPsiOpenInode {
                     inner: self,
-                    trigger_id: AtomicU64::new(0),
+                    open_id,
+                    registered: core::sync::atomic::AtomicU8::new(0),
                     _heap_charge: Some(charge),
                 })?
             } else {
@@ -2476,6 +2513,9 @@ impl Inode for CgroupCtrlInode {
             let viewer = Self::caller_pid_namespace()?;
             let content = self.format_members(&cgroup, &viewer)?;
             return Ok(copy_bytes_at(content.as_bytes(), offset, buf));
+        }
+        if self.kind == CtrlKind::IoStat {
+            return Ok(stream_io_stat_at(&cgroup, offset, buf));
         }
         let mut stack_buf = [0u8; 2048];
         if let Some(len) = self.format_control_stack(&cgroup, &mut stack_buf) {
@@ -2651,22 +2691,28 @@ impl Inode for CgroupMembersOpenInode {
 /// - Closing the last reference to this open FD unregisters the trigger and detaches epoll watches.
 struct CgroupPsiOpenInode {
     inner: Arc<CgroupCtrlInode>,
-    /// `0` = no trigger registered, `u64::MAX` = registration in progress, `1..u64::MAX` = active `trigger_id`.
-    trigger_id: AtomicU64,
+    /// Stable nonzero per-open identity allocated at `open()` time so epoll/poll
+    /// watches installed before trigger registration observe the same `WaitKey`
+    /// before, during, and after registration and detach cleanly on final drop.
+    open_id: u64,
+    /// Registration state: `0` = unregistered, `1` = registering, `2` = registered.
+    registered: core::sync::atomic::AtomicU8,
     _heap_charge: Option<HeapCharge>,
 }
 
 impl Drop for CgroupPsiOpenInode {
     fn drop(&mut self) {
-        let tid = self.trigger_id.swap(0, Ordering::AcqRel);
-        if tid != 0 && tid != u64::MAX {
+        let was_registered = self.registered.swap(0, Ordering::AcqRel) == 2;
+        if was_registered {
             if let Some(res) = self.inner.psi_resource() {
                 if let Some(cg) = cgroup::lookup_cgroup(self.inner.cgroup_id) {
-                    cg.unregister_psi_trigger(res, tid);
+                    cg.unregister_psi_trigger(res, self.open_id);
                 }
             }
-            kernel_core::epoll::detach_watches_for_psi_trigger(tid);
         }
+        // Always detach any epoll watches bound to this open description's
+        // stable `open_id`, even if no trigger was ever registered.
+        kernel_core::epoll::detach_watches_for_psi_trigger(self.open_id);
     }
 }
 
@@ -2700,6 +2746,12 @@ impl Inode for CgroupPsiOpenInode {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        // Check existing registration BEFORE offset validation so a second
+        // ordinary `write()` (whose file handle offset advanced after the first
+        // write) returns `EBUSY` rather than `EINVAL` (matching Linux PSI).
+        if self.registered.load(Ordering::Acquire) != 0 {
+            return Err(FsError::Busy);
+        }
         if offset != 0 || data.is_empty() || data.len() > 64 {
             return Err(FsError::Invalid);
         }
@@ -2722,23 +2774,25 @@ impl Inode for CgroupPsiOpenInode {
         }
 
         if self
-            .trigger_id
-            .compare_exchange(0, u64::MAX, Ordering::AcqRel, Ordering::Acquire)
+            .registered
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
             return Err(FsError::Busy);
         }
 
-        match self
-            .inner
-            .register_psi_trigger_checked(content, &cgroup, is_privileged)
-        {
-            Ok(tid) => {
-                self.trigger_id.store(tid, Ordering::Release);
+        match self.inner.register_psi_trigger_with_id_checked(
+            self.open_id,
+            content,
+            &cgroup,
+            is_privileged,
+        ) {
+            Ok(()) => {
+                self.registered.store(2, Ordering::Release);
                 Ok(data.len())
             }
             Err(err) => {
-                self.trigger_id.store(0, Ordering::Release);
+                self.registered.store(0, Ordering::Release);
                 Err(err)
             }
         }
@@ -2746,12 +2800,10 @@ impl Inode for CgroupPsiOpenInode {
 
     fn cgroup_psi_poll_arm(&self) -> Option<kernel_core::poll::PollArm> {
         let resource = self.inner.psi_resource()?;
-        let raw = self.trigger_id.load(Ordering::Acquire);
-        let trigger_id = if raw == u64::MAX { 0 } else { raw };
         Some(kernel_core::poll::PollArm::CgroupPsi {
             cgroup_id: self.inner.cgroup_id,
             resource,
-            trigger_id,
+            trigger_id: self.open_id,
         })
     }
 
@@ -3045,6 +3097,83 @@ struct ParsedIoMaxDeviceSpec {
 /// `<MAJ>:<MIN> [rbps=N|max] [wbps=N|max] [riops=N|max] [wiops=N|max]`.
 /// Rejects missing device ID, wildcard `0:0`, zero rates, `"default"`, unknown
 /// keys, empty input, and conflicting duplicate keys in the same write.
+/// Zero-allocation offset-aware streaming formatter for `io.stat`.
+///
+/// Formats each per-device row (up to 16 explicit devices + guaranteed `0:0`
+/// overflow row) into a fixed 256-byte stack line buffer and copies only the
+/// byte slice overlapping `[offset, offset + buf.len())` directly into `buf`.
+/// Never truncates, never allocates heap memory, and never returns spurious OOM.
+fn stream_io_stat_at(cgroup: &CgroupArc, offset: u64, buf: &mut [u8]) -> usize {
+    use core::fmt::Write as _;
+    struct StackBufWriter<'a> {
+        buf: &'a mut [u8],
+        pos: usize,
+    }
+    impl<'a> StackBufWriter<'a> {
+        fn new(buf: &'a mut [u8]) -> Self {
+            Self { buf, pos: 0 }
+        }
+        fn as_bytes(&self) -> &[u8] {
+            &self.buf[..self.pos]
+        }
+    }
+    impl core::fmt::Write for StackBufWriter<'_> {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let bytes = s.as_bytes();
+            let avail = self.buf.len().saturating_sub(self.pos);
+            let take = bytes.len().min(avail);
+            self.buf[self.pos..self.pos + take].copy_from_slice(&bytes[..take]);
+            self.pos += take;
+            Ok(())
+        }
+    }
+    let mut cursor = 0u64;
+    let mut written = 0usize;
+    let mut emit_line = |line: &[u8]| {
+        let line_len = line.len() as u64;
+        let line_end = cursor.saturating_add(line_len);
+        if written < buf.len() && line_end > offset {
+            let skip = offset.saturating_sub(cursor) as usize;
+            let avail = line.len().saturating_sub(skip);
+            let take = avail.min(buf.len() - written);
+            buf[written..written + take].copy_from_slice(&line[skip..skip + take]);
+            written += take;
+        }
+        cursor = line_end;
+    };
+    let dev_stats = cgroup.io_device_stats_snapshot();
+    let mut emitted = false;
+    let mut row = [0u8; 256];
+    for entry in dev_stats.into_iter().flatten() {
+        let mut w = StackBufWriter::new(&mut row);
+        let _ = writeln!(
+            &mut w,
+            "{}:{} rbytes={} wbytes={} rios={} wios={} dbytes={} dios={}",
+            entry.dev.major,
+            entry.dev.minor,
+            entry.rbytes,
+            entry.wbytes,
+            entry.rios,
+            entry.wios,
+            entry.dbytes,
+            entry.dios
+        );
+        emit_line(w.as_bytes());
+        emitted = true;
+    }
+    if !emitted {
+        let stats = cgroup.get_stats();
+        let mut w = StackBufWriter::new(&mut row);
+        let _ = writeln!(
+            &mut w,
+            "0:0 rbytes={} wbytes={} rios={} wios={} dbytes=0 dios=0",
+            stats.io_read_bytes, stats.io_write_bytes, stats.io_read_ios, stats.io_write_ios
+        );
+        emit_line(w.as_bytes());
+    }
+    written
+}
+
 fn parse_io_max_device_spec(data: &str) -> Result<ParsedIoMaxDeviceSpec, FsError> {
     let parse_bps_val = |val: &str| -> Result<Option<u64>, FsError> {
         if val == "max" {
@@ -3052,7 +3181,7 @@ fn parse_io_max_device_spec(data: &str) -> Result<ParsedIoMaxDeviceSpec, FsError
         } else {
             let parsed: u64 = val.parse().map_err(|_| FsError::Invalid)?;
             if parsed == 0 {
-                return Err(FsError::Invalid);
+                return Err(FsError::Range);
             }
             if parsed == u64::MAX {
                 return Ok(None);
@@ -3066,7 +3195,7 @@ fn parse_io_max_device_spec(data: &str) -> Result<ParsedIoMaxDeviceSpec, FsError
         } else {
             let parsed: u64 = val.parse().map_err(|_| FsError::Invalid)?;
             if parsed == 0 {
-                return Err(FsError::Invalid);
+                return Err(FsError::Range);
             }
             if parsed >= u32::MAX as u64 {
                 return Ok(None);
@@ -3804,9 +3933,10 @@ mod tests {
             parse_io_max_device_spec("0:0 rbps=4096"),
             Err(FsError::Invalid)
         );
+        assert_eq!(parse_io_max_device_spec("8:16 rbps=0"), Err(FsError::Range));
         assert_eq!(
-            parse_io_max_device_spec("8:16 rbps=0"),
-            Err(FsError::Invalid)
+            parse_io_max_device_spec("8:16 riops=0"),
+            Err(FsError::Range)
         );
         assert_eq!(
             parse_io_max_device_spec("8:16 rbps=4096 rbps=8192"),
@@ -4013,27 +4143,62 @@ mod tests {
             Err(FsError::NoSuchDevice)
         );
 
-        // 4. [C-m3] 17 full-width `u64::MAX` `io.stat` rows (~2.6 KiB > 2048 stack buf)
-        //    must format completely via heap fallback without truncation.
-        for minor in 1..=17u32 {
-            cgroup::record_io_discard(cg.id(), cgroup::IoDeviceKey::new(8, minor), u64::MAX);
+        // 4. [C-m3 / C-m4] 17 full-width `u64::MAX` `io.stat` rows (>2048 B stack buf)
+        //    must stream completely across arbitrary offset-based reads without truncation.
+        cg.set_limit(CgroupLimits::default())
+            .expect("clear aggregate limit");
+        for minor in (u32::MAX - 16)..=u32::MAX {
+            let dev = cgroup::IoDeviceKey::new(u32::MAX, minor);
+            let r_lease = cgroup::try_acquire_io_lease_nonblocking_for_device(
+                cg.id(),
+                dev,
+                1,
+                cgroup::IoDirection::Read,
+            )
+            .expect("unlimited read lease");
+            r_lease.finish(u64::MAX / 2);
+            let w_lease = cgroup::try_acquire_io_lease_nonblocking_for_device(
+                cg.id(),
+                dev,
+                1,
+                cgroup::IoDirection::Write,
+            )
+            .expect("unlimited write lease");
+            w_lease.finish(u64::MAX / 2);
+            cgroup::record_io_discard(cg.id(), dev, u64::MAX / 2);
         }
-        let stat_text = io_stat_inode.format_content(&cg);
+        let mut streamed = alloc::vec::Vec::new();
+        let mut off = 0u64;
+        let mut chunk = [0u8; 257];
+        loop {
+            let n = io_stat_inode
+                .read_at(off, &mut chunk)
+                .expect("streamed io.stat read");
+            if n == 0 {
+                break;
+            }
+            streamed.extend_from_slice(&chunk[..n]);
+            off = off.saturating_add(n as u64);
+        }
+        let stat_text = core::str::from_utf8(&streamed).expect("utf8 io.stat");
         let lines: Vec<&str> = stat_text.lines().collect();
         assert_eq!(
             lines.len(),
             cgroup::MAX_IO_DEVICE_STATS + 1,
-            "all 16 device rows + 0:0 overflow row must format without truncation (len={})",
+            "all 16 device rows + 0:0 overflow row must stream without truncation (len={})",
             stat_text.len()
         );
         assert!(
-            stat_text.len() > 1000 && lines.iter().any(|l| l.starts_with("0:0 ")),
-            "0:0 lossless overflow row must be present at the end of full-width io.stat"
+            stat_text.len() > 2048 && lines.iter().any(|l| l.starts_with("0:0 ")),
+            "full-width io.stat must exceed 2048B (got {}) and include 0:0 overflow row",
+            stat_text.len()
         );
 
-        // 5. [A-M6 / A-m9 / B-M8 / C-M2 / C-M3 / C-m6] Per-open `CgroupPsiOpenInode`:
+        // 5. [A-M6 / A-m9 / B-M8 / C-M2 / C-M3 / C-M8 / C-m1 / C-m6] Per-open `CgroupPsiOpenInode`:
         //    - `FileHandle::try_poll_ready_fast` returns `None` for PSI FDs.
-        //    - First write registers trigger, second write on same FD returns `FsError::Busy`.
+        //    - Stable nonzero `open_id` is assigned at `open()` BEFORE trigger registration
+        //      and stays identical after registration (so early epoll watches stay valid).
+        //    - Second ordinary `FileHandle::write()` (after offset advances) returns `EBUSY`.
         //    - Unprivileged non-2s-multiple window returns `FsError::Invalid`.
         //    - Dropping the open FD unregisters the trigger (12 sequential cycles succeed).
         let cgfs: Arc<dyn FileSystem> = CgroupFs::new();
@@ -4069,28 +4234,42 @@ mod tests {
                 .as_any()
                 .downcast_ref::<crate::traits::FileHandle>()
                 .expect("psi FileHandle");
-            let spec_bad_win = b"some 1000 1000000";
-            assert_eq!(
-                fh.inode().write_at(0, spec_bad_win),
-                Err(FsError::Invalid),
-                "unprivileged delegate PSI trigger must reject non-2s-multiple window"
-            );
-            let spec = b"some 1000 2000000";
-            assert_eq!(fh.inode().write_at(0, spec), Ok(spec.len()));
-            assert_eq!(
-                fh.inode().write_at(0, spec),
-                Err(FsError::Busy),
-                "second PSI trigger registration on same open FD must return EBUSY"
-            );
-            let arm = fh.inode().cgroup_psi_poll_arm();
-            assert!(matches!(
-                arm,
+            let pre_open_id = match fh.inode().cgroup_psi_poll_arm() {
                 Some(kernel_core::poll::PollArm::CgroupPsi {
                     cgroup_id,
                     resource: cgroup::PsiResource::Io,
                     trigger_id,
-                }) if cgroup_id == cg.id() && trigger_id != 0
-            ));
+                }) if cgroup_id == cg.id() && trigger_id != 0 => trigger_id,
+                _ => {
+                    panic!("expected stable nonzero open_id before registration")
+                }
+            };
+            let spec_bad_win = b"some 1000 1000000";
+            assert_eq!(
+                fh.write(spec_bad_win),
+                Err(FsError::Invalid),
+                "unprivileged delegate PSI trigger must reject non-2s-multiple window"
+            );
+            let spec = b"some 1000 2000000";
+            assert_eq!(fh.write(spec), Ok(spec.len()));
+            // Second ordinary `FileHandle::write()` (offset > 0) MUST return EBUSY, NOT EINVAL!
+            assert_eq!(
+                fh.write(spec),
+                Err(FsError::Busy),
+                "second ordinary FileHandle::write() on same PSI FD must return EBUSY"
+            );
+            let post_open_id = match fh.inode().cgroup_psi_poll_arm() {
+                Some(kernel_core::poll::PollArm::CgroupPsi {
+                    cgroup_id,
+                    resource: cgroup::PsiResource::Io,
+                    trigger_id,
+                }) if cgroup_id == cg.id() => trigger_id,
+                _ => panic!("expected matching PollArm after registration"),
+            };
+            assert_eq!(
+                pre_open_id, post_open_id,
+                "PSI open_id must remain stable across trigger registration"
+            );
             // Drop closes FD -> unregisters trigger slot!
             drop(fd);
         }

@@ -1840,22 +1840,55 @@ fn try_fault_in_user_range_with_last_fault(
 
 /// Fault in a user virtual address range OUTSIDE OFD/filesystem locks (used
 /// when a nested demand-paged file fault deferred `io.max` throttling under an
-/// OFD position guard). Returns `Ok(pages_faulted)` or `Err(EINTR)` on fatal
+/// OFD position guard). When `target` is `Some((target_pid, target_gen))` (e.g.
+/// an `io-wq` worker copying into its owner's address space), verifies the
+/// target generation and prefaults the target's address space rather than
+/// `current_pid()`. Returns `Ok(pages_faulted)` or `Err(EINTR)` on fatal
 /// signal interruption.
+pub fn prefault_user_range_blocking_for_target(
+    target: Option<(usize, u64)>,
+    base: usize,
+    len: usize,
+    is_write: bool,
+) -> Result<usize, crate::syscall::SyscallError> {
+    let caller_pid = crate::process::current_pid();
+    let target_pid = match target {
+        Some((tpid, tgen)) => {
+            let Some(proc_arc) = crate::process::get_process(tpid) else {
+                return Ok(0);
+            };
+            let gen_ok = {
+                let p = proc_arc.lock();
+                p.generation == tgen && p.state != crate::process::ProcessState::Zombie
+            };
+            if !gen_ok {
+                return Ok(0);
+            }
+            tpid
+        }
+        None => match caller_pid {
+            Some(pid) => pid,
+            None => return Ok(0),
+        },
+    };
+    let n = try_fault_in_user_range(target_pid, base, len, is_write);
+    if n == 0 {
+        if let Some(cpid) = caller_pid {
+            if crate::process::wait_should_abort(cpid) || crate::signal::has_pending_sigkill(cpid) {
+                return Err(crate::syscall::SyscallError::EINTR);
+            }
+        }
+    }
+    Ok(n)
+}
+
+/// Fault in the current task's user virtual address range OUTSIDE OFD/filesystem locks.
 pub fn prefault_user_range_blocking(
     base: usize,
     len: usize,
     is_write: bool,
 ) -> Result<usize, crate::syscall::SyscallError> {
-    let Some(pid) = crate::process::current_pid() else {
-        return Ok(0);
-    };
-    let n = try_fault_in_user_range(pid, base, len, is_write);
-    if n == 0 && (crate::process::wait_should_abort(pid) || crate::signal::has_pending_sigkill(pid))
-    {
-        return Err(crate::syscall::SyscallError::EINTR);
-    }
-    Ok(n)
+    prefault_user_range_blocking_for_target(None, base, len, is_write)
 }
 
 #[inline]
