@@ -505,6 +505,7 @@ pub(crate) fn write_tracee_regs(
     proc.ptrace_orig_rax = new_regs.words[15];
     proc.fs_base = new_fs_base;
     proc.gs_base = new_gs_base;
+    crate::probes::cancel_uprobe_step_if_rip_changed(proc.pid, new_rip);
     Ok(())
 }
 
