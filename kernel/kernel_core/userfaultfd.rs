@@ -331,7 +331,8 @@ impl UserfaultfdState {
         if unregister_owned_ranges(self, 0, USER_SPACE_TOP, true).is_err() {
             // The owner may have exited or exec'd during a reschedule.
             if let Some(mm) = self.owner_mm.upgrade() {
-                mm.lock().remove_uffd_by_id(self.id);
+                let retired_cap = mm.lock().remove_uffd_by_id(self.id);
+                drop(retired_cap);
             }
         }
         self.closed.store(true, Ordering::Release);
@@ -947,7 +948,12 @@ fn prepare_uffd_cut(
     Ok(())
 }
 
-fn detach_owned_ranges(mm: &mut MmState, st: &UserfaultfdState, start: usize, end: usize) {
+fn detach_owned_ranges(
+    mm: &mut MmState,
+    st: &UserfaultfdState,
+    start: usize,
+    end: usize,
+) -> Option<mm::RetiredAdmittedVecCapacity<MmUffdRange>> {
     let ranges = &mut mm.uffd_ranges;
     for r in ranges.iter_mut() {
         if !core::ptr::eq(r.uffd.as_ref(), st) || r.start >= end || r.end <= start {
@@ -959,7 +965,12 @@ fn detach_owned_ranges(mm: &mut MmState, st: &UserfaultfdState, start: usize, en
             r.start = end.min(r.end);
         }
     }
-    ranges.retain(|r| r.start < r.end);
+    ranges.retain_capacity(|r| r.start < r.end);
+    if !mm.uffd_evict_inhibit {
+        ranges.take_empty_capacity()
+    } else {
+        None
+    }
 }
 
 /// Verify that every page in `[start, end)` is covered by registered ranges of
@@ -1104,7 +1115,10 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                 {
                     return Err(SyscallError::ESRCH);
                 }
-                if mm.fork_in_progress || st.unregistering.load(Ordering::Acquire) {
+                if mm.fork_in_progress
+                    || mm.uffd_evict_inhibit
+                    || st.unregistering.load(Ordering::Acquire)
+                {
                     return Err(SyscallError::EAGAIN);
                 }
                 // Verify the entire range is covered by private anonymous VMAs (not secret/file/shared/transient).
@@ -1194,30 +1208,62 @@ pub fn handle_uffd_ioctl(st: &Arc<UserfaultfdState>, cmd: u64, arg: u64) -> Sysc
                     }
                 }
             }
-            {
+            let dedup_removed = {
                 let proc = proc_arc.lock();
                 let mut mm = proc.mm.lock();
                 validate_register_mm(&proc, &mm)?;
-                // Deduplicate any overlapping range already registered on this same uffd.
-                let _ = mm.remove_uffd_range_collect(start, end, Some(st.id));
-                if mm.uffd_ranges.len() >= MAX_UFFD_RANGES {
+                // Pre-check MAX_UFFD_RANGES and reserve capacity for the new
+                // entry BEFORE deduplicating overlapping ranges of this uffd so
+                // an ENOMEM leaves prior registrations untouched.
+                let mut split_count = 0usize;
+                let mut covered_count = 0usize;
+                for r in mm.uffd_ranges.as_slice() {
+                    if r.uffd.id != st.id || r.end <= start || r.start >= end {
+                        continue;
+                    }
+                    if r.start < start && r.end > end {
+                        split_count += 1;
+                    } else if r.start >= start && r.end <= end {
+                        covered_count += 1;
+                    }
+                }
+                let projected_len = mm
+                    .uffd_ranges
+                    .len()
+                    .saturating_add(split_count)
+                    .saturating_sub(covered_count);
+                if projected_len >= MAX_UFFD_RANGES {
                     return Err(SyscallError::ENOMEM);
                 }
                 mm.uffd_ranges
-                    .try_push(MmUffdRange {
+                    .try_reserve(split_count.saturating_add(1))
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                // Deduplicate any overlapping range already registered on this same uffd
+                // while retaining the reserved capacity for `push_reserved` below.
+                let dedup_removed =
+                    mm.try_remove_uffd_range_collect_retaining_capacity(start, end, Some(st.id))?;
+                mm.uffd_ranges
+                    .push_reserved(MmUffdRange {
                         start,
                         end,
                         mode: reg.mode,
                         uffd: Arc::clone(st),
                     })
                     .map_err(|_| SyscallError::ENOMEM)?;
-            }
+                dedup_removed
+            };
+            drop(dedup_removed);
             reg.ioctls = UFFD_API_RANGE_IOCTLS;
             if let Err(e) = copy_struct_out(arg as *mut u8, &reg) {
-                if let Ok(proc_arc) = target_process_for_uffd(st) {
+                let retired_cap = if let Ok(proc_arc) = target_process_for_uffd(st) {
                     let proc = proc_arc.lock();
-                    proc.mm.lock().remove_uffd_range(start, end, Some(st.id));
-                }
+                    let mut mm = proc.mm.lock();
+                    detach_owned_ranges(&mut mm, st, start, end)
+                } else {
+                    None
+                };
+                drop(retired_cap);
+                st.wake_range(start, end - start);
                 return Err(e);
             }
             Ok(0)
@@ -1874,6 +1920,9 @@ fn unregister_owned_ranges(
                 return Err(SyscallError::ESRCH);
             }
             if cursor == start && !closing {
+                if mm.uffd_evict_inhibit {
+                    return Err(SyscallError::EAGAIN);
+                }
                 if !mm
                     .has_vma_overlap_checked(start, end)
                     .map_err(|_| SyscallError::EINVAL)?
@@ -1883,7 +1932,10 @@ fn unregister_owned_ranges(
                 prepare_uffd_cut(&mut mm, st, start, end)?;
             }
             let Some((base, limit)) = next_owned_range(&mm, st, cursor, end) else {
-                detach_owned_ranges(&mut mm, st, start, end);
+                let retired_cap = detach_owned_ranges(&mut mm, st, start, end);
+                drop(mm);
+                drop(proc);
+                drop(retired_cap);
                 break;
             };
             let (next, changed) = clear_uffd_wp_span_locked(&proc, &mm, base, limit)?;
@@ -2025,7 +2077,7 @@ mod tests {
         );
         assert_eq!(next_owned_range(&mm, &a, 0xc000, 0xc000), None);
         prepare_uffd_cut(&mut mm, &a, 0x2000, 0x4000).unwrap();
-        detach_owned_ranges(&mut mm, &a, 0x2000, 0x4000);
+        let _ = detach_owned_ranges(&mut mm, &a, 0x2000, 0x4000);
         assert_eq!(
             next_owned_range(&mm, &a, 0, USER_SPACE_TOP),
             Some((0x1000, 0x2000))
@@ -2034,12 +2086,26 @@ mod tests {
             next_owned_range(&mm, &a, 0x2000, USER_SPACE_TOP),
             Some((0x4000, 0x5000))
         );
-        detach_owned_ranges(&mut mm, &a, 0, USER_SPACE_TOP);
+        let _ = detach_owned_ranges(&mut mm, &a, 0, USER_SPACE_TOP);
         assert_eq!(next_owned_range(&mm, &a, 0, USER_SPACE_TOP), None);
         assert_eq!(
             next_owned_range(&mm, &b, 0, USER_SPACE_TOP),
             Some((0x7000, 0x9000))
         );
+        // While live UFFD eviction inhibit is active, closing/detaching the last
+        // owner retains preallocated `uffd_ranges` backing capacity instead of
+        // shrinking or deallocating under the MM lock.
+        let cap_before = mm.uffd_ranges.capacity();
+        mm.uffd_evict_inhibit = true;
+        let inhibited_cap = detach_owned_ranges(&mut mm, &b, 0, USER_SPACE_TOP);
+        assert!(inhibited_cap.is_none());
+        assert!(mm.uffd_ranges.is_empty());
+        assert_eq!(mm.uffd_ranges.capacity(), cap_before);
+        mm.uffd_evict_inhibit = false;
+        let released_cap = mm.uffd_ranges.take_empty_capacity();
+        assert!(released_cap.is_some());
+        assert_eq!(mm.uffd_ranges.capacity(), 0);
+        drop(released_cap);
     }
 
     #[test]

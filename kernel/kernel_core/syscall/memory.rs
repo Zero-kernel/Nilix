@@ -7546,7 +7546,18 @@ fn sys_munmap_impl(
         PreparedSplitSfps::default()
     };
     let mut retired_split_sfps: [Option<crate::process::SharedFilePagesArc>; 2] = [None, None];
-    let (recorded_length, committed_flags, mm_arc, has_huge_policy, tgid, mm_root_phys, unmap_sfp) = {
+    let (
+        recorded_length,
+        committed_flags,
+        mm_arc,
+        has_huge_policy,
+        tgid,
+        mm_root_phys,
+        unmap_sfp,
+        mut munmap_uffd_woken,
+        mut munmap_uffd_retired,
+        _munmap_uffd_evict_guard,
+    ) = {
         let mut proc = process.lock();
         let tgid = proc.tgid;
         let mm_root_phys = proc.memory_space as u64;
@@ -7684,31 +7695,29 @@ fn sys_munmap_impl(
                 & (MMAP_REGION_FLAG_PROT_NONE | MMAP_REGION_FLAG_SHARED | MMAP_REGION_FLAG_FILE))
                 == 0
         {
+            let uffd_removed =
+                mm.try_remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None)?;
             let was_present = mm.mmap_regions.remove(&addr).is_some();
-            let uffd_removed = if was_present {
+            if was_present {
                 mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
                 mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));
                 mm.clear_mbind_policies_range(addr, addr.saturating_add(recorded_length));
-                let removed =
-                    mm.remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None);
                 mm.note_lazy_anon_removed(addr, recorded_length);
                 mm.vm_charged_bytes = mm.vm_charged_bytes.saturating_sub(recorded_length as u64);
                 if (committed_flags & MMAP_REGION_FLAG_MLOCKED) != 0 {
                     mm.locked_vm_bytes = mm.locked_vm_bytes.saturating_sub(recorded_length as u64);
                 }
                 cgroup::uncharge_memory(proc.cgroup_id, length_aligned as u64);
-                removed
-            } else {
-                mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
-            };
+            }
             mm.reclaim_empty_shared_fault_pt_capacity();
             drop(mm);
             drop(proc);
-            for (uffd, ustart, uend) in uffd_removed.as_slice() {
-                uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
-            }
+            uffd_removed.wake_and_drop();
             return Ok(0);
         }
+
+        let prepared_munmap_uffd = mm
+            .try_prepare_remove_uffd_ranges(&[], &[(addr, addr.saturating_add(recorded_length))])?;
 
         // Mark as pending-unmap in place so concurrent mmap/munmap can't race the PT ops.
         if let Some(slot) = mm.mmap_regions.get_mut(&addr) {
@@ -7732,6 +7741,17 @@ fn sys_munmap_impl(
         } else {
             None
         };
+        let (_, _, munmap_uffd_woken, munmap_uffd_retired, munmap_uffd_evict_guard) =
+            match prepared_munmap_uffd {
+                Some(prepared) => mm.commit_prepared_uffd_removal(prepared, &mm_arc),
+                None => (
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    crate::process::UffdEvictGuard::empty(),
+                ),
+            };
 
         // Do NOT capture cgroup_id here — it may change during
         // the lock-drop window (migration).  Re-read under lock in Phase 3.
@@ -7744,6 +7764,9 @@ fn sys_munmap_impl(
             tgid,
             mm_root_phys,
             unmap_sfp,
+            munmap_uffd_woken,
+            munmap_uffd_retired,
+            munmap_uffd_evict_guard,
         )
     }; // Process lock + MmState lock dropped here — Phase 1 complete
     drop(retired_split_sfps);
@@ -7858,19 +7881,26 @@ fn sys_munmap_impl(
             };
             let removed_leaf_count = usize::from(removed_leaf.is_some());
 
-            let (shared_region_to_drop, file_region_to_drop, uffd_removed) = {
+            let (shared_region_to_drop, file_region_to_drop, retired_empty_uffd) = {
                 let proc = process.lock();
                 let mut mm = mm_arc.lock();
                 let cgroup_id = proc.cgroup_id;
 
                 let was_present = mm.mmap_regions.remove(&addr).is_some();
-                let uffd_removed = if was_present {
+                let retired_empty_uffd = if was_present {
                     mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
                     mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));
                     mm.clear_mbind_policies_range(addr, addr.saturating_add(recorded_length));
-                    mm.remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None)
+                    mm.commit_preallocated_uffd_range_removal(
+                        addr,
+                        addr.saturating_add(recorded_length),
+                        None,
+                        &mut munmap_uffd_woken,
+                        &mut munmap_uffd_retired,
+                    );
+                    mm.uffd_ranges.take_empty_capacity()
                 } else {
-                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
+                    None
                 };
                 if was_present
                     && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0
@@ -7960,11 +7990,15 @@ fn sys_munmap_impl(
                 if total_uncharge > 0 {
                     cgroup::uncharge_memory(cgroup_id, total_uncharge);
                 }
-                (shared_region, file_region, uffd_removed)
+                (shared_region, file_region, retired_empty_uffd)
             };
-            for (uffd, ustart, uend) in uffd_removed.as_slice() {
+            drop(retired_empty_uffd);
+            drop(munmap_uffd_retired);
+            drop(_munmap_uffd_evict_guard);
+            for (uffd, ustart, uend) in munmap_uffd_woken.as_slice() {
                 uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
             }
+            drop(munmap_uffd_woken);
 
             if reclaim.len > 0 {
                 let mut buf = [PhysFrame::containing_address(x86_64::PhysAddr::new(0)); 2];
@@ -8335,7 +8369,7 @@ fn sys_munmap_impl(
         frames: table_frames,
         drained: false,
     };
-    let (shared_region_to_drop, file_region_to_drop, uffd_removed) = {
+    let (shared_region_to_drop, file_region_to_drop, retired_empty_uffd) = {
         // Folded Phase 3 —
         // ONE Process→MmState critical section (canonical order, matching sys_mmap
         // Phase 3) so the region removal, the DATA uncharge, AND the per-AS PT-ledger
@@ -8352,13 +8386,20 @@ fn sys_munmap_impl(
         // Under shared MmState the first remover wins; a racing CLONE_VM sibling
         // sees the entry gone (the shared Mutex serializes; no double-remove).
         let was_present = mm.mmap_regions.remove(&addr).is_some();
-        let uffd_removed = if was_present {
+        let retired_empty_uffd = if was_present {
             mm.clear_huge_policy_range(addr, addr.saturating_add(recorded_length));
             mm.clear_madv_flags_range(addr, addr.saturating_add(recorded_length));
             mm.clear_mbind_policies_range(addr, addr.saturating_add(recorded_length));
-            mm.remove_uffd_range_collect(addr, addr.saturating_add(recorded_length), None)
+            mm.commit_preallocated_uffd_range_removal(
+                addr,
+                addr.saturating_add(recorded_length),
+                None,
+                &mut munmap_uffd_woken,
+                &mut munmap_uffd_retired,
+            );
+            mm.uffd_ranges.take_empty_capacity()
         } else {
-            mm::AdmittedVec::new(mm::HeapClass::CoreProcess)
+            None
         };
         if was_present
             && (committed_flags & MMAP_REGION_FLAG_LAZY_ANON) != 0
@@ -8445,11 +8486,15 @@ fn sys_munmap_impl(
         if total_uncharge > 0 {
             cgroup::uncharge_memory(cgroup_id, total_uncharge);
         }
-        (shared_region, file_region, uffd_removed)
+        (shared_region, file_region, retired_empty_uffd)
     };
-    for (uffd, ustart, uend) in uffd_removed.as_slice() {
+    drop(retired_empty_uffd);
+    drop(munmap_uffd_retired);
+    drop(_munmap_uffd_evict_guard);
+    for (uffd, ustart, uend) in munmap_uffd_woken.as_slice() {
         uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
     }
+    drop(munmap_uffd_woken);
 
     // NOW publish the reclaimed table frames to the
     // buddy — STRICTLY AFTER the ledger removal above. In the window a frame becomes
@@ -12754,7 +12799,15 @@ pub(super) fn sys_mremap(
 
     // ---- Phase 1: validate, then claim the source and reserve the
     // destination under ONE Process → MmState critical section. ----
-    let (tx_opt, mm_arc, tgid, mm_root_phys) = {
+    let (
+        tx_opt,
+        mm_arc,
+        tgid,
+        mm_root_phys,
+        mut mremap_uffd_woken,
+        mut mremap_uffd_retired,
+        _mremap_uffd_evict_guard,
+    ) = {
         let mut proc = process.lock();
         let tgid = proc.tgid;
         let mm_root_phys = proc.memory_space as u64;
@@ -12861,11 +12914,18 @@ pub(super) fn sys_mremap(
 
         let old_next_mmap_addr = mm.next_mmap_addr;
 
-        let result = if !is_fixed && !is_dontunmap && new_len == old_len {
+        let (result, prepared_mremap_uffd) = if !is_fixed && !is_dontunmap && new_len == old_len {
             // Resize to the current size in place: fully validated, nothing to change.
-            None
+            (None, None)
         } else if !is_fixed && !is_dontunmap && new_len < old_len {
             // ---- In-place shrink: claim the source; Phase 2 removes the tail. ----
+            let prepared_mremap_uffd = mm.try_prepare_remove_uffd_ranges(
+                &[],
+                &[(
+                    old_base.saturating_add(new_len),
+                    old_base.saturating_add(old_len),
+                )],
+            )?;
             mm.mmap_regions
                 .try_insert(
                     old_base,
@@ -12873,21 +12933,24 @@ pub(super) fn sys_mremap(
                 )
                 .map_err(|_| SyscallError::ENOMEM)?;
 
-            Some(MremapTx {
-                old_base,
-                new_base: old_base,
-                old_len,
-                new_len,
-                committed_flags,
-                moved: false,
-                dontunmap: false,
-                reserved_base: 0,
-                old_next_mmap_addr,
-                next_advanced: false,
-                phase1_charged_bytes: 0,
-                // A shrink reserves nothing; the claimed source stays charged.
-                uncharged_reserve: 0,
-            })
+            (
+                Some(MremapTx {
+                    old_base,
+                    new_base: old_base,
+                    old_len,
+                    new_len,
+                    committed_flags,
+                    moved: false,
+                    dontunmap: false,
+                    reserved_base: 0,
+                    old_next_mmap_addr,
+                    next_advanced: false,
+                    phase1_charged_bytes: 0,
+                    // A shrink reserves nothing; the claimed source stays charged.
+                    uncharged_reserve: 0,
+                }),
+                prepared_mremap_uffd,
+            )
         } else {
             // ---- Grow, MREMAP_FIXED relocation (grow/equal/shrink), or MREMAP_DONTUNMAP ----
             let (new_base, reserved_base, reserved_len) = if let Some(target_base) = fixed_new_base
@@ -13033,6 +13096,12 @@ pub(super) fn sys_mremap(
                 }
             }
 
+            let prepared_mremap_uffd = if new_base != old_base && !is_dontunmap {
+                mm.try_prepare_remove_uffd_ranges(&[], &[(old_base, old_end)])?
+            } else {
+                None
+            };
+
             // Reserve the destination window BEFORE claiming the source, so a
             // concurrent mmap cannot take it during Phase 2.  `reserved_base`
             // is always a new key here (a growth tail, or a relocation
@@ -13116,22 +13185,45 @@ pub(super) fn sys_mremap(
                 next_advanced = mm.next_mmap_addr != old_next_mmap_addr;
             }
 
-            Some(MremapTx {
-                old_base,
-                new_base,
-                old_len,
-                new_len,
-                committed_flags,
-                moved,
-                dontunmap: is_dontunmap,
-                reserved_base,
-                old_next_mmap_addr,
-                next_advanced,
-                phase1_charged_bytes: phase1_charge_len as u64,
-                uncharged_reserve,
-            })
+            (
+                Some(MremapTx {
+                    old_base,
+                    new_base,
+                    old_len,
+                    new_len,
+                    committed_flags,
+                    moved,
+                    dontunmap: is_dontunmap,
+                    reserved_base,
+                    old_next_mmap_addr,
+                    next_advanced,
+                    phase1_charged_bytes: phase1_charge_len as u64,
+                    uncharged_reserve,
+                }),
+                prepared_mremap_uffd,
+            )
         };
-        (result, mm_arc_out, tgid, mm_root_phys)
+        let (_, _, mremap_uffd_woken, mremap_uffd_retired, mremap_uffd_evict_guard) =
+            match prepared_mremap_uffd {
+                Some(prepared) => mm.commit_prepared_uffd_removal(prepared, &mm_arc_out),
+                None => (
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    crate::process::UffdEvictGuard::empty(),
+                ),
+            };
+        drop(mm);
+        (
+            result,
+            mm_arc_out,
+            tgid,
+            mm_root_phys,
+            mremap_uffd_woken,
+            mremap_uffd_retired,
+            mremap_uffd_evict_guard,
+        )
     }; // Process lock + MmState lock dropped here — Phase 1 complete
 
     let Some(tx) = tx_opt else {
@@ -13450,7 +13542,7 @@ pub(super) fn sys_mremap(
         // cannot allocate and cannot fail.  ST-K3 Phase D style: the tag exists
         // to FALSIFY that annotation — if it ever fires, the VMA is left in its
         // transient state with no rollback, exactly like sys_mmap's E8 site.
-        let mut mremap_uffd_removed = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let mut retired_empty_uffd = None;
         if tx.moved {
             // The destination key is already present (Phase-1 reservation).
             mm.mmap_regions
@@ -13486,11 +13578,14 @@ pub(super) fn sys_mremap(
             let _ = mm.relocate_madv_flags(tx.old_base, tx.old_len, tx.new_base, tx.new_len);
             let _ = mm.relocate_mbind_policies(tx.old_base, tx.old_len, tx.new_base, tx.new_len);
             if !tx.dontunmap {
-                mremap_uffd_removed = mm.remove_uffd_range_collect(
+                mm.commit_preallocated_uffd_range_removal(
                     tx.old_base,
                     tx.old_base.saturating_add(tx.old_len),
                     None,
+                    &mut mremap_uffd_woken,
+                    &mut mremap_uffd_retired,
                 );
+                retired_empty_uffd = mm.uffd_ranges.take_empty_capacity();
             }
         } else {
             mm.mmap_regions
@@ -13516,11 +13611,14 @@ pub(super) fn sys_mremap(
                     tx.old_base.saturating_add(tx.new_len),
                     tx.old_base.saturating_add(tx.old_len),
                 );
-                mremap_uffd_removed = mm.remove_uffd_range_collect(
+                mm.commit_preallocated_uffd_range_removal(
                     tx.old_base.saturating_add(tx.new_len),
                     tx.old_base.saturating_add(tx.old_len),
                     None,
+                    &mut mremap_uffd_woken,
+                    &mut mremap_uffd_retired,
                 );
+                retired_empty_uffd = mm.uffd_ranges.take_empty_capacity();
             } else if tx.new_len > tx.old_len {
                 if !mm.madv_flags.is_empty() {
                     let tail_mask = mm.query_madv_flags(tx.old_base.saturating_add(tx.old_len - 1));
@@ -13626,9 +13724,13 @@ pub(super) fn sys_mremap(
         }
         drop(mm);
         drop(proc);
-        for (uffd, ustart, uend) in mremap_uffd_removed.as_slice() {
+        drop(retired_empty_uffd);
+        drop(mremap_uffd_retired);
+        drop(_mremap_uffd_evict_guard);
+        for (uffd, ustart, uend) in mremap_uffd_woken.as_slice() {
             uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
         }
+        drop(mremap_uffd_woken);
     }
 
     // Free-after-remove: the reclaimed tables enter the buddy only now, when
@@ -15307,6 +15409,7 @@ fn evict_map_fixed_overlaps(
         fast_uffd_removed,
         mut live_uffd_woken,
         mut live_uffd_retired,
+        _live_uffd_evict_guard,
     ) = {
         let proc = process.lock();
         let tgid = proc.tgid;
@@ -15500,16 +15603,6 @@ fn evict_map_fixed_overlaps(
         }
 
         let cgroup_id = proc.cgroup_id;
-        let (fast_retired_uffd, fast_uffd_removed, live_uffd_woken, live_uffd_retired) =
-            match prepared_uffd_removal {
-                Some(prepared) => mm.commit_prepared_uffd_removal(prepared),
-                None => (
-                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                ),
-            };
         for &(rb, rlen, rflags) in fast_remove.as_slice() {
             if mm.mmap_regions.remove(&rb).is_some() {
                 mm.clear_huge_policy_range(rb, rb.saturating_add(rlen));
@@ -15552,13 +15645,29 @@ fn evict_map_fixed_overlaps(
         }
 
         for &(rb, rlen, rflags, _) in live_unmap.as_slice() {
-            mm.mmap_regions
-                .try_insert(
-                    rb,
-                    MmapEntry::from_len_flags(rlen, rflags).with_pending_unmap(),
-                )
-                .map_err(|_| SyscallError::ENOMEM)?;
+            if let Some(slot) = mm.mmap_regions.get_mut(&rb) {
+                *slot = MmapEntry::from_len_flags(rlen, rflags).with_pending_unmap();
+            } else {
+                debug_assert!(false, "live_unmap key missing from mmap_regions");
+            }
         }
+
+        let (
+            fast_retired_uffd,
+            fast_uffd_removed,
+            live_uffd_woken,
+            live_uffd_retired,
+            live_uffd_evict_guard,
+        ) = match prepared_uffd_removal {
+            Some(prepared) => mm.commit_prepared_uffd_removal(prepared, &mm_arc),
+            None => (
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                crate::process::UffdEvictGuard::empty(),
+            ),
+        };
 
         drop(mm);
         (
@@ -15572,6 +15681,7 @@ fn evict_map_fixed_overlaps(
             fast_uffd_removed,
             live_uffd_woken,
             live_uffd_retired,
+            live_uffd_evict_guard,
         )
     };
     drop(retired_split_sfps);
@@ -15624,6 +15734,7 @@ fn evict_map_fixed_overlaps(
                             *slot = MmapEntry::from_len_flags(rlen, rflags);
                         }
                     }
+                    drop(mm);
                     return Err(e);
                 }
             };
@@ -15636,7 +15747,7 @@ fn evict_map_fixed_overlaps(
                 mm.clear_huge_policy_range(vma_base, vma_base.saturating_add(vma_len));
                 mm.clear_madv_flags_range(vma_base, vma_base.saturating_add(vma_len));
                 mm.clear_mbind_policies_range(vma_base, vma_base.saturating_add(vma_len));
-                mm.remove_uffd_range_collect_into(
+                mm.commit_preallocated_uffd_range_removal(
                     vma_base,
                     vma_base.saturating_add(vma_len),
                     None,
@@ -15735,6 +15846,7 @@ fn evict_map_fixed_overlaps(
         live_uffd_woken.clear_retaining_capacity();
         live_uffd_retired.clear_retaining_capacity();
     }
+    drop(_live_uffd_evict_guard);
 
     Ok(())
 }

@@ -4094,15 +4094,84 @@ impl SavedAuxv {
     }
 }
 
+/// RAII guard holding `MmState::uffd_evict_inhibit` across unlocked page-table
+/// teardown while preallocated live `userfaultfd` eviction capacity is active.
+///
+/// While `uffd_evict_inhibit > 0`, concurrent `UFFDIO_REGISTER`,
+/// `UFFDIO_UNREGISTER`, and competing UFFD-overlapping evictions fail closed
+/// with `EAGAIN`, and closing a `userfaultfd` descriptor detaches its ranges
+/// via `retain_capacity` without shrinking `mm.uffd_ranges`. This guarantees
+/// that pre-reserved split capacity and overlap/retirement bounds remain valid
+/// until [`MmState::commit_preallocated_uffd_range_removal`] completes.
+#[must_use]
+pub struct UffdEvictGuard {
+    mm_arc: Option<Arc<MmLock>>,
+}
+
+impl UffdEvictGuard {
+    #[inline]
+    pub const fn empty() -> Self {
+        Self { mm_arc: None }
+    }
+}
+
+impl Drop for UffdEvictGuard {
+    fn drop(&mut self) {
+        if let Some(mm_arc) = self.mm_arc.take() {
+            let mut mm = mm_arc.lock();
+            mm.uffd_evict_inhibit = false;
+        }
+    }
+}
+
+/// Deferred wakeups and retired `userfaultfd` metadata returned by
+/// [`MmState::try_remove_uffd_range_collect`] so callers drop retired entries,
+/// release empty backing capacity, and wake faulting waiters strictly outside
+/// `Process`/`MmState` locks.
+#[must_use]
+pub struct UffdRemovalResult {
+    woken: mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
+    retired: mm::AdmittedVec<crate::userfaultfd::MmUffdRange>,
+    retired_empty_cap: Option<mm::RetiredAdmittedVecCapacity<crate::userfaultfd::MmUffdRange>>,
+}
+
+impl UffdRemovalResult {
+    #[inline]
+    pub fn empty() -> Self {
+        Self {
+            woken: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            retired: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            retired_empty_cap: None,
+        }
+    }
+
+    #[inline]
+    pub fn wake_and_drop(self) {
+        let Self {
+            woken,
+            retired,
+            retired_empty_cap,
+        } = self;
+        drop(retired_empty_cap);
+        drop(retired);
+        for (uffd, ustart, uend) in woken.as_slice() {
+            uffd.wake_range(*ustart, uend.saturating_sub(*ustart));
+        }
+        drop(woken);
+    }
+}
+
 /// Prepared replacement `uffd_ranges`, preallocated live-eviction wakeup and
-/// retirement buffers for `MAP_FIXED` teardown, prepared before mutating
-/// `MmState` so neither fast nor live eviction discards fallible `uffd`
-/// insertions or loses unrelated registrations on admission failure.
+/// retirement buffers for `MAP_FIXED`/`munmap`/`mremap` teardown, prepared
+/// before mutating `MmState` so neither fast nor live eviction discards
+/// fallible `uffd` insertions or loses unrelated registrations on admission
+/// failure.
 pub struct PreparedUffdRemoval {
     fast_next_ranges: Option<mm::AdmittedVec<crate::userfaultfd::MmUffdRange>>,
     fast_woken: mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
     live_woken: mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
     live_retired: mm::AdmittedVec<crate::userfaultfd::MmUffdRange>,
+    arm_inhibit: bool,
 }
 
 #[derive(Debug)]
@@ -4487,6 +4556,15 @@ pub struct MmState {
     /// `ForkInhibitGuard` acquisitions yield so sustained concurrent MM syscalls
     /// cannot starve `fork()` into `EAGAIN`.
     pub fork_waiters: u16,
+
+    /// Active live `userfaultfd` eviction flag holding pre-reserved
+    /// split/wakeup/retirement capacity across an unlocked page-table teardown.
+    /// While `true`, concurrent `UFFDIO_REGISTER`, `UFFDIO_UNREGISTER`, and
+    /// competing UFFD-overlapping evictions fail closed with `EAGAIN`, and
+    /// closing a `userfaultfd` retains `uffd_ranges` backing capacity.
+    /// Stored as `bool` (fitting into existing `MmState` padding so `MmState`
+    /// remains within the 888-byte 1x boot `CoreProcess` budget).
+    pub(crate) uffd_evict_inhibit: bool,
 
     /// Cached count and upper-bound PT slot total of live non-PROT_NONE,
     /// non-shared lazy-anon VMAs in `mmap_regions` so `reserve_shared_fault_pt`
@@ -4934,9 +5012,16 @@ impl MmState {
     }
 
     /// Prepare replacement `uffd_ranges` for `fast_ranges` AND preallocate
-    /// in-place split/wakeup/retirement capacity for `live_ranges` without
-    /// mutating any existing registration on failure. Returns `Err(ENOMEM)` on
-    /// admission/allocation failure while leaving `self.uffd_ranges` intact.
+    /// in-place split/wakeup/retirement capacity for pairwise-disjoint
+    /// `live_ranges` without mutating any existing registration on failure.
+    ///
+    /// - Returns `Ok(None)` without allocating when no range overlaps
+    ///   `self.uffd_ranges`.
+    /// - Returns `Err(EAGAIN)` without mutating state when another live UFFD
+    ///   eviction holds `self.uffd_evict_inhibit > 0` and any requested range
+    ///   overlaps `self.uffd_ranges`.
+    /// - Returns `Err(ENOMEM)` on admission/allocation failure while leaving
+    ///   `self.uffd_ranges` intact.
     pub fn try_prepare_remove_uffd_ranges(
         &mut self,
         fast_ranges: &[(usize, usize)],
@@ -4957,6 +5042,20 @@ impl MmState {
                     fast_woken_cap = fast_woken_cap.checked_add(1).ok_or(SyscallError::ENOMEM)?;
                 }
             }
+        }
+        if self.uffd_evict_inhibit {
+            let live_overlaps = live_ranges.iter().any(|&(start, end)| {
+                start < end
+                    && self
+                        .uffd_ranges
+                        .as_slice()
+                        .iter()
+                        .any(|r| r.end > start && r.start < end)
+            });
+            if fast_woken_cap > 0 || live_overlaps {
+                return Err(SyscallError::EAGAIN);
+            }
+            return Ok(None);
         }
 
         let mut fast_woken = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
@@ -5016,9 +5115,9 @@ impl MmState {
             fast_next_ranges = Some(current);
         }
 
-        // Count overlaps/splits for `live_ranges` against the post-fast-remove
-        // registration set and preallocate wakeup, retirement, and in-place
-        // split capacity BEFORE any VMA mutation or page-table teardown.
+        // Count overlaps/splits for pairwise-disjoint `live_ranges` against the
+        // post-fast-remove registration set and preallocate wakeup, retirement,
+        // and in-place split capacity BEFORE any VMA mutation or PT teardown.
         let mut live_overlap_cap = 0usize;
         {
             let post_fast = fast_next_ranges.as_ref().unwrap_or(&self.uffd_ranges);
@@ -5065,46 +5164,68 @@ impl MmState {
             fast_woken,
             live_woken,
             live_retired,
+            arm_inhibit: live_overlap_cap > 0,
         }))
     }
 
     /// Commit the fast-removal portion of a [`PreparedUffdRemoval`] without
-    /// allocating, returning `(fast_retired_ranges, fast_woken, live_woken,
-    /// live_retired)` so obsolete ranges drop and wakeups fire outside locks
-    /// while live teardown reuses the preallocated wakeup/retirement buffers.
+    /// allocating and arm `uffd_evict_inhibit` when live teardown overlaps
+    /// `self.uffd_ranges`.
+    ///
+    /// Returns `(fast_retired_ranges, fast_woken, live_woken, live_retired,
+    /// evict_guard)` so obsolete ranges drop, wakeups fire, and `evict_guard`
+    /// releases strictly outside `Process`/`MmState` locks.
+    ///
+    /// Callers MUST invoke this as the final infallible step before releasing
+    /// the `MmState` lock so `UffdEvictGuard` is never dropped while holding
+    /// `MmLock`.
     #[allow(clippy::type_complexity)]
     pub fn commit_prepared_uffd_removal(
         &mut self,
         prepared: PreparedUffdRemoval,
+        mm_arc: &Arc<MmLock>,
     ) -> (
         mm::AdmittedVec<crate::userfaultfd::MmUffdRange>,
         mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
         mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)>,
         mm::AdmittedVec<crate::userfaultfd::MmUffdRange>,
+        UffdEvictGuard,
     ) {
         let old = match prepared.fast_next_ranges {
             Some(next_ranges) => core::mem::replace(&mut self.uffd_ranges, next_ranges),
             None => mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+        };
+        let guard = if prepared.arm_inhibit {
+            debug_assert!(
+                !self.uffd_evict_inhibit,
+                "overlapping live UFFD evictions must be serialized by uffd_evict_inhibit"
+            );
+            self.uffd_evict_inhibit = true;
+            UffdEvictGuard {
+                mm_arc: Some(Arc::clone(mm_arc)),
+            }
+        } else {
+            UffdEvictGuard::empty()
         };
         (
             old,
             prepared.fast_woken,
             prepared.live_woken,
             prepared.live_retired,
+            guard,
         )
     }
 
-    /// Split/trim any `userfaultfd` registrations overlapping `[start, end)`
-    /// (optionally restricted to `uffd_id`) **in place**, appending wakeup
+    /// Commit an in-place split/trim of `userfaultfd` registrations overlapping
+    /// `[start, end)` (optionally restricted to `uffd_id`), appending wakeup
     /// tuples into `woken` and fully-covered removed registrations into
-    /// `retired` so callers can drop retired entries and wake threads strictly
-    /// outside `Process`/`MmState` locks.
+    /// `retired` WITHOUT performing any heap allocation or admission call.
     ///
-    /// - Skips all allocation and mutation when `[start, end)` is disjoint from
-    ///   every matching registration.
-    /// - Never reconstructs or discards unrelated registrations, even under
-    ///   admission refusal.
-    pub fn remove_uffd_range_collect_into(
+    /// Callers MUST have pre-reserved `self.uffd_ranges`, `woken`, and
+    /// `retired` via [`Self::try_prepare_remove_uffd_ranges`] (holding the
+    /// returned [`UffdEvictGuard`] across any unlocked teardown window) or via
+    /// [`Self::try_remove_uffd_range_collect`].
+    pub fn commit_preallocated_uffd_range_removal(
         &mut self,
         start: usize,
         end: usize,
@@ -5115,32 +5236,6 @@ impl MmState {
         if self.uffd_ranges.is_empty() || start >= end {
             return;
         }
-        let mut overlap_count = 0usize;
-        let mut split_count = 0usize;
-        let mut covered_count = 0usize;
-        for r in self.uffd_ranges.as_slice() {
-            let id_matches = uffd_id.map_or(true, |id| r.uffd.id == id);
-            if !id_matches || r.end <= start || r.start >= end {
-                continue;
-            }
-            overlap_count += 1;
-            if r.start < start && r.end > end {
-                split_count += 1;
-            } else if r.start >= start && r.end <= end {
-                covered_count += 1;
-            }
-        }
-        if overlap_count == 0 {
-            return;
-        }
-        if split_count > 0 {
-            let _ = self.uffd_ranges.try_reserve(split_count);
-        }
-        let _ = woken.try_reserve(overlap_count);
-        if covered_count > 0 {
-            let _ = retired.try_reserve(covered_count);
-        }
-
         let mut i = 0usize;
         let mut orig_len = self.uffd_ranges.len();
         while i < orig_len {
@@ -5160,13 +5255,25 @@ impl MmState {
             let ov_start = r_start.max(start);
             let ov_end = r_end.min(end);
             let uffd = Arc::clone(&self.uffd_ranges[i].uffd);
-            let _ = woken.push_reserved((Arc::clone(&uffd), ov_start, ov_end));
+            if woken
+                .push_reserved((Arc::clone(&uffd), ov_start, ov_end))
+                .is_err()
+            {
+                debug_assert!(
+                    false,
+                    "commit_preallocated_uffd_range_removal: woken capacity exhausted"
+                );
+            }
 
             if r_start >= start && r_end <= end {
                 // Fully covered: remove in place while retaining preallocated
                 // capacity for any subsequent live-eviction iterations.
                 if let Some(removed) = self.uffd_ranges.remove_retaining_capacity(i) {
                     if let Err(removed) = retired.push_reserved(removed) {
+                        debug_assert!(
+                            false,
+                            "commit_preallocated_uffd_range_removal: retired capacity exhausted"
+                        );
                         drop(removed);
                     }
                 }
@@ -5181,7 +5288,7 @@ impl MmState {
                 i += 1;
             } else {
                 // Middle-hole split: trim left in place and append right remainder
-                // into pre-reserved capacity (preserving all unrelated entries).
+                // into pre-reserved capacity (zero allocation).
                 self.uffd_ranges[i].end = start;
                 let right = crate::userfaultfd::MmUffdRange {
                     start: end,
@@ -5189,44 +5296,119 @@ impl MmState {
                     mode: r_mode,
                     uffd,
                 };
-                if let Err(right) = self.uffd_ranges.push_reserved(right) {
-                    let _ = self.uffd_ranges.try_push(right);
+                if self.uffd_ranges.push_reserved(right).is_err() {
+                    debug_assert!(
+                        false,
+                        "commit_preallocated_uffd_range_removal: uffd_ranges split capacity exhausted"
+                    );
                 }
                 i += 1;
             }
         }
     }
 
-    /// Split/trim any `userfaultfd` registrations overlapping `[start, end)`
-    /// (optionally restricted to `uffd_id`), returning affected
-    /// `(Arc<UserfaultfdState>, overlap_start, overlap_end)` tuples so the caller
-    /// can wake blocked faulting threads AFTER dropping `Process`/`MmState` locks.
-    pub fn remove_uffd_range_collect(
+    fn try_remove_uffd_range_collect_inner(
         &mut self,
         start: usize,
         end: usize,
         uffd_id: Option<u64>,
-    ) -> mm::AdmittedVec<(Arc<crate::userfaultfd::UserfaultfdState>, usize, usize)> {
-        let mut woken = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-        let mut retired = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-        self.remove_uffd_range_collect_into(start, end, uffd_id, &mut woken, &mut retired);
-        drop(retired);
-        let _ = self.uffd_ranges.take_empty_capacity();
-        woken
-    }
-
-    /// Split/trim any `userfaultfd` registrations overlapping `[start, end)`
-    /// (optionally restricted to a specific `uffd_id`).
-    pub fn remove_uffd_range(&mut self, start: usize, end: usize, uffd_id: Option<u64>) {
-        let _ = self.remove_uffd_range_collect(start, end, uffd_id);
-    }
-
-    /// Remove all `userfaultfd` registrations owned by `uffd_id`.
-    pub fn remove_uffd_by_id(&mut self, uffd_id: u64) {
-        if self.uffd_ranges.is_empty() {
-            return;
+        reclaim_empty: bool,
+    ) -> Result<UffdRemovalResult, SyscallError> {
+        if self.uffd_ranges.is_empty() || start >= end {
+            return Ok(UffdRemovalResult::empty());
         }
-        self.uffd_ranges.retain(|r| r.uffd.id != uffd_id);
+        let mut overlap_count = 0usize;
+        let mut split_count = 0usize;
+        let mut covered_count = 0usize;
+        for r in self.uffd_ranges.as_slice() {
+            let id_matches = uffd_id.map_or(true, |id| r.uffd.id == id);
+            if !id_matches || r.end <= start || r.start >= end {
+                continue;
+            }
+            overlap_count += 1;
+            if r.start < start && r.end > end {
+                split_count += 1;
+            } else if r.start >= start && r.end <= end {
+                covered_count += 1;
+            }
+        }
+        if overlap_count == 0 {
+            return Ok(UffdRemovalResult::empty());
+        }
+        if self.uffd_evict_inhibit {
+            return Err(SyscallError::EAGAIN);
+        }
+        let mut woken = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        woken
+            .try_reserve_exact(overlap_count)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let mut retired = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        if covered_count > 0 {
+            retired
+                .try_reserve_exact(covered_count)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        if split_count > 0 {
+            self.uffd_ranges
+                .try_reserve(split_count)
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
+        self.commit_preallocated_uffd_range_removal(start, end, uffd_id, &mut woken, &mut retired);
+        let retired_empty_cap = if reclaim_empty && !self.uffd_evict_inhibit {
+            self.uffd_ranges.take_empty_capacity()
+        } else {
+            None
+        };
+        Ok(UffdRemovalResult {
+            woken,
+            retired,
+            retired_empty_cap,
+        })
+    }
+
+    /// Fallibly preallocate capacity and split/trim any `userfaultfd`
+    /// registrations overlapping `[start, end)` (optionally restricted to
+    /// `uffd_id`), returning [`UffdRemovalResult`] so callers drop retired
+    /// registrations, release empty backing capacity, and wake blocked waiters
+    /// strictly outside `Process`/`MmState` locks.
+    pub fn try_remove_uffd_range_collect(
+        &mut self,
+        start: usize,
+        end: usize,
+        uffd_id: Option<u64>,
+    ) -> Result<UffdRemovalResult, SyscallError> {
+        self.try_remove_uffd_range_collect_inner(start, end, uffd_id, true)
+    }
+
+    /// Same as [`Self::try_remove_uffd_range_collect`], but retains
+    /// `self.uffd_ranges` backing capacity even if all entries are removed so
+    /// an immediately following `push_reserved` (e.g. `UFFDIO_REGISTER`
+    /// same-uffd deduplication) cannot lose its reserved slot.
+    pub fn try_remove_uffd_range_collect_retaining_capacity(
+        &mut self,
+        start: usize,
+        end: usize,
+        uffd_id: Option<u64>,
+    ) -> Result<UffdRemovalResult, SyscallError> {
+        self.try_remove_uffd_range_collect_inner(start, end, uffd_id, false)
+    }
+
+    /// Remove all `userfaultfd` registrations owned by `uffd_id`, returning any
+    /// detached empty capacity to drop outside `MmState` lock (and preserving
+    /// backing capacity while `self.uffd_evict_inhibit > 0`).
+    pub fn remove_uffd_by_id(
+        &mut self,
+        uffd_id: u64,
+    ) -> Option<mm::RetiredAdmittedVecCapacity<crate::userfaultfd::MmUffdRange>> {
+        if self.uffd_ranges.is_empty() {
+            return None;
+        }
+        self.uffd_ranges.retain_capacity(|r| r.uffd.id != uffd_id);
+        if !self.uffd_evict_inhibit {
+            self.uffd_ranges.take_empty_capacity()
+        } else {
+            None
+        }
     }
 
     /// Query whether `[va_2m, va_2m + 2 MiB)` is completely covered by a uniform
@@ -6112,6 +6294,7 @@ impl MmState {
             fork_in_progress: false,
             fork_inhibit: 0,
             fork_waiters: 0,
+            uffd_evict_inhibit: false,
             lazy_anon_cache_valid: true,
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,
@@ -37451,7 +37634,7 @@ mod process_hotpath_tests {
     #[test]
     fn prepared_uffd_removal_preserves_registrations_on_oom_and_commits_cleanly() {
         mm::publish_heap_budgets();
-        let mut mm = MmState::new(0x1000_0000);
+        let mm_arc = Arc::new(MmLock::new(MmState::new(0x1000_0000)));
         let uffd_a = crate::userfaultfd::UserfaultfdState::try_new(
             101,
             1,
@@ -37468,158 +37651,219 @@ mod process_hotpath_tests {
             true,
         )
         .expect("alloc uffd_b");
-        mm.uffd_ranges
-            .try_push(crate::userfaultfd::MmUffdRange {
-                start: 0x1000_0000,
-                end: 0x1000_4000,
-                mode: 1,
-                uffd: Arc::clone(&uffd_a),
-            })
-            .expect("push reg a");
-        mm.uffd_ranges
-            .try_push(crate::userfaultfd::MmUffdRange {
-                start: 0x2000_0000,
-                end: 0x2000_2000,
-                mode: 1,
-                uffd: Arc::clone(&uffd_b),
-            })
-            .expect("push reg b");
+        let uffd_c = crate::userfaultfd::UserfaultfdState::try_new(
+            103,
+            1,
+            alloc::sync::Weak::new(),
+            0,
+            true,
+        )
+        .expect("alloc uffd_c");
+        {
+            let mut mm = mm_arc.lock();
+            mm.uffd_ranges
+                .try_push(crate::userfaultfd::MmUffdRange {
+                    start: 0x1000_0000,
+                    end: 0x1000_4000,
+                    mode: 1,
+                    uffd: Arc::clone(&uffd_a),
+                })
+                .expect("push reg a");
+            mm.uffd_ranges
+                .try_push(crate::userfaultfd::MmUffdRange {
+                    start: 0x2000_0000,
+                    end: 0x2000_2000,
+                    mode: 1,
+                    uffd: Arc::clone(&uffd_b),
+                })
+                .expect("push reg b");
+            mm.uffd_ranges
+                .try_push(crate::userfaultfd::MmUffdRange {
+                    start: 0x5000_0000,
+                    end: 0x5000_1000,
+                    mode: 1,
+                    uffd: Arc::clone(&uffd_c),
+                })
+                .expect("push reg c");
 
-        // Trigger a real CoreProcess admission refusal during preparation via an
-        // oversized overlap list (> 512 KiB woken reservation) on BOTH fast and
-        // live paths without consuming global CoreProcess budget: existing
-        // registrations must remain intact.
-        let oversized: Vec<(usize, usize)> = (0..32_768usize)
-            .map(|_| (0x1000_1000, 0x1000_2000))
-            .collect();
-        assert_eq!(
-            mm.try_prepare_remove_uffd_ranges(&oversized, &[]).err(),
-            Some(SyscallError::ENOMEM)
-        );
-        assert_eq!(
-            mm.try_prepare_remove_uffd_ranges(&[], &oversized).err(),
-            Some(SyscallError::ENOMEM)
-        );
-        assert_eq!(mm.uffd_ranges.len(), 2);
-        assert_eq!(mm.uffd_ranges[0].start, 0x1000_0000);
-        assert_eq!(mm.uffd_ranges[0].end, 0x1000_4000);
-        assert_eq!(mm.uffd_ranges[1].start, 0x2000_0000);
-        assert_eq!(mm.uffd_ranges[1].end, 0x2000_2000);
+            // Trigger a real CoreProcess admission refusal during preparation
+            // via an oversized overlap list (> 512 KiB woken reservation) on
+            // BOTH fast and live paths: existing registrations must stay intact
+            // and `uffd_evict_inhibit` must remain 0.
+            let oversized: Vec<(usize, usize)> = (0..32_768usize)
+                .map(|_| (0x1000_1000, 0x1000_2000))
+                .collect();
+            assert_eq!(
+                mm.try_prepare_remove_uffd_ranges(&oversized, &[]).err(),
+                Some(SyscallError::ENOMEM)
+            );
+            assert_eq!(
+                mm.try_prepare_remove_uffd_ranges(&[], &oversized).err(),
+                Some(SyscallError::ENOMEM)
+            );
+            assert!(!mm.uffd_evict_inhibit);
+            assert_eq!(mm.uffd_ranges.len(), 3);
+            assert_eq!(
+                (mm.uffd_ranges[0].start, mm.uffd_ranges[0].end),
+                (0x1000_0000, 0x1000_4000)
+            );
+            assert_eq!(
+                (mm.uffd_ranges[1].start, mm.uffd_ranges[1].end),
+                (0x2000_0000, 0x2000_2000)
+            );
+            assert_eq!(
+                (mm.uffd_ranges[2].start, mm.uffd_ranges[2].end),
+                (0x5000_0000, 0x5000_1000)
+            );
 
-        // Disjoint fast + live intervals skip allocation and mutation entirely.
-        assert!(mm
-            .try_prepare_remove_uffd_ranges(
-                &[(0x3000_0000, 0x3000_1000)],
-                &[(0x4000_0000, 0x4000_1000)]
-            )
-            .expect("disjoint prepare")
-            .is_none());
-        let mut disjoint_woken = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-        let mut disjoint_retired = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-        mm.remove_uffd_range_collect_into(
-            0x3000_0000,
-            0x3000_1000,
-            None,
-            &mut disjoint_woken,
-            &mut disjoint_retired,
-        );
-        assert!(disjoint_woken.is_empty());
-        assert!(disjoint_retired.is_empty());
-        assert_eq!(mm.uffd_ranges.len(), 2);
+            // Disjoint fast + live intervals skip allocation and mutation entirely.
+            assert!(mm
+                .try_prepare_remove_uffd_ranges(
+                    &[(0x3000_0000, 0x3000_1000)],
+                    &[(0x4000_0000, 0x4000_1000)]
+                )
+                .expect("disjoint prepare")
+                .is_none());
+            let disjoint_res = mm
+                .try_remove_uffd_range_collect(0x3000_0000, 0x3000_1000, None)
+                .expect("disjoint try_remove");
+            assert!(disjoint_res.woken.is_empty());
+            assert!(disjoint_res.retired.is_empty());
+            assert!(disjoint_res.retired_empty_cap.is_none());
+            assert_eq!(mm.uffd_ranges.len(), 3);
+        }
 
-        // Mixed fast + live eviction: fast removes `[0x1000_0000, 0x1000_1000)`
-        // (left trim of reg A) and live removes `[0x1000_2000, 0x1000_3000)`
-        // (middle-hole split of reg A) while reg B stays untouched throughout,
-        // and a concurrent disjoint reg C added between fast and live phases
-        // is also preserved intact.
-        let prepared = mm
-            .try_prepare_remove_uffd_ranges(
-                &[(0x1000_0000, 0x1000_1000)],
-                &[(0x1000_2000, 0x1000_3000)],
-            )
-            .expect("prepare mixed fast+live removal")
-            .expect("must detect overlapping uffd registration");
-        let (fast_retired, fast_woken, mut live_woken, mut live_retired) =
-            mm.commit_prepared_uffd_removal(prepared);
-        assert_eq!(fast_retired.len(), 2);
+        // Mixed fast + live eviction: fast trims left of reg A, live splits
+        // middle of reg A AND retires reg B; `UffdEvictGuard` arms
+        // `uffd_evict_inhibit == 1` across the unlocked teardown window.
+        let (fast_retired, fast_woken, mut live_woken, mut live_retired, evict_guard) = {
+            let mut mm = mm_arc.lock();
+            let prepared = mm
+                .try_prepare_remove_uffd_ranges(
+                    &[(0x1000_0000, 0x1000_1000)],
+                    &[(0x1000_2000, 0x1000_3000), (0x2000_0000, 0x2000_2000)],
+                )
+                .expect("prepare mixed fast+live removal")
+                .expect("must detect overlapping uffd registrations");
+            let committed = mm.commit_prepared_uffd_removal(prepared, &mm_arc);
+            assert!(mm.uffd_evict_inhibit);
+            assert_eq!(mm.uffd_ranges.len(), 3);
+            assert_eq!(
+                (mm.uffd_ranges[0].start, mm.uffd_ranges[0].end),
+                (0x1000_1000, 0x1000_4000)
+            );
+            committed
+        };
+        assert_eq!(fast_retired.len(), 3);
         assert_eq!(fast_woken.len(), 1);
         assert!(Arc::ptr_eq(&fast_woken[0].0, &uffd_a));
         assert_eq!(
             (fast_woken[0].1, fast_woken[0].2),
             (0x1000_0000, 0x1000_1000)
         );
-        assert_eq!(mm.uffd_ranges.len(), 2);
-        assert_eq!(
-            (mm.uffd_ranges[0].start, mm.uffd_ranges[0].end),
-            (0x1000_1000, 0x1000_4000)
-        );
-        assert_eq!(
-            (mm.uffd_ranges[1].start, mm.uffd_ranges[1].end),
-            (0x2000_0000, 0x2000_2000)
-        );
-
-        // Simulate a concurrent disjoint registration arriving before live teardown.
-        mm.uffd_ranges
-            .try_push(crate::userfaultfd::MmUffdRange {
-                start: 0x5000_0000,
-                end: 0x5000_1000,
-                mode: 1,
-                uffd: Arc::clone(&uffd_b),
-            })
-            .expect("push concurrent reg c");
-
-        // Now run live eviction in place using the preallocated buffers.
-        mm.remove_uffd_range_collect_into(
-            0x1000_2000,
-            0x1000_3000,
-            None,
-            &mut live_woken,
-            &mut live_retired,
-        );
-        assert_eq!(live_woken.len(), 1);
-        assert!(Arc::ptr_eq(&live_woken[0].0, &uffd_a));
-        assert_eq!(
-            (live_woken[0].1, live_woken[0].2),
-            (0x1000_2000, 0x1000_3000)
-        );
-        assert!(live_retired.is_empty());
-        assert_eq!(mm.uffd_ranges.len(), 4);
-        assert_eq!(
-            (mm.uffd_ranges[0].start, mm.uffd_ranges[0].end),
-            (0x1000_1000, 0x1000_2000)
-        );
-        assert_eq!(
-            (mm.uffd_ranges[1].start, mm.uffd_ranges[1].end),
-            (0x2000_0000, 0x2000_2000)
-        );
-        assert_eq!(
-            (mm.uffd_ranges[2].start, mm.uffd_ranges[2].end),
-            (0x5000_0000, 0x5000_1000)
-        );
-        assert_eq!(
-            (mm.uffd_ranges[3].start, mm.uffd_ranges[3].end),
-            (0x1000_3000, 0x1000_4000)
-        );
-
-        // Live full-coverage removal of reg B retires reg B into `live_retired`
-        // without touching reg A's pieces or reg C.
-        live_woken.clear_retaining_capacity();
-        live_retired.clear_retaining_capacity();
-        mm.remove_uffd_range_collect_into(
-            0x2000_0000,
-            0x2000_2000,
-            None,
-            &mut live_woken,
-            &mut live_retired,
-        );
-        assert_eq!(live_woken.len(), 1);
-        assert!(Arc::ptr_eq(&live_woken[0].0, &uffd_b));
-        assert_eq!(live_retired.len(), 1);
-        assert_eq!(mm.uffd_ranges.len(), 3);
         drop(fast_retired);
         drop(fast_woken);
+
+        // While `evict_guard` is active:
+        // 1. Competing overlapping evictions/removals fail closed with EAGAIN.
+        // 2. Disjoint evictions remain unblocked (Ok(None)).
+        // 3. Closing an unrelated uffd via `remove_uffd_by_id` removes its
+        //    entry while preserving preallocated split capacity (`cap_before`).
+        {
+            let mut mm = mm_arc.lock();
+            assert_eq!(
+                mm.try_prepare_remove_uffd_ranges(&[], &[(0x1000_1000, 0x1000_2000)])
+                    .err(),
+                Some(SyscallError::EAGAIN)
+            );
+            assert_eq!(
+                mm.try_prepare_remove_uffd_ranges(&[(0x2000_0000, 0x2000_1000)], &[])
+                    .err(),
+                Some(SyscallError::EAGAIN)
+            );
+            assert_eq!(
+                mm.try_remove_uffd_range_collect(0x1000_1000, 0x1000_2000, None)
+                    .err(),
+                Some(SyscallError::EAGAIN)
+            );
+            assert!(mm
+                .try_prepare_remove_uffd_ranges(&[], &[(0x6000_0000, 0x6000_1000)])
+                .expect("disjoint eviction during inhibit")
+                .is_none());
+
+            let cap_before = mm.uffd_ranges.capacity();
+            let retired_cap = mm.remove_uffd_by_id(uffd_c.id);
+            assert!(retired_cap.is_none());
+            assert_eq!(mm.uffd_ranges.capacity(), cap_before);
+            assert_eq!(mm.uffd_ranges.len(), 2);
+
+            // Live middle-hole split of reg A uses ONLY preallocated capacity
+            // (zero allocation) and preserves BOTH left & right fragments and reg B.
+            mm.commit_preallocated_uffd_range_removal(
+                0x1000_2000,
+                0x1000_3000,
+                None,
+                &mut live_woken,
+                &mut live_retired,
+            );
+            assert_eq!(live_woken.len(), 1);
+            assert!(Arc::ptr_eq(&live_woken[0].0, &uffd_a));
+            assert_eq!(
+                (live_woken[0].1, live_woken[0].2),
+                (0x1000_2000, 0x1000_3000)
+            );
+            assert!(live_retired.is_empty());
+            assert_eq!(mm.uffd_ranges.len(), 3);
+            assert_eq!(
+                (mm.uffd_ranges[0].start, mm.uffd_ranges[0].end),
+                (0x1000_1000, 0x1000_2000)
+            );
+            assert_eq!(
+                (mm.uffd_ranges[1].start, mm.uffd_ranges[1].end),
+                (0x2000_0000, 0x2000_2000)
+            );
+            assert_eq!(
+                (mm.uffd_ranges[2].start, mm.uffd_ranges[2].end),
+                (0x1000_3000, 0x1000_4000)
+            );
+
+            // Live full-coverage removal of reg B retires reg B into `live_retired`
+            // without touching reg A's split pieces.
+            live_woken.clear_retaining_capacity();
+            live_retired.clear_retaining_capacity();
+            mm.commit_preallocated_uffd_range_removal(
+                0x2000_0000,
+                0x2000_2000,
+                None,
+                &mut live_woken,
+                &mut live_retired,
+            );
+            assert_eq!(live_woken.len(), 1);
+            assert!(Arc::ptr_eq(&live_woken[0].0, &uffd_b));
+            assert_eq!(live_retired.len(), 1);
+            assert_eq!(mm.uffd_ranges.len(), 2);
+        }
+
+        // Dropping `evict_guard` outside `mm` lock clears `uffd_evict_inhibit`
+        // (and works identically on simulated teardown error/early return).
+        drop(evict_guard);
         drop(live_retired);
         drop(live_woken);
+        assert!(!mm_arc.lock().uffd_evict_inhibit);
+
+        // Standalone fallible `try_remove_uffd_range_collect` clears remaining
+        // reg A pieces and returns empty backing capacity for out-of-lock drop.
+        let final_removed = {
+            let mut mm = mm_arc.lock();
+            mm.try_remove_uffd_range_collect(0x1000_0000, 0x1000_5000, None)
+                .expect("remove remaining reg A pieces")
+        };
+        assert_eq!(final_removed.woken.len(), 2);
+        assert_eq!(final_removed.retired.len(), 2);
+        assert!(final_removed.retired_empty_cap.is_some());
+        assert!(mm_arc.lock().uffd_ranges.is_empty());
+        assert_eq!(mm_arc.lock().uffd_ranges.capacity(), 0);
+        final_removed.wake_and_drop();
     }
 
     #[test]
