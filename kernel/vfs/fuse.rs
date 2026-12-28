@@ -529,7 +529,11 @@ impl FuseFs {
     }
 
     #[cfg(test)]
-    fn get_or_create_inode(&self, nodeid: u64, ftype: FileType) -> Result<Arc<FuseInode>, FsError> {
+    pub(crate) fn get_or_create_inode(
+        &self,
+        nodeid: u64,
+        ftype: FileType,
+    ) -> Result<Arc<FuseInode>, FsError> {
         let forget = self.reserve_forget_slot()?;
         self.get_or_create_inode_with_reservation(nodeid, ftype, forget)
     }
@@ -2764,6 +2768,628 @@ mod tests {
     }
 
     #[test]
+    fn test_acct_rejects_userspace_backed_and_non_regular_targets() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = FuseDevEndpoint::open_new().expect("open /dev/fuse");
+        let fuse_fs =
+            FuseFs::mount(dev.channel(), FuseMountOptions::default()).expect("mount fuse");
+        let fuse_file = fuse_fs
+            .get_or_create_inode(7, FileType::Regular)
+            .expect("fuse inode");
+        assert!(crate::manager::is_userspace_backed_inode(
+            fuse_file.as_ref()
+        ));
+
+        let acct_flags =
+            OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_APPEND | OpenFlags::O_NONBLOCK);
+        let fuse_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared fuse handle")
+            .bind_filesystem(Arc::clone(&fuse_fs) as Arc<dyn FileSystem>)
+            .finalize(Arc::clone(&fuse_file) as Arc<dyn Inode>, acct_flags, true);
+        let fuse_handle = fuse_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("file handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(fuse_handle),
+            Err(SyscallError::EACCES)
+        );
+
+        // OverlayFS stacked over a FUSE lower layer must propagate
+        // `is_userspace_blocking()` and be rejected by `validate_acct_file_handle`.
+        let mut lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        lowers
+            .try_push(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&fuse_fs) as Arc<dyn FileSystem>,
+                fuse_fs.root_inode(),
+            ))
+            .ok()
+            .expect("push lower");
+        let ovl_fs =
+            crate::overlayfs::OverlayFs::try_new(lowers, None, None).expect("overlay over fuse");
+        assert!(ovl_fs.is_userspace_blocking());
+        assert!(crate::manager::is_userspace_backed_inode(
+            ovl_fs.root_inode().as_ref()
+        ));
+        let ovl_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared ovl handle")
+            .bind_filesystem(Arc::clone(&ovl_fs) as Arc<dyn FileSystem>)
+            .finalize(ovl_fs.root_inode(), acct_flags, false);
+        let ovl_handle = ovl_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("ovl handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ovl_handle),
+            Err(SyscallError::EACCES)
+        );
+        drop(ovl_fd);
+        drop(ovl_fs);
+        drop(fuse_fd);
+        drop(fuse_file);
+        drop(fuse_fs);
+        drop(dev);
+
+        // Kernel-backed ramfs regular file is accepted; directory -> EISDIR; FIFO -> EACCES
+        // (and nonblocking write-only FIFO open fails with NoDevice instead of blocking).
+        let ramfs = crate::ramfs::RamFs::try_new().expect("ramfs");
+        let ram_root = ramfs.root_inode();
+        let ram_file = ramfs
+            .create(
+                &ram_root,
+                "pacct",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("ramfs file");
+        assert!(!crate::manager::is_userspace_backed_inode(
+            ram_file.as_ref()
+        ));
+        let ram_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared ram handle")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>)
+            .finalize(Arc::clone(&ram_file), acct_flags, true);
+        let ram_handle = ram_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("ram handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ram_handle),
+            Ok(())
+        );
+
+        let dir_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared dir handle")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>)
+            .finalize(Arc::clone(&ram_root), acct_flags, false);
+        let dir_handle = dir_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("dir handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(dir_handle),
+            Err(SyscallError::EISDIR)
+        );
+
+        let fifo_inode = ramfs
+            .create(
+                &ram_root,
+                "pacct.fifo",
+                FileMode::fifo(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("ramfs fifo");
+        // Readerless FIFO open with O_NONBLOCK must return NoDevice (ENXIO), never block.
+        let fifo_prepared = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared fifo open")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>);
+        assert!(matches!(
+            Arc::clone(&fifo_inode).open(acct_flags, fifo_prepared),
+            Err(FsError::NoDevice)
+        ));
+        // Even if a FIFO handle is already open (e.g. a reader exists), acct rejects it.
+        let fifo_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared fifo handle")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>)
+            .finalize(fifo_inode, acct_flags, false);
+        let fifo_handle = fifo_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("fifo handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(fifo_handle),
+            Err(SyscallError::EACCES)
+        );
+
+        // Pseudo-filesystems that expose writable regular control files (e.g.
+        // cgroupfs) do not implement `supports_acct_target()` and are rejected.
+        let cgroupfs = crate::cgroupfs::CgroupFs::new();
+        let cg_procs = cgroupfs
+            .lookup(&cgroupfs.root_inode(), "cgroup.procs")
+            .expect("cgroup.procs");
+        assert!(!cgroupfs.supports_acct_target());
+        let cg_fd = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared cgroup handle")
+            .bind_filesystem(cgroupfs as Arc<dyn FileSystem>)
+            .finalize(cg_procs, acct_flags, true);
+        let cg_handle = cg_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("cgroup handle");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(cg_handle),
+            Err(SyscallError::EACCES)
+        );
+
+        // Any misaligned accounting file (e.g. left at 32 bytes by a prior
+        // partial write, across one or multiple files, or via same-inode
+        // rotation before append) is rejected by BOTH open validation AND
+        // append until restored to a 64-byte boundary.
+        let ram_file2 = ramfs
+            .create(
+                &ram_root,
+                "pacct2",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("ramfs file 2");
+        let ram_fd2 = crate::traits::PreparedFileHandle::try_new()
+            .expect("prepared ram handle 2")
+            .bind_filesystem(Arc::clone(&ramfs) as Arc<dyn FileSystem>)
+            .finalize(Arc::clone(&ram_file2), acct_flags, true);
+        let ram_handle2 = ram_fd2
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("ram handle 2");
+
+        let _ = ram_file.write_at(0, &[0xAB; 32]).expect("partial write 1");
+        let _ = ram_file2.write_at(0, &[0xCD; 17]).expect("partial write 2");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ram_handle),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ram_handle2),
+            Err(SyscallError::EIO)
+        );
+        // Even an already-validated handle refuses to append onto a misaligned
+        // file because alignment is checked atomically under the inode lock.
+        assert_eq!(
+            crate::manager::append_acct_record_to_handle(ram_handle, &[0x55; 64]),
+            Err(SyscallError::EIO)
+        );
+        assert_eq!(ram_file.stat().expect("stat").size, 32);
+
+        // Truncating back to a 64-byte boundary restores both validation and append.
+        ram_file.truncate(0).expect("truncate realign");
+        assert_eq!(
+            crate::manager::validate_acct_file_handle(ram_handle),
+            Ok(())
+        );
+        assert_eq!(
+            crate::manager::append_acct_record_to_handle(ram_handle, &[0x55; 64]),
+            Ok(64)
+        );
+        assert_eq!(ram_file.stat().expect("stat after append").size, 64);
+    }
+
+    mod acct_test_support {
+        extern crate std;
+        use core::sync::atomic::Ordering;
+
+        pub(super) struct HungFuseWatchdog {
+            done: std::sync::Arc<core::sync::atomic::AtomicBool>,
+            timed_out: std::sync::Arc<core::sync::atomic::AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl HungFuseWatchdog {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test watchdog aborting hung FUSE channel on regression)
+            pub(super) fn arm(
+                ch: alloc::sync::Arc<kernel_core::fuse_channel::FuseChannel>,
+                timeout: std::time::Duration,
+            ) -> Self {
+                let done = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+                let timed_out = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+                let d_done = done.clone();
+                let d_to = timed_out.clone();
+                let handle = std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + timeout;
+                    while !d_done.load(Ordering::Acquire) {
+                        if std::time::Instant::now() >= deadline {
+                            d_to.store(true, Ordering::Release);
+                            ch.abort();
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                });
+                Self {
+                    done,
+                    timed_out,
+                    handle: Some(handle),
+                }
+            }
+        }
+
+        impl Drop for HungFuseWatchdog {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test watchdog teardown)
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                if !std::thread::panicking() {
+                    assert!(
+                        !self.timed_out.load(Ordering::Acquire),
+                        "hung FUSE regression: operation blocked until watchdog aborted channel"
+                    );
+                }
+            }
+        }
+
+        pub(super) struct AcctMutatorGuard {
+            pub(super) stop: std::sync::Arc<core::sync::atomic::AtomicBool>,
+            pub(super) req_tx: Option<std::sync::mpsc::Sender<Option<u64>>>,
+            pub(super) handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Drop for AcctMutatorGuard {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test unwind guard joining mutator thread)
+            fn drop(&mut self) {
+                // Disconnect any pending handshake channel BEFORE setting `stop`
+                // and joining so a panic in either thread never deadlocks Drop.
+                drop(self.req_tx.take());
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying non-blocking hung-FUSE rejection, zero-copyup OverlayFS validation, and atomic aligned append)
+    fn test_acct_open_rejects_hung_fuse_avoids_overlay_copyup_and_appends_atomically() {
+        extern crate std;
+        use std::sync::Arc as StdArc;
+
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let vfs = crate::manager::Vfs::new();
+        let root_ns = &*kernel_core::ROOT_MNT_NAMESPACE;
+        let root_fs = crate::ramfs::RamFs::try_new().expect("root ramfs");
+        let root_dir = root_fs.root_inode();
+        vfs.mount_in_namespace(root_ns, "/", root_fs.clone())
+            .expect("mount root");
+
+        let _ = root_fs
+            .create(
+                &root_dir,
+                "fuse",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir /fuse");
+        let _ = root_fs
+            .create(
+                &root_dir,
+                "ovl",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir /ovl");
+
+        // 1. Mount a FUSE filesystem whose daemon NEVER replies. `open_acct_target`
+        // must fail immediately with `PermDenied` without issuing blocking RPCs.
+        // Armed with a bounded watchdog so a regression aborts the channel and
+        // fails promptly instead of stalling while holding `HEAP_TEST_LOCK`.
+        let hung_dev = FuseDevEndpoint::open_new().expect("open hung /dev/fuse");
+        let hung_ch = hung_dev.channel();
+        let _hung_watchdog = acct_test_support::HungFuseWatchdog::arm(
+            hung_ch.clone(),
+            std::time::Duration::from_secs(5),
+        );
+        let hung_fuse =
+            FuseFs::mount(hung_ch, FuseMountOptions::default()).expect("mount hung fuse");
+        vfs.mount_in_namespace(root_ns, "/fuse", hung_fuse)
+            .expect("mount /fuse");
+        let ctx = vfs.trusted_context(root_ns).expect("trusted ctx");
+        assert_eq!(
+            vfs.open_acct_target_with_context("/fuse/pacct", ctx).err(),
+            Some(FsError::PermDenied)
+        );
+        drop(_hung_watchdog);
+
+        // 2. Kernel-backed OverlayFS: a lower-only misaligned file must be
+        // rejected with `FsError::Io` WITHOUT copying up to the upper layer.
+        let upper_fs = crate::ramfs::RamFs::try_new().expect("ovl upper ramfs");
+        let lower_fs = crate::ramfs::RamFs::try_new().expect("ovl lower ramfs");
+        let lower_root = lower_fs.root_inode();
+        let lower_misaligned = lower_fs
+            .create(
+                &lower_root,
+                "misaligned",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("lower misaligned");
+        lower_misaligned
+            .write_at(0, &[0x11; 32])
+            .expect("write misaligned lower");
+        let lower_aligned = lower_fs
+            .create(
+                &lower_root,
+                "aligned",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("lower aligned");
+        lower_aligned
+            .write_at(0, &[0x22; 64])
+            .expect("write aligned lower");
+
+        let mut lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        lowers
+            .try_push(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&lower_fs) as Arc<dyn FileSystem>,
+                lower_root,
+            ))
+            .ok()
+            .expect("push lower");
+        let upper_root = upper_fs.root_inode();
+        let upper_dir = upper_fs
+            .create(
+                &upper_root,
+                "upper",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir upper");
+        let work_dir = upper_fs
+            .create(
+                &upper_root,
+                "work",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir work");
+        let ovl_fs = crate::overlayfs::OverlayFs::try_new(
+            lowers,
+            Some(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&upper_fs) as Arc<dyn FileSystem>,
+                Arc::clone(&upper_dir),
+            )),
+            Some(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&upper_fs) as Arc<dyn FileSystem>,
+                work_dir,
+            )),
+        )
+        .expect("overlayfs");
+        vfs.mount_in_namespace(root_ns, "/ovl", ovl_fs)
+            .expect("mount /ovl");
+
+        let ctx_ovl_bad = vfs.trusted_context(root_ns).expect("trusted ctx");
+        assert_eq!(
+            vfs.open_acct_target_with_context("/ovl/misaligned", ctx_ovl_bad)
+                .err(),
+            Some(FsError::Io)
+        );
+        // Upper layer must remain untouched (no persistent copy-up on rejection).
+        assert!(matches!(
+            upper_fs.lookup(&upper_dir, "misaligned"),
+            Err(FsError::NotFound)
+        ));
+
+        // Aligned lower-only file opens cleanly and appends atomically to 128 bytes.
+        let ctx_ovl_ok = vfs.trusted_context(root_ns).expect("trusted ctx");
+        let ovl_fd = vfs
+            .open_acct_target_with_context("/ovl/aligned", ctx_ovl_ok)
+            .expect("open aligned overlay acct target");
+        let ovl_handle = ovl_fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("ovl handle");
+        assert_eq!(
+            crate::manager::append_acct_record_to_handle(ovl_handle, &[0x33; 64]),
+            Ok(64)
+        );
+        assert_eq!(ovl_handle.inode().stat().expect("ovl stat").size, 128);
+
+        // 3. Read-only mount/filesystem errno consistency: directories return
+        // `IsDir` (`EISDIR`) even on a read-only overlay/mount, and regular
+        // files on inherently read-only or read-only-mounted filesystems return
+        // `ReadOnly` (`EROFS`) rather than `PermDenied` (`EACCES`).
+        let _ = root_fs
+            .create(
+                &root_dir,
+                "ro_ovl",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir /ro_ovl");
+        let mut ro_lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        ro_lowers
+            .try_push(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&lower_fs) as Arc<dyn FileSystem>,
+                lower_fs.root_inode(),
+            ))
+            .ok()
+            .expect("push ro lower");
+        let ro_ovl_fs =
+            crate::overlayfs::OverlayFs::try_new(ro_lowers, None, None).expect("ro overlayfs");
+        vfs.mount_in_namespace(root_ns, "/ro_ovl", ro_ovl_fs)
+            .expect("mount /ro_ovl");
+        let ctx_ro_dir = vfs.trusted_context(root_ns).expect("trusted ctx");
+        assert_eq!(
+            vfs.open_acct_target_with_context("/ro_ovl", ctx_ro_dir)
+                .err(),
+            Some(FsError::IsDir)
+        );
+        let ctx_ro_file = vfs.trusted_context(root_ns).expect("trusted ctx");
+        assert_eq!(
+            vfs.open_acct_target_with_context("/ro_ovl/aligned", ctx_ro_file)
+                .err(),
+            Some(FsError::ReadOnly)
+        );
+
+        // 4. Deterministic pre-phase + unwind-safe concurrent truncate vs
+        // atomic aligned append: verifies both aligned and misaligned outcomes
+        // occur and every successful append lands strictly on a 64-byte boundary.
+        let race_inode = root_fs
+            .create(
+                &root_dir,
+                "race_pacct",
+                FileMode::regular(0o600),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("race file");
+
+        // Deterministic pre-phase establishing both aligned and misaligned cases.
+        race_inode.truncate(64).expect("align truncate");
+        assert_eq!(
+            race_inode.append_write_aligned(&[0x99; 64], 64),
+            Ok((64, 128))
+        );
+        race_inode.truncate(33).expect("misalign truncate");
+        assert_eq!(
+            race_inode.append_write_aligned(&[0x99; 64], 64),
+            Err(FsError::Io)
+        );
+
+        let stop = StdArc::new(core::sync::atomic::AtomicBool::new(false));
+        let mutator_ops = StdArc::new(core::sync::atomic::AtomicUsize::new(0));
+        let (req_tx, req_rx) = std::sync::mpsc::channel::<Option<u64>>();
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel::<()>();
+        let stop_t = StdArc::clone(&stop);
+        let ops_t = StdArc::clone(&mutator_ops);
+        let inode_t = Arc::clone(&race_inode);
+        let mut guard = acct_test_support::AcctMutatorGuard {
+            stop: StdArc::clone(&stop),
+            req_tx: Some(req_tx),
+            handle: Some(std::thread::spawn(move || {
+                // Coordinated handshake phase via disconnectable channels:
+                // deterministically expose both aligned (64) and misaligned (33)
+                // EOF states from the live mutator thread without barrier
+                // deadlocks on unwind. `None` transitions to unconstrained stress.
+                while let Ok(cmd) = req_rx.recv() {
+                    match cmd {
+                        Some(len) => {
+                            inode_t.truncate(len).expect("handshake truncate");
+                            if ack_tx.send(()).is_err() {
+                                return;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                if stop_t.load(Ordering::Acquire) {
+                    return;
+                }
+
+                // Unconstrained concurrent stress phase.
+                let mut i = 0u32;
+                while !stop_t.load(Ordering::Acquire) {
+                    let target = if (i & 1) == 0 { 33 } else { 64 };
+                    inode_t
+                        .truncate(target)
+                        .expect("concurrent truncate must succeed");
+                    i = i.wrapping_add(1);
+                    // lint-fetch-add: allow (test op counter)
+                    ops_t.fetch_add(1, Ordering::Release);
+                    std::thread::yield_now();
+                }
+            })),
+        };
+
+        let handshake_timeout = std::time::Duration::from_secs(2);
+        // Handshake 1: observe aligned EOF set by mutator thread.
+        guard
+            .req_tx
+            .as_ref()
+            .expect("req_tx")
+            .send(Some(64))
+            .expect("send aligned handshake");
+        ack_rx
+            .recv_timeout(handshake_timeout)
+            .expect("aligned handshake ack");
+        assert_eq!(
+            race_inode.append_write_aligned(&[0x99; 64], 64),
+            Ok((64, 128))
+        );
+
+        // Handshake 2: observe misaligned EOF set by mutator thread.
+        guard
+            .req_tx
+            .as_ref()
+            .expect("req_tx")
+            .send(Some(33))
+            .expect("send misaligned handshake");
+        ack_rx
+            .recv_timeout(handshake_timeout)
+            .expect("misaligned handshake ack");
+        assert_eq!(
+            race_inode.append_write_aligned(&[0x99; 64], 64),
+            Err(FsError::Io)
+        );
+
+        // Release mutator into unconstrained concurrent stress phase.
+        guard
+            .req_tx
+            .take()
+            .expect("req_tx")
+            .send(None)
+            .expect("start stress phase");
+
+        // Unconstrained concurrent stress phase: verify every append either
+        // lands on a 64-byte boundary or cleanly fails with `FsError::Io`,
+        // regardless of scheduler interleaving.
+        let mut stress_iters = 0usize;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            match race_inode.append_write_aligned(&[0x99; 64], 64) {
+                Ok((n, end_off)) => {
+                    assert_eq!(n, 64);
+                    assert_eq!(
+                        end_off % 64,
+                        0,
+                        "atomic aligned append landed at misaligned end_off={}",
+                        end_off
+                    );
+                }
+                Err(FsError::Io) => {}
+                Err(other) => panic!("unexpected aligned append error: {:?}", other),
+            }
+            stress_iters += 1;
+            if stress_iters >= 200 && mutator_ops.load(Ordering::Acquire) >= 20 {
+                break;
+            }
+            if (stress_iters & 31) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            } else {
+                std::thread::yield_now();
+            }
+        }
+        guard.stop.store(true, Ordering::Release);
+        guard
+            .handle
+            .take()
+            .expect("mutator handle")
+            .join()
+            .expect("mutator join");
+        assert!(
+            mutator_ops.load(Ordering::Acquire) >= 20,
+            "mutator must complete meaningful concurrent truncations"
+        );
+        assert!(
+            stress_iters >= 200,
+            "appender must complete meaningful concurrent appends"
+        );
+    }
+
+    #[test]
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying batched FUSE readdir)
     fn test_fuse_open_dir_batches_1000_entries_single_opendir_releasedir() {
         extern crate std;
@@ -2925,6 +3551,252 @@ mod tests {
             "expected ~11 FUSE_READDIR batches for 1,000 entries, got {}",
             rcnt
         );
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying fail-closed identity-checked unlink on FUSE)
+    fn test_fuse_unlink_if_same_inode_fails_closed_and_preserves_replacement() {
+        extern crate std;
+        use core::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::Arc as StdArc;
+
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        const REPL_INO: u64 = 99;
+        const ORIG_INO: u64 = 42;
+
+        let dev = FuseDevEndpoint::open_new().expect("open /dev/fuse");
+        let ch = dev.channel();
+        let fs = FuseFs::mount(ch, FuseMountOptions::default()).expect("mount fuse");
+
+        let total_post_init_rpcs = StdArc::new(AtomicUsize::new(0));
+        let getattr_cnt = StdArc::new(AtomicUsize::new(0));
+        let unlink_cnt = StdArc::new(AtomicUsize::new(0));
+        let lookup_cnt = StdArc::new(AtomicUsize::new(0));
+        let file_exists = StdArc::new(AtomicBool::new(true));
+        let stop = StdArc::new(AtomicBool::new(false));
+
+        let d_total = total_post_init_rpcs.clone();
+        let d_getattr = getattr_cnt.clone();
+        let d_unlink = unlink_cnt.clone();
+        let d_lookup = lookup_cnt.clone();
+        let d_exists = file_exists.clone();
+        let d_stop = stop.clone();
+
+        let daemon = std::thread::spawn(move || {
+            let mut req_buf = alloc::vec![0u8; 4096];
+            loop {
+                match dev.read(&mut req_buf, true) {
+                    Ok(n) if n >= FUSE_IN_HEADER_LEN => {
+                        let opcode = u32::from_le_bytes(req_buf[4..8].try_into().unwrap());
+                        let unique = u64::from_le_bytes(req_buf[8..16].try_into().unwrap());
+                        let nodeid = u64::from_le_bytes(req_buf[16..24].try_into().unwrap());
+                        match opcode {
+                            FUSE_INIT => {
+                                let mut init_out = [0u8; 64];
+                                init_out[0..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+                                init_out[4..8]
+                                    .copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+                                init_out[8..12].copy_from_slice(&(65536u32).to_le_bytes());
+                                init_out[20..24].copy_from_slice(&(32768u32).to_le_bytes());
+                                let reply = make_test_reply(unique, 0, &init_out);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_GETATTR => {
+                                // lint-fetch-add: allow (test rpc counters)
+                                d_total.fetch_add(1, Ordering::SeqCst);
+                                // lint-fetch-add: allow (test getattr counter)
+                                d_getattr.fetch_add(1, Ordering::SeqCst);
+                                let attr = if nodeid == FUSE_ROOT_ID {
+                                    make_fuse_attr(FUSE_ROOT_ID, 0, 0o040755)
+                                } else {
+                                    make_fuse_attr(nodeid, 128, 0o100600)
+                                };
+                                let mut out = [0u8; FUSE_ATTR_OUT_LEN];
+                                out[16..FUSE_ATTR_OUT_LEN].copy_from_slice(&attr);
+                                let reply = make_test_reply(unique, 0, &out);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_LOOKUP => {
+                                // lint-fetch-add: allow (test rpc counters)
+                                d_total.fetch_add(1, Ordering::SeqCst);
+                                // lint-fetch-add: allow (test lookup counter)
+                                d_lookup.fetch_add(1, Ordering::SeqCst);
+                                if d_exists.load(Ordering::Acquire) {
+                                    let attr = make_fuse_attr(REPL_INO, 128, 0o100600);
+                                    let mut entry = [0u8; FUSE_ENTRY_OUT_LEN];
+                                    entry[0..8].copy_from_slice(&REPL_INO.to_le_bytes());
+                                    entry[40..40 + FUSE_ATTR_LEN].copy_from_slice(&attr);
+                                    let reply = make_test_reply(unique, 0, &entry);
+                                    let _ = dev.write(&reply);
+                                } else {
+                                    let reply = make_test_reply(unique, -2, &[]);
+                                    let _ = dev.write(&reply);
+                                }
+                            }
+                            FUSE_UNLINK => {
+                                // lint-fetch-add: allow (test rpc counters)
+                                d_total.fetch_add(1, Ordering::SeqCst);
+                                // lint-fetch-add: allow (test unlink counter)
+                                d_unlink.fetch_add(1, Ordering::SeqCst);
+                                d_exists.store(false, Ordering::Release);
+                                let reply = make_test_reply(unique, 0, &[]);
+                                let _ = dev.write(&reply);
+                            }
+                            _ => {
+                                // lint-fetch-add: allow (test rpc counters)
+                                d_total.fetch_add(1, Ordering::SeqCst);
+                                let reply = make_test_reply(unique, 0, &[]);
+                                let _ = dev.write(&reply);
+                            }
+                        }
+                    }
+                    _ => {
+                        if d_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        });
+
+        struct DaemonGuard {
+            stop: StdArc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for DaemonGuard {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test unwind guard joining FUSE daemon)
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let _daemon_guard = DaemonGuard {
+            stop: stop.clone(),
+            handle: Some(daemon),
+        };
+
+        // Also mount a completely unresponsive (hung) FUSE filesystem whose
+        // daemon never replies to any request, guarded by a bounded watchdog so
+        // any blocking regression aborts the channel and fails promptly instead
+        // of stalling while holding `HEAP_TEST_LOCK`.
+        let hung_dev = FuseDevEndpoint::open_new().expect("open hung /dev/fuse");
+        let hung_ch = hung_dev.channel();
+        let _hung_watchdog = acct_test_support::HungFuseWatchdog::arm(
+            hung_ch.clone(),
+            std::time::Duration::from_secs(5),
+        );
+        let hung_fs = FuseFs::mount(hung_ch, FuseMountOptions::default()).expect("mount hung");
+
+        let vfs = crate::manager::Vfs::new();
+        let root_ns = &*kernel_core::ROOT_MNT_NAMESPACE;
+        let root_fs = crate::ramfs::RamFs::try_new().expect("root ramfs");
+        let root_dir = root_fs.root_inode();
+        vfs.mount_in_namespace(root_ns, "/", root_fs.clone())
+            .expect("mount root");
+        {
+            let topo = crate::topology::write();
+            let setup = topo.setup(0, 0);
+            let _ = root_fs
+                .create(&root_dir, "fuse", FileMode::directory(0o755), &setup)
+                .expect("mkdir /fuse");
+            let _ = root_fs
+                .create(&root_dir, "hung_fuse", FileMode::directory(0o755), &setup)
+                .expect("mkdir /hung_fuse");
+        }
+        drop(root_dir);
+        let fuse_fs_id = fs.fs_id();
+        let hung_fs_id = hung_fs.fs_id();
+        vfs.mount_in_namespace(root_ns, "/fuse", fs.clone())
+            .expect("mount fuse");
+        vfs.mount_in_namespace(root_ns, "/hung_fuse", hung_fs.clone())
+            .expect("mount hung fuse");
+
+        // Identity-checked coredump cleanup on FUSE MUST fail closed with
+        // `NotSupported` BEFORE issuing ANY FUSE RPC (FUSE_GETATTR, FUSE_LOOKUP,
+        // or FUSE_UNLINK) — for direct root children, nested subdirectories,
+        // mismatched or matching inodes, and completely hung daemons.
+        let ctx1 = vfs.trusted_context(root_ns).expect("ctx 1");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context("/fuse/core.123", fuse_fs_id, ORIG_INO, ctx1),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on FUSE must fail closed for mismatched inode"
+        );
+        let ctx2 = vfs.trusted_context(root_ns).expect("ctx 2");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context("/fuse/core.123", fuse_fs_id, REPL_INO, ctx2),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on FUSE must fail closed even for matching inode (non-atomic RPC)"
+        );
+        let ctx3 = vfs.trusted_context(root_ns).expect("ctx 3");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context(
+                "/fuse/subdir/core.123",
+                fuse_fs_id,
+                ORIG_INO,
+                ctx3
+            ),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on nested FUSE path must fail closed before lookup/stat"
+        );
+        let ctx4 = vfs.trusted_context(root_ns).expect("ctx 4");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context(
+                "/hung_fuse/core.123",
+                hung_fs_id,
+                ORIG_INO,
+                ctx4
+            ),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on hung FUSE root child must not block"
+        );
+        let ctx5 = vfs.trusted_context(root_ns).expect("ctx 5");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context(
+                "/hung_fuse/subdir/core.123",
+                hung_fs_id,
+                ORIG_INO,
+                ctx5
+            ),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on hung nested FUSE path must not block"
+        );
+        assert_eq!(
+            total_post_init_rpcs.load(Ordering::SeqCst),
+            0,
+            "identity-checked unlink must issue ZERO post-init FUSE RPCs"
+        );
+        assert_eq!(
+            getattr_cnt.load(Ordering::SeqCst),
+            0,
+            "identity-checked unlink must never emit FUSE_GETATTR"
+        );
+        assert_eq!(
+            unlink_cnt.load(Ordering::SeqCst),
+            0,
+            "identity-checked unlink must never emit FUSE_UNLINK"
+        );
+        assert_eq!(
+            lookup_cnt.load(Ordering::SeqCst),
+            0,
+            "identity-checked unlink must fail closed before issuing FUSE_LOOKUP"
+        );
+        assert!(
+            file_exists.load(Ordering::Acquire),
+            "replacement file on FUSE must remain intact"
+        );
+
+        // Ordinary unlink on FUSE still operates normally.
+        vfs.unlink_trusted("/fuse/core.123", Some(false))
+            .expect("ordinary FUSE unlink still succeeds");
+        assert_eq!(unlink_cnt.load(Ordering::SeqCst), 1);
+        assert!(!file_exists.load(Ordering::Acquire));
+
+        drop((vfs, fs, hung_fs, hung_dev));
     }
 }
 

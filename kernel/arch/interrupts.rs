@@ -1944,9 +1944,11 @@ pub fn get_stats() -> InterruptStatsSnapshot {
 ///
 /// Checks whether the CPU exception originated from Ring 3 (user-mode) by
 /// inspecting the CS RPL (Request Privilege Level) in the saved stack frame.
-/// If user-mode, terminates the offending process with the specified signal
-/// exit code and requests a reschedule. Returns `true` if handled (caller
-/// should return), `false` if kernel-mode (caller should panic).
+/// If user-mode with a valid current PID, honors any pending process exit
+/// (e.g. a sibling's `exit_group` or deferred kernel kill that cancelled signal
+/// delivery) or terminates the whole thread group with `sig` and diverges
+/// (`-> !`). Returns `false` if kernel-mode or orphaned Ring 3 (caller should
+/// panic).
 ///
 /// This prevents user-triggerable kernel panics across all exception handlers.
 /// The CS RPL check is the same technique used by `timer_interrupt_handler`.
@@ -1954,18 +1956,19 @@ pub fn get_stats() -> InterruptStatsSnapshot {
 /// # Arguments
 ///
 /// * `stack_frame` - Saved interrupt stack frame containing CS selector
-/// * `exit_code` - Process exit code (128 + signal number per POSIX convention)
+/// * `sig` - Explicit POSIX signal number (mapped to `128 + sig` exit code)
 ///
-/// # Exit Codes
+/// # Signals
 ///
 /// | Signal | Number | Exit Code | Exceptions |
 /// |--------|--------|-----------|------------|
 /// | SIGILL | 4 | 132 | #UD |
+/// | SIGTRAP | 5 | 133 | #BP |
 /// | SIGBUS | 7 | 135 | #AC |
 /// | SIGFPE | 8 | 136 | #DE, #OF, #MF, #XM |
-/// | SIGSEGV | 11 | 139 | #BR, #GP |
+/// | SIGSEGV | 11 | 139 | #BR, #TS, #NP, #SS, #GP |
 #[inline]
-fn handle_user_exception(stack_frame: &InterruptStackFrameValue, exit_code: i32) -> bool {
+fn handle_user_exception(stack_frame: &InterruptStackFrameValue, sig: u8) -> bool {
     // CS selector low 2 bits = RPL (Ring Privilege Level).
     // RPL == 3 indicates the exception occurred in user-mode (Ring 3).
     let is_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
@@ -1982,10 +1985,9 @@ fn handle_user_exception(stack_frame: &InterruptStackFrameValue, exit_code: i32)
         // but the process is now Zombie. On SMP, the parent can concurrently reap
         // via waitpid → cleanup_zombie → free_address_space, freeing the CR3 page
         // tables and kernel stack while this CPU is still executing the IRET path.
-        // Use centralized terminate_self_and_halt() which disables
-        // interrupts and switches to boot CR3 before halting.
-        // A fatal user exception ends the whole thread group.
-        kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+        // Honor any pending process exit (e.g. a sibling's `exit_group` that
+        // cancelled signal delivery) before terminating with explicit `sig`.
+        kernel_core::process::terminate_user_exception_and_halt(pid, sig);
     }
 
     // No current PID despite CS.RPL==3: this is a kernel bug (orphaned user-mode
@@ -2014,7 +2016,7 @@ fn check_pending_kill_on_exception_return(stack_frame: &InterruptStackFrameValue
         if let Some(exit_code) = kernel_core::process::take_pending_process_exit(pid) {
             // Issue #109 §2.1: entry stub already established kernel GS + KPTI root.
             crate::syscall::assert_kernel_gs_base();
-            kernel_core::process::terminate_self_and_halt(pid, exit_code);
+            kernel_core::process::terminate_pending_exit_and_halt(pid, exit_code);
         }
     }
 }
@@ -2079,11 +2081,11 @@ extern "C" fn divide_error_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 136);
+                    kernel_core::process::terminate_user_exception_and_halt(pid, 8);
                 }
             }
         }
-        if handle_user_exception(stack_frame, 136) {
+        if handle_user_exception(stack_frame, 8) {
             return;
         }
     }
@@ -2250,7 +2252,7 @@ extern "C" fn debug_handler(
                 }
             }
             kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
-                kernel_core::process::terminate_self_and_halt(pid, code);
+                kernel_core::process::terminate_pending_exit_and_halt(pid, code);
             }
         }
     }
@@ -2525,7 +2527,7 @@ extern "C" fn breakpoint_handler(
                     }
                 }
                 kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
-                    kernel_core::process::terminate_self_and_halt(pid, code);
+                    kernel_core::process::terminate_pending_exit_and_halt(pid, code);
                 }
             }
         }
@@ -2569,8 +2571,11 @@ extern "C" fn breakpoint_handler(
                 kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
                     apply_paranoid_sig_redirect(stack_frame, gprs, redir);
                 }
-                kernel_core::syscall::ExceptionSignalOutcome::Fatal(code) => {
-                    if handle_user_exception(stack_frame, code) {
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(exit_code) => {
+                    if let Some(pid) = kernel_core::process::current_pid() {
+                        kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+                    }
+                    if handle_user_exception(stack_frame, 5) {
                         return;
                     }
                 }
@@ -2630,7 +2635,7 @@ extern "C" fn overflow_handler(stack_frame: &mut InterruptStackFrameValue) {
     clac_if_smap();
     INTERRUPT_STATS.overflow.fetch_add(1, Ordering::Relaxed);
     // User-mode #OF → terminate process with SIGFPE (128 + 8 = 136)
-    if handle_user_exception(stack_frame, 136) {
+    if handle_user_exception(stack_frame, 8) {
         return;
     }
     panic!("Arithmetic overflow");
@@ -2645,7 +2650,7 @@ extern "C" fn bound_range_exceeded_handler(stack_frame: &mut InterruptStackFrame
         .bound_range_exceeded
         .fetch_add(1, Ordering::Relaxed);
     // User-mode #BR → terminate process with SIGSEGV (128 + 11 = 139)
-    if handle_user_exception(stack_frame, 139) {
+    if handle_user_exception(stack_frame, 11) {
         return;
     }
     panic!("Bound range exceeded");
@@ -2715,11 +2720,11 @@ extern "C" fn invalid_opcode_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 132);
+                    kernel_core::process::terminate_user_exception_and_halt(pid, 4);
                 }
             }
         }
-        if handle_user_exception(stack_frame, 132) {
+        if handle_user_exception(stack_frame, 4) {
             return;
         }
     }
@@ -2925,7 +2930,7 @@ extern "C" fn double_fault_handler(
 extern "C" fn invalid_tss_handler(stack_frame: &mut InterruptStackFrameValue, _error_code: u64) {
     clac_if_smap();
     INTERRUPT_STATS.invalid_tss.fetch_add(1, Ordering::Relaxed);
-    if handle_user_exception(stack_frame, 139) {
+    if handle_user_exception(stack_frame, 11) {
         return;
     }
     panic!("Invalid Task State Segment");
@@ -2943,7 +2948,7 @@ extern "C" fn segment_not_present_handler(
     INTERRUPT_STATS
         .segment_not_present
         .fetch_add(1, Ordering::Relaxed);
-    if handle_user_exception(stack_frame, 139) {
+    if handle_user_exception(stack_frame, 11) {
         return;
     }
     panic!("Segment not present");
@@ -2961,7 +2966,7 @@ extern "C" fn stack_segment_fault_handler(
     INTERRUPT_STATS
         .stack_segment_fault
         .fetch_add(1, Ordering::Relaxed);
-    if handle_user_exception(stack_frame, 139) {
+    if handle_user_exception(stack_frame, 11) {
         return;
     }
     panic!("Stack segment fault");
@@ -3035,11 +3040,11 @@ extern "C" fn general_protection_fault_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 139);
+                    kernel_core::process::terminate_user_exception_and_halt(pid, 11);
                 }
             }
         }
-        if handle_user_exception(stack_frame, 139) {
+        if handle_user_exception(stack_frame, 11) {
             return;
         }
     }
@@ -3825,8 +3830,8 @@ extern "C" fn page_fault_handler(
             // SIGSEGV 的退出码为 128 + 11 = 139
             // Do NOT return after terminate — IRET would resume the
             // zombie on freed page tables. Halt loop prevents UAF.
-            // Use centralized terminate_self_and_halt().
-            kernel_core::process::terminate_self_and_halt(pid, 139);
+            // SIGSEGV (11 / 139) — explicit group-fatal signal termination.
+            kernel_core::process::terminate_group_with_signal_and_halt(pid, 11);
         }
 
         // Only the no-PID kernel panic may use the blocking diagnostic.
@@ -4054,8 +4059,8 @@ extern "C" fn page_fault_handler(
                     let cur_cpu = cpu_local::try_current_cpu_id_gs_fast()
                         .unwrap_or_else(cpu_local::current_cpu_id);
                     trace_unresolved_page_fault(error_code, stack_frame, fault_addr, cur_cpu);
-                    let exit_code = if user_file_sigbus { 135 } else { 139 };
-                    kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+                    let sig = if user_file_sigbus { 7 } else { 11 };
+                    kernel_core::process::terminate_user_exception_and_halt(pid, sig);
                 }
             }
         }
@@ -4257,11 +4262,11 @@ extern "C" fn x87_floating_point_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 136);
+                    kernel_core::process::terminate_user_exception_and_halt(pid, 8);
                 }
             }
         }
-        if handle_user_exception(stack_frame, 136) {
+        if handle_user_exception(stack_frame, 8) {
             return;
         }
     }
@@ -4331,11 +4336,11 @@ extern "C" fn alignment_check_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 135);
+                    kernel_core::process::terminate_user_exception_and_halt(pid, 7);
                 }
             }
         }
-        if handle_user_exception(stack_frame, 135) {
+        if handle_user_exception(stack_frame, 7) {
             return;
         }
     }
@@ -4419,11 +4424,11 @@ extern "C" fn simd_floating_point_handler(
                     kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
                 }
                 kernel_core::syscall::ExceptionSignalOutcome::NotDeliverable => {
-                    kernel_core::process::terminate_group_self_and_halt(pid, 136);
+                    kernel_core::process::terminate_user_exception_and_halt(pid, 8);
                 }
             }
         }
-        if handle_user_exception(stack_frame, 136) {
+        if handle_user_exception(stack_frame, 8) {
             return;
         }
     }
@@ -4988,8 +4993,9 @@ extern "C" fn timer_irq_exit_user(
         match kernel_core::process::try_defer_pending_process_exit(pid) {
             kernel_core::process::IrqExitDefer::Local(code) => {
                 // EOI and irq_exit are complete on the task's own stack.
-                // Keep the task schedulable through blocking file releases.
-                kernel_core::process::terminate_self_and_halt(pid, code);
+                // Keep the task schedulable through blocking file releases and
+                // attempt eligible core dumps for remotely delivered signals.
+                kernel_core::process::terminate_pending_exit_and_halt(pid, code);
             }
             kernel_core::process::IrqExitDefer::Queued => {
                 // Queue claim, pending consumption, and provisional
@@ -5281,7 +5287,7 @@ extern "C" fn timer_irq_exit_user(
                 }
                 kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
                     x86_interrupts::disable();
-                    kernel_core::process::terminate_self_and_halt(pid, code);
+                    kernel_core::process::terminate_pending_exit_and_halt(pid, code);
                 }
             }
         }

@@ -597,10 +597,10 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
         crate::time::get_ticks(),
     );
     if let Some(exit_code) = crate::process::take_pending_process_exit(pid) {
-        terminate_self_and_halt(pid, exit_code);
+        crate::process::terminate_pending_exit_and_halt(pid, exit_code);
     }
     if result.is_err() {
-        crate::process::terminate_group_self_and_halt(pid, signal_exit_code(Signal::SIGSEGV));
+        crate::process::terminate_group_with_signal_and_halt(pid, Signal::SIGSEGV.as_u8());
     }
     result
 }

@@ -242,6 +242,12 @@ pub fn enter_epoll_wait() -> EpollWaiterGuard {
     EpollWaiterGuard { _private: () }
 }
 
+#[cfg(test)]
+#[inline]
+pub(crate) fn active_epoll_waiters_for_test() -> usize {
+    ACTIVE_EPOLL_WAITERS.load(Ordering::SeqCst)
+}
+
 /// IRQ-safe epoch bump (100% lock-free, safe from keyboard/serial/timer ISRs).
 #[inline]
 pub fn bump_wait_key_epoch_irq(key: WaitKey) -> u64 {

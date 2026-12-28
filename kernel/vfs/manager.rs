@@ -31,6 +31,94 @@ use lsm::{FileCtx as LsmFileCtx, OpenFlags as LsmOpenFlags, ProcessCtx as LsmPro
 #[path = "open_fault_probe.rs"]
 mod open_fault_probe;
 
+/// Return `true` iff `inode` is backed by a userspace-blocking filesystem
+/// (FUSE, virtiofs, or an OverlayFS mount with a userspace-blocking layer)
+/// that must not be used as an asynchronous kernel accounting target.
+pub(crate) fn is_userspace_backed_inode(inode: &dyn Inode) -> bool {
+    if crate::fuse::is_fuse_inode(inode) || crate::virtiofs::is_virtiofs_inode(inode) {
+        return true;
+    }
+    if let Some(ovl) = inode
+        .as_any()
+        .downcast_ref::<crate::overlayfs::OverlayInode>()
+    {
+        return ovl.is_userspace_backed();
+    }
+    false
+}
+
+/// Validate that an already-opened [`crate::traits::FileHandle`] is a writable
+/// regular file on a kernel-backed (non-userspace-blocking) storage filesystem
+/// suitable for BSD process accounting (`acct(2)`), appendable for another
+/// 64-byte record, and aligned to 64-byte `struct acct_v3` record boundaries.
+pub(crate) fn validate_acct_file_handle_fs_err(
+    handle: &crate::traits::FileHandle,
+) -> Result<(), FsError> {
+    if handle.filesystem().is_userspace_blocking()
+        || is_userspace_backed_inode(handle.inode().as_ref())
+    {
+        return Err(FsError::PermDenied);
+    }
+    let st = handle.inode().stat()?;
+    if st.mode.is_dir() {
+        return Err(FsError::IsDir);
+    }
+    if !st.mode.is_file() {
+        return Err(FsError::PermDenied);
+    }
+    if handle.filesystem().is_inherently_readonly()
+        || handle.pinned_mount().is_some_and(|m| m.is_readonly())
+    {
+        return Err(FsError::ReadOnly);
+    }
+    if !handle.filesystem().supports_acct_target() {
+        return Err(FsError::PermDenied);
+    }
+    if crate::traits::inode_is_write_blocked(handle.inode().as_ref()) {
+        return Err(FsError::Busy);
+    }
+    handle.inode().check_acct_appendable(64)?;
+    if !st.size.is_multiple_of(64) {
+        return Err(FsError::Io);
+    }
+    Ok(())
+}
+
+/// Test helper wrapping [`validate_acct_file_handle_fs_err`] in `SyscallError`.
+#[cfg(test)]
+pub(crate) fn validate_acct_file_handle(
+    handle: &crate::traits::FileHandle,
+) -> Result<(), SyscallError> {
+    validate_acct_file_handle_fs_err(handle).map_err(fs_error_to_syscall)
+}
+
+/// Atomically append one 64-byte `acct_v3` record to `handle`, verifying EOF
+/// alignment under the inode's append serialization lock (zero TOCTOU with
+/// concurrent writers or truncations).
+pub(crate) fn append_acct_record_to_handle(
+    handle: &crate::traits::FileHandle,
+    buf: &[u8],
+) -> Result<usize, SyscallError> {
+    if buf.is_empty() {
+        return Ok(0);
+    }
+    handle
+        .append_aligned(buf, buf.len() as u64)
+        .map_err(fs_error_to_syscall)
+}
+
+/// Persist any buffered accounting writes on `handle` (including backing
+/// filesystem metadata and journal checkpointing) through the descriptor's own
+/// pinned filesystem reference so records survive `MNT_DETACH` + power-off even
+/// while other references keep the detached filesystem alive.
+pub(crate) fn sync_acct_target_handle(
+    handle: &crate::traits::FileHandle,
+) -> Result<(), SyscallError> {
+    let fsync_res = handle.fsync();
+    let shutdown_res = handle.filesystem().shutdown_sync();
+    fsync_res.and(shutdown_res).map_err(fs_error_to_syscall)
+}
+
 /// Cryptographic path identifier for LSM contexts.  Policy decisions must not
 /// be keyed by a forgeable FNV hash: an attacker who can choose a colliding
 /// path could otherwise alias another policy entry.  The first eight bytes of
@@ -1317,8 +1405,10 @@ pub fn register_syscall_callbacks() {
                     .ok_or(SyscallError::EBADF)?;
                 let st = handle.inode().stat().map_err(fs_error_to_syscall)?;
                 if !st.mode.is_file() || st.nlink != 1 {
+                    let fs_id = handle.inode().fs_id();
+                    let ino = handle.inode().ino();
+                    let _ = VFS.unlink_if_same_inode(path, fs_id, ino);
                     drop(fd);
-                    let _ = VFS.unlink(path, Some(false));
                     return Err(SyscallError::EACCES);
                 }
                 Ok(fd)
@@ -1330,7 +1420,16 @@ pub fn register_syscall_callbacks() {
                     .ok_or(SyscallError::EBADF)?;
                 handle.write(buf).map_err(fs_error_to_syscall)
             },
-            unlink: |path| VFS.unlink(path, Some(false)).map_err(fs_error_to_syscall),
+            unlink: |path, fd| {
+                let handle = fd
+                    .as_any()
+                    .downcast_ref::<crate::traits::FileHandle>()
+                    .ok_or(SyscallError::EBADF)?;
+                let fs_id = handle.inode().fs_id();
+                let ino = handle.inode().ino();
+                VFS.unlink_if_same_inode(path, fs_id, ino)
+                    .map_err(fs_error_to_syscall)
+            },
         },
     );
     kernel_core::syscall::register_vfs_bpf_callbacks(kernel_core::syscall::VfsBpfCallbacks {
@@ -1342,34 +1441,20 @@ pub fn register_syscall_callbacks() {
         cgroup_id_from_fd: |fd| VFS.cgroup_id_from_fd(fd).map_err(fs_error_to_syscall),
     });
     kernel_core::acct::register_vfs_acct_callbacks(kernel_core::acct::VfsAcctCallbacks {
-        open_existing_regular: |path| {
-            let flags = OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_APPEND);
-            let fd = VFS.open(path, flags, 0).map_err(fs_error_to_syscall)?;
-            let handle = fd
-                .as_any()
-                .downcast_ref::<crate::traits::FileHandle>()
-                .ok_or(SyscallError::EACCES)?;
-            let st = handle.inode().stat().map_err(fs_error_to_syscall)?;
-            if st.mode.is_dir() {
-                return Err(SyscallError::EISDIR);
-            }
-            if !st.mode.is_file() {
-                return Err(SyscallError::EACCES);
-            }
-            if !st.size.is_multiple_of(64) {
-                return Err(SyscallError::EINVAL);
-            }
-            if st.ino == 0 {
-                return Err(SyscallError::EIO);
-            }
-            Ok((fd, kernel_core::acct::AcctStreamKey(st.dev, st.ino)))
-        },
+        open_existing_regular: |path| VFS.open_acct_target(path).map_err(fs_error_to_syscall),
         append: |fd, buf| {
             let handle = fd
                 .as_any()
                 .downcast_ref::<crate::traits::FileHandle>()
                 .ok_or(SyscallError::EBADF)?;
-            handle.write_unthrottled(buf).map_err(fs_error_to_syscall)
+            append_acct_record_to_handle(handle, buf)
+        },
+        sync: |fd| {
+            let handle = fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .ok_or(SyscallError::EBADF)?;
+            sync_acct_target_handle(handle)
         },
     });
     kernel_core::swap::register_vfs_swap_callbacks(kernel_core::swap::VfsSwapCallbacks {

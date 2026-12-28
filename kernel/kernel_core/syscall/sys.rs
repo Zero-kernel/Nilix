@@ -243,6 +243,9 @@ pub(super) fn sys_prlimit64(
             false
         };
         let stored = validate_rlimit_change(old, nv, can_raise_max)?;
+        if can_raise_max {
+            proc.thread_group.mark_acct_su();
+        }
         if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
             proc.rlimits[idx] = stored;
             proc.bump_task_slow_event_seq();
@@ -865,7 +868,11 @@ fn caller_has_root_cap_any(caps: &[u32]) -> Result<bool, SyscallError> {
     }
     let creds_arc = proc.shared_credentials();
     let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-    Ok(caps.iter().any(|&c| creds.has_cap(c)))
+    let ok = caps.iter().any(|&c| creds.has_cap(c));
+    if ok {
+        proc.thread_group.mark_acct_su();
+    }
+    Ok(ok)
 }
 
 /// sys_uname - 获取系统信息
@@ -1071,6 +1078,7 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
             Ok(0)
         }
         LINUX_REBOOT_CMD_RESTART | LINUX_REBOOT_CMD_RESTART2 => {
+            crate::acct::shutdown_acct();
             super::invoke_vfs_shutdown_sync();
             #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
             {
@@ -1096,6 +1104,7 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
             Ok(0)
         }
         LINUX_REBOOT_CMD_POWER_OFF | LINUX_REBOOT_CMD_HALT => {
+            crate::acct::shutdown_acct();
             super::invoke_vfs_shutdown_sync();
             #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
             {
@@ -1135,12 +1144,13 @@ pub(super) fn sys_reboot(magic: u32, magic2: u32, cmd: u32, _arg: usize) -> Sysc
                     bytes
                 );
             }
-            // Finish all fallible preparation before invoking VFS/FUSE shutdown
-            // sync so an ENOMEM/EINVAL error leaves live mounts intact.
-            crate::kexec::machine_kexec_with_pre_handoff(
-                false,
-                Some(super::invoke_vfs_shutdown_sync),
-            )?;
+            fn kexec_pre_handoff_sync() {
+                crate::acct::shutdown_acct();
+                super::invoke_vfs_shutdown_sync();
+            }
+            // Finish all fallible preparation before invoking accounting + VFS
+            // shutdown sync so an ENOMEM/EINVAL error leaves live mounts intact.
+            crate::kexec::machine_kexec_with_pre_handoff(false, Some(kexec_pre_handoff_sync))?;
             Ok(0)
         }
         LINUX_REBOOT_CMD_SW_SUSPEND => Err(SyscallError::EOPNOTSUPP),

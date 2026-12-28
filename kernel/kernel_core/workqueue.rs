@@ -1469,13 +1469,6 @@ fn workqueue_worker_main(slot_idx: usize) -> i32 {
             continue;
         }
 
-        // Durable sleepable cleanup hook: execute pending retired accounting
-        // descriptor pruning even when no work item was queued or executed
-        // (e.g. dual non-blocking scheduling failure during zombie teardown).
-        if core.poll_worker_idle_maintenance() {
-            continue;
-        }
-
         if core.is_draining_and_empty() {
             break;
         }
@@ -1488,7 +1481,6 @@ fn workqueue_worker_main(slot_idx: usize) -> i32 {
         if kthread_should_stop()
             || core.is_draining_and_empty()
             || core.has_dispatchable_work_at(now_ms)
-            || core.has_idle_maintenance_pending()
         {
             continue;
         }
@@ -1886,103 +1878,6 @@ impl WorkqueueCore {
         Ok(())
     }
 
-    /// Ensure backing workers are started and at least `min_capacity` pending
-    /// slots are pre-reserved so subsequent [`Self::queue_work_nonblocking`]
-    /// calls neither block nor allocate heap memory.
-    fn prepare_nonblocking(self: &Arc<Self>, min_capacity: usize) -> Result<(), WorkqueueError> {
-        // Reserve pending queue capacity BEFORE starting dedicated workers so
-        // an allocation failure never leaks newly spawned worker kthreads.
-        {
-            let mut inner = self.inner.lock();
-            if inner.draining {
-                return Err(WorkqueueError::Draining);
-            }
-            let target = min_capacity.min(self.config.max_pending);
-            if inner.pending.capacity() < target {
-                let additional = target.saturating_sub(inner.pending.len());
-                inner
-                    .pending
-                    .try_reserve(additional)
-                    .map_err(|_| WorkqueueError::OutOfMemory)?;
-            }
-        }
-        if self.auto_start_workers {
-            self.ensure_auto_workers()?;
-        } else {
-            #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
-            {
-                if !self.workers_started.load(Ordering::Acquire) {
-                    let started = self.start_workers()?;
-                    if started == 0 {
-                        return Err(WorkqueueError::NotInitialized);
-                    }
-                }
-            }
-            #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
-            {
-                // Hosted test queues have no real kernel worker thread, so mark
-                // `ever_started_workers` for non-blocking enqueue admission while
-                // leaving `workers_started == false` so `flush_inner()` keeps
-                // executing pending work inline rather than waiting forever.
-                let mut inner = self.inner.lock();
-                if inner.draining {
-                    return Err(WorkqueueError::Draining);
-                }
-                inner.ever_started_workers = true;
-            }
-        }
-        Ok(())
-    }
-
-    /// Strictly non-blocking, zero-allocation work submission safe from zombie
-    /// teardown or non-sleepable contexts.
-    ///
-    /// Unlike [`Self::queue_work`], this NEVER invokes `start_workers()`, NEVER
-    /// waits on `starting_workers` / `wait_queue_uninterruptible_step()`, NEVER
-    /// calls `force_reschedule()`, and NEVER grows `inner.pending`.
-    fn queue_work_nonblocking(
-        self: &Arc<Self>,
-        func: WorkFn,
-        arg: usize,
-    ) -> Result<WorkId, WorkqueueError> {
-        let id = alloc_work_id()?;
-        let need_respawn = {
-            let mut inner = self.inner.lock();
-            if inner.draining {
-                return Err(WorkqueueError::Draining);
-            }
-            #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
-            {
-                if inner.live_workers == 0 && !inner.ever_started_workers {
-                    return Err(WorkqueueError::NotInitialized);
-                }
-            }
-            if inner.pending.len() >= self.config.max_pending
-                || inner.pending.len() >= inner.pending.capacity()
-            {
-                return Err(WorkqueueError::QueueFull);
-            }
-            inner.next_seq = inner.next_seq.saturating_add(1);
-            let seq = inner.next_seq;
-            inner
-                .pending
-                .try_push_back(PendingWork {
-                    id,
-                    seq,
-                    eligible_at_ms: 0,
-                    func,
-                    arg,
-                })
-                .map_err(|_| WorkqueueError::OutOfMemory)?;
-            inner.live_workers == 0 && inner.ever_started_workers
-        };
-        if need_respawn {
-            let _ = enqueue_worker_respawn(self);
-        }
-        self.notify_waiters();
-        Ok(id)
-    }
-
     /// Enqueue an immediate work item. Fallible under backpressure or heap exhaustion.
     fn queue_work(self: &Arc<Self>, func: WorkFn, arg: usize) -> Result<WorkId, WorkqueueError> {
         self.ensure_auto_workers()?;
@@ -2205,26 +2100,9 @@ impl WorkqueueCore {
                 inner.completed = inner.completed.saturating_add(1);
             }
             self.notify_waiters();
-            if self.auto_start_workers {
-                crate::acct::prune_retired_targets_if_pending();
-            }
             executed += 1;
         }
         executed
-    }
-
-    /// Pre-park predicate checking whether durable sleepable maintenance
-    /// (such as retired accounting descriptor pruning) is pending.
-    #[inline]
-    fn has_idle_maintenance_pending(&self) -> bool {
-        self.auto_start_workers && crate::acct::has_retired_prune_pending()
-    }
-
-    /// Execute durable sleepable maintenance when a worker has no queued items.
-    /// Returns `true` if maintenance work was performed.
-    #[inline]
-    fn poll_worker_idle_maintenance(&self) -> bool {
-        self.auto_start_workers && crate::acct::prune_retired_targets_if_pending()
     }
 
     /// Execute up to `budget` ready work items inline in the caller's context.
@@ -2548,52 +2426,6 @@ impl Workqueue {
         self.core.queue_work(func, arg)
     }
 
-    /// Pre-start backing workers and reserve at least `min_capacity` pending slots
-    /// so subsequent [`Self::queue_work_nonblocking`] calls neither block nor allocate.
-    pub fn prepare_nonblocking(&self, min_capacity: usize) -> Result<(), WorkqueueError> {
-        self.core.prepare_nonblocking(min_capacity)
-    }
-
-    /// Strictly non-blocking, zero-allocation work submission safe from zombie
-    /// teardown or non-sleepable contexts.
-    pub fn queue_work_nonblocking(
-        &self,
-        func: WorkFn,
-        arg: usize,
-    ) -> Result<WorkId, WorkqueueError> {
-        self.core.queue_work_nonblocking(func, arg)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn set_starting_workers_for_test(&self, starting: bool) {
-        self.core
-            .starting_workers
-            .store(starting, Ordering::Release);
-    }
-
-    #[cfg(test)]
-    pub(crate) fn run_worker_idle_cycle_for_test(&self) -> bool {
-        if self.core.has_idle_maintenance_pending() {
-            return self.core.poll_worker_idle_maintenance();
-        }
-        false
-    }
-
-    #[cfg(test)]
-    pub(crate) fn wake_epoch_for_test(&self) -> u64 {
-        self.core.wait_q.wake_epoch()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn notify_waiters_for_test(&self) {
-        self.core.notify_waiters();
-    }
-
-    #[cfg(test)]
-    pub(crate) fn mark_ever_started_for_test(&self) {
-        self.core.inner.lock().ever_started_workers = true;
-    }
-
     /// Enqueue a delayed work item to become runnable at `now_ms + delay_ms`.
     pub fn queue_delayed_work_at(
         &self,
@@ -2639,20 +2471,6 @@ impl Workqueue {
         now_ms: u64,
     ) -> usize {
         self.core.run_pending_inline_at(budget, barrier, now_ms)
-    }
-
-    /// Pre-park predicate checking whether durable sleepable maintenance
-    /// (such as retired accounting descriptor pruning) is pending.
-    #[inline]
-    fn has_idle_maintenance_pending(&self) -> bool {
-        crate::acct::has_retired_prune_pending()
-    }
-
-    /// Execute durable sleepable maintenance when a worker has no queued items.
-    /// Returns `true` if maintenance work was performed.
-    #[inline]
-    fn poll_worker_idle_maintenance(&self) -> bool {
-        crate::acct::prune_retired_targets_if_pending()
     }
 
     /// Execute up to `budget` ready work items inline in the caller's context.
@@ -2816,48 +2634,6 @@ pub fn system_unbound_wq() -> Option<&'static Arc<Workqueue>> {
 pub fn schedule_work(func: WorkFn, arg: usize) -> Result<WorkId, WorkqueueError> {
     let wq = system_wq().ok_or(WorkqueueError::NotInitialized)?;
     wq.queue_work(func, arg)
-}
-
-/// Prepare [`system_wq`] in sleepable task context so subsequent
-/// [`try_schedule_work_nonblocking`] calls (e.g. from process exit teardown)
-/// have live workers and pre-reserved pending capacity without blocking or allocating.
-pub fn prepare_system_wq_nonblocking() -> Result<(), WorkqueueError> {
-    let wq = system_wq().ok_or(WorkqueueError::NotInitialized)?;
-    wq.prepare_nonblocking(4)?;
-    if let Some(uwq) = system_unbound_wq() {
-        let _ = uwq.prepare_nonblocking(2);
-    }
-    Ok(())
-}
-
-/// Strictly non-blocking, zero-allocation work submission onto [`system_wq`].
-/// Never starts workers synchronously, never sleeps, never calls `force_reschedule()`,
-/// and never allocates heap memory.
-pub fn try_schedule_work_nonblocking(func: WorkFn, arg: usize) -> Result<WorkId, WorkqueueError> {
-    let wq = system_wq().ok_or(WorkqueueError::NotInitialized)?;
-    wq.queue_work_nonblocking(func, arg)
-}
-
-/// Strictly non-blocking, zero-allocation work submission onto [`system_unbound_wq`],
-/// used as an independent fallback when [`system_wq`] is temporarily full.
-pub fn try_schedule_unbound_work_nonblocking(
-    func: WorkFn,
-    arg: usize,
-) -> Result<WorkId, WorkqueueError> {
-    let wq = system_unbound_wq().ok_or(WorkqueueError::NotInitialized)?;
-    wq.queue_work_nonblocking(func, arg)
-}
-
-/// Wake idle sleepable workers on [`system_wq`] and [`system_unbound_wq`]
-/// strictly non-blockingly (zero allocation, zero enqueue) so their pre-park
-/// maintenance predicate runs even when both workqueues rejected submissions.
-pub fn wake_system_workers_nonblocking() {
-    if let Some(wq) = system_wq() {
-        wq.core.notify_waiters();
-    }
-    if let Some(uwq) = system_unbound_wq() {
-        uwq.core.notify_waiters();
-    }
 }
 
 /// Queue a delayed work item on the default global [`system_wq`].
