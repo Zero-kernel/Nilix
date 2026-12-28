@@ -737,7 +737,7 @@ fn backing_dirs_overlap(a: &OverlayLayer, b: &OverlayLayer) -> Result<bool, FsEr
 /// skipping sparse holes (`seek_data` when supported and all-zero blocks), and
 /// optionally yielding + checking fatal pending signals between chunks when
 /// called outside `topology::write()`.
-fn copy_file_data_sparse(
+pub(crate) fn copy_file_data_sparse(
     lower_inode: &dyn Inode,
     dst_inode: &dyn Inode,
     lower_size: u64,
@@ -792,9 +792,29 @@ fn copy_file_data_sparse(
             }
         }
 
-        match lower_inode.read_at(offset, buf_slice) {
-            Ok(0) => break,
+        let read_req = if let Ok(st) = lower_inode.stat() {
+            st.size.saturating_sub(offset).min(buf_slice.len() as u64) as usize
+        } else {
+            buf_slice.len()
+        };
+        if read_req == 0 {
+            break;
+        }
+        let read_lease = crate::traits::cgroup_io_begin_dyn(
+            lower_inode,
+            read_req,
+            kernel_core::cgroup::IoDirection::Read,
+            true,
+            true,
+        )?;
+        match lower_inode.read_at(offset, &mut buf_slice[..read_req]) {
+            Ok(0) => {
+                crate::traits::cgroup_io_finish(read_lease, 0);
+                break;
+            }
             Ok(n) => {
+                let n = n.min(read_req);
+                crate::traits::cgroup_io_finish(read_lease, n);
                 // Skip all-zero 4 KiB sub-blocks while coalescing adjacent
                 // non-zero sub-blocks into a single `write_at` call so dense
                 // files keep 64 KiB throughput and sparse files stay sparse.
@@ -824,12 +844,27 @@ fn copy_file_data_sparse(
                     let run = &chunk[run_start..pos];
                     let mut written = 0usize;
                     while written < run.len() {
-                        match dst_inode
-                            .write_at(offset + (run_start + written) as u64, &run[written..])
-                        {
-                            Ok(0) => return Err(FsError::Io),
-                            Ok(w) => written += w,
-                            Err(e) => return Err(e),
+                        let rem = &run[written..];
+                        let write_lease = crate::traits::cgroup_io_begin_dyn(
+                            dst_inode,
+                            rem.len(),
+                            kernel_core::cgroup::IoDirection::Write,
+                            true,
+                            true,
+                        )?;
+                        match dst_inode.write_at(offset + (run_start + written) as u64, rem) {
+                            Ok(0) => {
+                                crate::traits::cgroup_io_finish(write_lease, 0);
+                                return Err(FsError::Io);
+                            }
+                            Ok(w) => {
+                                crate::traits::cgroup_io_finish(write_lease, w);
+                                written += w;
+                            }
+                            Err(e) => {
+                                drop(write_lease);
+                                return Err(e);
+                            }
                         }
                     }
                     let end = offset.saturating_add(pos as u64);
@@ -839,7 +874,10 @@ fn copy_file_data_sparse(
                 }
                 offset = offset.saturating_add(n as u64);
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                drop(read_lease);
+                return Err(e);
+            }
         }
     }
 
@@ -5504,6 +5542,35 @@ impl Inode for OverlayInode {
                         .is_some_and(|upper| upper.root.is_io_throttled(op))
                 } else {
                     false
+                }
+            }
+        }
+    }
+
+    fn io_device_key(
+        &self,
+        op: kernel_core::cgroup::IoDirection,
+    ) -> kernel_core::cgroup::IoDeviceKey {
+        match op {
+            kernel_core::cgroup::IoDirection::Read => self
+                .data_backing()
+                .ok()
+                .map(|b| crate::traits::inode_io_device_key(&b, op))
+                .unwrap_or(kernel_core::cgroup::IoDeviceKey::WILDCARD),
+            kernel_core::cgroup::IoDirection::Write => {
+                {
+                    let guard = self.inner.read();
+                    if let Some(ref upper) = guard.upper {
+                        return crate::traits::inode_io_device_key(upper, op);
+                    }
+                }
+                if let Ok(fs) = self.upgrade_fs() {
+                    fs.upper_layer()
+                        .ok()
+                        .map(|upper| crate::traits::inode_io_device_key(&upper.root, op))
+                        .unwrap_or(kernel_core::cgroup::IoDeviceKey::WILDCARD)
+                } else {
+                    kernel_core::cgroup::IoDeviceKey::WILDCARD
                 }
             }
         }

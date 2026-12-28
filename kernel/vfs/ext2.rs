@@ -20674,9 +20674,9 @@ impl Ext2Inode {
             }
 
             // bind each cache miss to the cgroup current for this
-            // page's admission. A multi-page read may straddle a concurrent
-            // migration; operation-start identity would mischarge later pages.
-            let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
+            // page's admission (honoring any active `IoCgroupOverrideGuard`
+            // from an `io_uring` `io-wq` worker acting for a submitting owner).
+            let page_cache_owner = kernel_core::process::current_authoritative_io_cgroup_id();
 
             // Clone fs for the I/O closure
             let fs_for_io = fs.clone();
@@ -21099,7 +21099,7 @@ impl Ext2Inode {
         if let Some(page_bytes) = full_page_slice {
             if page_bytes.len() == PAGE_SIZE && PAGE_CACHE.has_readahead_headroom(1) {
                 let page_index = cursor / PAGE_SIZE as u64;
-                let owner_cgroup = kernel_core::process::current_cgroup_id().unwrap_or(0);
+                let owner_cgroup = kernel_core::process::current_authoritative_io_cgroup_id();
                 if let Some(page) = page_cache::find_or_create_page(
                     self.cache_id,
                     page_index,
@@ -25235,6 +25235,16 @@ impl Inode for Ext2Inode {
         true
     }
 
+    fn io_device_key(
+        &self,
+        _op: kernel_core::cgroup::IoDirection,
+    ) -> kernel_core::cgroup::IoDeviceKey {
+        self.fs
+            .upgrade()
+            .map(|fs| crate::traits::block_device_io_key(fs.dev.as_ref()))
+            .unwrap_or(kernel_core::cgroup::IoDeviceKey::WILDCARD)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let fs = self.fs.upgrade().ok_or(FsError::Invalid)?;
         fs.ensure_io_healthy()?;
@@ -25724,7 +25734,7 @@ impl Inode for Ext2Inode {
         }
         let block_size = fs.block_size as usize;
         let cache_inode_id = self.cache_id;
-        let page_cache_owner = kernel_core::process::current_cgroup_id().unwrap_or(0);
+        let page_cache_owner = kernel_core::process::current_authoritative_io_cgroup_id();
         let alloc_pfn = page_cache::alloc_page_cache_pfn;
 
         let try_fill = |detached: bool| -> Result<Option<Arc<PageCacheEntry>>, FsError> {

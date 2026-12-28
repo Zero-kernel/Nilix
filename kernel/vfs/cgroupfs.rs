@@ -860,6 +860,7 @@ impl CgroupDirInode {
                         | CtrlKind::MemoryMin
                         | CtrlKind::MemoryLow
                         | CtrlKind::MemoryOomGroup
+                        | CtrlKind::IoMax
                 )
             {
                 return Err(FsError::NotFound);
@@ -937,6 +938,7 @@ impl CgroupDirInode {
                         | CtrlKind::MemoryMin
                         | CtrlKind::MemoryLow
                         | CtrlKind::MemoryOomGroup
+                        | CtrlKind::IoMax
                 )
             {
                 continue;
@@ -1230,7 +1232,7 @@ impl CgroupCtrlInode {
 
     /// Format bounded control files directly into a fixed stack buffer without
     /// any heap allocation (fail-safe under OOM). Returns `Some(len)` if handled.
-    fn format_control_stack(&self, cgroup: &CgroupArc, out: &mut [u8; 512]) -> Option<usize> {
+    fn format_control_stack(&self, cgroup: &CgroupArc, out: &mut [u8; 2048]) -> Option<usize> {
         struct StackWriter<'a> {
             buf: &'a mut [u8],
             len: usize,
@@ -1492,49 +1494,73 @@ impl CgroupCtrlInode {
                 Some(w.len)
             }
             CtrlKind::IoMax => {
+                let write_opt = |w: &mut StackWriter<'_>, key: &str, val: Option<u64>| match val
+                    .filter(|&v| v != u64::MAX)
+                {
+                    Some(v) => {
+                        let _ = core::fmt::write(w, format_args!(" {}={}", key, v));
+                    }
+                    None => {
+                        let _ = core::fmt::write(w, format_args!(" {}=max", key));
+                    }
+                };
                 let limits = cgroup.limits();
-                match (
-                    limits.io_max_bytes_per_sec.filter(|&v| v != u64::MAX),
-                    limits.io_max_iops_per_sec.filter(|&v| v != u64::MAX),
-                ) {
-                    (Some(bps), Some(iops)) => {
-                        let _ = core::fmt::write(
-                            &mut w,
-                            format_args!(
-                                "rbps={} wbps={} riops={} wiops={}\n",
-                                bps, bps, iops, iops
-                            ),
-                        );
-                    }
-                    (Some(bps), None) => {
-                        let _ =
-                            core::fmt::write(&mut w, format_args!("rbps={} wbps={}\n", bps, bps));
-                    }
-                    (None, Some(iops)) => {
-                        let _ = core::fmt::write(
-                            &mut w,
-                            format_args!("riops={} wiops={}\n", iops, iops),
-                        );
-                    }
-                    (None, None) => {
-                        let _ = core::fmt::Write::write_str(&mut w, "default\n");
-                    }
+                let agg_bps = limits.io_max_bytes_per_sec.filter(|&v| v != u64::MAX);
+                let agg_iops = limits.io_max_iops_per_sec.filter(|&v| v != u64::MAX);
+                if agg_bps.is_some() || agg_iops.is_some() {
+                    let _ = core::fmt::Write::write_str(&mut w, "0:0");
+                    write_opt(&mut w, "rbps", agg_bps);
+                    write_opt(&mut w, "wbps", agg_bps);
+                    write_opt(&mut w, "riops", agg_iops);
+                    write_opt(&mut w, "wiops", agg_iops);
+                    let _ = core::fmt::Write::write_str(&mut w, "\n");
+                }
+                for rule in cgroup.io_max_device_rules().into_iter().flatten() {
+                    let _ = core::fmt::write(
+                        &mut w,
+                        format_args!("{}:{}", rule.dev.major, rule.dev.minor),
+                    );
+                    write_opt(&mut w, "rbps", rule.rbps);
+                    write_opt(&mut w, "wbps", rule.wbps);
+                    write_opt(&mut w, "riops", rule.riops);
+                    write_opt(&mut w, "wiops", rule.wiops);
+                    let _ = core::fmt::Write::write_str(&mut w, "\n");
                 }
                 Some(w.len)
             }
             CtrlKind::IoStat => {
-                let stats = cgroup.get_stats();
-                let _ = core::fmt::write(
-                    &mut w,
-                    format_args!(
-                        "rbytes={} wbytes={} rios={} wios={} throttle_events={}\n",
-                        stats.io_read_bytes,
-                        stats.io_write_bytes,
-                        stats.io_read_ios,
-                        stats.io_write_ios,
-                        stats.io_throttle_events
-                    ),
-                );
+                let dev_stats = cgroup.io_device_stats_snapshot();
+                let mut emitted = false;
+                for entry in dev_stats.into_iter().flatten() {
+                    let _ = core::fmt::write(
+                        &mut w,
+                        format_args!(
+                            "{}:{} rbytes={} wbytes={} rios={} wios={} dbytes={} dios={}\n",
+                            entry.dev.major,
+                            entry.dev.minor,
+                            entry.rbytes,
+                            entry.wbytes,
+                            entry.rios,
+                            entry.wios,
+                            entry.dbytes,
+                            entry.dios
+                        ),
+                    );
+                    emitted = true;
+                }
+                if !emitted {
+                    let stats = cgroup.get_stats();
+                    let _ = core::fmt::write(
+                        &mut w,
+                        format_args!(
+                            "0:0 rbytes={} wbytes={} rios={} wios={} dbytes=0 dios=0\n",
+                            stats.io_read_bytes,
+                            stats.io_write_bytes,
+                            stats.io_read_ios,
+                            stats.io_write_ios
+                        ),
+                    );
+                }
                 Some(w.len)
             }
             CtrlKind::FilesMax => {
@@ -1595,7 +1621,7 @@ impl CgroupCtrlInode {
 
     /// Formatting only; callers must authorize before exposing these values.
     fn format_content(&self, cgroup: &CgroupArc) -> String {
-        let mut stack_buf = [0u8; 512];
+        let mut stack_buf = [0u8; 2048];
         if let Some(len) = self.format_control_stack(cgroup, &mut stack_buf) {
             let mut s = String::new();
             if s.try_reserve_exact(len).is_ok() {
@@ -2038,13 +2064,28 @@ impl CgroupCtrlInode {
                 Ok(())
             }
             CtrlKind::IoMax => {
-                let (bps, iops) = parse_io_max_spec(data)?;
-                let limits = CgroupLimits {
-                    io_max_bytes_per_sec: bps,
-                    io_max_iops_per_sec: iops,
-                    ..Default::default()
-                };
-                apply_limit(&cgroup, &limits, is_delegate)?;
+                if self.cgroup_id == 0 {
+                    return Err(FsError::Invalid);
+                }
+                let spec = parse_io_max_device_spec(data)?;
+                if is_delegate {
+                    cgroup
+                        .check_io_max_device_boundary(
+                            spec.dev, spec.rbps, spec.wbps, spec.riops, spec.wiops,
+                        )
+                        .map_err(|e| match e {
+                            CgroupError::PermissionDenied => FsError::PermDenied,
+                            CgroupError::OutOfMemory => FsError::NoMem,
+                            _ => FsError::Invalid,
+                        })?;
+                }
+                cgroup
+                    .set_io_max_device_limit(spec.dev, spec.rbps, spec.wbps, spec.riops, spec.wiops)
+                    .map_err(|e| match e {
+                        CgroupError::PermissionDenied => FsError::PermDenied,
+                        CgroupError::OutOfMemory => FsError::NoMem,
+                        _ => FsError::Invalid,
+                    })?;
                 Ok(())
             }
             // Files.max — "max" clears the limit (u64::MAX). apply_limit
@@ -2122,12 +2163,23 @@ impl CgroupCtrlInode {
                 if data.is_empty() || data.len() > 64 {
                     return Err(FsError::Invalid);
                 }
-                let (is_full, _, _) =
+                let (is_full, stall_us, window_us) =
                     cgroup::parse_psi_trigger(data).map_err(|_| FsError::Invalid)?;
                 if self.kind == CtrlKind::CpuPressure && self.cgroup_id == 0 && is_full {
                     return Err(FsError::Invalid);
                 }
-                Ok(())
+                let res = match self.kind {
+                    CtrlKind::CpuPressure => cgroup::PsiResource::Cpu,
+                    CtrlKind::MemoryPressure => cgroup::PsiResource::Memory,
+                    CtrlKind::IoPressure => cgroup::PsiResource::Io,
+                    _ => unreachable!(),
+                };
+                cgroup
+                    .register_psi_trigger(res, is_full, stall_us, window_us)
+                    .map_err(|e| match e {
+                        CgroupError::OutOfMemory => FsError::NoMem,
+                        _ => FsError::Invalid,
+                    })
             }
             CtrlKind::MemoryPeak => {
                 cgroup.reset_memory_peak();
@@ -2325,7 +2377,7 @@ impl Inode for CgroupCtrlInode {
             let content = self.format_members(&cgroup, &viewer)?;
             return Ok(copy_bytes_at(content.as_bytes(), offset, buf));
         }
-        let mut stack_buf = [0u8; 512];
+        let mut stack_buf = [0u8; 2048];
         if let Some(len) = self.format_control_stack(&cgroup, &mut stack_buf) {
             return Ok(copy_bytes_at(&stack_buf[..len], offset, buf));
         }
@@ -2359,6 +2411,19 @@ impl Inode for CgroupCtrlInode {
         let content = core::str::from_utf8(data).map_err(|_| FsError::Invalid)?;
         self.write_content(content)?;
         Ok(data.len())
+    }
+
+    fn cgroup_psi_poll_arm(&self) -> Option<kernel_core::poll::PollArm> {
+        let resource = match self.kind {
+            CtrlKind::CpuPressure => cgroup::PsiResource::Cpu,
+            CtrlKind::MemoryPressure => cgroup::PsiResource::Memory,
+            CtrlKind::IoPressure => cgroup::PsiResource::Io,
+            _ => return None,
+        };
+        Some(kernel_core::poll::PollArm::CgroupPsi {
+            cgroup_id: self.cgroup_id,
+            resource,
+        })
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -2466,6 +2531,10 @@ impl Inode for CgroupMembersOpenInode {
         };
         drop(old);
         Ok(written)
+    }
+
+    fn cgroup_psi_poll_arm(&self) -> Option<kernel_core::poll::PollArm> {
+        self.inner.cgroup_psi_poll_arm()
     }
 
     fn as_any(&self) -> &dyn Any {
@@ -2744,24 +2813,49 @@ pub fn run_cgroupfs_abi_self_test() {
 // Tests
 // ============================================================================
 
-/// Parse cgroup v2 `io.max` key-value specification (`rbps=`, `wbps=`, `riops=`,
-/// `wiops=`, each accepting a `u64` or `"max"` -> `u64::MAX`). Rejects unknown
-/// keys, empty input, and conflicting directional values under aggregate limits.
-fn parse_io_max_spec(data: &str) -> Result<(Option<u64>, Option<u64>), FsError> {
-    let parse_io_val = |val: &str| -> Result<u64, FsError> {
+/// Parsed Linux cgroup v2 `io.max` line (`<MAJ>:<MIN> [rbps=N|max] [wbps=N|max] [riops=N|max] [wiops=N|max]`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ParsedIoMaxDeviceSpec {
+    dev: cgroup::IoDeviceKey,
+    rbps: Option<Option<u64>>,
+    wbps: Option<Option<u64>>,
+    riops: Option<Option<u64>>,
+    wiops: Option<Option<u64>>,
+}
+
+/// Parse Linux cgroup v2 `io.max` device-qualified directional specification:
+/// `<MAJ>:<MIN> [rbps=N|max] [wbps=N|max] [riops=N|max] [wiops=N|max]`.
+/// Rejects missing device ID, wildcard `0:0`, zero rates, `"default"`, unknown
+/// keys, empty input, and conflicting duplicate keys in the same write.
+fn parse_io_max_device_spec(data: &str) -> Result<ParsedIoMaxDeviceSpec, FsError> {
+    let parse_io_val = |val: &str| -> Result<Option<u64>, FsError> {
         if val == "max" {
-            Ok(u64::MAX)
+            Ok(None)
         } else {
-            val.parse().map_err(|_| FsError::Invalid)
+            let parsed: u64 = val.parse().map_err(|_| FsError::Invalid)?;
+            if parsed == 0 || parsed == u64::MAX {
+                return Err(FsError::Invalid);
+            }
+            Ok(Some(parsed))
         }
     };
-    let mut rbps: Option<u64> = None;
-    let mut wbps: Option<u64> = None;
-    let mut riops: Option<u64> = None;
-    let mut wiops: Option<u64> = None;
+    let mut parts = data.split_whitespace();
+    let dev_tok = parts.next().ok_or(FsError::Invalid)?;
+    let (maj_s, min_s) = dev_tok.split_once(':').ok_or(FsError::Invalid)?;
+    let major: u32 = maj_s.parse().map_err(|_| FsError::Invalid)?;
+    let minor: u32 = min_s.parse().map_err(|_| FsError::Invalid)?;
+    let dev = cgroup::IoDeviceKey::new(major, minor);
+    if dev == cgroup::IoDeviceKey::WILDCARD {
+        return Err(FsError::Invalid);
+    }
+
+    let mut rbps: Option<Option<u64>> = None;
+    let mut wbps: Option<Option<u64>> = None;
+    let mut riops: Option<Option<u64>> = None;
+    let mut wiops: Option<Option<u64>> = None;
     let mut seen = false;
 
-    for part in data.split_whitespace() {
+    for part in parts {
         if let Some(val) = part.strip_prefix("rbps=") {
             let parsed = parse_io_val(val)?;
             if rbps.is_some_and(|prev| prev != parsed) {
@@ -2799,17 +2893,13 @@ fn parse_io_max_spec(data: &str) -> Result<(Option<u64>, Option<u64>), FsError> 
         return Err(FsError::Invalid);
     }
 
-    let bps = match (rbps, wbps) {
-        (Some(r), Some(w)) if r != w => return Err(FsError::Invalid),
-        (Some(v), _) | (_, Some(v)) => Some(v),
-        (None, None) => None,
-    };
-    let iops = match (riops, wiops) {
-        (Some(r), Some(w)) if r != w => return Err(FsError::Invalid),
-        (Some(v), _) | (_, Some(v)) => Some(v),
-        (None, None) => None,
-    };
-    Ok((bps, iops))
+    Ok(ParsedIoMaxDeviceSpec {
+        dev,
+        rbps,
+        wbps,
+        riops,
+        wiops,
+    })
 }
 
 #[cfg(test)]
@@ -3451,32 +3541,177 @@ mod tests {
 
     #[test]
     fn test_io_max_parse_accepts_max_and_rejects_conflicting_directions() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        // Linux cgroup v2 `<MAJ>:<MIN> rbps=.. wbps=.. riops=.. wiops=..` parsing:
         assert_eq!(
-            parse_io_max_spec("rbps=4096 wbps=4096"),
-            Ok((Some(4096), None))
+            parse_io_max_device_spec("8:16 rbps=4096 wbps=8192"),
+            Ok(ParsedIoMaxDeviceSpec {
+                dev: cgroup::IoDeviceKey::new(8, 16),
+                rbps: Some(Some(4096)),
+                wbps: Some(Some(8192)),
+                riops: None,
+                wiops: None,
+            })
         );
         assert_eq!(
-            parse_io_max_spec("rbps=max riops=max"),
-            Ok((Some(u64::MAX), Some(u64::MAX)))
+            parse_io_max_device_spec("8:16 rbps=max riops=10 wiops=20"),
+            Ok(ParsedIoMaxDeviceSpec {
+                dev: cgroup::IoDeviceKey::new(8, 16),
+                rbps: Some(None),
+                wbps: None,
+                riops: Some(Some(10)),
+                wiops: Some(Some(20)),
+            })
         );
+        // Missing MAJ:MIN, wildcard 0:0, zero rate, conflicting duplicate keys, default, empty:
+        assert_eq!(parse_io_max_device_spec("rbps=4096"), Err(FsError::Invalid));
         assert_eq!(
-            parse_io_max_spec("wbps=8192 wiops=16"),
-            Ok((Some(8192), Some(16)))
-        );
-        assert_eq!(
-            parse_io_max_spec("rbps=4096 wbps=8192"),
+            parse_io_max_device_spec("0:0 rbps=4096"),
             Err(FsError::Invalid)
         );
         assert_eq!(
-            parse_io_max_spec("riops=10 wiops=20"),
+            parse_io_max_device_spec("8:16 rbps=0"),
             Err(FsError::Invalid)
         );
         assert_eq!(
-            parse_io_max_spec("rbps=4096 wbps=max"),
+            parse_io_max_device_spec("8:16 rbps=4096 rbps=8192"),
             Err(FsError::Invalid)
         );
-        assert_eq!(parse_io_max_spec(""), Err(FsError::Invalid));
-        assert_eq!(parse_io_max_spec("bogus=1"), Err(FsError::Invalid));
+        assert_eq!(parse_io_max_device_spec("default"), Err(FsError::Invalid));
+        assert_eq!(parse_io_max_device_spec(""), Err(FsError::Invalid));
+        assert_eq!(
+            parse_io_max_device_spec("8:16 bogus=1"),
+            Err(FsError::Invalid)
+        );
+
+        // Root cgroup hides `io.max` from lookup/readdir and rejects root updates (CFTYPE_NOT_ON_ROOT).
+        let root_dir = CgroupDirInode {
+            fs_id: 0,
+            ino: cgroup_dir_ino(0),
+            cgroup_id: 0,
+            _heap_charge: None,
+        };
+        assert_eq!(
+            root_dir.lookup_child(0, "io.max").err(),
+            Some(FsError::NotFound)
+        );
+        let root_has_io_max = (0..CtrlKind::all().len()).any(|idx| {
+            root_dir
+                .available_ctrl_file_at(idx)
+                .ok()
+                .and_then(|(k, _)| k)
+                == Some(CtrlKind::IoMax)
+        });
+        assert!(!root_has_io_max, "root cgroup readdir must omit io.max");
+        assert_eq!(
+            cgroup::root_cgroup().set_limit(CgroupLimits {
+                io_max_bytes_per_sec: Some(4096),
+                ..Default::default()
+            }),
+            Err(CgroupError::InvalidLimit)
+        );
+
+        // Real per-device partial updates, independent direction clearing, and Linux readback:
+        let cg = cgroup::create_cgroup(0, CgroupControllers::IO).expect("create io cg");
+        let io_max_inode = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(cg.id(), CtrlKind::IoMax.index()),
+            cgroup_id: cg.id(),
+            kind: CtrlKind::IoMax,
+            _heap_charge: None,
+        };
+        let io_stat_inode = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(cg.id(), CtrlKind::IoStat.index()),
+            cgroup_id: cg.id(),
+            kind: CtrlKind::IoStat,
+            _heap_charge: None,
+        };
+        assert_eq!(io_max_inode.format_content(&cg), "");
+        cg.set_io_max_device_limit(
+            cgroup::IoDeviceKey::new(8, 16),
+            Some(Some(4096)),
+            Some(Some(8192)),
+            None,
+            None,
+        )
+        .expect("set 8:16 rbps/wbps");
+        assert_eq!(
+            io_max_inode.format_content(&cg),
+            "8:16 rbps=4096 wbps=8192 riops=max wiops=max\n"
+        );
+        // Clearing only wbps preserves rbps=4096:
+        cg.set_io_max_device_limit(
+            cgroup::IoDeviceKey::new(8, 16),
+            None,
+            Some(None),
+            Some(Some(10)),
+            None,
+        )
+        .expect("clear wbps, set riops");
+        assert_eq!(
+            io_max_inode.format_content(&cg),
+            "8:16 rbps=4096 wbps=max riops=10 wiops=max\n"
+        );
+        // Clearing remaining limits removes the line completely:
+        cg.set_io_max_device_limit(
+            cgroup::IoDeviceKey::new(8, 16),
+            Some(None),
+            None,
+            Some(None),
+            None,
+        )
+        .expect("clear all");
+        assert_eq!(io_max_inode.format_content(&cg), "");
+
+        // Per-device io.stat formatting including discard counters:
+        cgroup::record_io_discard(cg.id(), cgroup::IoDeviceKey::new(8, 16), 4096);
+        assert_eq!(
+            io_stat_inode.format_content(&cg),
+            "8:16 rbytes=0 wbytes=0 rios=0 wios=0 dbytes=4096 dios=1\n"
+        );
+
+        // PSI trigger registration + poll arm verification:
+        let io_psi_inode = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(cg.id(), CtrlKind::IoPressure.index()),
+            cgroup_id: cg.id(),
+            kind: CtrlKind::IoPressure,
+            _heap_charge: None,
+        };
+        assert!(matches!(
+            io_psi_inode.cgroup_psi_poll_arm(),
+            Some(kernel_core::poll::PollArm::CgroupPsi {
+                cgroup_id,
+                resource: cgroup::PsiResource::Io
+            }) if cgroup_id == cg.id()
+        ));
+        cg.set_limit(cgroup::CgroupLimits {
+            io_max_bytes_per_sec: Some(10),
+            ..Default::default()
+        })
+        .expect("set io limit for psi trigger");
+        cg.register_psi_trigger(cgroup::PsiResource::Io, false, 1000, 1_000_000)
+            .expect("register io PSI trigger");
+        assert!(!cg.has_fired_psi_trigger(cgroup::PsiResource::Io));
+        let now_ns = kernel_core::time::monotonic_ns().max(1);
+        assert_eq!(
+            cgroup::charge_io(cg.id(), 40, cgroup::IoDirection::Read, now_ns),
+            cgroup::IoThrottleStatus::Allowed
+        );
+        let mut res = cgroup::AsyncIoReservation::new(20, cgroup::IoDirection::Read);
+        assert!(matches!(
+            res.try_advance_at(cg.id(), now_ns),
+            cgroup::AsyncIoStep::Pending { .. }
+        ));
+        res.begin_stall_at(now_ns);
+        res.end_stall_at(now_ns + 2_000_000);
+        drop(res);
+        assert!(cg.has_fired_psi_trigger(cgroup::PsiResource::Io));
+
+        let cg_id = cg.id();
+        drop(cg);
+        let _ = cgroup::delete_cgroup(cg_id);
     }
 
     #[test]

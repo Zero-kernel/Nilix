@@ -111,6 +111,8 @@ pub enum WaitKey {
     FilePos(u64),
     /// Striped sleepable disk-inode metadata lock contention wait key.
     DiskMeta(u64),
+    /// Cgroup v2 PSI trigger readiness (`cpu.pressure`, `memory.pressure`, `io.pressure`).
+    CgroupPsi(u64),
     /// Physical console / stdin input readiness.
     ConsoleStdin,
     /// Physical console / stdout-stderr output identity (always writable).
@@ -156,6 +158,7 @@ impl WaitKey {
             Self::DrmClient(id) => (34, id),
             Self::FilePos(id) => (35, id),
             Self::DiskMeta(id) => (36, id),
+            Self::CgroupPsi(id) => (37, id),
             Self::ConsoleStdin => (5, 0),
             Self::ConsoleOut => (6, 0),
         };
@@ -1690,6 +1693,9 @@ mod tests {
         notify_wait_key(WaitKey::ConsoleOut);
         assert!(queue.try_consume_wakeup());
         guard.update_keys(&[collision]);
+        // Drain any concurrent parallel-test wakeup that arrived while `guard`
+        // was temporarily in `watch_all` mode before probing non-matching `key`.
+        guard.prepare_scan();
         notify_wait_key(key);
         assert!(!queue.try_consume_wakeup());
         notify_wait_key(collision);

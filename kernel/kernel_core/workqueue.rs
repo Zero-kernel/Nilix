@@ -1890,7 +1890,28 @@ impl WorkqueueCore {
     /// slots are pre-reserved so subsequent [`Self::queue_work_nonblocking`]
     /// calls neither block nor allocate heap memory.
     fn prepare_nonblocking(self: &Arc<Self>, min_capacity: usize) -> Result<(), WorkqueueError> {
-        self.ensure_auto_workers()?;
+        if self.auto_start_workers {
+            self.ensure_auto_workers()?;
+        } else {
+            #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
+            {
+                if !self.workers_started.load(Ordering::Acquire) {
+                    let started = self.start_workers()?;
+                    if started == 0 {
+                        return Err(WorkqueueError::NotInitialized);
+                    }
+                }
+            }
+            #[cfg(not(all(target_arch = "x86_64", not(feature = "host_harness"))))]
+            {
+                let mut inner = self.inner.lock();
+                if inner.draining {
+                    return Err(WorkqueueError::Draining);
+                }
+                inner.ever_started_workers = true;
+                self.workers_started.store(true, Ordering::Release);
+            }
+        }
         let mut inner = self.inner.lock();
         if inner.draining {
             return Err(WorkqueueError::Draining);
@@ -2177,7 +2198,9 @@ impl WorkqueueCore {
                 inner.completed = inner.completed.saturating_add(1);
             }
             self.notify_waiters();
-            crate::acct::prune_retired_targets_if_pending();
+            if self.auto_start_workers {
+                crate::acct::prune_retired_targets_if_pending();
+            }
             executed += 1;
         }
         executed
@@ -2187,14 +2210,14 @@ impl WorkqueueCore {
     /// (such as retired accounting descriptor pruning) is pending.
     #[inline]
     fn has_idle_maintenance_pending(&self) -> bool {
-        crate::acct::has_retired_prune_pending()
+        self.auto_start_workers && crate::acct::has_retired_prune_pending()
     }
 
     /// Execute durable sleepable maintenance when a worker has no queued items.
     /// Returns `true` if maintenance work was performed.
     #[inline]
     fn poll_worker_idle_maintenance(&self) -> bool {
-        crate::acct::prune_retired_targets_if_pending()
+        self.auto_start_workers && crate::acct::prune_retired_targets_if_pending()
     }
 
     /// Execute up to `budget` ready work items inline in the caller's context.
@@ -2543,8 +2566,8 @@ impl Workqueue {
 
     #[cfg(test)]
     pub(crate) fn run_worker_idle_cycle_for_test(&self) -> bool {
-        if self.core.has_idle_maintenance_pending() {
-            return self.core.poll_worker_idle_maintenance();
+        if crate::acct::has_retired_prune_pending() {
+            return crate::acct::prune_retired_targets_if_pending();
         }
         false
     }

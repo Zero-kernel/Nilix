@@ -1221,6 +1221,12 @@ pub trait FileOps: Send + Sync {
         false
     }
 
+    /// Backing block device identity `(major, minor)` for cgroup v2 per-device
+    /// `io.max` / `io.stat` attribution (defaults to wildcard `(0, 0)`).
+    fn io_device_key(&self, _op: crate::cgroup::IoDirection) -> crate::cgroup::IoDeviceKey {
+        crate::cgroup::IoDeviceKey::WILDCARD
+    }
+
     /// Pre-validate access flags, `O_DIRECT` alignment, and estimate readable
     /// bytes (`offset == u64::MAX` snapshots the implicit OFD offset without
     /// holding any lock across parking) for async `io_uring` `io-wq` admission.
@@ -13455,7 +13461,7 @@ impl Process {
             1 => {
                 if self.pending_kill.load(Ordering::Acquire)
                     || (self.wait_pending_bits() & crate::signal::Signal::SIGKILL.bit()) != 0
-                    || self.ptrace_request_stop_sig != 0
+                    || self.has_pending_ptrace_wakeup()
                     || self.exec_handoff.is_some()
                 {
                     return None;
@@ -13505,6 +13511,17 @@ impl Process {
     #[inline]
     pub fn clear_sleep_mode(&self) {
         self.sleep_mode.store(0, Ordering::Release);
+    }
+
+    /// Returns `true` if a ptrace stop request or an unblocked signal awaiting
+    /// ptrace delivery is pending on this task. Shared across killable sleep
+    /// deadlines, IRQ-disabled halt checks, and shared-signal retargeting so
+    /// traced signals never miss an immediate wakeup.
+    #[inline]
+    pub(crate) fn has_pending_ptrace_wakeup(&self) -> bool {
+        self.ptrace_request_stop_sig != 0
+            || (self.tracer_pid.is_some()
+                && ((self.wait_pending_bits() | self.ptrace_pending_bits()) & !self.blocked) != 0)
     }
 
     /// Returns `true` if an active sleep ignores ordinary non-fatal signals
@@ -23395,8 +23412,15 @@ pub fn current_cgroup_id_fast() -> crate::cgroup::CgroupId {
 const MAX_IO_CGROUP_OVERRIDES: usize = 64;
 static IO_CGROUP_OVERRIDE_ACTIVE: core::sync::atomic::AtomicU32 =
     core::sync::atomic::AtomicU32::new(0);
-static IO_CGROUP_OVERRIDES: Mutex<[(ProcessId, crate::cgroup::CgroupId); MAX_IO_CGROUP_OVERRIDES]> =
-    Mutex::new([(0, 0); MAX_IO_CGROUP_OVERRIDES]);
+static NEXT_IO_CGROUP_OVERRIDE_ID: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(1);
+/// Each active override frame stores `(frame_id, pid, cgroup_id)` where
+/// `frame_id == 0` denotes a free slot. Storing independent frames by unique
+/// monotonic `frame_id` guarantees out-of-order guard destruction always
+/// preserves every remaining live override frame for the same task.
+static IO_CGROUP_OVERRIDES: Mutex<
+    [(u64, ProcessId, crate::cgroup::CgroupId); MAX_IO_CGROUP_OVERRIDES],
+> = Mutex::new([(0, 0, 0); MAX_IO_CGROUP_OVERRIDES]);
 
 #[inline]
 pub(crate) fn io_task_slot_pid() -> Option<ProcessId> {
@@ -23416,12 +23440,15 @@ fn lookup_io_cgroup_override(pid: ProcessId) -> Option<crate::cgroup::CgroupId> 
         return None;
     }
     let table = IO_CGROUP_OVERRIDES.lock();
-    for &(slot_pid, cgid) in table.iter() {
-        if slot_pid == pid {
-            return Some(cgid);
+    let mut best_frame_id: u64 = 0;
+    let mut best_cgid: Option<crate::cgroup::CgroupId> = None;
+    for &(frame_id, slot_pid, cgid) in table.iter() {
+        if frame_id != 0 && slot_pid == pid && frame_id >= best_frame_id {
+            best_frame_id = frame_id;
+            best_cgid = Some(cgid);
         }
     }
-    None
+    best_cgid
 }
 
 /// Read the authoritative cgroup ID for I/O admission/accounting of the current
@@ -23500,11 +23527,14 @@ pub fn classify_demand_fault_interrupt(pid: ProcessId) -> DemandFaultInterruptAc
 }
 
 /// Lock-free local-CPU context check: returns `true` ONLY when the current CPU
-/// has interrupts enabled, is preemptible, and is not in hard-IRQ or soft-progress
-/// context (never reads cross-CPU `nmi_active()`). Safe to call BEFORE any
-/// blocking `PROCESS_TABLE` / PCB lock acquisition.
+/// has interrupts enabled, is preemptible, and is not in hard-IRQ, softirq, or
+/// soft-progress context (never reads cross-CPU `nmi_active()`). Safe to call
+/// BEFORE any blocking `PROCESS_TABLE` / PCB lock acquisition.
 #[inline]
 pub fn current_context_is_basic_task_context() -> bool {
+    if crate::softirq::in_softirq() {
+        return false;
+    }
     #[cfg(test)]
     {
         true
@@ -23554,17 +23584,17 @@ pub fn try_current_io_fatal_pending() -> Option<bool> {
     let proc = arc.try_lock()?;
     let fatal = wait_abort_locked(&proc)
         || (proc.wait_pending_bits() & crate::signal::Signal::SIGKILL.bit()) != 0
-        || proc.ptrace_request_stop_sig != 0;
+        || proc.has_pending_ptrace_wakeup();
     Some(fatal)
 }
 
 /// Nestable task-local RAII guard overriding the current task's I/O cgroup ID
-/// (safe across sleep and cross-CPU migration because entries are keyed by task PID).
+/// (safe across sleep, cross-CPU migration, and out-of-order guard destruction
+/// because each entry is tracked by a unique monotonic `frame_id` keyed by PID).
 /// Fails closed with `SyscallError::EAGAIN` if the task has no PID or the fixed
 /// override table is full (never silently falls back to the worker's cgroup).
 pub struct IoCgroupOverrideGuard {
-    pid: ProcessId,
-    prev: Option<crate::cgroup::CgroupId>,
+    frame_id: u64,
 }
 
 impl IoCgroupOverrideGuard {
@@ -23572,23 +23602,23 @@ impl IoCgroupOverrideGuard {
         cgroup_id: crate::cgroup::CgroupId,
     ) -> Result<Self, crate::syscall::SyscallError> {
         let pid = io_task_slot_pid().ok_or(crate::syscall::SyscallError::ESRCH)?;
+        let frame_id = NEXT_IO_CGROUP_OVERRIDE_ID
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let next = cur.wrapping_add(1);
+                Some(if next == 0 { 1 } else { next })
+            })
+            .unwrap_or(1);
         let mut table = IO_CGROUP_OVERRIDES.lock();
-        for slot in table.iter_mut() {
-            if slot.0 == pid {
-                let prev = slot.1;
-                slot.1 = cgroup_id;
-                return Ok(Self {
-                    pid,
-                    prev: Some(prev),
-                });
-            }
+        // Ensure uniqueness even across theoretical 64-bit wraparound.
+        if table.iter().any(|&(fid, _, _)| fid == frame_id) {
+            return Err(crate::syscall::SyscallError::EAGAIN);
         }
         for slot in table.iter_mut() {
             if slot.0 == 0 {
-                *slot = (pid, cgroup_id);
+                *slot = (frame_id, pid, cgroup_id);
                 // lint-fetch-add: allow (bounded active override count <= MAX_IO_CGROUP_OVERRIDES)
                 IO_CGROUP_OVERRIDE_ACTIVE.fetch_add(1, Ordering::AcqRel);
-                return Ok(Self { pid, prev: None });
+                return Ok(Self { frame_id });
             }
         }
         Err(crate::syscall::SyscallError::EAGAIN)
@@ -23599,13 +23629,9 @@ impl Drop for IoCgroupOverrideGuard {
     fn drop(&mut self) {
         let mut table = IO_CGROUP_OVERRIDES.lock();
         for slot in table.iter_mut() {
-            if slot.0 == self.pid {
-                if let Some(prev) = self.prev {
-                    slot.1 = prev;
-                } else {
-                    *slot = (0, 0);
-                    IO_CGROUP_OVERRIDE_ACTIVE.fetch_sub(1, Ordering::AcqRel);
-                }
+            if slot.0 == self.frame_id {
+                *slot = (0, 0, 0);
+                IO_CGROUP_OVERRIDE_ACTIVE.fetch_sub(1, Ordering::AcqRel);
                 break;
             }
         }
@@ -32922,7 +32948,8 @@ pub(crate) fn retarget_shared_signals_mask(
             remaining &= !accepted;
             retargeted_any = true;
             let sigkill_in_accepted = (accepted & crate::signal::Signal::SIGKILL.bit()) != 0;
-            let sleep_blocks = if sigkill_in_accepted {
+            let wake_for_ptrace = proc.tracer_pid.is_some() && (accepted & !proc.blocked) != 0;
+            let sleep_blocks = if sigkill_in_accepted || wake_for_ptrace {
                 proc.is_sleep_uninterruptible()
             } else {
                 proc.sleep_blocks_nonfatal_signal()

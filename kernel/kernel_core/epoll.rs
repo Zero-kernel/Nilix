@@ -169,6 +169,10 @@ pub enum EpollTarget {
     Evdev {
         client_id: u64,
     },
+    CgroupPsi {
+        cgroup_id: u64,
+        resource: crate::cgroup::PsiResource,
+    },
     Epoll {
         epoll_id: u64,
     },
@@ -493,6 +497,18 @@ fn probe_epoll_target_visited(
         }
         EpollTarget::Evdev { client_id } => {
             poll_status_to_epoll_bits(&crate::evdev::poll_evdev_client(*client_id))
+        }
+        EpollTarget::CgroupPsi {
+            cgroup_id,
+            resource,
+        } => {
+            let fired = crate::cgroup::lookup_cgroup(*cgroup_id)
+                .is_some_and(|cg| cg.has_fired_psi_trigger(*resource));
+            let mut bits = EPOLLIN | EPOLLRDNORM;
+            if fired {
+                bits |= EPOLLPRI;
+            }
+            bits
         }
         EpollTarget::Pty { pty_gen, is_master } => {
             poll_status_to_epoll_bits(&crate::pty::poll_status_by_generation(*pty_gen, *is_master))
@@ -2402,7 +2418,7 @@ pub fn detach_watches_for_evdev_client(client_id: u64) {
 pub fn detach_watches_for_closed_fd(owner_tgid: ProcessId, wait_key: WaitKey, write_end: bool) {
     // Evdev clients share `WaitKey::Evdev(0)` across independent opens; their
     // watches detach per open file description in `EvdevClientInner::drop`.
-    if matches!(wait_key, WaitKey::Evdev(_)) || !has_active_watches() {
+    if matches!(wait_key, WaitKey::Evdev(_) | WaitKey::CgroupPsi(_)) || !has_active_watches() {
         return;
     }
 

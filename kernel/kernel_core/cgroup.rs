@@ -1033,12 +1033,28 @@ fn psi_fixed_to_parts(val: u64) -> (u32, u32) {
     (whole, frac)
 }
 
-/// Lock-free stall accumulator + lazily updated 2-second EWMA for one PSI resource.
+/// Maximum number of PSI triggers registered per `(cgroup, resource)`.
+const MAX_PSI_TRIGGERS_PER_RESOURCE: usize = 8;
+
+/// Registered PSI threshold trigger (`some`/`full <stall_us> <window_us>`).
+#[derive(Debug, Clone, Copy)]
+struct PsiTriggerEntry {
+    is_full: bool,
+    threshold_ns: u64,
+    window_ns: u64,
+    window_start_ns: u64,
+    window_base_stall_ns: u64,
+    fired: bool,
+}
+
+/// Lock-free stall accumulator + lazily updated 2-second EWMA + bounded trigger
+/// table for one PSI resource.
 #[derive(Debug)]
 pub struct PsiResourceState {
     some_total_ns: AtomicU64,
     full_total_ns: AtomicU64,
     ewma: Mutex<PsiEwmaState>,
+    triggers: Mutex<AdmittedVec<PsiTriggerEntry>>,
 }
 
 impl PsiResourceState {
@@ -1047,6 +1063,7 @@ impl PsiResourceState {
             some_total_ns: AtomicU64::new(0),
             full_total_ns: AtomicU64::new(0),
             ewma: Mutex::new(PsiEwmaState::new()),
+            triggers: Mutex::new(AdmittedVec::new(HeapClass::Cgroup)),
         }
     }
 
@@ -1059,6 +1076,66 @@ impl PsiResourceState {
         if full_ns != 0 {
             self.full_total_ns.fetch_add(full_ns, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
         }
+    }
+
+    /// Register a validated PSI threshold trigger on this resource.
+    /// Fails closed with `OutOfMemory` if the bounded per-resource trigger table
+    /// is full or heap admission rejects growth.
+    pub fn register_trigger(
+        &self,
+        is_full: bool,
+        stall_us: u64,
+        window_us: u64,
+        now_ns: u64,
+    ) -> Result<(), CgroupError> {
+        let threshold_ns = stall_us.saturating_mul(1_000);
+        let window_ns = window_us.saturating_mul(1_000);
+        let base_stall = if is_full {
+            self.full_total_ns.load(Ordering::Relaxed)
+        } else {
+            self.some_total_ns.load(Ordering::Relaxed)
+        };
+        let mut list = self.triggers.lock();
+        if list.len() >= MAX_PSI_TRIGGERS_PER_RESOURCE {
+            return Err(CgroupError::OutOfMemory);
+        }
+        list.try_push(PsiTriggerEntry {
+            is_full,
+            threshold_ns,
+            window_ns,
+            window_start_ns: now_ns,
+            window_base_stall_ns: base_stall,
+            fired: false,
+        })
+        .map_err(|_| CgroupError::OutOfMemory)
+    }
+
+    /// Evaluate all registered triggers against current stall totals at `now_ns`
+    /// and return `true` if any trigger has fired within its configured window.
+    pub fn evaluate_triggers(&self, now_ns: u64) -> bool {
+        let some_total = self.some_total_ns.load(Ordering::Relaxed);
+        let full_total = self.full_total_ns.load(Ordering::Relaxed);
+        let mut list = self.triggers.lock();
+        let mut any_fired = false;
+        for trig in list.as_mut_slice().iter_mut() {
+            let cur_total = if trig.is_full { full_total } else { some_total };
+            if now_ns.saturating_sub(trig.window_start_ns) > trig.window_ns {
+                trig.window_start_ns = now_ns;
+                trig.window_base_stall_ns = cur_total;
+                trig.fired = false;
+            } else if cur_total.saturating_sub(trig.window_base_stall_ns) >= trig.threshold_ns {
+                trig.fired = true;
+            }
+            if trig.fired {
+                any_fired = true;
+            }
+        }
+        any_fired
+    }
+
+    /// Number of currently registered triggers (for diagnostics and tests).
+    pub fn trigger_count(&self) -> usize {
+        self.triggers.lock().len()
     }
 
     /// Advance the 2-second EWMA to `now_ns` and return a formatted-ready snapshot.
@@ -1418,6 +1495,76 @@ fn bump_cpu_weight_generation() {
 // Statistics
 // ============================================================================
 
+/// Block device identifier `(major, minor)` used by Linux cgroup v2 `io.max`
+/// and `io.stat`. `(0, 0)` (`WILDCARD`) represents aggregate/unspecified device
+/// limits (such as syscall-configured `CGROUP_LIMIT_IO_MAX_BPS`/`IOPS`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
+pub struct IoDeviceKey {
+    pub major: u32,
+    pub minor: u32,
+}
+
+impl IoDeviceKey {
+    pub const WILDCARD: Self = Self { major: 0, minor: 0 };
+
+    #[inline]
+    pub const fn new(major: u32, minor: u32) -> Self {
+        Self { major, minor }
+    }
+}
+
+/// Maximum number of per-device `io.max` rules stored per cgroup.
+pub const MAX_IO_DEVICE_LIMITS: usize = 8;
+
+/// Maximum number of per-device `io.stat` entries stored per cgroup.
+pub const MAX_IO_DEVICE_STATS: usize = 16;
+
+/// Snapshot of one per-device `io.max` directional rule for `cgroupfs` readback.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IoDeviceLimitSnapshot {
+    pub dev: IoDeviceKey,
+    pub rbps: Option<u64>,
+    pub wbps: Option<u64>,
+    pub riops: Option<u64>,
+    pub wiops: Option<u64>,
+}
+
+/// Snapshot of one per-device `io.stat` entry (Linux `MAJ:MIN rbytes wbytes rios wios dbytes dios`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct IoDeviceStatEntry {
+    pub dev: IoDeviceKey,
+    pub rbytes: u64,
+    pub wbytes: u64,
+    pub rios: u64,
+    pub wios: u64,
+    pub dbytes: u64,
+    pub dios: u64,
+}
+
+/// Interval-based IO PSI stall tracker per cgroup.
+///
+/// Tracks the number of currently stalled IO throttle waiters and the last
+/// timestamp flushed into `CgroupPsi::io`. Because elapsed intervals are
+/// flushed on waiter count transitions (`0 -> 1`, `N -> N+1`, `N -> N-1`,
+/// `1 -> 0`) and on live `psi_snapshot` reads, overlapping stalls from
+/// concurrent waiters NEVER double-count `some_total`, and when all active
+/// tasks in the cgroup are stalled (`stalled_waiters >= pids_current.max(1)`),
+/// `full_total` advances accurately.
+#[derive(Debug, Default)]
+struct IoPsiStallTracker {
+    stalled_waiters: u32,
+    last_update_ns: u64,
+}
+
+impl IoPsiStallTracker {
+    const fn new() -> Self {
+        Self {
+            stalled_waiters: 0,
+            last_update_ns: 0,
+        }
+    }
+}
+
 /// Lock-free statistics for a cgroup node.
 ///
 /// Uses atomic operations to allow updates from interrupt context
@@ -1457,8 +1604,14 @@ pub struct CgroupStats {
     pub io_read_ios: AtomicU64,
     /// Total write I/O operations completed.
     pub io_write_ios: AtomicU64,
+    /// Total bytes discarded via block discard operations (`dbytes`).
+    pub io_discard_bytes: AtomicU64,
+    /// Total discard I/O operations completed (`dios`).
+    pub io_discard_ios: AtomicU64,
     /// Number of times I/O was throttled due to io.max limit.
     pub io_throttle_events: AtomicU64,
+    /// Bounded per-device `io.stat` counters (lazily allocated on first I/O).
+    io_dev_stats: Mutex<AdmittedVec<IoDeviceStatEntry>>,
 
     /// Current number of open file descriptors charged to this cgroup.
     pub fds_current: AtomicU64,
@@ -1556,7 +1709,10 @@ impl CgroupStats {
             io_write_bytes: AtomicU64::new(0),
             io_read_ios: AtomicU64::new(0),
             io_write_ios: AtomicU64::new(0),
+            io_discard_bytes: AtomicU64::new(0),
+            io_discard_ios: AtomicU64::new(0),
             io_throttle_events: AtomicU64::new(0),
+            io_dev_stats: Mutex::new(AdmittedVec::new(HeapClass::Cgroup)),
             // J2-7/8/9/10: per-cgroup FD / port / VFS-dir / kmem counters.
             fds_current: AtomicU64::new(0),
             fds_events_max: AtomicU32::new(0),
@@ -2496,6 +2652,9 @@ struct IoBucketState {
     iops_gen: u64,
     /// Whether the byte token bucket has been seeded at least once.
     byte_initialized: bool,
+    /// Lower-bound timestamp recorded when the byte limit was activated so an
+    /// admission sampling an older clock cannot seed/credit pre-activation time.
+    byte_activated_ns: u64,
     /// Last timestamp (ns) accounted by the byte token bucket.
     last_byte_refill_ns: u64,
     /// Exact sub-token numerator remainder in `[0, NS_PER_SEC)` (`elapsed_ns * bps % NS_PER_SEC`).
@@ -2504,6 +2663,8 @@ struct IoBucketState {
     byte_tokens: u64,
     /// Whether the IOPS token bucket has been seeded at least once.
     iops_initialized: bool,
+    /// Lower-bound timestamp recorded when the IOPS limit was activated.
+    iops_activated_ns: u64,
     /// Last timestamp (ns) accounted by the IOPS token bucket.
     last_iops_refill_ns: u64,
     /// Exact sub-token numerator remainder in `[0, NS_PER_SEC)` (`elapsed_ns * iops % NS_PER_SEC`).
@@ -2517,9 +2678,36 @@ struct IoBucketState {
     /// succession for arbitrary contention (10+, 17+, ... waiters) with zero heap allocation.
     byte_waiters: [(u64, u64, u64); IO_BYTE_WAITER_CAP],
     byte_waiter_len: u8,
+    /// Bounded inline ticket-ordered queue of `(iops_ticket, waiter_id, expires_at_ns)`
+    /// IOPS waiters preventing indefinite IOPS-only starvation under contention.
+    iops_waiters: [(u64, u64, u64); IO_BYTE_WAITER_CAP],
+    iops_waiter_len: u8,
 }
 
 impl IoBucketState {
+    const fn new_unlimited() -> Self {
+        Self {
+            bps: None,
+            iops: None,
+            byte_gen: 0,
+            iops_gen: 0,
+            byte_initialized: false,
+            byte_activated_ns: 0,
+            last_byte_refill_ns: 0,
+            byte_rem_num: 0,
+            byte_tokens: u64::MAX,
+            iops_initialized: false,
+            iops_activated_ns: 0,
+            last_iops_refill_ns: 0,
+            iops_rem_num: 0,
+            iops_tokens: u64::MAX,
+            byte_waiters: [(0, 0, 0); IO_BYTE_WAITER_CAP],
+            byte_waiter_len: 0,
+            iops_waiters: [(0, 0, 0); IO_BYTE_WAITER_CAP],
+            iops_waiter_len: 0,
+        }
+    }
+
     #[inline]
     fn byte_burst_cap(bps: u64) -> u64 {
         bps.saturating_mul(IO_BURST_SECS)
@@ -2536,8 +2724,18 @@ impl IoBucketState {
     }
 
     #[inline]
+    fn clear_iops_waiters(&mut self) {
+        self.iops_waiter_len = 0;
+    }
+
+    #[inline]
     fn has_waiters(&self) -> bool {
         self.byte_waiter_len > 0
+    }
+
+    #[inline]
+    fn has_iops_waiters(&self) -> bool {
+        self.iops_waiter_len > 0
     }
 
     #[inline]
@@ -2550,10 +2748,27 @@ impl IoBucketState {
     }
 
     #[inline]
+    fn head_iops_waiter(&self) -> Option<(u64, u64, u64)> {
+        if self.iops_waiter_len > 0 {
+            Some(self.iops_waiters[0])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
     fn is_blocked_by_head(&self, waiter_id: u64, turn_ticket: u64) -> bool {
         self.head_waiter().is_some_and(|(head_ticket, head_id, _)| {
             head_id != waiter_id && head_ticket <= turn_ticket
         })
+    }
+
+    #[inline]
+    fn is_iops_blocked_by_head(&self, waiter_id: u64, iops_ticket: u64) -> bool {
+        self.head_iops_waiter()
+            .is_some_and(|(head_ticket, head_id, _)| {
+                head_id != waiter_id && head_ticket <= iops_ticket
+            })
     }
 
     #[inline]
@@ -2575,6 +2790,17 @@ impl IoBucketState {
             }
         }
         self.byte_waiter_len = write as u8;
+
+        let ilen = usize::from(self.iops_waiter_len).min(IO_BYTE_WAITER_CAP);
+        let mut iwrite = 0usize;
+        for read in 0..ilen {
+            let entry = self.iops_waiters[read];
+            if now_ns <= entry.2 {
+                self.iops_waiters[iwrite] = entry;
+                iwrite += 1;
+            }
+        }
+        self.iops_waiter_len = iwrite as u8;
     }
 
     fn remove_waiter(&mut self, waiter_id: u64) {
@@ -2588,6 +2814,60 @@ impl IoBucketState {
             }
         }
         self.byte_waiter_len = write as u8;
+    }
+
+    fn remove_iops_waiter(&mut self, waiter_id: u64) {
+        let len = usize::from(self.iops_waiter_len).min(IO_BYTE_WAITER_CAP);
+        let mut write = 0usize;
+        for read in 0..len {
+            let entry = self.iops_waiters[read];
+            if entry.1 != waiter_id {
+                self.iops_waiters[write] = entry;
+                write += 1;
+            }
+        }
+        self.iops_waiter_len = write as u8;
+    }
+
+    fn remove_all_waiters(&mut self, waiter_id: u64) {
+        self.remove_waiter(waiter_id);
+        self.remove_iops_waiter(waiter_id);
+    }
+
+    fn enqueue_or_refresh_iops_waiter(
+        &mut self,
+        iops_ticket: u64,
+        waiter_id: u64,
+        expires_at_ns: u64,
+    ) {
+        let len = usize::from(self.iops_waiter_len).min(IO_BYTE_WAITER_CAP);
+        for slot in &mut self.iops_waiters[..len] {
+            if slot.1 == waiter_id {
+                if slot.0 == iops_ticket {
+                    slot.2 = expires_at_ns;
+                    return;
+                }
+                self.remove_iops_waiter(waiter_id);
+                break;
+            }
+        }
+        let len = usize::from(self.iops_waiter_len).min(IO_BYTE_WAITER_CAP);
+        let insert_pos = self.iops_waiters[..len]
+            .iter()
+            .position(|&(t, _, _)| iops_ticket < t)
+            .unwrap_or(len);
+        if len < IO_BYTE_WAITER_CAP {
+            for i in (insert_pos..len).rev() {
+                self.iops_waiters[i + 1] = self.iops_waiters[i];
+            }
+            self.iops_waiters[insert_pos] = (iops_ticket, waiter_id, expires_at_ns);
+            self.iops_waiter_len = (len + 1) as u8;
+        } else if insert_pos < IO_BYTE_WAITER_CAP {
+            for i in (insert_pos..IO_BYTE_WAITER_CAP - 1).rev() {
+                self.iops_waiters[i + 1] = self.iops_waiters[i];
+            }
+            self.iops_waiters[insert_pos] = (iops_ticket, waiter_id, expires_at_ns);
+        }
     }
 
     fn enqueue_or_refresh_waiter(&mut self, turn_ticket: u64, waiter_id: u64, expires_at_ns: u64) {
@@ -2637,7 +2917,7 @@ impl IoBucketState {
             let cap = Self::byte_burst_cap(bps);
             if !self.byte_initialized {
                 self.byte_initialized = true;
-                self.last_byte_refill_ns = now_ns;
+                self.last_byte_refill_ns = now_ns.max(self.byte_activated_ns);
                 self.byte_rem_num = 0;
                 self.byte_tokens = cap;
             } else {
@@ -2671,7 +2951,7 @@ impl IoBucketState {
             let cap = Self::iops_burst_cap(iops);
             if !self.iops_initialized {
                 self.iops_initialized = true;
-                self.last_iops_refill_ns = now_ns;
+                self.last_iops_refill_ns = now_ns.max(self.iops_activated_ns);
                 self.iops_rem_num = 0;
                 self.iops_tokens = cap;
             } else {
@@ -2694,9 +2974,11 @@ impl IoBucketState {
             }
         } else {
             self.iops_initialized = false;
+            self.iops_activated_ns = 0;
             self.last_iops_refill_ns = 0;
             self.iops_rem_num = 0;
             self.iops_tokens = u64::MAX;
+            self.clear_iops_waiters();
         }
 
         // Expire stale waiter turns so a preempted task cannot wedge siblings.
@@ -2730,11 +3012,13 @@ impl IoBucketState {
             if normalized != self.bps {
                 match (self.bps, normalized) {
                     (None, Some(bps)) => {
-                        // Unlimited -> limited: bump generation and defer initial
-                        // seeding to first refill so synthetic and live clocks align.
+                        // Unlimited -> limited: bump generation and record activation
+                        // lower-bound so an older admission timestamp cannot seed
+                        // pre-activation credit on first refill.
                         self.bps = Some(bps);
                         self.byte_gen = self.byte_gen.wrapping_add(1);
                         self.byte_initialized = false;
+                        self.byte_activated_ns = now_ns;
                         self.last_byte_refill_ns = 0;
                         self.byte_rem_num = 0;
                         self.byte_tokens = 0;
@@ -2758,6 +3042,7 @@ impl IoBucketState {
                         self.bps = None;
                         self.byte_gen = self.byte_gen.wrapping_add(1);
                         self.byte_initialized = false;
+                        self.byte_activated_ns = 0;
                         self.last_byte_refill_ns = 0;
                         self.byte_rem_num = 0;
                         self.byte_tokens = u64::MAX;
@@ -2777,9 +3062,11 @@ impl IoBucketState {
                         self.iops = Some(iops);
                         self.iops_gen = self.iops_gen.wrapping_add(1);
                         self.iops_initialized = false;
+                        self.iops_activated_ns = now_ns;
                         self.last_iops_refill_ns = 0;
                         self.iops_rem_num = 0;
                         self.iops_tokens = 0;
+                        self.clear_iops_waiters();
                     }
                     (Some(old_iops), Some(iops)) => {
                         let new_cap = Self::iops_burst_cap(iops);
@@ -2799,9 +3086,11 @@ impl IoBucketState {
                         self.iops = None;
                         self.iops_gen = self.iops_gen.wrapping_add(1);
                         self.iops_initialized = false;
+                        self.iops_activated_ns = 0;
                         self.last_iops_refill_ns = 0;
                         self.iops_rem_num = 0;
                         self.iops_tokens = u64::MAX;
+                        self.clear_iops_waiters();
                         relaxed = true;
                     }
                     (None, None) => {}
@@ -2867,36 +3156,187 @@ impl IoBucketState {
     }
 }
 
+/// Per-device directional token buckets configured via Linux cgroup v2 `io.max`.
+#[derive(Debug)]
+struct IoDeviceBucketEntry {
+    dev: IoDeviceKey,
+    read: IoBucketState,
+    write: IoBucketState,
+}
+
+impl IoDeviceBucketEntry {
+    fn new(dev: IoDeviceKey) -> Self {
+        Self {
+            dev,
+            read: IoBucketState::new_unlimited(),
+            write: IoBucketState::new_unlimited(),
+        }
+    }
+
+    #[inline]
+    fn bucket_for(&self, op: IoDirection) -> &IoBucketState {
+        match op {
+            IoDirection::Read => &self.read,
+            IoDirection::Write => &self.write,
+        }
+    }
+
+    #[inline]
+    fn bucket_for_mut(&mut self, op: IoDirection) -> &mut IoBucketState {
+        match op {
+            IoDirection::Read => &mut self.read,
+            IoDirection::Write => &mut self.write,
+        }
+    }
+
+    #[inline]
+    fn is_all_unlimited(&self) -> bool {
+        self.read.bps.is_none()
+            && self.read.iops.is_none()
+            && self.write.bps.is_none()
+            && self.write.iops.is_none()
+    }
+
+    fn snapshot(&self) -> IoDeviceLimitSnapshot {
+        IoDeviceLimitSnapshot {
+            dev: self.dev,
+            rbps: self.read.bps,
+            wbps: self.write.bps,
+            riops: self.read.iops,
+            wiops: self.write.iops,
+        }
+    }
+}
+
+/// Combined per-cgroup IO throttle bucket container holding the legacy aggregate
+/// bucket (set by `CgroupLimits`) plus lazily allocated bounded per-device
+/// directional buckets (set by cgroupfs `io.max`).
+#[derive(Debug)]
+struct IoThrottleInner {
+    aggregate: IoBucketState,
+    devices: AdmittedVec<IoDeviceBucketEntry>,
+}
+
+impl core::ops::Deref for IoThrottleInner {
+    type Target = IoBucketState;
+    #[inline]
+    fn deref(&self) -> &IoBucketState {
+        &self.aggregate
+    }
+}
+
+impl core::ops::DerefMut for IoThrottleInner {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut IoBucketState {
+        &mut self.aggregate
+    }
+}
+
+impl IoThrottleInner {
+    const fn new() -> Self {
+        Self {
+            aggregate: IoBucketState::new_unlimited(),
+            devices: AdmittedVec::new(HeapClass::Cgroup),
+        }
+    }
+
+    #[inline]
+    fn device_bucket_mut(
+        &mut self,
+        dev: IoDeviceKey,
+        op: IoDirection,
+    ) -> Option<&mut IoBucketState> {
+        if dev == IoDeviceKey::WILDCARD {
+            return None;
+        }
+        self.devices
+            .as_mut_slice()
+            .iter_mut()
+            .find(|e| e.dev == dev)
+            .map(|e| e.bucket_for_mut(op))
+    }
+
+    #[inline]
+    fn device_bucket(&self, dev: IoDeviceKey, op: IoDirection) -> Option<&IoBucketState> {
+        if dev == IoDeviceKey::WILDCARD {
+            return None;
+        }
+        self.devices
+            .as_slice()
+            .iter()
+            .find(|e| e.dev == dev)
+            .map(|e| e.bucket_for(op))
+    }
+
+    #[inline]
+    fn both_buckets_mut(
+        &mut self,
+        dev: IoDeviceKey,
+        op: IoDirection,
+    ) -> (&mut IoBucketState, Option<&mut IoBucketState>) {
+        let agg = &mut self.aggregate;
+        let dev_b = if dev == IoDeviceKey::WILDCARD {
+            None
+        } else {
+            self.devices
+                .as_mut_slice()
+                .iter_mut()
+                .find(|e| e.dev == dev)
+                .map(|e| e.bucket_for_mut(op))
+        };
+        (agg, dev_b)
+    }
+
+    fn apply_device_limit(
+        &mut self,
+        dev: IoDeviceKey,
+        rbps: Option<Option<u64>>,
+        wbps: Option<Option<u64>>,
+        riops: Option<Option<u64>>,
+        wiops: Option<Option<u64>>,
+        now_ns: u64,
+    ) -> Result<bool, CgroupError> {
+        if let Some(pos) = self.devices.as_slice().iter().position(|e| e.dev == dev) {
+            let entry = &mut self.devices.as_mut_slice()[pos];
+            let r_rel = entry.read.apply_limit(rbps, riops, now_ns);
+            let w_rel = entry.write.apply_limit(wbps, wiops, now_ns);
+            if entry.is_all_unlimited() {
+                let _ = self.devices.remove(pos);
+            }
+            return Ok(r_rel || w_rel);
+        }
+        let mut entry = IoDeviceBucketEntry::new(dev);
+        let r_rel = entry.read.apply_limit(rbps, riops, now_ns);
+        let w_rel = entry.write.apply_limit(wbps, wiops, now_ns);
+        if entry.is_all_unlimited() {
+            return Ok(r_rel || w_rel);
+        }
+        if self.devices.len() >= MAX_IO_DEVICE_LIMITS {
+            return Err(CgroupError::OutOfMemory);
+        }
+        self.devices
+            .try_push(entry)
+            .map_err(|_| CgroupError::OutOfMemory)?;
+        self.devices.as_mut_slice().sort_unstable_by_key(|e| e.dev);
+        Ok(r_rel || w_rel)
+    }
+}
+
 /// Per-cgroup IO throttle state.
 ///
-/// Wraps `IoBucketState` in a mutex for thread-safe access.
+/// Wraps `IoThrottleInner` in a mutex for thread-safe access.
 /// The mutex is only held during token accounting (microsecond-scale),
 /// never while waiting for IO or rescheduling, avoiding deadlock with
 /// filesystem/device locks.
 #[derive(Debug)]
 struct IoThrottleState {
-    state: Mutex<IoBucketState>,
+    state: Mutex<IoThrottleInner>,
 }
 
 impl IoThrottleState {
     const fn new() -> Self {
         Self {
-            state: Mutex::new(IoBucketState {
-                bps: None,
-                iops: None,
-                byte_gen: 0,
-                iops_gen: 0,
-                byte_initialized: false,
-                last_byte_refill_ns: 0,
-                byte_rem_num: 0,
-                byte_tokens: u64::MAX,
-                iops_initialized: false,
-                last_iops_refill_ns: 0,
-                iops_rem_num: 0,
-                iops_tokens: u64::MAX,
-                byte_waiters: [(0, 0, 0); IO_BYTE_WAITER_CAP],
-                byte_waiter_len: 0,
-            }),
+            state: Mutex::new(IoThrottleInner::new()),
         }
     }
 
@@ -2906,7 +3346,24 @@ impl IoThrottleState {
         new_iops: Option<Option<u64>>,
         now_ns: u64,
     ) -> bool {
-        self.state.lock().apply_limit(new_bps, new_iops, now_ns)
+        self.state
+            .lock()
+            .aggregate
+            .apply_limit(new_bps, new_iops, now_ns)
+    }
+
+    fn apply_device_limit(
+        &self,
+        dev: IoDeviceKey,
+        rbps: Option<Option<u64>>,
+        wbps: Option<Option<u64>>,
+        riops: Option<Option<u64>>,
+        wiops: Option<Option<u64>>,
+        now_ns: u64,
+    ) -> Result<bool, CgroupError> {
+        self.state
+            .lock()
+            .apply_device_limit(dev, rbps, wbps, riops, wiops, now_ns)
     }
 }
 
@@ -3067,6 +3524,10 @@ pub struct CgroupNode {
     /// Tracks IO bandwidth and IOPS tokens for the IO controller.
     io_throttle: IoThrottleState,
 
+    /// Interval-based IO PSI stall tracker (avoids overlapping-waiter double-counting
+    /// and accounts `full` pressure when all tasks in this cgroup are stalled).
+    io_psi_tracker: Mutex<IoPsiStallTracker>,
+
     /// Cgroup v2 freezer state (`cgroup.freeze`, hierarchical to all descendants).
     frozen: AtomicBool,
     /// Serializes `self.frozen`, `self.deleted` check, and `ANY_CGROUP_FROZEN` updates
@@ -3125,6 +3586,7 @@ impl CgroupNode {
                 delegate_uid: Mutex::new(None),
                 cpu_quota: CpuQuotaState::new(), // CPU quota tracking
                 io_throttle: IoThrottleState::new(), // IO throttle state
+                io_psi_tracker: Mutex::new(IoPsiStallTracker::new()),
                 frozen: AtomicBool::new(false),
                 freeze_lock: Mutex::new(()),
                 kill_seq: AtomicU64::new(0),
@@ -3588,6 +4050,7 @@ impl CgroupNode {
                 delegate_uid: Mutex::new(None),
                 cpu_quota: CpuQuotaState::new(), // CPU quota tracking
                 io_throttle: IoThrottleState::new(), // IO throttle state
+                io_psi_tracker: Mutex::new(IoPsiStallTracker::new()),
                 frozen: AtomicBool::new(false),
                 freeze_lock: Mutex::new(()),
                 kill_seq: AtomicU64::new(0),
@@ -4192,6 +4655,10 @@ impl CgroupNode {
             }
         }
         if updated.io_max_bytes_per_sec.is_some() || updated.io_max_iops_per_sec.is_some() {
+            // Linux CFTYPE_NOT_ON_ROOT: io.max applies to non-root cgroups only.
+            if self.id == 0 {
+                return Err(CgroupError::InvalidLimit);
+            }
             if !self.controllers.contains(CgroupControllers::IO) {
                 return Err(CgroupError::ControllerDisabled);
             }
@@ -4341,9 +4808,240 @@ impl CgroupNode {
         snap
     }
 
+    /// Configure a Linux cgroup v2 per-device directional `io.max` rule.
+    ///
+    /// Each field is `None` (preserve existing value), `Some(None)` (`"max"` /
+    /// clear limit), or `Some(Some(rate))` (set finite rate > 0).
+    pub fn set_io_max_device_limit(
+        &self,
+        dev: IoDeviceKey,
+        rbps: Option<Option<u64>>,
+        wbps: Option<Option<u64>>,
+        riops: Option<Option<u64>>,
+        wiops: Option<Option<u64>>,
+    ) -> Result<(), CgroupError> {
+        if self.id == 0 || dev == IoDeviceKey::WILDCARD {
+            return Err(CgroupError::InvalidLimit);
+        }
+        if !self.controllers.contains(CgroupControllers::IO) {
+            return Err(CgroupError::ControllerDisabled);
+        }
+        for val in [rbps, wbps, riops, wiops].into_iter().flatten().flatten() {
+            if val == 0 {
+                return Err(CgroupError::InvalidLimit);
+            }
+        }
+        let norm = |opt: Option<Option<u64>>| opt.map(|inner| inner.filter(|&v| v != u64::MAX));
+        let relaxed = self.io_throttle.apply_device_limit(
+            dev,
+            norm(rbps),
+            norm(wbps),
+            norm(riops),
+            norm(wiops),
+            io_throttle_now_ns(),
+        )?;
+        if relaxed {
+            let _ = crate::signal::kernel_kick_reschedule();
+        }
+        Ok(())
+    }
+
+    /// Enforce delegated-subtree ancestor boundaries for a per-device directional
+    /// `io.max` update: a non-root delegate cannot raise or clear a limit past
+    /// any active ancestor's effective limit on that device and direction.
+    pub fn check_io_max_device_boundary(
+        &self,
+        dev: IoDeviceKey,
+        rbps: Option<Option<u64>>,
+        wbps: Option<Option<u64>>,
+        riops: Option<Option<u64>>,
+        wiops: Option<Option<u64>>,
+    ) -> Result<(), CgroupError> {
+        let mut eff_rbps: Option<u64> = None;
+        let mut eff_wbps: Option<u64> = None;
+        let mut eff_riops: Option<u64> = None;
+        let mut eff_wiops: Option<u64> = None;
+        let mut depth: u32 = 0;
+        let mut cursor = self.parent();
+        while let Some(ancestor) = cursor {
+            let inner = ancestor.io_throttle.state.lock();
+            if let Some(v) = inner.aggregate.bps.filter(|&x| x != u64::MAX) {
+                eff_rbps = Some(eff_rbps.map_or(v, |e| e.min(v)));
+                eff_wbps = Some(eff_wbps.map_or(v, |e| e.min(v)));
+            }
+            if let Some(v) = inner.aggregate.iops.filter(|&x| x != u64::MAX) {
+                eff_riops = Some(eff_riops.map_or(v, |e| e.min(v)));
+                eff_wiops = Some(eff_wiops.map_or(v, |e| e.min(v)));
+            }
+            if let Some(entry) = inner.devices.as_slice().iter().find(|e| e.dev == dev) {
+                if let Some(v) = entry.read.bps.filter(|&x| x != u64::MAX) {
+                    eff_rbps = Some(eff_rbps.map_or(v, |e| e.min(v)));
+                }
+                if let Some(v) = entry.write.bps.filter(|&x| x != u64::MAX) {
+                    eff_wbps = Some(eff_wbps.map_or(v, |e| e.min(v)));
+                }
+                if let Some(v) = entry.read.iops.filter(|&x| x != u64::MAX) {
+                    eff_riops = Some(eff_riops.map_or(v, |e| e.min(v)));
+                }
+                if let Some(v) = entry.write.iops.filter(|&x| x != u64::MAX) {
+                    eff_wiops = Some(eff_wiops.map_or(v, |e| e.min(v)));
+                }
+            }
+            drop(inner);
+            if depth >= MAX_CGROUP_DEPTH {
+                break;
+            }
+            depth = depth.saturating_add(1);
+            cursor = ancestor.parent();
+        }
+        let check = |req: Option<Option<u64>>, eff: Option<u64>| -> Result<(), CgroupError> {
+            let Some(req_val) = req else {
+                return Ok(());
+            };
+            let Some(bound) = eff else {
+                return Ok(());
+            };
+            match req_val {
+                None => Err(CgroupError::PermissionDenied),
+                Some(v) if v == u64::MAX || v > bound => Err(CgroupError::PermissionDenied),
+                Some(_) => Ok(()),
+            }
+        };
+        check(rbps, eff_rbps)?;
+        check(wbps, eff_wbps)?;
+        check(riops, eff_riops)?;
+        check(wiops, eff_wiops)?;
+        Ok(())
+    }
+
+    /// Snapshot all configured per-device `io.max` rules (sorted by `(major, minor)`).
+    pub fn io_max_device_rules(&self) -> [Option<IoDeviceLimitSnapshot>; MAX_IO_DEVICE_LIMITS] {
+        let mut out = [None; MAX_IO_DEVICE_LIMITS];
+        let inner = self.io_throttle.state.lock();
+        for (i, entry) in inner
+            .devices
+            .as_slice()
+            .iter()
+            .take(MAX_IO_DEVICE_LIMITS)
+            .enumerate()
+        {
+            out[i] = Some(entry.snapshot());
+        }
+        out
+    }
+
+    /// Snapshot per-device `io.stat` counters (sorted by `(major, minor)`).
+    pub fn io_device_stats_snapshot(&self) -> [Option<IoDeviceStatEntry>; MAX_IO_DEVICE_STATS] {
+        let mut out = [None; MAX_IO_DEVICE_STATS];
+        let stats = self.stats.io_dev_stats.lock();
+        for (i, entry) in stats
+            .as_slice()
+            .iter()
+            .take(MAX_IO_DEVICE_STATS)
+            .enumerate()
+        {
+            out[i] = Some(*entry);
+        }
+        out
+    }
+
+    /// Register a PSI threshold trigger (`some`/`full <stall_us> <window_us>`) on
+    /// this cgroup for `resource`.
+    pub fn register_psi_trigger(
+        &self,
+        resource: PsiResource,
+        is_full: bool,
+        stall_us: u64,
+        window_us: u64,
+    ) -> Result<(), CgroupError> {
+        let now_ns = io_throttle_now_ns();
+        self.stats
+            .psi
+            .resource(resource)
+            .register_trigger(is_full, stall_us, window_us, now_ns)
+    }
+
+    /// Returns `true` if any registered PSI trigger on `(self, resource)` has fired.
+    pub fn has_fired_psi_trigger(&self, resource: PsiResource) -> bool {
+        let now_ns = io_throttle_now_ns();
+        if resource == PsiResource::Io {
+            self.flush_active_io_psi_at(now_ns);
+        }
+        self.stats.psi.resource(resource).evaluate_triggers(now_ns)
+    }
+
+    #[inline]
+    fn io_psi_is_full(&self, stalled_waiters: u32) -> bool {
+        if stalled_waiters == 0 {
+            return false;
+        }
+        let tasks = self.stats.pids_current.load(Ordering::Relaxed).max(1);
+        (stalled_waiters as u64) >= tasks
+    }
+
+    fn flush_active_io_psi_at(&self, now_ns: u64) {
+        let mut tr = self.io_psi_tracker.lock();
+        if tr.stalled_waiters > 0 && now_ns > tr.last_update_ns {
+            let dt = now_ns - tr.last_update_ns;
+            let full_ns = if self.io_psi_is_full(tr.stalled_waiters) {
+                dt
+            } else {
+                0
+            };
+            self.stats.psi.io.record_stall(dt, full_ns);
+            tr.last_update_ns = now_ns;
+        }
+    }
+
+    fn begin_io_psi_stall_at(&self, now_ns: u64) {
+        let mut tr = self.io_psi_tracker.lock();
+        if tr.stalled_waiters > 0 && now_ns > tr.last_update_ns {
+            let dt = now_ns - tr.last_update_ns;
+            let full_ns = if self.io_psi_is_full(tr.stalled_waiters) {
+                dt
+            } else {
+                0
+            };
+            self.stats.psi.io.record_stall(dt, full_ns);
+        }
+        tr.stalled_waiters = tr.stalled_waiters.saturating_add(1);
+        tr.last_update_ns = if tr.stalled_waiters == 1 {
+            now_ns
+        } else {
+            tr.last_update_ns.max(now_ns)
+        };
+    }
+
+    fn end_io_psi_stall_at(&self, now_ns: u64) {
+        let mut recorded = false;
+        {
+            let mut tr = self.io_psi_tracker.lock();
+            if tr.stalled_waiters > 0 {
+                if now_ns > tr.last_update_ns {
+                    let dt = now_ns - tr.last_update_ns;
+                    let full_ns = if self.io_psi_is_full(tr.stalled_waiters) {
+                        dt
+                    } else {
+                        0
+                    };
+                    self.stats.psi.io.record_stall(dt, full_ns);
+                    recorded = true;
+                }
+                tr.stalled_waiters -= 1;
+                tr.last_update_ns = tr.last_update_ns.max(now_ns);
+            }
+        }
+        if recorded && self.stats.psi.io.evaluate_triggers(now_ns) {
+            crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::CgroupPsi(self.id));
+        }
+    }
+
     /// Snapshot per-cgroup PSI metrics (`cpu.pressure`, `memory.pressure`, `io.pressure`).
     pub fn psi_snapshot(&self, resource: PsiResource) -> PsiSnapshot {
         let now_ns = crate::get_ticks().saturating_mul(1_000_000);
+        if resource == PsiResource::Io {
+            self.flush_active_io_psi_at(io_throttle_now_ns());
+        }
         self.stats.psi.resource(resource).snapshot(now_ns)
     }
 
@@ -8294,12 +8992,21 @@ struct IoLevelDebit {
     iops_debit: u64,
     byte_gen: u64,
     iops_gen: u64,
+    dev_byte_debit: u64,
+    dev_iops_debit: u64,
+    dev_byte_gen: u64,
+    dev_iops_gen: u64,
 }
 
-/// Collect the complete IO-controller ancestry chain from `origin` up to root
-/// (`id == 0`), failing if the walk does not terminate at root (e.g. an
-/// orphaned/deleted ancestor).
-fn collect_io_chain_to_root(origin: &CgroupArc) -> Result<CgroupArcChain, CgroupError> {
+/// Collect BOTH:
+/// 1. `io_chain`: IO-controller ancestry chain from `origin` up to root (`id == 0`),
+///    used for `io.max` bucket locking and `io.stat` accounting.
+/// 2. `psi_ancestry`: complete ancestry chain from `origin` up to root INCLUDING
+///    controller-disabled intermediate nodes so PSI settlement never loses
+///    surviving ancestors if an intermediate cgroup is deleted while parked.
+fn collect_io_and_psi_chains_to_root(
+    origin: &CgroupArc,
+) -> Result<(CgroupArcChain, CgroupArcChain), CgroupError> {
     let ancestry = collect_cgroup_ancestry(origin)?;
     if ancestry.len == 0 || ancestry.get(ancestry.len - 1).is_none_or(|n| n.id != 0) {
         return Err(CgroupError::NotFound);
@@ -8310,15 +9017,22 @@ fn collect_io_chain_to_root(origin: &CgroupArc) -> Result<CgroupArcChain, Cgroup
             selected.push(node.clone())?;
         }
     }
-    Ok(selected)
+    Ok((selected, ancestry))
 }
 
-/// Lock all IO buckets in `chain` simultaneously in strict **root-to-leaf**
-/// ancestry order (`chain.len - 1` down to `0`).
+/// Collect the complete IO-controller ancestry chain from `origin` up to root
+/// (`id == 0`), failing if the walk does not terminate at root (e.g. an
+/// orphaned/deleted ancestor).
+fn collect_io_chain_to_root(origin: &CgroupArc) -> Result<CgroupArcChain, CgroupError> {
+    collect_io_and_psi_chains_to_root(origin).map(|(io_chain, _)| io_chain)
+}
+
+/// Lock all IO throttle containers in `chain` simultaneously in strict
+/// **root-to-leaf** ancestry order (`chain.len - 1` down to `0`).
 fn lock_io_chain_root_to_leaf(
     chain: &CgroupArcChain,
-) -> [Option<spin::MutexGuard<'_, IoBucketState>>; CGROUP_CHAIN_CAPACITY] {
-    let mut guards: [Option<spin::MutexGuard<'_, IoBucketState>>; CGROUP_CHAIN_CAPACITY] =
+) -> [Option<spin::MutexGuard<'_, IoThrottleInner>>; CGROUP_CHAIN_CAPACITY] {
+    let mut guards: [Option<spin::MutexGuard<'_, IoThrottleInner>>; CGROUP_CHAIN_CAPACITY] =
         core::array::from_fn(|_| None);
     for index in (0..chain.len).rev() {
         if let Some(cg) = chain.get(index) {
@@ -8328,15 +9042,19 @@ fn lock_io_chain_root_to_leaf(
     guards
 }
 
-/// Remove any queued byte-waiter turn owned by `waiter_id` across `chain`.
+/// Remove any queued byte- or IOPS-waiter turn owned by `waiter_id` across `chain`.
 fn clear_io_priority_waiter(chain: &CgroupArcChain, waiter_id: u64) {
     if waiter_id == 0 || chain.len == 0 {
         return;
     }
     let mut guards = lock_io_chain_root_to_leaf(chain);
     for index in (0..chain.len).rev() {
-        if let Some(bucket) = guards[index].as_deref_mut() {
-            bucket.remove_waiter(waiter_id);
+        if let Some(inner) = guards[index].as_deref_mut() {
+            inner.aggregate.remove_all_waiters(waiter_id);
+            for dev_entry in inner.devices.as_mut_slice().iter_mut() {
+                dev_entry.read.remove_all_waiters(waiter_id);
+                dev_entry.write.remove_all_waiters(waiter_id);
+            }
         }
     }
 }
@@ -8344,6 +9062,8 @@ fn clear_io_priority_waiter(chain: &CgroupArcChain, waiter_id: u64) {
 /// Refund byte/IOPS debits along `chain` in canonical root-to-leaf order.
 fn refund_io_debits(
     chain: &CgroupArcChain,
+    dev: IoDeviceKey,
+    op: IoDirection,
     debits: &[IoLevelDebit; CGROUP_CHAIN_CAPACITY],
     refund_bytes: u64,
     refund_iops: u64,
@@ -8353,32 +9073,100 @@ fn refund_io_debits(
         return;
     }
     let any_debit = (0..chain.len).any(|i| {
-        (refund_bytes > 0 && debits[i].byte_debit > 0)
-            || (refund_iops > 0 && debits[i].iops_debit > 0)
+        (refund_bytes > 0 && (debits[i].byte_debit > 0 || debits[i].dev_byte_debit > 0))
+            || (refund_iops > 0 && (debits[i].iops_debit > 0 || debits[i].dev_iops_debit > 0))
     });
     if !any_debit {
         return;
     }
     let mut guards = lock_io_chain_root_to_leaf(chain);
     for index in (0..chain.len).rev() {
-        let Some(bucket) = guards[index].as_deref_mut() else {
+        let Some(inner) = guards[index].as_deref_mut() else {
             continue;
         };
         let d = debits[index];
         let b_ref = d.byte_debit.min(refund_bytes);
         if b_ref > 0 {
-            bucket.refund_bytes(b_ref, d.byte_gen, now_ns);
+            inner.aggregate.refund_bytes(b_ref, d.byte_gen, now_ns);
         }
         let i_ref = d.iops_debit.min(refund_iops);
         if i_ref > 0 {
-            bucket.refund_iops(i_ref, d.iops_gen, now_ns);
+            inner.aggregate.refund_iops(i_ref, d.iops_gen, now_ns);
         }
+        if let Some(dev_bucket) = inner.device_bucket_mut(dev, op) {
+            let db_ref = d.dev_byte_debit.min(refund_bytes);
+            if db_ref > 0 {
+                dev_bucket.refund_bytes(db_ref, d.dev_byte_gen, now_ns);
+            }
+            let di_ref = d.dev_iops_debit.min(refund_iops);
+            if di_ref > 0 {
+                dev_bucket.refund_iops(di_ref, d.dev_iops_gen, now_ns);
+            }
+        }
+    }
+}
+
+/// Update bounded per-device `io.stat` counters on one cgroup node.
+fn record_device_io_stat(
+    cg: &CgroupNode,
+    dev: IoDeviceKey,
+    rbytes: u64,
+    wbytes: u64,
+    rios: u64,
+    wios: u64,
+    dbytes: u64,
+    dios: u64,
+) {
+    let mut table = cg.stats.io_dev_stats.lock();
+    if let Some(entry) = table.as_mut_slice().iter_mut().find(|e| e.dev == dev) {
+        entry.rbytes = entry.rbytes.saturating_add(rbytes);
+        entry.wbytes = entry.wbytes.saturating_add(wbytes);
+        entry.rios = entry.rios.saturating_add(rios);
+        entry.wios = entry.wios.saturating_add(wios);
+        entry.dbytes = entry.dbytes.saturating_add(dbytes);
+        entry.dios = entry.dios.saturating_add(dios);
+        return;
+    }
+    if table.len() < MAX_IO_DEVICE_STATS {
+        if table
+            .try_push(IoDeviceStatEntry {
+                dev,
+                rbytes,
+                wbytes,
+                rios,
+                wios,
+                dbytes,
+                dios,
+            })
+            .is_ok()
+        {
+            table.as_mut_slice().sort_unstable_by_key(|e| e.dev);
+            return;
+        }
+    }
+    // Table full or heap admission declined: fold into wildcard `0:0` slot if present.
+    if let Some(entry) = table
+        .as_mut_slice()
+        .iter_mut()
+        .find(|e| e.dev == IoDeviceKey::WILDCARD)
+    {
+        entry.rbytes = entry.rbytes.saturating_add(rbytes);
+        entry.wbytes = entry.wbytes.saturating_add(wbytes);
+        entry.rios = entry.rios.saturating_add(rios);
+        entry.wios = entry.wios.saturating_add(wios);
+        entry.dbytes = entry.dbytes.saturating_add(dbytes);
+        entry.dios = entry.dios.saturating_add(dios);
     }
 }
 
 /// Record completed logical I/O statistics along an already-pinned ancestor chain
 /// without touching `CGROUP_REGISTRY`.
-fn record_io_completion_chain(chain: &CgroupArcChain, bytes: u64, op: IoDirection) {
+fn record_io_completion_chain(
+    chain: &CgroupArcChain,
+    dev: IoDeviceKey,
+    bytes: u64,
+    op: IoDirection,
+) {
     if bytes == 0 {
         return;
     }
@@ -8391,6 +9179,7 @@ fn record_io_completion_chain(chain: &CgroupArcChain, bytes: u64, op: IoDirectio
                         .io_read_bytes
                         .fetch_add(bytes, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
                     cgroup.stats.io_read_ios.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+                    record_device_io_stat(cgroup, dev, bytes, 0, 1, 0, 0, 0);
                 }
                 IoDirection::Write => {
                     cgroup
@@ -8398,8 +9187,32 @@ fn record_io_completion_chain(chain: &CgroupArcChain, bytes: u64, op: IoDirectio
                         .io_write_bytes
                         .fetch_add(bytes, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
                     cgroup.stats.io_write_ios.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+                    record_device_io_stat(cgroup, dev, 0, bytes, 0, 1, 0, 0);
                 }
             }
+        }
+    }
+}
+
+/// Record a completed block discard operation (`dbytes`, `dios`) hierarchically.
+pub fn record_io_discard(cgroup_id: CgroupId, dev: IoDeviceKey, bytes: u64) {
+    if bytes == 0 {
+        return;
+    }
+    let Some(origin) = lookup_cgroup(cgroup_id) else {
+        return;
+    };
+    let Ok(chain) = collect_io_chain_to_root(&origin) else {
+        return;
+    };
+    for cgroup in chain.iter() {
+        if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::IO) {
+            cgroup
+                .stats
+                .io_discard_bytes
+                .fetch_add(bytes, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+            cgroup.stats.io_discard_ios.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+            record_device_io_stat(cgroup, dev, 0, 0, 0, 0, bytes, 1);
         }
     }
 }
@@ -8418,6 +9231,7 @@ fn record_io_completion_chain(chain: &CgroupArcChain, bytes: u64, op: IoDirectio
 /// locks so refunding acquires only `io_throttle.state` locks.
 pub struct IoChargeLease {
     origin_id: CgroupId,
+    dev: IoDeviceKey,
     chain: CgroupArcChain,
     debits: [IoLevelDebit; CGROUP_CHAIN_CAPACITY],
     reserved_bytes: u64,
@@ -8440,24 +9254,53 @@ impl IoChargeLease {
         self.reserved_bytes
     }
 
-    /// Settle this lease with the actual number of bytes transferred by the
-    /// backing I/O operation (recording `io.stat` and refunding any unused prefix).
-    pub fn finish(mut self, actual_bytes: u64) {
+    /// Shared settlement implementation used by both production `finish()` and
+    /// deterministic clock-controlled tests.
+    fn finish_at_ns(&mut self, actual_bytes: u64, now_ns: u64) {
+        if self.settled {
+            return;
+        }
         self.settled = true;
         if actual_bytes < self.reserved_bytes {
             let unused_bytes = self.reserved_bytes - actual_bytes;
             let refund_iops = if actual_bytes == 0 { 1 } else { 0 };
             refund_io_debits(
                 &self.chain,
+                self.dev,
+                self.op,
                 &self.debits,
                 unused_bytes,
                 refund_iops,
-                io_throttle_now_ns(),
+                now_ns,
             );
         }
         if actual_bytes > 0 {
-            record_io_completion_chain(&self.chain, actual_bytes, self.op);
+            record_io_completion_chain(&self.chain, self.dev, actual_bytes, self.op);
         }
+    }
+
+    /// Shared cancellation implementation used by both production `Drop` /
+    /// post-admission migration rollback and deterministic tests.
+    fn cancel_at_ns(&mut self, now_ns: u64) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        refund_io_debits(
+            &self.chain,
+            self.dev,
+            self.op,
+            &self.debits,
+            self.reserved_bytes,
+            1,
+            now_ns,
+        );
+    }
+
+    /// Settle this lease with the actual number of bytes transferred by the
+    /// backing I/O operation (recording `io.stat` and refunding any unused prefix).
+    pub fn finish(mut self, actual_bytes: u64) {
+        self.finish_at_ns(actual_bytes, io_throttle_now_ns());
     }
 
     /// Explicitly cancel this lease before submission, refunding all debits.
@@ -8467,53 +9310,27 @@ impl IoChargeLease {
 
     #[cfg(test)]
     fn finish_at(mut self, actual_bytes: u64, now_ns: u64) {
-        self.settled = true;
-        if actual_bytes < self.reserved_bytes {
-            let unused_bytes = self.reserved_bytes - actual_bytes;
-            let refund_iops = if actual_bytes == 0 { 1 } else { 0 };
-            refund_io_debits(&self.chain, &self.debits, unused_bytes, refund_iops, now_ns);
-        }
-        if actual_bytes > 0 {
-            record_io_completion_chain(&self.chain, actual_bytes, self.op);
-        }
+        self.finish_at_ns(actual_bytes, now_ns);
     }
 
     #[cfg(test)]
     fn cancel_at(mut self, now_ns: u64) {
-        self.settled = true;
-        refund_io_debits(&self.chain, &self.debits, self.reserved_bytes, 1, now_ns);
+        self.cancel_at_ns(now_ns);
     }
 }
 
 impl Drop for IoChargeLease {
     fn drop(&mut self) {
-        if !self.settled {
-            self.settled = true;
-            refund_io_debits(
-                &self.chain,
-                &self.debits,
-                self.reserved_bytes,
-                1,
-                io_throttle_now_ns(),
-            );
-        }
+        self.cancel_at_ns(io_throttle_now_ns());
     }
 }
 
-/// Transactional single-shot hierarchical `io.max` charge.
-///
-/// Acquires all IO-enabled ancestor buckets in canonical root-to-leaf order,
-/// refills every level at `now_ns`, validates all levels, and deducts tokens
-/// atomically ONLY if every level succeeds.
-///
-/// Returns `IoThrottleStatus::NeedsReservation` (without deducting tokens) if
-/// `bytes` exceeds any active level's burst capacity (`bps * IO_BURST_SECS`);
-/// callers with oversized requests should use [`acquire_io_lease`] or
-/// [`wait_for_io_window`].
-pub fn charge_io(
+/// Transactional single-shot hierarchical `io.max` charge for an explicit device.
+pub fn charge_io_for_device(
     cgroup_id: CgroupId,
+    dev: IoDeviceKey,
     bytes: u64,
-    _op: IoDirection,
+    op: IoDirection,
     now_ns: u64,
 ) -> IoThrottleStatus {
     if bytes == 0 {
@@ -8531,33 +9348,46 @@ pub fn charge_io(
     let mut any_limited = false;
     let mut overall_throttle_until: u64 = 0;
 
-    for index in (0..chain.len).rev() {
-        let Some(bucket) = guards[index].as_deref_mut() else {
-            continue;
-        };
+    let check_bucket = |bucket: &mut IoBucketState,
+                        any_lim: &mut bool,
+                        until: &mut u64|
+     -> Result<(), IoThrottleStatus> {
         bucket.refill(now_ns);
-
         if let Some(bps) = bucket.bps.filter(|&v| v > 0) {
-            any_limited = true;
+            *any_lim = true;
             if bytes > IoBucketState::byte_burst_cap(bps) {
-                return IoThrottleStatus::NeedsReservation;
+                return Err(IoThrottleStatus::NeedsReservation);
             }
             if bucket.has_waiters() {
-                let until =
-                    bucket.byte_wait_until(bps, bucket.byte_tokens.saturating_add(1), now_ns);
-                overall_throttle_until =
-                    overall_throttle_until.max(until.max(now_ns.saturating_add(1_000)));
+                let w = bucket.byte_wait_until(bps, bucket.byte_tokens.saturating_add(1), now_ns);
+                *until = (*until).max(w.max(now_ns.saturating_add(1_000)));
             } else if bucket.byte_tokens < bytes {
-                overall_throttle_until =
-                    overall_throttle_until.max(bucket.byte_wait_until(bps, bytes, now_ns));
+                *until = (*until).max(bucket.byte_wait_until(bps, bytes, now_ns));
             }
         }
-
         if let Some(iops) = bucket.iops.filter(|&v| v > 0) {
-            any_limited = true;
-            if bucket.iops_tokens == 0 {
-                overall_throttle_until =
-                    overall_throttle_until.max(bucket.iops_wait_until(iops, now_ns));
+            *any_lim = true;
+            if bucket.has_iops_waiters() {
+                let w = bucket.iops_wait_until(iops, now_ns);
+                *until = (*until).max(w.max(now_ns.saturating_add(1_000)));
+            } else if bucket.iops_tokens == 0 {
+                *until = (*until).max(bucket.iops_wait_until(iops, now_ns));
+            }
+        }
+        Ok(())
+    };
+
+    for index in (0..chain.len).rev() {
+        let Some(inner) = guards[index].as_deref_mut() else {
+            continue;
+        };
+        let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+        if let Err(status) = check_bucket(agg, &mut any_limited, &mut overall_throttle_until) {
+            return status;
+        }
+        if let Some(db) = dev_b {
+            if let Err(status) = check_bucket(db, &mut any_limited, &mut overall_throttle_until) {
+                return status;
             }
         }
     }
@@ -8571,25 +9401,46 @@ pub fn charge_io(
 
     // All levels satisfied under their simultaneous locks: commit atomically.
     for index in (0..chain.len).rev() {
-        let Some(bucket) = guards[index].as_deref_mut() else {
+        let Some(inner) = guards[index].as_deref_mut() else {
             continue;
         };
-        if bucket.bps.is_some_and(|v| v > 0) {
-            bucket.byte_tokens = bucket.byte_tokens.saturating_sub(bytes);
+        let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+        if agg.bps.is_some_and(|v| v > 0) {
+            agg.byte_tokens = agg.byte_tokens.saturating_sub(bytes);
         }
-        if bucket.iops.is_some_and(|v| v > 0) {
-            bucket.iops_tokens = bucket.iops_tokens.saturating_sub(1);
+        if agg.iops.is_some_and(|v| v > 0) {
+            agg.iops_tokens = agg.iops_tokens.saturating_sub(1);
+        }
+        if let Some(db) = dev_b {
+            if db.bps.is_some_and(|v| v > 0) {
+                db.byte_tokens = db.byte_tokens.saturating_sub(bytes);
+            }
+            if db.iops.is_some_and(|v| v > 0) {
+                db.iops_tokens = db.iops_tokens.saturating_sub(1);
+            }
         }
     }
 
     IoThrottleStatus::Allowed
 }
 
-/// Opportunistic nonblocking admission for speculative I/O (e.g. adaptive
-/// readahead): returns `Some(IoChargeLease)` only if tokens are immediately
-/// available across the entire ancestor chain without sleeping.
-pub fn try_acquire_io_lease_nonblocking(
+/// Transactional single-shot hierarchical `io.max` charge (wildcard/aggregate device).
+pub fn charge_io(
     cgroup_id: CgroupId,
+    bytes: u64,
+    op: IoDirection,
+    now_ns: u64,
+) -> IoThrottleStatus {
+    charge_io_for_device(cgroup_id, IoDeviceKey::WILDCARD, bytes, op, now_ns)
+}
+
+/// Opportunistic nonblocking admission for speculative I/O (e.g. adaptive
+/// readahead) or non-sleeping contexts (e.g. nested demand faults under OFD lock):
+/// returns `Some(IoChargeLease)` only if tokens are immediately available across
+/// the entire ancestor chain without sleeping.
+pub fn try_acquire_io_lease_nonblocking_for_device(
+    cgroup_id: CgroupId,
+    dev: IoDeviceKey,
     bytes: u64,
     op: IoDirection,
 ) -> Option<IoChargeLease> {
@@ -8602,47 +9453,85 @@ pub fn try_acquire_io_lease_nonblocking(
     let mut guards = lock_io_chain_root_to_leaf(&chain);
     let mut debits = [IoLevelDebit::default(); CGROUP_CHAIN_CAPACITY];
 
-    for index in (0..chain.len).rev() {
-        let bucket = guards[index].as_deref_mut()?;
+    let bucket_ready = |bucket: &mut IoBucketState| -> bool {
         bucket.refill(now_ns);
         if let Some(bps) = bucket.bps.filter(|&v| v > 0) {
             if bytes > IoBucketState::byte_burst_cap(bps)
                 || bucket.has_waiters()
                 || bucket.byte_tokens < bytes
             {
-                return None;
+                return false;
             }
         }
-        if bucket.iops.is_some_and(|v| v > 0) && bucket.iops_tokens == 0 {
+        if bucket.iops.is_some_and(|v| v > 0)
+            && (bucket.has_iops_waiters() || bucket.iops_tokens == 0)
+        {
+            return false;
+        }
+        true
+    };
+
+    for index in (0..chain.len).rev() {
+        let inner = guards[index].as_deref_mut()?;
+        let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+        if !bucket_ready(agg) {
             return None;
+        }
+        if let Some(db) = dev_b {
+            if !bucket_ready(db) {
+                return None;
+            }
         }
     }
 
     for index in (0..chain.len).rev() {
-        let Some(bucket) = guards[index].as_deref_mut() else {
+        let Some(inner) = guards[index].as_deref_mut() else {
             continue;
         };
-        if bucket.bps.is_some_and(|v| v > 0) {
-            bucket.byte_tokens = bucket.byte_tokens.saturating_sub(bytes);
+        let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+        if agg.bps.is_some_and(|v| v > 0) {
+            agg.byte_tokens = agg.byte_tokens.saturating_sub(bytes);
             debits[index].byte_debit = bytes;
-            debits[index].byte_gen = bucket.byte_gen;
+            debits[index].byte_gen = agg.byte_gen;
         }
-        if bucket.iops.is_some_and(|v| v > 0) {
-            bucket.iops_tokens = bucket.iops_tokens.saturating_sub(1);
+        if agg.iops.is_some_and(|v| v > 0) {
+            agg.iops_tokens = agg.iops_tokens.saturating_sub(1);
             debits[index].iops_debit = 1;
-            debits[index].iops_gen = bucket.iops_gen;
+            debits[index].iops_gen = agg.iops_gen;
+        }
+        if let Some(db) = dev_b {
+            if db.bps.is_some_and(|v| v > 0) {
+                db.byte_tokens = db.byte_tokens.saturating_sub(bytes);
+                debits[index].dev_byte_debit = bytes;
+                debits[index].dev_byte_gen = db.byte_gen;
+            }
+            if db.iops.is_some_and(|v| v > 0) {
+                db.iops_tokens = db.iops_tokens.saturating_sub(1);
+                debits[index].dev_iops_debit = 1;
+                debits[index].dev_iops_gen = db.iops_gen;
+            }
         }
     }
     drop(guards);
 
     Some(IoChargeLease {
         origin_id: origin.id,
+        dev,
         chain,
         debits,
         reserved_bytes: bytes,
         op,
         settled: false,
     })
+}
+
+/// Opportunistic nonblocking admission (wildcard/aggregate device).
+pub fn try_acquire_io_lease_nonblocking(
+    cgroup_id: CgroupId,
+    bytes: u64,
+    op: IoDirection,
+) -> Option<IoChargeLease> {
+    try_acquire_io_lease_nonblocking_for_device(cgroup_id, IoDeviceKey::WILDCARD, bytes, op)
 }
 
 #[inline]
@@ -8654,6 +9543,20 @@ fn io_throttle_now_ns() -> u64 {
 fn io_throttle_fatal_signal_pending() -> bool {
     crate::process::current_pid().is_some_and(|pid| {
         crate::process::wait_should_abort(pid) || crate::signal::has_pending_sigkill(pid)
+    })
+}
+
+#[inline]
+#[cfg(not(test))]
+fn io_throttle_sleep_should_wake() -> bool {
+    if io_throttle_fatal_signal_pending() {
+        return true;
+    }
+    crate::process::current_pid().is_some_and(|pid| {
+        crate::process::with_process_ref(pid, |proc_arc| {
+            proc_arc.lock().has_pending_ptrace_wakeup()
+        })
+        .unwrap_or(false)
     })
 }
 
@@ -8748,15 +9651,16 @@ fn sleep_io_throttle_until(until_ns: u64, _now_ns: u64) {
             sleep_guard.arm_tick(wake_tick);
         }
 
-        // Re-check fatal signals AFTER publishing sleep deadlines/killable mode
-        // so a concurrent SIGKILL published just before arming is never lost.
-        if io_throttle_fatal_signal_pending() {
+        // Re-check fatal signals and pending ptrace delivery AFTER publishing
+        // sleep deadlines/killable mode so neither SIGKILL nor a traced signal
+        // arriving just before arming is ever lost until slice expiry.
+        if io_throttle_sleep_should_wake() {
             return;
         }
 
         crate::scheduler_hook::force_reschedule();
 
-        if crate::time::monotonic_ns() < deadline_mono && !io_throttle_fatal_signal_pending() {
+        if crate::time::monotonic_ns() < deadline_mono && !io_throttle_sleep_should_wake() {
             if crate::hrtimer::is_highres_active() {
                 x86_64::instructions::interrupts::disable();
                 // Inside IRQ-disabled window: NEVER acquire blocking locks.
@@ -8794,13 +9698,227 @@ fn sleep_io_throttle_until(until_ns: u64, _now_ns: u64) {
     }
 }
 
-fn note_io_throttle_event(chain: &CgroupArcChain, throttled_mask: &mut u64, index: usize) {
-    let bit = 1u64 << (index as u32);
-    if (*throttled_mask & bit) == 0 {
-        *throttled_mask |= bit;
-        if let Some(cg) = chain.get(index) {
-            // lint-fetch-add: allow (statistics counter)
-            cg.stats.io_throttle_events.fetch_add(1, Ordering::Relaxed);
+fn note_io_throttle_event_unique(
+    counted_ids: &mut [CgroupId; CGROUP_CHAIN_CAPACITY],
+    counted_len: &mut usize,
+    cg: &CgroupNode,
+) {
+    let id = cg.id;
+    let len = (*counted_len).min(CGROUP_CHAIN_CAPACITY);
+    if counted_ids[..len].contains(&id) {
+        return;
+    }
+    if len < CGROUP_CHAIN_CAPACITY {
+        counted_ids[len] = id;
+        *counted_len = len + 1;
+        // lint-fetch-add: allow (statistics counter)
+        cg.stats.io_throttle_events.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Fixed-size PID-keyed table marking tasks currently holding a sleepable OFD
+/// position lock (`FileHandle::read_with_commit` / `read_uninit_with_commit`) so
+/// any nested demand-paging `io.max` admission NEVER sleeps while holding the
+/// OFD lock. Instead, it attempts non-blocking admission and, if throttled,
+/// records the deferred wait/fault range so the outer read drops the OFD lock,
+/// resolves the wait/fault outside the OFD lock, and retries.
+const MAX_NONBLOCK_IO_THROTTLE_SCOPES: usize = 64;
+#[derive(Clone, Copy)]
+struct NonBlockIoScopeSlot {
+    pid: crate::process::ProcessId,
+    depth: u32,
+    hit_would_block: bool,
+    wait_until_ns: u64,
+    deferred_va: usize,
+    deferred_len: usize,
+    deferred_write: bool,
+}
+impl NonBlockIoScopeSlot {
+    const fn empty() -> Self {
+        Self {
+            pid: 0,
+            depth: 0,
+            hit_would_block: false,
+            wait_until_ns: 0,
+            deferred_va: 0,
+            deferred_len: 0,
+            deferred_write: false,
+        }
+    }
+}
+static NONBLOCK_IO_THROTTLE_ACTIVE: AtomicU32 = AtomicU32::new(0);
+static NONBLOCK_IO_THROTTLE_SCOPES: Mutex<[NonBlockIoScopeSlot; MAX_NONBLOCK_IO_THROTTLE_SCOPES]> =
+    Mutex::new([NonBlockIoScopeSlot::empty(); MAX_NONBLOCK_IO_THROTTLE_SCOPES]);
+
+/// Deferred nested demand-fault throttle state captured while a
+/// [`NonBlockingIoThrottleGuard`] prevented sleeping under an OFD lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeferredNestedIoThrottle {
+    pub wait_until_ns: u64,
+    pub user_range: Option<(usize, usize, bool)>,
+}
+
+/// Returns `true` when the current task must NOT enter blocking `io.max` sleep
+/// (e.g. while holding a sleepable OFD position lock across `copyout`).
+#[inline]
+pub fn in_nonblocking_io_throttle_scope() -> bool {
+    if NONBLOCK_IO_THROTTLE_ACTIVE.load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let Some(pid) = crate::process::io_task_slot_pid() else {
+        return false;
+    };
+    let table = NONBLOCK_IO_THROTTLE_SCOPES.lock();
+    table.iter().any(|s| s.pid == pid && s.depth > 0)
+}
+
+/// Record that a nested demand-fault `io.max` admission hit throttling inside
+/// a [`NonBlockingIoThrottleGuard`] and deferred sleeping until `wait_until_ns`.
+pub fn note_nonblocking_io_throttle_deferred(wait_until_ns: u64) {
+    if NONBLOCK_IO_THROTTLE_ACTIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(pid) = crate::process::io_task_slot_pid() else {
+        return;
+    };
+    let mut table = NONBLOCK_IO_THROTTLE_SCOPES.lock();
+    for slot in table.iter_mut() {
+        if slot.pid == pid && slot.depth > 0 {
+            slot.hit_would_block = true;
+            slot.wait_until_ns = slot.wait_until_ns.max(wait_until_ns);
+            break;
+        }
+    }
+}
+
+/// Record the user virtual address range whose demand fault was deferred inside
+/// a [`NonBlockingIoThrottleGuard`] so the outer caller can prefault it after
+/// dropping its OFD position lock.
+pub fn note_nonblocking_io_throttle_user_range(va: usize, len: usize, write: bool) {
+    if NONBLOCK_IO_THROTTLE_ACTIVE.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let Some(pid) = crate::process::io_task_slot_pid() else {
+        return;
+    };
+    let mut table = NONBLOCK_IO_THROTTLE_SCOPES.lock();
+    for slot in table.iter_mut() {
+        if slot.pid == pid && slot.depth > 0 && slot.hit_would_block {
+            slot.deferred_va = va;
+            slot.deferred_len = len;
+            slot.deferred_write = write;
+            break;
+        }
+    }
+}
+
+/// Sleep killably for one throttle window outside any VFS/OFD lock (used after
+/// releasing an OFD position lock when a nested demand fault deferred throttling).
+/// Returns `Ok(())` after the wait slice or `Err(IoThrottleStatus::Interrupted)`
+/// if a fatal signal became pending.
+pub fn sleep_deferred_io_throttle_outside_locks(
+    wait_until_ns: u64,
+) -> Result<(), IoThrottleStatus> {
+    if io_throttle_fatal_signal_pending() {
+        return Err(IoThrottleStatus::Interrupted);
+    }
+    let now_ns = io_throttle_now_ns();
+    if wait_until_ns <= now_ns {
+        return Ok(());
+    }
+    if !crate::process::current_task_can_sleep_for_io() {
+        return Err(IoThrottleStatus::WouldBlock);
+    }
+    sleep_io_throttle_until(wait_until_ns, now_ns);
+    if io_throttle_fatal_signal_pending() {
+        return Err(IoThrottleStatus::Interrupted);
+    }
+    Ok(())
+}
+
+/// RAII guard preventing nested demand-paging `io.max` throttling from sleeping
+/// while the caller holds an OFD position lock.
+pub struct NonBlockingIoThrottleGuard {
+    pid: crate::process::ProcessId,
+}
+
+impl NonBlockingIoThrottleGuard {
+    pub fn try_enter() -> Result<Self, crate::syscall::SyscallError> {
+        let pid = crate::process::io_task_slot_pid().ok_or(crate::syscall::SyscallError::ESRCH)?;
+        let mut table = NONBLOCK_IO_THROTTLE_SCOPES.lock();
+        for slot in table.iter_mut() {
+            if slot.pid == pid {
+                slot.depth = slot
+                    .depth
+                    .checked_add(1)
+                    .ok_or(crate::syscall::SyscallError::EAGAIN)?;
+                slot.hit_would_block = false;
+                slot.wait_until_ns = 0;
+                slot.deferred_va = 0;
+                slot.deferred_len = 0;
+                slot.deferred_write = false;
+                return Ok(Self { pid });
+            }
+        }
+        for slot in table.iter_mut() {
+            if slot.pid == 0 {
+                *slot = NonBlockIoScopeSlot {
+                    pid,
+                    depth: 1,
+                    hit_would_block: false,
+                    wait_until_ns: 0,
+                    deferred_va: 0,
+                    deferred_len: 0,
+                    deferred_write: false,
+                };
+                // lint-fetch-add: allow (bounded active scope count <= MAX_NONBLOCK_IO_THROTTLE_SCOPES)
+                NONBLOCK_IO_THROTTLE_ACTIVE.fetch_add(1, Ordering::AcqRel);
+                return Ok(Self { pid });
+            }
+        }
+        Err(crate::syscall::SyscallError::EAGAIN)
+    }
+
+    pub fn take_deferred(&self) -> Option<DeferredNestedIoThrottle> {
+        let mut table = NONBLOCK_IO_THROTTLE_SCOPES.lock();
+        for slot in table.iter_mut() {
+            if slot.pid == self.pid && slot.depth > 0 {
+                if !slot.hit_would_block {
+                    return None;
+                }
+                let out = DeferredNestedIoThrottle {
+                    wait_until_ns: slot.wait_until_ns,
+                    user_range: if slot.deferred_len > 0 {
+                        Some((slot.deferred_va, slot.deferred_len, slot.deferred_write))
+                    } else {
+                        None
+                    },
+                };
+                slot.hit_would_block = false;
+                slot.wait_until_ns = 0;
+                slot.deferred_va = 0;
+                slot.deferred_len = 0;
+                slot.deferred_write = false;
+                return Some(out);
+            }
+        }
+        None
+    }
+}
+
+impl Drop for NonBlockingIoThrottleGuard {
+    fn drop(&mut self) {
+        let mut table = NONBLOCK_IO_THROTTLE_SCOPES.lock();
+        for slot in table.iter_mut() {
+            if slot.pid == self.pid {
+                if slot.depth > 1 {
+                    slot.depth -= 1;
+                } else {
+                    *slot = NonBlockIoScopeSlot::empty();
+                    NONBLOCK_IO_THROTTLE_ACTIVE.fetch_sub(1, Ordering::AcqRel);
+                }
+                break;
+            }
         }
     }
 }
@@ -8884,49 +10002,60 @@ impl Drop for PreAdmittedIoScopeGuard {
 /// automatically refunds any already-reserved bytes and releases any waiter turn on drop.
 struct PartialIoReservation {
     origin_id: CgroupId,
-    /// Strong reference to the actual originating cgroup (even when its own IO
-    /// controller is disabled) so hierarchical IO PSI starts at the true origin.
-    origin: CgroupArc,
+    dev: IoDeviceKey,
+    op: IoDirection,
+    /// Complete pinned ancestry from `origin` up to root (including controller-
+    /// disabled intermediate nodes) so PSI settlement never loses surviving
+    /// ancestors if an intermediate cgroup is deleted while parked.
+    psi_ancestry: CgroupArcChain,
     chain: CgroupArcChain,
     debits: [IoLevelDebit; CGROUP_CHAIN_CAPACITY],
-    /// Snapshot of every participating level's `byte_gen` (including unlimited
-    /// ancestors) captured before bytes are reserved so enabling a previously
-    /// unlimited ancestor mid-reservation cleanly restarts from zero.
-    initial_byte_gens: [u64; CGROUP_CHAIN_CAPACITY],
+    /// Snapshot of every participating level's `(agg_byte_gen, dev_byte_gen)`
+    /// (including unlimited ancestors) captured before bytes are reserved so
+    /// enabling a previously unlimited ancestor or device limit mid-reservation
+    /// cleanly restarts from zero.
+    initial_byte_gens: [(u64, u64); CGROUP_CHAIN_CAPACITY],
     gens_captured: bool,
     reserved_bytes: u64,
-    throttled_mask: u64,
     waiter_id: u64,
     settled: bool,
 }
 
 impl PartialIoReservation {
-    fn new(origin: CgroupArc, chain: CgroupArcChain, waiter_id: u64) -> Self {
-        let origin_id = origin.id;
+    fn new(
+        origin_id: CgroupId,
+        dev: IoDeviceKey,
+        op: IoDirection,
+        chain: CgroupArcChain,
+        psi_ancestry: CgroupArcChain,
+        waiter_id: u64,
+    ) -> Self {
         Self {
             origin_id,
-            origin,
+            dev,
+            op,
+            psi_ancestry,
             chain,
             debits: [IoLevelDebit::default(); CGROUP_CHAIN_CAPACITY],
-            initial_byte_gens: [0; CGROUP_CHAIN_CAPACITY],
+            initial_byte_gens: [(0, 0); CGROUP_CHAIN_CAPACITY],
             gens_captured: false,
             reserved_bytes: 0,
-            throttled_mask: 0,
             waiter_id,
             settled: false,
         }
     }
 
-    fn into_lease(mut self, total_bytes: u64, op: IoDirection) -> IoChargeLease {
+    fn into_lease(mut self, total_bytes: u64) -> IoChargeLease {
         self.settled = true;
         clear_io_priority_waiter(&self.chain, self.waiter_id);
         let chain = core::mem::replace(&mut self.chain, CgroupArcChain::empty());
         IoChargeLease {
             origin_id: self.origin_id,
+            dev: self.dev,
             chain,
             debits: self.debits,
             reserved_bytes: total_bytes,
-            op,
+            op: self.op,
             settled: false,
         }
     }
@@ -8936,7 +10065,15 @@ impl PartialIoReservation {
             self.settled = true;
             clear_io_priority_waiter(&self.chain, self.waiter_id);
             if self.reserved_bytes > 0 {
-                refund_io_debits(&self.chain, &self.debits, self.reserved_bytes, 0, now_ns);
+                refund_io_debits(
+                    &self.chain,
+                    self.dev,
+                    self.op,
+                    &self.debits,
+                    self.reserved_bytes,
+                    0,
+                    now_ns,
+                );
                 self.reserved_bytes = 0;
             }
         }
@@ -8945,19 +10082,7 @@ impl PartialIoReservation {
 
 impl Drop for PartialIoReservation {
     fn drop(&mut self) {
-        if !self.settled {
-            self.settled = true;
-            clear_io_priority_waiter(&self.chain, self.waiter_id);
-            if self.reserved_bytes > 0 {
-                refund_io_debits(
-                    &self.chain,
-                    &self.debits,
-                    self.reserved_bytes,
-                    0,
-                    io_throttle_now_ns(),
-                );
-            }
-        }
+        self.cancel_at(io_throttle_now_ns());
     }
 }
 
@@ -8979,42 +10104,101 @@ pub enum AsyncIoStep {
 /// both synchronous `acquire_io_lease*` callers and asynchronous parked
 /// `io_uring` `io-wq` jobs.
 ///
-/// Dropping a pending `AsyncIoReservation` automatically releases its FIFO
-/// waiter turn and refunds any partially reserved bytes **exactly once**.
+/// Dropping a pending `AsyncIoReservation` automatically settles any active
+/// IO PSI stall interval, releases its FIFO waiter turns, and refunds any
+/// partially reserved bytes **exactly once**.
 static NEXT_IO_TURN_TICKET: AtomicU64 = AtomicU64::new(1);
 
 pub struct AsyncIoReservation {
     bytes: u64,
     op: IoDirection,
+    dev: IoDeviceKey,
     partial: Option<PartialIoReservation>,
     waiter_id: u64,
     turn_ticket: u64,
+    /// Fixed FIFO priority ticket for IOPS contention (never rotated on byte
+    /// progress so older contenders cannot be starved on IOPS-limited buckets).
+    iops_ticket: u64,
+    /// Request-level throttle-event deduplication set keyed by `CgroupId`,
+    /// preserved across byte-generation restarts and migrations so a single
+    /// request increments each blocking cgroup's `io_throttle_events` at most once.
+    counted_throttle_cgroups: [CgroupId; CGROUP_CHAIN_CAPACITY],
+    counted_throttle_len: usize,
+    /// True while this reservation is currently counted in `io_psi_tracker` across
+    /// `partial.psi_ancestry`.
+    stalled_active: bool,
 }
 
 impl AsyncIoReservation {
-    /// Create a fresh reservation for `bytes` in direction `op`.
-    pub fn new(bytes: u64, op: IoDirection) -> Self {
+    /// Create a fresh reservation for `bytes` in direction `op` on `dev`.
+    pub fn new_for_device(bytes: u64, op: IoDirection, dev: IoDeviceKey) -> Self {
         let waiter_id = NEXT_IO_WAITER_ID.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (monotonic waiter ID)
         let turn_ticket = NEXT_IO_TURN_TICKET.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (monotonic fairness ticket)
         Self {
             bytes,
             op,
+            dev,
             partial: None,
             waiter_id,
             turn_ticket,
+            iops_ticket: turn_ticket,
+            counted_throttle_cgroups: [0; CGROUP_CHAIN_CAPACITY],
+            counted_throttle_len: 0,
+            stalled_active: false,
+        }
+    }
+
+    /// Create a fresh reservation for `bytes` in direction `op` (wildcard/aggregate device).
+    pub fn new(bytes: u64, op: IoDirection) -> Self {
+        Self::new_for_device(bytes, op, IoDeviceKey::WILDCARD)
+    }
+
+    /// Enter interval-based IO PSI stall tracking across the full pinned ancestry
+    /// (including controller-disabled intermediate nodes). Overlapping stalls
+    /// from concurrent waiters advance `some_total` once per wall-clock interval,
+    /// and `full_total` advances whenever all active tasks in a cgroup are stalled.
+    pub fn begin_stall_at(&mut self, now_ns: u64) {
+        if self.stalled_active {
+            return;
+        }
+        if let Some(ref p) = self.partial {
+            for cg in p.psi_ancestry.iter() {
+                cg.begin_io_psi_stall_at(now_ns);
+            }
+            self.stalled_active = true;
+        }
+    }
+
+    /// Leave interval-based IO PSI stall tracking at `now_ns`, flushing the final
+    /// elapsed stall slice into every pinned ancestor without double-counting.
+    pub fn end_stall_at(&mut self, now_ns: u64) {
+        if !self.stalled_active {
+            return;
+        }
+        self.stalled_active = false;
+        if let Some(ref p) = self.partial {
+            for cg in p.psi_ancestry.iter() {
+                cg.end_io_psi_stall_at(now_ns);
+            }
         }
     }
 
     /// Record actual measured monotonic stall time onto the originating cgroup
-    /// and its ancestors' IO PSI (`some_ns`, `full_ns = 0`), including an origin
-    /// whose own IO controller is disabled beneath an IO-limited ancestor.
-    pub fn record_stall_ns(&self, stall_ns: u64) {
+    /// and its full pinned ancestry's IO PSI (convenience wrapper over interval
+    /// tracking for callers passing explicit duration).
+    pub fn record_stall_ns(&mut self, stall_ns: u64) {
         if stall_ns == 0 {
             return;
         }
-        if let Some(ref p) = self.partial {
-            record_psi_stall_hierarchical(&p.origin, PsiResource::Io, stall_ns, 0);
+        if self.stalled_active {
+            let now_ns = io_throttle_now_ns();
+            self.end_stall_at(now_ns);
+            return;
         }
+        let end_ns = io_throttle_now_ns().max(stall_ns);
+        let start_ns = end_ns.saturating_sub(stall_ns);
+        self.begin_stall_at(start_ns);
+        self.end_stall_at(end_ns);
     }
 
     /// Relinquish any FIFO waiter turns across the pinned chain without canceling
@@ -9027,6 +10211,7 @@ impl AsyncIoReservation {
 
     /// Explicitly cancel and refund any partial reservation at `now_ns`.
     pub fn cancel_at(&mut self, now_ns: u64) {
+        self.end_stall_at(now_ns);
         if let Some(mut p) = self.partial.take() {
             p.cancel_at(now_ns);
         }
@@ -9040,11 +10225,12 @@ impl AsyncIoReservation {
     /// Advance this reservation by one non-blocking step at explicit `now_ns`,
     /// re-binding cleanly if `cgid` changed due to task migration or if any
     /// participating ancestor's `byte_gen` changed (including enabling a
-    /// previously unlimited ancestor).
+    /// previously unlimited ancestor or per-device rule).
     pub fn try_advance_at(&mut self, cgid: CgroupId, now_ns: u64) -> AsyncIoStep {
         // Bound same-timestamp restart loops (e.g. concurrent limit reconfig storms).
         for _ in 0..4 {
             if self.partial.as_ref().is_some_and(|p| p.origin_id != cgid) {
+                self.end_stall_at(now_ns);
                 if let Some(mut old) = self.partial.take() {
                     old.cancel_at(now_ns);
                 }
@@ -9059,10 +10245,17 @@ impl AsyncIoReservation {
                     };
                     cg
                 };
-                let Ok(chain) = collect_io_chain_to_root(&origin) else {
+                let Ok((chain, psi_ancestry)) = collect_io_and_psi_chains_to_root(&origin) else {
                     return AsyncIoStep::OriginMissing;
                 };
-                self.partial = Some(PartialIoReservation::new(origin, chain, self.waiter_id));
+                self.partial = Some(PartialIoReservation::new(
+                    origin.id,
+                    self.dev,
+                    self.op,
+                    chain,
+                    psi_ancestry,
+                    self.waiter_id,
+                ));
             }
 
             let res = self
@@ -9071,7 +10264,10 @@ impl AsyncIoReservation {
                 .expect("partial reservation initialized");
             let waiter_id = self.waiter_id;
             let mut turn_ticket = self.turn_ticket;
+            let iops_ticket = self.iops_ticket;
             let bytes = self.bytes;
+            let dev = self.dev;
+            let op = self.op;
             let mut restart_for_gen_change = false;
             let mut admitted = false;
             let mut wait_until: u64 = 0;
@@ -9088,42 +10284,59 @@ impl AsyncIoReservation {
                 let mut blocked_by_head_mask: u64 = 0;
 
                 for index in (0..res.chain.len).rev() {
-                    let Some(bucket) = guards[index].as_deref_mut() else {
+                    let Some(inner) = guards[index].as_deref_mut() else {
                         continue;
                     };
-                    bucket.refill(now_ns);
+                    let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+                    agg.refill(now_ns);
+                    let cur_dev_gen = if let Some(db) = dev_b {
+                        db.refill(now_ns);
+                        db.byte_gen
+                    } else {
+                        0
+                    };
 
                     if !res.gens_captured || res.reserved_bytes == 0 {
-                        res.initial_byte_gens[index] = bucket.byte_gen;
-                    } else if res.initial_byte_gens[index] != bucket.byte_gen
+                        res.initial_byte_gens[index] = (agg.byte_gen, cur_dev_gen);
+                    } else if res.initial_byte_gens[index] != (agg.byte_gen, cur_dev_gen)
                         || (res.debits[index].byte_debit > 0
-                            && res.debits[index].byte_gen != bucket.byte_gen)
+                            && res.debits[index].byte_gen != agg.byte_gen)
+                        || (res.debits[index].dev_byte_debit > 0
+                            && res.debits[index].dev_byte_gen != cur_dev_gen)
                     {
                         // Any participating level (including a previously unlimited
-                        // ancestor) changed byte epoch while bytes were already
-                        // reserved: cancel and restart cleanly from zero.
+                        // ancestor or per-device rule) changed byte epoch while bytes
+                        // were already reserved: cancel and restart cleanly from zero.
                         restart_for_gen_change = true;
                         break;
                     }
 
-                    if let Some(bps) = bucket.bps.filter(|&v| v > 0) {
-                        any_limited = true;
-                        any_bps_limited = true;
-                        let cap = IoBucketState::byte_burst_cap(bps);
-                        min_burst_cap = min_burst_cap.min(cap);
-                        if bucket.is_blocked_by_head(waiter_id, turn_ticket) {
-                            blocked_by_head_waiter = true;
-                            blocked_by_head_mask |= 1u64 << index;
-                            min_avail_bytes = 0;
-                        } else {
-                            min_avail_bytes = min_avail_bytes.min(bucket.byte_tokens);
+                    let mut inspect_bucket = |bucket: &IoBucketState| {
+                        if let Some(bps) = bucket.bps.filter(|&v| v > 0) {
+                            any_limited = true;
+                            any_bps_limited = true;
+                            let cap = IoBucketState::byte_burst_cap(bps);
+                            min_burst_cap = min_burst_cap.min(cap);
+                            if bucket.is_blocked_by_head(waiter_id, turn_ticket) {
+                                blocked_by_head_waiter = true;
+                                blocked_by_head_mask |= 1u64 << index;
+                                min_avail_bytes = 0;
+                            } else {
+                                min_avail_bytes = min_avail_bytes.min(bucket.byte_tokens);
+                            }
                         }
-                    }
-                    if bucket.iops.is_some_and(|v| v > 0) {
-                        any_limited = true;
-                        if bucket.iops_tokens == 0 {
-                            all_iops_ready = false;
+                        if bucket.iops.is_some_and(|v| v > 0) {
+                            any_limited = true;
+                            if bucket.iops_tokens == 0
+                                || bucket.is_iops_blocked_by_head(waiter_id, iops_ticket)
+                            {
+                                all_iops_ready = false;
+                            }
                         }
+                    };
+                    inspect_bucket(agg);
+                    if let Some(db) = inner.device_bucket(dev, op) {
+                        inspect_bucket(db);
                     }
                 }
 
@@ -9131,78 +10344,181 @@ impl AsyncIoReservation {
                     res.gens_captured = true;
                     if !any_limited || bytes == 0 {
                         for index in (0..res.chain.len).rev() {
-                            if let Some(bucket) = guards[index].as_deref_mut() {
-                                bucket.remove_waiter(waiter_id);
+                            if let Some(inner) = guards[index].as_deref_mut() {
+                                inner.aggregate.remove_all_waiters(waiter_id);
+                                if let Some(db) = inner.device_bucket_mut(dev, op) {
+                                    db.remove_all_waiters(waiter_id);
+                                }
                             }
                         }
                         admitted = true;
                     } else {
                         let mut remaining = bytes.saturating_sub(res.reserved_bytes);
+                        let all_bytes_ready = !any_bps_limited || remaining <= min_avail_bytes;
 
                         // Case 1: Fast path — remaining bytes AND 1 IOPS ready right now.
-                        if (!any_bps_limited || remaining <= min_avail_bytes) && all_iops_ready {
+                        if all_bytes_ready && all_iops_ready {
                             for index in (0..res.chain.len).rev() {
-                                let Some(bucket) = guards[index].as_deref_mut() else {
+                                let Some(inner) = guards[index].as_deref_mut() else {
                                     continue;
                                 };
-                                bucket.remove_waiter(waiter_id);
-                                if bucket.bps.is_some_and(|v| v > 0) && remaining > 0 {
-                                    bucket.byte_tokens =
-                                        bucket.byte_tokens.saturating_sub(remaining);
+                                let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+                                agg.remove_all_waiters(waiter_id);
+                                if agg.bps.is_some_and(|v| v > 0) && remaining > 0 {
+                                    agg.byte_tokens = agg.byte_tokens.saturating_sub(remaining);
                                     res.debits[index].byte_debit =
                                         res.debits[index].byte_debit.saturating_add(remaining);
-                                    res.debits[index].byte_gen = bucket.byte_gen;
+                                    res.debits[index].byte_gen = agg.byte_gen;
                                 }
-                                if bucket.iops.is_some_and(|v| v > 0) {
-                                    bucket.iops_tokens = bucket.iops_tokens.saturating_sub(1);
+                                if agg.iops.is_some_and(|v| v > 0) {
+                                    agg.iops_tokens = agg.iops_tokens.saturating_sub(1);
                                     res.debits[index].iops_debit = 1;
-                                    res.debits[index].iops_gen = bucket.iops_gen;
+                                    res.debits[index].iops_gen = agg.iops_gen;
+                                }
+                                if let Some(db) = dev_b {
+                                    db.remove_all_waiters(waiter_id);
+                                    if db.bps.is_some_and(|v| v > 0) && remaining > 0 {
+                                        db.byte_tokens = db.byte_tokens.saturating_sub(remaining);
+                                        res.debits[index].dev_byte_debit = res.debits[index]
+                                            .dev_byte_debit
+                                            .saturating_add(remaining);
+                                        res.debits[index].dev_byte_gen = db.byte_gen;
+                                    }
+                                    if db.iops.is_some_and(|v| v > 0) {
+                                        db.iops_tokens = db.iops_tokens.saturating_sub(1);
+                                        res.debits[index].dev_iops_debit = 1;
+                                        res.debits[index].dev_iops_gen = db.iops_gen;
+                                    }
                                 }
                             }
                             res.reserved_bytes = bytes;
                             admitted = true;
-                        } else if any_bps_limited
-                            && remaining > 0
-                            && remaining <= min_burst_cap
-                            && remaining <= min_avail_bytes
-                            && !all_iops_ready
-                        {
-                            // Case 2: Blocked purely on IOPS while bytes fit in burst —
-                            // release any previously owned byte waiter turn and do NOT
-                            // hoard ancestor byte tokens while waiting for IOPS.
+                        } else if all_bytes_ready && !all_iops_ready {
+                            // Case 2: Pure IOPS wait — NEVER hoard ancestor byte waiter
+                            // turns while waiting for IOPS! When the request fits within
+                            // burst capacity (`bytes <= min_burst_cap`), also refund any
+                            // partial byte debits accumulated on earlier retries right
+                            // here under the held locks so sibling cgroups can use them
+                            // immediately, and enqueue into the bounded FIFO IOPS waiter
+                            // queue.
+                            let refund_prev = if bytes <= min_burst_cap {
+                                let prev = res.reserved_bytes;
+                                res.reserved_bytes = 0;
+                                prev
+                            } else {
+                                0
+                            };
                             for index in (0..res.chain.len).rev() {
-                                let Some(bucket) = guards[index].as_deref_mut() else {
+                                let Some(inner) = guards[index].as_deref_mut() else {
                                     continue;
                                 };
-                                bucket.remove_waiter(waiter_id);
-                                if let Some(iops) = bucket.iops.filter(|&v| v > 0) {
-                                    if bucket.iops_tokens == 0 {
-                                        wait_until =
-                                            wait_until.max(bucket.iops_wait_until(iops, now_ns));
-                                        note_io_throttle_event(
-                                            &res.chain,
-                                            &mut res.throttled_mask,
-                                            index,
+                                let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+                                agg.remove_waiter(waiter_id);
+                                if refund_prev > 0 && res.debits[index].byte_debit > 0 {
+                                    let r = res.debits[index].byte_debit.min(refund_prev);
+                                    agg.refund_bytes(r, res.debits[index].byte_gen, now_ns);
+                                    res.debits[index].byte_debit = 0;
+                                }
+                                let mut level_throttled = false;
+                                if let Some(iops) = agg.iops.filter(|&v| v > 0) {
+                                    if agg.iops_tokens == 0
+                                        || agg.is_iops_blocked_by_head(waiter_id, iops_ticket)
+                                    {
+                                        let backoff =
+                                            (NS_PER_SEC / iops.max(1)).clamp(1_000, 10_000_000);
+                                        let level_until = if agg.iops_tokens == 0 {
+                                            agg.iops_wait_until(iops, now_ns)
+                                        } else {
+                                            now_ns.saturating_add(backoff)
+                                        };
+                                        let expires_at =
+                                            level_until.saturating_add(IO_PRIORITY_WAITER_TTL_NS);
+                                        agg.enqueue_or_refresh_iops_waiter(
+                                            iops_ticket,
+                                            waiter_id,
+                                            expires_at,
+                                        );
+                                        wait_until = wait_until.max(level_until);
+                                        level_throttled = true;
+                                    } else {
+                                        agg.remove_iops_waiter(waiter_id);
+                                    }
+                                }
+                                if let Some(db) = dev_b {
+                                    db.remove_waiter(waiter_id);
+                                    if refund_prev > 0 && res.debits[index].dev_byte_debit > 0 {
+                                        let r = res.debits[index].dev_byte_debit.min(refund_prev);
+                                        db.refund_bytes(r, res.debits[index].dev_byte_gen, now_ns);
+                                        res.debits[index].dev_byte_debit = 0;
+                                    }
+                                    if let Some(iops) = db.iops.filter(|&v| v > 0) {
+                                        if db.iops_tokens == 0
+                                            || db.is_iops_blocked_by_head(waiter_id, iops_ticket)
+                                        {
+                                            let backoff =
+                                                (NS_PER_SEC / iops.max(1)).clamp(1_000, 10_000_000);
+                                            let level_until = if db.iops_tokens == 0 {
+                                                db.iops_wait_until(iops, now_ns)
+                                            } else {
+                                                now_ns.saturating_add(backoff)
+                                            };
+                                            let expires_at = level_until
+                                                .saturating_add(IO_PRIORITY_WAITER_TTL_NS);
+                                            db.enqueue_or_refresh_iops_waiter(
+                                                iops_ticket,
+                                                waiter_id,
+                                                expires_at,
+                                            );
+                                            wait_until = wait_until.max(level_until);
+                                            level_throttled = true;
+                                        } else {
+                                            db.remove_iops_waiter(waiter_id);
+                                        }
+                                    }
+                                }
+                                if level_throttled {
+                                    if let Some(cg) = res.chain.get(index) {
+                                        note_io_throttle_event_unique(
+                                            &mut self.counted_throttle_cgroups,
+                                            &mut self.counted_throttle_len,
+                                            cg,
                                         );
                                     }
                                 }
                             }
                         } else {
                             // Case 3: Byte deficit, oversized request, or final IOPS wait
-                            // after incremental byte reservation.
+                            // after incremental byte reservation. When the request fits
+                            // within burst capacity and IOPS is currently unavailable,
+                            // avoid hoarding partial byte debits while waiting.
                             let mut made_byte_progress = false;
-                            if any_bps_limited && remaining > 0 && min_avail_bytes > 0 {
+                            let allow_incremental_byte_debit =
+                                all_iops_ready || bytes > min_burst_cap;
+                            if allow_incremental_byte_debit
+                                && any_bps_limited
+                                && remaining > 0
+                                && min_avail_bytes > 0
+                            {
                                 let take = remaining.min(min_avail_bytes);
                                 for index in (0..res.chain.len).rev() {
-                                    let Some(bucket) = guards[index].as_deref_mut() else {
+                                    let Some(inner) = guards[index].as_deref_mut() else {
                                         continue;
                                     };
-                                    if bucket.bps.is_some_and(|v| v > 0) {
-                                        bucket.byte_tokens =
-                                            bucket.byte_tokens.saturating_sub(take);
+                                    let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+                                    if agg.bps.is_some_and(|v| v > 0) {
+                                        agg.byte_tokens = agg.byte_tokens.saturating_sub(take);
                                         res.debits[index].byte_debit =
                                             res.debits[index].byte_debit.saturating_add(take);
-                                        res.debits[index].byte_gen = bucket.byte_gen;
+                                        res.debits[index].byte_gen = agg.byte_gen;
+                                    }
+                                    if let Some(db) = dev_b {
+                                        if db.bps.is_some_and(|v| v > 0) {
+                                            db.byte_tokens = db.byte_tokens.saturating_sub(take);
+                                            res.debits[index].dev_byte_debit = res.debits[index]
+                                                .dev_byte_debit
+                                                .saturating_add(take);
+                                            res.debits[index].dev_byte_gen = db.byte_gen;
+                                        }
                                     }
                                 }
                                 res.reserved_bytes = res.reserved_bytes.saturating_add(take);
@@ -9212,14 +10528,23 @@ impl AsyncIoReservation {
 
                             if remaining == 0 && all_iops_ready {
                                 for index in (0..res.chain.len).rev() {
-                                    let Some(bucket) = guards[index].as_deref_mut() else {
+                                    let Some(inner) = guards[index].as_deref_mut() else {
                                         continue;
                                     };
-                                    bucket.remove_waiter(waiter_id);
-                                    if bucket.iops.is_some_and(|v| v > 0) {
-                                        bucket.iops_tokens = bucket.iops_tokens.saturating_sub(1);
+                                    let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+                                    agg.remove_all_waiters(waiter_id);
+                                    if agg.iops.is_some_and(|v| v > 0) {
+                                        agg.iops_tokens = agg.iops_tokens.saturating_sub(1);
                                         res.debits[index].iops_debit = 1;
-                                        res.debits[index].iops_gen = bucket.iops_gen;
+                                        res.debits[index].iops_gen = agg.iops_gen;
+                                    }
+                                    if let Some(db) = dev_b {
+                                        db.remove_all_waiters(waiter_id);
+                                        if db.iops.is_some_and(|v| v > 0) {
+                                            db.iops_tokens = db.iops_tokens.saturating_sub(1);
+                                            res.debits[index].dev_iops_debit = 1;
+                                            res.debits[index].dev_iops_gen = db.iops_gen;
+                                        }
                                     }
                                 }
                                 admitted = true;
@@ -9233,25 +10558,50 @@ impl AsyncIoReservation {
                                         NEXT_IO_TURN_TICKET.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (monotonic fairness ticket)
                                     self.turn_ticket = turn_ticket;
                                 }
-                                // Compute each level's 1-byte refill deadline AFTER any debit
-                                // made in this step so a slow descendant never holds a FIFO
-                                // turn on a replenished (or faster-refilling) ancestor bucket.
+                                // Compute each level's slowest 1-byte refill deadline AFTER
+                                // any debit made in this step so a slow descendant never
+                                // holds a FIFO turn on a replenished ancestor bucket.
                                 let mut one_byte_wait = [0u64; CGROUP_CHAIN_CAPACITY];
                                 for index in (0..res.chain.len).rev() {
-                                    if let Some(bucket) = guards[index].as_deref() {
-                                        if let Some(bps) = bucket.bps.filter(|&v| v > 0) {
-                                            if bucket.byte_tokens == 0 {
-                                                one_byte_wait[index] =
-                                                    bucket.byte_wait_until(bps, 1, now_ns);
+                                    if let Some(inner) = guards[index].as_deref() {
+                                        if let Some(bps) = inner.aggregate.bps.filter(|&v| v > 0) {
+                                            if inner.aggregate.byte_tokens == 0 {
+                                                one_byte_wait[index] = one_byte_wait[index].max(
+                                                    inner.aggregate.byte_wait_until(bps, 1, now_ns),
+                                                );
+                                            }
+                                        }
+                                        if let Some(db) = inner.device_bucket(dev, op) {
+                                            if let Some(bps) = db.bps.filter(|&v| v > 0) {
+                                                if db.byte_tokens == 0 {
+                                                    one_byte_wait[index] = one_byte_wait[index]
+                                                        .max(db.byte_wait_until(bps, 1, now_ns));
+                                                }
                                             }
                                         }
                                     }
                                 }
                                 for index in (0..res.chain.len).rev() {
-                                    let Some(bucket) = guards[index].as_deref_mut() else {
+                                    let Some(inner) = guards[index].as_deref_mut() else {
                                         continue;
                                     };
-                                    if let Some(bps) = bucket.bps.filter(|&v| v > 0) {
+                                    let mut other_max_one_byte_wait = 0u64;
+                                    for (j, &w) in one_byte_wait[..res.chain.len].iter().enumerate()
+                                    {
+                                        if j != index {
+                                            other_max_one_byte_wait =
+                                                other_max_one_byte_wait.max(w);
+                                        }
+                                    }
+                                    let other_level_fifo_blocked =
+                                        (blocked_by_head_mask & !(1u64 << index)) != 0;
+                                    let mut level_throttled = false;
+
+                                    let mut update_byte_waiter = |bucket: &mut IoBucketState| {
+                                        bucket.remove_iops_waiter(waiter_id);
+                                        let Some(bps) = bucket.bps.filter(|&v| v > 0) else {
+                                            return;
+                                        };
                                         let cap = IoBucketState::byte_burst_cap(bps);
                                         let eff_cap = cap.min(min_burst_cap);
                                         let target = if remaining > eff_cap {
@@ -9259,27 +10609,11 @@ impl AsyncIoReservation {
                                         } else {
                                             remaining.min(eff_cap)
                                         };
-                                        let mut other_max_one_byte_wait = 0u64;
-                                        for (j, &w) in
-                                            one_byte_wait[..res.chain.len].iter().enumerate()
-                                        {
-                                            if j != index {
-                                                other_max_one_byte_wait =
-                                                    other_max_one_byte_wait.max(w);
-                                            }
-                                        }
                                         let own_target_wait = if bucket.byte_tokens < target {
                                             bucket.byte_wait_until(bps, target, now_ns)
                                         } else {
                                             0
                                         };
-                                        // Release or avoid acquiring a FIFO turn at this level
-                                        // when another level prevents any usable byte progress
-                                        // (either via a slower 1-byte refill OR an older FIFO
-                                        // head waiter at another level) while this level already
-                                        // has usable tokens, refills faster, or is uncontended.
-                                        let other_level_fifo_blocked =
-                                            (blocked_by_head_mask & !(1u64 << index)) != 0;
                                         let own_fifo_blocked =
                                             bucket.is_blocked_by_head(waiter_id, turn_ticket);
                                         let bottlenecked_elsewhere = (other_max_one_byte_wait > 0
@@ -9296,9 +10630,6 @@ impl AsyncIoReservation {
                                             {
                                                 let level_until = own_target_wait
                                                     .max(now_ns.saturating_add(backoff));
-                                                // Derive expiration strictly from this waiter's
-                                                // own retry deadline + bounded grace period
-                                                // (NEVER compounding prior head_exp padding).
                                                 let expires_at = level_until
                                                     .saturating_add(IO_PRIORITY_WAITER_TTL_NS);
                                                 bucket.rotate_waiter_to_back(
@@ -9307,60 +10638,55 @@ impl AsyncIoReservation {
                                                     expires_at,
                                                 );
                                                 wait_until = wait_until.max(level_until);
-                                                note_io_throttle_event(
-                                                    &res.chain,
-                                                    &mut res.throttled_mask,
-                                                    index,
-                                                );
+                                                level_throttled = true;
                                             } else {
                                                 bucket.remove_waiter(waiter_id);
                                                 if bucket.byte_tokens < target {
                                                     wait_until = wait_until.max(own_target_wait);
-                                                    note_io_throttle_event(
-                                                        &res.chain,
-                                                        &mut res.throttled_mask,
-                                                        index,
-                                                    );
+                                                    level_throttled = true;
                                                 }
                                             }
+                                        } else if own_fifo_blocked {
+                                            let backoff =
+                                                (NS_PER_SEC / bps.max(1)).clamp(1_000, 10_000_000);
+                                            let level_until = now_ns.saturating_add(backoff);
+                                            let expires_at = level_until
+                                                .saturating_add(IO_PRIORITY_WAITER_TTL_NS);
+                                            bucket.enqueue_or_refresh_waiter(
+                                                turn_ticket,
+                                                waiter_id,
+                                                expires_at,
+                                            );
+                                            wait_until = wait_until.max(level_until);
+                                            level_throttled = true;
+                                        } else if bucket.byte_tokens < target {
+                                            let level_until = own_target_wait;
+                                            let expires_at = level_until
+                                                .saturating_add(IO_PRIORITY_WAITER_TTL_NS);
+                                            bucket.enqueue_or_refresh_waiter(
+                                                turn_ticket,
+                                                waiter_id,
+                                                expires_at,
+                                            );
+                                            wait_until = wait_until.max(level_until);
+                                            level_throttled = true;
                                         } else {
-                                            let other_has_turn =
-                                                bucket.is_blocked_by_head(waiter_id, turn_ticket);
-                                            if other_has_turn {
-                                                let backoff = (NS_PER_SEC / bps.max(1))
-                                                    .clamp(1_000, 10_000_000);
-                                                let level_until = now_ns.saturating_add(backoff);
-                                                let expires_at = level_until
-                                                    .saturating_add(IO_PRIORITY_WAITER_TTL_NS);
-                                                bucket.enqueue_or_refresh_waiter(
-                                                    turn_ticket,
-                                                    waiter_id,
-                                                    expires_at,
-                                                );
-                                                wait_until = wait_until.max(level_until);
-                                                note_io_throttle_event(
-                                                    &res.chain,
-                                                    &mut res.throttled_mask,
-                                                    index,
-                                                );
-                                            } else if bucket.byte_tokens < target {
-                                                let level_until = own_target_wait;
-                                                let expires_at = level_until
-                                                    .saturating_add(IO_PRIORITY_WAITER_TTL_NS);
-                                                bucket.enqueue_or_refresh_waiter(
-                                                    turn_ticket,
-                                                    waiter_id,
-                                                    expires_at,
-                                                );
-                                                wait_until = wait_until.max(level_until);
-                                                note_io_throttle_event(
-                                                    &res.chain,
-                                                    &mut res.throttled_mask,
-                                                    index,
-                                                );
-                                            } else {
-                                                bucket.remove_waiter(waiter_id);
-                                            }
+                                            bucket.remove_waiter(waiter_id);
+                                        }
+                                    };
+
+                                    let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+                                    update_byte_waiter(agg);
+                                    if let Some(db) = dev_b {
+                                        update_byte_waiter(db);
+                                    }
+                                    if level_throttled {
+                                        if let Some(cg) = res.chain.get(index) {
+                                            note_io_throttle_event_unique(
+                                                &mut self.counted_throttle_cgroups,
+                                                &mut self.counted_throttle_len,
+                                                cg,
+                                            );
                                         }
                                     }
                                 }
@@ -9371,18 +10697,49 @@ impl AsyncIoReservation {
                             } else {
                                 // All bytes reserved (`remaining == 0`), waiting only for final IOPS.
                                 for index in (0..res.chain.len).rev() {
-                                    let Some(bucket) = guards[index].as_deref_mut() else {
+                                    let Some(inner) = guards[index].as_deref_mut() else {
                                         continue;
                                     };
-                                    bucket.remove_waiter(waiter_id);
-                                    if let Some(iops) = bucket.iops.filter(|&v| v > 0) {
-                                        if bucket.iops_tokens == 0 {
-                                            wait_until = wait_until
-                                                .max(bucket.iops_wait_until(iops, now_ns));
-                                            note_io_throttle_event(
-                                                &res.chain,
-                                                &mut res.throttled_mask,
-                                                index,
+                                    let mut level_throttled = false;
+                                    let mut update_iops_waiter = |bucket: &mut IoBucketState| {
+                                        bucket.remove_waiter(waiter_id);
+                                        if let Some(iops) = bucket.iops.filter(|&v| v > 0) {
+                                            if bucket.iops_tokens == 0
+                                                || bucket
+                                                    .is_iops_blocked_by_head(waiter_id, iops_ticket)
+                                            {
+                                                let backoff = (NS_PER_SEC / iops.max(1))
+                                                    .clamp(1_000, 10_000_000);
+                                                let level_until = if bucket.iops_tokens == 0 {
+                                                    bucket.iops_wait_until(iops, now_ns)
+                                                } else {
+                                                    now_ns.saturating_add(backoff)
+                                                };
+                                                let expires_at = level_until
+                                                    .saturating_add(IO_PRIORITY_WAITER_TTL_NS);
+                                                bucket.enqueue_or_refresh_iops_waiter(
+                                                    iops_ticket,
+                                                    waiter_id,
+                                                    expires_at,
+                                                );
+                                                wait_until = wait_until.max(level_until);
+                                                level_throttled = true;
+                                            } else {
+                                                bucket.remove_iops_waiter(waiter_id);
+                                            }
+                                        }
+                                    };
+                                    let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+                                    update_iops_waiter(agg);
+                                    if let Some(db) = dev_b {
+                                        update_iops_waiter(db);
+                                    }
+                                    if level_throttled {
+                                        if let Some(cg) = res.chain.get(index) {
+                                            note_io_throttle_event_unique(
+                                                &mut self.counted_throttle_cgroups,
+                                                &mut self.counted_throttle_len,
+                                                cg,
                                             );
                                         }
                                     }
@@ -9394,6 +10751,7 @@ impl AsyncIoReservation {
             }
 
             if restart_for_gen_change {
+                self.end_stall_at(now_ns);
                 if let Some(mut old) = self.partial.take() {
                     old.cancel_at(now_ns);
                 }
@@ -9401,8 +10759,9 @@ impl AsyncIoReservation {
             }
 
             if admitted {
+                self.end_stall_at(now_ns);
                 let p = self.partial.take().expect("partial reservation present");
-                return AsyncIoStep::Admitted(p.into_lease(self.bytes, self.op));
+                return AsyncIoStep::Admitted(p.into_lease(self.bytes));
             }
 
             return AsyncIoStep::Pending {
@@ -9413,6 +10772,12 @@ impl AsyncIoReservation {
         AsyncIoStep::Pending {
             wait_until_ns: now_ns.saturating_add(1_000),
         }
+    }
+}
+
+impl Drop for AsyncIoReservation {
+    fn drop(&mut self) {
+        self.end_stall_at(io_throttle_now_ns());
     }
 }
 
@@ -9434,6 +10799,7 @@ impl AsyncIoReservation {
 fn acquire_io_lease_inner_with_ptrace<FCgid, FNow, FFatal, FPtrace, FCanSleep, FSleep>(
     bytes: u64,
     op: IoDirection,
+    dev: IoDeviceKey,
     mut cgid_fn: FCgid,
     mut now_fn: FNow,
     mut fatal_fn: FFatal,
@@ -9449,8 +10815,9 @@ where
     FCanSleep: FnMut() -> bool,
     FSleep: FnMut(u64, u64),
 {
-    let mut reservation = AsyncIoReservation::new(bytes, op);
+    let mut reservation = AsyncIoReservation::new_for_device(bytes, op, dev);
     let mut origin_missing_retries: u32 = 0;
+    let mut post_admit_migration_retries: u32 = 0;
 
     loop {
         if fatal_fn() || ptrace_fn(&reservation) {
@@ -9461,7 +10828,21 @@ where
         let cgid = cgid_fn();
         let now_ns = now_fn();
         match reservation.try_advance_at(cgid, now_ns) {
-            AsyncIoStep::Admitted(lease) => return Ok(lease),
+            AsyncIoStep::Admitted(mut lease) => {
+                // Revalidate authoritative membership after admission so a
+                // remote migration completing between membership sampling and
+                // bucket debiting cannot commit against the stale cgroup.
+                let live_cgid = cgid_fn();
+                if live_cgid != lease.origin_cgroup_id() {
+                    lease.cancel_at_ns(now_fn());
+                    post_admit_migration_retries = post_admit_migration_retries.saturating_add(1);
+                    if post_admit_migration_retries <= 8 {
+                        continue;
+                    }
+                    return Err(IoThrottleStatus::WouldBlock);
+                }
+                return Ok(lease);
+            }
             AsyncIoStep::OriginMissing => {
                 // Non-root cgroup disappeared between membership read and lookup
                 // (e.g. concurrent migration A -> B followed by deleting A):
@@ -9475,6 +10856,7 @@ where
             }
             AsyncIoStep::Pending { wait_until_ns } => {
                 origin_missing_retries = 0;
+                post_admit_migration_retries = 0;
                 if fatal_fn() || ptrace_fn(&reservation) {
                     reservation.cancel_at(now_fn());
                     return Err(IoThrottleStatus::Interrupted);
@@ -9484,12 +10866,13 @@ where
                     return Err(IoThrottleStatus::WouldBlock);
                 }
                 let before_sleep = now_fn();
+                reservation.begin_stall_at(before_sleep);
                 sleep_fn(
                     wait_until_ns.max(before_sleep.saturating_add(1_000)),
                     before_sleep,
                 );
                 let after_sleep = now_fn();
-                reservation.record_stall_ns(after_sleep.saturating_sub(before_sleep));
+                reservation.end_stall_at(after_sleep);
             }
         }
     }
@@ -9517,6 +10900,7 @@ where
     acquire_io_lease_inner_with_ptrace(
         bytes,
         op,
+        IoDeviceKey::WILDCARD,
         cgid_fn,
         now_fn,
         fatal_fn,
@@ -9559,24 +10943,43 @@ fn io_throttle_handle_ptrace_stop(
 }
 
 /// Acquire a hierarchical `io.max` charge lease for the current task's
-/// authoritative cgroup (re-reading membership on every retry and honoring any
-/// task-local `IoCgroupOverrideGuard`).
+/// authoritative cgroup and explicit backing device `dev`.
 ///
 /// Set `allow_ptrace_stop = true` only from direct syscall contexts (NOT page
 /// fault handlers or async workqueue workers).
-pub fn acquire_io_lease_current(
+pub fn acquire_io_lease_current_for_device(
     bytes: u64,
     op: IoDirection,
+    dev: IoDeviceKey,
     allow_ptrace_stop: bool,
 ) -> Result<IoChargeLease, IoThrottleStatus> {
-    // Reject non-task / IRQ / preempt-disabled contexts BEFORE touching any
-    // blocking `PROCESS_TABLE` / PCB / cgroup locks.
+    // Reject non-task / IRQ / softirq / preempt-disabled contexts BEFORE
+    // touching any blocking `PROCESS_TABLE` / PCB / cgroup locks.
     if !crate::process::current_context_is_basic_task_context() {
+        return Err(IoThrottleStatus::WouldBlock);
+    }
+    if in_nonblocking_io_throttle_scope() {
+        let cgid = crate::process::current_authoritative_io_cgroup_id();
+        if let Some(lease) = try_acquire_io_lease_nonblocking_for_device(cgid, dev, bytes, op) {
+            return Ok(lease);
+        }
+        let now_ns = io_throttle_now_ns();
+        let mut probe = AsyncIoReservation::new_for_device(bytes, op, dev);
+        let wait_until = match probe.try_advance_at(cgid, now_ns) {
+            AsyncIoStep::Admitted(lease) => return Ok(lease),
+            AsyncIoStep::Pending { wait_until_ns } => {
+                probe.cancel_at(now_ns);
+                wait_until_ns
+            }
+            AsyncIoStep::OriginMissing => now_ns.saturating_add(1_000),
+        };
+        note_nonblocking_io_throttle_deferred(wait_until);
         return Err(IoThrottleStatus::WouldBlock);
     }
     acquire_io_lease_inner_with_ptrace(
         bytes,
         op,
+        dev,
         crate::process::current_authoritative_io_cgroup_id,
         io_throttle_now_ns,
         io_throttle_fatal_signal_pending,
@@ -9584,6 +10987,16 @@ pub fn acquire_io_lease_current(
         crate::process::current_task_can_sleep_for_io,
         sleep_io_throttle_until,
     )
+}
+
+/// Acquire a hierarchical `io.max` charge lease for the current task's
+/// authoritative cgroup (wildcard/aggregate device).
+pub fn acquire_io_lease_current(
+    bytes: u64,
+    op: IoDirection,
+    allow_ptrace_stop: bool,
+) -> Result<IoChargeLease, IoThrottleStatus> {
+    acquire_io_lease_current_for_device(bytes, op, IoDeviceKey::WILDCARD, allow_ptrace_stop)
 }
 
 /// Acquire a hierarchical `io.max` charge lease for an explicit `cgroup_id`.
@@ -9640,6 +11053,7 @@ pub fn record_io_completion(cgroup_id: CgroupId, bytes: u64, op: IoDirection) {
                         .io_read_bytes
                         .fetch_add(bytes, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
                     cgroup.stats.io_read_ios.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+                    record_device_io_stat(cgroup, IoDeviceKey::WILDCARD, bytes, 0, 1, 0, 0, 0);
                 }
                 IoDirection::Write => {
                     cgroup
@@ -9647,6 +11061,7 @@ pub fn record_io_completion(cgroup_id: CgroupId, bytes: u64, op: IoDirection) {
                         .io_write_bytes
                         .fetch_add(bytes, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
                     cgroup.stats.io_write_ios.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+                    record_device_io_stat(cgroup, IoDeviceKey::WILDCARD, 0, bytes, 0, 1, 0, 0);
                 }
             }
         }
@@ -14220,7 +15635,7 @@ mod cgroup_limit_tests {
 
         // Seed bucket at t=1s and consume 1 byte.
         assert_eq!(
-            charge_io(cg.id(), 1, IoDirection::Read, 1 * NS_PER_SEC),
+            charge_io(cg.id(), 1, IoDirection::Read, NS_PER_SEC),
             IoThrottleStatus::Allowed
         );
         // Direct charge_io on oversized request (> 4B burst) must return NeedsReservation
@@ -14606,15 +16021,19 @@ mod cgroup_limit_tests {
             byte_gen: 1,
             iops_gen: 1,
             byte_initialized: true,
+            byte_activated_ns: 0,
             last_byte_refill_ns: 10 * NS_PER_SEC,
             byte_rem_num: 0,
             byte_tokens: 0,
             iops_initialized: true,
+            iops_activated_ns: 0,
             last_iops_refill_ns: 10 * NS_PER_SEC,
             iops_rem_num: 0,
             iops_tokens: 0,
             byte_waiters: [(0, 0, 0); IO_BYTE_WAITER_CAP],
             byte_waiter_len: 0,
+            iops_waiters: [(0, 0, 0); IO_BYTE_WAITER_CAP],
+            iops_waiter_len: 0,
         };
         // 2 seconds at 2^63 rate = 2^64 tokens -> must saturate to u64::MAX, NOT wrap to 0!
         bucket.refill(12 * NS_PER_SEC);
@@ -14915,15 +16334,24 @@ mod cgroup_limit_tests {
         // 2. Atomic exception-return classification: when BOTH pending_kill (exit 42)
         //    and raw SIGKILL pending bit are present, `classify_demand_fault_interrupt`
         //    must consume PendingExit(42) rather than misclassifying as group SIGKILL (137).
-        let test_pid = {
-            let mut tbl = crate::process::PROCESS_TABLE.write();
-            while tbl.len() < 2 {
-                tbl.try_push(None).expect("grow PROCESS_TABLE");
+        struct ReservedPidCleanup {
+            pid: crate::process::ProcessId,
+            proc_arc: crate::process::ProcessArc,
+        }
+        impl Drop for ReservedPidCleanup {
+            fn drop(&mut self) {
+                let mut tbl = crate::process::PROCESS_TABLE.write();
+                if let Some(slot) = tbl.get_mut(self.pid) {
+                    if slot
+                        .as_ref()
+                        .is_some_and(|existing| Arc::ptr_eq(existing, &self.proc_arc))
+                    {
+                        *slot = None;
+                    }
+                }
             }
-            let pid = tbl.len();
-            tbl.try_push(None).expect("reserve test_pid slot");
-            pid
-        };
+        }
+        let [test_pid] = crate::process::reserve_test_pids::<1>();
         let proc_arc = crate::process::Process::try_new_pcb(
             test_pid,
             0,
@@ -14935,6 +16363,10 @@ mod cgroup_limit_tests {
             let mut tbl = crate::process::PROCESS_TABLE.write();
             tbl[test_pid] = Some(Arc::clone(&proc_arc));
         }
+        let _pid_cleanup = ReservedPidCleanup {
+            pid: test_pid,
+            proc_arc: Arc::clone(&proc_arc),
+        };
         {
             let mut p = proc_arc.lock();
             p.pending_exit_code.store(42, Ordering::Release);
@@ -14950,7 +16382,7 @@ mod cgroup_limit_tests {
             crate::process::classify_demand_fault_interrupt(test_pid),
             crate::process::DemandFaultInterruptAction::Sigkill
         );
-        crate::process::PROCESS_TABLE.write()[test_pid] = None;
+        drop(_pid_cleanup);
         let _ = delete_cgroup(cg.id());
     }
 
@@ -15093,6 +16525,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_bounded_waiter_ttl_slow_child_non_hol_and_mem_only_child_psi() {
+        let _hosted = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         // 1. Bounded FIFO waiter TTL across 120 sub-TTL rotations (never compounds head_exp!):
         let cg_ttl = create_cgroup(0, CgroupControllers::IO).expect("cg_ttl");
         cg_ttl
@@ -15332,7 +16765,10 @@ mod cgroup_limit_tests {
         set_cpuset_cpus(parent.id(), 0b0110, online).expect("set parent cpuset.cpus");
         assert_eq!(effective_cpuset_cpus(parent.id(), online), 0b0110);
         assert_eq!(effective_cpuset_cpus(child.id(), online), 0b0110);
-        assert_eq!(try_effective_cpuset_cpus(child.id(), online), Some(0b0110));
+        assert_eq!(
+            crate::retry_hosted_contention(|| try_effective_cpuset_cpus(child.id(), online)),
+            0b0110
+        );
         assert_eq!(active_cpuset_override_count(), before_overrides + 1);
 
         // Disjoint mask on child (CPU 0 only) has no CPU in common with parent -> EINVAL.
@@ -15518,6 +16954,484 @@ mod cgroup_limit_tests {
 
         delete_cgroup(p.id).expect("delete parent");
         assert_eq!(CGROUP_PARENT_LEAF.read().lookup(p.id), None);
+    }
+
+    #[test]
+    fn io_max_round1_audit_invariants_iops_fifo_softirq_psi_device_and_sizes() {
+        let _hosted = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 0. Coordinator CoreProcess PCB / struct size ceilings (64 PCBs must fit
+        //    under 1x 512 KiB CoreProcess budget during QEMU/musl self-test).
+        assert!(
+            core::mem::size_of::<crate::process::Process>() <= 3776,
+            "Process size {} exceeded 3776",
+            core::mem::size_of::<crate::process::Process>()
+        );
+        assert!(
+            core::mem::size_of::<crate::process::ThreadGroup>() <= 168,
+            "ThreadGroup size {} exceeded 168",
+            core::mem::size_of::<crate::process::ThreadGroup>()
+        );
+        assert!(
+            core::mem::size_of::<crate::process::SharedCredentials>() <= 160,
+            "SharedCredentials size {} exceeded 160",
+            core::mem::size_of::<crate::process::SharedCredentials>()
+        );
+        assert!(
+            core::mem::size_of::<crate::process::MmState>() <= 888,
+            "MmState size {} exceeded 888",
+            core::mem::size_of::<crate::process::MmState>()
+        );
+
+        // 1. Root cgroup rejects io.max aggregate & per-device limits (Linux cgroup v2 ABI).
+        let root_cg = root_cgroup();
+        assert_eq!(
+            root_cg.set_limit(CgroupLimits {
+                io_max_bytes_per_sec: Some(1024),
+                ..Default::default()
+            }),
+            Err(CgroupError::InvalidLimit)
+        );
+        assert_eq!(
+            root_cg.set_io_max_device_limit(
+                IoDeviceKey::new(8, 16),
+                Some(Some(1024)),
+                None,
+                None,
+                None
+            ),
+            Err(CgroupError::InvalidLimit)
+        );
+
+        // 2. Active softirq handler MUST NOT enter blocking io.max admission (WouldBlock).
+        {
+            static SOFTIRQ_RESULT: core::sync::atomic::AtomicU8 =
+                core::sync::atomic::AtomicU8::new(0);
+            static SOFTIRQ_CGID: core::sync::atomic::AtomicU64 =
+                core::sync::atomic::AtomicU64::new(0);
+            fn test_softirq_io_probe() {
+                let cgid = SOFTIRQ_CGID.load(Ordering::Acquire);
+                if let Ok(_ov) = crate::process::IoCgroupOverrideGuard::try_enter(cgid) {
+                    let res = acquire_io_lease_current(64, IoDirection::Read, false);
+                    let code = match res {
+                        Err(IoThrottleStatus::WouldBlock) => 1,
+                        Ok(_) => 2,
+                        Err(_) => 3,
+                    };
+                    SOFTIRQ_RESULT.store(code, Ordering::Release);
+                }
+            }
+            struct RestoreSoftirq;
+            impl Drop for RestoreSoftirq {
+                fn drop(&mut self) {
+                    crate::softirq::register_default_softirqs();
+                }
+            }
+            let cg_sirq = create_cgroup(0, CgroupControllers::IO).expect("cg_sirq");
+            cg_sirq
+                .set_limit(CgroupLimits {
+                    io_max_bytes_per_sec: Some(10),
+                    ..Default::default()
+                })
+                .expect("set sirq limit");
+            let now = io_throttle_now_ns();
+            assert_eq!(
+                charge_io(cg_sirq.id(), 40, IoDirection::Read, now),
+                IoThrottleStatus::Allowed
+            );
+            SOFTIRQ_RESULT.store(0, Ordering::Release);
+            SOFTIRQ_CGID.store(cg_sirq.id(), Ordering::Release);
+            let _restore = RestoreSoftirq;
+            crate::scheduler_hook::mark_process_deferred_work_ready();
+            crate::softirq::register_default_softirqs();
+            crate::softirq::open_softirq(crate::softirq::SoftirqVec::Block, test_softirq_io_probe);
+            crate::softirq::raise_softirq(crate::softirq::SoftirqVec::Block);
+            let ran = crate::softirq::do_softirq_inline();
+            assert!(ran >= 1, "softirq probe handler must execute");
+            assert_eq!(
+                SOFTIRQ_RESULT.load(Ordering::Acquire),
+                1,
+                "active softirq handler must receive WouldBlock from blocking io.max admission"
+            );
+            drop(_restore);
+            let _ = delete_cgroup(cg_sirq.id());
+        }
+
+        // 3. 100ms incremental retries under exhausted 200 B/s parent + 1 IOPS child
+        //    requesting 100B must NOT hoard parent byte tokens during pure-IOPS wait;
+        //    even if partial byte debits were accumulated before IOPS became 0,
+        //    transitioning to pure-IOPS wait transactionally refunds them for siblings!
+        {
+            let p = create_cgroup(0, CgroupControllers::IO).expect("p_m3");
+            let ca = create_cgroup(p.id(), CgroupControllers::IO).expect("ca_m3");
+            let cb = create_cgroup(p.id(), CgroupControllers::IO).expect("cb_m3");
+            p.set_limit(CgroupLimits {
+                io_max_bytes_per_sec: Some(200),
+                ..Default::default()
+            })
+            .unwrap();
+            ca.set_limit(CgroupLimits {
+                io_max_iops_per_sec: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+            let t0 = 60_000 * NS_PER_SEC;
+            // Drain parent bytes (800B -> 0), leave 1 IOPS on ca so ca accumulates 80B
+            // over 4x 100ms retries, then steal ca's last IOPS before 500ms!
+            for _ in 0..3 {
+                assert_eq!(
+                    charge_io(ca.id(), 200, IoDirection::Read, t0),
+                    IoThrottleStatus::Allowed
+                );
+            }
+            assert_eq!(
+                charge_io(p.id(), 200, IoDirection::Read, t0),
+                IoThrottleStatus::Allowed
+            );
+            assert_eq!(p.io_throttle.state.lock().byte_tokens, 0);
+            assert_eq!(ca.io_throttle.state.lock().iops_tokens, 1);
+
+            let mut res_a = AsyncIoReservation::new(100, IoDirection::Read);
+            for step in 0..=4u64 {
+                assert!(matches!(
+                    res_a.try_advance_at(ca.id(), t0 + step * 100_000_000),
+                    AsyncIoStep::Pending { .. }
+                ));
+            }
+            // At t0+400ms, res_a has accumulated 80B while 1 IOPS was still available.
+            // Now steal ca's last IOPS at t0+450ms (using 0B/1-byte op from cb? No, on ca with 1B
+            // after waiting or direct charge on ca's iops).
+            ca.io_throttle.state.lock().iops_tokens = 0;
+            // At t0+500ms, parent refills +20B -> remaining 20B ready, but IOPS==0!
+            // Case 2 MUST transactionally refund all 80B back to parent and release turn!
+            let t500 = t0 + 500_000_000;
+            assert!(matches!(
+                res_a.try_advance_at(ca.id(), t500),
+                AsyncIoStep::Pending { .. }
+            ));
+            assert_eq!(
+                p.io_throttle.state.lock().byte_tokens,
+                100,
+                "Case 2 pure-IOPS wait must refund previously accumulated 80B back to parent"
+            );
+            assert!(!p.io_throttle.state.lock().has_waiters());
+            assert_eq!(
+                charge_io(cb.id(), 100, IoDirection::Read, t500),
+                IoThrottleStatus::Allowed,
+                "sibling cb must immediately use all 100 refunded parent bytes"
+            );
+            res_a.cancel_at(t500);
+            let _ = delete_cgroup(cb.id());
+            let _ = delete_cgroup(ca.id());
+            let _ = delete_cgroup(p.id());
+        }
+
+        // 4. Bounded FIFO IOPS waiter prevents indefinite IOPS-only starvation,
+        //    and cancellation cleanly releases the IOPS waiter turn.
+        {
+            let cg = create_cgroup(0, CgroupControllers::IO).expect("cg_iops_fifo");
+            cg.set_limit(CgroupLimits {
+                io_max_iops_per_sec: Some(1), // burst = 4 IOPS
+                ..Default::default()
+            })
+            .unwrap();
+            let t0 = 61_000 * NS_PER_SEC;
+            for _ in 0..4 {
+                assert_eq!(
+                    charge_io(cg.id(), 16, IoDirection::Read, t0),
+                    IoThrottleStatus::Allowed
+                );
+            }
+            let mut waiter_a = AsyncIoReservation::new(16, IoDirection::Read);
+            assert!(matches!(
+                waiter_a.try_advance_at(cg.id(), t0),
+                AsyncIoStep::Pending { .. }
+            ));
+            // At t0+1s, 1 IOPS refills: newcomer B MUST NOT steal it ahead of waiter A!
+            let t1 = t0 + NS_PER_SEC;
+            assert!(
+                matches!(
+                    charge_io(cg.id(), 16, IoDirection::Read, t1),
+                    IoThrottleStatus::Throttled(_)
+                ),
+                "direct charge_io newcomer must yield to FIFO IOPS waiter A"
+            );
+            let mut contender_b = AsyncIoReservation::new(16, IoDirection::Read);
+            assert!(
+                matches!(
+                    contender_b.try_advance_at(cg.id(), t1),
+                    AsyncIoStep::Pending { .. }
+                ),
+                "async contender B must wait behind FIFO IOPS waiter A"
+            );
+            match waiter_a.try_advance_at(cg.id(), t1) {
+                AsyncIoStep::Admitted(l) => l.finish_at(16, t1),
+                _ => panic!("FIFO IOPS head waiter A must be admitted at t1"),
+            }
+            // Cancel contender B and confirm no lingering IOPS waiter remains.
+            contender_b.cancel_at(t1);
+            assert!(!cg.io_throttle.state.lock().has_iops_waiters());
+            let _ = delete_cgroup(cg.id());
+        }
+
+        // 5. Activation timestamp lower bound prevents pre-activation refill credit.
+        {
+            let cg = create_cgroup(0, CgroupControllers::IO).expect("cg_act");
+            let t_before = io_throttle_now_ns();
+            cg.set_limit(CgroupLimits {
+                io_max_bytes_per_sec: Some(100), // burst = 400B
+                ..Default::default()
+            })
+            .unwrap();
+            let act_ns = cg.io_throttle.state.lock().byte_activated_ns;
+            // Even if an admission passes an older timestamp `t_old < act_ns`,
+            // `last_byte_refill_ns` is clamped to `>= act_ns`!
+            let t_old = t_before.saturating_sub(10 * NS_PER_SEC);
+            assert_eq!(
+                charge_io(cg.id(), 400, IoDirection::Read, t_old),
+                IoThrottleStatus::Allowed
+            );
+            assert!(
+                cg.io_throttle.state.lock().last_byte_refill_ns >= act_ns,
+                "initial refill timestamp must never precede limit activation"
+            );
+            // At `act_ns + 100ms`, only 10B should refill (not 400B from pre-activation delta!).
+            assert!(matches!(
+                charge_io(cg.id(), 20, IoDirection::Read, act_ns + 100_000_000),
+                IoThrottleStatus::Throttled(_)
+            ));
+            let _ = delete_cgroup(cg.id());
+        }
+
+        // 6. Generation restart preserves request-level `io_throttle_events` deduplication.
+        {
+            let p = create_cgroup(0, CgroupControllers::IO).expect("p_dedup");
+            let c = create_cgroup(p.id(), CgroupControllers::IO).expect("c_dedup");
+            c.set_limit(CgroupLimits {
+                io_max_bytes_per_sec: Some(100),
+                ..Default::default()
+            })
+            .unwrap();
+            let t0 = 62_000 * NS_PER_SEC;
+            let mut res = AsyncIoReservation::new(800, IoDirection::Read);
+            assert!(matches!(
+                res.try_advance_at(c.id(), t0),
+                AsyncIoStep::Pending { .. }
+            ));
+            assert_eq!(c.get_stats().io_throttle_events, 1);
+            // Enable parent limit mid-reservation -> triggers byte_gen restart!
+            p.set_limit(CgroupLimits {
+                io_max_bytes_per_sec: Some(100),
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(matches!(
+                res.try_advance_at(c.id(), t0 + 100_000_000),
+                AsyncIoStep::Pending { .. }
+            ));
+            assert_eq!(
+                c.get_stats().io_throttle_events,
+                1,
+                "generation restart must NOT double-count io_throttle_events for same request"
+            );
+            res.cancel_at(t0 + 100_000_000);
+            let _ = delete_cgroup(c.id());
+            let _ = delete_cgroup(p.id());
+        }
+
+        // 7. Out-of-order `IoCgroupOverrideGuard` drop preserves remaining active override.
+        {
+            let cg_a = create_cgroup(0, CgroupControllers::IO).expect("ov_a");
+            let cg_b = create_cgroup(0, CgroupControllers::IO).expect("ov_b");
+            let g_a = crate::process::IoCgroupOverrideGuard::try_enter(cg_a.id()).expect("g_a");
+            assert_eq!(
+                crate::process::current_authoritative_io_cgroup_id(),
+                cg_a.id()
+            );
+            let g_b = crate::process::IoCgroupOverrideGuard::try_enter(cg_b.id()).expect("g_b");
+            assert_eq!(
+                crate::process::current_authoritative_io_cgroup_id(),
+                cg_b.id()
+            );
+            // Drop A BEFORE B: B must stay active!
+            drop(g_a);
+            assert_eq!(
+                crate::process::current_authoritative_io_cgroup_id(),
+                cg_b.id(),
+                "out-of-order drop of older override A must preserve active override B"
+            );
+            drop(g_b);
+            let _ = delete_cgroup(cg_b.id());
+            let _ = delete_cgroup(cg_a.id());
+        }
+
+        // 8. Post-admission migration revalidation refunds old cgroup and retries under new cgroup.
+        {
+            let cg_old = create_cgroup(0, CgroupControllers::IO).expect("mig_old");
+            let cg_new = create_cgroup(0, CgroupControllers::IO).expect("mig_new");
+            cg_old
+                .set_limit(CgroupLimits {
+                    io_max_bytes_per_sec: Some(100), // 400B burst
+                    ..Default::default()
+                })
+                .unwrap();
+            cg_new
+                .set_limit(CgroupLimits {
+                    io_max_bytes_per_sec: Some(100), // 400B burst
+                    ..Default::default()
+                })
+                .unwrap();
+            let t0 = 63_000 * NS_PER_SEC;
+            let reads = core::cell::Cell::new(0u32);
+            let lease = acquire_io_lease_inner_with_ptrace(
+                100,
+                IoDirection::Read,
+                IoDeviceKey::WILDCARD,
+                || {
+                    let n = reads.get();
+                    reads.set(n + 1);
+                    if n == 0 {
+                        cg_old.id()
+                    } else {
+                        cg_new.id()
+                    }
+                },
+                || t0,
+                || false,
+                |_res| false,
+                || true,
+                |_, _| {},
+            )
+            .expect("revalidated lease under cg_new");
+            assert_eq!(
+                cg_old.io_throttle.state.lock().byte_tokens,
+                400,
+                "post-admission migration must refund 100% of old cgroup tokens"
+            );
+            assert_eq!(cg_new.io_throttle.state.lock().byte_tokens, 300);
+            lease.finish_at(100, t0);
+            assert_eq!(cg_old.get_stats().io_read_bytes, 0);
+            assert_eq!(cg_new.get_stats().io_read_bytes, 100);
+            let _ = delete_cgroup(cg_new.id());
+            let _ = delete_cgroup(cg_old.id());
+        }
+
+        // 9. Interval-based IO PSI: no overlapping `some` double-counting, `full` advances
+        //    when all tasks stalled, AND pinned full ancestry delivers PSI to surviving P
+        //    even after deleting controller-disabled intermediate M + leaf L!
+        {
+            let p =
+                create_cgroup(0, CgroupControllers::IO | CgroupControllers::MEMORY).expect("psi_p");
+            let m = create_cgroup(p.id(), CgroupControllers::MEMORY).expect("psi_m");
+            let l = create_cgroup(m.id(), CgroupControllers::MEMORY).expect("psi_l");
+            p.set_limit(CgroupLimits {
+                io_max_bytes_per_sec: Some(10), // 40B burst
+                ..Default::default()
+            })
+            .unwrap();
+            let t0 = 64_000 * NS_PER_SEC;
+            assert_eq!(
+                charge_io(p.id(), 40, IoDirection::Read, t0),
+                IoThrottleStatus::Allowed
+            );
+
+            // Two overlapping 100ms stalls at [t0, t0+100ms] must advance `some` by ~100ms, NOT 200ms!
+            let some_before = p.psi_snapshot(PsiResource::Io).some_total_us;
+            let full_before = p.psi_snapshot(PsiResource::Io).full_total_us;
+            let mut r1 = AsyncIoReservation::new(20, IoDirection::Read);
+            let mut r2 = AsyncIoReservation::new(20, IoDirection::Read);
+            assert!(matches!(
+                r1.try_advance_at(l.id(), t0),
+                AsyncIoStep::Pending { .. }
+            ));
+            assert!(matches!(
+                r2.try_advance_at(l.id(), t0),
+                AsyncIoStep::Pending { .. }
+            ));
+            r1.begin_stall_at(t0);
+            r2.begin_stall_at(t0);
+            // Delete leaf L and controller-disabled intermediate M while r1/r2 are parked!
+            let m_id = m.id();
+            let l_id = l.id();
+            drop(l);
+            drop(m);
+            delete_cgroup(l_id).expect("delete leaf L");
+            delete_cgroup(m_id).expect("delete intermediate M");
+
+            r1.end_stall_at(t0 + 100_000_000);
+            r2.end_stall_at(t0 + 100_000_000);
+            r1.cancel_at(t0 + 100_000_000);
+            r2.cancel_at(t0 + 100_000_000);
+
+            let snap = p.psi_snapshot(PsiResource::Io);
+            assert_eq!(
+                snap.some_total_us - some_before,
+                100_000,
+                "two overlapping 100ms stalls must advance surviving P some_total by 100ms (not 200ms)"
+            );
+            assert_eq!(
+                snap.full_total_us - full_before,
+                100_000,
+                "stalling >= pids_current.max(1) waiters must advance full_total"
+            );
+            let _ = delete_cgroup(p.id());
+        }
+
+        // 10. Per-device directional `io.max` (8:16 rbps=100 vs wbps=max, 8:32 unlimited)
+        //     + per-device `io.stat` + `record_io_discard` (dbytes/dios).
+        {
+            let cg = create_cgroup(0, CgroupControllers::IO).expect("cg_dev");
+            let dev_a = IoDeviceKey::new(8, 16);
+            let dev_b = IoDeviceKey::new(8, 32);
+            cg.set_io_max_device_limit(dev_a, Some(Some(100)), None, None, None)
+                .expect("set 8:16 rbps=100");
+            let t0 = 65_000 * NS_PER_SEC;
+            // Exhaust 8:16 read burst (400B -> 0):
+            let mut ra = AsyncIoReservation::new_for_device(400, IoDirection::Read, dev_a);
+            match ra.try_advance_at(cg.id(), t0) {
+                AsyncIoStep::Admitted(l1) => l1.finish_at(400, t0),
+                _ => panic!("400B read burst on 8:16 must admit"),
+            }
+            // Next read on 8:16 throttles:
+            let mut ra2 = AsyncIoReservation::new_for_device(100, IoDirection::Read, dev_a);
+            assert!(matches!(
+                ra2.try_advance_at(cg.id(), t0),
+                AsyncIoStep::Pending { .. }
+            ));
+            ra2.cancel_at(t0);
+            // Write on 8:16 (wbps=max) and Read on 8:32 (unlimited) are NOT throttled!
+            let mut rw = AsyncIoReservation::new_for_device(1024, IoDirection::Write, dev_a);
+            match rw.try_advance_at(cg.id(), t0) {
+                AsyncIoStep::Admitted(lw) => lw.finish_at(1024, t0),
+                _ => panic!("write on 8:16 (wbps=max) must remain unthrottled"),
+            }
+            let mut rb = AsyncIoReservation::new_for_device(2048, IoDirection::Read, dev_b);
+            match rb.try_advance_at(cg.id(), t0) {
+                AsyncIoStep::Admitted(lb) => lb.finish_at(2048, t0),
+                _ => panic!("read on 8:32 (unlimited) must remain unthrottled"),
+            }
+            record_io_discard(cg.id(), dev_a, 4096);
+
+            let dev_stats = cg.io_device_stats_snapshot();
+            let stat_a = dev_stats
+                .iter()
+                .flatten()
+                .find(|s| s.dev == dev_a)
+                .expect("8:16 stats");
+            let stat_b = dev_stats
+                .iter()
+                .flatten()
+                .find(|s| s.dev == dev_b)
+                .expect("8:32 stats");
+            assert_eq!(stat_a.rbytes, 400);
+            assert_eq!(stat_a.wbytes, 1024);
+            assert_eq!(stat_a.dbytes, 4096);
+            assert_eq!(stat_a.dios, 1);
+            assert_eq!(stat_b.rbytes, 2048);
+            assert_eq!(stat_b.rios, 1);
+            let _ = delete_cgroup(cg.id());
+        }
     }
 }
 

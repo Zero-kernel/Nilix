@@ -730,6 +730,11 @@ pub enum PollArm {
     FuseDev { conn_id: u64 },
     /// A `/dev/input/event0` descriptor (Copy-only client ID).
     Evdev { client_id: u64 },
+    /// A cgroup v2 PSI control file (`cpu.pressure`, `memory.pressure`, `io.pressure`).
+    CgroupPsi {
+        cgroup_id: u64,
+        resource: crate::cgroup::PsiResource,
+    },
 }
 
 impl PollArm {
@@ -763,6 +768,7 @@ impl PollArm {
             }),
             Self::FuseDev { conn_id } => Some(WaitKey::FuseDev(*conn_id)),
             Self::Evdev { .. } => Some(WaitKey::Evdev(0)),
+            Self::CgroupPsi { cgroup_id, .. } => Some(WaitKey::CgroupPsi(*cgroup_id)),
         }
     }
 

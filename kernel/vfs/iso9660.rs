@@ -1831,6 +1831,16 @@ impl Inode for Iso9660Inode {
         true
     }
 
+    fn io_device_key(
+        &self,
+        _op: kernel_core::cgroup::IoDirection,
+    ) -> kernel_core::cgroup::IoDeviceKey {
+        self.fs
+            .upgrade()
+            .map(|fs| crate::traits::block_device_io_key(fs.dev.as_ref()))
+            .unwrap_or(kernel_core::cgroup::IoDeviceKey::WILDCARD)
+    }
+
     fn stat(&self) -> Result<Stat, FsError> {
         let size = if let Some(ref target) = self.meta.symlink_target {
             target.len() as u64

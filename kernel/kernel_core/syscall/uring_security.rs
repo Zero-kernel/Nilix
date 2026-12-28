@@ -1318,6 +1318,61 @@ struct IoUringOwnerCtx {
     audit_egid: u32,
 }
 
+#[cfg(all(test, feature = "host_harness"))]
+static HOSTED_IO_URING_USER_RANGES: spin::Mutex<[(usize, usize); 4]> =
+    spin::Mutex::new([(0, 0); 4]);
+
+#[cfg(all(test, feature = "host_harness"))]
+fn hosted_io_uring_range_contains(addr: usize, len: usize) -> bool {
+    let Some(end) = addr.checked_add(len) else {
+        return false;
+    };
+    let ranges = HOSTED_IO_URING_USER_RANGES.lock();
+    ranges
+        .iter()
+        .any(|&(lo, hi)| lo != 0 && addr >= lo && end <= hi)
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+fn copy_from_user_io_uring_host_aware(dst: &mut [u8], src: *const u8) -> Result<(), SyscallError> {
+    if !dst.is_empty() && hosted_io_uring_range_contains(src as usize, dst.len()) {
+        // SAFETY: Caller installed a live pinned host test buffer range via
+        // `HostedIoUringUserBufScope` while holding `IO_URING_TEST_LOCK`.
+        // lint-repr-c-copy: allow (test-only raw byte slice copy)
+        unsafe {
+            core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+        }
+        return Ok(());
+    }
+    copy_from_user(dst, src)
+}
+
+#[cfg(not(all(test, feature = "host_harness")))]
+#[inline(always)]
+fn copy_from_user_io_uring_host_aware(dst: &mut [u8], src: *const u8) -> Result<(), SyscallError> {
+    copy_from_user(dst, src)
+}
+
+#[cfg(all(test, feature = "host_harness"))]
+fn copy_to_user_io_uring_host_aware(dst: *mut u8, src: &[u8]) -> Result<(), SyscallError> {
+    if !src.is_empty() && hosted_io_uring_range_contains(dst as usize, src.len()) {
+        // SAFETY: Caller installed a live pinned host test buffer range via
+        // `HostedIoUringUserBufScope` while holding `IO_URING_TEST_LOCK`.
+        // lint-repr-c-copy: allow (test-only raw byte slice copy)
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+        }
+        return Ok(());
+    }
+    copy_to_user(dst, src)
+}
+
+#[cfg(not(all(test, feature = "host_harness")))]
+#[inline(always)]
+fn copy_to_user_io_uring_host_aware(dst: *mut u8, src: &[u8]) -> Result<(), SyscallError> {
+    copy_to_user(dst, src)
+}
+
 impl IoUringOwnerCtx {
     fn from_process(pid: crate::process::ProcessId, proc_arc: &crate::process::ProcessArc) -> Self {
         let (mm, mm_ptr, root_phys, mut creds_arc, mut user_ns, mut audit_tgid) = {
@@ -1493,7 +1548,7 @@ impl IoUringOwnerCtx {
         }
         if current_pid() == Some(self.pid) {
             let _ = self.verify_live()?;
-            return copy_from_user(out, remote_addr as *const u8);
+            return copy_from_user_io_uring_host_aware(out, remote_addr as *const u8);
         }
         let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
         super::ptrace::copy_from_process_vm(
@@ -1516,7 +1571,7 @@ impl IoUringOwnerCtx {
         }
         if current_pid() == Some(self.pid) {
             let _ = self.verify_live()?;
-            return copy_to_user(remote_addr as *mut u8, src);
+            return copy_to_user_io_uring_host_aware(remote_addr as *mut u8, src);
         }
         let proc_arc = self.proc_weak.upgrade().ok_or(SyscallError::ESRCH)?;
         let caller_pid = current_pid().unwrap_or(self.pid);
@@ -1831,14 +1886,24 @@ struct IoWqJob {
 }
 
 impl IoWqJob {
+    /// Enter interval-based parked `io.max` PSI stall tracking across the full
+    /// pinned ancestry before inserting into `IO_URING_WQ_JOBS`.
+    fn begin_io_throttle_stall_at(&mut self, now_ns: u64) {
+        if self.io_throttle_parked_at_ns == 0 {
+            if let Some(ref mut res) = self.io_throttle {
+                res.begin_stall_at(now_ns);
+                self.io_throttle_parked_at_ns = now_ns.max(1);
+            }
+        }
+    }
+
     /// Settle any outstanding parked `io.max` PSI stall interval exactly once
     /// against `now_ns` outside all global job-map and async_reqs locks.
     fn settle_io_throttle_stall_at(&mut self, now_ns: u64) {
         if self.io_throttle_parked_at_ns != 0 {
-            let stall = now_ns.saturating_sub(self.io_throttle_parked_at_ns);
             self.io_throttle_parked_at_ns = 0;
-            if let Some(ref res) = self.io_throttle {
-                res.record_stall_ns(stall);
+            if let Some(ref mut res) = self.io_throttle {
+                res.end_stall_at(now_ns);
             }
         }
     }
@@ -6386,9 +6451,12 @@ where
     let Ok(cookie) = next_io_throttle_cookie() else {
         return Err((job, SyscallError::ENOMEM as i32));
     };
-    let (gen, delay_ms) = {
+    job.begin_io_throttle_stall_at(now_ns);
+    let park_res: Result<(u32, u64), (IoWqJob, i32)> = {
         let mut reqs = state.async_reqs.lock();
         let Some(entry) = reqs.as_mut_slice().iter_mut().find(|e| e.req_id == req_id) else {
+            drop(reqs);
+            job.settle_io_throttle_stall_at(now_ns);
             return Err((job, IORING_ERR_ECANCELED));
         };
         let AsyncReqKind::IoWq {
@@ -6403,6 +6471,8 @@ where
             ..
         } = entry.kind
         else {
+            drop(reqs);
+            job.settle_io_throttle_stall_at(now_ns);
             return Err((job, IORING_ERR_ECANCELED));
         };
         if !*running
@@ -6412,6 +6482,8 @@ where
             || state.closing.load(Ordering::Acquire)
             || state.disabled.load(Ordering::Acquire)
         {
+            drop(reqs);
+            job.settle_io_throttle_stall_at(now_ns);
             return Err((job, IORING_ERR_ECANCELED));
         }
         let next_gen = throttle_gen.wrapping_add(1);
@@ -6424,20 +6496,27 @@ where
                     .insert_unique_reserved(cookie, (state.id, req_id, next_gen))
                     .is_err()
             {
+                drop(tjobs);
+                drop(reqs);
+                job.settle_io_throttle_stall_at(now_ns);
                 return Err((job, SyscallError::ENOMEM as i32));
             }
         }
         let mut jobs = IO_URING_WQ_JOBS.lock();
         if jobs.try_reserve(1).is_err() {
+            drop(jobs);
             let _ = IO_URING_THROTTLE_JOBS.lock().remove(&cookie);
+            drop(reqs);
+            job.settle_io_throttle_stall_at(now_ns);
             return Err((job, SyscallError::ENOMEM as i32));
         }
         job.slot_acquired = false;
-        job.io_throttle_parked_at_ns = now_ns;
         if let Err((_, mut job)) = jobs.insert_unique_reserved(req_id, job) {
             job.slot_acquired = true;
-            job.io_throttle_parked_at_ns = 0;
+            drop(jobs);
             let _ = IO_URING_THROTTLE_JOBS.lock().remove(&cookie);
+            drop(reqs);
+            job.settle_io_throttle_stall_at(now_ns);
             return Err((job, SyscallError::ENOMEM as i32));
         }
         *running = false;
@@ -6450,8 +6529,9 @@ where
         let delay_ns = wait_until_ns
             .saturating_sub(now_ns)
             .min(crate::cgroup::MAX_IO_THROTTLE_SLEEP_NS);
-        (next_gen, delay_ns.div_ceil(1_000_000).max(1))
+        Ok((next_gen, delay_ns.div_ceil(1_000_000).max(1)))
     };
+    let (gen, delay_ms) = park_res?;
 
     match queue_delayed(cookie, delay_ms) {
         Ok(wid) => {
@@ -6507,7 +6587,6 @@ where
                         if *waiting && throttle_gen == gen && *throttle_cookie == cookie {
                             if let Some(mut recovered) = IO_URING_WQ_JOBS.lock().remove(&req_id) {
                                 recovered.slot_acquired = true;
-                                recovered.io_throttle_parked_at_ns = 0;
                                 *running = true;
                                 *waiting = false;
                                 *throttle_deadline_ns = 0;
@@ -6527,7 +6606,8 @@ where
                     None
                 }
             };
-            if let Some(recovered) = reclaimed {
+            if let Some(mut recovered) = reclaimed {
+                recovered.settle_io_throttle_stall_at(now_ns);
                 Err((recovered, SyscallError::EAGAIN as i32))
             } else {
                 // Concurrent cancellation or deadline scan already claimed this generation.
@@ -6693,9 +6773,14 @@ fn advance_iowq_io_admission(
             return IoWqThrottleAdmission::Unthrottled(owner_cgid);
         }
         if job.io_throttle.is_none() {
-            let Ok(boxed) =
-                alloc::boxed::Box::try_new(crate::cgroup::AsyncIoReservation::new(bytes, op))
-            else {
+            let dev = job
+                .file
+                .as_ref()
+                .map(|f| f.io_device_key(op))
+                .unwrap_or(crate::cgroup::IoDeviceKey::WILDCARD);
+            let Ok(boxed) = alloc::boxed::Box::try_new(
+                crate::cgroup::AsyncIoReservation::new_for_device(bytes, op, dev),
+            ) else {
                 return IoWqThrottleAdmission::Error(SyscallError::ENOMEM);
             };
             job.io_throttle = Some(boxed);
@@ -6866,16 +6951,8 @@ fn execute_iowq_job_body(
                 *blocked = true;
                 return (IORING_ERR_ECANCELED, 0);
             }
-            let _io_cg_guard = if io_lease.is_some() {
+            let _io_cg_guard = if io_lease.is_some() || owner_cgid != 0 {
                 match crate::process::IoCgroupOverrideGuard::try_enter(owner_cgid) {
-                    Ok(g) => Some(g),
-                    Err(e) => return (e as i32, 0),
-                }
-            } else {
-                None
-            };
-            let _pre_scope = if io_lease.is_some() {
-                match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
                     Ok(g) => Some(g),
                     Err(e) => return (e as i32, 0),
                 }
@@ -6893,6 +6970,14 @@ fn execute_iowq_job_body(
             let mut backing_read_bytes = 0usize;
             let res = if sqe.off == u64::MAX {
                 let mut fanotify_batch_files = None;
+                let _pre_scope = if io_lease.is_some() {
+                    match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                        Ok(g) => Some(g),
+                        Err(e) => return (e as i32, 0),
+                    }
+                } else {
+                    None
+                };
                 job.read_once(
                     owner,
                     desc,
@@ -6908,7 +6993,18 @@ fn execute_iowq_job_body(
             } else if (sqe.off as i64) < 0 {
                 Err(SyscallError::EINVAL)
             } else {
-                direct.pread(sqe.off, tmp.as_mut_slice()).and_then(|n| {
+                let pread_res = {
+                    let _pre_scope = if io_lease.is_some() {
+                        match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                            Ok(g) => Some(g),
+                            Err(e) => return (e as i32, 0),
+                        }
+                    } else {
+                        None
+                    };
+                    direct.pread(sqe.off, tmp.as_mut_slice())
+                };
+                pread_res.and_then(|n| {
                     let n = n.min(tmp.len());
                     backing_read_bytes = n;
                     if n > 0 {
@@ -6986,16 +7082,8 @@ fn execute_iowq_job_body(
                 *blocked = true;
                 return (IORING_ERR_ECANCELED, 0);
             }
-            let _io_cg_guard = if io_lease.is_some() {
+            let _io_cg_guard = if io_lease.is_some() || owner_cgid != 0 {
                 match crate::process::IoCgroupOverrideGuard::try_enter(owner_cgid) {
-                    Ok(g) => Some(g),
-                    Err(e) => return (e as i32, 0),
-                }
-            } else {
-                None
-            };
-            let _pre_scope = if io_lease.is_some() {
-                match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
                     Ok(g) => Some(g),
                     Err(e) => return (e as i32, 0),
                 }
@@ -7005,16 +7093,29 @@ fn execute_iowq_job_body(
             let Ok(mut tmp) = IoScratchBuffer::try_zeroed(count) else {
                 return (SyscallError::ENOMEM as i32, 0);
             };
+            // Copy from user memory BEFORE entering `PreAdmittedIoScopeGuard`
+            // so any demand-fault I/O on the source buffer is independently
+            // admitted and accounted.
             if let Err(e) = owner.copy_from_user_bytes(sqe.addr as usize, tmp.as_mut_slice()) {
                 return (e as i32, 0);
             }
             let Some(ref desc) = job.file else {
                 return (SyscallError::EBADF as i32, 0);
             };
-            let res = if sqe.off == u64::MAX {
-                job.write_once(desc, &direct, tmp.as_slice(), blocked)
-            } else {
-                direct.pwrite(sqe.off, tmp.as_slice())
+            let res = {
+                let _pre_scope = if io_lease.is_some() {
+                    match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                        Ok(g) => Some(g),
+                        Err(e) => return (e as i32, 0),
+                    }
+                } else {
+                    None
+                };
+                if sqe.off == u64::MAX {
+                    job.write_once(desc, &direct, tmp.as_slice(), blocked)
+                } else {
+                    direct.pwrite(sqe.off, tmp.as_slice())
+                }
             };
             match res {
                 Ok(n) => {
@@ -7110,16 +7211,8 @@ fn execute_iowq_job_body(
                 *blocked = true;
                 return (IORING_ERR_ECANCELED, 0);
             }
-            let _io_cg_guard = if io_lease.is_some() {
+            let _io_cg_guard = if io_lease.is_some() || owner_cgid != 0 {
                 match crate::process::IoCgroupOverrideGuard::try_enter(owner_cgid) {
-                    Ok(g) => Some(g),
-                    Err(e) => return (e as i32, 0),
-                }
-            } else {
-                None
-            };
-            let _pre_scope = if io_lease.is_some() {
-                match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
                     Ok(g) => Some(g),
                     Err(e) => return (e as i32, 0),
                 }
@@ -7180,6 +7273,21 @@ fn execute_iowq_job_body(
                     );
                 };
                 let step = if cur_off == u64::MAX {
+                    let _pre_scope = if io_lease.is_some() {
+                        match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                            Ok(g) => Some(g),
+                            Err(e) => {
+                                if let Some(lease) = io_lease {
+                                    if backing_total > 0 || total > 0 {
+                                        lease.finish(backing_total.max(total) as u64);
+                                    }
+                                }
+                                return (if total > 0 { total as i32 } else { e as i32 }, 0);
+                            }
+                        }
+                    } else {
+                        None
+                    };
                     job.read_once(
                         owner,
                         desc,
@@ -7195,7 +7303,25 @@ fn execute_iowq_job_body(
                 } else if (cur_off as i64) < 0 {
                     Err(SyscallError::EINVAL)
                 } else {
-                    direct.pread(cur_off, tmp.as_mut_slice()).and_then(|n| {
+                    let pread_res = {
+                        let _pre_scope = if io_lease.is_some() {
+                            match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                                Ok(g) => Some(g),
+                                Err(e) => {
+                                    if let Some(lease) = io_lease {
+                                        if backing_total > 0 || total > 0 {
+                                            lease.finish(backing_total.max(total) as u64);
+                                        }
+                                    }
+                                    return (if total > 0 { total as i32 } else { e as i32 }, 0);
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        direct.pread(cur_off, tmp.as_mut_slice())
+                    };
+                    pread_res.and_then(|n| {
                         let n = n.min(tmp.len());
                         backing_total = backing_total.saturating_add(n);
                         if n > 0 {
@@ -7314,16 +7440,8 @@ fn execute_iowq_job_body(
                 *blocked = true;
                 return (IORING_ERR_ECANCELED, 0);
             }
-            let _io_cg_guard = if io_lease.is_some() {
+            let _io_cg_guard = if io_lease.is_some() || owner_cgid != 0 {
                 match crate::process::IoCgroupOverrideGuard::try_enter(owner_cgid) {
-                    Ok(g) => Some(g),
-                    Err(e) => return (e as i32, 0),
-                }
-            } else {
-                None
-            };
-            let _pre_scope = if io_lease.is_some() {
-                match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
                     Ok(g) => Some(g),
                     Err(e) => return (e as i32, 0),
                 }
@@ -7381,6 +7499,7 @@ fn execute_iowq_job_body(
                         0,
                     );
                 };
+                // Copy from user BEFORE entering `PreAdmittedIoScopeGuard`.
                 if let Err(e) = owner.copy_from_user_bytes(base, tmp.as_mut_slice()) {
                     if let Some(lease) = io_lease {
                         if total > 0 {
@@ -7389,10 +7508,27 @@ fn execute_iowq_job_body(
                     }
                     return (if total > 0 { total as i32 } else { e as i32 }, 0);
                 }
-                let step = if cur_off == u64::MAX {
-                    job.write_once(desc, &direct, tmp.as_slice(), blocked)
-                } else {
-                    direct.pwrite(cur_off, tmp.as_slice())
+                let step = {
+                    let _pre_scope = if io_lease.is_some() {
+                        match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                            Ok(g) => Some(g),
+                            Err(e) => {
+                                if let Some(lease) = io_lease {
+                                    if total > 0 {
+                                        lease.finish(total as u64);
+                                    }
+                                }
+                                return (if total > 0 { total as i32 } else { e as i32 }, 0);
+                            }
+                        }
+                    } else {
+                        None
+                    };
+                    if cur_off == u64::MAX {
+                        job.write_once(desc, &direct, tmp.as_slice(), blocked)
+                    } else {
+                        direct.pwrite(cur_off, tmp.as_slice())
+                    }
                 };
                 match step {
                     Ok(n) => {
@@ -9361,10 +9497,50 @@ fn validate_registered_buffer(
     Ok(())
 }
 
+fn copy_io_uring_iovecs_from_user(
+    addr: u64,
+    iov_cnt: usize,
+) -> Result<mm::AdmittedVec<(usize, usize)>, SyscallError> {
+    if iov_cnt > 1024 {
+        return Err(SyscallError::EINVAL);
+    }
+    let mut iovecs = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+    iovecs
+        .try_reserve(iov_cnt)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    for idx in 0..iov_cnt {
+        let mut raw = [0u8; 16];
+        let ptr = (addr as usize)
+            .checked_add(idx * 16)
+            .ok_or(SyscallError::EFAULT)? as *const u8;
+        copy_from_user_io_uring_host_aware(&mut raw, ptr)?;
+        let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
+        let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
+        iovecs
+            .try_push((base, len))
+            .map_err(|_| SyscallError::ENOMEM)?;
+    }
+    Ok(iovecs)
+}
+
+fn clone_current_throttled_fd(fd: i32, op: crate::cgroup::IoDirection) -> Option<FileDescriptor> {
+    let pid = current_pid()?;
+    crate::process::with_process_ref(pid, |process| {
+        let proc = process.lock();
+        let desc = proc.get_fd(fd)?;
+        if !desc.is_io_throttled(op) || desc.direct_rw_arm().is_none() {
+            return None;
+        }
+        desc.try_clone_box().ok()
+    })
+    .flatten()
+}
+
 fn fixed_file_readv_slice(
     desc: &FileDescriptor,
     iovecs: &[(usize, usize)],
     offset: u64,
+    mut validate_out: impl FnMut(usize, usize) -> Result<(), SyscallError>,
     mut copy_out: impl FnMut(usize, &[u8]) -> Result<(), SyscallError>,
 ) -> SyscallResult {
     if iovecs.is_empty() {
@@ -9374,6 +9550,37 @@ fn fixed_file_readv_slice(
         return Err(SyscallError::EINVAL);
     }
     let direct = desc.direct_rw_arm().ok_or(SyscallError::EOPNOTSUPP)?;
+    if let Some(align) = direct.direct_io_align() {
+        if align > 1 {
+            if offset != u64::MAX && !offset.is_multiple_of(align as u64) {
+                return Err(SyscallError::EINVAL);
+            }
+            for &(base, len) in iovecs {
+                if len != 0 && (!base.is_multiple_of(align) || !len.is_multiple_of(align)) {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+        }
+    }
+    // Validate the first non-empty destination range BEFORE EOF preflight or
+    // I/O admission so an invalid pointer on an empty disk file still returns
+    // `EFAULT` and never wastes backing I/O or cgroup tokens.
+    let mut first_nonempty_idx = None;
+    for (idx, &(base, len)) in iovecs.iter().enumerate() {
+        if len == 0 {
+            continue;
+        }
+        if len > MAX_RW_SIZE {
+            return Err(SyscallError::E2BIG);
+        }
+        validate_out(base, len)?;
+        first_nonempty_idx = Some(idx);
+        break;
+    }
+    let Some(first_idx) = first_nonempty_idx else {
+        return Ok(0);
+    };
+
     let is_throttled = desc.is_io_throttled(crate::cgroup::IoDirection::Read);
     let (admitted_cap, io_lease) = if is_throttled {
         let est = desc.io_uring_preflight_iov(
@@ -9385,9 +9592,11 @@ fn fixed_file_readv_slice(
         if est == 0 {
             return Ok(0);
         }
-        let lease = crate::cgroup::acquire_io_lease_current(
+        let dev_key = desc.io_device_key(crate::cgroup::IoDirection::Read);
+        let lease = crate::cgroup::acquire_io_lease_current_for_device(
             est as u64,
             crate::cgroup::IoDirection::Read,
+            dev_key,
             true,
         )
         .map_err(|status| match status {
@@ -9398,16 +9607,11 @@ fn fixed_file_readv_slice(
     } else {
         (usize::MAX, None)
     };
-    let _pre_scope = if io_lease.is_some() {
-        Some(crate::cgroup::PreAdmittedIoScopeGuard::try_enter()?)
-    } else {
-        None
-    };
 
     let mut total = 0usize;
     let mut backing_total = 0usize;
     let mut cur_off = offset;
-    for &(base, len) in iovecs {
+    for (idx, &(base, len)) in iovecs.iter().enumerate() {
         if len == 0 {
             continue;
         }
@@ -9432,6 +9636,16 @@ fn fixed_file_readv_slice(
         } else {
             len
         };
+        if idx != first_idx {
+            if let Err(e) = validate_out(base, step_len) {
+                if let Some(lease) = io_lease {
+                    if backing_total > 0 || total > 0 {
+                        lease.finish(backing_total.max(total) as u64);
+                    }
+                }
+                return if total > 0 { Ok(total) } else { Err(e) };
+            }
+        }
         let mut tmp = match IoScratchBuffer::try_zeroed(step_len) {
             Ok(buf) => buf,
             Err(e) => {
@@ -9444,12 +9658,47 @@ fn fixed_file_readv_slice(
             }
         };
         let step = if cur_off == u64::MAX {
+            let _pre_scope = if io_lease.is_some() {
+                match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        if let Some(lease) = io_lease {
+                            if backing_total > 0 || total > 0 {
+                                lease.finish(backing_total.max(total) as u64);
+                            }
+                        }
+                        return if total > 0 { Ok(total) } else { Err(e) };
+                    }
+                }
+            } else {
+                None
+            };
             direct.read_with_commit(tmp.as_mut_slice(), &mut |chunk| {
                 backing_total = backing_total.saturating_add(chunk.len());
                 copy_out(base, chunk)
             })
         } else {
-            direct.pread(cur_off, tmp.as_mut_slice()).and_then(|n| {
+            // Keep `PreAdmittedIoScopeGuard` tightly scoped around the backing
+            // `pread` so copyout page faults are never suppressed.
+            let pread_res = {
+                let _pre_scope = if io_lease.is_some() {
+                    match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                        Ok(g) => Some(g),
+                        Err(e) => {
+                            if let Some(lease) = io_lease {
+                                if backing_total > 0 || total > 0 {
+                                    lease.finish(backing_total.max(total) as u64);
+                                }
+                            }
+                            return if total > 0 { Ok(total) } else { Err(e) };
+                        }
+                    }
+                } else {
+                    None
+                };
+                direct.pread(cur_off, tmp.as_mut_slice())
+            };
+            pread_res.and_then(|n| {
                 let n = n.min(tmp.len());
                 backing_total = backing_total.saturating_add(n);
                 if n > 0 {
@@ -9500,6 +9749,18 @@ fn fixed_file_writev_slice(
         return Err(SyscallError::EINVAL);
     }
     let direct = desc.direct_rw_arm().ok_or(SyscallError::EOPNOTSUPP)?;
+    if let Some(align) = direct.direct_io_align() {
+        if align > 1 {
+            if offset != u64::MAX && !offset.is_multiple_of(align as u64) {
+                return Err(SyscallError::EINVAL);
+            }
+            for &(base, len) in iovecs {
+                if len != 0 && (!base.is_multiple_of(align) || !len.is_multiple_of(align)) {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+        }
+    }
     let is_throttled = desc.is_io_throttled(crate::cgroup::IoDirection::Write);
     let (admitted_cap, io_lease) = if is_throttled {
         let est = desc.io_uring_preflight_iov(
@@ -9511,9 +9772,11 @@ fn fixed_file_writev_slice(
         if est == 0 {
             return Ok(0);
         }
-        let lease = crate::cgroup::acquire_io_lease_current(
+        let dev_key = desc.io_device_key(crate::cgroup::IoDirection::Write);
+        let lease = crate::cgroup::acquire_io_lease_current_for_device(
             est as u64,
             crate::cgroup::IoDirection::Write,
+            dev_key,
             true,
         )
         .map_err(|status| match status {
@@ -9523,11 +9786,6 @@ fn fixed_file_writev_slice(
         (est, Some(lease))
     } else {
         (usize::MAX, None)
-    };
-    let _pre_scope = if io_lease.is_some() {
-        Some(crate::cgroup::PreAdmittedIoScopeGuard::try_enter()?)
-    } else {
-        None
     };
 
     let mut total = 0usize;
@@ -9568,6 +9826,8 @@ fn fixed_file_writev_slice(
                 return if total > 0 { Ok(total) } else { Err(e) };
             }
         };
+        // Copy from user BEFORE entering `PreAdmittedIoScopeGuard` so demand
+        // faults on file-backed user source buffers are never suppressed.
         if let Err(e) = copy_in(base, tmp.as_mut_slice()) {
             if let Some(lease) = io_lease {
                 if total > 0 {
@@ -9576,10 +9836,27 @@ fn fixed_file_writev_slice(
             }
             return if total > 0 { Ok(total) } else { Err(e) };
         }
-        let step = if cur_off == u64::MAX {
-            direct.write(tmp.as_slice())
-        } else {
-            direct.pwrite(cur_off, tmp.as_slice())
+        let step = {
+            let _pre_scope = if io_lease.is_some() {
+                match crate::cgroup::PreAdmittedIoScopeGuard::try_enter() {
+                    Ok(g) => Some(g),
+                    Err(e) => {
+                        if let Some(lease) = io_lease {
+                            if total > 0 {
+                                lease.finish(total as u64);
+                            }
+                        }
+                        return if total > 0 { Ok(total) } else { Err(e) };
+                    }
+                }
+            } else {
+                None
+            };
+            if cur_off == u64::MAX {
+                direct.write(tmp.as_slice())
+            } else {
+                direct.pwrite(cur_off, tmp.as_slice())
+            }
         };
         match step {
             Ok(n) => {
@@ -9599,6 +9876,9 @@ fn fixed_file_writev_slice(
         if total > 0 {
             lease.finish(total as u64);
         }
+    }
+    if total > 0 && direct.is_buffered_file() {
+        crate::bdi_flush::balance_dirty_pages();
     }
     Ok(total)
 }
@@ -9812,7 +10092,7 @@ fn update_registered_files_from_user(
     for i in 0..count {
         let mut raw = [0u8; 4];
         let ptr = fds_ptr.checked_add(i * 4).ok_or(SyscallError::EFAULT)? as *const u8;
-        copy_from_user(&mut raw, ptr)?;
+        copy_from_user_io_uring_host_aware(&mut raw, ptr)?;
         raw_fds
             .try_push(i32::from_ne_bytes(raw))
             .map_err(|_| SyscallError::ENOMEM)?;
@@ -10119,33 +10399,30 @@ fn execute_io_uring_sqe(
         IORING_OP_READV => {
             if fixed {
                 let iov_cnt = sqe.len as usize;
-                if iov_cnt > 1024 {
-                    Err(SyscallError::EINVAL)
-                } else {
+                copy_io_uring_iovecs_from_user(sqe.addr, iov_cnt).and_then(|iovecs| {
                     clone_registered_file(state, sqe.fd).and_then(|desc| {
-                        let mut iovecs = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-                        iovecs
-                            .try_reserve(iov_cnt)
-                            .map_err(|_| SyscallError::ENOMEM)?;
-                        for idx in 0..iov_cnt {
-                            let mut raw = [0u8; 16];
-                            let ptr = (sqe.addr as usize)
-                                .checked_add(idx * 16)
-                                .ok_or(SyscallError::EFAULT)?
-                                as *const u8;
-                            copy_from_user(&mut raw, ptr)?;
-                            let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
-                            let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
-                            iovecs
-                                .try_push((base, len))
-                                .map_err(|_| SyscallError::ENOMEM)?;
-                        }
-                        fixed_file_readv_slice(&desc, iovecs.as_slice(), sqe.off, |base, chunk| {
-                            validate_user_ptr_mut(base as *mut u8, chunk.len())?;
-                            copy_to_user(base as *mut u8, chunk)
-                        })
+                        fixed_file_readv_slice(
+                            &desc,
+                            iovecs.as_slice(),
+                            sqe.off,
+                            |base, len| validate_user_ptr_mut(base as *mut u8, len),
+                            |base, chunk| copy_to_user_io_uring_host_aware(base as *mut u8, chunk),
+                        )
                     })
-                }
+                })
+            } else if let Some(desc) =
+                clone_current_throttled_fd(sqe.fd, crate::cgroup::IoDirection::Read)
+            {
+                let iov_cnt = sqe.len as usize;
+                copy_io_uring_iovecs_from_user(sqe.addr, iov_cnt).and_then(|iovecs| {
+                    fixed_file_readv_slice(
+                        &desc,
+                        iovecs.as_slice(),
+                        sqe.off,
+                        |base, len| validate_user_ptr_mut(base as *mut u8, len),
+                        |base, chunk| copy_to_user_io_uring_host_aware(base as *mut u8, chunk),
+                    )
+                })
             } else if sqe.off == u64::MAX {
                 sys_readv(sqe.fd, sqe.addr as *const Iovec, sqe.len as usize)
             } else {
@@ -10161,33 +10438,24 @@ fn execute_io_uring_sqe(
         IORING_OP_WRITEV => {
             if fixed {
                 let iov_cnt = sqe.len as usize;
-                if iov_cnt > 1024 {
-                    Err(SyscallError::EINVAL)
-                } else {
+                copy_io_uring_iovecs_from_user(sqe.addr, iov_cnt).and_then(|iovecs| {
                     clone_registered_file(state, sqe.fd).and_then(|desc| {
-                        let mut iovecs = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-                        iovecs
-                            .try_reserve(iov_cnt)
-                            .map_err(|_| SyscallError::ENOMEM)?;
-                        for idx in 0..iov_cnt {
-                            let mut raw = [0u8; 16];
-                            let ptr = (sqe.addr as usize)
-                                .checked_add(idx * 16)
-                                .ok_or(SyscallError::EFAULT)?
-                                as *const u8;
-                            copy_from_user(&mut raw, ptr)?;
-                            let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
-                            let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
-                            iovecs
-                                .try_push((base, len))
-                                .map_err(|_| SyscallError::ENOMEM)?;
-                        }
                         fixed_file_writev_slice(&desc, iovecs.as_slice(), sqe.off, |base, buf| {
                             validate_user_ptr(base as *const u8, buf.len())?;
-                            copy_from_user(buf, base as *const u8)
+                            copy_from_user_io_uring_host_aware(buf, base as *const u8)
                         })
                     })
-                }
+                })
+            } else if let Some(desc) =
+                clone_current_throttled_fd(sqe.fd, crate::cgroup::IoDirection::Write)
+            {
+                let iov_cnt = sqe.len as usize;
+                copy_io_uring_iovecs_from_user(sqe.addr, iov_cnt).and_then(|iovecs| {
+                    fixed_file_writev_slice(&desc, iovecs.as_slice(), sqe.off, |base, buf| {
+                        validate_user_ptr(base as *const u8, buf.len())?;
+                        copy_from_user_io_uring_host_aware(buf, base as *const u8)
+                    })
+                })
             } else if sqe.off == u64::MAX {
                 sys_writev(sqe.fd, sqe.addr as *const Iovec, sqe.len as usize)
             } else {
@@ -11671,7 +11939,7 @@ pub(super) fn sys_io_uring_register(
                 let ptr = (arg as usize)
                     .checked_add(i * 4)
                     .ok_or(SyscallError::EFAULT)? as *const u8;
-                copy_from_user(&mut raw, ptr)?;
+                copy_from_user_io_uring_host_aware(&mut raw, ptr)?;
                 raw_fds
                     .try_push(i32::from_ne_bytes(raw))
                     .map_err(|_| SyscallError::ENOMEM)?;
@@ -11756,7 +12024,7 @@ pub(super) fn sys_io_uring_register(
                 let ptr = (arg as usize)
                     .checked_add(i * 16)
                     .ok_or(SyscallError::EFAULT)? as *const u8;
-                copy_from_user(&mut raw, ptr)?;
+                copy_from_user_io_uring_host_aware(&mut raw, ptr)?;
                 let base = u64::from_ne_bytes(raw[0..8].try_into().unwrap()) as usize;
                 let len = u64::from_ne_bytes(raw[8..16].try_into().unwrap()) as usize;
                 if len > MAX_RW_SIZE {
@@ -21355,7 +21623,7 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
                 let ptr = (insns_ptr as usize)
                     .checked_add(i * 8)
                     .ok_or(SyscallError::EFAULT)? as *const u8;
-                copy_from_user(&mut raw, ptr)?;
+                copy_from_user_io_uring_host_aware(&mut raw, ptr)?;
                 insns.try_push(raw).map_err(|_| SyscallError::ENOMEM)?;
             }
 
@@ -27267,6 +27535,7 @@ mod uring_wave4_tests {
         use core::sync::atomic::AtomicUsize;
 
         let _test_guard = IO_URING_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
 
         struct MockDiskDirect {
             calls: Arc<AtomicUsize>,
@@ -27515,6 +27784,7 @@ mod uring_wave4_tests {
         use core::sync::atomic::AtomicUsize;
 
         let _test_guard = IO_URING_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
 
         struct MockDiskDirect {
             calls: Arc<AtomicUsize>,
@@ -27823,6 +28093,7 @@ mod uring_wave4_tests {
         use core::sync::atomic::AtomicUsize;
 
         let _test_guard = IO_URING_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         struct GrowingDiskDirect {
@@ -28364,9 +28635,11 @@ mod uring_wave4_tests {
         let _ = crate::cgroup::delete_cgroup(cg.id());
     }
 
+    #[cfg(feature = "host_harness")]
     #[test]
     fn io_uring_parked_psi_settlement_on_cancel_timeout_exit_and_vector_iops_parity() {
         let _serial = IO_URING_TEST_LOCK.lock();
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let _ = crate::workqueue::init_system_workqueues();
 
@@ -28625,26 +28898,58 @@ mod uring_wave4_tests {
             Some((0xF003, SyscallError::ESRCH as i32, 0))
         );
 
-        // 2. Inline vs IOSQE_ASYNC fixed-file READV / WRITEV IOPS & io_stat parity:
-        //    An 8-element vector MUST consume 1 IOPS and increment io_read_ios /
-        //    io_write_ios by exactly 1 in BOTH inline and IOSQE_ASYNC modes, and
-        //    partial-transfer failure mid-vector must charge only the transferred prefix!
+        // 2. Inline fixed, inline non-fixed, and IOSQE_ASYNC READV / WRITEV IOPS
+        //    & io_stat parity, plus pre-I/O user-buffer validation on EOF:
+        //    An 8-element vector MUST consume exactly 1 IOPS token out of a tight
+        //    1 IOPS (4-IOPS burst) limit and increment io_read_ios / io_write_ios
+        //    by exactly 1 in EVERY mode (inline fixed, inline non-fixed >1 KiB,
+        //    and IOSQE_ASYNC READV/WRITEV)!
         let cg_vec =
             crate::cgroup::create_cgroup(0, crate::cgroup::CgroupControllers::IO).expect("cg_vec");
         cg_vec
             .set_limit(crate::cgroup::CgroupLimits {
                 io_max_bytes_per_sec: Some(1_000_000),
-                io_max_iops_per_sec: Some(10), // 40 burst IOPS
+                io_max_iops_per_sec: Some(1), // 1 IOPS/s, burst = 4 IOPS
                 ..Default::default()
             })
             .expect("set vec limits");
+        // Subcase 2a: Pre-I/O destination validation on an empty disk file MUST
+        // return EFAULT before EOF preflight returns Ok(0).
+        let empty_fd =
+            FileDescriptor::try_new(VectorParityFile { size: 0 }, mm::HeapClass::CoreProcess)
+                .expect("empty_fd");
+        let bad_iov = [(0usize, 16usize)];
+        assert_eq!(
+            fixed_file_readv_slice(
+                &empty_fd,
+                &bad_iov,
+                0,
+                |base, _len| {
+                    if base == 0 {
+                        Err(SyscallError::EFAULT)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_base, _chunk| Ok(()),
+            ),
+            Err(SyscallError::EFAULT),
+            "fixed_file_readv_slice must validate first non-empty destination before EOF short-circuit"
+        );
+
+        let large_fd = FileDescriptor::try_new(
+            VectorParityFile { size: 64 * 1024 },
+            mm::HeapClass::CoreProcess,
+        )
+        .expect("large_fd");
         let iov8: [(usize, usize); 8] = [(0x1000, 16); 8]; // 8 elements = 128 bytes total
 
-        // Inline fixed-file READV & WRITEV under cg_vec override:
+        // (1/4) Inline fixed-file READV under cg_vec override (1 IOPS):
         let _ov = crate::process::IoCgroupOverrideGuard::try_enter(cg_vec.id()).expect("ov");
         let st_r0 = cg_vec.get_stats();
         let n_r =
-            fixed_file_readv_slice(&fd, &iov8, 0, |_base, _chunk| Ok(())).expect("inline readv");
+            fixed_file_readv_slice(&fd, &iov8, 0, |_base, _len| Ok(()), |_base, _chunk| Ok(()))
+                .expect("inline readv");
         assert_eq!(n_r, 128);
         let st_r1 = cg_vec.get_stats();
         assert_eq!(st_r1.io_read_bytes - st_r0.io_read_bytes, 128);
@@ -28653,42 +28958,123 @@ mod uring_wave4_tests {
             1,
             "inline fixed-file 8-element READV must charge exactly 1 IOPS / 1 io_read_ios"
         );
-        // Inline partial-transfer mid-vector (fail on 4th element): returns 48B, charges 1 io_read_ios!
+        // (2/4) Inline partial-transfer mid-vector (fail on 4th element): returns 48B, charges 1 io_read_ios!
         let mut elem_seen = 0usize;
-        let n_part = fixed_file_readv_slice(&fd, &iov8, 0, |_base, _chunk| {
-            elem_seen += 1;
-            if elem_seen == 4 {
-                Err(SyscallError::EFAULT)
-            } else {
-                Ok(())
-            }
-        })
+        let n_part = fixed_file_readv_slice(
+            &fd,
+            &iov8,
+            0,
+            |_base, _len| Ok(()),
+            |_base, _chunk| {
+                elem_seen += 1;
+                if elem_seen == 4 {
+                    Err(SyscallError::EFAULT)
+                } else {
+                    Ok(())
+                }
+            },
+        )
         .expect("partial readv");
         assert_eq!(n_part, 48);
         let st_rp = cg_vec.get_stats();
         assert_eq!(st_rp.io_read_ios - st_r1.io_read_ios, 1);
         assert_eq!(st_rp.io_read_bytes - st_r1.io_read_bytes, 64); // 4th elem read 16B from backing before copyout EFAULT
-
-        let n_w = fixed_file_writev_slice(&fd, &iov8, 0, |_base, buf| {
-            buf.fill(0x33);
-            Ok(())
-        })
-        .expect("inline writev");
-        assert_eq!(n_w, 128);
-        let st_w1 = cg_vec.get_stats();
-        assert_eq!(st_w1.io_write_bytes - st_rp.io_write_bytes, 128);
-        assert_eq!(
-            st_w1.io_write_ios - st_rp.io_write_ios,
-            1,
-            "inline fixed-file 8-element WRITEV must charge exactly 1 IOPS / 1 io_write_ios"
-        );
         drop(_ov);
 
-        // Compare against IOSQE_ASYNC fixed-file READV on identical 8-element vector:
-        let (_proc2, owner2) = make_owner(78_902, cg_vec.id());
-        let mut async_iov = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-        for _ in 0..8 {
-            async_iov.try_push((0usize, 16usize)).unwrap();
+        // (3/4) Inline NON-FIXED positioned WRITEV with 8 x 4 KiB (32 KiB > 1 KiB
+        //       small-buffer threshold) through `execute_io_uring_sqe` MUST consume
+        //       exactly 1 IOPS / 1 io_write_ios (matching IOSQE_ASYNC)!
+        let [vec_pid] = crate::process::reserve_test_pids::<1>();
+        let (proc_vec, owner_vec) = make_owner(vec_pid, cg_vec.id());
+        let nonfixed_fd_num: i32 = proc_vec
+            .lock()
+            .allocate_fd(large_fd.clone_box().unwrap())
+            .expect("allocate nonfixed fd");
+        let prev_pid = crate::process::current_pid();
+        {
+            let mut tbl = crate::process::PROCESS_TABLE.write();
+            tbl.as_mut_slice()[vec_pid] = Some(Arc::clone(&proc_vec));
+        }
+        struct RestoreHostedPid {
+            prev: Option<crate::process::ProcessId>,
+            clear_pid: crate::process::ProcessId,
+        }
+        impl Drop for RestoreHostedPid {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev);
+                let mut tbl = crate::process::PROCESS_TABLE.write();
+                if self.clear_pid < tbl.len() {
+                    tbl.as_mut_slice()[self.clear_pid] = None;
+                }
+            }
+        }
+        crate::process::set_current_pid(Some(vec_pid));
+        let _restore_pid = RestoreHostedPid {
+            prev: prev_pid,
+            clear_pid: vec_pid,
+        };
+
+        let mut host_write_bufs = [[0x33u8; 4096]; 8];
+        let mut host_write_iovs = [[0u8; 16]; 8];
+        let mut host_read_bufs = [[0u8; 16]; 8];
+        for i in 0..8 {
+            let base = host_write_bufs[i].as_mut_ptr() as u64;
+            host_write_iovs[i][0..8].copy_from_slice(&base.to_ne_bytes());
+            host_write_iovs[i][8..16].copy_from_slice(&(4096u64).to_ne_bytes());
+        }
+        struct HostedUserRangeGuard;
+        impl Drop for HostedUserRangeGuard {
+            fn drop(&mut self) {
+                *HOSTED_IO_URING_USER_RANGES.lock() = [(0, 0); 4];
+            }
+        }
+        {
+            let mut ranges = HOSTED_IO_URING_USER_RANGES.lock();
+            ranges[0] = (
+                host_write_bufs.as_ptr() as usize,
+                host_write_bufs.as_ptr() as usize + core::mem::size_of_val(&host_write_bufs),
+            );
+            ranges[1] = (
+                host_write_iovs.as_ptr() as usize,
+                host_write_iovs.as_ptr() as usize + core::mem::size_of_val(&host_write_iovs),
+            );
+            ranges[2] = (
+                host_read_bufs.as_ptr() as usize,
+                host_read_bufs.as_ptr() as usize + core::mem::size_of_val(&host_read_bufs),
+            );
+        }
+        let _hosted_ranges = HostedUserRangeGuard;
+        let sqe_nonfixed_writev = IoUringSqe {
+            opcode: IORING_OP_WRITEV,
+            flags: 0,
+            fd: nonfixed_fd_num,
+            off: 0,
+            addr: host_write_iovs.as_ptr() as u64,
+            len: 8,
+            user_data: 0xF100,
+            ..IoUringSqe::default()
+        };
+        let st_nf0 = cg_vec.get_stats();
+        let (n_nf_w, _) = execute_io_uring_sqe(&ring, &sqe_nonfixed_writev, None);
+        assert_eq!(n_nf_w, (8 * 4096) as i32);
+        let st_nf1 = cg_vec.get_stats();
+        assert_eq!(st_nf1.io_write_bytes - st_nf0.io_write_bytes, 8 * 4096);
+        assert_eq!(
+            st_nf1.io_write_ios - st_nf0.io_write_ios,
+            1,
+            "inline non-fixed 8x4KiB WRITEV must charge exactly 1 IOPS / 1 io_write_ios"
+        );
+
+        // (4/4) Successful IOSQE_ASYNC fixed-file READV AND WRITEV on real host buffers:
+        let mut async_read_iov = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        let mut async_write_iov = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        for i in 0..8 {
+            async_read_iov
+                .try_push((host_read_bufs[i].as_mut_ptr() as usize, 16usize))
+                .unwrap();
+            async_write_iov
+                .try_push((host_write_bufs[i].as_ptr() as usize, 16usize))
+                .unwrap();
         }
         let mut async_readv_job = IoWqJob {
             ring_id: ring.id,
@@ -28702,9 +29088,19 @@ mod uring_wave4_tests {
                 ..IoUringSqe::default()
             },
             file: Some(fd.clone_box().unwrap()),
-            iovecs: Some(async_iov),
+            iovecs: Some(async_read_iov),
             picked_buf: None,
-            owner: Some(owner2),
+            owner: Some(IoUringOwnerCtx {
+                pid: owner_vec.pid,
+                proc_weak: alloc::sync::Weak::clone(&owner_vec.proc_weak),
+                mm_ptr: owner_vec.mm_ptr,
+                root_phys: owner_vec.root_phys,
+                mm_exec_gen: owner_vec.mm_exec_gen,
+                user_ns: Arc::clone(&owner_vec.user_ns),
+                audit_tgid: owner_vec.audit_tgid,
+                audit_euid: owner_vec.audit_euid,
+                audit_egid: owner_vec.audit_egid,
+            }),
             slot_acquired: false,
             subscription: None,
             io_throttle: None,
@@ -28742,30 +29138,124 @@ mod uring_wave4_tests {
                 deferred_chain: None,
             })
             .unwrap();
+        let vec_t = crate::time::monotonic_ns().max(1);
+        // Reset bucket cleanly at vec_t by running 4 full-burst ops from a fresh cgroup
+        // with deterministic `1 IOPS` (4-IOPS burst) limit after validating async READV!
         let (ar_res, _) = execute_iowq_job_body(
             &ring,
             95_001,
             &mut async_readv_job,
             &mut blocked,
             &mut until,
-            t2 + 5 * 1_000_000_000,
+            vec_t,
         );
-        // Remote copyout to addr 0 returns EFAULT after element 0 read 16B from backing:
-        // charges exactly 1 io_read_ios (matching inline fixed-file READV!).
-        assert_eq!(ar_res, SyscallError::EFAULT as i32);
+        assert_eq!(
+            ar_res, 128,
+            "IOSQE_ASYNC 8-element READV must succeed fully"
+        );
+        for buf in &host_read_bufs {
+            assert_eq!(buf, &[0x5Au8; 16]);
+        }
         let st_ar1 = cg_vec.get_stats();
-        assert_eq!(st_ar1.io_read_bytes - st_ar0.io_read_bytes, 16);
+        assert_eq!(st_ar1.io_read_bytes - st_ar0.io_read_bytes, 128);
         assert_eq!(
             st_ar1.io_read_ios - st_ar0.io_read_ios,
-            st_r1.io_read_ios - st_r0.io_read_ios,
-            "inline and IOSQE_ASYNC fixed-file READV must match single-lease io_read_ios (1)"
+            1,
+            "inline and IOSQE_ASYNC 8-element READV must match single-lease io_read_ios (1)"
+        );
+
+        // And check IOSQE_ASYNC 8-element WRITEV on real host buffers (with +1s refill
+        // so the 4-IOPS burst has 1 token available, and a subsequent op at the same
+        // timestamp is throttled — proving each 8-element vector consumed 1 IOPS, not 8!).
+        let mut async_writev_job = IoWqJob {
+            ring_id: ring.id,
+            sqe: IoUringSqe {
+                opcode: IORING_OP_WRITEV,
+                flags: IOSQE_FIXED_FILE | IOSQE_ASYNC,
+                fd: 0,
+                off: 0,
+                len: 8,
+                user_data: 0xF102,
+                ..IoUringSqe::default()
+            },
+            file: Some(fd.clone_box().unwrap()),
+            iovecs: Some(async_write_iov),
+            picked_buf: None,
+            owner: Some(owner_vec),
+            slot_acquired: false,
+            subscription: None,
+            io_throttle: None,
+            io_admitted_len: None,
+            io_throttle_parked_at_ns: 0,
+        };
+        ring.async_reqs
+            .lock()
+            .try_push(AsyncReqEntry {
+                req_id: 95_002,
+                user_data: 0xF102,
+                kind: AsyncReqKind::IoWq {
+                    fd: 0,
+                    fixed: true,
+                    opcode: IORING_OP_WRITEV,
+                    running: true,
+                    wait_key: None,
+                    can_park_throttle: true,
+                    notify_pending: false,
+                    waiting: false,
+                    cancel_if_blocked: false,
+                    timer_expired: false,
+                    immediate_timeout: None,
+                    throttle_deadline_ns: 0,
+                    throttle_gen: 0,
+                    throttle_cookie: 0,
+                    throttle_work_id: None,
+                    submitter: None,
+                },
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: None,
+            })
+            .unwrap();
+        let st_aw0 = cg_vec.get_stats();
+        let (aw_res, _) = execute_iowq_job_body(
+            &ring,
+            95_002,
+            &mut async_writev_job,
+            &mut blocked,
+            &mut until,
+            vec_t + 1_000_000_000,
+        );
+        assert_eq!(
+            aw_res, 128,
+            "IOSQE_ASYNC 8-element WRITEV must succeed fully"
+        );
+        let st_aw1 = cg_vec.get_stats();
+        assert_eq!(st_aw1.io_write_bytes - st_aw0.io_write_bytes, 128);
+        assert_eq!(st_aw1.io_write_ios - st_aw0.io_write_ios, 1);
+        // Bucket had 4 burst tokens, consumed 4 across inline readv + partial readv +
+        // inline non-fixed writev + async readv, refilled 1 at +1s, consumed 1 in async
+        // writev -> 0 IOPS left at `vec_t + 1s`, so next charge MUST throttle!
+        assert!(
+            matches!(
+                crate::cgroup::charge_io(
+                    cg_vec.id(),
+                    16,
+                    crate::cgroup::IoDirection::Write,
+                    vec_t + 1_000_000_000
+                ),
+                crate::cgroup::IoThrottleStatus::Throttled(_)
+            ),
+            "4+1 vectored operations on 1-IOPS (burst 4) cgroup must leave 0 IOPS tokens"
         );
         {
             let mut reqs = ring.async_reqs.lock();
-            if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == 95_001) {
-                let _ = reqs.remove(pos);
+            for rid in [95_001u64, 95_002u64] {
+                if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == rid) {
+                    let _ = reqs.remove(pos);
+                }
             }
         }
+        drop(_restore_pid);
         if let Some(wq) = io_uring_wq() {
             let _ = wq.run_pending_inline(64);
         }

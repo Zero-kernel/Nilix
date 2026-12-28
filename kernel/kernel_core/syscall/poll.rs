@@ -70,6 +70,11 @@ pub(super) enum FdKind {
     Evdev {
         client_id: u64,
     },
+    /// A cgroup v2 PSI pressure control file (`POLLPRI` when a registered trigger fires).
+    CgroupPsi {
+        cgroup_id: u64,
+        resource: crate::cgroup::PsiResource,
+    },
     /// A live epoll fd (cap validated under the Process lock).
     Epoll {
         epoll_id: u64,
@@ -121,6 +126,7 @@ impl FdKind {
             Self::TunTap { dev_id, .. } => (*dev_id != 0).then_some(WaitKey::TunTap(*dev_id)),
             Self::FuseDev { conn_id } => Some(WaitKey::FuseDev(*conn_id)),
             Self::Evdev { .. } => Some(WaitKey::Evdev(0)),
+            Self::CgroupPsi { cgroup_id, .. } => Some(WaitKey::CgroupPsi(*cgroup_id)),
             Self::Epoll { epoll_id } => Some(WaitKey::Epoll(*epoll_id)),
             Self::EventFd { eventfd_id } => Some(WaitKey::EventFd(*eventfd_id)),
             Self::TimerFd { timerfd_id } => Some(WaitKey::TimerFd(*timerfd_id)),
@@ -248,6 +254,13 @@ pub(super) fn poll_classify_ops(
         },
         crate::poll::PollArm::FuseDev { conn_id } => FdKind::FuseDev { conn_id },
         crate::poll::PollArm::Evdev { client_id } => FdKind::Evdev { client_id },
+        crate::poll::PollArm::CgroupPsi {
+            cgroup_id,
+            resource,
+        } => FdKind::CgroupPsi {
+            cgroup_id,
+            resource,
+        },
         crate::poll::PollArm::Pty { pty_gen, is_master } => FdKind::Pty { pty_gen, is_master },
         crate::poll::PollArm::Epoll { cap_id, epoll_id } => {
             match process.capability_lookup(cap_id) {
@@ -471,6 +484,18 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
             status_to_bits(&crate::fuse_channel::poll_fuse_dev(*conn_id))
         }
         FdKind::Evdev { client_id } => status_to_bits(&crate::evdev::poll_evdev_client(*client_id)),
+        FdKind::CgroupPsi {
+            cgroup_id,
+            resource,
+        } => {
+            let fired = crate::cgroup::lookup_cgroup(*cgroup_id)
+                .is_some_and(|cg| cg.has_fired_psi_trigger(*resource));
+            let mut bits = crate::poll::POLLIN | crate::poll::POLLRDNORM;
+            if fired {
+                bits |= crate::poll::POLLPRI;
+            }
+            bits
+        }
         FdKind::Pty { pty_gen, is_master } => {
             status_to_bits(&crate::pty::poll_status_by_generation(*pty_gen, *is_master))
         }

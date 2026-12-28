@@ -1816,9 +1816,43 @@ fn try_fault_in_user_range_with_last_fault(
     // so migration or another usercopy cannot overwrite it if a sibling resolved
     // the faulting page before our range scan.
     let fault_va = slot.last_fault_addr.swap(0, Ordering::Relaxed);
-    resolve_user_range_with_last_fault(base, len, fault_va, |scan_base, scan_len| {
+    let swapped = resolve_user_range_with_last_fault(base, len, fault_va, |scan_base, scan_len| {
         try_fault_in_user_range(pid, scan_base, scan_len, is_write)
-    })
+    });
+    if swapped == 0 && crate::cgroup::in_nonblocking_io_throttle_scope() {
+        let target_base = if fault_va >= MMAP_MIN_ADDR && fault_va < USER_SPACE_TOP {
+            fault_va & !0xfff
+        } else {
+            base
+        };
+        let target_len = if fault_va >= MMAP_MIN_ADDR && fault_va < USER_SPACE_TOP {
+            4096
+        } else {
+            len
+        };
+        crate::cgroup::note_nonblocking_io_throttle_user_range(target_base, target_len, is_write);
+    }
+    swapped
+}
+
+/// Fault in a user virtual address range OUTSIDE OFD/filesystem locks (used
+/// when a nested demand-paged file fault deferred `io.max` throttling under an
+/// OFD position guard). Returns `Ok(pages_faulted)` or `Err(EINTR)` on fatal
+/// signal interruption.
+pub fn prefault_user_range_blocking(
+    base: usize,
+    len: usize,
+    is_write: bool,
+) -> Result<usize, crate::syscall::SyscallError> {
+    let Some(pid) = crate::process::current_pid() else {
+        return Ok(0);
+    };
+    let n = try_fault_in_user_range(pid, base, len, is_write);
+    if n == 0 && (crate::process::wait_should_abort(pid) || crate::signal::has_pending_sigkill(pid))
+    {
+        return Err(crate::syscall::SyscallError::EINTR);
+    }
+    Ok(n)
 }
 
 #[inline]

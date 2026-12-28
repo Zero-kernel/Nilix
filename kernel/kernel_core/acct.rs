@@ -310,10 +310,18 @@ fn disable_corrupted_stream(bad_stream: AcctStreamKey) {
     let evicted = {
         let mut reg = ACCT_TARGETS.lock();
         let q = ACCT_QUEUE.lock();
-        if reg.active_stream == Some(bad_stream) {
+        if q.poison_overflowed {
+            // Global poison-table overflow fails closed for every stream:
+            // deactivate all targets so `is_active()` never reports active
+            // while every subsequent record would be rejected.
             ACCT_ACTIVE.store(false, Ordering::Release);
+            reg.deactivate_all(|g| q.has_queued_for_gen(g))
+        } else {
+            if reg.active_stream == Some(bad_stream) {
+                ACCT_ACTIVE.store(false, Ordering::Release);
+            }
+            reg.deactivate_stream(bad_stream, |g| q.has_queued_for_gen(g))
         }
-        reg.deactivate_stream(bad_stream, |g| q.has_queued_for_gen(g))
     };
     drop(evicted);
 }
@@ -412,8 +420,36 @@ fn write_acct_record_complete(
     false
 }
 
-fn drain_acct_queue_with(append: fn(&FileDescriptor, &[u8]) -> Result<usize, SyscallError>) {
+/// Maximum accounting records drained per single workqueue callback invocation
+/// so sustained producers on a slow accounting filesystem cannot monopolize a
+/// shared system worker or indefinitely delay workqueue flush barriers.
+const ACCT_DRAIN_BATCH_LIMIT: usize = 64;
+
+fn drain_acct_queue_with_continuation<FResched>(
+    append: fn(&FileDescriptor, &[u8]) -> Result<usize, SyscallError>,
+    reschedule: FResched,
+) -> bool
+where
+    FResched: FnOnce() -> Result<(), ()>,
+{
+    let mut processed = 0usize;
+    let mut need_continuation = false;
     loop {
+        if processed >= ACCT_DRAIN_BATCH_LIMIT {
+            let has_more = {
+                let mut q = ACCT_QUEUE.lock();
+                if q.len > 0 {
+                    true
+                } else {
+                    q.drain_scheduled = false;
+                    false
+                }
+            };
+            if has_more {
+                need_continuation = true;
+            }
+            break;
+        }
         // Canonical lock order `ACCT_TARGETS -> ACCT_QUEUE`: pop the next record
         // and pin its `Arc<AcctTargetEntry>` atomically so concurrent disable/replace
         // cannot evict the target between pop and lookup.
@@ -444,9 +480,52 @@ fn drain_acct_queue_with(append: fn(&FileDescriptor, &[u8]) -> Result<usize, Sys
         // No spinlock is held across blocking VFS append or FD drop; single-drainer
         // serialization is enforced by `AcctQueue::drain_scheduled`.
         let _ = write_acct_record_complete(append, rec, target);
+        processed += 1;
+    }
+    if need_continuation {
+        // Transfer drainer ownership (`drain_scheduled == true`) to the continuation
+        // work item. If scheduling fails, release ownership and discard remaining
+        // queued POD records so neither records nor retired targets are stranded.
+        if reschedule().is_err() {
+            let needs_prune = {
+                let reg = ACCT_TARGETS.lock();
+                let mut q = ACCT_QUEUE.lock();
+                q.drain_scheduled = false;
+                while q.pop().is_some() {
+                    q.dropped = q.dropped.saturating_add(1);
+                }
+                reg.has_inactive_slots()
+            };
+            if needs_prune {
+                ACCT_RETIRED_PRUNE_PENDING.store(true, Ordering::SeqCst);
+            }
+            prune_retired_targets_outside_locks();
+            return false;
+        }
+        return true;
     }
     // Reclaim any superseded/disabled targets cleanly in sleepable worker context.
     prune_retired_targets_outside_locks();
+    false
+}
+
+#[cfg(test)]
+fn drain_acct_queue_with(append: fn(&FileDescriptor, &[u8]) -> Result<usize, SyscallError>) {
+    let _ = drain_acct_queue_with_continuation(append, || Ok(()));
+}
+
+fn schedule_acct_drain_continuation() -> Result<(), ()> {
+    if let Some(wq) = crate::workqueue::system_wq() {
+        if wq.queue_work_nonblocking(drain_acct_queue_work, 0).is_ok() {
+            return Ok(());
+        }
+    }
+    if let Some(uwq) = crate::workqueue::system_unbound_wq() {
+        if uwq.queue_work_nonblocking(drain_acct_queue_work, 0).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(())
 }
 
 fn drain_acct_queue_work(_arg: usize) {
@@ -461,7 +540,7 @@ fn drain_acct_queue_work(_arg: usize) {
         prune_retired_targets_outside_locks();
         return;
     };
-    drain_acct_queue_with(cbs.append);
+    let _ = drain_acct_queue_with_continuation(cbs.append, schedule_acct_drain_continuation);
 }
 
 fn submit_acct_record_with<FSchedule, FPrune>(
@@ -644,7 +723,7 @@ pub fn enable_acct(path: &str) -> Result<(), SyscallError> {
             cur.checked_add(1)
         })
         .map(|prev| prev + 1)
-        .unwrap_or(1);
+        .map_err(|_| SyscallError::EOVERFLOW)?;
     if ACCT_QUEUE.lock().is_stream_poisoned(stream_key) {
         return Err(SyscallError::EIO);
     }
@@ -901,6 +980,13 @@ mod tests {
     fn acct_nonblocking_workqueue_zombie_submission_and_backpressure_cleanup() {
         let _serial = ACCT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
+        struct AcctTestResetGuard;
+        impl Drop for AcctTestResetGuard {
+            fn drop(&mut self) {
+                reset_acct_test_state();
+            }
+        }
+        let _reset_guard = AcctTestResetGuard;
         reset_acct_test_state();
 
         // 1. Simulate another CPU owning `starting_workers` on a workqueue with
@@ -1253,5 +1339,221 @@ mod tests {
         reset_acct_test_state();
         assert_eq!(drops1.load(Ordering::SeqCst), 1);
         assert_eq!(drops2.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn acct_bounded_drain_continuation_dedicated_wq_and_poison_overflow_deactivation() {
+        let _serial = ACCT_TEST_LOCK.lock();
+        struct LocalResetGuard;
+        impl Drop for LocalResetGuard {
+            fn drop(&mut self) {
+                reset_acct_test_state();
+            }
+        }
+        let _reset = LocalResetGuard;
+        mm::publish_heap_budgets();
+        reset_acct_test_state();
+
+        // 1. Dedicated Workqueue::try_new + prepare_nonblocking() MUST initialize workers
+        //    so queue_work_nonblocking() works without `mark_ever_started_for_test()`.
+        let dedicated_cfg = crate::workqueue::WorkqueueConfig {
+            name: "acct-ded-test",
+            flags: crate::workqueue::WorkqueueFlags::UNBOUND
+                .union(crate::workqueue::WorkqueueFlags::MEM_RECLAIM),
+            max_workers: 1,
+            max_pending: 4,
+            max_delayed: 1,
+            pinned_cpu: None,
+        };
+        let dedicated_wq =
+            crate::workqueue::Workqueue::try_new(dedicated_cfg).expect("create dedicated wq");
+        dedicated_wq
+            .prepare_nonblocking(4)
+            .expect("prepare_nonblocking must initialize dedicated workqueue");
+        static DED_RAN: AtomicUsize = AtomicUsize::new(0);
+        fn ded_cb(_: usize) {
+            DED_RAN.fetch_add(1, Ordering::SeqCst); // lint-fetch-add: allow (test counter)
+        }
+        DED_RAN.store(0, Ordering::SeqCst);
+        dedicated_wq
+            .queue_work_nonblocking(ded_cb, 0)
+            .expect("queue_work_nonblocking must succeed after prepare_nonblocking");
+        assert_eq!(dedicated_wq.run_pending_inline(8), 1);
+        assert_eq!(DED_RAN.load(Ordering::SeqCst), 1);
+
+        // 2. Bounded drain continuation: if queue still has pending items after
+        //    processing `ACCT_DRAIN_BATCH_LIMIT` records, drain yields and transfers
+        //    ownership to a continuation; if continuation scheduling fails, it clears
+        //    `drain_scheduled` cleanly so subsequent submissions are never stranded.
+        struct ReenqueueMockAcctFile {
+            stream_key: AcctStreamKey,
+            gen: u64,
+            writes: Arc<AtomicUsize>,
+            reenqueue_on_first: bool,
+        }
+        impl crate::process::FileOps for ReenqueueMockAcctFile {
+            fn clone_box(&self) -> Result<FileDescriptor, ()> {
+                FileDescriptor::try_new(
+                    ReenqueueMockAcctFile {
+                        stream_key: self.stream_key,
+                        gen: self.gen,
+                        writes: Arc::clone(&self.writes),
+                        reenqueue_on_first: self.reenqueue_on_first,
+                    },
+                    mm::HeapClass::CoreProcess,
+                )
+                .map_err(|_| ())
+            }
+            fn as_any(&self) -> &dyn core::any::Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+                self
+            }
+            fn type_name(&self) -> &'static str {
+                "reenqueue_mock_acct"
+            }
+            fn direct_rw_arm(&self) -> Option<crate::poll::OwnedDirectRw> {
+                struct W(u64, Arc<AtomicUsize>, bool);
+                impl crate::poll::DirectRwInline for W {
+                    fn read_with_commit(
+                        &self,
+                        _buf: &mut [u8],
+                        _copyout: &mut dyn FnMut(&[u8]) -> Result<(), SyscallError>,
+                    ) -> Result<usize, SyscallError> {
+                        Err(SyscallError::EBADF)
+                    }
+                    fn write(&self, data: &[u8]) -> Result<usize, SyscallError> {
+                        let prev = self.1.fetch_add(1, Ordering::SeqCst); // lint-fetch-add: allow (test counter)
+                        if self.2 && prev == 0 {
+                            let _ = ACCT_QUEUE.lock().push(AcctPendingRecord {
+                                gen: self.0,
+                                stream_key: AcctStreamKey(56, 5601),
+                                raw: [0xEE; 64],
+                            });
+                        }
+                        Ok(data.len())
+                    }
+                }
+                Some(crate::poll::OwnedDirectRw::from_inline_ops(W(
+                    self.gen,
+                    Arc::clone(&self.writes),
+                    self.reenqueue_on_first,
+                )))
+            }
+            fn stat(&self) -> Result<crate::syscall::VfsStat, SyscallError> {
+                Ok(crate::syscall::VfsStat {
+                    dev: self.stream_key.0,
+                    ino: self.stream_key.1,
+                    nlink: 1,
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    pad0: 0,
+                    rdev: 0,
+                    size: 0,
+                    blksize: 4096,
+                    blocks: 0,
+                    atime_sec: 0,
+                    atime_nsec: 0,
+                    mtime_sec: 0,
+                    mtime_nsec: 0,
+                    ctime_sec: 0,
+                    ctime_nsec: 0,
+                    unused0: 0,
+                    unused1: 0,
+                    unused2: 0,
+                })
+            }
+        }
+        let re_writes = Arc::new(AtomicUsize::new(0));
+        let re_gen = ACCT_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1); // lint-fetch-add: allow (test gen)
+        let re_desc = FileDescriptor::try_new(
+            ReenqueueMockAcctFile {
+                stream_key: AcctStreamKey(56, 5601),
+                gen: re_gen,
+                writes: Arc::clone(&re_writes),
+                reenqueue_on_first: true,
+            },
+            mm::HeapClass::CoreProcess,
+        )
+        .expect("re_desc");
+        let re_entry = Arc::new(AcctTargetEntry {
+            gen: re_gen,
+            stream_key: AcctStreamKey(56, 5601),
+            fd: re_desc,
+        });
+        {
+            let mut reg = ACCT_TARGETS.lock();
+            let mut q = ACCT_QUEUE.lock();
+            let _ = reg.install_active(re_entry, |g| q.has_queued_for_gen(g));
+            ACCT_ACTIVE.store(true, Ordering::Release);
+            for _ in 0..ACCT_DRAIN_BATCH_LIMIT {
+                assert!(q
+                    .push(AcctPendingRecord {
+                        gen: re_gen,
+                        stream_key: AcctStreamKey(56, 5601),
+                        raw: [0xAB; 64],
+                    })
+                    .is_ok());
+            }
+            q.drain_scheduled = true;
+        }
+        // Continuation returns Err -> drain must stop at 64, invoke continuation once,
+        // and clear `drain_scheduled` cleanly so future enqueues are never stranded.
+        let failed_cont = AtomicUsize::new(0);
+        fn direct_append(file: &FileDescriptor, bytes: &[u8]) -> Result<usize, SyscallError> {
+            file.direct_rw_arm().ok_or(SyscallError::EIO)?.write(bytes)
+        }
+        drain_acct_queue_with_continuation(direct_append, || {
+            failed_cont.fetch_add(1, Ordering::SeqCst); // lint-fetch-add: allow (test counter)
+            Err(())
+        });
+        assert_eq!(re_writes.load(Ordering::SeqCst), ACCT_DRAIN_BATCH_LIMIT);
+        assert_eq!(failed_cont.load(Ordering::SeqCst), 1);
+        assert!(
+            !ACCT_QUEUE.lock().drain_scheduled,
+            "failed continuation must clear drain_scheduled cleanly"
+        );
+
+        // 3. Poison-table overflow triggered on a retired stream MUST deactivate active target!
+        let active_sk = AcctStreamKey(57, 5701);
+        let active_gen = ACCT_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1); // lint-fetch-add: allow (test gen)
+        let active_desc = FileDescriptor::try_new(
+            ReenqueueMockAcctFile {
+                stream_key: active_sk,
+                gen: active_gen,
+                writes: Arc::new(AtomicUsize::new(0)),
+                reenqueue_on_first: false,
+            },
+            mm::HeapClass::CoreProcess,
+        )
+        .expect("active_desc");
+        let active_entry = Arc::new(AcctTargetEntry {
+            gen: active_gen,
+            stream_key: active_sk,
+            fd: active_desc,
+        });
+        {
+            let mut reg = ACCT_TARGETS.lock();
+            let q = ACCT_QUEUE.lock();
+            let _ = reg.install_active(active_entry, |g| q.has_queued_for_gen(g));
+            ACCT_ACTIVE.store(true, Ordering::Release);
+        }
+        assert!(ACCT_ACTIVE.load(Ordering::Acquire));
+        let overflow_sk = AcctStreamKey(99, ACCT_POISON_CAP as u64 + 1);
+        {
+            let mut q = ACCT_QUEUE.lock();
+            for idx in 1..=(ACCT_POISON_CAP as u64) {
+                q.poison_stream(AcctStreamKey(99, idx));
+            }
+            q.poison_stream(overflow_sk);
+        }
+        // Global poison-table overflow on a retired stream MUST deactivate active target!
+        disable_corrupted_stream(overflow_sk);
+        assert!(
+            !ACCT_ACTIVE.load(Ordering::Acquire),
+            "global poison-table overflow must deactivate active accounting target"
+        );
     }
 }
