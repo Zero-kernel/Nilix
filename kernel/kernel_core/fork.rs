@@ -579,7 +579,6 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         parent_creds_arc,
         parent_thread_group,
         parent_user_ns,
-        parent_rlim_nproc,
         child_allowed_cpus,
         child_cpuset_id,
     ) = {
@@ -629,7 +628,6 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             parent.shared_credentials(),
             Arc::clone(&parent.thread_group),
             Arc::clone(&parent.user_ns),
-            parent.thread_group.rlimit_nproc_cur(),
             parent.allowed_cpus,
             parent.cpuset_id,
         )
@@ -652,13 +650,13 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         child_host_uid,
         parent_ctx_ids,
         nproc_reservation,
+        inherited_rlimit_nproc,
         parent_admission_epoch,
     } = prepare_fork_credentials_and_nproc(
         &parent_creds_arc,
         &parent_thread_group,
         &parent_user_ns,
         child_nproc_user_ns,
-        parent_rlim_nproc,
         clone_config.new_user_ns_cred_gen,
     )?;
     // Clear caller's `PF_NPROC_EXCEEDED` on every passing admission (including
@@ -946,6 +944,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         &child_process,
         parent_root,
         child_credentials,
+        inherited_rlimit_nproc,
         &mut clone_config,
         mm_fork_reservation,
     ) {
@@ -1276,7 +1275,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     let prepared_parent_outputs =
         match PreparedUserWordWrites::prepare(&parent_mm, parent_root, &parent_outputs_spec) {
             Ok(plan) => plan,
-            Err(_) => {
+            Err(err) => {
                 let rolled_back_tracer_group =
                     crate::syscall::ptrace::rollback_child_ptrace_auto_attach(
                         &child_process,
@@ -1295,7 +1294,10 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
                     Some(target_cgroup_id),
                     rolled_back_tracer_group,
                 );
-                return Err(ForkError::InvalidChildTid);
+                return Err(match err {
+                    crate::syscall::SyscallError::EAGAIN => ForkError::MmapTransientState,
+                    _ => ForkError::InvalidChildTid,
+                });
             }
         };
 
@@ -1366,13 +1368,17 @@ struct PreparedForkIdentity {
     child_host_uid: u32,
     parent_ctx_ids: (u32, u32, u32, u32),
     nproc_reservation: crate::process::NprocReservation,
+    inherited_rlimit_nproc: crate::process::RLimit,
     parent_admission_epoch: u32,
 }
 
 /// Snapshot parent credentials and acquire the child's standalone NPROC
 /// reservation atomically under one short-lived nonblocking credential read.
 ///
-/// Reserves NPROC BEFORE cloning supplementary-group storage so an `EAGAIN`
+/// Reads `parent_thread_group.nproc`'s authoritative `rlimit_nproc` and
+/// `uid_epoch` inside the same critical section as `NPROC_COUNTS` reservation
+/// (eliminating stale-limit races against concurrent sibling `prlimit64`), and
+/// reserves NPROC BEFORE cloning supplementary-group storage so an `EAGAIN`
 /// rejection performs zero heap allocation or deallocation under the read
 /// guard; if credential cloning subsequently fails with OOM, `parent_creds`
 /// drops BEFORE `nproc_reservation` releases outside the read guard.
@@ -1381,7 +1387,6 @@ fn prepare_fork_credentials_and_nproc(
     parent_thread_group: &Arc<crate::process::ThreadGroup>,
     parent_user_ns: &Arc<crate::user_namespace::UserNamespace>,
     child_nproc_user_ns: Arc<crate::user_namespace::UserNamespace>,
-    parent_rlim_nproc: u64,
     new_user_ns_cred_gen: Option<u64>,
 ) -> Result<PreparedForkIdentity, ForkError> {
     // Declared BEFORE `parent_creds` so on any early return (such as OOM in
@@ -1405,14 +1410,15 @@ fn prepare_fork_credentials_and_nproc(
         parent_creds.euid,
         parent_creds.egid,
     );
-    let parent_admission_epoch = parent_thread_group.nproc_uid_epoch();
     let nproc_identity = crate::process::NprocIdentity::new(child_nproc_user_ns, child_host_uid);
-    nproc_slot = crate::process::NprocReservation::try_acquire_standalone(
-        nproc_identity,
-        parent_rlim_nproc,
-        bypass,
-    )
-    .map_err(|_| ForkError::NprocLimitExceeded)?;
+    let (slot, inherited_rlimit_nproc, parent_admission_epoch) =
+        crate::process::NprocReservation::try_acquire_standalone_from_group(
+            parent_thread_group,
+            nproc_identity,
+            bypass,
+        )
+        .map_err(|_| ForkError::NprocLimitExceeded)?;
+    nproc_slot = slot;
     let child_credentials = crate::process::Credentials::try_clone_from(&parent_creds)
         .map_err(|_| ForkError::MemoryAllocationFailed)?;
     drop(parent_creds);
@@ -1421,6 +1427,7 @@ fn prepare_fork_credentials_and_nproc(
         child_host_uid,
         parent_ctx_ids,
         nproc_reservation: nproc_slot,
+        inherited_rlimit_nproc,
         parent_admission_epoch,
     })
 }
@@ -1509,13 +1516,9 @@ mod credential_preparation_tests {
         let iso_ns = crate::user_namespace::UserNamespace::new_child(Arc::clone(&root_ns))
             .expect("isolated child user_ns");
         let iso_ns_id = iso_ns.id().raw();
-        let (credentials, parent_group, parent_rlim) = {
+        let (credentials, parent_group) = {
             let p = fixture.parent.lock();
-            (
-                p.shared_credentials(),
-                Arc::clone(&p.thread_group),
-                p.thread_group.rlimit_nproc_cur(),
-            )
+            (p.shared_credentials(), Arc::clone(&p.thread_group))
         };
         // 1. Exercise the real production pre-PID fork credential+NPROC gate under
         //    pending-writer contention: rejects with CredentialBusy and leaks zero NPROC.
@@ -1525,7 +1528,6 @@ mod credential_preparation_tests {
                 &parent_group,
                 &root_ns,
                 Arc::clone(&iso_ns),
-                parent_rlim,
                 None,
             )
         });
@@ -1613,6 +1615,24 @@ mod credential_preparation_tests {
         assert_eq!(plan.len, 2);
         drop(plan);
         assert!(!mm.lock().fork_in_progress);
+
+        // 4. R4: Disallowed mappings (vvar/vDSO/secret/MMIO) MUST be rejected
+        //    BEFORE `verify_word` probes memory (zero probe invocations).
+        let page1 = ptr1 & !0xfff;
+        mm.lock().vvar_va = page1;
+        let mut probed = 0usize;
+        let res_vvar =
+            PreparedUserWordWrites::prepare_with_verifier(&mm, 0, &[(ptr1, 444)], |_va| {
+                probed += 1;
+                Ok(())
+            });
+        assert_eq!(res_vvar.err(), Some(crate::syscall::SyscallError::EFAULT));
+        assert_eq!(
+            probed, 0,
+            "excluded mapping must fail before verify_word probes memory"
+        );
+        assert!(!mm.lock().fork_in_progress);
+        mm.lock().vvar_va = 0;
     }
 }
 
@@ -2108,6 +2128,42 @@ impl PreparedUserWordWrites {
         })
     }
 
+    /// Verify every requested destination lies within valid user bounds and
+    /// does not target a secret page, vvar/vDSO mapping, or device-backed MMIO
+    /// VMA. Invoked BEFORE `verify_word` (so MMIO mappings never receive an
+    /// atomic compare-exchange probe) and re-verified under `ForkMmReservation`.
+    fn validate_mappings_allowed(
+        mm: &Arc<crate::process::MmLock>,
+        active: &[(usize, u32)],
+    ) -> Result<(), crate::syscall::SyscallError> {
+        let state = mm.lock();
+        for &(va, _) in active {
+            let Ok(spans) = compute_child_set_tid_spans(va as u64) else {
+                return Err(crate::syscall::SyscallError::EFAULT);
+            };
+            for &(page_va, _, _, byte_len) in &spans {
+                if byte_len == 0 {
+                    continue;
+                }
+                if state.is_secret_page(page_va)
+                    || (state.vvar_va != 0 && page_va == state.vvar_va)
+                    || (state.vdso_va != 0 && page_va == state.vdso_va)
+                    || state.file_regions.iter().any(|(&base, fr)| {
+                        fr.backing.mmio_phys_range().is_some()
+                            && state.mmap_regions.get(&base).is_some_and(|entry| {
+                                let end =
+                                    base.saturating_add(crate::syscall::mmap_region_len(*entry));
+                                page_va >= base && page_va < end
+                            })
+                    })
+                {
+                    return Err(crate::syscall::SyscallError::EFAULT);
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn prepare_with_verifier(
         mm: &Arc<crate::process::MmLock>,
         root_phys: usize,
@@ -2136,6 +2192,11 @@ impl PreparedUserWordWrites {
 
         const MAX_PIN_RETRIES: usize = 4;
         for _ in 0..MAX_PIN_RETRIES {
+            // Phase 0: Reject out-of-range, secret, vvar/vDSO, and device MMIO
+            // mappings BEFORE probing memory so device-backed mappings never
+            // observe a writable compare-exchange transaction.
+            Self::validate_mappings_allowed(mm, &active[..count])?;
+
             // Phase 1: Fault in every requested destination (resolving demand
             // mappings, swap-in, and COW) BEFORE taking `ForkMmReservation` or
             // writing any byte to user memory.
@@ -2144,8 +2205,8 @@ impl PreparedUserWordWrites {
             }
 
             // Phase 2: Pin `mm` against concurrent `munmap`/`mprotect`/`mremap`/
-            // swap-out/THP-collapse and resolve every destination's writable
-            // physical spans.
+            // swap-out/THP-collapse and re-validate exclusions + writable
+            // physical spans under the pin.
             let mm_pin = ForkMmReservation::acquire_waiting(Arc::clone(mm))
                 .map_err(|_| crate::syscall::SyscallError::EAGAIN)?;
 
@@ -2153,46 +2214,9 @@ impl PreparedUserWordWrites {
             {
                 use mm::page_table::UserLeafEntry;
 
+                Self::validate_mappings_allowed(mm, &active[..count])?;
                 let mut words: [Option<PreparedUserWord>; 3] = [None; 3];
                 let mut all_pinned = true;
-                let (vvar_va, vdso_va, secret_and_mmio_ok) = {
-                    let state = mm.lock();
-                    let mut ok = true;
-                    for &(va, _) in &active[..count] {
-                        let Ok(spans) = compute_child_set_tid_spans(va as u64) else {
-                            return Err(crate::syscall::SyscallError::EFAULT);
-                        };
-                        for &(page_va, _, _, byte_len) in &spans {
-                            if byte_len == 0 {
-                                continue;
-                            }
-                            if state.is_secret_page(page_va)
-                                || (state.vvar_va != 0 && page_va == state.vvar_va)
-                                || (state.vdso_va != 0 && page_va == state.vdso_va)
-                                || state.file_regions.iter().any(|(&base, fr)| {
-                                    fr.backing.mmio_phys_range().is_some()
-                                        && state.mmap_regions.get(&base).is_some_and(|entry| {
-                                            let end = base.saturating_add(
-                                                crate::syscall::mmap_region_len(*entry),
-                                            );
-                                            page_va >= base && page_va < end
-                                        })
-                                })
-                            {
-                                ok = false;
-                                break;
-                            }
-                        }
-                        if !ok {
-                            break;
-                        }
-                    }
-                    (state.vvar_va, state.vdso_va, ok)
-                };
-                let _ = (vvar_va, vdso_va);
-                if !secret_and_mmio_ok {
-                    return Err(crate::syscall::SyscallError::EFAULT);
-                }
 
                 for (slot_idx, &(va, val)) in active[..count].iter().enumerate() {
                     let spans = compute_child_set_tid_spans(va as u64)
@@ -2494,6 +2518,7 @@ fn fork_prepare_child_state(
     child_process: &ProcessArc,
     parent_root: usize,
     child_credentials: crate::process::Credentials,
+    inherited_rlimit_nproc: crate::process::RLimit,
     clone_config: &mut ForkCloneConfig,
 ) -> Result<(PreparedForkState, Option<crate::fs_context::FsContextState>), ForkError> {
     // Snapshot shared-anonymous ranges while the parent MmState is
@@ -2759,12 +2784,12 @@ fn fork_prepare_child_state(
     }
 
     // Inherit POSIX resource limits across fork (POSIX: child inherits
-    // the parent's rlimits, including the authoritative thread-group-shared
-    // `RLIMIT_NPROC`).
-    let parent_nproc_rlimit = parent.thread_group.rlimit_nproc();
+    // the parent's rlimits, using the exact authoritative `RLIMIT_NPROC` pair
+    // synchronized with standalone admission so concurrent `prlimit64` cannot
+    // cause admission/inheritance skew).
     child.rlimits = parent.rlimits;
-    child.rlimits[crate::process::RLIMIT_NPROC] = parent_nproc_rlimit;
-    child.thread_group.set_rlimit_nproc(parent_nproc_rlimit);
+    child.rlimits[crate::process::RLIMIT_NPROC] = inherited_rlimit_nproc;
+    child.thread_group.set_rlimit_nproc(inherited_rlimit_nproc);
 
     // M0 item 5: inherit signal dispositions + blocked mask across fork (POSIX).
     // Child is unpublished, so use `copy_from_unpublished` (or reset caught
@@ -3581,6 +3606,7 @@ fn fork_inner(
     child_process: &ProcessArc,
     parent_root: usize,
     child_credentials: crate::process::Credentials,
+    inherited_rlimit_nproc: crate::process::RLimit,
     clone_config: &mut ForkCloneConfig,
     _mm_fork_reservation: ForkMmReservation,
 ) -> Result<
@@ -3624,6 +3650,7 @@ fn fork_inner(
         child_process,
         parent_root,
         child_credentials,
+        inherited_rlimit_nproc,
         clone_config,
     )?;
 

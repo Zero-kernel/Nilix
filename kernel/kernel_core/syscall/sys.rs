@@ -56,11 +56,13 @@ pub(super) fn sys_getrlimit(
     let rl = match rl {
         Some(cached) => cached,
         None => match entry_proc {
-            Some(p) => p.lock().rlimits[resource as usize],
+            Some(p) => p.lock().effective_rlimit(resource as usize),
             None => {
                 let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-                crate::process::with_process_ref(pid, |p| p.lock().rlimits[resource as usize])
-                    .ok_or(SyscallError::ESRCH)?
+                crate::process::with_process_ref(pid, |p| {
+                    p.lock().effective_rlimit(resource as usize)
+                })
+                .ok_or(SyscallError::ESRCH)?
             }
         },
     };
@@ -190,11 +192,7 @@ pub(super) fn sys_prlimit64(
     // `current_is_host_root()` lock acquisition; `copy_to_user` handles faults
     // directly via the hardware exception table.
     if new_ptr.is_null() {
-        let old = if resource as usize == crate::process::RLIMIT_NPROC {
-            self_proc.lock().thread_group.rlimit_nproc()
-        } else {
-            self_proc.lock().rlimits[resource as usize]
-        };
+        let old = self_proc.lock().effective_rlimit(resource as usize);
         if !old_ptr.is_null() {
             let mut buf = [0u8; 16];
             buf[0..8].copy_from_slice(&old.rlim_cur.to_le_bytes());
@@ -230,35 +228,41 @@ pub(super) fn sys_prlimit64(
     let idx = resource as usize;
     let old = {
         let mut proc = self_proc.lock();
-        let old = if idx == crate::process::RLIMIT_NPROC {
-            proc.thread_group.rlimit_nproc()
-        } else {
-            proc.rlimits[idx]
-        };
-        // Raising the hard limit requires root-ns CAP_SYS_RESOURCE (Linux
-        // `do_prlimit`); check inline under PCB lock only when needed.
-        let can_raise_max = if nv.rlim_max > old.rlim_max {
-            proc.user_ns.is_root()
+        if idx == crate::process::RLIMIT_NPROC {
+            // Prepare capability authorization before entering the serialized
+            // `ThreadGroup::nproc` transaction so read, hard-limit validation,
+            // lazy `PF_NPROC_EXCEEDED` sync, install, and previous-value
+            // capture execute atomically under ONE group lock across siblings.
+            let can_raise_max = proc.user_ns.is_root()
                 && proc
                     .try_credentials_read()
                     .map(|c| c.has_cap(crate::process::CAP_SYS_RESOURCE))
-                    .unwrap_or(false)
-        } else {
-            false
-        };
-        let stored = validate_rlimit_change(old, nv, can_raise_max)?;
-        if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
-            if idx == crate::process::RLIMIT_NPROC {
-                // Atomically update the thread-group-shared `RLIMIT_NPROC`
-                // pair under `thread_group.nproc` so every sibling thread
-                // immediately observes the new limit (`#450`).
-                proc.update_rlimit_nproc_locked(stored);
-            } else {
-                proc.rlimits[idx] = stored;
+                    .unwrap_or(false);
+            let (old, changed) = proc.try_update_rlimit_nproc_locked(nv, can_raise_max)?;
+            if changed {
+                crate::process::bump_syscall_slow_event_seq();
             }
-            crate::process::bump_syscall_slow_event_seq();
+            old
+        } else {
+            let old = proc.rlimits[idx];
+            // Raising the hard limit requires root-ns CAP_SYS_RESOURCE (Linux
+            // `do_prlimit`); check inline under PCB lock only when needed.
+            let can_raise_max = if nv.rlim_max > old.rlim_max {
+                proc.user_ns.is_root()
+                    && proc
+                        .try_credentials_read()
+                        .map(|c| c.has_cap(crate::process::CAP_SYS_RESOURCE))
+                        .unwrap_or(false)
+            } else {
+                false
+            };
+            let stored = validate_rlimit_change(old, nv, can_raise_max)?;
+            if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
+                proc.rlimits[idx] = stored;
+                crate::process::bump_syscall_slow_event_seq();
+            }
+            old
         }
-        old
     };
 
     if !old_ptr.is_null() {

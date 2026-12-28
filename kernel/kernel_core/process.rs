@@ -23250,6 +23250,7 @@ pub type NprocKey = (u64, u32);
 
 /// Maximum number of active `(user_ns_id, host_real_uid)` accounting buckets
 /// across the S7 hierarchical ledger (`mm::resource_ledger::HIERARCHICAL_LEDGER_MAX_KEYS`).
+#[cfg(test)]
 pub(crate) const NPROC_MAX_KEYS: usize = mm::resource_ledger::HIERARCHICAL_LEDGER_MAX_KEYS;
 
 /// Maximum number of `(user_ns_id, host_uid)` levels in a hierarchical
@@ -23365,6 +23366,7 @@ pub(crate) struct GroupNprocState {
     pub(crate) live_tasks: u32,
     pub(crate) pending_tasks: u32,
     pub(crate) uid_epoch: u32,
+    pub(crate) limit_epoch: u64,
     pub(crate) last_uid_transition: Option<UidNprocTransition>,
     pub(crate) rlimit_nproc: RLimit,
     pub(crate) exec_frozen: bool,
@@ -23378,6 +23380,7 @@ impl GroupNprocState {
             live_tasks: 0,
             pending_tasks: 0,
             uid_epoch: 0,
+            limit_epoch: 0,
             last_uid_transition: None,
             rlimit_nproc: RLimit {
                 rlim_cur: default_nproc,
@@ -23526,7 +23529,41 @@ pub(crate) enum NprocReservation {
 
 impl NprocReservation {
     /// Atomically validate `RLIMIT_NPROC` along `identity`'s hierarchical
-    /// creator chain and reserve 1 standalone slot in `reserved`.
+    /// creator chain against the parent `ThreadGroup`'s authoritative live
+    /// `rlimit_nproc` and reserve 1 standalone slot in `reserved`.
+    ///
+    /// Reading `parent_group.nproc`'s `rlimit_nproc` and `uid_epoch` inside
+    /// the same critical section as `NPROC_COUNTS` reservation eliminates any
+    /// stale-limit race against concurrent sibling `prlimit64`/`setrlimit` and
+    /// guarantees the child inherits the exact limit pair enforced at admission.
+    pub(crate) fn try_acquire_standalone_from_group(
+        parent_group: &Arc<ThreadGroup>,
+        identity: NprocIdentity,
+        bypass_limit: bool,
+    ) -> Result<(Self, RLimit, u32), crate::syscall::SyscallError> {
+        let (inherited_rlimit, parent_uid_epoch) = with_nproc_irq_disabled(|| {
+            let state = parent_group.nproc.lock();
+            let inherited = state.rlimit_nproc;
+            let parent_epoch = state.uid_epoch;
+            let chain = identity.build_chain(inherited.rlim_cur);
+            {
+                let mut table = NPROC_COUNTS.lock();
+                table.try_acquire_chain_reserved(&chain, bypass_limit)?;
+            }
+            Ok::<(RLimit, u32), NprocAcquireError>((inherited, parent_epoch))
+        })
+        .map_err(|_| crate::syscall::SyscallError::EAGAIN)?;
+        Ok((
+            Self::Standalone(Some(identity)),
+            inherited_rlimit,
+            parent_uid_epoch,
+        ))
+    }
+
+    /// Atomically validate `RLIMIT_NPROC` along `identity`'s hierarchical
+    /// creator chain against an explicit `rlim_cur` and reserve 1 standalone
+    /// slot in `reserved`.
+    #[cfg(test)]
     pub(crate) fn try_acquire_standalone(
         identity: NprocIdentity,
         rlim_cur: u64,
@@ -23538,14 +23575,17 @@ impl NprocReservation {
         Ok(Self::Standalone(Some(identity)))
     }
 
-    /// Atomically validate `RLIMIT_NPROC` and reserve 1 `pending_tasks` slot on
-    /// `group` in `reserved`, returning `(reservation, admission_uid_epoch)`.
+    /// Atomically validate the authoritative shared `group.nproc.rlimit_nproc`
+    /// and reserve 1 `pending_tasks` slot on `group` in `reserved`, returning
+    /// `(reservation, admission_uid_epoch, admission_limit_epoch)`.
+    ///
+    /// Reading `state.rlimit_nproc.rlim_cur` inside `group.nproc.lock()`
+    /// guarantees admission never uses a stale pre-`prlimit64` limit snapshot.
     pub(crate) fn try_acquire_for_group(
         group: &Arc<ThreadGroup>,
         fallback_identity: NprocIdentity,
-        rlim_cur: u64,
         bypass_limit: bool,
-    ) -> Result<(Self, u32), crate::syscall::SyscallError> {
+    ) -> Result<(Self, u32, u64), crate::syscall::SyscallError> {
         let mut fallback = Some(fallback_identity);
         let result = with_nproc_irq_disabled(|| {
             let mut state = group.nproc.lock();
@@ -23556,6 +23596,7 @@ impl NprocReservation {
                 .identity
                 .as_ref()
                 .expect("group nproc identity initialized");
+            let rlim_cur = state.rlimit_nproc.rlim_cur;
             let chain = identity.build_chain(rlim_cur);
             state
                 .pending_tasks
@@ -23566,12 +23607,16 @@ impl NprocReservation {
                 table.try_acquire_chain_reserved(&chain, bypass_limit)?;
             }
             state.pending_tasks += 1;
-            Ok::<u32, NprocAcquireError>(state.uid_epoch)
+            Ok::<(u32, u64), NprocAcquireError>((state.uid_epoch, state.limit_epoch))
         });
         // Drop any unused fallback outside IRQ exclusion.
         drop(fallback);
-        let epoch = result.map_err(|_| crate::syscall::SyscallError::EAGAIN)?;
-        Ok((Self::PendingGroup(Some(Arc::clone(group))), epoch))
+        let (uid_epoch, limit_epoch) = result.map_err(|_| crate::syscall::SyscallError::EAGAIN)?;
+        Ok((
+            Self::PendingGroup(Some(Arc::clone(group))),
+            uid_epoch,
+            limit_epoch,
+        ))
     }
 
     /// Consume this reservation and transfer ownership of its `reserved` slot
@@ -23839,11 +23884,14 @@ impl NprocRebindPlan {
     /// Infallibly commit a real-UID transition after `HeapOwner::try_rebind_host_uid`
     /// succeeds. Moves all `live_tasks + pending_tasks` atomically via net delta
     /// and advances `uid_epoch` / `last_uid_transition` using the final committed
-    /// count (`total - pending_tasks`).
-    pub(crate) fn commit_uid_change(mut self) {
+    /// count (`total - pending_tasks`). Returns displaced `Arc` references so
+    /// callers inside `SharedCredentials::mutate` drop them strictly outside
+    /// the credential write guard.
+    pub(crate) fn commit_uid_change(mut self) -> NprocDisplaced {
         if let Some(armed) = self.state.take() {
-            let displaced = Self::commit_inner(armed, true);
-            drop(displaced);
+            Self::commit_inner(armed, true)
+        } else {
+            NprocDisplaced::empty()
         }
     }
 
@@ -24161,12 +24209,49 @@ impl ThreadGroup {
     }
 
     /// Install the thread-group-shared `RLIMIT_NPROC` pair (used on fork/clone
-    /// inheritance and `setrlimit`/`prlimit64`).
+    /// inheritance).
     #[inline]
     pub(crate) fn set_rlimit_nproc(&self, new_rlimit: RLimit) {
         with_nproc_irq_disabled(|| {
-            self.nproc.lock().rlimit_nproc = new_rlimit;
+            let mut state = self.nproc.lock();
+            if state.rlimit_nproc.rlim_cur != new_rlimit.rlim_cur
+                || state.rlimit_nproc.rlim_max != new_rlimit.rlim_max
+            {
+                state.rlimit_nproc = new_rlimit;
+                state.limit_epoch = state.limit_epoch.wrapping_add(1);
+            }
         });
+    }
+
+    /// Atomically read, validate, and install the thread-group-shared
+    /// `RLIMIT_NPROC` pair under a single `self.nproc` acquisition.
+    ///
+    /// Returns `Ok((old_limit, changed))` where `old_limit` is the exact
+    /// previous pair observed inside the serialized transaction, preventing
+    /// concurrent sibling `prlimit64`/`setrlimit` calls from raising a
+    /// concurrently lowered hard limit or observing stale `old_limit` pairs.
+    pub(crate) fn try_update_rlimit_nproc(
+        &self,
+        new_rlimit: RLimit,
+        can_raise_max: bool,
+    ) -> Result<(RLimit, bool), crate::syscall::SyscallError> {
+        with_nproc_irq_disabled(|| {
+            let mut state = self.nproc.lock();
+            let old = state.rlimit_nproc;
+            if new_rlimit.rlim_cur > new_rlimit.rlim_max {
+                return Err(crate::syscall::SyscallError::EINVAL);
+            }
+            if new_rlimit.rlim_max > old.rlim_max && !can_raise_max {
+                return Err(crate::syscall::SyscallError::EPERM);
+            }
+            let changed =
+                new_rlimit.rlim_cur != old.rlim_cur || new_rlimit.rlim_max != old.rlim_max;
+            if changed {
+                state.rlimit_nproc = new_rlimit;
+                state.limit_epoch = state.limit_epoch.wrapping_add(1);
+            }
+            Ok((old, changed))
+        })
     }
 
     #[inline]
@@ -24198,6 +24283,7 @@ impl ThreadGroup {
             state.live_tasks = 0;
             state.pending_tasks = 0;
             state.uid_epoch = 0;
+            state.limit_epoch = 0;
             state.last_uid_transition = None;
             state.rlimit_nproc = RLimit {
                 rlim_cur: default_nproc,
@@ -24314,23 +24400,46 @@ impl Process {
         }
     }
 
+    /// Read the authoritative POSIX resource limit for `resource`, routing
+    /// `RLIMIT_NPROC` through the shared `ThreadGroup::nproc` state so every
+    /// reader (`getrlimit`, `prlimit64`, `/proc/<pid>/limits`) sees the same
+    /// thread-group-wide limit pair immediately after any sibling update.
+    #[inline]
+    pub fn effective_rlimit(&self, resource: usize) -> RLimit {
+        if resource == RLIMIT_NPROC {
+            self.thread_group.rlimit_nproc()
+        } else {
+            self.rlimits[resource]
+        }
+    }
+
+    /// Snapshot all POSIX resource limits with the authoritative shared
+    /// `RLIMIT_NPROC` substituted in slot `RLIMIT_NPROC`.
+    #[inline]
+    pub fn effective_rlimits(&self) -> [RLimit; RLIMIT_NLIMITS] {
+        let mut limits = self.rlimits;
+        limits[RLIMIT_NPROC] = self.thread_group.rlimit_nproc();
+        limits
+    }
+
     /// Revalidate an attached `CLONE_THREAD` child PCB (`NPROC_KIND_PENDING_GROUP`)
-    /// BEFORE user-visible TID stores when a concurrent real-UID transition
-    /// advanced `group.nproc.uid_epoch` past the child's initial `admission_epoch`.
+    /// BEFORE user-visible TID stores whenever a concurrent real-UID transition
+    /// advanced `group.nproc.uid_epoch` OR a concurrent `prlimit64`/`setrlimit`
+    /// updated `group.nproc.limit_epoch` past the child's initial admission.
     ///
     /// Caller MUST hold a live `CredentialAuthorization` across this call and
     /// through the subsequent infallible [`Self::commit_pending_nproc_locked`]
     /// so no concurrent `SharedCredentials::mutate` (`set*uid`) can advance
-    /// `uid_epoch` in the interim.
+    /// `uid_epoch` in the interim. Reads the authoritative `state.rlimit_nproc`
+    /// directly under `group.nproc.lock()`.
     ///
     /// On success, updates `self.nproc_data` to `state.uid_epoch` while keeping
-    /// the child in `NPROC_KIND_PENDING_GROUP` (`reserved`) so any later user
-    /// copy or FD charge failure rolls back without distorting `committed`.
-    /// On failure, returns `Err(EAGAIN)` leaving `self` in
-    /// `NPROC_KIND_PENDING_GROUP` for rollback.
+    /// the child in `NPROC_KIND_PENDING_GROUP` (`reserved`) so any later failure
+    /// rolls back without distorting `committed`. On failure, returns
+    /// `Err(EAGAIN)` leaving `self` in `NPROC_KIND_PENDING_GROUP` for rollback.
     pub(crate) fn revalidate_pending_nproc_thread_locked(
         &mut self,
-        rlim_cur: u64,
+        admission_limit_epoch: u64,
         has_bypass_cap: bool,
     ) -> Result<(), crate::syscall::SyscallError> {
         if self.nproc_kind() != NPROC_KIND_PENDING_GROUP {
@@ -24343,11 +24452,12 @@ impl Process {
                 state.pending_tasks > 0,
                 "revalidate_pending_nproc_thread pending_tasks == 0"
             );
-            if state.uid_epoch != admission_epoch {
+            if state.uid_epoch != admission_epoch || state.limit_epoch != admission_limit_epoch {
                 let identity = state
                     .identity
                     .as_ref()
                     .expect("thread group nproc identity initialized");
+                let rlim_cur = state.rlimit_nproc.rlim_cur;
                 let chain = identity.build_chain(rlim_cur);
                 let bypass = has_bypass_cap && identity.user_ns.is_root();
                 let table = NPROC_COUNTS.lock();
@@ -24399,16 +24509,33 @@ impl Process {
         self.set_nproc_live_group(uid_epoch);
     }
 
-    /// Atomically update the thread-group-shared `RLIMIT_NPROC` limit pair
-    /// under `self.thread_group.nproc` (and mirror it in `self.rlimits[RLIMIT_NPROC]`)
-    /// without cloning or dropping any `Arc` inside IRQ exclusion.
-    pub(crate) fn update_rlimit_nproc_locked(&mut self, new_rlimit: RLimit) {
+    /// Atomically read, validate, materialize lazy `PF_NPROC_EXCEEDED`, and
+    /// install the thread-group-shared `RLIMIT_NPROC` limit pair under ONE
+    /// `self.thread_group.nproc` critical section (mirroring it in
+    /// `self.rlimits[RLIMIT_NPROC]`) without cloning or dropping any `Arc` inside
+    /// IRQ exclusion.
+    ///
+    /// Returns `Ok((old_limit, changed))` so concurrent sibling `prlimit64` /
+    /// `setrlimit` updates are strictly serialized and never validate against a
+    /// stale hard limit or return an inconsistent previous-limit snapshot.
+    pub(crate) fn try_update_rlimit_nproc_locked(
+        &mut self,
+        new_rlimit: RLimit,
+        can_raise_max: bool,
+    ) -> Result<(RLimit, bool), crate::syscall::SyscallError> {
         let nproc_lock = &self.thread_group.nproc;
         let rlimits = &mut self.rlimits;
         let nproc_flags = &mut self.nproc_flags;
         let nproc_data = &mut self.nproc_data;
         with_nproc_irq_disabled(|| {
             let mut state = nproc_lock.lock();
+            let old = state.rlimit_nproc;
+            if new_rlimit.rlim_cur > new_rlimit.rlim_max {
+                return Err(crate::syscall::SyscallError::EINVAL);
+            }
+            if new_rlimit.rlim_max > old.rlim_max && !can_raise_max {
+                return Err(crate::syscall::SyscallError::EPERM);
+            }
             if (*nproc_flags & NPROC_KIND_MASK) == NPROC_KIND_LIVE_GROUP
                 && *nproc_data != state.uid_epoch
             {
@@ -24420,9 +24547,22 @@ impl Process {
                 }
                 *nproc_data = state.uid_epoch;
             }
-            state.rlimit_nproc = new_rlimit;
-            rlimits[RLIMIT_NPROC] = new_rlimit;
-        });
+            let changed =
+                new_rlimit.rlim_cur != old.rlim_cur || new_rlimit.rlim_max != old.rlim_max;
+            if changed {
+                state.rlimit_nproc = new_rlimit;
+                state.limit_epoch = state.limit_epoch.wrapping_add(1);
+            }
+            rlimits[RLIMIT_NPROC] = state.rlimit_nproc;
+            Ok((old, changed))
+        })
+    }
+
+    /// Test-only unconditional helper to install `RLIMIT_NPROC` and materialize
+    /// lazy `PF_NPROC_EXCEEDED` on a fixture PCB.
+    #[cfg(test)]
+    pub(crate) fn update_rlimit_nproc_locked(&mut self, new_rlimit: RLimit) {
+        let _ = self.try_update_rlimit_nproc_locked(new_rlimit, true);
     }
 
     /// Clear this caller's `exceeded` flag after a successful `fork`/`clone`
@@ -25363,6 +25503,15 @@ impl SharedCredentials {
         self.authorization_state.store(0, Ordering::Release);
         *self.credentials.write() = Credentials::with_ids(65534, 65534, 65534, 65534);
         self.generation.store(0, Ordering::Release);
+    }
+
+    /// Test-only observer returning `true` once a concurrent `mutate()` caller
+    /// has claimed `AUTH_WRITER` and is actively blocked waiting for live
+    /// `CredentialAuthorization` readers to drain.
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn writer_waiting(&self) -> bool {
+        (self.authorization_state.load(Ordering::Acquire) & Self::AUTH_WRITER) != 0
     }
 }
 
@@ -29376,10 +29525,9 @@ mod thread_group_tests {
             l.commit_pending_nproc_locked();
             Arc::clone(&l.thread_group)
         };
-        let (r_thread, thread_epoch) = NprocReservation::try_acquire_for_group(
+        let (r_thread, thread_epoch, thread_lim_epoch) = NprocReservation::try_acquire_for_group(
             &group,
             NprocIdentity::new(Arc::clone(&iso_ns), 47_001),
-            RLIM_INFINITY,
             false,
         )
         .expect("r_thread");
@@ -29390,7 +29538,7 @@ mod thread_group_tests {
             t.thread_group = Arc::clone(&group);
             let disarmed = r_thread.attach_to_pcb_locked(&mut t, thread_epoch);
             drop(disarmed);
-            t.revalidate_pending_nproc_thread_locked(RLIM_INFINITY, false)
+            t.revalidate_pending_nproc_thread_locked(thread_lim_epoch, false)
                 .expect("revalidate thread");
             t.commit_pending_nproc_locked();
         }
@@ -37278,13 +37426,19 @@ pub(crate) fn reserve_test_pids<const N: usize>() -> [ProcessId; N] {
         pcb
     });
     let mut table = PROCESS_TABLE.write();
-    while table.len() < 2 {
-        table.try_push(None).expect("grow test PROCESS_TABLE");
+    let pad = 2usize.saturating_sub(table.len());
+    table
+        .try_reserve(pad + N)
+        .expect("reserve test PROCESS_TABLE capacity");
+    for _ in 0..pad {
+        table
+            .push_reserved(None)
+            .expect("push reserved test PROCESS_TABLE pad");
     }
     core::array::from_fn(|_| {
         table
-            .try_push(Some(Arc::clone(placeholder)))
-            .expect("grow test PROCESS_TABLE");
+            .push_reserved(Some(Arc::clone(placeholder)))
+            .expect("push reserved test PROCESS_TABLE slot");
         table.len() - 1
     })
 }
@@ -40466,7 +40620,7 @@ mod cap_clone_reconcile_tests {
         assert_eq!(nproc_committed_for((iso_ns_id, UID_USER)), 1);
         let plan = NprocRebindPlan::prepare_uid_change(&group, &iso_ns, UID_TARGET)
             .expect("prepare uid rebind");
-        plan.commit_uid_change();
+        drop(plan.commit_uid_change());
         assert_eq!(nproc_count_for((iso_ns_id, UID_USER)), 0);
         assert_eq!(nproc_count_for((iso_ns_id, UID_TARGET)), 2);
         assert_eq!(
@@ -40548,10 +40702,9 @@ mod cap_clone_reconcile_tests {
         assert_eq!(nproc_committed_for((ns_id, 1001)), 1);
 
         // Acquire pending thread reservation under UID 1001 (bypassing limit 1 for test setup).
-        let (pending_res, _) = NprocReservation::try_acquire_for_group(
+        let (pending_res, _, _) = NprocReservation::try_acquire_for_group(
             &group,
             NprocIdentity::new(Arc::clone(&iso_ns), 1001),
-            1,
             true,
         )
         .expect("pending clone");
@@ -40559,7 +40712,7 @@ mod cap_clone_reconcile_tests {
 
         // Concurrent UID rebind moves BOTH live + pending from 1001 -> 2002.
         let plan = NprocRebindPlan::prepare_uid_change(&group, &iso_ns, 2002).expect("prepare");
-        plan.commit_uid_change();
+        drop(plan.commit_uid_change());
         assert_eq!(nproc_count_for((ns_id, 1001)), 0);
         assert_eq!(nproc_count_for((ns_id, 2002)), 2);
 
@@ -40619,10 +40772,9 @@ mod cap_clone_reconcile_tests {
             p1.commit_pending_nproc_locked();
             Arc::clone(&p1.thread_group)
         };
-        let (r2, epoch2) = NprocReservation::try_acquire_for_group(
+        let (r2, epoch2, lim_ep2) = NprocReservation::try_acquire_for_group(
             &group,
             NprocIdentity::new(Arc::clone(&iso_ns), 3001),
-            RLIM_INFINITY,
             false,
         )
         .expect("r2");
@@ -40632,7 +40784,7 @@ mod cap_clone_reconcile_tests {
             p2.thread_group = Arc::clone(&group);
             let disarmed = r2.attach_to_pcb_locked(&mut p2, epoch2);
             drop(disarmed);
-            p2.revalidate_pending_nproc_thread_locked(RLIM_INFINITY, false)
+            p2.revalidate_pending_nproc_thread_locked(lim_ep2, false)
                 .expect("revalidate t2");
             p2.commit_pending_nproc_locked();
         }
@@ -40642,9 +40794,10 @@ mod cap_clone_reconcile_tests {
         // 1. Move the 2-thread group atomically to UID 3002 while shared limit is 10
         //    (2 <= 10 -> not exceeded). Even if t1 now lowers the shared group limit
         //    to 1 BEFORE t2 syncs, NEITHER t1 NOR t2 becomes retroactively exceeded,
-        //    and t2 IMMEDIATELY observes the lowered shared limit of 1 (B4).
+        //    and t2 IMMEDIATELY observes the lowered shared limit of 1 across
+        //    getrlimit/prlimit64/procfs (B4 / R3).
         let plan = NprocRebindPlan::prepare_uid_change(&group, &iso_ns, 3002).expect("prepare");
-        plan.commit_uid_change();
+        drop(plan.commit_uid_change());
         assert_eq!(nproc_count_for((ns_id, 3001)), 0);
         assert_eq!(nproc_count_for((ns_id, 3002)), 2);
 
@@ -40653,9 +40806,20 @@ mod cap_clone_reconcile_tests {
             rlim_max: 10,
         });
         assert_eq!(
-            t2.lock().thread_group.rlimit_nproc_cur(),
-            1,
-            "sibling thread must immediately observe lowered shared RLIMIT_NPROC"
+            t2.lock().effective_rlimit(RLIMIT_NPROC),
+            RLimit {
+                rlim_cur: 1,
+                rlim_max: 10
+            },
+            "sibling getrlimit/prlimit64 must immediately observe lowered shared RLIMIT_NPROC"
+        );
+        assert_eq!(
+            t2.lock().effective_rlimits()[RLIMIT_NPROC],
+            RLimit {
+                rlim_cur: 1,
+                rlim_max: 10
+            },
+            "sibling procfs /proc/<pid>/limits must immediately observe lowered shared RLIMIT_NPROC"
         );
         assert_eq!(
             check_execve_nproc_exceeded(&t1),
@@ -40672,7 +40836,7 @@ mod cap_clone_reconcile_tests {
         //    (2 > 1 -> exceeded). Both t1 and t2 fail execve with EAGAIN until
         //    either thread raises the shared group limit to 5.
         let plan2 = NprocRebindPlan::prepare_uid_change(&group, &iso_ns, 3003).expect("prepare2");
-        plan2.commit_uid_change();
+        drop(plan2.commit_uid_change());
         assert_eq!(
             check_execve_nproc_exceeded(&t2),
             Err(crate::syscall::SyscallError::EAGAIN)
@@ -40842,10 +41006,9 @@ mod cap_clone_reconcile_tests {
             pa.commit_pending_nproc_locked();
             Arc::clone(&pa.thread_group)
         };
-        let (r_b, epoch_b) = NprocReservation::try_acquire_for_group(
+        let (r_b, epoch_b, lim_ep_b) = NprocReservation::try_acquire_for_group(
             &group,
             NprocIdentity::new(Arc::clone(&iso_ns), 4001),
-            RLIM_INFINITY,
             false,
         )
         .expect("r_b");
@@ -40855,7 +41018,7 @@ mod cap_clone_reconcile_tests {
             pb.thread_group = Arc::clone(&group);
             let disarmed = r_b.attach_to_pcb_locked(&mut pb, epoch_b);
             drop(disarmed);
-            pb.revalidate_pending_nproc_thread_locked(RLIM_INFINITY, false)
+            pb.revalidate_pending_nproc_thread_locked(lim_ep_b, false)
                 .expect("revalidate p_b");
             pb.commit_pending_nproc_locked();
         }
@@ -40867,7 +41030,7 @@ mod cap_clone_reconcile_tests {
 
         // Surviving Thread A rebinds the group to 4002 -> only A moves; zombie B stays at 4001.
         let plan = NprocRebindPlan::prepare_uid_change(&group, &iso_ns, 4002).expect("rebind");
-        plan.commit_uid_change();
+        drop(plan.commit_uid_change());
         assert_eq!(nproc_count_for((ns_id, 4001)), 1);
         assert_eq!(nproc_count_for((ns_id, 4002)), 1);
 
@@ -40895,7 +41058,7 @@ mod cap_clone_reconcile_tests {
         assert!(!group.is_exec_nproc_frozen());
         let plan2 =
             NprocRebindPlan::prepare_uid_change(&group, &iso_ns, 4003).expect("after unfreeze");
-        plan2.commit_uid_change();
+        drop(plan2.commit_uid_change());
         assert_eq!(nproc_count_for((ns_id, 4002)), 0);
         assert_eq!(nproc_count_for((ns_id, 4003)), 1);
         drop(p_a);
@@ -41011,7 +41174,7 @@ mod cap_clone_reconcile_tests {
             let mut p = leader.lock();
             p.user_ns = Arc::clone(&iso_ns);
             p.update_rlimit_nproc_locked(RLimit {
-                rlim_cur: 1,
+                rlim_cur: 10,
                 rlim_max: 10,
             });
             let disarmed = r_leader.attach_to_pcb_locked(&mut p, 0);
@@ -41035,10 +41198,9 @@ mod cap_clone_reconcile_tests {
             120,
         )
         .expect("child_accept");
-        let (r_c1, ep1) = NprocReservation::try_acquire_for_group(
+        let (r_c1, ep1, lim_ep1) = NprocReservation::try_acquire_for_group(
             &group,
             NprocIdentity::new(Arc::clone(&iso_ns), 5001),
-            10,
             false,
         )
         .expect("r_c1");
@@ -41050,10 +41212,9 @@ mod cap_clone_reconcile_tests {
             drop(disarmed);
             assert_eq!(c.nproc_kind(), NPROC_KIND_PENDING_GROUP);
         }
-        let (r_c2, ep2) = NprocReservation::try_acquire_for_group(
+        let (r_c2, ep2, lim_ep2) = NprocReservation::try_acquire_for_group(
             &group,
             NprocIdentity::new(Arc::clone(&iso_ns), 5001),
-            10,
             false,
         )
         .expect("r_c2");
@@ -41068,22 +41229,32 @@ mod cap_clone_reconcile_tests {
         assert_eq!(nproc_committed_for((ns_id, 5001)), 1);
         assert_eq!(nproc_count_for((ns_id, 5001)), 3);
 
-        // 3. Concurrent UID rebind moves 1 committed + 2 reserved from 5001 -> 5002.
-        //    Because 5002 only has 1 committed task (excluding `other_pcb` and
-        //    both pending children), leader with limit 1 is NOT exceeded!
+        // 3. Lower shared limit to 1, then run concurrent UID rebind moving
+        //    1 committed + 2 reserved from 5001 -> 5002. Because 5002 only has
+        //    1 committed task (excluding `other_pcb` and both pending children),
+        //    leader with limit 1 is NOT exceeded!
+        leader.lock().update_rlimit_nproc_locked(RLimit {
+            rlim_cur: 1,
+            rlim_max: 10,
+        });
         let plan = NprocRebindPlan::prepare_uid_change(&group, &iso_ns, 5002).expect("prepare");
-        plan.commit_uid_change();
+        drop(plan.commit_uid_change());
         assert_eq!(nproc_count_for((ns_id, 5001)), 0);
         assert_eq!(nproc_committed_for((ns_id, 5002)), 1);
         assert_eq!(nproc_count_for((ns_id, 5002)), 4); // 1 committed + 2 pending + 1 other_pcb
         assert_eq!(check_execve_nproc_exceeded(&leader), Ok(()));
 
-        // 4. `child_reject` tries to revalidate under new UID 5002 with limit 2:
-        //    total(5002) = 4 > 2 -> MUST fail with EAGAIN and stay pending!
+        // 4. Raise shared limit to 2: `child_reject` tries to revalidate under
+        //    new UID 5002 with authoritative limit 2 -> total(5002) = 4 > 2
+        //    MUST fail with EAGAIN and stay pending!
+        leader.lock().update_rlimit_nproc_locked(RLimit {
+            rlim_cur: 2,
+            rlim_max: 10,
+        });
         assert_eq!(
             child_reject
                 .lock()
-                .revalidate_pending_nproc_thread_locked(2, false),
+                .revalidate_pending_nproc_thread_locked(lim_ep1, false),
             Err(crate::syscall::SyscallError::EAGAIN)
         );
         assert_eq!(child_reject.lock().nproc_kind(), NPROC_KIND_PENDING_GROUP);
@@ -41094,12 +41265,12 @@ mod cap_clone_reconcile_tests {
         assert_eq!(nproc_count_for((ns_id, 5002)), 3); // 1 committed + child_accept + other_pcb
 
         // 5. Competing standalone reservation (`other_pcb`) is still reserved under 5002
-        //    (total = 3). With limit 2, `child_accept` MUST STILL fail revalidation so
-        //    it cannot steal capacity promised to `other_pcb`!
+        //    (total = 3). With authoritative limit 2, `child_accept` MUST STILL fail
+        //    revalidation so it cannot steal capacity promised to `other_pcb`!
         assert_eq!(
             child_accept
                 .lock()
-                .revalidate_pending_nproc_thread_locked(2, false),
+                .revalidate_pending_nproc_thread_locked(lim_ep2, false),
             Err(crate::syscall::SyscallError::EAGAIN)
         );
         // `other_pcb` promotes unconditionally to committed (2 <= 2); total stays 3.
@@ -41109,7 +41280,7 @@ mod cap_clone_reconcile_tests {
         assert_eq!(
             child_accept
                 .lock()
-                .revalidate_pending_nproc_thread_locked(2, false),
+                .revalidate_pending_nproc_thread_locked(lim_ep2, false),
             Err(crate::syscall::SyscallError::EAGAIN)
         );
 
@@ -41122,7 +41293,7 @@ mod cap_clone_reconcile_tests {
         assert_eq!(
             child_accept
                 .lock()
-                .revalidate_pending_nproc_thread_locked(2, false),
+                .revalidate_pending_nproc_thread_locked(lim_ep2, false),
             Ok(())
         );
         // Still pending/reserved between revalidation and commit (so a faulting
@@ -41137,6 +41308,10 @@ mod cap_clone_reconcile_tests {
 
         // 6. Rollback of a revalidated-but-uncommitted child releases reserved
         //    cleanly without ever modifying committed.
+        leader.lock().update_rlimit_nproc_locked(RLimit {
+            rlim_cur: 10,
+            rlim_max: 10,
+        });
         let child_late_abort = Process::try_new_pcb(
             9985,
             0,
@@ -41144,10 +41319,9 @@ mod cap_clone_reconcile_tests {
             120,
         )
         .expect("child_late_abort");
-        let (r_abort, ep_abort) = NprocReservation::try_acquire_for_group(
+        let (r_abort, ep_abort, lim_ep_abort) = NprocReservation::try_acquire_for_group(
             &group,
             NprocIdentity::new(Arc::clone(&iso_ns), 5002),
-            10,
             false,
         )
         .expect("r_abort");
@@ -41157,7 +41331,7 @@ mod cap_clone_reconcile_tests {
             c.thread_group = Arc::clone(&group);
             let disarmed = r_abort.attach_to_pcb_locked(&mut c, ep_abort);
             drop(disarmed);
-            c.revalidate_pending_nproc_thread_locked(10, false)
+            c.revalidate_pending_nproc_thread_locked(lim_ep_abort, false)
                 .expect("revalidate before late abort");
             assert_eq!(c.nproc_kind(), NPROC_KIND_PENDING_GROUP);
         }
@@ -41215,10 +41389,9 @@ mod cap_clone_reconcile_tests {
             120,
         )
         .expect("anc_child");
-        let (r_anc_c, ep_anc) = NprocReservation::try_acquire_for_group(
+        let (r_anc_c, ep_anc, lim_ep_anc) = NprocReservation::try_acquire_for_group(
             &anc_group,
             NprocIdentity::new(Arc::clone(&child_ns), 7001),
-            10,
             false,
         )
         .expect("r_anc_c");
@@ -41238,12 +41411,12 @@ mod cap_clone_reconcile_tests {
         .expect("anc competing");
         let anc_plan =
             NprocRebindPlan::prepare_uid_change(&anc_group, &child_ns, 7002).expect("anc rebind");
-        anc_plan.commit_uid_change();
+        drop(anc_plan.commit_uid_change());
         assert_eq!(nproc_count_for((root_id, ANC_CREATOR_UID)), 3);
         assert_eq!(
             anc_child
                 .lock()
-                .revalidate_pending_nproc_thread_locked(10, false),
+                .revalidate_pending_nproc_thread_locked(lim_ep_anc, false),
             Err(crate::syscall::SyscallError::EAGAIN)
         );
         drop(anc_competing);
@@ -41251,7 +41424,7 @@ mod cap_clone_reconcile_tests {
         assert_eq!(
             anc_child
                 .lock()
-                .revalidate_pending_nproc_thread_locked(10, false),
+                .revalidate_pending_nproc_thread_locked(lim_ep_anc, false),
             Ok(())
         );
         anc_child.lock().commit_pending_nproc_locked();
@@ -41312,7 +41485,7 @@ mod cap_clone_reconcile_tests {
         //    exceeded state (epoch 1), while matching epoch (1) DOES clear it.
         let bystander = NprocCharge::acquire_unconditional((ns_id, 6002));
         let plan = NprocRebindPlan::prepare_uid_change(&group, &iso_ns, 6002).expect("prepare");
-        plan.commit_uid_change();
+        drop(plan.commit_uid_change());
         assert_eq!(group.nproc_uid_epoch(), 1);
         // Simulate a fork admitted under stale epoch 0 trying to clear after UID moved to epoch 1.
         pcb.lock().clear_nproc_exceeded_if_epoch_matches_locked(0);
@@ -41606,12 +41779,45 @@ mod cap_clone_reconcile_tests {
             (p.shared_credentials(), Arc::clone(&p.thread_group))
         };
 
-        // Real 2-worker synchronization:
-        // Worker A acquires a pending CLONE_THREAD reservation under UID 453_001,
-        // waits on barrier for Worker B to mutate SharedCredentials + rebind the
-        // group to UID 453_002, then acquires `CredentialAuthorization` and
-        // revalidates + commits while Worker B concurrently attempts a second
-        // credential mutation to 453_003 (which MUST wait until commit drops auth).
+        // Cancellation-aware bounded step helper so a panic on either worker
+        // immediately cancels and unblocks the peer instead of hanging `scope`.
+        let step = StdArc::new(core::sync::atomic::AtomicUsize::new(0));
+        let cancelled = StdArc::new(AtomicBool::new(false));
+        struct CancelOnDrop(StdArc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+        fn wait_until<F: Fn() -> bool>(pred: F, cancel: &AtomicBool, label: &str) {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !pred() {
+                assert!(
+                    !cancel.load(Ordering::Acquire),
+                    "peer worker aborted while waiting for {}",
+                    label
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {}",
+                    label
+                );
+                thread::yield_now();
+            }
+        }
+
+        // Real 2-worker synchronization exercising the production
+        // `begin_clone_thread_nproc_commit_gate()` + real `SharedCredentials::mutate`
+        // UID changes + deterministic `AUTH_WRITER` exclusion check:
+        // 1. Worker A acquires a pending CLONE_THREAD reservation under 453_001.
+        // 2. Worker B mutates `creds.uid` + rebinds group to 453_002 (epoch 1).
+        // 3. Worker A enters `begin_clone_thread_nproc_commit_gate()` (holding
+        //    `CredentialAuthorization` after revalidation).
+        // 4. Worker B starts a second `SharedCredentials::mutate` to 453_003
+        //    and sets `AUTH_WRITER`. Worker A deterministically observes
+        //    `creds_arc.writer_waiting() == true`, proves `uid_epoch == 1` and
+        //    `creds.uid == 453_002` (writer blocked!), commits child, drops
+        //    `auth`, and verifies Worker B then completes (epoch 2, uid 453_003).
         let child = Process::try_new_pcb(
             9973,
             0,
@@ -41619,44 +41825,57 @@ mod cap_clone_reconcile_tests {
             120,
         )
         .expect("child");
-        let b_reserved = StdArc::new(Barrier::new(2));
-        let b_rebound = StdArc::new(Barrier::new(2));
-        let b_auth_held = StdArc::new(Barrier::new(2));
         let epoch_at_commit = StdArc::new(core::sync::atomic::AtomicU32::new(u32::MAX));
+        let writer_entered_second = StdArc::new(AtomicBool::new(false));
 
         thread::scope(|s| {
             let creds_w2 = Arc::clone(&creds_arc);
             let group_w2 = Arc::clone(&group);
             let ns_w2 = Arc::clone(&iso_ns);
-            let b1 = StdArc::clone(&b_reserved);
-            let b2 = StdArc::clone(&b_rebound);
-            let b3 = StdArc::clone(&b_auth_held);
+            let step_w2 = StdArc::clone(&step);
+            let cancel_w2 = StdArc::clone(&cancelled);
+            let entered2 = StdArc::clone(&writer_entered_second);
             let w2 = s.spawn(move || {
-                b1.wait();
-                creds_w2
-                    .mutate(|_| {
+                let _cancel_guard = CancelOnDrop(StdArc::clone(&cancel_w2));
+                wait_until(
+                    || step_w2.load(Ordering::Acquire) >= 1,
+                    &cancel_w2,
+                    "step 1",
+                );
+                let displaced1 = creds_w2
+                    .mutate(|c| {
+                        c.uid = 453_002;
+                        c.euid = 453_002;
                         let plan = NprocRebindPlan::prepare_uid_change(&group_w2, &ns_w2, 453_002)
                             .map_err(|_| CredentialsError::OutOfMemory)?;
-                        plan.commit_uid_change();
-                        Ok(CredentialMutation::Changed(()))
+                        Ok(CredentialMutation::Changed(plan.commit_uid_change()))
                     })
                     .expect("rebind 453_002");
-                b2.wait();
-                b3.wait();
-                creds_w2
-                    .mutate(|_| {
+                drop(displaced1);
+                step_w2.store(2, Ordering::Release);
+
+                wait_until(
+                    || step_w2.load(Ordering::Acquire) >= 3,
+                    &cancel_w2,
+                    "step 3",
+                );
+                let displaced2 = creds_w2
+                    .mutate(|c| {
+                        entered2.store(true, Ordering::Release);
+                        c.uid = 453_003;
+                        c.euid = 453_003;
                         let plan = NprocRebindPlan::prepare_uid_change(&group_w2, &ns_w2, 453_003)
                             .map_err(|_| CredentialsError::OutOfMemory)?;
-                        plan.commit_uid_change();
-                        Ok(CredentialMutation::Changed(()))
+                        Ok(CredentialMutation::Changed(plan.commit_uid_change()))
                     })
                     .expect("rebind 453_003");
+                drop(displaced2);
             });
 
-            let (res, ep0) = NprocReservation::try_acquire_for_group(
+            let _cancel_main = CancelOnDrop(StdArc::clone(&cancelled));
+            let (res, ep0, lim_ep0) = NprocReservation::try_acquire_for_group(
                 &group,
                 NprocIdentity::new(Arc::clone(&iso_ns), 453_001),
-                10,
                 false,
             )
             .expect("pending child");
@@ -41667,16 +41886,26 @@ mod cap_clone_reconcile_tests {
                 let disarmed = res.attach_to_pcb_locked(&mut c, ep0);
                 drop(disarmed);
             }
-            b_reserved.wait();
-            b_rebound.wait();
+            step.store(1, Ordering::Release);
+            wait_until(|| step.load(Ordering::Acquire) >= 2, &cancelled, "step 2");
 
-            let auth = creds_arc.begin_authorization();
-            child
-                .lock()
-                .revalidate_pending_nproc_thread_locked(10, false)
-                .expect("revalidation under 453_002 succeeds");
-            b_auth_held.wait();
-            thread::yield_now();
+            let auth =
+                crate::syscall::begin_clone_thread_nproc_commit_gate(&creds_arc, &child, lim_ep0)
+                    .expect("production commit gate under 453_002 succeeds");
+            step.store(3, Ordering::Release);
+
+            // Deterministically wait until Worker B has claimed `AUTH_WRITER`
+            // inside `CredentialMutationGuard::acquire` and is blocked on `auth`.
+            wait_until(
+                || creds_arc.writer_waiting(),
+                &cancelled,
+                "writer AUTH_WRITER claim",
+            );
+            assert!(
+                !writer_entered_second.load(Ordering::Acquire),
+                "writer closure must not enter while CredentialAuthorization is held"
+            );
+            assert_eq!(auth.read().uid, 453_002);
             assert_eq!(
                 group.nproc_uid_epoch(),
                 1,
@@ -41691,6 +41920,7 @@ mod cap_clone_reconcile_tests {
 
         assert_eq!(epoch_at_commit.load(Ordering::Acquire), 1);
         assert_eq!(group.nproc_uid_epoch(), 2);
+        assert_eq!(creds_arc.try_read().expect("read creds").uid, 453_003);
         assert_eq!(nproc_count_for((ns_id, 453_001)), 0);
         assert_eq!(nproc_count_for((ns_id, 453_002)), 0);
         assert_eq!(nproc_committed_for((ns_id, 453_003)), 2);
@@ -41699,6 +41929,208 @@ mod cap_clone_reconcile_tests {
         drop(child);
         drop(leader);
         assert_eq!(nproc_count_for((ns_id, 453_003)), 0);
+    }
+
+    #[test]
+    fn rlimit_nproc_concurrent_prlimit_serialization_and_limit_lower_revalidation() {
+        mm::publish_heap_budgets();
+        let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        let iso_ns =
+            crate::user_namespace::UserNamespace::new_child(Arc::clone(&root_ns)).expect("iso ns");
+        let ns_id = iso_ns.id().raw();
+
+        // 1. R1 / B4.1 / R2-C2: Concurrent unprivileged sibling hard-limit lowers
+        //    must serialize atomically under `group.nproc` so a slower thread
+        //    validating against 100 can NEVER restore a hard limit lowered to 20,
+        //    and returned `old` pairs form a linearizable chain.
+        let t1 = Process::try_new_pcb(9976, 1, ProcessNameSnapshot::from_parts("rlim-c1", ""), 120)
+            .expect("t1");
+        let t2 = Process::try_new_pcb(9977, 1, ProcessNameSnapshot::from_parts("rlim-c2", ""), 120)
+            .expect("t2");
+        let group = Arc::clone(&t1.lock().thread_group);
+        t2.lock().thread_group = Arc::clone(&group);
+
+        for _ in 0..32 {
+            group.set_rlimit_nproc(RLimit {
+                rlim_cur: 100,
+                rlim_max: 100,
+            });
+            let start = StdArc::new(Barrier::new(2));
+            let (res_a, res_b) = thread::scope(|s| {
+                let s_a = StdArc::clone(&start);
+                let t1_ref = Arc::clone(&t1);
+                let h1 = s.spawn(move || {
+                    s_a.wait();
+                    t1_ref.lock().try_update_rlimit_nproc_locked(
+                        RLimit {
+                            rlim_cur: 50,
+                            rlim_max: 80,
+                        },
+                        false,
+                    )
+                });
+                start.wait();
+                let rb = t2.lock().try_update_rlimit_nproc_locked(
+                    RLimit {
+                        rlim_cur: 10,
+                        rlim_max: 20,
+                    },
+                    false,
+                );
+                (h1.join().expect("h1 join"), rb)
+            });
+            let final_lim = group.rlimit_nproc();
+            assert_eq!(
+                final_lim,
+                RLimit {
+                    rlim_cur: 10,
+                    rlim_max: 20
+                },
+                "final hard limit must never be raised back from 20 to 80"
+            );
+            // Both siblings' getrlimit/prlimit64 and procfs views must agree.
+            assert_eq!(t1.lock().effective_rlimit(RLIMIT_NPROC), final_lim);
+            assert_eq!(t2.lock().effective_rlimit(RLIMIT_NPROC), final_lim);
+            assert_eq!(t1.lock().effective_rlimits()[RLIMIT_NPROC], final_lim);
+            assert_eq!(t2.lock().effective_rlimits()[RLIMIT_NPROC], final_lim);
+
+            // Exact linearizable old-pair verification:
+            // Either B ran first (old=100, A got EPERM) OR A ran first (old=100)
+            // and B ran second (old=50/80).
+            match (res_a, res_b) {
+                (Err(crate::syscall::SyscallError::EPERM), Ok((old_b, true))) => {
+                    assert_eq!(
+                        old_b,
+                        RLimit {
+                            rlim_cur: 100,
+                            rlim_max: 100
+                        }
+                    );
+                }
+                (Ok((old_a, true)), Ok((old_b, true))) => {
+                    assert_eq!(
+                        old_a,
+                        RLimit {
+                            rlim_cur: 100,
+                            rlim_max: 100
+                        }
+                    );
+                    assert_eq!(
+                        old_b,
+                        RLimit {
+                            rlim_cur: 50,
+                            rlim_max: 80
+                        }
+                    );
+                }
+                other => panic!("non-linearizable concurrent prlimit64 outcome: {:?}", other),
+            }
+        }
+        drop(t2);
+        drop(t1);
+        drop(group);
+
+        // 2. R2 / B4.3: Pending `CLONE_THREAD` reservation rejected at final
+        //    revalidation when a sibling lowers shared `RLIMIT_NPROC` WITHOUT
+        //    any UID change (`uid_epoch` unchanged, `limit_epoch` advanced),
+        //    AND `try_acquire_standalone_from_group` returns the exact
+        //    synchronized inherited `RLIMIT_NPROC`.
+        const UID_LIM: u32 = 455_001;
+        let leader =
+            Process::try_new_pcb(9979, 1, ProcessNameSnapshot::from_parts("rlim-l", ""), 120)
+                .expect("leader");
+        let r_l = NprocReservation::try_acquire_standalone(
+            NprocIdentity::new(Arc::clone(&iso_ns), UID_LIM),
+            10,
+            false,
+        )
+        .expect("r_l");
+        let l_group = {
+            let mut p = leader.lock();
+            p.user_ns = Arc::clone(&iso_ns);
+            p.update_rlimit_nproc_locked(RLimit {
+                rlim_cur: 4,
+                rlim_max: 10,
+            });
+            let disarmed = r_l.attach_to_pcb_locked(&mut p, 0);
+            drop(disarmed);
+            p.commit_pending_nproc_locked();
+            Arc::clone(&p.thread_group)
+        };
+        let b1 = NprocCharge::acquire_unconditional((ns_id, UID_LIM));
+        let b2 = NprocCharge::acquire_unconditional((ns_id, UID_LIM));
+        assert_eq!(nproc_committed_for((ns_id, UID_LIM)), 3);
+
+        // Pending child reserves slot #4 against authoritative limit 4.
+        let pending_child =
+            Process::try_new_pcb(9988, 1, ProcessNameSnapshot::from_parts("rlim-c", ""), 120)
+                .expect("pending_child");
+        let (r_p, ep_p, lim_ep_p) = NprocReservation::try_acquire_for_group(
+            &l_group,
+            NprocIdentity::new(Arc::clone(&iso_ns), UID_LIM),
+            false,
+        )
+        .expect("reserve 4th under limit 4");
+        {
+            let mut c = pending_child.lock();
+            c.user_ns = Arc::clone(&iso_ns);
+            c.thread_group = Arc::clone(&l_group);
+            let disarmed = r_p.attach_to_pcb_locked(&mut c, ep_p);
+            drop(disarmed);
+        }
+        assert_eq!(nproc_count_for((ns_id, UID_LIM)), 4);
+
+        // Sibling lowers shared RLIMIT_NPROC from 4 -> 3 WITHOUT changing UID!
+        leader.lock().update_rlimit_nproc_locked(RLimit {
+            rlim_cur: 3,
+            rlim_max: 10,
+        });
+        assert_eq!(l_group.nproc_uid_epoch(), 0);
+        assert_eq!(
+            pending_child
+                .lock()
+                .revalidate_pending_nproc_thread_locked(lim_ep_p, false),
+            Err(crate::syscall::SyscallError::EAGAIN),
+            "revalidation must reject pending thread when shared RLIMIT_NPROC was lowered without UID change"
+        );
+        drop(pending_child);
+        assert_eq!(nproc_count_for((ns_id, UID_LIM)), 3);
+
+        // Standalone acquisition from group enforces live limit 3 (total=3 >= 3 -> EAGAIN)
+        // and after raising to 4 returns the exact inherited pair `(4, 10)`.
+        assert_eq!(
+            NprocReservation::try_acquire_standalone_from_group(
+                &l_group,
+                NprocIdentity::new(Arc::clone(&iso_ns), UID_LIM),
+                false,
+            )
+            .err(),
+            Some(crate::syscall::SyscallError::EAGAIN)
+        );
+        leader.lock().update_rlimit_nproc_locked(RLimit {
+            rlim_cur: 4,
+            rlim_max: 10,
+        });
+        let (standalone_res, inherited_rl, ep_s) =
+            NprocReservation::try_acquire_standalone_from_group(
+                &l_group,
+                NprocIdentity::new(Arc::clone(&iso_ns), UID_LIM),
+                false,
+            )
+            .expect("standalone under live limit 4");
+        assert_eq!(
+            inherited_rl,
+            RLimit {
+                rlim_cur: 4,
+                rlim_max: 10
+            }
+        );
+        assert_eq!(ep_s, 0);
+        drop(standalone_res);
+        drop(b2);
+        drop(b1);
+        drop(leader);
+        assert_eq!(nproc_count_for((ns_id, UID_LIM)), 0);
     }
 
     #[test]
@@ -41752,7 +42184,7 @@ mod cap_clone_reconcile_tests {
             Arc::clone(&p.thread_group)
         };
         let rebind = NprocRebindPlan::prepare_uid_change(&group, &iso_ns, 454_002).expect("rebind");
-        rebind.commit_uid_change();
+        drop(rebind.commit_uid_change());
         assert_eq!(group.nproc_uid_epoch(), 1);
         drop(group);
 

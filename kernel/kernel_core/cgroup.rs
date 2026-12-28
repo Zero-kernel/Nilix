@@ -4631,7 +4631,7 @@ pub fn try_attach_once_against_kill(
     try_attach_once_against_kill_with_hook(target_cgroup_id, child_pid, strict, || {})
 }
 
-fn try_attach_once_against_kill_with_hook<H>(
+pub(crate) fn try_attach_once_against_kill_with_hook<H>(
     target_cgroup_id: CgroupId,
     child_pid: TaskId,
     strict: bool,

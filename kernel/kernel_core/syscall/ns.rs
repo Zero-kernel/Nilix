@@ -575,12 +575,12 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         // Last fallible step. The single-thread check and PCB lock keep
         // credential inheritance and namespace publication together.
         if let Some((source, generation)) = &user_cred_source {
-            if !Arc::ptr_eq(source, &proc.shared_credentials()) {
-                return Err(SyscallError::EAGAIN);
-            }
-            source
-                .try_inherit_dac_ids(&current_user_ns, *generation)
-                .ok_or(SyscallError::EAGAIN)?;
+            validate_unshare_user_cred_inheritance_locked(
+                &proc,
+                &current_user_ns,
+                source,
+                *generation,
+            )?;
         }
 
         let mut displaced = DisplacedUnshare {
@@ -643,16 +643,12 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             displaced.cgroup = Some(core::mem::replace(&mut proc.cgroup_ns, Arc::clone(new_ns)));
         }
         if let Some(ref new_ns) = prepared_user_ns {
-            displaced.user = Some(core::mem::replace(&mut proc.user_ns, Arc::clone(new_ns)));
-            displaced.user_children = Some(core::mem::replace(
-                &mut proc.user_ns_for_children,
-                Arc::clone(new_ns),
-            ));
-            if let Some(plan) = prepared_nproc_plan.take() {
-                displaced.nproc = Some(plan.commit_namespace_only());
-            }
-            displaced.session_keyring = core::mem::replace(&mut proc.session_keyring, 0);
-            crate::process::bump_fs_ctx_mutation_seq();
+            let (old_user, old_user_children, old_nproc, old_keyring) =
+                commit_unshare_user_ns_locked(&mut proc, new_ns, &mut prepared_nproc_plan);
+            displaced.user = Some(old_user);
+            displaced.user_children = Some(old_user_children);
+            displaced.nproc = old_nproc;
+            displaced.session_keyring = old_keyring;
         }
         if let Some(ref new_ns) = prepared_time_ns {
             // Linux time_namespaces(7): unshare(CLONE_NEWTIME) changes only
@@ -1235,6 +1231,10 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
     };
     drop(binding_permit);
     drop(displaced);
+    // Drop the local snapshot of the displaced `SharedCredentials` Arc BEFORE
+    // releasing `prepared_user_creds_reservation` so two credential allocations
+    // never temporarily coexist against a single admitted slot.
+    drop(creds_arc);
     drop(prepared_user_creds_reservation);
     if matches!(target, SetnsTarget::User(_)) {
         crate::syscall::cleanup_process_keyrings(
@@ -1565,4 +1565,178 @@ pub(super) fn sys_umount2(target_ptr: *const u8, flags: u32) -> SyscallResult {
         (cb.umount2)(target, flags, has_obj_cap_admin)
     })?;
     Ok(0)
+}
+
+/// Last fallible credential-inheritance gate for `sys_unshare(CLONE_NEWUSER)`
+/// under the held PCB lock, strictly BEFORE mutating `proc.user_ns` or
+/// committing `prepared_nproc_plan`.
+fn validate_unshare_user_cred_inheritance_locked(
+    proc: &crate::process::Process,
+    current_user_ns: &Arc<crate::user_namespace::UserNamespace>,
+    source: &Arc<crate::process::SharedCredentials>,
+    expected_generation: u64,
+) -> Result<(), SyscallError> {
+    if !Arc::ptr_eq(source, &proc.shared_credentials()) {
+        return Err(SyscallError::EAGAIN);
+    }
+    source
+        .try_inherit_dac_ids(current_user_ns, expected_generation)
+        .ok_or(SyscallError::EAGAIN)?;
+    Ok(())
+}
+
+/// Infallible user-namespace + `RLIMIT_NPROC` namespace-only commit half of
+/// `sys_unshare(CLONE_NEWUSER)` under the held PCB lock, returning all
+/// displaced references so the caller drops them outside PCB locks.
+fn commit_unshare_user_ns_locked(
+    proc: &mut crate::process::Process,
+    new_ns: &Arc<crate::user_namespace::UserNamespace>,
+    prepared_nproc_plan: &mut Option<crate::process::NprocRebindPlan>,
+) -> (
+    Arc<crate::user_namespace::UserNamespace>,
+    Arc<crate::user_namespace::UserNamespace>,
+    Option<crate::process::NprocDisplaced>,
+    i32,
+) {
+    let old_user = core::mem::replace(&mut proc.user_ns, Arc::clone(new_ns));
+    let old_user_children = core::mem::replace(&mut proc.user_ns_for_children, Arc::clone(new_ns));
+    let old_nproc = prepared_nproc_plan
+        .take()
+        .map(crate::process::NprocRebindPlan::commit_namespace_only);
+    let old_keyring = core::mem::replace(&mut proc.session_keyring, 0);
+    crate::process::bump_fs_ctx_mutation_seq();
+    (old_user, old_user_children, old_nproc, old_keyring)
+}
+
+#[cfg(all(test, feature = "host_harness", not(target_os = "none")))]
+mod unshare_nproc_rollback_tests {
+    use super::*;
+
+    /// R2-C6: Exercise the production `sys_unshare(CLONE_NEWUSER)` credential-
+    /// inheritance validation + namespace/NPROC commit helpers when the final
+    /// credential-generation check fails AFTER `NprocRebindPlan::prepare_namespace_change`,
+    /// verifying unchanged credentials, namespaces, UID epoch, session keyring,
+    /// original charges, and destination bucket unpin/removal, followed by a
+    /// clean retry that commits successfully.
+    #[test]
+    fn rlimit_nproc_unshare_user_ns_production_rollback_and_retry() {
+        mm::publish_heap_budgets();
+        let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
+        const CREATOR_RUID: u32 = 459_001;
+        let ns_a = crate::user_namespace::clone_user_namespace_with_owner_and_nproc(
+            Arc::clone(&root_ns),
+            Some((CREATOR_RUID, CREATOR_RUID)),
+            Some(CREATOR_RUID),
+            Some(CREATOR_RUID),
+            10,
+        )
+        .expect("ns_a");
+        let root_id = root_ns.id().raw();
+        let a_id = ns_a.id().raw();
+
+        let pcb = crate::process::Process::try_new_pcb(
+            9978,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("unshare-rb", ""),
+            120,
+        )
+        .expect("pcb");
+        let r_live = crate::process::NprocReservation::try_acquire_standalone(
+            crate::process::NprocIdentity::new(Arc::clone(&ns_a), CREATOR_RUID),
+            10,
+            false,
+        )
+        .expect("live nproc");
+        let (group, creds_arc) = {
+            let mut p = pcb.lock();
+            p.user_ns = Arc::clone(&ns_a);
+            p.user_ns_for_children = Arc::clone(&ns_a);
+            p.session_keyring = 0xBEEF;
+            let disarmed = r_live.attach_to_pcb_locked(&mut p, 0);
+            drop(disarmed);
+            p.commit_pending_nproc_locked();
+            (Arc::clone(&p.thread_group), p.shared_credentials())
+        };
+        let gen0 = creds_arc.generation();
+        assert_eq!(crate::process::nproc_count_for((a_id, CREATOR_RUID)), 1);
+        assert_eq!(crate::process::nproc_count_for((root_id, CREATOR_RUID)), 1);
+
+        // Prepare child user_ns + NPROC namespace-only rebind plan.
+        let ns_b = crate::user_namespace::clone_user_namespace_with_owner_and_nproc(
+            Arc::clone(&ns_a),
+            Some((0, 0)),
+            Some(CREATOR_RUID),
+            Some(CREATOR_RUID),
+            10,
+        )
+        .expect("ns_b");
+        let b_id = ns_b.id().raw();
+        let mut prepared_plan = Some(
+            crate::process::NprocRebindPlan::prepare_namespace_change(&group, &ns_b, CREATOR_RUID)
+                .expect("prepare unshare plan"),
+        );
+        assert!(crate::process::nproc_key_present((b_id, CREATOR_RUID)));
+        assert_eq!(crate::process::nproc_pins_for((b_id, CREATOR_RUID)), 1);
+
+        // Force credential generation to advance before the production unshare
+        // publication transaction runs (mirroring concurrent cred mutation).
+        creds_arc
+            .mutate(|_c| Ok(crate::process::CredentialMutation::Changed(())))
+            .expect("bump cred gen");
+        let gen1 = creds_arc.generation();
+        assert_ne!(gen1, gen0);
+
+        // Production unshare transaction MUST fail with EAGAIN without mutating
+        // `proc.user_ns`, `proc.user_ns_for_children`, `session_keyring`, or
+        // consuming `prepared_plan`.
+        let err = {
+            let p = pcb.lock();
+            validate_unshare_user_cred_inheritance_locked(&p, &ns_a, &creds_arc, gen0)
+        };
+        assert_eq!(err, Err(SyscallError::EAGAIN));
+        assert!(prepared_plan.is_some());
+        drop(prepared_plan);
+
+        assert!(!crate::process::nproc_key_present((b_id, CREATOR_RUID)));
+        assert_eq!(crate::process::nproc_count_for((a_id, CREATOR_RUID)), 1);
+        assert_eq!(crate::process::nproc_count_for((root_id, CREATOR_RUID)), 1);
+        assert_eq!(group.nproc_uid_epoch(), 0);
+        {
+            let p = pcb.lock();
+            assert!(Arc::ptr_eq(&p.user_ns, &ns_a));
+            assert!(Arc::ptr_eq(&p.user_ns_for_children, &ns_a));
+            assert_eq!(p.session_keyring, 0xBEEF);
+        }
+
+        // Retry with the fresh credential generation: succeeds and transfers
+        // accounting cleanly into `ns_b` while keeping `ns_a` and `root_ns`.
+        let mut retry_plan = Some(
+            crate::process::NprocRebindPlan::prepare_namespace_change(&group, &ns_b, CREATOR_RUID)
+                .expect("prepare retry plan"),
+        );
+        let displaced = {
+            let mut p = pcb.lock();
+            validate_unshare_user_cred_inheritance_locked(&p, &ns_a, &creds_arc, gen1)
+                .expect("fresh cred gen succeeds");
+            commit_unshare_user_ns_locked(&mut p, &ns_b, &mut retry_plan)
+        };
+        assert!(retry_plan.is_none());
+        drop(displaced);
+        {
+            let p = pcb.lock();
+            assert!(Arc::ptr_eq(&p.user_ns, &ns_b));
+            assert!(Arc::ptr_eq(&p.user_ns_for_children, &ns_b));
+            assert_eq!(p.session_keyring, 0);
+        }
+        assert_eq!(crate::process::nproc_count_for((b_id, CREATOR_RUID)), 1);
+        assert_eq!(crate::process::nproc_pins_for((b_id, CREATOR_RUID)), 0);
+        assert_eq!(crate::process::nproc_count_for((a_id, CREATOR_RUID)), 1);
+        assert_eq!(crate::process::nproc_count_for((root_id, CREATOR_RUID)), 1);
+        assert_eq!(group.nproc_uid_epoch(), 0);
+
+        drop(pcb);
+        assert!(!crate::process::nproc_key_present((b_id, CREATOR_RUID)));
+        assert!(!crate::process::nproc_key_present((a_id, CREATOR_RUID)));
+        assert!(!crate::process::nproc_key_present((root_id, CREATOR_RUID)));
+    }
 }
