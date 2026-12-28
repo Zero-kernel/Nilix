@@ -90,12 +90,14 @@ pub const MAX_FILE_BACKED_EXEC_IMAGE_BYTES: usize = 4 * 1024 * 1024 * 1024;
 /// kernel heap alongside argv/envp/stack staging.
 pub const EXEC_IMAGE_HEAP_FAST_BYTES: usize = 64 * 1024;
 
-/// Maximum pages per single eagerly-loaded ELF `PT_LOAD` segment (65536 pages = 256 MiB).
+/// Maximum virtual pages per single non-file-backed ELF `PT_LOAD` segment
+/// (eager file pages plus any demand-zero BSS tail; 65536 pages = 256 MiB).
 pub const MAX_ELF_SEGMENT_PAGES: usize = 65536;
 
-/// Aggregate ceiling on eagerly-mapped `PT_LOAD` pages across all segments in one
-/// ELF binary (131072 pages = 512 MiB) so large toolchain binaries load cleanly
-/// while still bounding physical memory consumption per `execve`.
+/// Aggregate virtual-page ceiling across all non-file-backed `PT_LOAD` segments
+/// within a single load operation (main executable plus optional `PT_INTERP`
+/// interpreter; eager file pages plus demand-zero BSS tails; 131072 pages =
+/// 512 MiB) so large toolchain binaries load cleanly while bounding per-load size.
 pub const MAX_ELF_TOTAL_PAGES: usize = 131072;
 
 /// Maximum virtual pages per single demand-paged `PT_LOAD` segment (4 GiB = 1,048,576 pages).
@@ -1213,8 +1215,9 @@ pub(crate) fn check_segment_page_budget(
     Ok(next_total)
 }
 
-/// Pure segment-budget policy helper for demand-paged file-backed segments
-/// (unit-testable on host without page tables).
+/// Pure segment-budget policy helper for demand-paged ELF segments (both
+/// file-backed demand segments and anonymous demand-zero BSS tails;
+/// unit-testable on host without page tables).
 #[inline]
 pub(crate) fn check_demand_segment_page_budget(
     segment_pages: usize,
@@ -1320,23 +1323,27 @@ impl ElfLoadResult {
         }
     }
 
-    /// Total virtual bytes covered by unfaulted `demand_segments` (file-backed
+    /// Total unfaulted 4 KiB page count covered by `demand_segments` (file-backed
     /// demand ELF segments and demand-zero anonymous BSS tails).
     #[inline]
-    pub fn demand_virtual_bytes(&self) -> u64 {
-        self.demand_segments.iter().fold(0u64, |acc, seg| {
-            acc.saturating_add(seg.page_end.saturating_sub(seg.page_base) as u64)
+    pub fn demand_virtual_pages(&self) -> u32 {
+        self.demand_segments.iter().fold(0u32, |acc, seg| {
+            let pages = seg.page_end.saturating_sub(seg.page_base) / PAGE_SIZE;
+            acc.saturating_add(u32::try_from(pages).unwrap_or(u32::MAX))
         })
     }
 }
 
 // Boot image accounting installs only loaded_segments. Only execve commits
 // demand_segments to the new MmState, for both the main image and interpreter.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BssMode {
     Eager,
     DemandZero,
 }
+
+const BOOT_BSS_MODE: BssMode = BssMode::Eager;
+const EXECVE_BSS_MODE: BssMode = BssMode::DemandZero;
 
 /// 为当前进程地址空间加载 ELF 映像
 pub fn load_elf(image: &[u8], cgroup_id: cgroup::CgroupId) -> Result<ElfLoadResult, ElfLoadError> {
@@ -1345,7 +1352,7 @@ pub fn load_elf(image: &[u8], cgroup_id: cgroup::CgroupId) -> Result<ElfLoadResu
         None::<&[u8]>,
         cgroup_id,
         USER_STACK_EAGER_SIZE,
-        BssMode::Eager,
+        BOOT_BSS_MODE,
     )
 }
 
@@ -1360,7 +1367,7 @@ pub fn load_elf_image(
         None::<&ExecImage>,
         cgroup_id,
         USER_STACK_EAGER_SIZE,
-        BssMode::Eager,
+        BOOT_BSS_MODE,
     )
 }
 
@@ -1376,7 +1383,7 @@ pub fn load_elf_image_with_interp(
         interp,
         cgroup_id,
         USER_STACK_EAGER_SIZE,
-        BssMode::Eager,
+        BOOT_BSS_MODE,
     )
 }
 
@@ -1394,7 +1401,7 @@ pub fn load_elf_image_with_interp_and_stack_bytes(
         interp,
         cgroup_id,
         min_initial_stack_bytes,
-        BssMode::DemandZero,
+        EXECVE_BSS_MODE,
     )
 }
 
@@ -2837,14 +2844,15 @@ pub fn print_elf_info(image: &[u8]) {
     }
 }
 
+/// Serializes hosted tests across `kernel_core` that construct live
+/// `DemandElfSegment` values against tests asserting exact
+/// `ACTIVE_DEMAND_ELF_SEGMENTS` deltas under default parallel `cargo test`.
+#[cfg(test)]
+pub(crate) static DEMAND_ELF_COUNTER_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Serializes hosted tests that construct live `DemandElfSegment` values
-    /// against tests asserting exact `ACTIVE_DEMAND_ELF_SEGMENTS` deltas under
-    /// default parallel `cargo test`.
-    static DEMAND_ELF_COUNTER_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 
     fn build_synthetic_elf64(
         file_len: usize,
@@ -3147,7 +3155,7 @@ mod tests {
         let bss_start = INTERP_LOAD_BASE + 2 * PAGE_SIZE;
         let bss_end = bss_start + bss_bytes as usize;
         mm.elf_charged_bytes = eager_bytes;
-        mm.elf_unfaulted_bytes = bss_bytes;
+        mm.elf_unfaulted_pages = (bss_bytes / PAGE_SIZE as u64) as u32;
         mm.elf_demand_segments = Some(Arc::new(alloc::vec![DemandElfSegment::new(
             bss_start,
             bss_end,
@@ -3162,10 +3170,104 @@ mod tests {
         assert_eq!(mm.elf_as_bytes(), eager_bytes + bss_bytes);
         assert!(mm.has_elf_segment_overlap(bss_start, bss_start + PAGE_SIZE));
         assert!(!mm.has_elf_segment_overlap(bss_end, bss_end + PAGE_SIZE));
-        // Simulate faulting in one demand BSS page.
-        mm.elf_charged_bytes += PAGE_SIZE as u64;
-        mm.elf_unfaulted_bytes -= PAGE_SIZE as u64;
+        // Simulate faulting in one demand BSS page through the production helper.
+        mm.commit_elf_demand_page_charge(true);
+        assert_eq!(mm.elf_charged_bytes, eager_bytes + PAGE_SIZE as u64);
+        assert_eq!(mm.elf_unfaulted_pages, 15);
         assert_eq!(mm.elf_as_bytes(), eager_bytes + bss_bytes);
+        // Non-ELF demand charge (e.g. shared file) grows elf_charged_bytes without
+        // decrementing elf_unfaulted_pages.
+        mm.commit_elf_demand_page_charge(false);
+        assert_eq!(mm.elf_charged_bytes, eager_bytes + 2 * PAGE_SIZE as u64);
+        assert_eq!(mm.elf_unfaulted_pages, 15);
+    }
+
+    #[test]
+    fn demand_virtual_pages_and_boot_vs_exec_bss_mode_wiring() {
+        let _counter_guard = DEMAND_ELF_COUNTER_TEST_LOCK.lock();
+
+        // 1. Policy constants must keep boot eager and execve demand-zero.
+        assert_eq!(BOOT_BSS_MODE, BssMode::Eager);
+        assert_eq!(EXECVE_BSS_MODE, BssMode::DemandZero);
+
+        // 2. Real `load_single_elf_segments` with EXECVE_BSS_MODE on pure-BSS
+        //    main + interpreter images populates demand_segments with zero eager charge.
+        let main_elf = build_synthetic_elf64(256, USER_BASE as u64, 0, (4 * PAGE_SIZE) as u64);
+        let interp_elf =
+            build_synthetic_elf64(256, INTERP_LOAD_BASE as u64, 0, (3 * PAGE_SIZE) as u64);
+        let mut eager_pages = 0usize;
+        let mut demand_pages = 0usize;
+        let mut loaded_ranges = Vec::new();
+        let mut all_mappings = Vec::new();
+        let mut demand_segments = Vec::new();
+        let mut pt_frames = Vec::new();
+
+        let (_, _, _, main_charged, _, _) = load_single_elf_segments(
+            main_elf.as_slice(),
+            false,
+            EXECVE_BSS_MODE,
+            &mut eager_pages,
+            &mut demand_pages,
+            &mut loaded_ranges,
+            &mut all_mappings,
+            &mut demand_segments,
+            &mut pt_frames,
+            0,
+        )
+        .expect("pure-BSS main ELF should load demand-zero");
+        let (_, _, _, interp_charged, _, _) = load_single_elf_segments(
+            interp_elf.as_slice(),
+            true,
+            EXECVE_BSS_MODE,
+            &mut eager_pages,
+            &mut demand_pages,
+            &mut loaded_ranges,
+            &mut all_mappings,
+            &mut demand_segments,
+            &mut pt_frames,
+            0,
+        )
+        .expect("pure-BSS interpreter ELF should load demand-zero");
+
+        assert_eq!(main_charged, 0);
+        assert_eq!(interp_charged, 0);
+        assert_eq!(demand_pages, 7);
+        assert!(all_mappings.is_empty() && pt_frames.is_empty());
+        assert_eq!(demand_segments.len(), 2);
+
+        // 3. ElfLoadResult::demand_virtual_pages aggregates across all segments
+        //    and feeds MmState RLIMIT_AS accounting cleanly across fault-in.
+        let load_res = ElfLoadResult {
+            entry: (USER_BASE + 0x100) as u64,
+            interp_entry: Some((INTERP_LOAD_BASE + 0x100) as u64),
+            interp_base: INTERP_LOAD_BASE as u64,
+            user_stack_top: USER_STACK_TOP,
+            stack_top: USER_STACK_TOP,
+            stack_floor: USER_STACK_TOP - USER_STACK_EAGER_SIZE as u64,
+            vvar_va: 0,
+            vdso_va: 0,
+            brk_start: USER_BASE + 4 * PAGE_SIZE,
+            charged_bytes: USER_STACK_EAGER_SIZE as u64,
+            pt_frames: Vec::new(),
+            phdr: 0,
+            phent: 56,
+            phnum: 1,
+            loaded_segments: loaded_ranges,
+            demand_segments,
+        };
+        assert_eq!(load_res.demand_virtual_pages(), 7);
+
+        let mut mm = crate::process::MmState::new(0x1000_0000);
+        mm.elf_charged_bytes = load_res.charged_bytes;
+        mm.elf_unfaulted_pages = load_res.demand_virtual_pages();
+        let initial_as = mm.elf_as_bytes();
+        assert_eq!(initial_as, (USER_STACK_EAGER_SIZE + 7 * PAGE_SIZE) as u64);
+        for _ in 0..7 {
+            mm.commit_elf_demand_page_charge(true);
+            assert_eq!(mm.elf_as_bytes(), initial_as);
+        }
+        assert_eq!(mm.elf_unfaulted_pages, 0);
+        assert_eq!(mm.elf_charged_bytes, initial_as);
     }
 
     #[test]
