@@ -4025,13 +4025,14 @@ pub fn handle_ptrace_irq_stop(
 /// Clone/fork/vfork ptrace plan returned by [`prepare_child_ptrace_auto_attach`]
 /// before scheduler publication and consumed after commit to deliver parent-side
 /// `PTRACE_EVENT_{FORK,VFORK,CLONE,VFORK_DONE}` stops.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct ClonePtracePlan {
     pub event_code: u8,
     pub child_tracer_view_pid: u64,
     pub auto_attached: bool,
     pub tracer_pid: ProcessId,
     pub tracer_gen: u64,
+    pub tracer_group: Option<Arc<crate::process::ThreadGroup>>,
 }
 
 /// Pure Linux `kernel/fork.c` classification helper for fork/vfork/clone ptrace
@@ -4129,7 +4130,7 @@ pub(crate) fn prepare_child_ptrace_auto_attach(
         return Ok(None);
     };
 
-    let (tracer_pid_ns, tracer_tgid, tracer_ruid) = {
+    let (tracer_pid_ns, tracer_tgid, tracer_ruid, tracer_group) = {
         let mut tracer = tracer_arc.lock();
         if tracer.generation != tracer_gen
             || tracer.teardown_done.load(Ordering::Acquire)
@@ -4149,7 +4150,7 @@ pub(crate) fn prepare_child_ptrace_auto_attach(
         let ruid = tracer
             .try_credentials_read()
             .and_then(|c| tracer.user_ns.map_uid_from_ns(c.uid));
-        (pid_ns, tracer.tgid, ruid)
+        (pid_ns, tracer.tgid, ruid, Arc::clone(&tracer.thread_group))
     };
 
     let child_tracer_view_pid =
@@ -4233,28 +4234,33 @@ pub(crate) fn prepare_child_ptrace_auto_attach(
             alive
         };
         if !tracer_alive {
-            let mut child = child_arc.lock();
-            if child.tracer_pid == Some(tracer_pid) && child.tracer_generation == tracer_gen {
-                child.tracer_pid = None;
-                child.tracer_generation = 0;
-                child.ptrace_privileged_attach = false;
-                child.ptrace_options = 0;
-                child.ptrace_seized = false;
-                child.ptrace_request_stop_sig = 0;
-                child.ptrace_stop_event_code = 0;
-                child.ptrace_siginfo_valid = false;
-                child.ptrace_siginfo_uid_pending = false;
-                dec_active_ptrace_count();
-                if (options as u64 & PTRACE_O_EXITKILL) != 0 {
-                    child.group_fatal = true;
-                    child.term_sig = Signal::SIGKILL.as_u8();
-                    let _ = crate::process::request_process_exit_locked(
-                        &mut child,
-                        128 + 9,
-                        crate::get_ticks(),
-                    );
+            {
+                let mut child = child_arc.lock();
+                if child.tracer_pid == Some(tracer_pid) && child.tracer_generation == tracer_gen {
+                    child.tracer_pid = None;
+                    child.tracer_generation = 0;
+                    child.ptrace_privileged_attach = false;
+                    child.ptrace_options = 0;
+                    child.ptrace_seized = false;
+                    child.ptrace_request_stop_sig = 0;
+                    child.ptrace_stop_event_code = 0;
+                    child.ptrace_siginfo_valid = false;
+                    child.ptrace_siginfo_uid_pending = false;
+                    dec_active_ptrace_count();
+                    if (options as u64 & PTRACE_O_EXITKILL) != 0 {
+                        child.group_fatal = true;
+                        child.term_sig = Signal::SIGKILL.as_u8();
+                        let _ = crate::process::request_process_exit_locked(
+                            &mut child,
+                            128 + 9,
+                            crate::get_ticks(),
+                        );
+                    }
                 }
             }
+            // Wake any tracer-group waiter (including surviving siblings) that
+            // observed the provisional auto-attachment before tracer exit cleared it.
+            crate::process::wake_thread_group_for_restored_wait_event(&tracer_group, child_pid);
             return Ok(None);
         }
         bump_syscall_slow_event_seq();
@@ -4266,20 +4272,24 @@ pub(crate) fn prepare_child_ptrace_auto_attach(
         auto_attached: auto_attach,
         tracer_pid,
         tracer_gen,
+        tracer_group: auto_attach.then_some(tracer_group),
     }))
 }
 
 /// Undo a pre-commit child ptrace auto-attachment when a subsequent fallible
 /// clone step fails before scheduler publication.
+///
+/// Always returns the pinned tracer `ThreadGroup` when `plan.auto_attached` is
+/// set—even if the tracer exited concurrently and already cleared
+/// `child.tracer_pid`—so surviving sibling waiters in the tracer's thread group
+/// are still woken after child rollback.
 pub(crate) fn rollback_child_ptrace_auto_attach(
     child_arc: &ProcessArc,
     plan: Option<ClonePtracePlan>,
-) {
-    let Some(plan) = plan else {
-        return;
-    };
+) -> Option<Arc<crate::process::ThreadGroup>> {
+    let plan = plan?;
     if !plan.auto_attached {
-        return;
+        return None;
     }
     let detached = {
         let mut child = child_arc.lock();
@@ -4308,6 +4318,7 @@ pub(crate) fn rollback_child_ptrace_auto_attach(
             }
         }
     }
+    plan.tracer_group
 }
 
 /// Deliver a parent-side `PTRACE_EVENT_{FORK,VFORK,CLONE}` stop after the child
@@ -4979,7 +4990,13 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
              cur_caller_user_ns: &Arc<crate::user_namespace::UserNamespace>|
              -> Result<(lsm::ProcessCtx, PtraceTargetAuth, bool), SyscallError> {
                 if t.teardown_claimed.load(Ordering::Acquire)
-                    || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                    || t.procfs_unpublished
+                    || matches!(
+                        t.state,
+                        ProcessState::Provisioning
+                            | ProcessState::Zombie
+                            | ProcessState::Terminated
+                    )
                 {
                     return Err(SyscallError::ESRCH);
                 }

@@ -11680,6 +11680,21 @@ impl Process {
         self.retain_children(|&child| child != pid);
     }
 
+    /// Remove `pid` from `self.children` without deallocating under caller locks.
+    /// Returns any empty backing buffer so the caller drops it after releasing
+    /// `PROCESS_TABLE` and PCB locks.
+    pub(crate) fn remove_child_defer_reclaim(
+        &mut self,
+        pid: ProcessId,
+    ) -> Option<mm::RetiredAdmittedVecCapacity<ProcessId>> {
+        self.children.retain_capacity(|&child| child != pid);
+        if self.children_reserved == 0 {
+            self.children.take_empty_capacity()
+        } else {
+            None
+        }
+    }
+
     /// Prune stale wait entries without losing the fallback for an incomplete
     /// children list. True requests a full-table retry once the list is empty.
     pub(crate) fn prune_stale_wait_children(&mut self, stale: &[ProcessId]) -> bool {
@@ -28396,16 +28411,7 @@ pub(crate) mod child_creation_test_support {
     impl Fixture {
         pub fn new() -> Self {
             let serial = SERIAL.lock();
-            let parent_pid = {
-                let table = PROCESS_TABLE.lock();
-                (768..1024)
-                    .find(|pid| {
-                        table.get(*pid).is_none_or(Option::is_none)
-                            && table.get(*pid + 1).is_none_or(Option::is_none)
-                    })
-                    .expect("unused child-creation fixture slots")
-            };
-            let child_pid = parent_pid + 1;
+            let [parent_pid, child_pid] = reserve_test_pids::<2>();
             let parent = Process::try_new_pcb(
                 parent_pid,
                 1,
@@ -28452,16 +28458,10 @@ pub(crate) mod child_creation_test_support {
             }
             {
                 let mut table = PROCESS_TABLE.lock();
-                if table.len() <= child_pid {
-                    let missing = child_pid + 1 - table.len();
-                    table.try_reserve_exact(missing).unwrap();
-                    while table.len() <= child_pid {
-                        table.push_reserved(None).unwrap();
-                    }
-                }
-                assert!(table[parent_pid].is_none() && table[child_pid].is_none());
                 table[parent_pid] = Some(Arc::clone(&parent));
+                note_process_table_insert_locked();
                 table[child_pid] = Some(Arc::clone(&child));
+                note_process_table_insert_locked();
             }
             Self {
                 parent,
@@ -28487,8 +28487,26 @@ pub(crate) mod child_creation_test_support {
         fn drop(&mut self) {
             let (parent_pid, child_pid) = self.pids();
             self.parent.lock().remove_child(child_pid);
-            cleanup_unscheduled_process(child_pid);
-            cleanup_unscheduled_process(parent_pid);
+            let child_owned = {
+                let table = PROCESS_TABLE.read();
+                table
+                    .get(child_pid)
+                    .and_then(|s| s.as_ref())
+                    .is_some_and(|arc| Arc::ptr_eq(arc, &self.child))
+            };
+            if child_owned {
+                cleanup_unscheduled_process(child_pid);
+            }
+            let parent_owned = {
+                let table = PROCESS_TABLE.read();
+                table
+                    .get(parent_pid)
+                    .and_then(|s| s.as_ref())
+                    .is_some_and(|arc| Arc::ptr_eq(arc, &self.parent))
+            };
+            if parent_owned {
+                cleanup_unscheduled_process(parent_pid);
+            }
         }
     }
 }
@@ -31487,6 +31505,39 @@ pub(crate) fn wake_parent_for_restored_wait_event(parent_pid: ProcessId, child_p
     }
 }
 
+/// Wake any `wait*` waiters in `group` directly using a pinned `Arc<ThreadGroup>`
+/// reference (safe even if the original tracer thread already exited or its PID
+/// was recycled).
+///
+/// Unconditionally scans matching thread-group members regardless of
+/// `group.child_waiters` so single-threaded and `__WNOTHREAD` waiters (which
+/// do not increment `child_waiters`) are never stranded on child rollback.
+pub(crate) fn wake_thread_group_for_restored_wait_event(
+    group: &Arc<ThreadGroup>,
+    child_pid: ProcessId,
+) {
+    // lint-fetch-add: allow (a change counter, compared only for inequality)
+    group.child_events.fetch_add(1, Ordering::SeqCst);
+    let mut woke = false;
+    {
+        let table = PROCESS_TABLE.read();
+        let now_tick = crate::get_ticks();
+        for slot in table.iter() {
+            let Some(arc) = slot else {
+                continue;
+            };
+            let mut proc = arc.lock();
+            if !Arc::ptr_eq(&proc.thread_group, group) {
+                continue;
+            }
+            woke |= proc.wake_for_child_exit(child_pid, now_tick);
+        }
+    }
+    if woke {
+        let _ = crate::signal::kernel_kick_published();
+    }
+}
+
 /// Global count of currently attached ptrace relationships.
 /// Fast-path guard so `terminate_process()` and `wait4()` incur zero overhead
 /// when no process is being traced.
@@ -33792,7 +33843,8 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                     AdmittedVec::new(HeapClass::CoreProcess),
                 );
                 let watchdog_handle = proc.watchdog_handle.take();
-                let joined_cpuset = proc.ppid == 0;
+                let final_ppid = proc.ppid;
+                let joined_cpuset = final_ppid == 0;
                 let cpuset_id = proc.cpuset_id;
 
                 // Determine whether another live process shares this address space.
@@ -33817,6 +33869,17 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                 };
 
                 drop(proc);
+                // Atomically unlink `pid` from its final live parent while
+                // `PROCESS_TABLE.lock()` is held, deferring empty backing
+                // deallocation until after both locks drop.
+                let retired_parent_children = if final_ppid != 0 {
+                    table
+                        .get(final_ppid)
+                        .and_then(|s| s.as_ref())
+                        .and_then(|parent_arc| parent_arc.lock().remove_child_defer_reclaim(pid))
+                } else {
+                    None
+                };
                 Some((
                     process,
                     keep_address_space,
@@ -33824,6 +33887,8 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                     watchdog_handle,
                     joined_cpuset,
                     cpuset_id,
+                    final_ppid,
+                    retired_parent_children,
                 ))
             } else {
                 None
@@ -33847,8 +33912,11 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
         watchdog_handle,
         joined_cpuset,
         cpuset_id,
+        final_ppid,
+        retired_parent_children,
     )) = cleanup_info
     {
+        drop(retired_parent_children);
         // Observability: Unregister watchdog before releasing other resources.
         if let Some(handle) = watchdog_handle {
             if unregister_watchdog(&handle).is_err() {
@@ -33869,6 +33937,12 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
 
         if joined_cpuset {
             notify_cpuset_task_left(cpuset_id);
+        }
+
+        // Wake any parent/sibling `wait*` caller that observed this provisional
+        // child before rollback removed it so it cannot remain blocked.
+        if final_ppid != 0 {
+            wake_parent_for_restored_wait_event(final_ppid, pid);
         }
 
         // NOTE: No IPC cleanup, cgroup detach, or scheduler removal — none of
