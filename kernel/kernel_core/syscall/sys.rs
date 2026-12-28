@@ -149,17 +149,39 @@ pub(super) fn sys_prlimit64(
         }
     };
 
-    // SELF-ONLY: accept pid==0 (self), pid == caller's namespace-visible TGID
-    // (what getpid() returns for both leaders and non-leader threads), or
-    // caller's own namespace-visible TID. A foreign pid => EPERM; never lock
-    // another PCB.
+    // SELF-GROUP ONLY: accept pid==0 (self), pid == caller's namespace-visible
+    // TGID (what getpid() returns for both leaders and non-leader threads),
+    // caller's own namespace-visible TID, or a live sibling TID in the same
+    // thread group. Nonexistent PID => ESRCH; foreign live PID => EPERM.
     if pid != 0 {
-        let is_self = {
+        let (is_self, self_tgid, owning_pid_ns) = {
             let proc = self_proc.lock();
-            prlimit64_pid_matches_self_locked(&proc, pid)?
+            let matched = prlimit64_pid_matches_self_locked(&proc, pid)?;
+            (
+                matched,
+                proc.tgid,
+                if matched {
+                    None
+                } else {
+                    crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
+                },
+            )
         };
         if !is_self {
-            return Err(SyscallError::EPERM);
+            let global_target_pid = match owning_pid_ns {
+                Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(&ns, pid),
+                None => Some(pid),
+            };
+            let Some(global_pid) = global_target_pid else {
+                return Err(SyscallError::ESRCH);
+            };
+            let Some(target_arc) = get_process(global_pid) else {
+                return Err(SyscallError::ESRCH);
+            };
+            let same_group = target_arc.lock().tgid == self_tgid;
+            if !same_group {
+                return Err(SyscallError::EPERM);
+            }
         }
     }
 
@@ -168,7 +190,11 @@ pub(super) fn sys_prlimit64(
     // `current_is_host_root()` lock acquisition; `copy_to_user` handles faults
     // directly via the hardware exception table.
     if new_ptr.is_null() {
-        let old = self_proc.lock().rlimits[resource as usize];
+        let old = if resource as usize == crate::process::RLIMIT_NPROC {
+            self_proc.lock().thread_group.rlimit_nproc()
+        } else {
+            self_proc.lock().rlimits[resource as usize]
+        };
         if !old_ptr.is_null() {
             let mut buf = [0u8; 16];
             buf[0..8].copy_from_slice(&old.rlim_cur.to_le_bytes());
@@ -204,7 +230,11 @@ pub(super) fn sys_prlimit64(
     let idx = resource as usize;
     let old = {
         let mut proc = self_proc.lock();
-        let old = proc.rlimits[idx];
+        let old = if idx == crate::process::RLIMIT_NPROC {
+            proc.thread_group.rlimit_nproc()
+        } else {
+            proc.rlimits[idx]
+        };
         // Raising the hard limit requires root-ns CAP_SYS_RESOURCE (Linux
         // `do_prlimit`); check inline under PCB lock only when needed.
         let can_raise_max = if nv.rlim_max > old.rlim_max {
@@ -219,10 +249,10 @@ pub(super) fn sys_prlimit64(
         let stored = validate_rlimit_change(old, nv, can_raise_max)?;
         if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
             if idx == crate::process::RLIMIT_NPROC {
-                // Materialize any pending group real-UID transition against
-                // `old.rlim_cur` under `thread_group.nproc` BEFORE installing
-                // the new soft limit (`#450`).
-                proc.update_rlimit_nproc_locked(old.rlim_cur, stored);
+                // Atomically update the thread-group-shared `RLIMIT_NPROC`
+                // pair under `thread_group.nproc` so every sibling thread
+                // immediately observes the new limit (`#450`).
+                proc.update_rlimit_nproc_locked(stored);
             } else {
                 proc.rlimits[idx] = stored;
             }

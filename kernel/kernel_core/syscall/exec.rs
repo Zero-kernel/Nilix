@@ -2798,12 +2798,12 @@ pub(super) fn sys_execve(
         return Err(SyscallError::EFAULT);
     }
     validate_user_ptr(pathname, 1)?;
-    // Linux `do_execveat_common()` checks `PF_NPROC_EXCEEDED` early before
-    // allocating bprm / copying argv+envp / resolving the executable path.
-    crate::process::check_execve_nproc_exceeded(&process)?;
     let mut peak = acquire_exec_peak_blocking(pid)?;
 
     // FRONT-HALF user copy — runs EXACTLY ONCE; after this, kernel buffers only.
+    // Acquire and validate pathname BEFORE checking `PF_NPROC_EXCEEDED` so
+    // Linux pathname-error precedence (`EFAULT`/`ENOENT`/`EINVAL` before
+    // `EAGAIN`, `do_execveat_common`) is preserved.
     let path_bytes = copy_user_cstring(pathname)?; // NULL ptr => EFAULT
     let orig_path = utf8_path(&path_bytes)?; // non-UTF-8 => EINVAL
     if orig_path.is_empty() {
@@ -2812,6 +2812,7 @@ pub(super) fn sys_execve(
     if orig_path.len() > MAX_EXEC_PATH_LEN {
         return Err(SyscallError::EINVAL);
     }
+    crate::process::check_execve_nproc_exceeded(&process)?;
     // Preserve relative bytes: VFS resolves them through the process's owned
     // cwd/root handles, and exec retains those bindings after image replacement.
     let mut arg_env_bytes = 0usize;
@@ -2898,11 +2899,11 @@ pub(super) fn sys_execveat(
         return Err(SyscallError::EFAULT);
     }
     validate_user_ptr(pathname, 1)?;
-    // Linux `do_execveat_common()` checks `PF_NPROC_EXCEEDED` early before
-    // allocating bprm / copying argv+envp / resolving the executable path.
-    crate::process::check_execve_nproc_exceeded(&process)?;
     let mut peak = acquire_exec_peak_blocking(pid)?;
 
+    // Acquire and validate pathname BEFORE checking `PF_NPROC_EXCEEDED` so
+    // Linux pathname-error precedence (`EFAULT`/`ENOENT`/`EINVAL` before
+    // `EAGAIN`, `do_execveat_common`) is preserved.
     let path_bytes = copy_user_cstring(pathname)?;
     let orig_path = utf8_path(&path_bytes)?;
     if orig_path.is_empty() && !empty_path {
@@ -2911,6 +2912,7 @@ pub(super) fn sys_execveat(
     if orig_path.len() > MAX_EXEC_PATH_LEN {
         return Err(SyscallError::EINVAL);
     }
+    crate::process::check_execve_nproc_exceeded(&process)?;
 
     let mut arg_env_bytes = 0usize;
     let mut arg_env_entries = 0usize;

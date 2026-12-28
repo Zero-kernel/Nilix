@@ -102,7 +102,7 @@ pub(super) fn probe_user_page_span(
 ///   `EFAULT` on `PROT_READ` / `PROT_NONE` / unmapped pages without modifying data.
 /// - Runs with zero page-table lock acquisitions and interrupts enabled, eliminating
 ///   16-vCPU same-AS `AS_PT_LOCKS` contention on `sys_futex` and thread-creation syscalls.
-pub(super) fn verify_user_memory(
+pub(crate) fn verify_user_memory(
     ptr: *const u8,
     len: usize,
     require_write: bool,

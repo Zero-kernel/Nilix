@@ -629,7 +629,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             parent.shared_credentials(),
             Arc::clone(&parent.thread_group),
             Arc::clone(&parent.user_ns),
-            parent.rlimits[crate::process::RLIMIT_NPROC].rlim_cur,
+            parent.thread_group.rlimit_nproc_cur(),
             parent.allowed_cpus,
             parent.cpuset_id,
         )
@@ -1258,72 +1258,54 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         return Err(ForkError::ParentKilled);
     }
 
-    // Write CLONE_PARENT_SETTID and CLONE_PIDFD to user memory only AFTER all
-    // non-usercopy fallible allocations, reparenting, ptrace staging, and fatal
-    // parent checks have succeeded.
-    if clone_config.parent_set_tid != 0 {
-        let tid_i32 = parent_view_pid as i32;
-        if crate::syscall::copy_to_user(
-            clone_config.parent_set_tid as *mut u8,
-            &tid_i32.to_ne_bytes(),
-        )
-        .is_err()
-        {
-            let rolled_back_tracer_group =
-                crate::syscall::ptrace::rollback_child_ptrace_auto_attach(
-                    &child_process,
-                    ptrace_plan,
+    // Stage and pin ALL parent user-visible outputs (`CLONE_PARENT_SETTID`,
+    // `CLONE_PIDFD`) BEFORE writing a single byte to user memory so a faulting
+    // `CLONE_PIDFD` destination can never leave a stale `CLONE_PARENT_SETTID`
+    // store behind.
+    let parent_outputs_spec = [
+        (clone_config.parent_set_tid as usize, parent_view_pid as u32),
+        (
+            pidfd_staged
+                .as_ref()
+                .map_or(0, |_| clone_config.pidfd_user_ptr as usize),
+            pidfd_staged
+                .as_ref()
+                .map_or(0, |(_, fd_res, _, _)| fd_res.fd() as u32),
+        ),
+    ];
+    let prepared_parent_outputs =
+        match PreparedUserWordWrites::prepare(&parent_mm, parent_root, &parent_outputs_spec) {
+            Ok(plan) => plan,
+            Err(_) => {
+                let rolled_back_tracer_group =
+                    crate::syscall::ptrace::rollback_child_ptrace_auto_attach(
+                        &child_process,
+                        ptrace_plan,
+                    );
+                if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                    crate::event_fd::close_pidfd(pfd.id);
+                }
+                drop(child_mm_publish_guard);
+                drop(timens_vdso_guard);
+                drop(child_set_tid_plan);
+                drop(charge_guard);
+                drop(scheduler_permit);
+                cleanup_and_wake_parents(
+                    actual_parent_pid,
+                    Some(target_cgroup_id),
+                    rolled_back_tracer_group,
                 );
-            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
-                crate::event_fd::close_pidfd(pfd.id);
+                return Err(ForkError::InvalidChildTid);
             }
-            drop(child_mm_publish_guard);
-            drop(timens_vdso_guard);
-            drop(child_set_tid_plan);
-            drop(charge_guard);
-            drop(scheduler_permit);
-            cleanup_and_wake_parents(
-                actual_parent_pid,
-                Some(target_cgroup_id),
-                rolled_back_tracer_group,
-            );
-            return Err(ForkError::InvalidChildTid);
-        }
-    }
-    if let Some((_, ref fd_res, _, _)) = pidfd_staged {
-        let fd_num = fd_res.fd();
-        if crate::syscall::copy_to_user(
-            clone_config.pidfd_user_ptr as *mut u8,
-            &fd_num.to_ne_bytes(),
-        )
-        .is_err()
-        {
-            let rolled_back_tracer_group =
-                crate::syscall::ptrace::rollback_child_ptrace_auto_attach(
-                    &child_process,
-                    ptrace_plan,
-                );
-            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
-                crate::event_fd::close_pidfd(pfd.id);
-            }
-            drop(child_mm_publish_guard);
-            drop(timens_vdso_guard);
-            drop(child_set_tid_plan);
-            drop(charge_guard);
-            drop(scheduler_permit);
-            cleanup_and_wake_parents(
-                actual_parent_pid,
-                Some(target_cgroup_id),
-                rolled_back_tracer_group,
-            );
-            return Err(ForkError::InvalidChildTid);
-        }
-    }
+        };
 
-    // All fallible operations have succeeded. Commit child TID publication
-    // (while `child_mm_publish_guard` pins residency against swap/THP/shared-alias
-    // revocation), time-namespace freeze + vDSO swap, pidfd FD/cap, cgroup
-    // memory/FD ownership, cpuset membership, and scheduler runnability atomically.
+    // All fallible operations have succeeded. Commit parent user-visible outputs
+    // infallibly (all destinations verified writable and pinned under
+    // `ForkMmReservation`), then commit child TID publication, time-namespace
+    // freeze + vDSO swap, pidfd FD/cap, cgroup memory/FD ownership, cpuset
+    // membership, and scheduler runnability atomically.
+    prepared_parent_outputs.commit_infallible();
+    drop(prepared_parent_outputs);
     apply_child_set_tid_plan(
         child_memory_space,
         child_user_memory_space,
@@ -1389,6 +1371,11 @@ struct PreparedForkIdentity {
 
 /// Snapshot parent credentials and acquire the child's standalone NPROC
 /// reservation atomically under one short-lived nonblocking credential read.
+///
+/// Reserves NPROC BEFORE cloning supplementary-group storage so an `EAGAIN`
+/// rejection performs zero heap allocation or deallocation under the read
+/// guard; if credential cloning subsequently fails with OOM, `parent_creds`
+/// drops BEFORE `nproc_reservation` releases outside the read guard.
 fn prepare_fork_credentials_and_nproc(
     parent_creds_arc: &Arc<crate::process::SharedCredentials>,
     parent_thread_group: &Arc<crate::process::ThreadGroup>,
@@ -1397,14 +1384,16 @@ fn prepare_fork_credentials_and_nproc(
     parent_rlim_nproc: u64,
     new_user_ns_cred_gen: Option<u64>,
 ) -> Result<PreparedForkIdentity, ForkError> {
+    // Declared BEFORE `parent_creds` so on any early return (such as OOM in
+    // `Credentials::try_clone_from`), `parent_creds` releases FIRST and
+    // `nproc_slot` releases its reservation strictly outside the read guard.
+    let nproc_slot: crate::process::NprocReservation;
     let parent_creds = parent_creds_arc
         .try_read()
         .ok_or(ForkError::CredentialBusy)?;
     if new_user_ns_cred_gen.is_some_and(|expected| expected != parent_creds_arc.generation()) {
         return Err(ForkError::CredentialBusy);
     }
-    let child_credentials = crate::process::Credentials::try_clone_from(&parent_creds)
-        .map_err(|_| ForkError::MemoryAllocationFailed)?;
     let child_host_uid = parent_creds
         .host_real_ids(parent_user_ns)
         .0
@@ -1418,18 +1407,20 @@ fn prepare_fork_credentials_and_nproc(
     );
     let parent_admission_epoch = parent_thread_group.nproc_uid_epoch();
     let nproc_identity = crate::process::NprocIdentity::new(child_nproc_user_ns, child_host_uid);
-    let nproc_reservation = crate::process::NprocReservation::try_acquire_standalone(
+    nproc_slot = crate::process::NprocReservation::try_acquire_standalone(
         nproc_identity,
         parent_rlim_nproc,
         bypass,
     )
     .map_err(|_| ForkError::NprocLimitExceeded)?;
+    let child_credentials = crate::process::Credentials::try_clone_from(&parent_creds)
+        .map_err(|_| ForkError::MemoryAllocationFailed)?;
     drop(parent_creds);
     Ok(PreparedForkIdentity {
         child_credentials,
         child_host_uid,
         parent_ctx_ids,
-        nproc_reservation,
+        nproc_reservation: nproc_slot,
         parent_admission_epoch,
     })
 }
@@ -1523,7 +1514,7 @@ mod credential_preparation_tests {
             (
                 p.shared_credentials(),
                 Arc::clone(&p.thread_group),
-                p.rlimits[crate::process::RLIMIT_NPROC].rlim_cur,
+                p.thread_group.rlimit_nproc_cur(),
             )
         };
         // 1. Exercise the real production pre-PID fork credential+NPROC gate under
@@ -1562,6 +1553,66 @@ mod credential_preparation_tests {
         fixture.assert_child_removed();
         assert_eq!(crate::process::nproc_count_for((iso_ns_id, 0)), 0);
         assert_eq!(crate::process::nproc_committed_for((iso_ns_id, 0)), 0);
+    }
+
+    #[test]
+    fn prepared_user_word_writes_rejects_faulting_second_or_third_without_mutating_earlier() {
+        mm::publish_heap_budgets();
+        let mm = Arc::new(crate::process::MmLock::new(crate::process::MmState::new(0)));
+        let mut word1: u32 = 0xDEAD_BEEF;
+        let mut word2: u32 = 0xCAFE_BABE;
+        let ptr1 = (&mut word1 as *mut u32) as usize;
+        let ptr2 = (&mut word2 as *mut u32) as usize;
+        let bad_ptr = crate::usercopy::USER_SPACE_TOP + 0x1000;
+
+        let sim_verify = |va: usize| -> Result<(), crate::syscall::SyscallError> {
+            if va == ptr1 || va == ptr2 {
+                Ok(())
+            } else {
+                Err(crate::syscall::SyscallError::EFAULT)
+            }
+        };
+
+        // 1. Faulting 2nd destination: 1st destination MUST remain untouched
+        //    and `mm.fork_in_progress` MUST remain clear!
+        let res2 = PreparedUserWordWrites::prepare_with_verifier(
+            &mm,
+            0,
+            &[(ptr1, 111), (bad_ptr, 222)],
+            sim_verify,
+        );
+        assert_eq!(res2.err(), Some(crate::syscall::SyscallError::EFAULT));
+        assert_eq!(word1, 0xDEAD_BEEF);
+        assert!(!mm.lock().fork_in_progress);
+
+        // 2. Faulting 3rd destination (e.g. CLONE_PIDFD after valid parent_tid & child_tid):
+        //    BOTH earlier destinations MUST remain untouched!
+        let res3 = PreparedUserWordWrites::prepare_with_verifier(
+            &mm,
+            0,
+            &[(ptr1, 111), (ptr2, 222), (bad_ptr, 333)],
+            sim_verify,
+        );
+        assert_eq!(res3.err(), Some(crate::syscall::SyscallError::EFAULT));
+        assert_eq!(word1, 0xDEAD_BEEF);
+        assert_eq!(word2, 0xCAFE_BABE);
+        assert!(!mm.lock().fork_in_progress);
+
+        // 3. Valid multi-word preparation holds `fork_in_progress` until drop,
+        //    leaves words untouched before commit, and releases the MM pin on drop.
+        let plan = PreparedUserWordWrites::prepare_with_verifier(
+            &mm,
+            0,
+            &[(ptr1, 111), (ptr2, 222)],
+            sim_verify,
+        )
+        .expect("valid multi-word plan");
+        assert!(mm.lock().fork_in_progress);
+        assert_eq!(word1, 0xDEAD_BEEF);
+        assert_eq!(word2, 0xCAFE_BABE);
+        assert_eq!(plan.len, 2);
+        drop(plan);
+        assert!(!mm.lock().fork_in_progress);
     }
 }
 
@@ -2012,6 +2063,256 @@ unsafe fn write_tid_slice_to_frame(frame_base_phys: PhysAddr, page_off: usize, b
     }
 }
 
+#[derive(Clone, Copy)]
+struct PreparedWordSpan {
+    phys_base: PhysAddr,
+    page_off: usize,
+    byte_start: usize,
+    byte_len: usize,
+}
+
+#[derive(Clone, Copy)]
+struct PreparedUserWord {
+    user_va: usize,
+    value: u32,
+    spans: [Option<PreparedWordSpan>; 2],
+}
+
+/// Atomic, pinned multi-word (`i32`) user-memory publication plan for
+/// `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`, and `CLONE_PIDFD`.
+///
+/// Validates, faults in (resolving demand/swap/COW pages), and pins every
+/// requested 4-byte user destination under `ForkMmReservation` BEFORE any
+/// `CredentialAuthorization` gate or user-memory write occurs. If ANY
+/// destination fails validation, zero bytes are written to any earlier
+/// destination. Once all fallible checks pass, [`Self::commit_infallible`]
+/// publishes all words directly via physical direct map without faulting,
+/// reclaiming, or blocking.
+pub(crate) struct PreparedUserWordWrites {
+    words: [Option<PreparedUserWord>; 3],
+    len: usize,
+    _mm_pin: Option<ForkMmReservation>,
+}
+
+impl PreparedUserWordWrites {
+    /// Stage up to 3 `(user_va, value)` 32-bit writes (`user_va == 0` entries
+    /// are skipped). Performs all faultable demand/COW page-in and MM pinning
+    /// up front before returning.
+    pub(crate) fn prepare(
+        mm: &Arc<crate::process::MmLock>,
+        root_phys: usize,
+        entries: &[(usize, u32)],
+    ) -> Result<Self, crate::syscall::SyscallError> {
+        Self::prepare_with_verifier(mm, root_phys, entries, |va| {
+            crate::syscall::verify_user_memory(va as *const u8, core::mem::size_of::<i32>(), true)
+        })
+    }
+
+    fn prepare_with_verifier(
+        mm: &Arc<crate::process::MmLock>,
+        root_phys: usize,
+        entries: &[(usize, u32)],
+        mut verify_word: impl FnMut(usize) -> Result<(), crate::syscall::SyscallError>,
+    ) -> Result<Self, crate::syscall::SyscallError> {
+        let mut active = [(0usize, 0u32); 3];
+        let mut count = 0usize;
+        for &(va, val) in entries {
+            if va != 0 {
+                debug_assert!(
+                    count < 3,
+                    "PreparedUserWordWrites supports at most 3 outputs"
+                );
+                active[count] = (va, val);
+                count += 1;
+            }
+        }
+        if count == 0 {
+            return Ok(Self {
+                words: [None; 3],
+                len: 0,
+                _mm_pin: None,
+            });
+        }
+
+        const MAX_PIN_RETRIES: usize = 4;
+        for _ in 0..MAX_PIN_RETRIES {
+            // Phase 1: Fault in every requested destination (resolving demand
+            // mappings, swap-in, and COW) BEFORE taking `ForkMmReservation` or
+            // writing any byte to user memory.
+            for &(va, _) in &active[..count] {
+                verify_word(va)?;
+            }
+
+            // Phase 2: Pin `mm` against concurrent `munmap`/`mprotect`/`mremap`/
+            // swap-out/THP-collapse and resolve every destination's writable
+            // physical spans.
+            let mm_pin = ForkMmReservation::acquire_waiting(Arc::clone(mm))
+                .map_err(|_| crate::syscall::SyscallError::EAGAIN)?;
+
+            #[cfg(target_os = "none")]
+            {
+                use mm::page_table::UserLeafEntry;
+
+                let mut words: [Option<PreparedUserWord>; 3] = [None; 3];
+                let mut all_pinned = true;
+                let (vvar_va, vdso_va, secret_and_mmio_ok) = {
+                    let state = mm.lock();
+                    let mut ok = true;
+                    for &(va, _) in &active[..count] {
+                        let Ok(spans) = compute_child_set_tid_spans(va as u64) else {
+                            return Err(crate::syscall::SyscallError::EFAULT);
+                        };
+                        for &(page_va, _, _, byte_len) in &spans {
+                            if byte_len == 0 {
+                                continue;
+                            }
+                            if state.is_secret_page(page_va)
+                                || (state.vvar_va != 0 && page_va == state.vvar_va)
+                                || (state.vdso_va != 0 && page_va == state.vdso_va)
+                                || state.file_regions.iter().any(|(&base, fr)| {
+                                    fr.backing.mmio_phys_range().is_some()
+                                        && state.mmap_regions.get(&base).is_some_and(|entry| {
+                                            let end = base.saturating_add(
+                                                crate::syscall::mmap_region_len(*entry),
+                                            );
+                                            page_va >= base && page_va < end
+                                        })
+                                })
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                    (state.vvar_va, state.vdso_va, ok)
+                };
+                let _ = (vvar_va, vdso_va);
+                if !secret_and_mmio_ok {
+                    return Err(crate::syscall::SyscallError::EFAULT);
+                }
+
+                for (slot_idx, &(va, val)) in active[..count].iter().enumerate() {
+                    let spans = compute_child_set_tid_spans(va as u64)
+                        .map_err(|_| crate::syscall::SyscallError::EFAULT)?;
+                    let mut resolved: [Option<PreparedWordSpan>; 2] = [None; 2];
+                    for (span_idx, &(page_va, page_off, byte_start, byte_len)) in
+                        spans.iter().enumerate()
+                    {
+                        if byte_len == 0 {
+                            continue;
+                        }
+                        let leaf = unsafe {
+                            mm::page_table::with_user_root_manager(root_phys as u64, |mgr| {
+                                mgr.inspect_user_leaf(VirtAddr::new(page_va as u64))
+                            })
+                        }
+                        .flatten();
+                        let phys_base = match leaf {
+                            Some(UserLeafEntry::Leaf4K { frame, flags })
+                                if flags.contains(
+                                    PageTableFlags::PRESENT
+                                        | PageTableFlags::USER_ACCESSIBLE
+                                        | PageTableFlags::WRITABLE,
+                                ) && !flags.contains(mm::page_table::PTE_UFFD_WP)
+                                    && !crate::vdso::is_shared_frame(frame) =>
+                            {
+                                Some(frame.start_address())
+                            }
+                            Some(UserLeafEntry::Huge2M { frame, flags })
+                                if flags.contains(
+                                    PageTableFlags::PRESENT
+                                        | PageTableFlags::USER_ACCESSIBLE
+                                        | PageTableFlags::WRITABLE,
+                                ) && !flags.contains(mm::page_table::PTE_UFFD_WP) =>
+                            {
+                                let offset_in_2m = (page_va & (mm::HUGE_PAGE_2M_SIZE - 1)) as u64;
+                                Some(frame.start_address() + offset_in_2m)
+                            }
+                            _ => None,
+                        };
+                        let Some(phys_base) = phys_base else {
+                            all_pinned = false;
+                            break;
+                        };
+                        resolved[span_idx] = Some(PreparedWordSpan {
+                            phys_base,
+                            page_off,
+                            byte_start,
+                            byte_len,
+                        });
+                    }
+                    if !all_pinned {
+                        break;
+                    }
+                    words[slot_idx] = Some(PreparedUserWord {
+                        user_va: va,
+                        value: val,
+                        spans: resolved,
+                    });
+                }
+
+                if all_pinned {
+                    return Ok(Self {
+                        words,
+                        len: count,
+                        _mm_pin: Some(mm_pin),
+                    });
+                }
+                drop(mm_pin);
+                continue;
+            }
+
+            #[cfg(not(target_os = "none"))]
+            {
+                let _ = root_phys;
+                let mut words: [Option<PreparedUserWord>; 3] = [None; 3];
+                for (slot_idx, &(va, val)) in active[..count].iter().enumerate() {
+                    words[slot_idx] = Some(PreparedUserWord {
+                        user_va: va,
+                        value: val,
+                        spans: [None, None],
+                    });
+                }
+                return Ok(Self {
+                    words,
+                    len: count,
+                    _mm_pin: Some(mm_pin),
+                });
+            }
+        }
+
+        Err(crate::syscall::SyscallError::EFAULT)
+    }
+
+    /// Infallibly write every prepared user word while `ForkMmReservation` pins
+    /// the target mappings. Never faults, allocates, or blocks.
+    pub(crate) fn commit_infallible(&self) {
+        for word in self.words[..self.len].iter().flatten() {
+            let bytes = word.value.to_ne_bytes();
+            #[cfg(target_os = "none")]
+            {
+                for span in word.spans.iter().flatten() {
+                    unsafe {
+                        write_tid_slice_to_frame(
+                            span.phys_base,
+                            span.page_off,
+                            &bytes[span.byte_start..span.byte_start + span.byte_len],
+                        );
+                    }
+                }
+            }
+            #[cfg(not(target_os = "none"))]
+            {
+                let _ = bytes;
+                let _ = crate::process::store_user_tid_word(word.user_va, word.value);
+            }
+        }
+    }
+}
+
 /// Publish `child_view_pid` to the child's own address space after COW cloning
 /// completes and before the child becomes runnable.
 ///
@@ -2458,8 +2759,12 @@ fn fork_prepare_child_state(
     }
 
     // Inherit POSIX resource limits across fork (POSIX: child inherits
-    // the parent's rlimits). `[RLimit; N]` is Copy — a trivial value copy.
+    // the parent's rlimits, including the authoritative thread-group-shared
+    // `RLIMIT_NPROC`).
+    let parent_nproc_rlimit = parent.thread_group.rlimit_nproc();
     child.rlimits = parent.rlimits;
+    child.rlimits[crate::process::RLIMIT_NPROC] = parent_nproc_rlimit;
+    child.thread_group.set_rlimit_nproc(parent_nproc_rlimit);
 
     // M0 item 5: inherit signal dispositions + blocked mask across fork (POSIX).
     // Child is unpublished, so use `copy_from_unpublished` (or reset caught

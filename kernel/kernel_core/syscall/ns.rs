@@ -229,14 +229,11 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
     let mut user_cred_source = None;
     let mut prepared_nproc_plan: Option<crate::process::NprocRebindPlan> = None;
     let (creator_host_uid, user_ns_prep) = {
-        let (creds_arc, group, rlim_nproc) = {
+        let (creds_arc, group) = {
             let p = proc_arc.lock();
-            (
-                p.shared_credentials(),
-                Arc::clone(&p.thread_group),
-                p.rlimits[crate::process::RLIMIT_NPROC].rlim_cur,
-            )
+            (p.shared_credentials(), Arc::clone(&p.thread_group))
         };
+        let rlim_nproc = group.rlimit_nproc_cur();
         let auth = creds_arc.begin_authorization();
         let c = auth.read();
         if creating_user_ns {
@@ -244,46 +241,48 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             let owner = c
                 .namespace_owner(&current_user_ns)
                 .ok_or(SyscallError::EPERM)?;
-            let host_uid = current_user_ns
+            let host_euid = current_user_ns
                 .map_uid_from_ns(owner.0)
                 .ok_or(SyscallError::EPERM)?;
             let host_ruid = c
                 .host_real_ids(&current_user_ns)
                 .0
                 .ok_or(SyscallError::EPERM)?;
-            let nproc_limit = if crate::process::nproc_bypass_allowed(&c, &current_user_ns) {
-                crate::process::RLIM_INFINITY
-            } else {
-                rlim_nproc
-            };
-            (host_uid, Some((owner, host_ruid, nproc_limit, group)))
+            let nproc_limit =
+                crate::process::enforced_nproc_rlimit(&c, &current_user_ns, rlim_nproc);
+            (host_euid, Some((owner, host_ruid, nproc_limit, group)))
         } else {
             let host_uid = c.host_effective_ids(&current_user_ns).0.unwrap_or(u32::MAX);
             (host_uid, None)
         }
     };
-    let prepared_user_ns =
-        if let Some(((owner_euid, owner_egid), host_ruid, parent_nproc_limit, group)) = user_ns_prep
-        {
-            let new_ns = crate::user_namespace::clone_user_namespace_with_owner_and_nproc(
-                current_user_ns.clone(),
-                Some((owner_euid, owner_egid)),
-                Some(creator_host_uid),
-                parent_nproc_limit,
-            )
-            .map_err(|e| match e {
-                crate::user_namespace::UserNsError::MaxDepthExceeded => SyscallError::EUSERS,
-                crate::user_namespace::UserNsError::MaxNamespaces
-                | crate::user_namespace::UserNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
-                _ => SyscallError::ENOMEM,
-            })?;
-            prepared_nproc_plan = Some(crate::process::NprocRebindPlan::prepare_namespace_change(
-                &group, &new_ns, host_ruid,
-            )?);
-            Some(new_ns)
-        } else {
-            None
-        };
+    let prepared_user_ns = if let Some((
+        (owner_euid, owner_egid),
+        host_ruid,
+        parent_nproc_limit,
+        group,
+    )) = user_ns_prep
+    {
+        let new_ns = crate::user_namespace::clone_user_namespace_with_owner_and_nproc(
+            current_user_ns.clone(),
+            Some((owner_euid, owner_egid)),
+            Some(creator_host_uid),
+            Some(host_ruid),
+            parent_nproc_limit,
+        )
+        .map_err(|e| match e {
+            crate::user_namespace::UserNsError::MaxDepthExceeded
+            | crate::user_namespace::UserNsError::MaxNamespaces
+            | crate::user_namespace::UserNsError::NamespaceIdOverflow => SyscallError::ENOSPC,
+            _ => SyscallError::ENOMEM,
+        })?;
+        prepared_nproc_plan = Some(crate::process::NprocRebindPlan::prepare_namespace_change(
+            &group, &new_ns, host_ruid,
+        )?);
+        Some(new_ns)
+    } else {
+        None
+    };
 
     let effective_owner_user_ns = prepared_user_ns.as_ref().unwrap_or(&current_user_ns);
 
@@ -496,6 +495,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
         cgroup: Option<Arc<crate::cgroup_namespace::CgroupNamespace>>,
         user: Option<Arc<crate::user_namespace::UserNamespace>>,
         user_children: Option<Arc<crate::user_namespace::UserNamespace>>,
+        nproc: Option<crate::process::NprocDisplaced>,
         session_keyring: i32,
         time_children: Option<Arc<crate::time_namespace::TimeNamespace>>,
         fs: Option<Arc<crate::fs_context::FsContextHandle>>,
@@ -595,6 +595,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
             cgroup: None,
             user: None,
             user_children: None,
+            nproc: None,
             session_keyring: 0,
             time_children: None,
             fs: None,
@@ -648,7 +649,7 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 Arc::clone(new_ns),
             ));
             if let Some(plan) = prepared_nproc_plan.take() {
-                plan.commit_namespace_only();
+                displaced.nproc = Some(plan.commit_namespace_only());
             }
             displaced.session_keyring = core::mem::replace(&mut proc.session_keyring, 0);
             crate::process::bump_fs_ctx_mutation_seq();
@@ -926,6 +927,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
             return Err(SyscallError::EINVAL);
         }
     }
+    let mut prepared_user_creds_reservation: Option<mm::heap_admission::HeapReservation> = None;
     let mut prepared_user_creds: Option<Arc<crate::process::SharedCredentials>> = None;
     let mut prepared_nproc_plan: Option<crate::process::NprocRebindPlan> = None;
     let mut expected_cred_gen = 0u64;
@@ -957,15 +959,19 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
             );
             (translated, host_ruid)
         };
+        let cred_bytes = mm::arc_charge_bytes::<crate::process::SharedCredentials>()
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let cred_res = mm::try_reserve_heap(mm::HeapClass::CoreProcess, cred_bytes)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let new_creds = Arc::try_new(crate::process::SharedCredentials::new(translated))
+            .map_err(|_| SyscallError::ENOMEM)?;
         prepared_nproc_plan = Some(crate::process::NprocRebindPlan::prepare_namespace_change(
             &group,
             target_user_ns,
             host_ruid,
         )?);
-        prepared_user_creds = Some(
-            Arc::try_new(crate::process::SharedCredentials::new(translated))
-                .map_err(|_| SyscallError::ENOMEM)?,
-        );
+        prepared_user_creds_reservation = Some(cred_res);
+        prepared_user_creds = Some(new_creds);
     }
     if let SetnsTarget::Pid(ref target_pid_ns) = target {
         if !pid_ns_is_self_or_descendant(&current_owning_pid_ns, target_pid_ns) {
@@ -1031,6 +1037,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
             Arc<crate::user_namespace::UserNamespace>,
             Arc<crate::user_namespace::UserNamespace>,
             Arc<crate::process::SharedCredentials>,
+            Option<crate::process::NprocDisplaced>,
         ),
         Time(Arc<crate::time_namespace::TimeNamespace>),
     }
@@ -1107,6 +1114,18 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
                         {
                             return Ok(Err(SyscallError::EAGAIN));
                         }
+                        // Honor `with_process_registry_txn`'s try-only locking contract:
+                        // commit the prepared NPROC transfer strictly via `try_lock()`
+                        // BEFORE mutating any PCB field so contention retries cleanly
+                        // without partial mutation or blocking under `PROCESS_TABLE`.
+                        let displaced_nproc = match prepared_nproc_plan.as_mut() {
+                            Some(plan) => Some(
+                                plan.try_commit_namespace_only()
+                                    .map_err(|()| crate::process::RegistryTxnError::Contention)?,
+                            ),
+                            None => None,
+                        };
+                        let _ = prepared_nproc_plan.take();
                         let next_creds = prepared_user_creds
                             .take()
                             .expect("prepared translated credentials");
@@ -1120,11 +1139,13 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
                             Arc::clone(target_ns),
                         );
                         let displaced_creds = proc.replace_credentials_arc(next_creds);
-                        if let Some(plan) = prepared_nproc_plan.take() {
-                            plan.commit_namespace_only();
-                        }
                         crate::process::bump_fs_ctx_mutation_seq();
-                        DisplacedSetns::User(displaced_self, displaced_children, displaced_creds)
+                        DisplacedSetns::User(
+                            displaced_self,
+                            displaced_children,
+                            displaced_creds,
+                            displaced_nproc,
+                        )
                     }
                     _ => unreachable!("single-thread setns target mismatch"),
                 };
@@ -1214,6 +1235,7 @@ pub(super) fn sys_setns(fd: i32, nstype: i32) -> SyscallResult {
     };
     drop(binding_permit);
     drop(displaced);
+    drop(prepared_user_creds_reservation);
     if matches!(target, SetnsTarget::User(_)) {
         crate::syscall::cleanup_process_keyrings(
             pid,
