@@ -6217,6 +6217,23 @@ impl Scheduler {
         origin: kernel_core::ReschedOrigin,
         debt_dl_exhausted: bool,
     ) -> PrepareSwitchOutcome {
+        Self::prepare_switch_inner(origin, debt_dl_exhausted, || {})
+    }
+
+    #[cfg(test)]
+    fn prepare_switch_with_pre_recheck_hook(
+        origin: kernel_core::ReschedOrigin,
+        debt_dl_exhausted: bool,
+        on_before_recheck_clock: impl FnOnce(),
+    ) -> PrepareSwitchOutcome {
+        Self::prepare_switch_inner(origin, debt_dl_exhausted, on_before_recheck_clock)
+    }
+
+    fn prepare_switch_inner(
+        origin: kernel_core::ReschedOrigin,
+        debt_dl_exhausted: bool,
+        on_before_recheck_clock: impl FnOnce(),
+    ) -> PrepareSwitchOutcome {
         let current_slot = Self::current_process_slot();
         let Some(mut current_guard) = current_slot.try_lock() else {
             current_cpu().set_need_resched();
@@ -6862,6 +6879,7 @@ impl Scheduler {
             return PrepareSwitchOutcome::VerifiedContinue;
         };
 
+        on_before_recheck_clock();
         let mut next = next;
         let mut old = match old_pcb.as_ref() {
             Some(old_pcb) => match old_pcb.try_lock() {
@@ -10819,5 +10837,224 @@ mod exact_exec_integration_tests {
             !pub2.valid,
             "multi-window tail wrap (visited=1 < queue.len()=17) must NEVER publish valid=true zero load (A8-MINOR-01 / B8-M02 / C8-m2)"
         );
+    }
+
+    #[test]
+    fn verified_continue_preserves_unsettled_pi_fallback_across_rt_reconfiguration() {
+        // C15-m1 / A14-3 / B14-04: Real `Scheduler::prepare_switch` returning
+        // `PrepareSwitchOutcome::VerifiedContinue` MUST NOT overwrite or clear
+        // `old`'s `exec_pi_fallback_until_ns` using the later Phase-2 `rt_now_ns`
+        // while `old`'s execution clock is still armed at the earlier Phase-1
+        // `settle_rt_ns` — so a concurrent RT runtime raise (`5 ms -> 8 ms`)
+        // between settlement (`+1 ms`) and Phase-2 recheck (`+5 ms`) still
+        // charges `[+1, +3)` ms to Fair and `[+3, +5)` ms to RT on the next
+        // settlement!
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let _guard = SchedTestGuard::new(0);
+        install_sched_test_callbacks();
+
+        struct CurrentSlotGuard(Option<Pid>);
+        impl Drop for CurrentSlotGuard {
+            fn drop(&mut self) {
+                *Scheduler::current_process_slot().lock() = self.0;
+            }
+        }
+        struct ProcessTableEntryGuard {
+            pid: Pid,
+            prev: Option<process::ProcessArc>,
+        }
+        impl Drop for ProcessTableEntryGuard {
+            fn drop(&mut self) {
+                let mut table = process::PROCESS_TABLE.lock();
+                if let Some(slot) = table.get_mut(self.pid) {
+                    *slot = self.prev.take();
+                }
+            }
+        }
+
+        if kernel_core::get_ticks() < 20 {
+            kernel_core::time::on_timer_tick_delta(20);
+        }
+        let base_tick = kernel_core::get_ticks();
+        let base_ns = sched_policy::rt_clock_now_ns(
+            kernel_core::time::monotonic_ns(),
+            base_tick.saturating_mul(TICK_NS),
+        );
+
+        sched_policy::set_rt_runtime_us(5_000).expect("rt=5ms");
+        sched_policy::set_rt_period_us(10_000).expect("period=10ms");
+        assert!(sched_policy::rt_bandwidth_account(
+            0,
+            base_ns,
+            SchedClass::RealTime,
+            5_000_000
+        ));
+        let orig_until_ns = base_ns.saturating_add(5_000_000);
+        assert_eq!(
+            sched_policy::rt_bandwidth_throttled_until_ns(0),
+            Some(orig_until_ns)
+        );
+
+        let old_pid: Pid = 201;
+        let peer_pid: Pid = 202;
+        let old_pcb = Process::try_new_pcb(
+            old_pid,
+            0,
+            ProcessNameSnapshot::from_parts("vc_old", ""),
+            120,
+        )
+        .expect("vc_old pcb");
+        let peer_pcb = Process::try_new_pcb(
+            peer_pid,
+            0,
+            ProcessNameSnapshot::from_parts("vc_peer", ""),
+            120,
+        )
+        .expect("vc_peer pcb");
+
+        {
+            let mut old = old_pcb.lock();
+            old.state = ProcessState::Running;
+            old.sched_policy = sched_policy::SCHED_OTHER;
+            old.eevdf.short_burst = false;
+            old.eevdf.slice_ns = sched_policy::DEFAULT_SLICE_NS;
+            old.eevdf.place(10_000_000, false);
+            let _ = old
+                .try_update_pi_boost_at(
+                    (71, 0xC151),
+                    Some(sched_policy::PiPriority::new(SchedClass::RealTime, 10)),
+                    base_ns,
+                    base_ns,
+                )
+                .expect("pi boost old");
+            old.on_cpu.store(true, Ordering::Release);
+            sched_policy::arm_task_exec(&mut old, 0, base_ns, base_ns);
+            assert_eq!(old.exec_ext().exec_pi_fallback_until_ns, orig_until_ns);
+            assert_ne!(old.exec_ext().exec_pi_fallback_rt_epoch, 0);
+        }
+        {
+            let mut peer = peer_pcb.lock();
+            peer.state = ProcessState::Ready;
+            peer.sched_policy = sched_policy::SCHED_OTHER;
+            peer.eevdf.short_burst = false;
+            peer.eevdf.slice_ns = sched_policy::DEFAULT_SLICE_NS;
+            peer.eevdf.place(100_000_000, false);
+        }
+
+        let prev_table_slot = {
+            let mut table = process::PROCESS_TABLE.lock();
+            if table.len() <= old_pid {
+                let need = old_pid + 1 - table.len();
+                table
+                    .try_reserve_exact(need)
+                    .expect("reserve PROCESS_TABLE for vc_old");
+                for _ in 0..need {
+                    table
+                        .push_reserved(None)
+                        .unwrap_or_else(|_| panic!("push_reserved failed"));
+                }
+            }
+            table[old_pid].replace(old_pcb.clone())
+        };
+        let _table_guard = ProcessTableEntryGuard {
+            pid: old_pid,
+            prev: prev_table_slot,
+        };
+        let saved_cur_slot = {
+            let mut cur = Scheduler::current_process_slot().lock();
+            cur.replace(old_pid)
+        };
+        let _cur_guard = CurrentSlotGuard(saved_cur_slot);
+        process::set_current_pid(Some(old_pid));
+        CURRENT_GENERATION[0].store(old_pcb.lock().generation, Ordering::Release);
+        {
+            let q0 = Scheduler::ready_queue_for_cpu(0).expect("rq 0");
+            let mut queue = q0.lock();
+            queue
+                .bucket_mut(120)
+                .try_insert(peer_pid, peer_pcb.clone())
+                .expect("insert peer");
+            steal_hint::hint().note_enqueued(peer_pid, 0, queue.len());
+        }
+        let _peer_guard = QueueEntryGuard {
+            cpu: 0,
+            prio: 120,
+            pid: peer_pid,
+        };
+
+        // Advance 1 ms to `base_ns + 1ms` for Phase-1 settlement, then inside
+        // the Phase-1 -> Phase-2 window advance to `base_ns + 2ms`, raise RT
+        // runtime `5 ms -> 8 ms` (lifting CPU 0's throttle at `+2 ms`), and
+        // advance to `base_ns + 4ms` (strictly inside the `[base_ns - 5ms, base_ns + 5ms)`
+        // period) before Phase-2 recheck!
+        kernel_core::time::on_timer_tick_delta(1);
+        let settle_ns = base_ns.saturating_add(1_000_000);
+        let recheck_ns = base_ns.saturating_add(4_000_000);
+
+        let outcome = Scheduler::prepare_switch_with_pre_recheck_hook(
+            kernel_core::ReschedOrigin::IrqReturn,
+            false,
+            || {
+                kernel_core::time::on_timer_tick_delta(1);
+                sched_policy::set_rt_runtime_us(8_000).expect("raise rt_runtime_us to 8ms");
+                kernel_core::time::on_timer_tick_delta(2);
+            },
+        );
+        assert!(
+            matches!(outcome, PrepareSwitchOutcome::VerifiedContinue),
+            "PI-boosted old task must continue without preemption (VerifiedContinue)"
+        );
+
+        // Phase-1 settled `[base_ns, base_ns + 1ms)` = 1 ms Fair (`10ms -> 11ms`),
+        // and `VerifiedContinue` MUST preserve the armed fallback marker intact!
+        {
+            let mut old = old_pcb.lock();
+            assert_eq!(old.eevdf.vruntime, 11_000_000);
+            assert_eq!(old.eevdf.exec_start_ns, settle_ns);
+            assert_eq!(
+                old.exec_ext().exec_pi_fallback_until_ns,
+                orig_until_ns,
+                "VerifiedContinue must NOT prematurely clear unsettled PI fallback deadline (A14-3 / B14-04 / C15-m1)"
+            );
+
+            // Next settlement at `recheck_ns` (`+4 ms`, covering 3 ms `[+1, +4)`):
+            // `[+1, +2)` (1 ms before unthrottle at `+2 ms`) -> Fair (`11ms -> 12ms`),
+            // `[+2, +4)` (2 ms after unthrottle) -> RT (`5ms + 2ms = 7ms < 8ms`, NOT throttled!).
+            let vr_before = old.eevdf.vruntime;
+            let out = sched_policy::settle_current_exec_locked_with_samples(
+                &mut old,
+                0,
+                recheck_ns,
+                recheck_ns,
+                TICK_NS,
+                0,
+                0,
+                sched_policy::ExecDisarmMode::KeepArmed,
+            )
+            .expect("settle post-VerifiedContinue interval");
+            assert_eq!(out.charged_class, SchedClass::RealTime);
+            assert_eq!(
+                old.eevdf.vruntime - vr_before,
+                1_000_000,
+                "post-VerifiedContinue settlement must charge [+1,+2) = 1ms Fair (A14-3 / B14-04 / C15-m1)"
+            );
+            assert!(
+                !out.rt_throttled,
+                "only [+2,+4) = 2ms should be charged to RT (5+2=7ms < 8ms); clearing fallback would overcharge 3ms -> 8ms throttled"
+            );
+            assert!(
+                sched_policy::rt_bandwidth_account(
+                    0,
+                    recheck_ns.saturating_add(500_000),
+                    SchedClass::RealTime,
+                    1_000_000
+                ),
+                "remaining RT budget in the same period must be exactly 1ms (7ms + 1ms = 8ms throttles)"
+            );
+            assert_eq!(
+                sched_policy::rt_bandwidth_throttled_until_ns(0),
+                Some(orig_until_ns)
+            );
+        }
     }
 }

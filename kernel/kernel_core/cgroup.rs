@@ -1645,19 +1645,41 @@ pub fn cpu_weight_commit_stage() -> u64 {
 /// (A9-MAJOR-01 / B9-03 / C9-M1).
 #[inline]
 pub fn weight_pub_snapshot() -> (u64, u64) {
-    weight_pub_snapshot_inner(|| {})
+    let (com, stage, _) = weight_pub_snapshot_with_seq_inner(|| {});
+    (com, stage)
+}
+
+/// Atomically read a coherent `(committed_gen, commit_stage, active_pub_seq)`
+/// snapshot so buffering during `CGROUP_WEIGHT_COMMIT_STAGE` can never pair a
+/// non-zero `commit_stage` with a cleared `active_pub_seq == 0` when the
+/// publisher clears `CGROUP_WEIGHT_ACTIVE_PUB_SEQ` immediately after exiting
+/// commit stage (A15-1 / B15-04).
+#[inline]
+pub fn weight_pub_snapshot_with_seq() -> (u64, u64, u64) {
+    weight_pub_snapshot_with_seq_inner(|| {})
 }
 
 #[inline]
-fn weight_pub_snapshot_inner(mut on_after_first_load: impl FnMut()) -> (u64, u64) {
+fn weight_pub_snapshot_with_seq_inner(mut on_after_first_load: impl FnMut()) -> (u64, u64, u64) {
     loop {
         let com1 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
         on_after_first_load();
-        let stage = CGROUP_WEIGHT_COMMIT_STAGE.load(Ordering::Acquire);
+        let stage1 = CGROUP_WEIGHT_COMMIT_STAGE.load(Ordering::Acquire);
+        let seq1 = if stage1 != 0 {
+            CGROUP_WEIGHT_ACTIVE_PUB_SEQ.load(Ordering::Acquire)
+        } else {
+            0
+        };
+        let stage2 = CGROUP_WEIGHT_COMMIT_STAGE.load(Ordering::Acquire);
+        let seq2 = if stage2 != 0 {
+            CGROUP_WEIGHT_ACTIVE_PUB_SEQ.load(Ordering::Acquire)
+        } else {
+            0
+        };
         core::sync::atomic::fence(Ordering::Acquire);
         let com2 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
-        if com1 == com2 {
-            return (com1, stage);
+        if com1 == com2 && stage1 == stage2 && seq1 == seq2 && (stage1 == 0 || seq1 != 0) {
+            return (com1, stage1, seq1);
         }
         core::hint::spin_loop();
     }
@@ -1667,7 +1689,8 @@ fn weight_pub_snapshot_inner(mut on_after_first_load: impl FnMut()) -> (u64, u64
 /// committed-generation load and the commit-stage load (C10-M5).
 #[cfg(test)]
 pub fn weight_pub_snapshot_with_hook(on_after_first_load: impl FnMut()) -> (u64, u64) {
-    weight_pub_snapshot_inner(on_after_first_load)
+    let (com, stage, _) = weight_pub_snapshot_with_seq_inner(on_after_first_load);
+    (com, stage)
 }
 
 /// Hosted test helper returning a quiescent publication-state snapshot under

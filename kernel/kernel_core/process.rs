@@ -9161,17 +9161,16 @@ pub struct ExecAcctExt {
     /// execution-time weight so subsequent nice/cgroup reweights before placement
     /// never retroactively distort historical virtual runtime (A3-MAJOR-02 / B3-05).
     pub unplaced_fair_vruntime_ns: u64,
-    /// Non-zero RT throttle deadline (`until_ns`) when this PI-boosted Fair/Idle
-    /// task was armed to run in its Fair/Idle fallback class while RT bandwidth
-    /// was throttled. Enables exact split settlement before, at, and after the RT
-    /// replenishment instant (A3-MAJOR-03).
     /// Active RT-throttle deadline (ns) under which a PI-boosted Fair/Idle task
-    /// is running in Fair fallback (`u64::MAX` for zero-runtime RT, `0` when
-    /// not in fallback). Paired with `exec_pi_fallback_rt_epoch` so RT
-    /// reconfiguration invalidates obsolete deadlines (A3-MAJOR-03 / A13-3).
+    /// is running in Fair/Idle fallback (`u64::MAX` for zero-runtime RT, `0`
+    /// when not in fallback). Paired with `exec_pi_fallback_rt_epoch` (per-CPU
+    /// RT throttle episode ID) so natural period expiry preserves the original
+    /// fallback deadline while config-driven early unthrottling caps it at the
+    /// exact early-unthrottle instant (A3-MAJOR-03 / A13-3 / A15-2..A15-5).
     pub exec_pi_fallback_until_ns: u64,
-    /// `RT_BW_CFG.cfg_epoch` active when `exec_pi_fallback_until_ns` was
-    /// latched (A13-3).
+    /// Per-CPU `RtBandwidthWindow` throttle episode ID active when
+    /// `exec_pi_fallback_until_ns` was latched (`0` when unset or synthetic
+    /// test / pre-window zero-runtime fallback — A15-2..A15-5 / B15-05).
     pub exec_pi_fallback_rt_epoch: u64,
     /// Originating cgroup ID for remotely settled execution (`remote_unclassified_ns`)
     /// whose total `cpu_time_ns` & `cpu.max` quota have already been charged once
