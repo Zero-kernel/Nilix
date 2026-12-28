@@ -2248,18 +2248,41 @@ pub fn has_active_int3_uprobes() -> bool {
     ACTIVE_INT3_UPROBES.load(Ordering::Acquire) != 0
 }
 
-fn resolve_target_tgid_and_root(target_pid: ProcessId) -> (u64, u64) {
+fn resolve_target_tgid_and_root_checked(
+    target_pid: ProcessId,
+    expected_target_gen: Option<(u64, u64)>,
+) -> Result<(u64, u64), SyscallError> {
+    if let Some((exp_pid_gen, exp_mm_exec_gen)) = expected_target_gen {
+        let Some(arc) = crate::process::get_process(target_pid) else {
+            return Err(SyscallError::ESRCH);
+        };
+        let p = arc.lock();
+        if !p.is_perf_target_eligible()
+            || p.generation != exp_pid_gen
+            || p.mm.exec_gen() != exp_mm_exec_gen
+        {
+            return Err(SyscallError::ESRCH);
+        }
+        #[cfg(target_os = "none")]
+        {
+            return Ok((p.tgid as u64, p.memory_space as u64));
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            return Ok((p.tgid as u64, 0));
+        }
+    }
     #[cfg(target_os = "none")]
     {
         if let Some(arc) = crate::process::get_process(target_pid) {
             let p = arc.lock();
-            return (p.tgid as u64, p.memory_space as u64);
+            return Ok((p.tgid as u64, p.memory_space as u64));
         }
-        (target_pid as u64, 0)
+        Ok((target_pid as u64, 0))
     }
     #[cfg(not(target_os = "none"))]
     {
-        (target_pid as u64, 0)
+        Ok((target_pid as u64, 0))
     }
 }
 
@@ -2276,21 +2299,40 @@ fn active_cr3_phys() -> u64 {
     }
 }
 
-/// Prepare/patch 1 byte in a target process's private executable user page via CoW,
-/// returning `(orig_byte, physical_byte_addr)`. Leaves user PTE strictly `R-X`.
-///
-/// - When `new_byte` is `None` and `force_cow_restore == false`: validates opcode
-///   and breaks CoW WITHOUT writing `0xCC` yet (P0-2).
-/// - When `new_byte` is `None` and `force_cow_restore == true`: reclaims unique
-///   ownership / clears `cow_readonly_flag()` on parent's PTE while preserving the
-///   existing byte (P0-1).
-/// - When `new_byte` is `Some(b)`: breaks CoW and writes `b` atomically.
 fn patch_user_code_byte_for_pid_with_hook<F>(
     target_pid: ProcessId,
     user_va: u64,
     new_byte: Option<u8>,
     expected_existing_byte: Option<u8>,
     force_cow_restore: bool,
+    on_atomic_commit: F,
+) -> Result<(u8, u64), SyscallError>
+where
+    F: FnMut(
+        u8,
+        u64,
+        u64,
+        &mut dyn FnMut() -> Result<(), SyscallError>,
+    ) -> Result<(), SyscallError>,
+{
+    patch_user_code_byte_for_pid_with_hook_for_gen(
+        target_pid,
+        user_va,
+        new_byte,
+        expected_existing_byte,
+        force_cow_restore,
+        None,
+        on_atomic_commit,
+    )
+}
+
+fn patch_user_code_byte_for_pid_with_hook_for_gen<F>(
+    target_pid: ProcessId,
+    user_va: u64,
+    new_byte: Option<u8>,
+    expected_existing_byte: Option<u8>,
+    force_cow_restore: bool,
+    expected_target_gen: Option<(u64, u64)>,
     mut on_atomic_commit: F,
 ) -> Result<(u8, u64), SyscallError>
 where
@@ -2303,18 +2345,30 @@ where
 {
     #[cfg(target_os = "none")]
     {
-        crate::syscall::ptrace::patch_user_uprobe_byte_cow(
+        crate::syscall::ptrace::patch_user_uprobe_byte_cow_for_gen(
             target_pid,
             user_va,
             new_byte,
             expected_existing_byte,
             force_cow_restore,
+            expected_target_gen,
             on_atomic_commit,
         )
     }
     #[cfg(not(target_os = "none"))]
     {
-        let _ = target_pid;
+        if let Some((exp_pid_gen, exp_mm_exec_gen)) = expected_target_gen {
+            let Some(arc) = crate::process::get_process(target_pid) else {
+                return Err(SyscallError::ESRCH);
+            };
+            let p = arc.lock();
+            if !p.is_perf_target_eligible()
+                || p.generation != exp_pid_gen
+                || p.mm.exec_gen() != exp_mm_exec_gen
+            {
+                return Err(SyscallError::ESRCH);
+            }
+        }
         let alias = resolve_hosted_alias(user_va).ok_or(SyscallError::EFAULT)?;
         let cur = unsafe { core::ptr::read_volatile(alias as *const u8) };
         if !force_cow_restore {
@@ -2535,10 +2589,20 @@ fn map_uprobe_xol(
     insn: &[u8],
     disp: Option<usize>,
     slot_idx: usize,
+    expected_target_gen: Option<(u64, u64)>,
 ) -> Result<(u64, u64), SyscallError> {
     #[cfg(not(target_os = "none"))]
     {
-        let _ = target;
+        if let Some((exp_pid_gen, exp_mm_exec_gen)) = expected_target_gen {
+            let task = crate::process::get_process(target).ok_or(SyscallError::ESRCH)?;
+            let proc = task.lock();
+            if !proc.is_perf_target_eligible()
+                || proc.generation != exp_pid_gen
+                || proc.mm.exec_gen() != exp_mm_exec_gen
+            {
+                return Err(SyscallError::ESRCH);
+            }
+        }
         let va = (user_va & !4095) + (slot_idx as u64 + 1) * 4096;
         *HOSTED_XOL[slot_idx].lock() = xol_code(insn, disp, user_va, va)?;
         let was_irq = save_and_disable_irq();
@@ -2567,10 +2631,19 @@ fn map_uprobe_xol(
         if proc.memory_space as u64 != root
             || proc.exec_in_progress
             || proc.teardown_claimed.load(Ordering::Acquire)
+            || expected_target_gen.is_some_and(|(exp_pid_gen, exp_mm_exec_gen)| {
+                proc.generation != exp_pid_gen
+                    || proc.mm.exec_gen() != exp_mm_exec_gen
+                    || !proc.is_perf_target_eligible()
+            })
         {
             return Err(SyscallError::ESRCH);
         }
         let mut mm = proc.mm.lock();
+        if expected_target_gen.is_some_and(|(_, exp_mm_exec_gen)| mm.mm_exec_gen != exp_mm_exec_gen)
+        {
+            return Err(SyscallError::ESRCH);
+        }
         if mm.fork_in_progress {
             return Err(SyscallError::EAGAIN);
         }
@@ -2803,14 +2876,38 @@ pub fn install_int3_uprobe(
     kind: ProbeKind,
     perf_event_id: u64,
 ) -> Result<u64, SyscallError> {
+    install_int3_uprobe_for_gen(
+        name,
+        target_pid,
+        user_va,
+        binary_path,
+        file_offset,
+        kind,
+        perf_event_id,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn install_int3_uprobe_for_gen(
+    name: &str,
+    target_pid: ProcessId,
+    user_va: u64,
+    binary_path: &str,
+    file_offset: u64,
+    kind: ProbeKind,
+    perf_event_id: u64,
+    expected_target_gen: Option<(u64, u64)>,
+) -> Result<u64, SyscallError> {
     if kind == ProbeKind::Return {
         return Err(SyscallError::EOPNOTSUPP);
     }
     if user_va < 0x1000 || user_va >= 0x0000_8000_0000_0000 {
         return Err(SyscallError::EINVAL);
     }
-    let (tgid, mm_root_phys) = resolve_target_tgid_and_root(target_pid);
     let _admin = UPROBE_ADMIN.acquire();
+    let (tgid, mm_root_phys) =
+        resolve_target_tgid_and_root_checked(target_pid, expected_target_gen)?;
     reap_retired_uprobes();
 
     for slot in UPROBE_SLOTS.iter() {
@@ -2849,12 +2946,13 @@ pub fn install_int3_uprobe(
     // Snapshot under the same user-leaf checks as installation. Revalidate
     // the full instruction below after dropping locks to build the RX page.
     let mut captured = None;
-    let result = patch_user_code_byte_for_pid_with_hook(
+    let result = patch_user_code_byte_for_pid_with_hook_for_gen(
         target_pid,
         user_va,
         None,
         None,
         false,
+        expected_target_gen,
         |_, phys, root, _commit| {
             if root != mm_root_phys {
                 return Err(SyscallError::ESRCH);
@@ -2898,6 +2996,7 @@ pub fn install_int3_uprobe(
         insn,
         layout.rip_disp,
         slot_idx,
+        expected_target_gen,
     )?;
 
     // P0-1 / P0-2 / Round-5 P0-1: Hold `Process -> MmState -> AS_PT_LOCK` across
@@ -2906,12 +3005,13 @@ pub fn install_int3_uprobe(
     // inside ONE leaf `(IF=0)` critical section locking all same-page slots in ascending
     // index order.
     let page_base = user_va & !0xfff;
-    let armed = patch_user_code_byte_for_pid_with_hook(
+    let armed = patch_user_code_byte_for_pid_with_hook_for_gen(
         target_pid,
         user_va,
         Some(INT3_OPCODE),
         None,
         false,
+        expected_target_gen,
         |orig_byte, pinned_phys, live_root_phys, commit_pte_and_byte| {
             // Reject if target switched address spaces (e.g. concurrent `execve`)
             // between resolving `user_va` and locking `Process -> MmState -> AS_PT_LOCK`.

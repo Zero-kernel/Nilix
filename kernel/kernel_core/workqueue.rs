@@ -1934,12 +1934,12 @@ impl WorkqueueCore {
     /// Never calls `ensure_auto_workers()`, never spawns or waits for worker
     /// kthreads, never blocks on `self.inner`, never allocates heap storage
     /// (requires pre-reserved capacity), and NEVER invokes blocking
-    /// `self.wait_q.wake_all()` (`SOCKET_WAITERS`/`PROCESS_TABLE`/`Process`
-    /// locks). Advances `self.wait_q`'s lock-free epoch immediately, performs
-    /// non-blocking `try_notify_wait_key`, and arms a deferred process-context
-    /// worker wakeup drained by `drain_deferred_workqueue_wakes()`. Returns an
-    /// error if any precondition is not met so the caller can retain a deferred
-    /// retry bit.
+    /// `self.wait_q.wake_all()` or `try_notify_wait_key()` (`SOCKET_WAITERS`/
+    /// `PROCESS_TABLE`/`Process` locks). Advances `self.wait_q`'s and the
+    /// workqueue wait-key's lock-free epochs immediately and arms a deferred
+    /// process-context worker wakeup drained by `drain_deferred_workqueue_wakes()`.
+    /// Returns an error if any precondition is not met so the caller can retain
+    /// a deferred retry bit.
     fn try_queue_work_nosleep(
         self: &Arc<Self>,
         func: WorkFn,
