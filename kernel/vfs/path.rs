@@ -324,6 +324,12 @@ impl FsLifecycle {
         (self.state.load(Ordering::Acquire) & LIFECYCLE_REBOOT_BIT) != 0
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn owner_count_for_test(&self) -> u64 {
+        self.state.load(Ordering::Acquire) & LIFECYCLE_OWNER_MASK
+    }
+
     /// Sleepably wait (with NO topology, view, or registry spinlocks held) while
     /// `pred` holds on this lifecycle.
     fn wait_while(&self, mut pred: impl FnMut(&Self) -> bool) {

@@ -3869,6 +3869,72 @@ mod tests {
 
         drop((vfs, fs, hung_fs, hung_dev));
     }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn test_fuse_prepare_oom_preserves_active_fuse_mounts_counter() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Keep one live `FuseFs` mounted/prepared so `ACTIVE_FUSE_MOUNTS` is
+        // non-zero (preventing saturating_sub(1) at 0 from masking an underflow!).
+        let base_count = ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire);
+        let dev1 = FuseDevEndpoint::open_new().expect("open /dev/fuse 1");
+        let ch1 = dev1.channel();
+        let (fs1, prep1) = FuseFs::prepare(Arc::clone(&ch1), FuseMountOptions::default())
+            .expect("prepare live fs1");
+        assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count + 1);
+        assert!(has_active_fuse_mounts());
+
+        // Inject allocation failure at successive allocation indices `k` during
+        // a second `FuseFs::prepare()` so we deterministically hit EVERY
+        // fallible step (`prepare_mount`, `Arc::try_new(Self)`,
+        // `Arc::try_new(FuseInode)`, `inodes.try_insert`) and confirm
+        // `ACTIVE_FUSE_MOUNTS` remains EXACTLY `base_count + 1` after every
+        // failed prepare!
+        let dev2 = FuseDevEndpoint::open_new().expect("open /dev/fuse 2");
+        let ch2 = dev2.channel();
+        let mut hit_oom_count = 0usize;
+        let mut eventually_succeeded = false;
+        for fail_at in 0..16usize {
+            crate::allocation_probe::begin_counting();
+            crate::allocation_probe::fail_allocations_from(fail_at);
+            let res = FuseFs::prepare(Arc::clone(&ch2), FuseMountOptions::default());
+            let failed_alloc = crate::allocation_probe::finish_failure();
+            let _ = crate::allocation_probe::end_counting();
+            match res {
+                Err(FsError::NoMem) => {
+                    assert!(
+                        failed_alloc,
+                        "NoMem at fail_at={fail_at} must come from OOM probe"
+                    );
+                    hit_oom_count += 1;
+                    assert_eq!(
+                        ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire),
+                        base_count + 1,
+                        "failed FuseFs::prepare at fail_at={fail_at} must leave ACTIVE_FUSE_MOUNTS strictly unchanged"
+                    );
+                    assert!(has_active_fuse_mounts());
+                }
+                Ok((fs2, prep2)) => {
+                    assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count + 2);
+                    drop((prep2, fs2));
+                    assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count + 1);
+                    eventually_succeeded = true;
+                    break;
+                }
+                Err(other) => {
+                    panic!("unexpected FuseFs::prepare error at fail_at={fail_at}: {other:?}")
+                }
+            }
+        }
+        assert!(
+            hit_oom_count >= 2 && eventually_succeeded,
+            "probe must exercise multiple OOM points (including Arc::try_new(Self)) before succeeding (hit_oom_count={hit_oom_count})"
+        );
+        drop((prep1, fs1, ch1, dev1, ch2, dev2));
+        assert_eq!(ACTIVE_FUSE_MOUNTS.load(Ordering::Acquire), base_count);
+    }
 }
 
 #[cfg(test)]
