@@ -4289,6 +4289,67 @@ mod sysinfo_rusage_priority_tests {
         };
         drop(old_p2_creds);
 
+        // Deterministic positive & negative controls before the race loop:
+        // 1. With CAP_SYS_RESOURCE, raising the hard limit 50 -> 200 MUST succeed.
+        // 2. After revoking CAP_SYS_RESOURCE, raising 200 -> 300 MUST fail with EPERM.
+        creds
+            .mutate(|c| {
+                c.cap_effective = 1u64 << crate::process::CAP_SYS_RESOURCE;
+                c.cap_permitted = 1u64 << crate::process::CAP_SYS_RESOURCE;
+                Ok(crate::process::CredentialMutation::Changed(()))
+            })
+            .expect("grant cap for control");
+        group.set_rlimit_nproc(crate::process::RLimit {
+            rlim_cur: 50,
+            rlim_max: 50,
+        });
+        assert_eq!(
+            prlimit64_update_nproc_authorized(
+                &t1,
+                crate::process::RLimit {
+                    rlim_cur: 100,
+                    rlim_max: 200,
+                },
+            ),
+            Ok(crate::process::RLimit {
+                rlim_cur: 50,
+                rlim_max: 50,
+            }),
+            "positive control: authorized CAP_SYS_RESOURCE hard-limit raise must succeed"
+        );
+        assert_eq!(
+            group.rlimit_nproc(),
+            crate::process::RLimit {
+                rlim_cur: 100,
+                rlim_max: 200,
+            }
+        );
+        creds
+            .mutate(|c| {
+                c.cap_effective = 0;
+                c.cap_permitted = 0;
+                Ok(crate::process::CredentialMutation::Changed(()))
+            })
+            .expect("revoke cap for control");
+        assert_eq!(
+            prlimit64_update_nproc_authorized(
+                &t1,
+                crate::process::RLimit {
+                    rlim_cur: 100,
+                    rlim_max: 300,
+                },
+            ),
+            Err(SyscallError::EPERM),
+            "negative control: revoked CAP_SYS_RESOURCE hard-limit raise must fail with EPERM"
+        );
+        assert_eq!(
+            group.rlimit_nproc(),
+            crate::process::RLimit {
+                rlim_cur: 100,
+                rlim_max: 200,
+            }
+        );
+
         // Across repeated races between:
         // - Thread 1: `prlimit64_update_nproc_authorized` raising hard limit 50 -> 200
         // - Thread 2: `creds.mutate` revoking CAP_SYS_RESOURCE and lowering hard limit to 20

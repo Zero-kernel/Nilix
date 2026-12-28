@@ -1574,54 +1574,75 @@ mod credential_preparation_tests {
         let mut word2: u32 = 0xCAFE_BABE;
         let ptr1 = (&mut word1 as *mut u32) as usize;
         let ptr2 = (&mut word2 as *mut u32) as usize;
-        let bad_ptr = crate::usercopy::USER_SPACE_TOP + 0x1000;
+        // In-range address (passes `validate_mappings_allowed`) rejected by the
+        // verifier so late verifier failure and exact probe ordering are tested.
+        let late_bad_ptr = ptr2.wrapping_add(0x1000);
+        assert!(
+            late_bad_ptr >= crate::usercopy::MMAP_MIN_ADDR
+                && late_bad_ptr + core::mem::size_of::<i32>() <= crate::usercopy::USER_SPACE_TOP
+        );
 
-        let sim_verify = |va: usize| -> Result<(), crate::syscall::SyscallError> {
-            assert!(
-                mm.lock().fork_in_progress,
-                "verify_word must run under ForkMmReservation so concurrent mmap cannot introduce MMIO"
-            );
-            if va == ptr1 || va == ptr2 {
-                Ok(())
-            } else {
-                Err(crate::syscall::SyscallError::EFAULT)
+        fn make_verifier<'a>(
+            mm_ref: &'a Arc<crate::process::MmLock>,
+            probed: &'a mut alloc::vec::Vec<usize>,
+            ptr1: usize,
+            ptr2: usize,
+        ) -> impl FnMut(usize) -> Result<(), crate::syscall::SyscallError> + 'a {
+            move |va: usize| -> Result<(), crate::syscall::SyscallError> {
+                assert!(
+                    !mm_ref.lock().fork_in_progress,
+                    "faultable resolution MUST NOT run while ForkMmReservation is held (deadlocks demand-fault Busy retries)"
+                );
+                probed.push(va);
+                if va == ptr1 || va == ptr2 {
+                    Ok(())
+                } else {
+                    Err(crate::syscall::SyscallError::EFAULT)
+                }
             }
-        };
+        }
+        let mut probed_addrs = alloc::vec::Vec::new();
 
-        // 1. Faulting 2nd destination: 1st destination MUST remain untouched
-        //    and `mm.fork_in_progress` MUST remain clear!
+        // 1. Late faulting 2nd destination (in-range): probes [ptr1, late_bad_ptr],
+        //    1st destination MUST remain untouched and `fork_in_progress` MUST be clear!
+        probed_addrs.clear();
         let res2 = PreparedUserWordWrites::prepare_with_verifier(
             &mm,
             0,
-            &[(ptr1, 111), (bad_ptr, 222)],
-            sim_verify,
+            &[(ptr1, 111), (late_bad_ptr, 222)],
+            make_verifier(&mm, &mut probed_addrs, ptr1, ptr2),
         );
         assert_eq!(res2.err(), Some(crate::syscall::SyscallError::EFAULT));
+        assert_eq!(probed_addrs.as_slice(), &[ptr1, late_bad_ptr]);
         assert_eq!(word1, 0xDEAD_BEEF);
         assert!(!mm.lock().fork_in_progress);
 
-        // 2. Faulting 3rd destination (e.g. CLONE_PIDFD after valid parent_tid & child_tid):
-        //    BOTH earlier destinations MUST remain untouched!
+        // 2. Late faulting 3rd destination (e.g. CLONE_PIDFD after valid parent_tid & child_tid):
+        //    probes [ptr1, ptr2, late_bad_ptr] and BOTH earlier destinations remain untouched!
+        probed_addrs.clear();
         let res3 = PreparedUserWordWrites::prepare_with_verifier(
             &mm,
             0,
-            &[(ptr1, 111), (ptr2, 222), (bad_ptr, 333)],
-            sim_verify,
+            &[(ptr1, 111), (ptr2, 222), (late_bad_ptr, 333)],
+            make_verifier(&mm, &mut probed_addrs, ptr1, ptr2),
         );
         assert_eq!(res3.err(), Some(crate::syscall::SyscallError::EFAULT));
+        assert_eq!(probed_addrs.as_slice(), &[ptr1, ptr2, late_bad_ptr]);
         assert_eq!(word1, 0xDEAD_BEEF);
         assert_eq!(word2, 0xCAFE_BABE);
         assert!(!mm.lock().fork_in_progress);
 
         // 3. Valid multi-word preparation holds `fork_in_progress` until drop,
         //    leaves words untouched before commit, and releases the MM pin on drop.
+        probed_addrs.clear();
         let plan = PreparedUserWordWrites::prepare_with_verifier(
             &mm,
             0,
             &[(ptr1, 111), (ptr2, 222)],
-            sim_verify,
+            make_verifier(&mm, &mut probed_addrs, ptr1, ptr2),
         )
         .expect("valid multi-word plan");
+        assert_eq!(probed_addrs.as_slice(), &[ptr1, ptr2]);
         assert!(mm.lock().fork_in_progress);
         assert_eq!(word1, 0xDEAD_BEEF);
         assert_eq!(word2, 0xCAFE_BABE);
@@ -2098,6 +2119,7 @@ unsafe fn write_tid_slice_to_frame(frame_base_phys: PhysAddr, page_off: usize, b
 
 #[derive(Clone, Copy)]
 struct PreparedWordSpan {
+    page_va: usize,
     phys_base: PhysAddr,
     page_off: usize,
     byte_start: usize,
@@ -2114,14 +2136,17 @@ struct PreparedUserWord {
 /// Atomic, pinned multi-word (`i32`) user-memory publication plan for
 /// `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID`, and `CLONE_PIDFD`.
 ///
-/// Validates, faults in (resolving demand/swap/COW pages), and pins every
-/// requested 4-byte user destination under `ForkMmReservation` BEFORE any
-/// `CredentialAuthorization` gate or user-memory write occurs. If ANY
-/// destination fails validation, zero bytes are written to any earlier
-/// destination. Once all fallible checks pass, [`Self::commit_infallible`]
-/// publishes all words directly via physical direct map without faulting,
-/// reclaiming, or blocking.
+/// Validates mappings under `ForkMmReservation`, resolves any nonresident or
+/// read-only COW pages strictly via pure-software fault handlers OUTSIDE
+/// `ForkMmReservation` (so demand fault handlers never see `fork_in_progress`
+/// and MMIO mappings never receive a hardware compare-exchange probe), then
+/// pins every destination under `ForkMmReservation` BEFORE any
+/// `CredentialAuthorization` gate or user-memory write occurs. Once all
+/// fallible checks pass, [`Self::commit_infallible`] publishes all words
+/// directly via physical direct map and marks their user PTEs dirty so
+/// `MAP_SHARED` file writeback preserves every store.
 pub(crate) struct PreparedUserWordWrites {
+    root_phys: usize,
     words: [Option<PreparedUserWord>; 3],
     len: usize,
     _mm_pin: Option<ForkMmReservation>,
@@ -2197,18 +2222,178 @@ impl PreparedUserWordWrites {
         }
         if count == 0 {
             return Ok(Self {
+                root_phys,
                 words: [None; 3],
                 len: 0,
                 _mm_pin: None,
             });
         }
 
-        const MAX_PIN_RETRIES: usize = 4;
+        #[cfg(target_os = "none")]
+        let _ = &mut verify_word;
+
+        #[cfg(target_os = "none")]
+        #[derive(Clone, Copy)]
+        enum UnresolvedKind {
+            NonPresent,
+            UffdWp,
+            Cow,
+        }
+
+        #[cfg(target_os = "none")]
+        enum SwPageResolve {
+            Progressed,
+            Retry,
+            Failed(crate::syscall::SyscallError),
+        }
+
+        #[cfg(target_os = "none")]
+        fn resolve_unresolved_page_sw(
+            mm: &Arc<crate::process::MmLock>,
+            pid: ProcessId,
+            page_va: usize,
+            kind: UnresolvedKind,
+        ) -> SwPageResolve {
+            match kind {
+                UnresolvedKind::UffdWp => {
+                    let uffd_opt = {
+                        let mm_guard = mm.lock();
+                        mm_guard.lookup_uffd_for_fault(
+                            page_va,
+                            crate::userfaultfd::UFFDIO_REGISTER_MODE_WP,
+                        )
+                    };
+                    let Some(uffd) = uffd_opt else {
+                        return SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT);
+                    };
+                    if crate::userfaultfd::handle_userfault_block(pid, uffd, page_va, true, true)
+                        .is_ok()
+                    {
+                        SwPageResolve::Progressed
+                    } else {
+                        SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
+                    }
+                }
+                UnresolvedKind::NonPresent => {
+                    match unsafe { handle_demand_page_fault(pid, page_va, true, false, true) } {
+                        SharedFaultResult::Handled => SwPageResolve::Progressed,
+                        SharedFaultResult::Busy | SharedFaultResult::Reentry(_) => {
+                            crate::scheduler_hook::force_reschedule();
+                            SwPageResolve::Retry
+                        }
+                        SharedFaultResult::NeedsSwapIn(swap_pte) => {
+                            match crate::swap::handle_swap_in_fault(pid, page_va, swap_pte) {
+                                Ok(()) => SwPageResolve::Progressed,
+                                Err(crate::swap::SwapInError::Retry) => {
+                                    crate::scheduler_hook::force_reschedule();
+                                    SwPageResolve::Retry
+                                }
+                                Err(crate::swap::SwapInError::Fatal) => {
+                                    SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
+                                }
+                            }
+                        }
+                        SharedFaultResult::NeedsElfDemand {
+                            page_base,
+                            mm_exec_gen,
+                        } => match handle_elf_demand_page_fault(
+                            pid,
+                            page_base,
+                            mm_exec_gen,
+                            true,
+                            false,
+                        ) {
+                            Ok(_) => SwPageResolve::Progressed,
+                            Err(ElfDemandFaultError::Retry) => {
+                                crate::scheduler_hook::force_reschedule();
+                                SwPageResolve::Retry
+                            }
+                            Err(ElfDemandFaultError::Fatal | ElfDemandFaultError::Bus) => {
+                                SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
+                            }
+                        },
+                        SharedFaultResult::NeedsUserfault {
+                            uffd,
+                            page_va: uffd_va,
+                            is_write: uw,
+                            is_wp,
+                        } => {
+                            if crate::userfaultfd::handle_userfault_block(
+                                pid, uffd, uffd_va, uw, is_wp,
+                            )
+                            .is_ok()
+                            {
+                                SwPageResolve::Progressed
+                            } else {
+                                SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
+                            }
+                        }
+                        SharedFaultResult::NeedsReclaim => {
+                            if reclaim_for_page_fault_bounded(pid, page_va) {
+                                SwPageResolve::Retry
+                            } else {
+                                SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+                            }
+                        }
+                        SharedFaultResult::NotShared => {
+                            match crate::syscall::try_demand_grow_user_stack_outcome(pid, page_va) {
+                                crate::syscall::DemandStackGrowOutcome::Handled => {
+                                    SwPageResolve::Progressed
+                                }
+                                crate::syscall::DemandStackGrowOutcome::Retry => {
+                                    crate::scheduler_hook::force_reschedule();
+                                    SwPageResolve::Retry
+                                }
+                                crate::syscall::DemandStackGrowOutcome::NeedsReclaim => {
+                                    if reclaim_for_page_fault_bounded(pid, page_va) {
+                                        SwPageResolve::Retry
+                                    } else {
+                                        SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+                                    }
+                                }
+                                crate::syscall::DemandStackGrowOutcome::Fatal(
+                                    crate::syscall::SyscallError::ENOMEM,
+                                ) => SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM),
+                                crate::syscall::DemandStackGrowOutcome::Fatal(_) => {
+                                    SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
+                                }
+                            }
+                        }
+                        SharedFaultResult::Fatal(CowFaultFailure::OutOfMemory) => {
+                            SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+                        }
+                        SharedFaultResult::Fatal(_) => {
+                            SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
+                        }
+                    }
+                }
+                UnresolvedKind::Cow => match unsafe { handle_cow_page_fault(pid, page_va) } {
+                    CowFaultResult::Handled => SwPageResolve::Progressed,
+                    CowFaultResult::Busy | CowFaultResult::SwapOutInProgress => {
+                        crate::scheduler_hook::force_reschedule();
+                        SwPageResolve::Retry
+                    }
+                    CowFaultResult::NeedsReclaim => {
+                        if reclaim_for_page_fault_bounded(pid, page_va) {
+                            SwPageResolve::Retry
+                        } else {
+                            SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+                        }
+                    }
+                    CowFaultResult::Fatal(CowFaultFailure::OutOfMemory) => {
+                        SwPageResolve::Failed(crate::syscall::SyscallError::ENOMEM)
+                    }
+                    CowFaultResult::NotCow | CowFaultResult::Fatal(_) => {
+                        SwPageResolve::Failed(crate::syscall::SyscallError::EFAULT)
+                    }
+                },
+            }
+        }
+
+        const MAX_PIN_RETRIES: usize = 8;
         for _ in 0..MAX_PIN_RETRIES {
-            // Phase 1: Acquire `ForkMmReservation` FIRST to freeze VMA layout
-            // (`mmap`/`munmap`/`mremap`/`mprotect`/`madvise`) BEFORE validating
-            // exclusions or probing memory, eliminating any check-to-probe race
-            // where a concurrent thread could swap in a device MMIO mapping.
+            // Phase 1: Acquire `ForkMmReservation` to check exclusions and
+            // inspect leaf PTEs against a stable VMA layout.
             let mm_pin = ForkMmReservation::acquire_waiting(Arc::clone(mm))
                 .map_err(|_| crate::syscall::SyscallError::EAGAIN)?;
 
@@ -2218,153 +2403,150 @@ impl PreparedUserWordWrites {
             {
                 use mm::page_table::UserLeafEntry;
 
-                let resolve_all_pinned = |words: &mut [Option<PreparedUserWord>; 3]| -> Result<(bool, bool), crate::syscall::SyscallError> {
-                    let mut all_pinned = true;
-                    let mut saw_non_present = false;
-                    for (slot_idx, &(va, val)) in active[..count].iter().enumerate() {
-                        let spans = compute_child_set_tid_spans(va as u64)
-                            .map_err(|_| crate::syscall::SyscallError::EFAULT)?;
-                        let mut resolved: [Option<PreparedWordSpan>; 2] = [None; 2];
-                        for (span_idx, &(page_va, page_off, byte_start, byte_len)) in
-                            spans.iter().enumerate()
-                        {
-                            if byte_len == 0 {
-                                continue;
+                let mut words: [Option<PreparedUserWord>; 3] = [None; 3];
+                let mut unresolved: [(usize, UnresolvedKind); 6] =
+                    [(0, UnresolvedKind::NonPresent); 6];
+                let mut unresolved_len = 0usize;
+
+                for (slot_idx, &(va, val)) in active[..count].iter().enumerate() {
+                    let spans = compute_child_set_tid_spans(va as u64)
+                        .map_err(|_| crate::syscall::SyscallError::EFAULT)?;
+                    let mut resolved: [Option<PreparedWordSpan>; 2] = [None; 2];
+                    let mut slot_ok = true;
+                    for (span_idx, &(page_va, page_off, byte_start, byte_len)) in
+                        spans.iter().enumerate()
+                    {
+                        if byte_len == 0 {
+                            continue;
+                        }
+                        let leaf = unsafe {
+                            mm::page_table::with_user_root_manager(root_phys as u64, |mgr| {
+                                mgr.inspect_user_leaf(VirtAddr::new(page_va as u64))
+                            })
+                        }
+                        .flatten();
+                        let phys_base = match leaf {
+                            Some(UserLeafEntry::Leaf4K { frame, flags })
+                                if flags.contains(
+                                    PageTableFlags::PRESENT
+                                        | PageTableFlags::USER_ACCESSIBLE
+                                        | PageTableFlags::WRITABLE,
+                                ) && !flags.contains(mm::page_table::PTE_UFFD_WP)
+                                    && !crate::vdso::is_shared_frame(frame) =>
+                            {
+                                Some(frame.start_address())
                             }
-                            let leaf = unsafe {
-                                mm::page_table::with_user_root_manager(root_phys as u64, |mgr| {
-                                    mgr.inspect_user_leaf(VirtAddr::new(page_va as u64))
-                                })
+                            Some(UserLeafEntry::Huge2M { frame, flags })
+                                if flags.contains(
+                                    PageTableFlags::PRESENT
+                                        | PageTableFlags::USER_ACCESSIBLE
+                                        | PageTableFlags::WRITABLE,
+                                ) && !flags.contains(mm::page_table::PTE_UFFD_WP) =>
+                            {
+                                let offset_in_2m = (page_va & (mm::HUGE_PAGE_2M_SIZE - 1)) as u64;
+                                Some(frame.start_address() + offset_in_2m)
                             }
-                            .flatten();
-                            let phys_base = match leaf {
-                                Some(UserLeafEntry::Leaf4K { frame, flags })
-                                    if flags.contains(
-                                        PageTableFlags::PRESENT
-                                            | PageTableFlags::USER_ACCESSIBLE
-                                            | PageTableFlags::WRITABLE,
-                                    ) && !flags.contains(mm::page_table::PTE_UFFD_WP)
-                                        && !crate::vdso::is_shared_frame(frame) =>
+                            Some(
+                                UserLeafEntry::Leaf4K { flags, .. }
+                                | UserLeafEntry::Huge2M { flags, .. },
+                            ) if !flags.contains(PageTableFlags::USER_ACCESSIBLE) => {
+                                return Err(crate::syscall::SyscallError::EFAULT);
+                            }
+                            Some(UserLeafEntry::Leaf4K { frame, .. })
+                                if crate::vdso::is_shared_frame(frame) =>
+                            {
+                                return Err(crate::syscall::SyscallError::EFAULT);
+                            }
+                            other => {
+                                slot_ok = false;
+                                let kind = match other {
+                                    None => UnresolvedKind::NonPresent,
+                                    Some(
+                                        UserLeafEntry::Leaf4K { flags, .. }
+                                        | UserLeafEntry::Huge2M { flags, .. },
+                                    ) if flags.contains(mm::page_table::PTE_UFFD_WP) => {
+                                        UnresolvedKind::UffdWp
+                                    }
+                                    Some(_) => UnresolvedKind::Cow,
+                                };
+                                if unresolved_len < unresolved.len()
+                                    && !unresolved[..unresolved_len]
+                                        .iter()
+                                        .any(|&(p, _)| p == page_va)
                                 {
-                                    Some(frame.start_address())
+                                    unresolved[unresolved_len] = (page_va, kind);
+                                    unresolved_len += 1;
                                 }
-                                Some(UserLeafEntry::Huge2M { frame, flags })
-                                    if flags.contains(
-                                        PageTableFlags::PRESENT
-                                            | PageTableFlags::USER_ACCESSIBLE
-                                            | PageTableFlags::WRITABLE,
-                                    ) && !flags.contains(mm::page_table::PTE_UFFD_WP) =>
-                                {
-                                    let offset_in_2m =
-                                        (page_va & (mm::HUGE_PAGE_2M_SIZE - 1)) as u64;
-                                    Some(frame.start_address() + offset_in_2m)
-                                }
-                                None => {
-                                    saw_non_present = true;
-                                    None
-                                }
-                                _ => None,
-                            };
-                            let Some(phys_base) = phys_base else {
-                                all_pinned = false;
-                                break;
-                            };
+                                None
+                            }
+                        };
+                        if let Some(phys_base) = phys_base {
                             resolved[span_idx] = Some(PreparedWordSpan {
+                                page_va,
                                 phys_base,
                                 page_off,
                                 byte_start,
                                 byte_len,
                             });
                         }
-                        if !all_pinned {
-                            break;
-                        }
+                    }
+                    if slot_ok {
                         words[slot_idx] = Some(PreparedUserWord {
                             user_va: va,
                             value: val,
                             spans: resolved,
                         });
                     }
-                    Ok((all_pinned, saw_non_present))
-                };
+                }
 
                 // Fast path: all destinations are already mapped writable
-                // non-MMIO/non-vDSO/non-secret under `mm_pin` — zero probes!
-                let mut words: [Option<PreparedUserWord>; 3] = [None; 3];
-                let (all_pinned, saw_non_present) = resolve_all_pinned(&mut words)?;
-                if all_pinned {
+                // non-MMIO/non-vDSO/non-secret under `mm_pin`.
+                if unresolved_len == 0 {
                     return Ok(Self {
+                        root_phys,
                         words,
                         len: count,
                         _mm_pin: Some(mm_pin),
                     });
                 }
 
-                // If a non-present PTE may be swapped out, resolve swap PTEs
-                // outside `mm_pin` using the pure software PTE path (which only
-                // acts on swap PTEs and never issues hardware memory probes).
-                if saw_non_present && crate::swap::has_active_swap() {
-                    if let Some(pid) = crate::process::current_pid() {
-                        drop(mm_pin);
-                        let mut swapped_any = 0usize;
-                        for &(va, _) in &active[..count] {
-                            swapped_any = swapped_any.saturating_add(
-                                crate::swap::try_swap_in_user_range_for_pid_access(
-                                    pid,
-                                    va,
-                                    core::mem::size_of::<i32>(),
-                                    true,
-                                ),
-                            );
+                // Slow path: drop `ForkMmReservation` BEFORE pure-software
+                // fault resolution so demand-page and swap-in handlers never
+                // see `fork_in_progress == true` and never deadlock, while
+                // keeping ZERO hardware probes on MMIO mappings.
+                drop(mm_pin);
+                let pid =
+                    crate::process::current_pid().ok_or(crate::syscall::SyscallError::EFAULT)?;
+                let mut any_progressed_or_retry = false;
+                for &(page_va, kind) in &unresolved[..unresolved_len] {
+                    match resolve_unresolved_page_sw(mm, pid, page_va, kind) {
+                        SwPageResolve::Progressed | SwPageResolve::Retry => {
+                            any_progressed_or_retry = true;
                         }
-                        if swapped_any > 0 {
-                            continue;
+                        SwPageResolve::Failed(err) => {
+                            return Err(err);
                         }
-                        // Re-acquire pin after swap-in check before probing.
-                        let mm_pin = ForkMmReservation::acquire_waiting(Arc::clone(mm))
-                            .map_err(|_| crate::syscall::SyscallError::EAGAIN)?;
-                        Self::validate_mappings_allowed(mm, &active[..count])?;
-                        for &(va, _) in &active[..count] {
-                            verify_word(va)?;
-                        }
-                        let mut words2: [Option<PreparedUserWord>; 3] = [None; 3];
-                        let (pinned2, _) = resolve_all_pinned(&mut words2)?;
-                        if pinned2 {
-                            return Ok(Self {
-                                words: words2,
-                                len: count,
-                                _mm_pin: Some(mm_pin),
-                            });
-                        }
-                        drop(mm_pin);
-                        continue;
                     }
                 }
-
-                // Fault in demand/COW pages while `mm_pin` keeps VMA layout
-                // frozen so no concurrent `mmap` can introduce an MMIO mapping.
-                for &(va, _) in &active[..count] {
-                    verify_word(va)?;
+                if !any_progressed_or_retry {
+                    return Err(crate::syscall::SyscallError::EFAULT);
                 }
-                let mut words_after: [Option<PreparedUserWord>; 3] = [None; 3];
-                let (pinned_after, _) = resolve_all_pinned(&mut words_after)?;
-                if pinned_after {
-                    return Ok(Self {
-                        words: words_after,
-                        len: count,
-                        _mm_pin: Some(mm_pin),
-                    });
-                }
-                drop(mm_pin);
                 continue;
             }
 
             #[cfg(not(target_os = "none"))]
             {
                 let _ = root_phys;
+                // Release `ForkMmReservation` BEFORE invoking faultable
+                // `verify_word` (mirroring bare-metal demand-fault safety),
+                // then re-acquire and re-validate exclusions before returning.
+                drop(mm_pin);
                 for &(va, _) in &active[..count] {
                     verify_word(va)?;
                 }
+                let mm_pin = ForkMmReservation::acquire_waiting(Arc::clone(mm))
+                    .map_err(|_| crate::syscall::SyscallError::EAGAIN)?;
+                Self::validate_mappings_allowed(mm, &active[..count])?;
                 let mut words: [Option<PreparedUserWord>; 3] = [None; 3];
                 for (slot_idx, &(va, val)) in active[..count].iter().enumerate() {
                     words[slot_idx] = Some(PreparedUserWord {
@@ -2374,6 +2556,7 @@ impl PreparedUserWordWrites {
                     });
                 }
                 return Ok(Self {
+                    root_phys,
                     words,
                     len: count,
                     _mm_pin: Some(mm_pin),
@@ -2387,7 +2570,7 @@ impl PreparedUserWordWrites {
     /// Mapping-stable writable preflight for a single 4-byte user word (used by
     /// non-`CLONE_VM` `CLONE_CHILD_SETTID` / `CLONE_CHILD_CLEARTID` preflight)
     /// so MMIO/secret/vvar/vDSO exclusions are enforced under `ForkMmReservation`
-    /// before any hardware compare-exchange probe.
+    /// without ever issuing a hardware compare-exchange probe on MMIO mappings.
     pub(crate) fn preflight_writable(
         mm: &Arc<crate::process::MmLock>,
         root_phys: usize,
@@ -2399,7 +2582,9 @@ impl PreparedUserWordWrites {
     }
 
     /// Infallibly write every prepared user word while `ForkMmReservation` pins
-    /// the target mappings. Never faults, allocates, or blocks.
+    /// the target mappings, marking each modified user leaf PTE dirty so
+    /// `MAP_SHARED` file writeback (`msync`/unmap) observes every store.
+    /// Never faults, allocates, or blocks.
     pub(crate) fn commit_infallible(&self) {
         for word in self.words[..self.len].iter().flatten() {
             let bytes = word.value.to_ne_bytes();
@@ -2412,12 +2597,16 @@ impl PreparedUserWordWrites {
                             span.page_off,
                             &bytes[span.byte_start..span.byte_start + span.byte_len],
                         );
+                        let _ =
+                            mm::page_table::with_user_root_manager(self.root_phys as u64, |mgr| {
+                                mgr.mark_present_leaf_dirty(VirtAddr::new(span.page_va as u64))
+                            });
                     }
                 }
             }
             #[cfg(not(target_os = "none"))]
             {
-                let _ = bytes;
+                let _ = (bytes, self.root_phys);
                 let _ = crate::process::store_user_tid_word(word.user_va, word.value);
             }
         }

@@ -10387,6 +10387,9 @@ mod waitid_oracle_tests {
     fn cgroup_kill_overlap_rollback_releases_nproc_reservations_immediately() {
         mm::publish_heap_budgets();
         let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        // Serialize global cgroup registry mutations with `cgroup_limit_tests`
+        // (including nonblocking cpuset lookups) so parallel hosted runs never race.
+        let _cg_registry_guard = crate::cgroup::HOSTED_CGROUP_REGISTRY_TEST_LOCK.lock();
         crate::cgroup::init();
         let root_ns = crate::user_namespace::ROOT_USER_NAMESPACE.clone();
         let iso_ns = crate::user_namespace::UserNamespace::new_child(Arc::clone(&root_ns))
@@ -10616,7 +10619,14 @@ mod waitid_oracle_tests {
                 },
             );
         }));
-        assert!(unwind_res.is_err(), "injected panic must unwind");
+        let err = unwind_res.expect_err("injected panic must unwind");
+        let msg = err.downcast_ref::<&str>().copied().or_else(|| {
+            err.downcast_ref::<alloc::string::String>()
+                .map(|s| s.as_str())
+        });
+        if msg != Some("injected mid-attach panic") {
+            std::panic::resume_unwind(err);
+        }
         assert!(
             crate::cgroup::lookup_cgroup(leaked_ids.1).is_none(),
             "child cgroup must be cleanly removed on mid-attach panic unwind"

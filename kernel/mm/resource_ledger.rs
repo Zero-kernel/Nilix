@@ -1493,12 +1493,9 @@ impl<const SLOTS: usize> BoundedLedgerInner<SLOTS> {
     }
 
     fn find_owner(&self, owner: OwnerKey) -> Option<usize> {
-        for idx in 0..self.len {
-            if self.owners[idx].0 == owner {
-                return Some(idx);
-            }
-        }
-        None
+        self.owners[..self.len]
+            .iter()
+            .position(|(slot_owner, _)| *slot_owner == owner)
     }
 
     fn owner_used(&self, owner: OwnerKey) -> u64 {

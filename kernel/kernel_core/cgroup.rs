@@ -11517,6 +11517,9 @@ pub fn test_is_initialized() -> bool {
 }
 
 #[cfg(test)]
+pub(crate) static HOSTED_CGROUP_REGISTRY_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+#[cfg(test)]
 mod cgroup_limit_tests {
     extern crate std;
 
@@ -11680,7 +11683,7 @@ mod cgroup_limit_tests {
         delete_cgroup(id).expect("delete soft-pt test cgroup");
     }
 
-    static THROTTLE_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+    use super::HOSTED_CGROUP_REGISTRY_TEST_LOCK as THROTTLE_TEST_LOCK;
 
     fn charge_with_retry(id: CgroupId, delta: u64, now: u64) -> CpuQuotaStatus {
         retry_hosted_contention(|| match charge_cpu_quota(id, delta, now) {
