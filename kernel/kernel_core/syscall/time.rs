@@ -116,7 +116,7 @@ pub(super) fn sys_nanosleep(req: *const TimeSpec, rem: *mut TimeSpec) -> Syscall
                         )
                         && !proc.eevdf.is_exec_active()
                     {
-                        proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                        proc.arm_exec_clock_now();
                     }
                 });
             }
@@ -770,7 +770,7 @@ pub(super) fn sys_clock_nanosleep(
                         )
                         && !proc.eevdf.is_exec_active()
                     {
-                        proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                        proc.arm_exec_clock_now();
                     }
                 });
             }

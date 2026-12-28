@@ -1249,9 +1249,12 @@ impl CgroupCtrlInode {
         match self.kind {
             CtrlKind::CpuStat => {
                 let stats = cgroup.get_stats();
+                // Export independently accumulated user/system counters directly
+                // so sub-microsecond system growth never makes `user_usec`
+                // decrease (M4-01).
                 let usage_usec = stats.cpu_time_ns / 1_000;
-                let system_usec = (stats.cpu_system_ns / 1_000).min(usage_usec);
-                let user_usec = usage_usec.saturating_sub(system_usec);
+                let user_usec = stats.cpu_user_ns / 1_000;
+                let system_usec = stats.cpu_system_ns / 1_000;
                 let throttled_usec = stats.cpu_throttled_ns / 1_000;
                 let _ = core::fmt::write(
                     &mut w,
@@ -1666,40 +1669,49 @@ impl CgroupCtrlInode {
     fn settle_and_flush_source_cgroup_for_procs_locked(
         proc_guard: &mut kernel_core::process::Process,
         pid: usize,
-        now_mono_ns: u64,
-        now_budget_ns: u64,
-        flush_now_ns: u64,
+        sample_exec_clock: &mut impl FnMut() -> (u64, u64),
+        sample_flush_clock: &mut impl FnMut() -> u64,
     ) -> (bool, Option<usize>) {
         let is_self = kernel_core::process::current_pid() == Some(pid);
+        let (now_mono_ns, now_budget_ns) = sample_exec_clock();
         let remote_cpu = kernel_core::process::settle_exec_for_cgroup_migrate_locked_at(
             proc_guard,
             now_mono_ns,
             now_budget_ns,
         );
         let debts = kernel_core::process::take_cgroup_debts_locked(proc_guard);
+        let flush_now_ns = sample_flush_clock();
         kernel_core::process::flush_cgroup_debt_snapshot(debts, flush_now_ns);
         (is_self, remote_cpu)
     }
 
     fn write_content(&self, data: &str) -> Result<(), FsError> {
-        self.write_content_at(
+        self.write_content_with_clock(
             data,
-            kernel_core::time::monotonic_ns(),
-            kernel_core::time::get_ticks().saturating_mul(1_000_000),
-            kernel_core::current_timestamp_ms().saturating_mul(1_000_000),
+            || {
+                (
+                    kernel_core::time::monotonic_ns(),
+                    kernel_core::time::get_ticks().saturating_mul(1_000_000),
+                )
+            },
+            || kernel_core::current_timestamp_ms().saturating_mul(1_000_000),
         )
     }
 
-    /// Deterministic-timestamp core of [`write_content`] so `cgroup.procs`
+    /// Deterministic-clock core of [`write_content`] so `cgroup.procs`
     /// active-execution settlement and rollback regressions execute the exact
-    /// production transaction with explicit nanosecond timestamps (C-M6).
-    fn write_content_at(
+    /// production transaction with clocks sampled INSIDE the locked PCB
+    /// critical section after destination precharging (B4-01 / C4-M2).
+    fn write_content_with_clock<FExec, FFlush>(
         &self,
         data: &str,
-        now_mono_ns: u64,
-        now_budget_ns: u64,
-        flush_now_ns: u64,
-    ) -> Result<(), FsError> {
+        mut sample_exec_clock: FExec,
+        mut sample_flush_clock: FFlush,
+    ) -> Result<(), FsError>
+    where
+        FExec: FnMut() -> (u64, u64),
+        FFlush: FnMut() -> u64,
+    {
         if self.kind.is_readonly() {
             return Err(FsError::PermDenied);
         }
@@ -1952,9 +1964,8 @@ impl CgroupCtrlInode {
                 let (is_self, remote_cpu) = Self::settle_and_flush_source_cgroup_for_procs_locked(
                     &mut proc_guard,
                     pid,
-                    now_mono_ns,
-                    now_budget_ns,
-                    flush_now_ns,
+                    &mut sample_exec_clock,
+                    &mut sample_flush_clock,
                 );
 
                 if let Err(error) = cgroup::migrate_task(pid as u64, from_id, self.cgroup_id) {
@@ -3584,9 +3595,23 @@ mod tests {
             _heap_charge: None,
         };
         let pid_text = alloc::format!("{worker}\n");
+        let mut exec_samples = 0usize;
+        let mut flush_samples = 0usize;
         dst_procs
-            .write_content_at(&pid_text, 10_050_000, 10_000_000, 10_000_000)
+            .write_content_with_clock(
+                &pid_text,
+                || {
+                    exec_samples += 1;
+                    (10_050_000, 10_000_000)
+                },
+                || {
+                    flush_samples += 1;
+                    10_000_000
+                },
+            )
             .expect("remote worker migration via cgroup.procs must succeed");
+        assert_eq!(exec_samples, 1);
+        assert_eq!(flush_samples, 1);
 
         // Exact accounting check (C-M6): 400 us usage-only + 150 us quota debt
         // + 50 us active execution == EXACTLY 600,000 ns (fails if remote active
@@ -3669,7 +3694,11 @@ mod tests {
             _heap_charge: None,
         };
         assert_eq!(
-            blocked_procs.write_content_at(&pid_text, 10_080_000, 10_000_000, 10_000_000),
+            blocked_procs.write_content_with_clock(
+                &pid_text,
+                || (10_080_000, 10_000_000),
+                || 10_000_000,
+            ),
             Err(FsError::NoSpace)
         );
         assert_eq!(worker_arc.lock().cgroup_id, dst.id());
@@ -3677,5 +3706,38 @@ mod tests {
         assert_eq!(dst.get_stats().cpu_system_ns, 50_000);
         assert_eq!(dst.get_stats().cpu_user_ns, 100_000);
         assert_eq!(blocked_dst.get_stats().cpu_time_ns, 0);
+
+        // M4-01: Sub-microsecond system growth MUST NEVER decrease exported `user_usec`!
+        let mono_cg = fx.create_cgroup(parent.id());
+        let mono_stat_inode = CgroupCtrlInode {
+            fs_id: 0,
+            ino: cgroup_ctrl_ino(mono_cg.id(), CtrlKind::CpuStat.index()),
+            cgroup_id: mono_cg.id(),
+            kind: CtrlKind::CpuStat,
+            _heap_charge: None,
+        };
+        assert!(cgroup::try_charge_cgroup_usage_only_split(
+            mono_cg.id(),
+            1_100,
+            200
+        )); // user = 900 ns (0 us), sys = 200 ns (0 us), total = 1100 ns (1 us)
+        let mut sbuf = [0u8; 256];
+        let slen1 = mono_stat_inode.read_at(0, &mut sbuf).expect("cpu.stat 1");
+        let s1 = core::str::from_utf8(&sbuf[..slen1]).expect("utf8 1");
+        assert!(
+            s1.contains("usage_usec 1\nuser_usec 0\nsystem_usec 0\n"),
+            "got:\n{s1}"
+        );
+        assert!(cgroup::try_charge_cgroup_usage_only_split(
+            mono_cg.id(),
+            800,
+            800
+        )); // user = 900 ns (0 us), sys = 1000 ns (1 us), total = 1900 ns (1 us)
+        let slen2 = mono_stat_inode.read_at(0, &mut sbuf).expect("cpu.stat 2");
+        let s2 = core::str::from_utf8(&sbuf[..slen2]).expect("utf8 2");
+        assert!(
+            s2.contains("usage_usec 1\nuser_usec 0\nsystem_usec 1\n"),
+            "got:\n{s2}"
+        );
     }
 }

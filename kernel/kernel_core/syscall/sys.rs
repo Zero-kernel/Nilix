@@ -1400,7 +1400,7 @@ fn thread_group_user_sys_ticks_total(
             let p = proc_arc.lock();
             if p.tgid == tgid {
                 let s = p.sys_ticks as u64;
-                let u = p.cpu_time.saturating_sub(s);
+                let u = p.user_ticks();
                 user_total = user_total.saturating_add(u);
                 sys_total = sys_total.saturating_add(s);
             }
@@ -1434,7 +1434,7 @@ pub(super) fn sys_getrusage(
                 p.thread_group.record_exit_maxrss_kb(mm_peak);
                 let maxrss = p.thread_group.exit_maxrss_kb() as i64;
                 let s = p.sys_ticks as u64;
-                let u = p.cpu_time.saturating_sub(s);
+                let u = p.user_ticks();
                 // Load `members()` (Acquire) BEFORE reading `exited_member_ticks()` so
                 // any worker that finished `cleanup_zombie_inner` (which adds its ticks
                 // before `leave_locked()` decrements `members` to 1) is guaranteed visible.
@@ -1459,7 +1459,7 @@ pub(super) fn sys_getrusage(
                     p.thread_group.record_exit_maxrss_kb(mm_peak);
                     let maxrss = p.thread_group.exit_maxrss_kb() as i64;
                     let s = p.sys_ticks as u64;
-                    let u = p.cpu_time.saturating_sub(s);
+                    let u = p.user_ticks();
                     let single_member = p.thread_group.members() <= 1;
                     let (eu, es) = p.thread_group.exited_member_ticks();
                     (
@@ -1630,7 +1630,7 @@ pub(super) fn sys_times_on_cpu(cpu: usize, pid: ProcessId, buf_ptr: *mut u8) -> 
         let (tgid, self_u, self_s, single_member, exited_u, exited_s, cu, cs, group) =
             crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
                 let s = p.sys_ticks as u64;
-                let u = p.cpu_time.saturating_sub(s);
+                let u = p.user_ticks();
                 let single_member = p.thread_group.members() <= 1;
                 let (eu, es) = p.thread_group.exited_member_ticks();
                 let (cu, cs, _) = p.thread_group.children_rusage();
@@ -1650,7 +1650,7 @@ pub(super) fn sys_times_on_cpu(cpu: usize, pid: ProcessId, buf_ptr: *mut u8) -> 
                 crate::process::with_process_ref(pid, |proc_arc| {
                     let p = proc_arc.lock();
                     let s = p.sys_ticks as u64;
-                    let u = p.cpu_time.saturating_sub(s);
+                    let u = p.user_ticks();
                     let single_member = p.thread_group.members() <= 1;
                     let (eu, es) = p.thread_group.exited_member_ticks();
                     let (cu, cs, _) = p.thread_group.children_rusage();
@@ -1703,7 +1703,7 @@ pub(super) fn sys_times(buf_ptr: *mut u8) -> SyscallResult {
             crate::process::with_process_ref(pid, |proc_arc| {
                 let p = proc_arc.lock();
                 let s = p.sys_ticks as u64;
-                let u = p.cpu_time.saturating_sub(s);
+                let u = p.user_ticks();
                 let single_member = p.thread_group.members() <= 1;
                 let (eu, es) = p.thread_group.exited_member_ticks();
                 let (cu, cs, _) = p.thread_group.children_rusage();
@@ -1962,8 +1962,11 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
                     p.base_dynamic_priority = sched_prio;
                     p.recompute_effective_priority();
                     p.refresh_eevdf_weight();
-                    if p.sched_class() == crate::sched_policy::SchedClass::Fair
-                        && !p.eevdf.needs_vruntime_place
+                    if matches!(
+                        crate::sched_policy::classify_task(p.sched_policy, false),
+                        crate::sched_policy::SchedClass::Fair
+                            | crate::sched_policy::SchedClass::Idle
+                    ) && !p.eevdf.needs_vruntime_place
                     {
                         p.eevdf.recompute_vdeadline_for_remaining();
                     }
@@ -2042,8 +2045,10 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
             p.base_dynamic_priority = sched_prio;
             p.recompute_effective_priority();
             p.refresh_eevdf_weight();
-            if p.sched_class() == crate::sched_policy::SchedClass::Fair
-                && !p.eevdf.needs_vruntime_place
+            if matches!(
+                crate::sched_policy::classify_task(p.sched_policy, false),
+                crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
+            ) && !p.eevdf.needs_vruntime_place
             {
                 p.eevdf.recompute_vdeadline_for_remaining();
             }
@@ -2626,19 +2631,10 @@ pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult 
             )
         };
         let now_tick = crate::time::get_ticks();
-        let self_runnable = t.on_cpu.load(core::sync::atomic::Ordering::Acquire)
-            || (matches!(
-                t.state,
-                crate::process::ProcessState::Running | crate::process::ProcessState::Ready
-            ) && !t.is_sched_stopped()
-                && !t.is_sleeping_at(now_tick));
         // Linux 6.12 includes `SCHED_IDLE` in `fair_sched_class` (weight = 3);
-        // treat both `Fair` and `Idle` as contributing runnable fair load (B-M3-01).
-        let self_load = if self_runnable
-            && matches!(
-                t.sched_class(),
-                crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
-            ) {
+        // exclude parked/sleeping/stopped/blocked tasks even while `on_cpu`
+        // remains set across an in-place `hlt` wait (B-M3-01 / A4-MINOR-03).
+        let self_load = if t.is_runnable_fair_load_contributor(now_tick) {
             t.eevdf.weight.max(1)
         } else {
             0

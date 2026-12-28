@@ -910,7 +910,7 @@ pub(super) fn poll_wait_loop(
                             )
                             && !proc.eevdf.is_exec_active()
                         {
-                            proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                            proc.arm_exec_clock_now();
                         }
                     });
                 }

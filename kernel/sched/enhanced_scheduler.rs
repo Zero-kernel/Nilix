@@ -1260,6 +1260,22 @@ static TICK_DEBT: [TickDebt; cpu_local::max_cpus()] =
 /// allowing `reschedule_now` to skip `cli`/`sti` on the 99% non-reschedule path.
 static TICK_DEBT_PENDING: [CacheAlignedAtomicBool; cpu_local::max_cpus()] =
     [const { CacheAlignedAtomicBool::new(false) }; cpu_local::max_cpus()];
+/// Lock-free cross-CPU mirror of `TICK_DEBT[cpu]` `(pid, generation, packed_samples)`
+/// so remote pre-migration cgroup settlement can attribute pending Ring-0 kernel
+/// tick samples to the originating cgroup before membership changes (B4-04 / C4-M4).
+static TICK_DEBT_MIRROR_PID: [core::sync::atomic::AtomicUsize; cpu_local::max_cpus()] =
+    [const { core::sync::atomic::AtomicUsize::new(0) }; cpu_local::max_cpus()];
+static TICK_DEBT_MIRROR_GEN: [CacheAlignedAtomicU64; cpu_local::max_cpus()] =
+    [const { CacheAlignedAtomicU64::new(0) }; cpu_local::max_cpus()];
+static TICK_DEBT_MIRROR_SAMPLES: [CacheAlignedAtomicU64; cpu_local::max_cpus()] =
+    [const { CacheAlignedAtomicU64::new(0) }; cpu_local::max_cpus()];
+
+/// Per-CPU published runnable Fair/Idle load indicator (updated during EEVDF
+/// selection under `READY_QUEUE[cpu]`), used as a final fallback only if >16
+/// PCBs on a runqueue are simultaneously contended during `sched_rr_get_interval`
+/// (M4-02).
+static RQ_PUBLISHED_FAIR_LOAD: [CacheAlignedAtomicU64; cpu_local::max_cpus()] =
+    [const { CacheAlignedAtomicU64::new(0) }; cpu_local::max_cpus()];
 
 /// Generation paired with the scheduler's per-CPU current PID. A fixed array
 /// avoids lazy allocation on the timer IRQ's first touch.
@@ -1606,6 +1622,11 @@ fn defer_current_tick(pid: Pid, in_user_mode: bool, delta_ticks: u64) {
         } else {
             slot.3 = slot.3.saturating_add(delta);
         }
+        let packed = (slot.2.min(u32::MAX as u64)) | ((slot.3.min(u32::MAX as u64)) << 32);
+        TICK_DEBT_MIRROR_GEN[cpu_id].store(0, Ordering::Release);
+        TICK_DEBT_MIRROR_PID[cpu_id].store(pid, Ordering::Relaxed);
+        TICK_DEBT_MIRROR_SAMPLES[cpu_id].store(packed, Ordering::Relaxed);
+        TICK_DEBT_MIRROR_GEN[cpu_id].store(generation, Ordering::Release);
         TICK_DEBT_PENDING[cpu_id].store(true, Ordering::Release);
         current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
     } else {
@@ -1622,9 +1643,36 @@ fn take_current_tick_debt(pid: Pid, generation: u64) -> (u64, u64) {
     if slot.0 == pid && slot.1 == generation {
         let pair = (slot.2, slot.3);
         *slot = (0, 0, 0, 0);
+        TICK_DEBT_MIRROR_GEN[cpu_id].store(0, Ordering::Release);
+        TICK_DEBT_MIRROR_PID[cpu_id].store(0, Ordering::Relaxed);
+        TICK_DEBT_MIRROR_SAMPLES[cpu_id].store(0, Ordering::Relaxed);
         TICK_DEBT_PENDING[cpu_id].store(false, Ordering::Release);
         current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
         pair
+    } else {
+        (0, 0)
+    }
+}
+
+/// Lock-free cross-CPU peek of any deferred `(user_ticks, sys_ticks)` queued on
+/// `cpu_id` for `(pid, generation)` without consuming them (B4-04 / C4-M4).
+#[inline]
+fn peek_remote_tick_debt_samples(cpu_id: usize, pid: Pid, generation: u64) -> (u64, u64) {
+    if cpu_id >= max_cpus() || pid == 0 || generation == 0 {
+        return (0, 0);
+    }
+    if !TICK_DEBT_PENDING[cpu_id].load(Ordering::Acquire) {
+        return (0, 0);
+    }
+    let g1 = TICK_DEBT_MIRROR_GEN[cpu_id].load(Ordering::Acquire);
+    if g1 != generation {
+        return (0, 0);
+    }
+    let p = TICK_DEBT_MIRROR_PID[cpu_id].load(Ordering::Acquire);
+    let packed = TICK_DEBT_MIRROR_SAMPLES[cpu_id].load(Ordering::Acquire);
+    let g2 = TICK_DEBT_MIRROR_GEN[cpu_id].load(Ordering::Acquire);
+    if p == pid && g2 == generation {
+        (packed & 0xffff_ffff, packed >> 32)
     } else {
         (0, 0)
     }
@@ -2982,6 +3030,16 @@ impl Scheduler {
                         .0
                         .store(post_place_idle_avg, Ordering::Release);
                 }
+                let published_load = if all_fair_len > 0 || included_current_fair {
+                    sched_policy::NICE_0_LOAD
+                } else if all_idle_len > 0
+                    || current_fair.is_some_and(|c| c.class == SchedClass::Idle)
+                {
+                    sched_policy::SCHED_IDLE_WEIGHT
+                } else {
+                    0
+                };
+                RQ_PUBLISHED_FAIR_LOAD[cpu].store(published_load, Ordering::Release);
             }
         }
 
@@ -6074,9 +6132,7 @@ impl Scheduler {
             }
 
             if old_terminal {
-                old.eevdf.disarm_exec();
-                old.exec_ext_mut().exec_pi_fallback_until_ns = 0;
-                old.remote_unclassified_ticks = 0;
+                sched_policy::disarm_task_exec_on_switch_out(&mut old, local_cpu);
                 old_must_desched = true;
                 kernel_core::scheduler_hook::mark_mandatory_desched_retry();
             } else {
@@ -6981,9 +7037,7 @@ impl Scheduler {
                 if old.rseq_addr != 0 {
                     old.rseq_preempt_seq = old.rseq_preempt_seq.wrapping_add(1);
                 }
-                old.eevdf.disarm_exec();
-                old.exec_ext_mut().exec_pi_fallback_until_ns = 0;
-                old.remote_unclassified_ticks = 0;
+                sched_policy::disarm_task_exec_on_switch_out(old, local_cpu);
                 old.enter_ready_at(now_tick);
                 if queue.len() > SELECT_VISIT_BUDGET {
                     steal_hint::hint().repush_wake_hint(local_cpu, old.pid);
@@ -7047,9 +7101,7 @@ impl Scheduler {
                 if old.rseq_addr != 0 {
                     old.rseq_preempt_seq = old.rseq_preempt_seq.wrapping_add(1);
                 }
-                old.eevdf.disarm_exec();
-                old.exec_ext_mut().exec_pi_fallback_until_ns = 0;
-                old.remote_unclassified_ticks = 0;
+                sched_policy::disarm_task_exec_on_switch_out(old, local_cpu);
                 if let Some(wake_tick) = old.active_sleep_deadline(now_tick) {
                     process::note_sleep_wake_tick(local_cpu, wake_tick);
                 }
@@ -9018,21 +9070,20 @@ impl Scheduler {
     }
 
     /// Scan `entries` for any runnable Fair or `SCHED_IDLE` task (Linux 6.12
-    /// `fair_sched_class` parity — B-M3-01), returning:
+    /// `fair_sched_class` parity — B-M3-01 / A4-MINOR-03), returning:
     /// - `Some(weight > 0)` immediately upon observing any runnable Fair/Idle task
     /// - `Some(0)` ONLY when every entry was acquired uncontended and none was runnable
     /// - `None` when any PCB `try_lock()` contended before finding runnable Fair/Idle load
+    ///
+    /// Uses `Process::is_runnable_fair_load_contributor(now_tick)` so physically
+    /// parked, sleeping, stopped, and blocked tasks are strictly excluded even
+    /// while `on_cpu` remains set across an in-place `hlt` wait (A4-MINOR-03).
     fn scan_fair_load_in_queue(queue: &ReadyQueues, now_tick: u64) -> Option<u64> {
         let mut saw_contended = false;
         for (&(_prio, _pid), pcb) in queue.entries.iter() {
             match pcb.try_lock() {
                 Some(proc) => {
-                    let runnable = proc.on_cpu.load(Ordering::Acquire)
-                        || (matches!(proc.state, ProcessState::Running | ProcessState::Ready)
-                            && !proc.is_sched_stopped()
-                            && !proc.is_sleeping_at(now_tick));
-                    if runnable && matches!(proc.sched_class(), SchedClass::Fair | SchedClass::Idle)
-                    {
+                    if proc.is_runnable_fair_load_contributor(now_tick) {
                         return Some(proc.eevdf.weight.max(1));
                     }
                 }
@@ -9048,25 +9099,64 @@ impl Scheduler {
         }
     }
 
+    /// Collect up to `contended.len()` contended PCBs from `queue` without heap
+    /// allocation so `query_task_rq_fair_load` can inspect them conclusively in
+    /// `IF=1` process context AFTER releasing `READY_QUEUE` (M4-02).
+    fn scan_or_collect_contended_fair_load(
+        queue: &ReadyQueues,
+        now_tick: u64,
+        contended: &mut [Option<ProcessControlBlock>],
+    ) -> Result<Option<u64>, (usize, bool)> {
+        let mut n = 0usize;
+        let mut overflowed = false;
+        for (&(_prio, _pid), pcb) in queue.entries.iter() {
+            match pcb.try_lock() {
+                Some(proc) => {
+                    if proc.is_runnable_fair_load_contributor(now_tick) {
+                        return Ok(Some(proc.eevdf.weight.max(1)));
+                    }
+                }
+                None => {
+                    if n < contended.len() {
+                        contended[n] = Some(pcb.clone());
+                        n += 1;
+                    } else {
+                        overflowed = true;
+                    }
+                }
+            }
+        }
+        if n == 0 && !overflowed {
+            Ok(Some(0))
+        } else {
+            Err((n, overflowed))
+        }
+    }
+
     /// Query a coherent snapshot of runnable Fair/Idle load on the runqueue
     /// currently owning `pid` (falling back to `fallback_cpu` when off-queue)
     /// for Linux 6.12-parity `sched_rr_get_interval(2)` (A3-MINOR-04 / B3-06 /
-    /// B-M3-01 / C-M4).
+    /// B-M3-01 / C-M4 / A4-MINOR-03 / M4-02).
     ///
     /// Strictly process context (`IF=1`, NEVER disables interrupts across
-    /// `READY_QUEUE` acquisition), canonical `READY_QUEUE -> PCB` lock order,
-    /// `O(1)` early exit on the first runnable Fair/Idle task, bounded retries
-    /// on transient PCB contention or concurrent migration, returning `None`
-    /// rather than false `Some(0)` if sampling remains incomplete.
+    /// `READY_QUEUE` acquisition), canonical `READY_QUEUE -> PCB` lock order on
+    /// the fast path, `O(1)` early exit on the first runnable Fair/Idle task,
+    /// bounded `try_lock` retries, followed by a conclusive outside-queue
+    /// blocking PCB inspection of contended peers (and published load fallback
+    /// if >16 peers contend simultaneously) so unknown peer load is never
+    /// converted into false `0`.
     pub fn query_task_rq_fair_load(pid: usize, fallback_cpu: usize) -> Option<u64> {
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         if !interrupts::are_enabled() {
             return None;
         }
         const MAX_ATTEMPTS: usize = 64;
+        const CONTENDED_CAP: usize = 16;
+        let mut last_target_cpu = fallback_cpu;
         for _ in 0..MAX_ATTEMPTS {
             let owned_cpu = steal_hint::hint().queue_cpu(pid);
             let target_cpu = owned_cpu.unwrap_or(fallback_cpu);
+            last_target_cpu = target_cpu;
             if target_cpu >= max_cpus() {
                 return Some(0);
             }
@@ -9087,7 +9177,48 @@ impl Scheduler {
             }
             core::hint::spin_loop();
         }
-        None
+
+        // Conclusive process-context fallback (M4-02): snapshot contended PCBs
+        // under `READY_QUEUE`, release `READY_QUEUE`, then lock each contended
+        // PCB outside `READY_QUEUE` (zero nested locks, zero heap alloc).
+        let owned_cpu = steal_hint::hint().queue_cpu(pid);
+        let target_cpu = owned_cpu.unwrap_or(last_target_cpu);
+        if target_cpu >= max_cpus() {
+            return Some(0);
+        }
+        let Some(queue_ref) = Self::ready_queue_for_cpu(target_cpu) else {
+            return Some(0);
+        };
+        let now_tick = kernel_core::get_ticks();
+        let mut contended: [Option<ProcessControlBlock>; CONTENDED_CAP] =
+            core::array::from_fn(|_| None);
+        let (n_contended, overflowed) = {
+            let queue = queue_ref.lock();
+            match Self::scan_or_collect_contended_fair_load(&queue, now_tick, &mut contended) {
+                Ok(Some(load)) => return Some(load),
+                Ok(None) => return None,
+                Err(pair) => pair,
+            }
+        };
+        let check_tick = kernel_core::get_ticks();
+        for slot in contended.iter_mut().take(n_contended) {
+            if let Some(pcb) = slot.take() {
+                let proc = pcb.lock();
+                if proc.is_runnable_fair_load_contributor(check_tick) {
+                    return Some(proc.eevdf.weight.max(1));
+                }
+            }
+        }
+        if !overflowed {
+            Some(0)
+        } else {
+            let published = RQ_PUBLISHED_FAIR_LOAD[target_cpu].load(Ordering::Acquire);
+            if published > 0 {
+                Some(published)
+            } else {
+                None
+            }
+        }
     }
 }
 
@@ -9129,6 +9260,9 @@ pub fn init() {
         Scheduler::finish_kthread_entry_tail,
     );
     kernel_core::scheduler_hook::register_take_current_tick_debt_callback(take_current_tick_debt);
+    kernel_core::scheduler_hook::register_peek_remote_tick_debt_callback(
+        peek_remote_tick_debt_samples,
+    );
     kernel_core::scheduler_hook::register_rq_fair_load_callback(Scheduler::query_task_rq_fair_load);
 
     // 注册信号恢复回调，让 SIGCONT 能正确恢复暂停的进程
@@ -9170,6 +9304,11 @@ mod exact_exec_integration_tests {
         saved_parked: bool,
         saved_gen: u64,
         saved_current_pid: Option<usize>,
+        saved_avg_vruntime: i64,
+        saved_avg_vruntime_atomic: i64,
+        saved_idle_avg_vruntime: i64,
+        saved_idle_avg_vruntime_atomic: i64,
+        saved_published_fair_load: u64,
     }
 
     impl SchedTestGuard {
@@ -9181,6 +9320,21 @@ mod exact_exec_integration_tests {
             let saved_parked = process::is_current_cpu_exec_parked(cpu);
             let saved_gen = CURRENT_GENERATION[cpu].load(Ordering::Acquire);
             let saved_current_pid = process::current_pid();
+            let (saved_avg_vruntime, saved_idle_avg_vruntime) =
+                if let Some(q) = Scheduler::ready_queue_for_cpu(cpu) {
+                    let _ql = q.lock();
+                    // SAFETY: `READY_QUEUE[cpu]` is held exclusively here.
+                    let rq = unsafe { &*EEVDF_RQ_STATE[cpu].0.get() };
+                    (rq.avg_vruntime, rq.idle_avg_vruntime)
+                } else {
+                    (0, 0)
+                };
+            let saved_avg_vruntime_atomic =
+                EEVDF_AVG_VRUNTIME_ATOMIC[cpu].0.load(Ordering::Acquire);
+            let saved_idle_avg_vruntime_atomic = EEVDF_IDLE_AVG_VRUNTIME_ATOMIC[cpu]
+                .0
+                .load(Ordering::Acquire);
+            let saved_published_fair_load = RQ_PUBLISHED_FAIR_LOAD[cpu].load(Ordering::Acquire);
             Self::clear_tick_debt(cpu);
             sched_policy::reset_rt_bandwidth_for_test();
             sched_policy::reset_deferred_cgroup_debt_for_test();
@@ -9189,6 +9343,11 @@ mod exact_exec_integration_tests {
                 saved_parked,
                 saved_gen,
                 saved_current_pid,
+                saved_avg_vruntime,
+                saved_avg_vruntime_atomic,
+                saved_idle_avg_vruntime,
+                saved_idle_avg_vruntime_atomic,
+                saved_published_fair_load,
             }
         }
 
@@ -9198,7 +9357,11 @@ mod exact_exec_integration_tests {
                 unsafe {
                     *TICK_DEBT[cpu].0.get() = (0, 0, 0, 0);
                 }
+                TICK_DEBT_MIRROR_GEN[cpu].store(0, Ordering::Release);
+                TICK_DEBT_MIRROR_PID[cpu].store(0, Ordering::Relaxed);
+                TICK_DEBT_MIRROR_SAMPLES[cpu].store(0, Ordering::Relaxed);
                 TICK_DEBT_PENDING[cpu].store(false, Ordering::Release);
+                current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_TICK_DEBT);
             }
         }
     }
@@ -9206,6 +9369,21 @@ mod exact_exec_integration_tests {
     impl Drop for SchedTestGuard {
         fn drop(&mut self) {
             Self::clear_tick_debt(self.cpu);
+            if let Some(q) = Scheduler::ready_queue_for_cpu(self.cpu) {
+                let _ql = q.lock();
+                // SAFETY: `READY_QUEUE[self.cpu]` is held exclusively here.
+                let rq = unsafe { &mut *EEVDF_RQ_STATE[self.cpu].0.get() };
+                rq.avg_vruntime = self.saved_avg_vruntime;
+                rq.idle_avg_vruntime = self.saved_idle_avg_vruntime;
+            }
+            EEVDF_AVG_VRUNTIME_ATOMIC[self.cpu]
+                .0
+                .store(self.saved_avg_vruntime_atomic, Ordering::Release);
+            EEVDF_IDLE_AVG_VRUNTIME_ATOMIC[self.cpu]
+                .0
+                .store(self.saved_idle_avg_vruntime_atomic, Ordering::Release);
+            RQ_PUBLISHED_FAIR_LOAD[self.cpu]
+                .store(self.saved_published_fair_load, Ordering::Release);
             process::set_current_cpu_exec_parked(self.cpu, self.saved_parked);
             CURRENT_GENERATION[self.cpu].store(self.saved_gen, Ordering::Release);
             process::set_current_pid(self.saved_current_pid);
@@ -9214,15 +9392,51 @@ mod exact_exec_integration_tests {
         }
     }
 
+    /// Unwind-safe RAII cgroup deletion guard for scheduler integration tests (C4-m2).
+    struct CgroupCleanupGuard(u64);
+    impl Drop for CgroupCleanupGuard {
+        fn drop(&mut self) {
+            let _ = cgroup::delete_cgroup(self.0);
+        }
+    }
+
+    /// Unwind-safe RAII ready-queue entry + `steal_hint` cleanup guard (C4-m2).
+    struct QueueEntryGuard {
+        cpu: usize,
+        prio: u8,
+        pid: usize,
+    }
+    impl Drop for QueueEntryGuard {
+        fn drop(&mut self) {
+            if let Some(q) = Scheduler::ready_queue_for_cpu(self.cpu) {
+                let mut queue = q.lock();
+                let _ = queue.entries.remove(&(self.prio, self.pid));
+                steal_hint::hint().note_removed(self.pid, self.cpu, queue.len(), false);
+            }
+        }
+    }
+
+    /// Explicit test-binary callback fixture installer (C4-m2).
+    fn install_sched_test_callbacks() {
+        kernel_core::scheduler_hook::register_take_current_tick_debt_callback(
+            take_current_tick_debt,
+        );
+        kernel_core::scheduler_hook::register_peek_remote_tick_debt_callback(
+            peek_remote_tick_debt_samples,
+        );
+        kernel_core::scheduler_hook::register_rq_fair_load_callback(
+            Scheduler::query_task_rq_fair_load,
+        );
+    }
+
     #[test]
     fn tick_switch_out_unplaced_fair_and_deferred_sys_tick_integration() {
         let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
         let _guard = SchedTestGuard::new(0);
-        kernel_core::scheduler_hook::register_take_current_tick_debt_callback(
-            take_current_tick_debt,
-        );
+        install_sched_test_callbacks();
 
         let cg = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("sched integration cg");
+        let _cg_guard = CgroupCleanupGuard(cg.id());
         cg.set_limit(CgroupLimits {
             cpu_max: Some((5_000, 100_000)),
             ..Default::default()
@@ -9349,8 +9563,6 @@ mod exact_exec_integration_tests {
                 "runnable tick-debt drain must charge exact 400 us to new RT period using monotonic clock"
             );
         }
-
-        let _ = cgroup::delete_cgroup(cg.id());
     }
 
     #[test]
@@ -9366,45 +9578,106 @@ mod exact_exec_integration_tests {
         )
         .expect("conc place pcb");
 
-        // Hold READY_QUEUE[0] on a worker thread while mutating EEVDF_RQ_STATE[0]
-        // and publishing atomic mirrors; concurrently call `place_running_fair_if_needed`
-        // on CPU 0 WITHOUT acquiring READY_QUEUE[0] (B3-01 regression).
-        let running = std::sync::Arc::new(AtomicBool::new(true));
-        let r2 = running.clone();
+        // Deterministic two-way barrier handshake (C4-m1): the worker acquires
+        // `READY_QUEUE[0]` EXCLUSIVELY, updates `EEVDF_RQ_STATE[0]` + atomic
+        // mirror, signals `locked_barrier`, and HOLDS `READY_QUEUE[0]` until
+        // the reader completes `place_running_fair_if_needed` and arrives at
+        // `release_barrier`. Any blocking `READY_QUEUE[0]` acquisition inside
+        // `place_running_fair_if_needed` would deterministically deadlock here!
+        // Unwind-safe join guard ensures worker shutdown even on panic.
+        let locked_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let release_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let phase = std::sync::Arc::new(core::sync::atomic::AtomicU8::new(0));
+
+        struct WorkerJoinGuard {
+            stop: std::sync::Arc<AtomicBool>,
+            phase: std::sync::Arc<core::sync::atomic::AtomicU8>,
+            locked: std::sync::Arc<std::sync::Barrier>,
+            release: std::sync::Arc<std::sync::Barrier>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for WorkerJoinGuard {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    if !h.is_finished() {
+                        match self.phase.load(Ordering::Acquire) {
+                            0 => {
+                                let _ = self.locked.wait();
+                                let _ = self.release.wait();
+                            }
+                            1 => {
+                                let _ = self.release.wait();
+                            }
+                            _ => {}
+                        }
+                    }
+                    let _ = h.join();
+                }
+            }
+        }
+
+        let b_locked = locked_barrier.clone();
+        let b_release = release_barrier.clone();
+        let stop_w = stop.clone();
         let writer = std::thread::spawn(move || {
             let queue_ref = Scheduler::ready_queue_for_cpu(0).expect("rq 0");
             let mut v = 10_000_000i64;
-            while r2.load(Ordering::Relaxed) {
+            for _ in 0..64 {
+                if stop_w.load(Ordering::Acquire) {
+                    break;
+                }
                 let _q = queue_ref.lock();
                 // SAFETY: `READY_QUEUE[0]` is held exclusively here.
                 let rq = unsafe { &mut *EEVDF_RQ_STATE[0].0.get() };
                 v = v.wrapping_add(1_000);
                 rq.avg_vruntime = v;
                 advance_avg_vruntime_atomic(0, v);
+                // Handshake: prove READY_QUEUE[0] is held BEFORE reader enters placement.
+                b_locked.wait();
+                // Keep READY_QUEUE[0] held UNTIL reader finishes lock-free placement!
+                b_release.wait();
                 drop(_q);
-                std::thread::yield_now();
             }
         });
+        let mut join_guard = WorkerJoinGuard {
+            stop: stop.clone(),
+            phase: phase.clone(),
+            locked: locked_barrier.clone(),
+            release: release_barrier.clone(),
+            handle: Some(writer),
+        };
 
-        for _ in 0..256 {
-            let mut proc = pcb.lock();
-            proc.state = ProcessState::Running;
-            proc.eevdf.needs_vruntime_place = true;
-            proc.exec_ext_mut().unplaced_fair_exec_ns = 10_000;
-            proc.exec_ext_mut().unplaced_fair_vruntime_ns = 10_000;
-            let _ = Scheduler::place_running_fair_if_needed(&mut proc, 0, 10_000_000);
-            assert!(!proc.eevdf.needs_vruntime_place);
-            assert_eq!(proc.exec_ext().unplaced_fair_exec_ns, 0);
+        for _ in 0..64 {
+            phase.store(0, Ordering::Release);
+            locked_barrier.wait();
+            phase.store(1, Ordering::Release);
+            {
+                let mut proc = pcb.lock();
+                proc.state = ProcessState::Running;
+                proc.eevdf.needs_vruntime_place = true;
+                proc.exec_ext_mut().unplaced_fair_exec_ns = 10_000;
+                proc.exec_ext_mut().unplaced_fair_vruntime_ns = 10_000;
+                let _ = Scheduler::place_running_fair_if_needed(&mut proc, 0, 10_000_000);
+                assert!(!proc.eevdf.needs_vruntime_place);
+                assert_eq!(proc.exec_ext().unplaced_fair_exec_ns, 0);
+                assert!(proc.eevdf.vruntime >= 10_001_000);
+            }
+            release_barrier.wait();
         }
-
-        running.store(false, Ordering::Release);
-        writer.join().expect("join writer");
+        phase.store(2, Ordering::Release);
+        stop.store(true, Ordering::Release);
+        if let Some(h) = join_guard.handle.take() {
+            h.join().expect("join writer");
+        }
     }
 
     #[test]
     fn query_task_rq_fair_load_handles_populated_idle_contended_and_migrated_queues() {
         let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
-        let _guard = SchedTestGuard::new(0);
+        let _guard0 = SchedTestGuard::new(0);
+        let _guard1 = SchedTestGuard::new(1);
 
         // 1. Empty queue returns coherent Some(0).
         assert_eq!(Scheduler::query_task_rq_fair_load(30_010, 0), Some(0));
@@ -9424,14 +9697,19 @@ mod exact_exec_integration_tests {
             p.refresh_eevdf_weight();
         }
         let q1 = Scheduler::ready_queue_for_cpu(1).expect("rq 1");
-        {
+        let _entry_guard = {
             let mut queue = q1.lock();
             queue
                 .entries
                 .try_insert((139, 30_011), idle_pcb.clone())
                 .expect("insert idle task");
             steal_hint::hint().note_enqueued(30_011, 1, queue.len());
-        }
+            QueueEntryGuard {
+                cpu: 1,
+                prio: 139,
+                pid: 30_011,
+            }
+        };
 
         // Migrated task with stale `last_cpu = 0` (empty) but `queue_cpu == 1` (populated):
         // MUST resolve CPU 1 and report nonzero SCHED_IDLE weight (A3-MINOR-04 / B-M3-01 / C-M4)!
@@ -9440,20 +9718,71 @@ mod exact_exec_integration_tests {
             Some(sched_policy::SCHED_IDLE_WEIGHT)
         );
 
-        // 3. Contended PCB on sole runnable Fair/Idle task MUST return `None`
-        //    from `scan_fair_load_in_queue`, NOT false `Some(0)` (A3-MINOR-04 / C-M4)!
+        // 3a. Contended PCB on sole runnable Fair/Idle task MUST return `None`
+        //     from fast-path `scan_fair_load_in_queue`, NOT false `Some(0)` (A3-MINOR-04 / C-M4)!
         {
             let _held_pcb = idle_pcb.lock();
             let queue = q1.lock();
             assert_eq!(Scheduler::scan_fair_load_in_queue(&queue, 0), None);
         }
 
-        // Cleanup queue 1 and steal_hint ownership.
+        // 3b. Sleeping target sharing CPU 1 with a transiently contended runnable
+        //     peer MUST STILL obtain conclusive nonzero peer load (never false 0 — M4-02)!
+        let locked_b = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let peer_for_thread = idle_pcb.clone();
+        let lb2 = locked_b.clone();
+        let holder = std::thread::spawn(move || {
+            let _held = peer_for_thread.lock();
+            lb2.wait();
+            // Hold long enough to exhaust the 64 try_lock retries, then release so
+            // the conclusive outside-queue fallback acquires it cleanly.
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        });
+        locked_b.wait();
+        let queried = Scheduler::query_task_rq_fair_load(30_012, 1);
+        holder.join().expect("join peer holder");
+        assert_eq!(
+            queried,
+            Some(sched_policy::SCHED_IDLE_WEIGHT),
+            "sleeping task with contended runnable peer must receive nonzero peer load"
+        );
+
+        // 4. Physically parked Fair task (`on_cpu == true`, `ExecClockState::Parked`)
+        //    on an otherwise empty queue MUST NOT contribute runnable load (A4-MINOR-03)!
+        drop(_entry_guard);
+        let parked_pcb = Process::try_new_pcb(
+            30_013,
+            0,
+            ProcessNameSnapshot::from_parts("rq_parked", ""),
+            120,
+        )
+        .expect("parked pcb");
         {
-            let mut queue = q1.lock();
-            let _ = queue.entries.remove(&(139, 30_011));
-            steal_hint::hint().note_removed(30_011, 1, queue.len(), false);
+            let mut p = parked_pcb.lock();
+            p.state = ProcessState::Running;
+            p.on_cpu.store(true, Ordering::Release);
+            p.eevdf.park_exec();
+            assert!(!p.is_runnable_fair_load_contributor(0));
         }
+        let _parked_guard = {
+            let mut queue = q1.lock();
+            queue
+                .entries
+                .try_insert((120, 30_013), parked_pcb.clone())
+                .expect("insert parked task");
+            steal_hint::hint().note_enqueued(30_013, 1, queue.len());
+            QueueEntryGuard {
+                cpu: 1,
+                prio: 120,
+                pid: 30_013,
+            }
+        };
+        assert_eq!(
+            Scheduler::query_task_rq_fair_load(30_013, 1),
+            Some(0),
+            "parked Fair task must not contribute runnable Fair load"
+        );
+        drop(_parked_guard);
         assert_eq!(Scheduler::query_task_rq_fair_load(30_011, 1), Some(0));
     }
 }

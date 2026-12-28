@@ -1982,7 +1982,7 @@ pub(super) fn sys_rt_sigtimedwait(
                     && matches!(proc.state, ProcessState::Running | ProcessState::Ready)
                     && !proc.eevdf.is_exec_active()
                 {
-                    proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                    proc.arm_exec_clock_now();
                 }
                 let released = proc.recalc_shared_signals_mask(false);
                 (released != 0).then(|| (Arc::clone(&proc.thread_group), released))

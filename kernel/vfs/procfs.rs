@@ -11102,7 +11102,7 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             ProcessState::Provisioning | ProcessState::Blocked | ProcessState::Sleeping => 'S',
         };
         let sys_ms = process.sys_ticks as u64;
-        let user_ms = process.cpu_time.saturating_sub(sys_ms);
+        let user_ms = process.user_ticks();
         let (cu_ms, cs_ms, _) = process.thread_group.children_rusage();
         (
             AdmittedString::try_from_str(HeapClass::Procfs, process.name.as_str())

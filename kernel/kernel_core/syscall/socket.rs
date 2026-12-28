@@ -1381,7 +1381,7 @@ fn sleep_current_bounded_step(
                     )
                     && !proc.eevdf.is_exec_active()
                 {
-                    proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                    proc.arm_exec_clock_now();
                 }
             });
         }

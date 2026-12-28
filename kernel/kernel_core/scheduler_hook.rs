@@ -105,6 +105,13 @@ static KTHREAD_ENTRY_TAIL_CB: Once<fn()> = Once::new();
 /// the current CPU before pre-park / local execution settlement.
 static TAKE_CURRENT_TICK_DEBT_CB: Once<fn(usize, u64) -> (u64, u64)> = Once::new();
 
+/// Lock-free callback registered by `sched` to peek matching per-CPU deferred
+/// tick samples `(user_ticks, sys_ticks)` for `(pid, generation)` on a remote
+/// owning CPU during pre-migration/remote settlement so hierarchical cgroup
+/// `cpu.stat` attributes pending kernel-mode samples to the originating cgroup
+/// before membership changes (B4-04 / C4-M4).
+static PEEK_REMOTE_TICK_DEBT_CB: Once<fn(usize, usize, u64) -> (u64, u64)> = Once::new();
+
 /// Callback registered by `sched` to query a coherent snapshot of the target
 /// task's current runqueue runnable fair/idle load (`Some(0)` ONLY when confirmed
 /// empty with zero contended PCBs, `Some(load > 0)` when any Fair/Idle task is
@@ -125,6 +132,21 @@ pub fn take_current_tick_debt_for_self(pid: usize, generation: u64) -> (u64, u64
         .get()
         .copied()
         .map_or((0, 0), |cb| cb(pid, generation))
+}
+
+/// Register the lock-free remote per-CPU deferred tick-debt peek callback (call once from sched init).
+pub fn register_peek_remote_tick_debt_callback(cb: fn(usize, usize, u64) -> (u64, u64)) {
+    let _ = PEEK_REMOTE_TICK_DEBT_CB.call_once(|| cb);
+}
+
+/// Lock-free peek of any deferred tick samples `(user_ticks, sys_ticks)` queued
+/// on `cpu_id` for `(pid, generation)` without consuming them.
+#[inline]
+pub fn peek_remote_tick_debt_samples(cpu_id: usize, pid: usize, generation: u64) -> (u64, u64) {
+    PEEK_REMOTE_TICK_DEBT_CB
+        .get()
+        .copied()
+        .map_or((0, 0), |cb| cb(cpu_id, pid, generation))
 }
 
 /// Register the target-task runqueue fair-load snapshot callback (call once from sched init).

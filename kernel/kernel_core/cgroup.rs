@@ -1704,6 +1704,43 @@ impl CgroupStats {
         }
     }
 
+    /// Records additional CPU time consumed by this cgroup without yet
+    /// attributing user vs system mode (used by remote settlements before the
+    /// owning CPU resolves deferred tick samples so `cpu_user_ns` never
+    /// provisionally overcounts or decreases — B4-04 / A4-MINOR-02 / C4-M4).
+    #[inline]
+    pub fn add_cpu_time_unclassified(&self, delta_ns: u64) {
+        if delta_ns == 0 {
+            return;
+        }
+        let _ = self
+            .cpu_time_ns
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                Some(cur.saturating_add(delta_ns))
+            });
+    }
+
+    /// Reconciles previously unclassified remote execution into hierarchical
+    /// `cpu_user_ns` / `cpu_system_ns` WITHOUT adding to `cpu_time_ns` or
+    /// charging quota a second time (B4-04 / A4-MINOR-02 / C4-M4).
+    #[inline]
+    pub fn add_cpu_mode_split_only(&self, user_ns: u64, sys_ns: u64) {
+        if user_ns > 0 {
+            let _ = self
+                .cpu_user_ns
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_add(user_ns))
+                });
+        }
+        if sys_ns > 0 {
+            let _ = self
+                .cpu_system_ns
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+                    Some(cur.saturating_add(sys_ns))
+                });
+        }
+    }
+
     /// Records additional CPU time consumed by this cgroup (saturating on u64::MAX).
     #[inline]
     pub fn add_cpu_time(&self, delta_ns: u64) {
@@ -3945,7 +3982,23 @@ impl CgroupNode {
     ///
     /// * `ControllerDisabled` - Limit requires a controller not enabled
     /// * `InvalidLimit` - Value is invalid (e.g., zero weight/period)
+    /// Apply limits to this cgroup node (production entry point sampling live clocks).
     pub fn set_limit(&self, updated: CgroupLimits) -> Result<(), CgroupError> {
+        self.set_limit_with_clock(updated, || {
+            (
+                crate::time::monotonic_ns(),
+                crate::time::get_ticks().saturating_mul(1_000_000),
+            )
+        })
+    }
+
+    /// Apply limits with an injected `(now_mono_ns, now_budget_ns)` clock for
+    /// deterministic live-weight-boundary testing (A4-MAJOR-03).
+    pub fn set_limit_with_clock(
+        &self,
+        updated: CgroupLimits,
+        mut sample_clock: impl FnMut() -> (u64, u64),
+    ) -> Result<(), CgroupError> {
         // Validate controller availability
         if updated.cpu_weight.is_some() || updated.cpu_max.is_some() {
             if !self.controllers.contains(CgroupControllers::CPU) {
@@ -4034,6 +4087,19 @@ impl CgroupNode {
             }
         }
 
+        // Live hierarchical `cpu.weight` boundary (A4-MAJOR-03): before
+        // publishing a new `cpu.weight`, settle active on-CPU execution across
+        // this cgroup and all descendants under the OLD weight so pre-change
+        // execution is never retroactively repriced, then refresh EEVDF weights
+        // and residual deadlines for future service. Zero heap allocation and
+        // zero nested locks across cgroup/process subsystems.
+        let weight_changing = updated
+            .cpu_weight
+            .is_some_and(|v| v != self.cpu_weight_atomic.load(Ordering::Acquire));
+        if weight_changing {
+            settle_subtree_active_exec_for_weight_change(self.id, &mut sample_clock);
+        }
+
         // Apply updates
         let mut wake_unthrottled = false;
         {
@@ -4088,6 +4154,9 @@ impl CgroupNode {
         }
         if wake_unthrottled {
             let _ = crate::signal::kernel_kick_reschedule();
+        }
+        if weight_changing {
+            refresh_subtree_eevdf_weights_after_weight_change(self.id);
         }
 
         Ok(())
@@ -8376,20 +8445,33 @@ pub fn charge_cgroup_exec_split(
     sys_ns: u64,
     now_ns: u64,
 ) -> CpuQuotaStatus {
+    charge_cgroup_exec_with_mode(cgroup_id, delta_ns, Some(sys_ns.min(delta_ns)), now_ns)
+}
+
+/// Unclassified variant of [`charge_cgroup_exec`] used by remote settlements
+/// when the owning CPU has not yet resolved user vs system mode attribution:
+/// charges hierarchical `cpu_time_ns` and `cpu.max` quota ONCE without
+/// provisionally adding to `cpu_user_ns` or `cpu_system_ns` (B4-04 / C4-M4).
+pub fn charge_cgroup_exec_unclassified(
+    cgroup_id: CgroupId,
+    delta_ns: u64,
+    now_ns: u64,
+) -> CpuQuotaStatus {
+    charge_cgroup_exec_with_mode(cgroup_id, delta_ns, None, now_ns)
+}
+
+fn charge_cgroup_exec_with_mode(
+    cgroup_id: CgroupId,
+    delta_ns: u64,
+    sys_ns: Option<u64>,
+    now_ns: u64,
+) -> CpuQuotaStatus {
     if delta_ns == 0 {
         return CpuQuotaStatus::Allowed;
     }
-    let clamped_sys = sys_ns.min(delta_ns);
 
     if cgroup_id == 0 {
-        return charge_cgroup_exec_borrowed(
-            None,
-            &ROOT_CGROUP,
-            delta_ns,
-            clamped_sys,
-            now_ns,
-            true,
-        );
+        return charge_cgroup_exec_borrowed(None, &ROOT_CGROUP, delta_ns, sys_ns, now_ns, true);
     }
 
     let Some(registry) = CGROUP_REGISTRY.try_read() else {
@@ -8413,7 +8495,7 @@ pub fn charge_cgroup_exec_split(
         );
     };
 
-    charge_cgroup_exec_borrowed(Some(&registry), origin, delta_ns, clamped_sys, now_ns, true)
+    charge_cgroup_exec_borrowed(Some(&registry), origin, delta_ns, sys_ns, now_ns, true)
 }
 
 pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQuotaStatus {
@@ -8432,7 +8514,7 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
     // Fast path for root cgroup (id=0): borrow `&ROOT_CGROUP` directly without
     // touching `CGROUP_REGISTRY` or cloning/dropping any `CgroupArc`.
     if cgroup_id == 0 {
-        return charge_cgroup_exec_borrowed(None, &ROOT_CGROUP, delta_ns, 0, now_ns, false);
+        return charge_cgroup_exec_borrowed(None, &ROOT_CGROUP, delta_ns, Some(0), now_ns, false);
     }
 
     // Phase A (R169-2 FIX, D1-CGROUP-IRQ-L5): hold `CGROUP_REGISTRY.try_read()`
@@ -8462,7 +8544,7 @@ pub fn charge_cpu_quota(cgroup_id: CgroupId, delta_ns: u64, now_ns: u64) -> CpuQ
         );
     };
 
-    charge_cgroup_exec_borrowed(Some(&registry), origin, delta_ns, 0, now_ns, false)
+    charge_cgroup_exec_borrowed(Some(&registry), origin, delta_ns, Some(0), now_ns, false)
 }
 
 // Keep the snapshot/charge phases separate from registry admission. This also
@@ -8474,7 +8556,7 @@ fn charge_cgroup_exec_borrowed(
     registry: Option<&AdmittedMap<CgroupId, CgroupArc>>,
     origin: &CgroupNode,
     delta_ns: u64,
-    sys_ns: u64,
+    sys_ns: Option<u64>,
     now_ns: u64,
     include_cpuacct: bool,
 ) -> CpuQuotaStatus {
@@ -8525,7 +8607,10 @@ fn charge_cgroup_exec_borrowed(
     if chain_len == 0 {
         if include_cpuacct {
             for cgroup in usage_chain.iter().take(usage_len).flatten() {
-                cgroup.stats.add_cpu_time_split(delta_ns, sys_ns);
+                match sys_ns {
+                    Some(s) => cgroup.stats.add_cpu_time_split(delta_ns, s),
+                    None => cgroup.stats.add_cpu_time_unclassified(delta_ns),
+                }
             }
         }
         return if is_frozen {
@@ -8560,7 +8645,10 @@ fn charge_cgroup_exec_borrowed(
     // All locks acquired: commit hierarchical cpuacct and quota together.
     if include_cpuacct {
         for cgroup in usage_chain.iter().take(usage_len).flatten() {
-            cgroup.stats.add_cpu_time_split(delta_ns, sys_ns);
+            match sys_ns {
+                Some(s) => cgroup.stats.add_cpu_time_split(delta_ns, s),
+                None => cgroup.stats.add_cpu_time_unclassified(delta_ns),
+            }
         }
     }
 
@@ -8606,10 +8694,10 @@ fn charge_cpu_quota_for_origin(origin: CgroupArc, delta_ns: u64, now_ns: u64) ->
     // lock-preacquisition and rollback semantics without unrelated parallel
     // registry writers obscuring the leaf quota-lock phase.
     if origin.id() == 0 {
-        return charge_cgroup_exec_borrowed(None, &ROOT_CGROUP, delta_ns, 0, now_ns, false);
+        return charge_cgroup_exec_borrowed(None, &ROOT_CGROUP, delta_ns, Some(0), now_ns, false);
     }
     let registry = CGROUP_REGISTRY.read();
-    charge_cgroup_exec_borrowed(Some(&registry), &origin, delta_ns, 0, now_ns, false)
+    charge_cgroup_exec_borrowed(Some(&registry), &origin, delta_ns, Some(0), now_ns, false)
 }
 
 /// Non-blocking hierarchical `cpuacct` (`cpu_time_ns`, `cpu_user_ns`, `cpu_system_ns`)
@@ -8731,6 +8819,186 @@ pub fn flush_cpu_quota_debt_split(
         }
         depth = depth.saturating_add(1);
         cursor = cgroup.parent();
+    }
+}
+
+/// Non-blocking hierarchical mode-attribution reconciliation ONLY: adds
+/// `(user_ns, sys_ns)` to `cpu_user_ns` / `cpu_system_ns` across `cgroup_id`'s
+/// ancestor chain WITHOUT touching `cpu_time_ns` or `cpu.max` quota (B4-04 /
+/// A4-MINOR-02 / C4-M4).
+///
+/// Returns `true` if committed, or `false` if `CGROUP_REGISTRY.try_read()`
+/// contended.
+pub fn try_add_cpu_mode_split(cgroup_id: CgroupId, user_ns: u64, sys_ns: u64) -> bool {
+    if user_ns == 0 && sys_ns == 0 {
+        return true;
+    }
+    if cgroup_id == 0 {
+        ROOT_CGROUP.stats.add_cpu_mode_split_only(user_ns, sys_ns);
+        return true;
+    }
+    let Some(registry) = CGROUP_REGISTRY.try_read() else {
+        return false;
+    };
+    let Some(origin) = registry.get(&cgroup_id) else {
+        return true;
+    };
+    let mut depth: u32 = 0;
+    let mut cur: Option<&CgroupNode> = Some(&**origin);
+    while let Some(cgroup) = cur {
+        if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::CPU) {
+            cgroup.stats.add_cpu_mode_split_only(user_ns, sys_ns);
+        }
+        if depth >= MAX_CGROUP_DEPTH {
+            break;
+        }
+        depth = depth.saturating_add(1);
+        cur = match cgroup.parent_id {
+            Some(0) => Some(&ROOT_CGROUP),
+            Some(pid) => registry.get(&pid).map(|arc| &**arc),
+            None => None,
+        };
+    }
+    true
+}
+
+/// Process-context blocking hierarchical mode-attribution flush ONLY (used at
+/// migration / exit so `cpu_user_ns` / `cpu_system_ns` land on the originating
+/// cgroup hierarchy without double-charging `cpu_time_ns` or quota — B4-04 / C4-M4).
+pub fn flush_cpu_mode_split(cgroup_id: CgroupId, user_ns: u64, sys_ns: u64) {
+    if user_ns == 0 && sys_ns == 0 {
+        return;
+    }
+    let mut depth: u32 = 0;
+    let mut cursor = lookup_cgroup(cgroup_id);
+    while let Some(cgroup) = cursor {
+        if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::CPU) {
+            cgroup.stats.add_cpu_mode_split_only(user_ns, sys_ns);
+        }
+        if depth >= MAX_CGROUP_DEPTH {
+            break;
+        }
+        depth = depth.saturating_add(1);
+        cursor = cgroup.parent();
+    }
+}
+
+/// Collect the next batch (up to `out.len()`) of attached task PIDs in
+/// `node.processes` with `pid > after_pid` (zero heap allocation).
+fn collect_cgroup_pids_batch(
+    node: &CgroupNode,
+    after_pid: &mut Option<TaskId>,
+    out: &mut [TaskId],
+) -> usize {
+    if out.is_empty() {
+        return 0;
+    }
+    let mut count = 0usize;
+    let procs = node.processes.lock();
+    for &tid in procs.iter() {
+        if after_pid.is_some_and(|prev| tid <= prev) {
+            continue;
+        }
+        out[count] = tid;
+        count += 1;
+        *after_pid = Some(tid);
+        if count >= out.len() {
+            break;
+        }
+    }
+    count
+}
+
+/// Settle active on-CPU execution for every member in `root_cgroup_id`'s
+/// subtree BEFORE publishing a new hierarchical `cpu.weight` (A4-MAJOR-03).
+/// Zero heap allocation and zero nested locks (`CGROUP_REGISTRY` and
+/// `node.processes` are released before locking any PCB).
+fn settle_subtree_active_exec_for_weight_change(
+    root_cgroup_id: CgroupId,
+    sample_clock: &mut impl FnMut() -> (u64, u64),
+) {
+    const CG_BATCH: usize = 32;
+    const PID_BATCH: usize = 64;
+    let mut cg_cursor = None;
+    let mut cg_ids = [0u64; CG_BATCH];
+    loop {
+        let n_cgs = collect_subtree_ids_batch(root_cgroup_id, &mut cg_cursor, &mut cg_ids);
+        if n_cgs == 0 {
+            break;
+        }
+        for &cid in &cg_ids[..n_cgs] {
+            let Some(node) = lookup_cgroup(cid) else {
+                continue;
+            };
+            let mut pid_cursor = None;
+            let mut pids = [0u64; PID_BATCH];
+            loop {
+                let n_pids = collect_cgroup_pids_batch(&node, &mut pid_cursor, &mut pids);
+                if n_pids == 0 {
+                    break;
+                }
+                for &tid in &pids[..n_pids] {
+                    let Some(pcb) = crate::process::get_process(tid as usize) else {
+                        continue;
+                    };
+                    let mut proc = pcb.lock();
+                    if proc.on_cpu.load(Ordering::Acquire) && proc.eevdf.is_exec_active() {
+                        let (now_mono, now_budget) = sample_clock();
+                        let _ = crate::process::settle_exec_for_sched_param_locked_at(
+                            &mut proc, now_mono, now_budget,
+                        );
+                    }
+                }
+                if n_pids < PID_BATCH {
+                    break;
+                }
+            }
+        }
+        if n_cgs < CG_BATCH {
+            break;
+        }
+    }
+}
+
+/// Refresh cached EEVDF weights and residual virtual deadlines across
+/// `root_cgroup_id`'s subtree immediately AFTER publishing a new `cpu.weight`
+/// (A4-MAJOR-03).
+fn refresh_subtree_eevdf_weights_after_weight_change(root_cgroup_id: CgroupId) {
+    const CG_BATCH: usize = 32;
+    const PID_BATCH: usize = 64;
+    let mut cg_cursor = None;
+    let mut cg_ids = [0u64; CG_BATCH];
+    loop {
+        let n_cgs = collect_subtree_ids_batch(root_cgroup_id, &mut cg_cursor, &mut cg_ids);
+        if n_cgs == 0 {
+            break;
+        }
+        for &cid in &cg_ids[..n_cgs] {
+            let Some(node) = lookup_cgroup(cid) else {
+                continue;
+            };
+            let mut pid_cursor = None;
+            let mut pids = [0u64; PID_BATCH];
+            loop {
+                let n_pids = collect_cgroup_pids_batch(&node, &mut pid_cursor, &mut pids);
+                if n_pids == 0 {
+                    break;
+                }
+                for &tid in &pids[..n_pids] {
+                    let Some(pcb) = crate::process::get_process(tid as usize) else {
+                        continue;
+                    };
+                    let mut proc = pcb.lock();
+                    proc.refresh_eevdf_weight();
+                }
+                if n_pids < PID_BATCH {
+                    break;
+                }
+            }
+        }
+        if n_cgs < CG_BATCH {
+            break;
+        }
     }
 }
 

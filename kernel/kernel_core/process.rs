@@ -9090,6 +9090,24 @@ pub struct ExecAcctExt {
     /// was throttled. Enables exact split settlement before, at, and after the RT
     /// replenishment instant (A3-MAJOR-03).
     pub exec_pi_fallback_until_ns: u64,
+    /// Originating cgroup ID for remotely settled execution (`remote_unclassified_ns`)
+    /// whose total `cpu_time_ns` & `cpu.max` quota have already been charged once
+    /// but whose hierarchical `cpu_user_ns` / `cpu_system_ns` mode attribution awaits
+    /// owner-side tick-sample reconciliation (B4-04 / A4-MINOR-02 / C4-M4).
+    pub remote_unclassified_cgid: u64,
+    /// Remotely settled execution nanoseconds already charged to `cpu_time_ns`
+    /// and quota on `remote_unclassified_cgid` awaiting mode-split attribution.
+    pub remote_unclassified_ns: u64,
+    /// Originating cgroup ID for mode-only `(mode_debt_user_ns, mode_debt_sys_ns)`
+    /// reconciliation deferred by transient `CGROUP_REGISTRY` contention.
+    pub mode_debt_cgid: u64,
+    /// Contention-deferred hierarchical `cpu_user_ns` mode-only reconciliation.
+    pub mode_debt_user_ns: u64,
+    /// Contention-deferred hierarchical `cpu_system_ns` mode-only reconciliation.
+    pub mode_debt_sys_ns: u64,
+    /// Portion (`<= cpu_quota_debt_ns`) of `Process::cpu_quota_debt_ns` accrued
+    /// by a contended remote settlement awaiting owner-side mode classification.
+    pub cpu_quota_unclassified_debt_ns: u64,
 }
 
 impl ExecAcctExt {
@@ -9101,6 +9119,12 @@ impl ExecAcctExt {
             unplaced_fair_exec_ns: 0,
             unplaced_fair_vruntime_ns: 0,
             exec_pi_fallback_until_ns: 0,
+            remote_unclassified_cgid: 0,
+            remote_unclassified_ns: 0,
+            mode_debt_cgid: 0,
+            mode_debt_user_ns: 0,
+            mode_debt_sys_ns: 0,
+            cpu_quota_unclassified_debt_ns: 0,
         }
     }
 
@@ -13871,12 +13895,79 @@ impl Process {
         );
         self.eevdf.slice_ns = self.eevdf.adaptive_slice_ns(base_slice);
         if (self.eevdf.weight != old_weight || self.eevdf.slice_ns != old_slice)
-            && self.sched_class() == crate::sched_policy::SchedClass::Fair
+            && matches!(
+                crate::sched_policy::classify_task(self.sched_policy, false),
+                crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
+            )
             && !self.eevdf.needs_vruntime_place
         {
             self.eevdf.slice_remaining_ns = self.eevdf.slice_remaining_ns.min(self.eevdf.slice_ns);
             self.eevdf.recompute_vdeadline_for_remaining();
         }
+    }
+
+    /// Monotonically non-decreasing published user CPU ticks (1 ms per tick).
+    ///
+    /// Excludes `remote_unclassified_ticks` until owner-side tick-sample
+    /// reconciliation or finalization resolves whether those remotely credited
+    /// ticks were user or kernel execution, guaranteeing published user time
+    /// NEVER decreases on retroactive system-time reclassification (B4-03).
+    #[inline]
+    pub fn user_ticks(&self) -> u64 {
+        self.cpu_time
+            .saturating_sub(self.sys_ticks as u64)
+            .saturating_sub(self.remote_unclassified_ticks as u64)
+    }
+
+    /// True iff `self` currently contributes runnable Fair or `SCHED_IDLE` load
+    /// for Linux 6.12 `sched_rr_get_interval(2)` (`fair_sched_class` parity).
+    ///
+    /// Explicitly excludes physically parked (`ExecClockState::Parked`),
+    /// sleeping, stopped, logically blocked, and terminal tasks even while
+    /// `on_cpu` remains set across an in-place `hlt` wait (A4-MINOR-03).
+    #[inline]
+    pub fn is_runnable_fair_load_contributor(&self, now_tick: u64) -> bool {
+        if !matches!(
+            self.sched_class(),
+            crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
+        ) {
+            return false;
+        }
+        if self.eevdf.is_exec_parked()
+            || self.is_sched_stopped()
+            || self.is_sleeping_at(now_tick)
+            || self.is_sleep_armed()
+            || matches!(
+                self.state,
+                ProcessState::Blocked
+                    | ProcessState::Sleeping
+                    | ProcessState::Stopped
+                    | ProcessState::Zombie
+                    | ProcessState::Terminated
+            )
+        {
+            return false;
+        }
+        self.on_cpu.load(Ordering::Acquire)
+            || matches!(self.state, ProcessState::Running | ProcessState::Ready)
+    }
+
+    /// Arm this task's execution clock at explicit `(now_mono_ns, now_budget_ns)`
+    /// while capturing dispatch-time PI-fallback throttle state (B4-06 / A4-MAJOR-01).
+    #[inline]
+    pub fn arm_exec_clock_at(&mut self, cpu_id: usize, now_mono_ns: u64, now_budget_ns: u64) {
+        let rt_now = crate::sched_policy::rt_clock_now_ns(now_mono_ns, now_budget_ns);
+        crate::sched_policy::arm_task_exec(self, cpu_id, now_mono_ns, rt_now);
+    }
+
+    /// Arm this task's execution clock on the current CPU using live clocks and
+    /// capturing PI-fallback throttle state (B4-06 / A4-MAJOR-01).
+    #[inline]
+    pub fn arm_exec_clock_now(&mut self) {
+        let cpu_id = cpu_local::current_cpu_id();
+        let now_mono_ns = crate::time::monotonic_ns();
+        let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+        self.arm_exec_clock_at(cpu_id, now_mono_ns, now_budget_ns);
     }
 
     /// Classify this task into strict RealTime, Fair (EEVDF), or Idle class.
@@ -14027,11 +14118,32 @@ impl Process {
         key: FutexKey,
         donated: Option<crate::sched_policy::PiPriority>,
     ) -> Result<bool, ()> {
+        self.try_update_pi_boost_at(
+            key,
+            donated,
+            crate::time::monotonic_ns(),
+            crate::time::get_ticks().saturating_mul(1_000_000),
+        )
+    }
+
+    /// Deterministic-timestamp core of [`try_update_pi_boost`] (B4-06 / A4-MAJOR-01 / A4-MAJOR-04).
+    ///
+    /// Settles active execution under the old class BEFORE mutating `pi_boosts`,
+    /// refreshes `exec_pi_fallback_until_ns` while preserving the active execution
+    /// anchor if still executing, and revalidates placed Fair/Idle residual
+    /// `vdeadline` when leaving RT or entering Fair fallback.
+    pub fn try_update_pi_boost_at(
+        &mut self,
+        key: FutexKey,
+        donated: Option<crate::sched_policy::PiPriority>,
+        now_mono_ns: u64,
+        now_budget_ns: u64,
+    ) -> Result<bool, ()> {
         // An RT donor can match a legacy Fair base numerically. A class-only
         // transition still needs the scheduler's re-bucket and reschedule.
         let old_class = self.sched_class();
         let non_native_rt = !crate::sched_policy::is_rt_class_policy(self.sched_policy);
-        match donated {
+        let changed = match donated {
             Some(priority) => {
                 if let Some(existing) = self.pi_boosts.get_mut(&key) {
                     if *existing == priority {
@@ -14041,34 +14153,34 @@ impl Process {
                         && (old_class == crate::sched_policy::SchedClass::RealTime
                             || priority.donates_rt());
                     if may_change_class {
-                        let _ = settle_exec_for_sched_param_locked(self);
+                        let _ =
+                            settle_exec_for_sched_param_locked_at(self, now_mono_ns, now_budget_ns);
                     }
                     if let Some(slot) = self.pi_boosts.get_mut(&key) {
                         *slot = priority;
                     }
-                    return Ok(
-                        self.recompute_effective_priority() || self.sched_class() != old_class
-                    );
+                    self.recompute_effective_priority() || self.sched_class() != old_class
+                } else {
+                    let consumes_reservation = self.pi_boost_reservation == Some(key);
+                    if !consumes_reservation {
+                        // Preserve a different waiter's reserved slot. All boost
+                        // insertions pass through this method, so it cannot be stolen.
+                        let additional = 1 + usize::from(self.pi_boost_reservation.is_some());
+                        self.pi_boosts.try_reserve(additional).map_err(|_| ())?;
+                    }
+                    if non_native_rt
+                        && priority.donates_rt()
+                        && old_class != crate::sched_policy::SchedClass::RealTime
+                    {
+                        let _ =
+                            settle_exec_for_sched_param_locked_at(self, now_mono_ns, now_budget_ns);
+                    }
+                    self.pi_boosts.try_insert(key, priority).map_err(|_| ())?;
+                    if consumes_reservation {
+                        self.pi_boost_reservation = None;
+                    }
+                    self.recompute_effective_priority() || self.sched_class() != old_class
                 }
-
-                let consumes_reservation = self.pi_boost_reservation == Some(key);
-                if !consumes_reservation {
-                    // Preserve a different waiter's reserved slot. All boost
-                    // insertions pass through this method, so it cannot be stolen.
-                    let additional = 1 + usize::from(self.pi_boost_reservation.is_some());
-                    self.pi_boosts.try_reserve(additional).map_err(|_| ())?;
-                }
-                if non_native_rt
-                    && priority.donates_rt()
-                    && old_class != crate::sched_policy::SchedClass::RealTime
-                {
-                    let _ = settle_exec_for_sched_param_locked(self);
-                }
-                self.pi_boosts.try_insert(key, priority).map_err(|_| ())?;
-                if consumes_reservation {
-                    self.pi_boost_reservation = None;
-                }
-                Ok(self.recompute_effective_priority() || self.sched_class() != old_class)
             }
             None => {
                 self.cancel_pi_boost_reservation(&key);
@@ -14076,15 +14188,43 @@ impl Process {
                     // Settle local PI-boosted RT execution BEFORE removing the
                     // donation so boosted work reaches the local RT bandwidth window.
                     if non_native_rt && old_class == crate::sched_policy::SchedClass::RealTime {
-                        let _ = settle_exec_for_sched_param_locked(self);
+                        let _ =
+                            settle_exec_for_sched_param_locked_at(self, now_mono_ns, now_budget_ns);
                     }
                     let _ = self.pi_boosts.remove(&key);
-                    Ok(self.recompute_effective_priority() || self.sched_class() != old_class)
+                    self.recompute_effective_priority() || self.sched_class() != old_class
                 } else {
-                    Ok(false)
+                    return Ok(false);
                 }
             }
+        };
+        let new_class = self.sched_class();
+        if self.eevdf.is_exec_active() && self.on_cpu.load(Ordering::Acquire) {
+            let cpu_id = if current_pid() == Some(self.pid) {
+                cpu_local::current_cpu_id()
+            } else {
+                (self.last_cpu as usize).min(cpu_local::MAX_CPUS - 1)
+            };
+            let rt_now = crate::sched_policy::rt_clock_now_ns(now_mono_ns, now_budget_ns);
+            crate::sched_policy::refresh_pi_fallback_exec_state(self, cpu_id, rt_now);
+        } else if new_class != crate::sched_policy::SchedClass::RealTime {
+            self.exec_ext_mut().exec_pi_fallback_until_ns = 0;
         }
+        // Revalidate placed Fair/Idle residual virtual deadline upon PI donation
+        // removal or transition into Fair fallback (A4-MAJOR-04).
+        if non_native_rt
+            && (new_class != old_class || self.exec_ext().exec_pi_fallback_until_ns != 0)
+            && matches!(
+                crate::sched_policy::classify_task(self.sched_policy, false),
+                crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
+            )
+            && !self.eevdf.needs_vruntime_place
+        {
+            self.refresh_eevdf_weight();
+            self.eevdf.slice_remaining_ns = self.eevdf.slice_remaining_ns.min(self.eevdf.slice_ns);
+            self.eevdf.recompute_vdeadline_for_remaining();
+        }
+        Ok(changed)
     }
 
     /// PI: 记录 / 清除当前等待的 futex（用于链式 PI）
@@ -14233,7 +14373,7 @@ impl Process {
         self.wait_ticks = 0;
         self.wait_age_tick = now_tick;
         if !self.eevdf.is_exec_active() && !self.is_sleep_armed() {
-            self.eevdf.arm_exec(crate::time::monotonic_ns());
+            self.arm_exec_clock_now();
         }
     }
 
@@ -23412,14 +23552,14 @@ pub(crate) fn wait_for_ptrace_resume(pid: ProcessId, generation: u64) -> Option<
                             StopBarrierState::Wait => StopBarrierObservation::RetryOrSchedule,
                             StopBarrierState::Resumed => {
                                 if proc.eevdf.is_exec_parked() {
-                                    proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                                    proc.arm_exec_clock_now();
                                 }
                                 set_current_cpu_exec_parked(cpu_local::current_cpu_id(), false);
                                 StopBarrierObservation::Resumed
                             }
                             StopBarrierState::Fatal(code) => {
                                 if proc.eevdf.is_exec_parked() {
-                                    proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                                    proc.arm_exec_clock_now();
                                 }
                                 set_current_cpu_exec_parked(cpu_local::current_cpu_id(), false);
                                 StopBarrierObservation::Fatal(code)
@@ -23648,14 +23788,14 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
                             StopBarrierState::Wait => StopBarrierObservation::RetryOrSchedule,
                             StopBarrierState::Resumed => {
                                 if proc.eevdf.is_exec_parked() {
-                                    proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                                    proc.arm_exec_clock_now();
                                 }
                                 set_current_cpu_exec_parked(cpu_local::current_cpu_id(), false);
                                 StopBarrierObservation::Resumed
                             }
                             StopBarrierState::Fatal(code) => {
                                 if proc.eevdf.is_exec_parked() {
-                                    proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                                    proc.arm_exec_clock_now();
                                 }
                                 set_current_cpu_exec_parked(cpu_local::current_cpu_id(), false);
                                 StopBarrierObservation::Fatal(code)
@@ -24116,33 +24256,107 @@ pub struct CgroupDebtSnapshot {
     pub quota_sys_ns: u64,
     pub usage_ns: u64,
     pub usage_sys_ns: u64,
+    /// Originating cgroup ID for mode-only `(mode_user_ns, mode_sys_ns)` flush
+    /// (does NOT re-add `cpu_time_ns` or re-charge quota — B4-04 / C4-M4).
+    pub mode_cgid: crate::cgroup::CgroupId,
+    pub mode_user_ns: u64,
+    pub mode_sys_ns: u64,
+    /// Secondary originating cgroup ID if unresolved `remote_unclassified_ns`
+    /// belonged to a different cgroup than `mode_cgid`.
+    pub remote_mode_cgid: crate::cgroup::CgroupId,
+    pub remote_mode_user_ns: u64,
+    pub remote_mode_sys_ns: u64,
 }
 
-/// Take and zero both quota-bearing (`cpu_quota_debt_ns`, `cpu_quota_sys_debt_ns`)
-/// and usage-only (`cpu_usage_debt_ns`, `cpu_usage_sys_debt_ns`) deferred cgroup
-/// debts atomically under the held PCB lock.
+/// Take and zero quota-bearing, usage-only, and mode-only deferred cgroup
+/// debts atomically under the held PCB lock. Any still-unclassified remote
+/// execution is resolved against pending owner tick samples (via lock-free
+/// remote `TICK_DEBT` peek + `pending_sys_samples`) before finalizing so
+/// migration and exit land exact hierarchical `user_usec` / `system_usec` on
+/// the originating cgroup without double-charging `cpu_time_ns` or quota
+/// (B4-04 / A4-MINOR-02 / C4-M4).
 #[inline]
 pub fn take_cgroup_debts_locked(proc: &mut Process) -> CgroupDebtSnapshot {
+    const TICK_NS: u64 = 1_000_000;
+    let owner_cpu = if current_pid() == Some(proc.pid) {
+        cpu_local::current_cpu_id()
+    } else {
+        (proc.last_cpu as usize).min(cpu_local::MAX_CPUS - 1)
+    };
+    let (peek_user, peek_sys) = if proc.on_cpu.load(Ordering::Acquire) {
+        crate::scheduler_hook::peek_remote_tick_debt_samples(owner_cpu, proc.pid, proc.generation)
+    } else {
+        (0, 0)
+    };
+    let eff_sys_samples = peek_sys.saturating_add(proc.pending_sys_samples as u64);
+
     let cgid = proc.cpu_quota_debt_cgid;
     let quota_ns = proc.cpu_quota_debt_ns;
     let ext = proc.exec_ext_mut();
-    let snap = CgroupDebtSnapshot {
-        cgid,
-        quota_ns,
-        quota_sys_ns: ext.cpu_quota_sys_debt_ns.min(quota_ns),
-        usage_ns: ext.cpu_usage_debt_ns,
-        usage_sys_ns: ext.cpu_usage_sys_debt_ns.min(ext.cpu_usage_debt_ns),
+    let unclassified_quota = ext.cpu_quota_unclassified_debt_ns.min(quota_ns);
+    let base_quota_sys = ext.cpu_quota_sys_debt_ns.min(quota_ns);
+    let extra_quota_sys = if unclassified_quota > 0 && eff_sys_samples > 0 {
+        crate::sched_policy::compute_exec_sys_ns(
+            unclassified_quota,
+            TICK_NS,
+            peek_user,
+            eff_sys_samples,
+        )
+    } else {
+        0
     };
+    let quota_sys_ns = base_quota_sys.saturating_add(extra_quota_sys).min(quota_ns);
+    let usage_ns = ext.cpu_usage_debt_ns;
+    let usage_sys_ns = ext.cpu_usage_sys_debt_ns.min(usage_ns);
+
+    let mode_cgid = ext.mode_debt_cgid;
+    let mode_user_ns = ext.mode_debt_user_ns;
+    let mode_sys_ns = ext.mode_debt_sys_ns;
+
+    let remote_cgid = ext.remote_unclassified_cgid;
+    let remote_ns = ext.remote_unclassified_ns;
+    let (remote_mode_cgid, remote_mode_user_ns, remote_mode_sys_ns) = if remote_ns > 0 {
+        let sys_ns = if eff_sys_samples > 0 {
+            crate::sched_policy::compute_exec_sys_ns(remote_ns, TICK_NS, peek_user, eff_sys_samples)
+        } else {
+            0
+        };
+        let user_ns = remote_ns.saturating_sub(sys_ns);
+        (remote_cgid, user_ns, sys_ns)
+    } else {
+        (0, 0, 0)
+    };
+
     ext.cpu_quota_sys_debt_ns = 0;
+    ext.cpu_quota_unclassified_debt_ns = 0;
     ext.cpu_usage_debt_ns = 0;
     ext.cpu_usage_sys_debt_ns = 0;
+    ext.mode_debt_cgid = 0;
+    ext.mode_debt_user_ns = 0;
+    ext.mode_debt_sys_ns = 0;
+    ext.remote_unclassified_cgid = 0;
+    ext.remote_unclassified_ns = 0;
     proc.cpu_quota_debt_ns = 0;
-    snap
+
+    CgroupDebtSnapshot {
+        cgid,
+        quota_ns,
+        quota_sys_ns,
+        usage_ns,
+        usage_sys_ns,
+        mode_cgid,
+        mode_user_ns,
+        mode_sys_ns,
+        remote_mode_cgid,
+        remote_mode_user_ns,
+        remote_mode_sys_ns,
+    }
 }
 
 /// Synchronously flush a previously taken [`CgroupDebtSnapshot`] in process context,
-/// landing usage-only debt exclusively in hierarchical `cpuacct` and quota-bearing
-/// debt in both `cpuacct` and `cpu.max` while preserving user/system attribution.
+/// landing usage-only debt exclusively in hierarchical `cpuacct`, quota-bearing
+/// debt in both `cpuacct` and `cpu.max`, and mode-only attribution strictly in
+/// `cpu_user_ns` / `cpu_system_ns` without double-charging `cpu_time_ns` or quota.
 #[inline]
 pub fn flush_cgroup_debt_snapshot(debts: CgroupDebtSnapshot, now_ns: u64) {
     if debts.usage_ns > 0 {
@@ -24154,6 +24368,16 @@ pub fn flush_cgroup_debt_snapshot(debts: CgroupDebtSnapshot, now_ns: u64) {
             debts.quota_ns,
             debts.quota_sys_ns,
             now_ns,
+        );
+    }
+    if debts.mode_user_ns > 0 || debts.mode_sys_ns > 0 {
+        crate::cgroup::flush_cpu_mode_split(debts.mode_cgid, debts.mode_user_ns, debts.mode_sys_ns);
+    }
+    if debts.remote_mode_user_ns > 0 || debts.remote_mode_sys_ns > 0 {
+        crate::cgroup::flush_cpu_mode_split(
+            debts.remote_mode_cgid,
+            debts.remote_mode_user_ns,
+            debts.remote_mode_sys_ns,
         );
     }
 }
@@ -24403,7 +24627,7 @@ pub fn resume_current_exec_after_halt_process_ctx() {
     {
         x86_64::instructions::interrupts::without_interrupts(|| {
             if proc.eevdf.is_exec_parked() {
-                proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                proc.arm_exec_clock_now();
             }
             set_current_cpu_exec_parked(cpu_local::current_cpu_id(), false);
         });
@@ -24431,7 +24655,7 @@ pub fn rearm_current_exec_clock_process_ctx() {
     {
         x86_64::instructions::interrupts::without_interrupts(|| {
             if !proc.eevdf.is_exec_active() && !proc.is_sleep_armed() {
-                proc.eevdf.arm_exec(crate::time::monotonic_ns());
+                proc.arm_exec_clock_now();
             }
             set_current_cpu_exec_parked(cpu_local::current_cpu_id(), false);
         });
@@ -32764,7 +32988,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // (`AcqRel`) so whichever sibling observes `last_live == true`
             // sees complete group-level accounting data.
             let self_s = proc.sys_ticks as u64;
-            let self_u = proc.cpu_time.saturating_sub(self_s);
+            let self_u = proc.user_ticks();
             proc.thread_group.record_acct_member_ticks(self_u, self_s);
             fold_member_exit_signal_and_leader_locked(&proc, pid, exit_code, false);
             // G8: leave the live set exactly once. A leader that exits
@@ -32995,7 +33219,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             };
             detached_tracer = tracer_handoff_meta.map(|(tpid, tgen)| {
                 let self_s = proc.sys_ticks as u64;
-                let self_u = proc.cpu_time.saturating_sub(self_s);
+                let self_u = proc.user_ticks();
                 let (rep_u, rep_s, rep_maxrss) = if proc.tgid == pid {
                     let (eu, es) = proc.thread_group.exited_member_ticks();
                     let (cu, cs, cmax) = proc.thread_group.children_rusage();
@@ -33608,7 +33832,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                             && Arc::ptr_eq(&p.thread_group, &own_group)
                         {
                             let s = p.sys_ticks as u64;
-                            let u = p.cpu_time.saturating_sub(s);
+                            let u = p.user_ticks();
                             live_u = live_u.saturating_add(u);
                             live_s = live_s.saturating_add(s);
                         }
@@ -36982,7 +37206,7 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
                         let group = Arc::clone(&proc.thread_group);
                         if tgid != reaped_pid {
                             let s = proc.sys_ticks as u64;
-                            let u = proc.cpu_time.saturating_sub(s);
+                            let u = proc.user_ticks();
                             group.record_exited_member_ticks(u, s);
                         }
                         begin_reaping_identity(reaped_pid, tgid);
@@ -37052,7 +37276,7 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
                         let group = Arc::clone(&proc.thread_group);
                         if tgid != reaped_pid {
                             let s = proc.sys_ticks as u64;
-                            let u = proc.cpu_time.saturating_sub(s);
+                            let u = proc.user_ticks();
                             group.record_exited_member_ticks(u, s);
                         }
                         begin_reaping_identity(reaped_pid, tgid);
@@ -42646,6 +42870,7 @@ mod cap_clone_reconcile_tests {
             Arc::clone(&leader.sigactions),
             Arc::clone(&leader.fs),
             Arc::clone(&leader.credentials),
+            ExecAcctSlot::try_new(101).expect("sibling exec acct slot"),
             None,
         );
         assert_eq!(sibling.thread_group.acct_start_time_ms(), original_birth_ms);
