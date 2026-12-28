@@ -166,12 +166,15 @@ pub(crate) fn mark_pending_global_ns_retirement() {
     PENDING_GLOBAL_NS_RETIREMENT.store(true, Ordering::SeqCst);
 }
 
-/// Bounded post-unlock handoff using raw `TOPOLOGY.try_write()` (never
-/// recurses through `WriteGuard::drop()`). Paired with `SeqCst` fencing on
-/// `PENDING_GLOBAL_NS_RETIREMENT` so neither reader-unlock nor writer-unlock
-/// can miss a concurrent deferred namespace retirement.
+#[cfg(test)]
+pub(crate) static TEST_GLOBAL_RETIRE_DRAIN_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
+
+/// Guaranteed post-unlock handoff using raw `TOPOLOGY.try_write()` (never
+/// recurses through `WriteGuard::drop()`). Loops until either
+/// `PENDING_GLOBAL_NS_RETIREMENT` is clear or another active `TOPOLOGY` holder
+/// takes responsibility for re-checking upon its own guard drop.
 pub(crate) fn drain_pending_global_ns_retirement_after_unlock() {
-    for _ in 0..4 {
+    loop {
         core::sync::atomic::fence(Ordering::SeqCst);
         if !PENDING_GLOBAL_NS_RETIREMENT.load(Ordering::Acquire) {
             break;
@@ -199,6 +202,13 @@ pub(crate) fn drain_pending_global_ns_retirement_after_unlock() {
         TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
         // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
         STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
+        #[cfg(test)]
+        {
+            let hook = *TEST_GLOBAL_RETIRE_DRAIN_HOOK.lock();
+            if let Some(f) = hook {
+                f();
+            }
+        }
         drop(raw_lock);
     }
 }

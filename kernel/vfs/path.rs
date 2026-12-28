@@ -3361,8 +3361,11 @@ pub(crate) enum ViewLock<'a> {
     Borrowed(&'a MountView),
     Releasable {
         table: &'a NamespaceMountTable,
-        topo: Option<crate::topology::ReadGuard>,
+        // Drop `view` strictly BEFORE `topo: ReadGuard` so `ReadGuard::drop()`
+        // post-unlock namespace retirement handoff never executes while
+        // `table.view` is still locked.
         view: Option<spin::RwLockReadGuard<'a, MountView>>,
+        topo: Option<crate::topology::ReadGuard>,
         touched_blocking: bool,
         #[cfg(test)]
         parent_visits: usize,
