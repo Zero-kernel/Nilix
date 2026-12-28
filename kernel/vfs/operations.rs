@@ -9766,15 +9766,33 @@ impl Vfs {
                         return Err(FsError::NotSupported);
                     }
                     let current_victim = current.mount.fs.lookup(&current.inode, &name)?;
-                    if current_victim.ino() != victim.ino() {
-                        if let Some((exp_fs_id, exp_ino)) = expected_inode {
-                            if current.inode.fs_id() != exp_fs_id || current_victim.ino() != exp_ino
-                            {
-                                return Ok(());
-                            }
-                        } else {
-                            return Err(FsError::Again);
+                    if let Some((exp_fs_id, exp_ino)) = expected_inode {
+                        // Revalidate parent permissions, sticky bit, and Landlock
+                        // strictly under `topology::write_targeted()` on the
+                        // pinned kernel-backed directory so concurrent chmod/chown
+                        // or replacement between magic-link preflight and commit
+                        // cannot bypass authorization.
+                        let stat = current.inode.stat()?;
+                        let child = current_victim.stat()?;
+                        if !context.permits_on_mount(&current.mount, &stat, false, true, true) {
+                            return Err(FsError::PermDenied);
                         }
+                        Self::sticky(&context, &current.mount, &stat, &child)?;
+                        Self::landlock_check_path(
+                            &context,
+                            &view,
+                            &current,
+                            None,
+                            Self::landlock_remove_bit(child.mode.is_dir()),
+                        )?;
+                        if current_victim.ino() != victim.ino()
+                            && (current.inode.fs_id() != exp_fs_id
+                                || current_victim.ino() != exp_ino)
+                        {
+                            return Ok(());
+                        }
+                    } else if current_victim.ino() != victim.ino() {
+                        return Err(FsError::Again);
                     }
                     drop(victim);
                     (current, name, current_victim)
@@ -25023,8 +25041,8 @@ mod tests {
             )
             .expect("open /work/pacct");
 
-        // Build a FUSE directory FD on `/hung_fuse` directly from the mounted
-        // root inode (without triggering `wait_for_init()`).
+        // Build BOTH a FUSE directory FD and a mount-bound synthetic regular
+        // FUSE file FD on `/hung_fuse` directly (without triggering `wait_for_init()`).
         let hung_mount = vfs
             .lookup_using(
                 "/hung_fuse",
@@ -25041,10 +25059,30 @@ mod tests {
                 OpenFlags(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
                 false,
             );
+        let hung_reg_inode: Arc<dyn Inode> = hung_fuse
+            .get_or_create_inode(42, FileType::Regular)
+            .expect("synthetic hung fuse regular inode");
+        let hung_file_obj = PreparedFileHandle::try_new()
+            .expect("prepared fuse file handle")
+            .bind_mount_only_owned(hung_mount.mount.clone())
+            .finalize(hung_reg_inode, OpenFlags(OpenFlags::O_RDWR), true);
 
+        // Prepare all fallible filesystem/PCB state BEFORE publishing into
+        // `PROCESS_TABLE`, then install `ProcCleanup` immediately upon
+        // publication (restoring the previous `current_pid` on drop/unwind).
+        let root_dir = vfs
+            .lookup_using(
+                "/",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &context_at(&vfs, "/", "/", 0),
+            )
+            .expect("lookup /")
+            .directory_handle()
+            .expect("root directory handle");
         let name = kernel_core::process::ProcessNameSnapshot::from_parts("magic-acct", "");
         let proc_arc = kernel_core::process::Process::try_new_pcb(0, 1, name, 120).unwrap();
-        let (work_dir_fd, pacct_fd, hung_dir_fd) = {
+        let (work_dir_fd, pacct_fd, hung_dir_fd, hung_file_fd) = {
             let mut pcb = proc_arc.lock();
             let d = pcb
                 .allocate_fd_with_cloexec(work_dir_obj, false)
@@ -25055,8 +25093,33 @@ mod tests {
             let h = pcb
                 .allocate_fd_with_cloexec(hung_dir_obj, false)
                 .expect("alloc hung_dir_fd");
-            (d, p, h)
+            let f = pcb
+                .allocate_fd_with_cloexec(hung_file_obj, false)
+                .expect("alloc hung_file_fd");
+            let _ = pcb.fs.replace(kernel_core::fs_context::FsContextState {
+                root: Some(Arc::clone(&root_dir)),
+                cwd: Some(root_dir),
+                chrooted: false,
+                generation: 1,
+            });
+            (d, p, h, f)
         };
+        struct ProcCleanup {
+            slot: usize,
+            prev_pid: Option<kernel_core::process::ProcessId>,
+        }
+        impl Drop for ProcCleanup {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test cleanup)
+            fn drop(&mut self) {
+                kernel_core::process::set_current_pid(self.prev_pid);
+                let taken = {
+                    let mut table = kernel_core::process::PROCESS_TABLE.lock();
+                    table.get_mut(self.slot).and_then(Option::take)
+                };
+                drop(taken);
+            }
+        }
+        let prev_pid = kernel_core::process::current_pid();
         let pid = {
             let mut table = kernel_core::process::PROCESS_TABLE.lock();
             if table.is_empty() {
@@ -25064,44 +25127,17 @@ mod tests {
             }
             let slot = table.len();
             table.try_push(Some(Arc::clone(&proc_arc))).unwrap();
-            {
-                let mut pcb = proc_arc.lock();
-                pcb.pid = slot;
-                pcb.tgid = slot;
-                pcb.state = kernel_core::process::ProcessState::Running;
-                let root_dir = vfs
-                    .lookup_using(
-                        "/",
-                        ResolveFlags::empty(),
-                        FinalLink::Follow,
-                        &context_at(&vfs, "/", "/", 0),
-                    )
-                    .unwrap()
-                    .directory_handle()
-                    .unwrap();
-                let _ = pcb.fs.replace(kernel_core::fs_context::FsContextState {
-                    root: Some(Arc::clone(&root_dir)),
-                    cwd: Some(root_dir),
-                    chrooted: false,
-                    generation: 1,
-                });
-            }
+            let mut pcb = proc_arc.lock();
+            pcb.pid = slot;
+            pcb.tgid = slot;
+            pcb.state = kernel_core::process::ProcessState::Running;
             slot
         };
+        let _cleanup = ProcCleanup {
+            slot: pid,
+            prev_pid,
+        };
         kernel_core::process::set_current_pid(Some(pid));
-        struct ProcCleanup(usize);
-        impl Drop for ProcCleanup {
-            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test cleanup)
-            fn drop(&mut self) {
-                kernel_core::process::set_current_pid(None);
-                let taken = {
-                    let mut table = kernel_core::process::PROCESS_TABLE.lock();
-                    table.get_mut(self.0).and_then(Option::take)
-                };
-                drop(taken);
-            }
-        }
-        let _cleanup = ProcCleanup(pid);
 
         // 1. Positive `open_acct_target` via `/proc/self/fd/<N>` and `/dev/fd/<N>`
         //    on an eligible kernel-backed RamFS regular file.
@@ -25116,16 +25152,31 @@ mod tests {
             .expect("acct via /dev/fd/<N> on RamFS must succeed");
         drop(opened_dev);
 
-        // 2. Negative `open_acct_target` via `/proc/self/fd/<hung_dir_fd>` and
+        // 2. Negative `open_acct_target` via `/proc/self/fd/<hung_file_fd>`,
+        //    `/dev/fd/<hung_file_fd>`, `/proc/self/fd/<hung_dir_fd>`, and
         //    `/dev/fd/<hung_dir_fd>/pacct`: must reject with `PermDenied` without
         //    issuing any FUSE RPCs (protected by watchdog).
+        let proc_hung_file = alloc::format!("/proc/self/fd/{}", hung_file_fd);
+        let dev_hung_file = alloc::format!("/dev/fd/{}", hung_file_fd);
         let proc_hung_dir = alloc::format!("/proc/self/fd/{}", hung_dir_fd);
         let dev_hung_child = alloc::format!("/dev/fd/{}/pacct", hung_dir_fd);
+        assert_eq!(
+            vfs.open_acct_target_with_context(&proc_hung_file, context_at(&vfs, "/", "/", 0))
+                .err(),
+            Some(FsError::PermDenied),
+            "acct via /proc/self/fd/<N> targeting hung FUSE regular file must fail closed with PermDenied"
+        );
+        assert_eq!(
+            vfs.open_acct_target_with_context(&dev_hung_file, context_at(&vfs, "/", "/", 0))
+                .err(),
+            Some(FsError::PermDenied),
+            "acct via /dev/fd/<N> targeting hung FUSE regular file must fail closed with PermDenied"
+        );
         assert_eq!(
             vfs.open_acct_target_with_context(&proc_hung_dir, context_at(&vfs, "/", "/", 0))
                 .err(),
             Some(FsError::PermDenied),
-            "acct via /proc/self/fd/<N> targeting hung FUSE must fail closed with PermDenied"
+            "acct via /proc/self/fd/<N> targeting hung FUSE dir must fail closed with PermDenied"
         );
         assert_eq!(
             vfs.open_acct_target_with_context(&dev_hung_child, context_at(&vfs, "/", "/", 0))

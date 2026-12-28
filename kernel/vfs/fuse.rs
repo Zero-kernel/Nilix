@@ -529,7 +529,11 @@ impl FuseFs {
     }
 
     #[cfg(test)]
-    fn get_or_create_inode(&self, nodeid: u64, ftype: FileType) -> Result<Arc<FuseInode>, FsError> {
+    pub(crate) fn get_or_create_inode(
+        &self,
+        nodeid: u64,
+        ftype: FileType,
+    ) -> Result<Arc<FuseInode>, FsError> {
         let forget = self.reserve_forget_slot()?;
         self.get_or_create_inode_with_reservation(nodeid, ftype, forget)
     }

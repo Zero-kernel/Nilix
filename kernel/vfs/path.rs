@@ -5247,6 +5247,9 @@ fn resolve_at_inner(
                     return Err(FsError::CrossDev);
                 }
                 current = locks.view().canonical_same_mount(&magic_handle.target)?;
+                locks.reject_if_userspace_blocking_disallowed(
+                    current.mount.fs.is_userspace_blocking(),
+                )?;
                 if clear_expire {
                     current.mount.clear_expire_mark();
                 }
@@ -5310,6 +5313,9 @@ fn resolve_at_inner(
                     return Err(FsError::CrossDev);
                 }
                 current = target;
+                locks.reject_if_userspace_blocking_disallowed(
+                    current.mount.fs.is_userspace_blocking(),
+                )?;
                 if clear_expire {
                     current.mount.clear_expire_mark();
                 }
@@ -5327,10 +5333,10 @@ fn resolve_at_inner(
             // FIFO/device targets) or a non-symlink special/anonymous inode (e.g.
             // `memfd_create` for `runc` `execve("/proc/self/fd/N")`, pipes, PTYs).
             // Unwrap any per-open directory wrapper (e.g. FUSE/VirtIO-FS)
-            // strictly INSIDE the lock-free `with_released_if` closure so
-            // dropping the last strong reference to the wrapper can never
-            // issue a blocking `FUSE_RELEASEDIR` while topology or mount-view
-            // locks are held.
+            // strictly INSIDE the lock-free `with_released_for_magic_fd`
+            // closure so dropping the last strong reference to the wrapper can
+            // never issue a blocking `FUSE_RELEASEDIR` while topology or
+            // mount-view locks are held.
             let unwrap_magic_target = |target: crate::devfs::DevFdMagicTarget| match target {
                 crate::devfs::DevFdMagicTarget::VfsPath {
                     mount,
