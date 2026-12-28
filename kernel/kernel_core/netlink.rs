@@ -26,6 +26,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use mm::resource_ledger::{
+    LedgerError, LedgerGuard, OwnerKey, QuotaPolicy, ResourceClass, ResourceLedger,
+    ResourcePrincipal, UNMAPPED_HOST_UID,
+};
 use mm::{
     arc_charge_bytes, try_reserve_heap, AdmittedDeque, AdmittedMap, AdmittedString, AdmittedVec,
     HeapCharge, HeapClass,
@@ -264,6 +268,10 @@ const RT_AF_INET: u8 = 2;
 
 /// Maximum live Netlink sockets globally.
 const MAX_NETLINK_SOCKETS: usize = 2048;
+/// Maximum live Netlink sockets per unprivileged host UID (1/4 of global cap, #449).
+pub const MAX_NETLINK_SOCKETS_PER_UID: usize = MAX_NETLINK_SOCKETS / 4;
+/// Global Netlink socket slots reserved for host root (UID 0).
+pub const NETLINK_ROOT_RESERVE_SOCKETS: usize = 128;
 /// Maximum queued response datagrams per Netlink socket.
 const MAX_NETLINK_RX_MSGS: usize = 64;
 /// Maximum total queued bytes per Netlink socket (128 KiB).
@@ -408,6 +416,8 @@ pub struct NetlinkSocketState {
     /// time (required alongside the current caller for `NETLINK_AUDIT`
     /// multicast group subscriptions).
     pub opener_audit_read: bool,
+    /// Host UID charged in `NETLINK_TABLE.uid_counts` (`u32::MAX` for unmapped userns UIDs).
+    quota_host_uid: u32,
     pub sock_type: u32,
     pub protocol: u32,
     pub port_id: AtomicU32,
@@ -685,10 +695,103 @@ impl NetlinkSocketState {
     }
 }
 
+/// Shared S7 ledger for `AF_NETLINK` socket quotas (effective host UID,
+/// `NETLINK_ROOT_RESERVE_SOCKETS` reserved exclusively for initial-`user_ns` host root).
+static NETLINK_SOCKET_LEDGER: ResourceLedger =
+    ResourceLedger::new(ResourceClass::NetlinkSocket, HeapClass::SocketObject);
+
+const NETLINK_SOCKET_POLICY: QuotaPolicy = QuotaPolicy::global_with_root_reserve(
+    MAX_NETLINK_SOCKETS as u64,
+    NETLINK_ROOT_RESERVE_SOCKETS as u64,
+    MAX_NETLINK_SOCKETS_PER_UID as u64,
+);
+
+#[inline]
+fn map_netlink_ledger_err(err: LedgerError) -> SyscallError {
+    match err {
+        LedgerError::OutOfMemory => SyscallError::ENOMEM,
+        _ => SyscallError::ENFILE,
+    }
+}
+
+struct RegisteredNetlink<'a> {
+    sock: Arc<NetlinkSocketState>,
+    _quota: LedgerGuard<'a>,
+}
+
+struct NetlinkSocketTable<'a> {
+    sockets: AdmittedMap<u64, RegisteredNetlink<'a>>,
+    ledger: &'a ResourceLedger,
+}
+
+impl<'a> NetlinkSocketTable<'a> {
+    const fn new(ledger: &'a ResourceLedger) -> Self {
+        Self {
+            sockets: AdmittedMap::new(HeapClass::SocketObject),
+            ledger,
+        }
+    }
+
+    #[cfg(test)]
+    fn uid_count(&self, host_uid: u32) -> usize {
+        self.ledger.owner_used(OwnerKey::EffectiveHostUid(host_uid)) as usize
+    }
+
+    #[cfg(test)]
+    fn check_socket_quota(
+        total_live: usize,
+        uid_live: usize,
+        host_uid: u32,
+    ) -> Result<(), SyscallError> {
+        let principal = ResourcePrincipal::effective_host_uid(host_uid, true);
+        ResourceLedger::check_policy_only(
+            total_live as u64,
+            uid_live as u64,
+            principal,
+            1,
+            NETLINK_SOCKET_POLICY,
+        )
+        .map_err(map_netlink_ledger_err)
+    }
+
+    fn try_register(&mut self, id: u64, sock: Arc<NetlinkSocketState>) -> Result<(), SyscallError> {
+        let host_uid = sock.quota_host_uid;
+        let in_initial_user_ns = host_uid != UNMAPPED_HOST_UID && sock.user_ns.is_root();
+        let principal = ResourcePrincipal::effective_host_uid(host_uid, in_initial_user_ns);
+        self.ledger
+            .check_reserve(principal, 1, NETLINK_SOCKET_POLICY)
+            .map_err(map_netlink_ledger_err)?;
+        let prepared = self
+            .sockets
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let quota = self
+            .ledger
+            .try_reserve(principal, 1, NETLINK_SOCKET_POLICY)
+            .map_err(map_netlink_ledger_err)?;
+        if let Some(p) = prepared {
+            let _ = self.sockets.install_prepared_deferred(p);
+        }
+        self.sockets
+            .insert_unique_reserved(
+                id,
+                RegisteredNetlink {
+                    sock,
+                    _quota: quota,
+                },
+            )
+            .map_err(|_| SyscallError::ENOMEM)
+    }
+
+    fn unregister(&mut self, id: u64) -> Option<Arc<NetlinkSocketState>> {
+        self.sockets.remove(&id).map(|entry| entry.sock)
+    }
+}
+
 static NEXT_NETLINK_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_AUTO_VETH_SEQ: AtomicU64 = AtomicU64::new(0);
-static NETLINK_TABLE: RwLock<AdmittedMap<u64, Arc<NetlinkSocketState>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::SocketObject));
+static NETLINK_TABLE: RwLock<NetlinkSocketTable<'static>> =
+    RwLock::new(NetlinkSocketTable::new(&NETLINK_SOCKET_LEDGER));
 
 fn alloc_netlink_id() -> Result<u64, SyscallError> {
     NEXT_NETLINK_ID
@@ -736,7 +839,8 @@ pub fn broadcast_netlink_group(protocol: u32, net_ns_id: u64, group_bit: u32, pa
         let mut max_seen_id = after_id;
         {
             let table = NETLINK_TABLE.read();
-            for (&id, sock) in table.iter() {
+            for (&id, entry) in table.sockets.iter() {
+                let sock = &entry.sock;
                 if id <= after_id {
                     continue;
                 }
@@ -836,23 +940,18 @@ pub(crate) fn broadcast_drained_vlans(ns_id: u64, drained: &net::vlan::DrainedVl
 }
 
 /// Global `NETLINK_AUDIT` subsystem status state.
+///
+/// Dynamic ring counters (`backlog_limit`, `backlog`, `lost`) are queried
+/// directly from `audit::netlink_status()` so `AUDIT_GET` always reflects the
+/// live audit ring rather than stale shadow copies.
 struct AuditNetlinkState {
+    /// `1` = enabled, `2` = immutable locked until reboot.
     enabled: u32,
-    failure: u32,
-    pid: u32,
-    rate_limit: u32,
-    backlog_limit: u32,
-    lost: u32,
     user_events_logged: u64,
 }
 
 static AUDIT_NETLINK_STATE: Mutex<AuditNetlinkState> = Mutex::new(AuditNetlinkState {
     enabled: 1,
-    failure: 1, // AUDIT_FAIL_PRINTK
-    pid: 0,
-    rate_limit: 0,
-    backlog_limit: 64,
-    lost: 0,
     user_events_logged: 0,
 });
 
@@ -875,7 +974,7 @@ pub fn create_netlink_socket(
 }
 
 /// Create and register a new `AF_NETLINK` socket bound to `net_ns` and `user_ns`
-/// with the opener's captured capability snapshot.
+/// with the opener's captured capability snapshot (charged to host root UID 0).
 pub fn create_netlink_socket_in_user_ns(
     net_ns: Arc<NetNamespace>,
     user_ns: Arc<crate::user_namespace::UserNamespace>,
@@ -884,6 +983,31 @@ pub fn create_netlink_socket_in_user_ns(
     status_flags: u32,
     opener_caps: NetlinkCallerCaps,
     opener_audit_read: bool,
+) -> Result<Arc<NetlinkSocketState>, SyscallError> {
+    create_netlink_socket_for_host_uid(
+        net_ns,
+        user_ns,
+        sock_type,
+        protocol,
+        status_flags,
+        opener_caps,
+        opener_audit_read,
+        Some(0),
+    )
+}
+
+/// Create and register a new `AF_NETLINK` socket charged against the opener's
+/// host-mapped UID (`None` maps to non-root bucket `u32::MAX`) (#449).
+#[allow(clippy::too_many_arguments)]
+pub fn create_netlink_socket_for_host_uid(
+    net_ns: Arc<NetNamespace>,
+    user_ns: Arc<crate::user_namespace::UserNamespace>,
+    sock_type: u32,
+    protocol: u32,
+    status_flags: u32,
+    opener_caps: NetlinkCallerCaps,
+    opener_audit_read: bool,
+    opener_host_uid: Option<u32>,
 ) -> Result<Arc<NetlinkSocketState>, SyscallError> {
     if !is_supported_netlink_protocol(protocol) {
         return Err(SyscallError::EPROTONOSUPPORT);
@@ -904,6 +1028,7 @@ pub fn create_netlink_socket_in_user_ns(
         user_ns,
         opener_caps,
         opener_audit_read,
+        quota_host_uid: opener_host_uid.unwrap_or(u32::MAX),
         sock_type,
         protocol,
         port_id: AtomicU32::new(0),
@@ -920,24 +1045,22 @@ pub fn create_netlink_socket_in_user_ns(
     })
     .map_err(|_| SyscallError::ENOMEM)?;
 
-    let mut table = NETLINK_TABLE.write();
-    if table.len() >= MAX_NETLINK_SOCKETS {
-        return Err(SyscallError::ENFILE);
-    }
-    table
-        .try_insert(id, Arc::clone(&sock))
-        .map_err(|_| SyscallError::ENOMEM)?;
+    NETLINK_TABLE.write().try_register(id, Arc::clone(&sock))?;
     Ok(sock)
 }
 
 /// Look up a live `NetlinkSocketState` by ID.
 pub fn get_netlink_socket(id: u64) -> Option<Arc<NetlinkSocketState>> {
-    NETLINK_TABLE.read().get(&id).cloned()
+    NETLINK_TABLE
+        .read()
+        .sockets
+        .get(&id)
+        .map(|entry| Arc::clone(&entry.sock))
 }
 
 /// Remove a Netlink socket from the global registry on final `close()`.
 pub fn close_netlink_socket(id: u64) {
-    let removed = NETLINK_TABLE.write().remove(&id);
+    let removed = NETLINK_TABLE.write().unregister(id);
     drop(removed);
     crate::epoll::detach_watches_for_wait_key(crate::wait_key::WaitKey::NetlinkSocket(id));
     crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::NetlinkSocket(id));
@@ -1875,7 +1998,7 @@ pub fn handle_netlink_send_with_caps(
 }
 
 // ============================================================================
-// NETLINK_NETFILTER (`nf_tables`) & Legacy `iptables` Control-Plane Bridge
+// NETLINK_NETFILTER (`nf_tables`) Control-Plane Bridge
 // ============================================================================
 
 const MAX_NFT_NAMESPACES: usize = 64;
@@ -3003,207 +3126,13 @@ fn handle_nfnetlink_request(
     }
 }
 
-// ============================================================================
-// Legacy `iptables` (`SOL_IP` `IPT_SO_*`) Per-NetNS Table Store
-// ============================================================================
-
-/// Linux x86_64 `struct ipt_getinfo` byte size (32 + 4 + 20 + 20 + 4 + 4).
-pub const IPT_GETINFO_LEN: usize = 84;
-/// Linux x86_64 `struct ipt_get_entries` header size (32 + 4 + 4 pad).
-pub const IPT_GET_ENTRIES_HDR_LEN: usize = 40;
-/// Linux x86_64 `struct ipt_replace` header size (32 + 4*3 + 20 + 20 + 4 + 8).
-pub const IPT_REPLACE_HDR_LEN: usize = 96;
-/// Maximum accepted `ipt_replace.entries` blob size per table (64 KiB).
-pub const MAX_IPT_BLOB_BYTES: usize = 64 * 1024;
-
-struct IptTableBlob {
-    valid_hooks: u32,
-    hook_entry: [u32; 5],
-    underflow: [u32; 5],
-    num_entries: u32,
-    entries: AdmittedVec<u8>,
-}
-
-static IPT_TABLES: RwLock<AdmittedMap<(u64, u8), IptTableBlob>> =
-    RwLock::new(AdmittedMap::new(HeapClass::NetnsConfig));
-
-fn ipt_table_id(name: &str) -> Option<(u8, u32)> {
-    match name {
-        // filter: NF_INET_LOCAL_IN (1) | FORWARD (2) | LOCAL_OUT (3)
-        "filter" => Some((0, (1 << 1) | (1 << 2) | (1 << 3))),
-        // nat: PREROUTING (0) | INPUT (1) | OUTPUT (3) | POSTROUTING (4)
-        "nat" => Some((1, (1 << 0) | (1 << 1) | (1 << 3) | (1 << 4))),
-        // mangle: all 5 hooks
-        "mangle" => Some((2, 0x1f)),
-        // raw: PREROUTING (0) | OUTPUT (3)
-        "raw" => Some((3, (1 << 0) | (1 << 3))),
-        _ => None,
-    }
-}
-
-fn cstr_from_fixed(buf: &[u8]) -> Result<&str, SyscallError> {
-    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-    core::str::from_utf8(&buf[..end]).map_err(|_| SyscallError::EINVAL)
-}
-
-/// Populate `struct ipt_getinfo` (84 bytes) for `ns_id` from the table name in `buf[0..32]`.
-pub fn ipt_get_info(ns_id: u64, buf: &mut [u8; IPT_GETINFO_LEN]) -> Result<(), SyscallError> {
-    let name = cstr_from_fixed(&buf[..32])?;
-    let (tid, default_hooks) = ipt_table_id(name).ok_or(SyscallError::ENOENT)?;
-    let map = IPT_TABLES.read();
-    if let Some(blob) = map.get(&(ns_id, tid)) {
-        buf[32..36].copy_from_slice(&blob.valid_hooks.to_ne_bytes());
-        for i in 0..5 {
-            buf[36 + i * 4..40 + i * 4].copy_from_slice(&blob.hook_entry[i].to_ne_bytes());
-            buf[56 + i * 4..60 + i * 4].copy_from_slice(&blob.underflow[i].to_ne_bytes());
-        }
-        buf[76..80].copy_from_slice(&blob.num_entries.to_ne_bytes());
-        buf[80..84].copy_from_slice(&(blob.entries.len() as u32).to_ne_bytes());
-    } else {
-        buf[32..36].copy_from_slice(&default_hooks.to_ne_bytes());
-        buf[36..76].fill(0);
-        let default_entries = if tid == 1 {
-            net::nat::nat_rule_count(ns_id) as u32
-        } else {
-            net::firewall::try_firewall_table_for_ns(ns_id)
-                .map(|fw| fw.rule_count() as u32)
-                .unwrap_or(0)
-        };
-        buf[76..80].copy_from_slice(&default_entries.to_ne_bytes());
-        buf[80..84].copy_from_slice(&0u32.to_ne_bytes());
-    }
-    Ok(())
-}
-
-/// Copy the stored `entries` blob for table `name` in `ns_id` into `out_entries`.
-/// Returns the actual number of bytes written.
-pub fn ipt_get_entries(
-    ns_id: u64,
-    name_buf: &[u8; 32],
-    requested_size: usize,
-    out_entries: &mut [u8],
-) -> Result<usize, SyscallError> {
-    let name = cstr_from_fixed(name_buf)?;
-    let (tid, _) = ipt_table_id(name).ok_or(SyscallError::ENOENT)?;
-    let map = IPT_TABLES.read();
-    let Some(blob) = map.get(&(ns_id, tid)) else {
-        if requested_size == 0 {
-            return Ok(0);
-        }
-        return Err(SyscallError::EINVAL);
-    };
-    let len = blob.entries.len();
-    if requested_size != len || out_entries.len() < len {
-        return Err(SyscallError::EINVAL);
-    }
-    out_entries[..len].copy_from_slice(blob.entries.as_slice());
-    Ok(len)
-}
-
-/// Store a validated `struct ipt_replace` blob for `ns_id`.
-pub fn ipt_set_replace(
-    ns_id: u64,
-    hdr: &[u8; IPT_REPLACE_HDR_LEN],
-    entries: &[u8],
-) -> Result<(), SyscallError> {
-    let name = cstr_from_fixed(&hdr[..32])?;
-    let (tid, default_hooks) = ipt_table_id(name).ok_or(SyscallError::ENOENT)?;
-    let valid_hooks = u32::from_ne_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
-    let num_entries = u32::from_ne_bytes([hdr[36], hdr[37], hdr[38], hdr[39]]);
-    let size = u32::from_ne_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]) as usize;
-    if size > MAX_IPT_BLOB_BYTES || entries.len() != size {
-        return Err(SyscallError::EINVAL);
-    }
-    let mut hook_entry = [0u32; 5];
-    let mut underflow = [0u32; 5];
-    for i in 0..5 {
-        hook_entry[i] = u32::from_ne_bytes([
-            hdr[44 + i * 4],
-            hdr[45 + i * 4],
-            hdr[46 + i * 4],
-            hdr[47 + i * 4],
-        ]);
-        underflow[i] = u32::from_ne_bytes([
-            hdr[64 + i * 4],
-            hdr[65 + i * 4],
-            hdr[66 + i * 4],
-            hdr[67 + i * 4],
-        ]);
-    }
-    let stored_entries = admitted_netns_bytes(entries)?;
-    let blob = IptTableBlob {
-        valid_hooks: if valid_hooks != 0 {
-            valid_hooks
-        } else {
-            default_hooks
-        },
-        hook_entry,
-        underflow,
-        num_entries,
-        entries: stored_entries,
-    };
-    let mut map = IPT_TABLES.write();
-    if map.get(&(ns_id, tid)).is_none() && map.len() >= MAX_NFT_NAMESPACES * 4 {
-        return Err(SyscallError::ENOSPC);
-    }
-    map.try_insert((ns_id, tid), blob)
-        .map_err(|_| SyscallError::ENOMEM)?;
-    Ok(())
-}
-
-/// Reclaim all per-namespace `nf_tables` and legacy `iptables` control-plane
-/// entries when a child `NetNamespace` is destroyed so `MAX_NFT_NAMESPACES`
-/// never leaks across container lifecycles.
+/// Reclaim per-namespace `nf_tables` state when a child network namespace is destroyed.
+///
+/// Legacy `ip_tables` (`SOL_IP` `IPT_SO_*`) options have no kernel table store and are
+/// rejected fail-closed with `ENOPROTOOPT` at `setsockopt`/`getsockopt` dispatch.
 pub(crate) fn netfilter_drain_ns(ns_id: u64) {
     let _ = NFT_STATE.write().remove(&ns_id);
     net::nftables::remove_ns(ns_id);
-    let mut ipt = IPT_TABLES.write();
-    for tid in 0u8..4 {
-        let _ = ipt.remove(&(ns_id, tid));
-    }
-}
-
-/// Check whether an iptables match/target revision is supported (`IPT_SO_GET_REVISION_*`).
-pub fn ipt_check_revision(
-    is_target: bool,
-    name_buf: &[u8],
-    revision: u8,
-) -> Result<(), SyscallError> {
-    let name = cstr_from_fixed(name_buf)?;
-    let supported = if is_target {
-        matches!(
-            name,
-            "" | "standard"
-                | "ACCEPT"
-                | "DROP"
-                | "RETURN"
-                | "REJECT"
-                | "MASQUERADE"
-                | "DNAT"
-                | "SNAT"
-                | "REDIRECT"
-                | "MARK"
-                | "LOG"
-        ) && revision <= 2
-    } else {
-        matches!(
-            name,
-            "" | "tcp"
-                | "udp"
-                | "icmp"
-                | "comment"
-                | "conntrack"
-                | "state"
-                | "addrtype"
-                | "multiport"
-                | "mark"
-        ) && revision <= 3
-    };
-    if supported {
-        Ok(())
-    } else {
-        Err(SyscallError::ENOENT)
-    }
 }
 
 // ============================================================================
@@ -3341,6 +3270,30 @@ fn handle_genl_request(
 // NETLINK_AUDIT Request Dispatch
 // ============================================================================
 
+/// Prepare a replacement audit ring backlog buffer and acquire a full-budget
+/// transient heap reservation strictly outside `AUDIT_NETLINK_STATE` / `AUDIT_RING`.
+///
+/// Reserving the full runtime audit-ring allowance (`mm::runtime_audit_ring_bytes()`)
+/// ensures that even when multiple resizes overlap (one caller holding a large
+/// displaced ring while another installs a new ring and releases its reservation),
+/// live ring storage never exceeds `fixed_floor + sum(active reservations)`.
+fn prepare_audit_backlog_replacement(
+    backlog_limit: u32,
+) -> Result<(audit::PreparedAuditBacklogBuffer, mm::HeapReservation), SyscallError> {
+    let ring_budget_bytes = mm::runtime_audit_ring_bytes();
+    let max_cap = audit::max_capacity_for_bytes(ring_budget_bytes).max(1);
+    let effective_cap = if backlog_limit == 0 {
+        max_cap
+    } else {
+        (backlog_limit as usize).clamp(1, max_cap)
+    };
+    let peak_res = mm::try_reserve_heap(mm::HeapClass::CoreProcess, ring_budget_bytes)
+        .map_err(|_| SyscallError::ENOMEM)?;
+    let (buf, _effective_cap) =
+        audit::prepare_backlog_buffer(effective_cap, max_cap).map_err(|_| SyscallError::ENOMEM)?;
+    Ok((buf, peak_res))
+}
+
 fn handle_audit_request(
     sock: &NetlinkSocketState,
     hdr: &ParsedNlHdr,
@@ -3353,24 +3306,34 @@ fn handle_audit_request(
             if !caps.audit_control {
                 return Err(SyscallError::EPERM);
             }
-            let st = AUDIT_NETLINK_STATE.lock();
+            // Query live audit ring counters outside `AUDIT_NETLINK_STATE` lock.
+            let live_stats = audit::netlink_status().ok();
+            let st_enabled = AUDIT_NETLINK_STATE.lock().enabled;
+            let (enabled, backlog_limit, lost, backlog) = match live_stats {
+                Some(s) => (
+                    st_enabled,
+                    s.capacity.min(u64::from(u32::MAX)) as u32,
+                    s.dropped_events.min(u64::from(u32::MAX)) as u32,
+                    s.buffered_events.min(u64::from(u32::MAX)) as u32,
+                ),
+                None => (0u32, 0u32, 0u32, 0u32),
+            };
             let mut b = NlMsgBuilder::new();
             let start = b.begin_msg(AUDIT_GET, 0, hdr.nlmsg_seq, port_id)?;
             let mut status = [0u8; AUDIT_STATUS_LEN];
             status[0..4].copy_from_slice(&0u32.to_ne_bytes()); // mask
-            status[4..8].copy_from_slice(&st.enabled.to_ne_bytes());
-            status[8..12].copy_from_slice(&st.failure.to_ne_bytes());
-            status[12..16].copy_from_slice(&st.pid.to_ne_bytes());
-            status[16..20].copy_from_slice(&st.rate_limit.to_ne_bytes());
-            status[20..24].copy_from_slice(&st.backlog_limit.to_ne_bytes());
-            status[24..28].copy_from_slice(&st.lost.to_ne_bytes());
-            status[28..32].copy_from_slice(&0u32.to_ne_bytes()); // backlog
+            status[4..8].copy_from_slice(&enabled.to_ne_bytes());
+            status[8..12].copy_from_slice(&1u32.to_ne_bytes()); // AUDIT_FAIL_PRINTK
+            status[12..16].copy_from_slice(&0u32.to_ne_bytes()); // pid (unimplemented)
+            status[16..20].copy_from_slice(&0u32.to_ne_bytes()); // rate_limit (unimplemented)
+            status[20..24].copy_from_slice(&backlog_limit.to_ne_bytes());
+            status[24..28].copy_from_slice(&lost.to_ne_bytes());
+            status[28..32].copy_from_slice(&backlog.to_ne_bytes());
             status[32..36].copy_from_slice(&0u32.to_ne_bytes()); // feature_bitmap
             status[36..40].copy_from_slice(&0u32.to_ne_bytes()); // backlog_wait_time
             status[40..44].copy_from_slice(&0u32.to_ne_bytes()); // backlog_wait_time_actual
             b.push_bytes(&status)?;
             b.finish_msg(start)?;
-            drop(st);
             sock.enqueue_response(b.into_vec())?;
             Ok(())
         }
@@ -3384,42 +3347,53 @@ fn handle_audit_request(
             }
             let mask = u32::from_ne_bytes([body[0], body[1], body[2], body[3]]);
             let enabled = u32::from_ne_bytes([body[4], body[5], body[6], body[7]]);
-            let failure = u32::from_ne_bytes([body[8], body[9], body[10], body[11]]);
-            let pid = u32::from_ne_bytes([body[12], body[13], body[14], body[15]]);
-            let rate_limit = u32::from_ne_bytes([body[16], body[17], body[18], body[19]]);
             let backlog_limit = u32::from_ne_bytes([body[20], body[21], body[22], body[23]]);
 
+            const SUPPORTED_AUDIT_STATUS_MASK: u32 =
+                AUDIT_STATUS_ENABLED | AUDIT_STATUS_BACKLOG_LIMIT;
             const LOCKED_MUTATION_MASK: u32 = AUDIT_STATUS_ENABLED
                 | AUDIT_STATUS_FAILURE
                 | AUDIT_STATUS_PID
                 | AUDIT_STATUS_RATE_LIMIT
                 | AUDIT_STATUS_BACKLOG_LIMIT;
-            // Validate all requested fields BEFORE allocating or mutating state
-            // so a failed `AUDIT_SET` is completely atomic (e.g. cannot lock
-            // `enabled = 2` on EINVAL or ENOMEM).
+
+            // Validate all requested fields and pre-allocate replacement storage
+            // plus any ACK payload BEFORE mutating `AUDIT_NETLINK_STATE` or the
+            // audit ring so validation/allocation failures never partially commit.
+            // Final socket enqueue (`enqueue_response`) remains fallible after commit.
             if (mask & AUDIT_STATUS_ENABLED) != 0 && enabled > 2 {
                 return Err(SyscallError::EINVAL);
             }
-            if (mask & AUDIT_STATUS_FAILURE) != 0 && failure > 2 {
-                return Err(SyscallError::EINVAL);
+            if AUDIT_NETLINK_STATE.lock().enabled == 2 && (mask & LOCKED_MUTATION_MASK) != 0 {
+                return Err(SyscallError::EPERM);
+            }
+            // Reject unimplemented fields (`failure`, `pid`, `rate_limit`, unknown
+            // status bits, or disabling audit with `enabled == 0`) honestly with
+            // `EOPNOTSUPP` instead of silently storing dead shadow values.
+            if (mask & !SUPPORTED_AUDIT_STATUS_MASK) != 0 {
+                return Err(SyscallError::EOPNOTSUPP);
+            }
+            if (mask & AUDIT_STATUS_ENABLED) != 0 && enabled == 0 {
+                return Err(SyscallError::EOPNOTSUPP);
             }
 
-            // Pre-allocate audit ring backlog buffer strictly OUTSIDE
-            // `AUDIT_NETLINK_STATE` lock if `AUDIT_STATUS_BACKLOG_LIMIT` is requested.
-            let prepared_backlog = if (mask & AUDIT_STATUS_BACKLOG_LIMIT) != 0 {
-                if AUDIT_NETLINK_STATE.lock().enabled == 2 {
-                    return Err(SyscallError::EPERM);
-                }
-                let max_cap = audit::DEFAULT_CAPACITY
-                    .saturating_mul(mm::heap_admission::admission_scale())
-                    .min(audit::MAX_CAPACITY);
-                let (buf, effective_cap) =
-                    audit::prepare_backlog_buffer(backlog_limit as usize, max_cap)
-                        .map_err(|_| SyscallError::ENOMEM)?;
-                Some((buf, effective_cap))
+            // Pre-allocate audit ring backlog buffer and optional ACK payload
+            // strictly OUTSIDE `AUDIT_NETLINK_STATE` lock. Acquire a transient
+            // heap reservation covering the simultaneous replacement buffer peak
+            // until the displaced ring buffer is dropped.
+            let prepared_ack = if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
+                Some(build_nlmsg_error(hdr, 0, port_id)?)
             } else {
                 None
             };
+
+            let (prepared_backlog, backlog_peak_reservation) =
+                if (mask & AUDIT_STATUS_BACKLOG_LIMIT) != 0 {
+                    let (buf, peak_res) = prepare_audit_backlog_replacement(backlog_limit)?;
+                    (Some(buf), Some(peak_res))
+                } else {
+                    (None, None)
+                };
 
             let displaced_backlog = {
                 let mut st = AUDIT_NETLINK_STATE.lock();
@@ -3427,36 +3401,30 @@ fn handle_audit_request(
                     // Immutable locked mode forbids ANY audit configuration mutation until reboot.
                     drop(st);
                     drop(prepared_backlog);
+                    drop(backlog_peak_reservation);
                     return Err(SyscallError::EPERM);
                 }
-                let displaced = if let Some((buf, effective_cap)) = prepared_backlog {
-                    let old = audit::install_backlog_buffer(buf);
-                    st.backlog_limit = if backlog_limit == 0 {
-                        0
-                    } else {
-                        effective_cap as u32
-                    };
-                    old
+                let displaced = if let Some(buf) = prepared_backlog {
+                    match audit::install_backlog_buffer(buf) {
+                        Ok(old) => Some(old),
+                        Err((_err, unused)) => {
+                            drop(st);
+                            drop(unused);
+                            drop(backlog_peak_reservation);
+                            return Err(SyscallError::ECONNREFUSED);
+                        }
+                    }
                 } else {
                     None
                 };
                 if (mask & AUDIT_STATUS_ENABLED) != 0 {
                     st.enabled = enabled;
                 }
-                if (mask & AUDIT_STATUS_FAILURE) != 0 {
-                    st.failure = failure;
-                }
-                if (mask & AUDIT_STATUS_PID) != 0 {
-                    st.pid = pid;
-                }
-                if (mask & AUDIT_STATUS_RATE_LIMIT) != 0 {
-                    st.rate_limit = rate_limit;
-                }
                 displaced
             };
             drop(displaced_backlog);
-            if (hdr.nlmsg_flags & NLM_F_ACK) != 0 {
-                let ack = build_nlmsg_error(hdr, 0, port_id)?;
+            drop(backlog_peak_reservation);
+            if let Some(ack) = prepared_ack {
                 sock.enqueue_response(ack)?;
             }
             Ok(())
@@ -3477,6 +3445,21 @@ fn handle_audit_request(
             if !caps.audit_write {
                 return Err(SyscallError::EPERM);
             }
+            if body.len() > audit::MAX_USER_AUDIT_PAYLOAD {
+                return Err(SyscallError::EMSGSIZE);
+            }
+            let pid = crate::process::current_pid()
+                .and_then(|p| crate::process::get_process(p).map(|arc| arc.lock().tgid as u32))
+                .unwrap_or(port_id);
+            let mut subject = crate::process::current_audit_subject();
+            subject.pid = pid;
+            audit::emit_user_message(t, subject, body, crate::time::get_ticks()).map_err(
+                |err| match err {
+                    audit::AuditError::Uninitialized => SyscallError::ECONNREFUSED,
+                    audit::AuditError::Disabled => SyscallError::EPERM,
+                    _ => SyscallError::EIO,
+                },
+            )?;
             let mut st = AUDIT_NETLINK_STATE.lock();
             st.user_events_logged = st.user_events_logged.saturating_add(1);
             drop(st);
@@ -5302,6 +5285,9 @@ fn handle_rtm_delroute(
 }
 
 #[cfg(test)]
+pub(crate) static AUDIT_RING_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::net_namespace::ROOT_NET_NAMESPACE;
@@ -5884,7 +5870,7 @@ mod tests {
         ]);
         assert_eq!(errno, SyscallError::EPERM as i32);
 
-        // 2. Privileged batch: create table "nat", chain "postrouting", rule with nilix: masquerade directive.
+        // 2. Privileged batch: create table "nat", base hook chain "postrouting", rule with nilix: masquerade directive.
         let mut batch = NlMsgBuilder::new();
         let b0 = batch
             .begin_msg(NFNL_MSG_BATCH_BEGIN, NLM_F_REQUEST | NLM_F_ACK, 2, 0)
@@ -5907,6 +5893,14 @@ mod tests {
         batch.put_attr_strz(NFTA_CHAIN_TABLE, "nat").unwrap();
         batch.put_attr_strz(NFTA_CHAIN_NAME, "postrouting").unwrap();
         batch.put_attr_strz(NFTA_CHAIN_TYPE, "nat").unwrap();
+        let mut hook_buf = [0u8; 16];
+        hook_buf[0..2].copy_from_slice(&8u16.to_ne_bytes());
+        hook_buf[2..4].copy_from_slice(&NFTA_HOOK_HOOKNUM.to_ne_bytes());
+        hook_buf[4..8].copy_from_slice(&net::nftables::NF_INET_POST_ROUTING.to_be_bytes());
+        hook_buf[8..10].copy_from_slice(&8u16.to_ne_bytes());
+        hook_buf[10..12].copy_from_slice(&NFTA_HOOK_PRIORITY.to_ne_bytes());
+        hook_buf[12..16].copy_from_slice(&100i32.to_be_bytes());
+        batch.put_attr(NFTA_CHAIN_HOOK | 0x8000, &hook_buf).unwrap();
         batch.finish_msg(b2).unwrap();
 
         let newrule_msg = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_NEWRULE as u16);
@@ -5943,6 +5937,7 @@ mod tests {
             assert_eq!(err, 0, "expected ACK 0");
         }
         assert_eq!(net::nat::nat_rule_count(ns_id), 1);
+        assert!(net::nftables::has_active_hooks_for_ns(ns_id));
 
         // 3. Dump rules via NFT_MSG_GETRULE | NLM_F_DUMP (requires CAP_NET_ADMIN).
         let getrule_msg = ((NFNL_SUBSYS_NFTABLES as u16) << 8) | (NFT_MSG_GETRULE as u16);
@@ -5974,56 +5969,26 @@ mod tests {
             .expect("dump reply");
         assert_eq!(parse_nl_hdr(&dump_rep).unwrap().nlmsg_type, newrule_msg);
 
-        // 4. Legacy iptables IPT_SO_GET_INFO / IPT_SO_SET_REPLACE / IPT_SO_GET_ENTRIES round-trip.
-        let mut info = [0u8; IPT_GETINFO_LEN];
-        info[..6].copy_from_slice(b"filter");
-        ipt_get_info(ns_id, &mut info).expect("default filter info");
-        let valid_hooks = u32::from_ne_bytes([info[32], info[33], info[34], info[35]]);
-        assert_eq!(valid_hooks, (1 << 1) | (1 << 2) | (1 << 3));
+        // 4. Legacy iptables getsockopt probes on a socket in the same child netns must fail
+        //    closed with ENOPROTOOPT without affecting active nf_tables or NAT rules.
+        crate::syscall::probe_legacy_iptables_getsockopt_in_ns(ns_id)
+            .expect("legacy iptables probes rejected with ENOPROTOOPT");
+        assert_eq!(net::nat::nat_rule_count(ns_id), 1);
+        assert!(net::nftables::has_active_hooks_for_ns(ns_id));
 
-        let mut repl_hdr = [0u8; IPT_REPLACE_HDR_LEN];
-        repl_hdr[..6].copy_from_slice(b"filter");
-        repl_hdr[32..36].copy_from_slice(&valid_hooks.to_ne_bytes());
-        repl_hdr[36..40].copy_from_slice(&3u32.to_ne_bytes());
-        let payload = [0xABu8; 64];
-        repl_hdr[40..44].copy_from_slice(&(payload.len() as u32).to_ne_bytes());
-        ipt_set_replace(ns_id, &repl_hdr, &payload).expect("ipt_set_replace");
-
-        let mut info2 = [0u8; IPT_GETINFO_LEN];
-        info2[..6].copy_from_slice(b"filter");
-        ipt_get_info(ns_id, &mut info2).expect("updated filter info");
-        assert_eq!(
-            u32::from_ne_bytes([info2[76], info2[77], info2[78], info2[79]]),
-            3
-        );
-        assert_eq!(
-            u32::from_ne_bytes([info2[80], info2[81], info2[82], info2[83]]),
-            64
-        );
-
-        let mut name32 = [0u8; 32];
-        name32[..6].copy_from_slice(b"filter");
-        let mut out_entries = [0u8; 64];
-        let got = ipt_get_entries(ns_id, &name32, 64, &mut out_entries).expect("ipt_get_entries");
-        assert_eq!(got, 64);
-        assert_eq!(out_entries, payload);
-
-        assert!(ipt_check_revision(true, b"MASQUERADE\0", 0).is_ok());
-        assert!(ipt_check_revision(false, b"conntrack\0", 3).is_ok());
-        assert_eq!(
-            ipt_check_revision(true, b"NONEXISTENT\0", 0),
-            Err(SyscallError::ENOENT)
-        );
-
+        // 5. Dropping the final child NetNamespace reference must reclaim nf_tables control-plane,
+        //    datapath hooks, and NAT state via NetNamespace::drop.
         close_netlink_socket(nf_sock.id);
-        net::nat::nat_drain_ns(ns_id);
-        netfilter_drain_ns(ns_id);
+        drop(nf_sock);
+        drop(ns);
         assert!(NFT_STATE.read().get(&ns_id).is_none());
-        assert!(IPT_TABLES.read().get(&(ns_id, 0)).is_none());
+        assert!(!net::nftables::has_active_hooks_for_ns(ns_id));
+        assert_eq!(net::nat::nat_rule_count(ns_id), 0);
     }
 
     #[test]
     fn netlink_audit_accepts_user_msg2_range_and_enforces_cap() {
+        let _ = audit::init(audit::DEFAULT_CAPACITY);
         let ns = NetNamespace::new_child(Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE))
             .expect("ns");
         let sock = create_netlink_socket(Arc::clone(&ns), 3, NETLINK_AUDIT, 0).expect("audit sock");
@@ -6700,6 +6665,7 @@ mod tests {
         assert_eq!(pop_nlmsg_error(&priv_nf), 0);
 
         // 3. NETLINK_AUDIT: granular opener caps (audit_write without audit_control).
+        let _ = audit::init(audit::DEFAULT_CAPACITY);
         let mut audit_get = NlMsgBuilder::new();
         let ag = audit_get
             .begin_msg(AUDIT_GET, NLM_F_REQUEST | NLM_F_ACK, 3, 0)
@@ -6873,4 +6839,318 @@ mod tests {
         assert_eq!(child_audit_caps, NetlinkCallerCaps::all(false));
         assert!(!child_audit_read2);
     }
+
+    #[test]
+    fn netlink_audit_records_user_login_reports_live_stats_and_rejects_unimplemented_set() {
+        const AUDIT_USER_LOGIN: u16 = 1112;
+        let _audit_guard = super::AUDIT_RING_TEST_LOCK.lock();
+
+        mm::publish_heap_budgets();
+        let _ = audit::init(audit::DEFAULT_CAPACITY);
+        audit::register_snapshot_authorizer(|| Ok(()));
+
+        let ns = NetNamespace::new_child(Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE))
+            .expect("ns");
+        let sock = create_netlink_socket(Arc::clone(&ns), 3, NETLINK_AUDIT, 0).expect("audit sock");
+
+        let pop_err = |s: &NetlinkSocketState| -> i32 {
+            let rep = s
+                .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+                .expect("nlmsg error");
+            assert_eq!(parse_nl_hdr(&rep).unwrap().nlmsg_type, NLMSG_ERROR);
+            i32::from_ne_bytes([rep[16], rep[17], rep[18], rep[19]])
+        };
+
+        let send_audit_set =
+            |mask: u32, enabled: u32, failure: u32, pid: u32, rate: u32, bl: u32| {
+                let mut req = NlMsgBuilder::new();
+                let st = req
+                    .begin_msg(AUDIT_SET, NLM_F_REQUEST | NLM_F_ACK, 70, 0)
+                    .unwrap();
+                let mut status = [0u8; AUDIT_STATUS_LEN];
+                status[0..4].copy_from_slice(&mask.to_ne_bytes());
+                status[4..8].copy_from_slice(&enabled.to_ne_bytes());
+                status[8..12].copy_from_slice(&failure.to_ne_bytes());
+                status[12..16].copy_from_slice(&pid.to_ne_bytes());
+                status[16..20].copy_from_slice(&rate.to_ne_bytes());
+                status[20..24].copy_from_slice(&bl.to_ne_bytes());
+                req.push_bytes(&status).unwrap();
+                req.finish_msg(st).unwrap();
+                handle_netlink_send_with_caps(
+                    &sock,
+                    req.into_vec().as_slice(),
+                    700,
+                    NetlinkCallerCaps::all(true),
+                )
+                .expect("send AUDIT_SET");
+                pop_err(&sock)
+            };
+
+        let fetch_audit_get = || -> (u32, u32, u32, u32) {
+            let mut req = NlMsgBuilder::new();
+            let st = req.begin_msg(AUDIT_GET, NLM_F_REQUEST, 71, 0).unwrap();
+            req.finish_msg(st).unwrap();
+            handle_netlink_send_with_caps(
+                &sock,
+                req.into_vec().as_slice(),
+                700,
+                NetlinkCallerCaps::all(true),
+            )
+            .expect("send AUDIT_GET");
+            let rep = sock
+                .recv_with_commit(false, |b, _| Ok(b.to_vec()))
+                .expect("AUDIT_GET reply");
+            assert_eq!(parse_nl_hdr(&rep).unwrap().nlmsg_type, AUDIT_GET);
+            let body = &rep[NLMSG_HDRLEN..];
+            assert!(body.len() >= AUDIT_STATUS_LEN);
+            let enabled = u32::from_ne_bytes([body[4], body[5], body[6], body[7]]);
+            let backlog_limit = u32::from_ne_bytes([body[20], body[21], body[22], body[23]]);
+            let lost = u32::from_ne_bytes([body[24], body[25], body[26], body[27]]);
+            let backlog = u32::from_ne_bytes([body[28], body[29], body[30], body[31]]);
+            (enabled, backlog_limit, lost, backlog)
+        };
+
+        // 1. Send AUDIT_USER_LOGIN with NLM_F_ACK and assert the matching record
+        //    is committed into the audit ring and can be exported.
+        let payload = b"op=login acct=alice exe=/usr/sbin/sshd res=success\0";
+        let before_cursor = audit::export(0, 1000).expect("export before").next_cursor;
+        let mut login_req = NlMsgBuilder::new();
+        let ls = login_req
+            .begin_msg(AUDIT_USER_LOGIN, NLM_F_REQUEST | NLM_F_ACK, 72, 0)
+            .unwrap();
+        login_req.push_bytes(payload).unwrap();
+        login_req.finish_msg(ls).unwrap();
+        handle_netlink_send_with_caps(
+            &sock,
+            login_req.into_vec().as_slice(),
+            700,
+            NetlinkCallerCaps::all(true),
+        )
+        .expect("send AUDIT_USER_LOGIN");
+        assert_eq!(pop_err(&sock), 0);
+
+        let exported = audit::export(before_cursor, 100).expect("export after");
+        let login_ev = exported
+            .events
+            .iter()
+            .find(|ev| {
+                ev.kind == audit::AuditKind::Security
+                    && ev.outcome == audit::AuditOutcome::Info
+                    && ev.args[0] == audit::AuditSecurityClass::UserMessage as u64
+                    && ev.args[1] == u64::from(AUDIT_USER_LOGIN)
+                    && ev.args[2] == payload.len() as u64
+            })
+            .expect("AUDIT_USER_LOGIN record must be present in exported audit ring");
+        assert_ne!(login_ev.args[3], 0);
+
+        // 2. Resize backlog limit to 8, overflow with 12 user messages, and assert
+        //    AUDIT_GET reports live capacity, backlog == 8, and lost > 0.
+        assert_eq!(send_audit_set(AUDIT_STATUS_BACKLOG_LIMIT, 0, 0, 0, 0, 8), 0);
+        for i in 0..12u32 {
+            let mut m = NlMsgBuilder::new();
+            let s = m
+                .begin_msg(AUDIT_USER_LOGIN, NLM_F_REQUEST | NLM_F_ACK, 100 + i, 0)
+                .unwrap();
+            m.push_bytes(b"op=login overflow=1\0").unwrap();
+            m.finish_msg(s).unwrap();
+            handle_netlink_send_with_caps(
+                &sock,
+                m.into_vec().as_slice(),
+                700,
+                NetlinkCallerCaps::all(true),
+            )
+            .expect("send overflow msg");
+            assert_eq!(pop_err(&sock), 0);
+        }
+        let (enabled, backlog_limit, lost, backlog) = fetch_audit_get();
+        assert_eq!(enabled, 1);
+        assert_eq!(backlog_limit, 8);
+        assert_eq!(backlog, 8);
+        assert!(
+            lost >= 4,
+            "AUDIT_GET must report live lost events after overflow, got lost={lost}"
+        );
+
+        // 3. Reject unimplemented AUDIT_SET fields with -EOPNOTSUPP while
+        //    keeping AUDIT_STATUS_ENABLED=1 functional.
+        assert_eq!(
+            send_audit_set(AUDIT_STATUS_FAILURE, 0, 2, 0, 0, 0),
+            SyscallError::EOPNOTSUPP as i32
+        );
+        assert_eq!(
+            send_audit_set(AUDIT_STATUS_PID, 0, 0, 1234, 0, 0),
+            SyscallError::EOPNOTSUPP as i32
+        );
+        assert_eq!(
+            send_audit_set(AUDIT_STATUS_RATE_LIMIT, 0, 0, 0, 10, 0),
+            SyscallError::EOPNOTSUPP as i32
+        );
+        assert_eq!(
+            send_audit_set(AUDIT_STATUS_ENABLED, 0, 0, 0, 0, 0),
+            SyscallError::EOPNOTSUPP as i32
+        );
+        assert_eq!(send_audit_set(AUDIT_STATUS_ENABLED, 1, 0, 0, 0, 0), 0);
+
+        // Restore default backlog capacity so sibling tests see the standard ring size.
+        assert_eq!(
+            send_audit_set(
+                AUDIT_STATUS_BACKLOG_LIMIT,
+                0,
+                0,
+                0,
+                0,
+                audit::DEFAULT_CAPACITY as u32,
+            ),
+            0
+        );
+        close_netlink_socket(sock.id);
+    }
+
+    #[test]
+    fn overlapping_audit_backlog_replacements_stay_covered_by_heap_accounting() {
+        let _audit_guard = super::AUDIT_RING_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let _ = audit::init(audit::DEFAULT_CAPACITY);
+        let budget = mm::runtime_audit_ring_bytes();
+
+        // Start from a full-budget ring (64 KiB at 1x) via the production helper.
+        let (init_buf, init_res) =
+            super::prepare_audit_backlog_replacement(audit::DEFAULT_CAPACITY as u32)
+                .expect("prepare initial full ring");
+        let old_init = audit::install_backlog_buffer(init_buf)
+            .ok()
+            .expect("install initial");
+        drop(old_init);
+        drop(init_res);
+
+        // Operation A shrinks to 16 slots (4,032 B slab class) via the production
+        // helper while retaining the displaced 64 KiB buffer across lock release.
+        let (small_buf, res_a) = super::prepare_audit_backlog_replacement(16).expect("prepare A");
+        assert_eq!(res_a.bytes(), budget);
+        let displaced_a = audit::install_backlog_buffer(small_buf)
+            .ok()
+            .expect("install A");
+
+        // Operation B concurrently installs a full-sized ring (64 KiB) via the
+        // production helper, drops its displaced 4,032 B buffer and releases
+        // reservation B while A still holds its displaced 64 KiB buffer.
+        let (large_buf, res_b) =
+            super::prepare_audit_backlog_replacement(audit::DEFAULT_CAPACITY as u32)
+                .expect("prepare B");
+        assert_eq!(res_b.bytes(), budget);
+        let displaced_b = audit::install_backlog_buffer(large_buf)
+            .ok()
+            .expect("install B");
+        drop(displaced_b);
+        drop(res_b);
+
+        // Intermediate boundary: both A's displaced 64 KiB ring AND B's active 64 KiB
+        // ring are live (2 * 64 KiB), strictly covered by fixed floor + res_a.
+        // Assert reservation-local accounting so unrelated parallel tests releasing
+        // their own reservations cannot cause spurious flakes.
+        let active_bytes = audit::ring_capacity_bytes().expect("active ring bytes");
+        let displaced_a_bytes = audit::ring_allocator_charge_bytes(audit::DEFAULT_CAPACITY);
+        let live_total = active_bytes + displaced_a_bytes;
+        let accounted_total = budget + res_a.bytes();
+        assert_eq!(res_a.bytes(), budget);
+        assert!(
+            live_total <= accounted_total,
+            "overlapping replacements exceeded accounting: live={live_total} > accounted={accounted_total}"
+        );
+        assert!(mm::heap_admission_snapshot().reserved_bytes >= budget);
+
+        drop(displaced_a);
+        drop(res_a);
+    }
+
+    #[test]
+    fn netlink_per_uid_socket_quota_and_root_reserve() {
+        mm::publish_heap_budgets();
+
+        // 1) Boundary contract: non-root UID caps at MAX_NETLINK_SOCKETS_PER_UID
+        //    and cannot dip into NETLINK_ROOT_RESERVE_SOCKETS, while root UID 0 can.
+        assert_eq!(
+            NetlinkSocketTable::check_socket_quota(
+                MAX_NETLINK_SOCKETS_PER_UID,
+                MAX_NETLINK_SOCKETS_PER_UID,
+                1000
+            ),
+            Err(SyscallError::ENFILE)
+        );
+        assert_eq!(
+            NetlinkSocketTable::check_socket_quota(MAX_NETLINK_SOCKETS_PER_UID, 0, 1001),
+            Ok(())
+        );
+        assert_eq!(
+            NetlinkSocketTable::check_socket_quota(
+                MAX_NETLINK_SOCKETS - NETLINK_ROOT_RESERVE_SOCKETS,
+                0,
+                1001
+            ),
+            Err(SyscallError::ENFILE)
+        );
+        assert_eq!(
+            NetlinkSocketTable::check_socket_quota(
+                MAX_NETLINK_SOCKETS - NETLINK_ROOT_RESERVE_SOCKETS,
+                0,
+                0
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            NetlinkSocketTable::check_socket_quota(MAX_NETLINK_SOCKETS, 0, 0),
+            Err(SyscallError::ENFILE)
+        );
+
+        // 2) End-to-end accounting for mapped unprivileged UID and unmapped userns UID.
+        let ns = Arc::clone(&crate::net_namespace::ROOT_NET_NAMESPACE);
+        let root_uns = Arc::clone(&crate::user_namespace::ROOT_USER_NAMESPACE);
+        let s1 = create_netlink_socket_for_host_uid(
+            Arc::clone(&ns),
+            Arc::clone(&root_uns),
+            3,
+            NETLINK_ROUTE,
+            0,
+            NetlinkCallerCaps::all(false),
+            false,
+            Some(2200),
+        )
+        .expect("uid 2200 sock 1");
+        let s2 = create_netlink_socket_for_host_uid(
+            Arc::clone(&ns),
+            Arc::clone(&root_uns),
+            3,
+            NETLINK_ROUTE,
+            0,
+            NetlinkCallerCaps::all(false),
+            false,
+            Some(2200),
+        )
+        .expect("uid 2200 sock 2");
+        let s_unmapped = create_netlink_socket_for_host_uid(
+            Arc::clone(&ns),
+            Arc::clone(&root_uns),
+            3,
+            NETLINK_ROUTE,
+            0,
+            NetlinkCallerCaps::all(false),
+            false,
+            None,
+        )
+        .expect("unmapped uid sock");
+
+        assert_eq!(NETLINK_TABLE.read().uid_count(2200), 2);
+        assert_eq!(NETLINK_TABLE.read().uid_count(u32::MAX), 1);
+
+        close_netlink_socket(s1.id);
+        assert_eq!(NETLINK_TABLE.read().uid_count(2200), 1);
+        close_netlink_socket(s2.id);
+        close_netlink_socket(s_unmapped.id);
+        assert_eq!(NETLINK_TABLE.read().uid_count(2200), 0);
+        assert_eq!(NETLINK_TABLE.read().uid_count(u32::MAX), 0);
+    }
 }
+
+#[cfg(test)]
+#[path = "regression_tests/netlink_uid_quota.rs"]
+mod uid_quota_regression_tests;

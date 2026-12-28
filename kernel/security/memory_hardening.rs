@@ -892,7 +892,7 @@ fn is_mmio_page(vaddr: u64) -> bool {
             vaddr,
             vaddr.saturating_add(0x1000),
             fb_base,
-            fb_base + fb_size as u64,
+            fb_base.saturating_add(fb_size as u64),
         ) {
             return true;
         }
@@ -928,7 +928,12 @@ fn is_mmio_2mb_region(pd_base: u64) -> bool {
 
     // Check GOP framebuffer region (dynamically determined)
     if let Some((fb_base, fb_size)) = drivers::framebuffer::get_framebuffer_region() {
-        if overlaps(pd_base, pd_end, fb_base, fb_base + fb_size as u64) {
+        if overlaps(
+            pd_base,
+            pd_end,
+            fb_base,
+            fb_base.saturating_add(fb_size as u64),
+        ) {
             return true;
         }
     }

@@ -1855,8 +1855,20 @@ pub fn rmap_stats() -> RmapStats {
 mod tests {
     use super::*;
 
+    // Thread-local test mapcount zones still publish anonymous residency
+    // into GLOBAL_LRU. Keep the entire scanned physical frame ranges disjoint,
+    // not merely the first frame, so parallel tests cannot count or remove
+    // each other's entries.
+    const OVERFLOW_ZONE_BASE: u64 = 0x1000_0000;
+    const OVERFLOW_ZONE_PAGES: usize = 40_000;
+    const BATCH_ZONE_BASE: u64 = 0x1A00_0000;
+    const BATCH_ZONE_PAGES: usize = 32;
+    const _: () =
+        assert!(OVERFLOW_ZONE_BASE + OVERFLOW_ZONE_PAGES as u64 * 4096 <= BATCH_ZONE_BASE);
+
     #[test]
     fn rmap_add_dedup_collect_and_remove_multi_as_mappings() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         let table = RmapTable::new_boxed();
         let frame = 0x0020_0000u64;
 
@@ -1995,6 +2007,7 @@ mod tests {
 
     #[test]
     fn rmap_shard_overflow_fails_closed_and_reclaims_slots() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         let table = RmapTable::new_boxed();
         let frame = 0x0040_0000u64;
         for i in 0..RMAP_SLOTS_PER_SHARD {
@@ -2025,8 +2038,8 @@ mod tests {
 
         // Verify per-frame anonymous mapcount metadata preserves exact anonymous
         // residency even when a shard saturates and drops rmap entries.
-        const TEST_BASE: u64 = 0x1000_0000;
-        const BACKING_PAGES: usize = 40_000;
+        const TEST_BASE: u64 = OVERFLOW_ZONE_BASE;
+        const BACKING_PAGES: usize = OVERFLOW_ZONE_PAGES;
         let backing: alloc::vec::Vec<core::sync::atomic::AtomicU32> = (0..BACKING_PAGES)
             .map(|_| core::sync::atomic::AtomicU32::new(0))
             .collect();
@@ -2160,6 +2173,7 @@ mod tests {
 
     #[test]
     fn rmap_batch_clone_and_remove_4k_preserve_flags_and_lru_accounting() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         // 1. Local table: parent lookup (exact 4K anon, exact 4K file, covering 2M
         //    huge entry -> subpage, and miss fallback) + batched 4K removal.
         let table = RmapTable::new_boxed();
@@ -2244,8 +2258,8 @@ mod tests {
         // 2. Global table + ANON_MAPCOUNT zone: verify LRU accounting stays exact
         //    across batch clone (without spurious active promotion) and batch 4K removal,
         //    plus `check_anon_fallback` for a CoW-privatized MAP_PRIVATE file page.
-        const BASE: u64 = 0x1400_0000;
-        const PAGES: usize = 32;
+        const BASE: u64 = BATCH_ZONE_BASE;
+        const PAGES: usize = BATCH_ZONE_PAGES;
         let backing: alloc::vec::Vec<core::sync::atomic::AtomicU32> = (0..PAGES)
             .map(|_| core::sync::atomic::AtomicU32::new(0))
             .collect();

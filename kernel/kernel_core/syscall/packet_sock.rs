@@ -1182,81 +1182,168 @@ pub(super) fn sys_packet_setsockopt(
     let lsm_ctx = sock.lsm_ctx(Some(cap_id));
     lsm::hook_net_setsockopt(&task_ctx, &lsm_ctx, level, optname).map_err(lsm_error_to_syscall)?;
 
-    if (level, optname) == (PKT_SOL_SOCKET, SO_DETACH_BPF) {
-        net::packet_sock::set_packet_socket_bpf_filter(sock.id, None).map_err(|err| match err {
-            net::packet_sock::PacketSockError::NotFound => SyscallError::ENOENT,
-            other => map_packet_sock_err(other),
-        })?;
-        return Ok(0);
+    if (optlen as i32) < 0 {
+        return Err(SyscallError::EINVAL);
     }
 
-    if optval.is_null() {
-        return Err(SyscallError::EFAULT);
-    }
-
-    if (level, optname) == (PKT_SOL_SOCKET, SO_ATTACH_FILTER) {
-        let filter = uring_security::build_socket_cbpf_filter_from_user(optval, optlen)?;
-        net::packet_sock::set_packet_socket_bpf_filter(sock.id, Some(filter))
-            .map_err(map_packet_sock_err)?;
-        return Ok(0);
-    }
-    if (level, optname) == (PKT_SOL_SOCKET, SO_ATTACH_BPF) {
+    let read_i32_opt = || -> Result<i32, SyscallError> {
+        if optval.is_null() {
+            return Err(SyscallError::EFAULT);
+        }
         if optlen < 4 {
             return Err(SyscallError::EINVAL);
         }
         validate_user_ptr(optval, 4)?;
         let mut raw = [0u8; 4];
         copy_from_user(&mut raw, optval)?;
-        let prog_fd = i32::from_ne_bytes(raw);
-        let filter = uring_security::build_socket_bpf_filter_from_fd(prog_fd)?;
-        net::packet_sock::set_packet_socket_bpf_filter(sock.id, Some(filter))
-            .map_err(map_packet_sock_err)?;
-        return Ok(0);
-    }
-
-    if (level, optname) == (PKT_SOL_SOCKET, PKT_SO_RCVTIMEO) {
-        if (optlen as usize) < 16 {
-            return Err(SyscallError::EINVAL);
-        }
-        validate_user_ptr(optval, 16)?;
-        let mut tv = [0u8; 16];
-        copy_from_user(&mut tv, optval)?;
-        let tv_sec = i64::from_ne_bytes([tv[0], tv[1], tv[2], tv[3], tv[4], tv[5], tv[6], tv[7]]);
-        let tv_usec =
-            i64::from_ne_bytes([tv[8], tv[9], tv[10], tv[11], tv[12], tv[13], tv[14], tv[15]]);
-        if tv_sec < 0 || !(0..1_000_000).contains(&tv_usec) {
-            return Err(SyscallError::EINVAL);
-        }
-        let total_us = (tv_sec as u64)
-            .saturating_mul(1_000_000)
-            .saturating_add(tv_usec as u64);
-        sock.set_rcvtimeo_us(total_us);
-        return Ok(0);
-    }
-
-    if optlen < 4 {
-        return Err(SyscallError::EINVAL);
-    }
-    validate_user_ptr(optval, 4)?;
-    let mut raw = [0u8; 4];
-    copy_from_user(&mut raw, optval)?;
-    let val = i32::from_ne_bytes(raw);
+        Ok(i32::from_ne_bytes(raw))
+    };
 
     match (level, optname) {
+        (PKT_SOL_SOCKET, SO_DETACH_BPF) => {
+            net::packet_sock::set_packet_socket_bpf_filter(sock.id, None).map_err(
+                |err| match err {
+                    net::packet_sock::PacketSockError::NotFound => SyscallError::ENOENT,
+                    other => map_packet_sock_err(other),
+                },
+            )?;
+            Ok(0)
+        }
+        (PKT_SOL_SOCKET, SO_ATTACH_FILTER) => {
+            let filter = uring_security::build_socket_cbpf_filter_from_user(optval, optlen)?;
+            net::packet_sock::set_packet_socket_bpf_filter(sock.id, Some(filter))
+                .map_err(map_packet_sock_err)?;
+            Ok(0)
+        }
+        (PKT_SOL_SOCKET, SO_ATTACH_BPF) => {
+            let prog_fd = read_i32_opt()?;
+            let filter = uring_security::build_socket_bpf_filter_from_fd(prog_fd)?;
+            net::packet_sock::set_packet_socket_bpf_filter(sock.id, Some(filter))
+                .map_err(map_packet_sock_err)?;
+            Ok(0)
+        }
+        (PKT_SOL_SOCKET, PKT_SO_RCVTIMEO) => {
+            if optval.is_null() {
+                return Err(SyscallError::EFAULT);
+            }
+            if (optlen as usize) < 16 {
+                return Err(SyscallError::EINVAL);
+            }
+            validate_user_ptr(optval, 16)?;
+            let mut tv = [0u8; 16];
+            copy_from_user(&mut tv, optval)?;
+            let tv_sec =
+                i64::from_ne_bytes([tv[0], tv[1], tv[2], tv[3], tv[4], tv[5], tv[6], tv[7]]);
+            let tv_usec =
+                i64::from_ne_bytes([tv[8], tv[9], tv[10], tv[11], tv[12], tv[13], tv[14], tv[15]]);
+            if tv_sec < 0 || !(0..1_000_000).contains(&tv_usec) {
+                return Err(SyscallError::EINVAL);
+            }
+            let total_us = (tv_sec as u64)
+                .saturating_mul(1_000_000)
+                .saturating_add(tv_usec as u64);
+            sock.set_rcvtimeo_us(total_us);
+            Ok(0)
+        }
         (PKT_IPPROTO_IP, net::packet_sock::IP_HDRINCL) => {
             if sock.domain != AF_INET {
                 return Err(SyscallError::ENOPROTOOPT);
             }
+            let val = read_i32_opt()?;
             net::packet_sock::set_raw_hdrincl(sock.id, val != 0).map_err(map_packet_sock_err)?;
             Ok(0)
         }
+        // No legacy iptables backend. Reject before checking CAP_NET_ADMIN or reading optval.
+        (PKT_IPPROTO_IP, IPT_SO_SET_REPLACE | IPT_SO_SET_ADD_COUNTERS) => {
+            Err(SyscallError::ENOPROTOOPT)
+        }
         (PKT_SOL_SOCKET, PKT_SO_RCVBUF) => {
+            let val = read_i32_opt()?;
             sock.set_rcvbuf((val.max(0) as u32).saturating_mul(2));
             Ok(0)
         }
         (PKT_SOL_SOCKET, PKT_SO_SNDBUF) => {
+            let val = read_i32_opt()?;
             sock.set_sndbuf((val.max(0) as u32).saturating_mul(2));
             Ok(0)
+        }
+        _ => Err(SyscallError::ENOPROTOOPT),
+    }
+}
+
+/// Dispatch a packet/raw `getsockopt(2)` option after `optlen` validation,
+/// writing exact-sized response payloads through `write_exact`.
+pub(super) fn dispatch_packet_getsockopt<F>(
+    sock: &PacketSocketState,
+    level: i32,
+    optname: i32,
+    user_len: usize,
+    optval_is_null: bool,
+    mut write_exact: F,
+) -> SyscallResult
+where
+    F: FnMut(&[u8]) -> SyscallResult,
+{
+    match (level, optname) {
+        (PKT_SOL_SOCKET, PKT_SO_RCVTIMEO) => {
+            if optval_is_null {
+                return Err(SyscallError::EFAULT);
+            }
+            if user_len < 16 {
+                return Err(SyscallError::EINVAL);
+            }
+            let total_us = sock.rcvtimeo_us();
+            let tv_sec = (total_us / 1_000_000) as i64;
+            let tv_usec = (total_us % 1_000_000) as i64;
+            let mut tv = [0u8; 16];
+            tv[0..8].copy_from_slice(&tv_sec.to_ne_bytes());
+            tv[8..16].copy_from_slice(&tv_usec.to_ne_bytes());
+            write_exact(&tv)
+        }
+        (PKT_IPPROTO_IP, net::packet_sock::IP_HDRINCL) => {
+            let (_, kind, _, _, _) =
+                net::packet_sock::get_packet_socket_info(sock.id).ok_or(SyscallError::EBADF)?;
+            let val = match kind {
+                net::packet_sock::PacketSockKind::InetRaw { hdrincl, .. } => i32::from(hdrincl),
+                _ => return Err(SyscallError::ENOPROTOOPT),
+            };
+            if optval_is_null {
+                return Err(SyscallError::EFAULT);
+            }
+            if user_len < 4 {
+                return Err(SyscallError::EINVAL);
+            }
+            write_exact(&val.to_ne_bytes())
+        }
+        // Linux without ip_tables has no table or revision handlers.
+        (
+            PKT_IPPROTO_IP,
+            IPT_SO_GET_INFO
+            | IPT_SO_GET_ENTRIES
+            | IPT_SO_GET_REVISION_MATCH
+            | IPT_SO_GET_REVISION_TARGET,
+        ) => Err(SyscallError::ENOPROTOOPT),
+        (
+            PKT_SOL_SOCKET,
+            PKT_SO_TYPE | PKT_SO_DOMAIN | PKT_SO_PROTOCOL | PKT_SO_ERROR | PKT_SO_RCVBUF
+            | PKT_SO_SNDBUF,
+        ) => {
+            if optval_is_null {
+                return Err(SyscallError::EFAULT);
+            }
+            if user_len < 4 {
+                return Err(SyscallError::EINVAL);
+            }
+            let val: i32 = match optname {
+                PKT_SO_TYPE => sock.sock_type as i32,
+                PKT_SO_DOMAIN => sock.domain as i32,
+                PKT_SO_PROTOCOL => sock.protocol as i32,
+                PKT_SO_ERROR => 0,
+                PKT_SO_RCVBUF => sock.rcvbuf() as i32,
+                PKT_SO_SNDBUF => sock.sndbuf() as i32,
+                _ => return Err(SyscallError::ENOPROTOOPT),
+            };
+            write_exact(&val.to_ne_bytes())
         }
         _ => Err(SyscallError::ENOPROTOOPT),
     }
@@ -1270,60 +1357,27 @@ pub(super) fn sys_packet_getsockopt(
     optval: *mut u8,
     optlen: *mut u32,
 ) -> SyscallResult {
-    if optval.is_null() || optlen.is_null() {
+    if optlen.is_null() {
         return Err(SyscallError::EFAULT);
     }
     validate_user_ptr_mut(optlen as *mut u8, 4)?;
     let mut len_raw = [0u8; 4];
     copy_from_user(&mut len_raw, optlen as *const u8)?;
-    let user_len_i32 = i32::from_ne_bytes(len_raw);
-    if user_len_i32 < 0 {
-        return Err(SyscallError::EINVAL);
-    }
-    let user_len = user_len_i32 as usize;
+    let provided_len = socket::validate_getsockopt_optlen(u32::from_ne_bytes(len_raw))?;
 
-    if (level, optname) == (PKT_SOL_SOCKET, PKT_SO_RCVTIMEO) {
-        if user_len < 16 {
-            return Err(SyscallError::EINVAL);
-        }
-        let total_us = sock.rcvtimeo_us();
-        let tv_sec = (total_us / 1_000_000) as i64;
-        let tv_usec = (total_us % 1_000_000) as i64;
-        let mut tv = [0u8; 16];
-        tv[0..8].copy_from_slice(&tv_sec.to_ne_bytes());
-        tv[8..16].copy_from_slice(&tv_usec.to_ne_bytes());
-        validate_user_ptr_mut(optval, 16)?;
-        copy_to_user(optval, &tv)?;
-        copy_to_user(optlen as *mut u8, &16u32.to_ne_bytes())?;
-        return Ok(0);
-    }
-
-    if user_len < 4 {
-        return Err(SyscallError::EINVAL);
-    }
-
-    let val: i32 = match (level, optname) {
-        (PKT_IPPROTO_IP, net::packet_sock::IP_HDRINCL) => {
-            let (_, kind, _, _, _) =
-                net::packet_sock::get_packet_socket_info(sock.id).ok_or(SyscallError::EBADF)?;
-            match kind {
-                net::packet_sock::PacketSockKind::InetRaw { hdrincl, .. } => i32::from(hdrincl),
-                _ => return Err(SyscallError::ENOPROTOOPT),
-            }
-        }
-        (PKT_SOL_SOCKET, PKT_SO_TYPE) => sock.sock_type as i32,
-        (PKT_SOL_SOCKET, PKT_SO_DOMAIN) => sock.domain as i32,
-        (PKT_SOL_SOCKET, PKT_SO_PROTOCOL) => sock.protocol as i32,
-        (PKT_SOL_SOCKET, PKT_SO_ERROR) => 0,
-        (PKT_SOL_SOCKET, PKT_SO_RCVBUF) => sock.rcvbuf() as i32,
-        (PKT_SOL_SOCKET, PKT_SO_SNDBUF) => sock.sndbuf() as i32,
-        _ => return Err(SyscallError::ENOPROTOOPT),
-    };
-
-    validate_user_ptr_mut(optval, 4)?;
-    copy_to_user(optval, &val.to_ne_bytes())?;
-    copy_to_user(optlen as *mut u8, &4u32.to_ne_bytes())?;
-    Ok(0)
+    dispatch_packet_getsockopt(
+        &sock,
+        level,
+        optname,
+        provided_len as usize,
+        optval.is_null(),
+        |data| {
+            validate_user_ptr_mut(optval, data.len())?;
+            copy_to_user(optval, data)?;
+            copy_to_user(optlen as *mut u8, &(data.len() as u32).to_ne_bytes())?;
+            Ok(0)
+        },
+    )
 }
 
 // ============================================================================
