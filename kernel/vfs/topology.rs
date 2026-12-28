@@ -525,10 +525,11 @@ pub struct MutationContext<'a> {
     /// before a post-commit journal error so error-path reconciliation updates
     /// both destination detaches and moved-source covered entries/exec handles.
     rename_committed: AtomicBool,
-    /// Set by backends (e.g. RamFs) that synchronously notify leaf trackers
-    /// under their own directory lock so VFS post-commit publication skips
-    /// duplicate notifications (especially critical for `RENAME_EXCHANGE`).
-    leaf_tracker_notified: AtomicBool,
+    /// Non-zero `fs_id` of a backend (e.g. RamFs) that synchronously notified
+    /// leaf trackers under its own directory lock, so VFS post-commit
+    /// publication skips duplicate notifications for THAT `fs_id` while still
+    /// notifying distinct outer filesystem identities (e.g. OverlayFS over RamFs).
+    leaf_tracker_notified_fs_id: AtomicU64,
     /// Set by userspace-blocking backends (FUSE) as soon as the daemon replies
     /// `Ok` to a create/mkdir/mknod/symlink/link RPC, independently of whether
     /// the reply carried a valid child nodeid or local inode insertion succeeded.
@@ -584,13 +585,16 @@ impl MutationContext<'_> {
     }
 
     #[inline]
-    pub(crate) fn mark_leaf_tracker_notified(&self) {
-        self.leaf_tracker_notified.store(true, Ordering::Release);
+    pub(crate) fn mark_leaf_tracker_notified(&self, fs_id: u64) {
+        if fs_id != 0 {
+            self.leaf_tracker_notified_fs_id
+                .store(fs_id, Ordering::Release);
+        }
     }
 
     #[inline]
-    pub(crate) fn leaf_tracker_notified(&self) -> bool {
-        self.leaf_tracker_notified.load(Ordering::Acquire)
+    pub(crate) fn leaf_tracker_notified_for(&self, fs_id: u64) -> bool {
+        fs_id != 0 && self.leaf_tracker_notified_fs_id.load(Ordering::Acquire) == fs_id
     }
 
     #[inline]
@@ -648,7 +652,7 @@ impl WriteGuard {
             target_removed: AtomicBool::new(false),
             source_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
-            leaf_tracker_notified: AtomicBool::new(false),
+            leaf_tracker_notified_fs_id: AtomicU64::new(0),
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
@@ -674,7 +678,7 @@ impl WriteGuard {
             target_removed: AtomicBool::new(false),
             source_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
-            leaf_tracker_notified: AtomicBool::new(false),
+            leaf_tracker_notified_fs_id: AtomicU64::new(0),
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
@@ -706,7 +710,7 @@ impl WriteGuard {
             target_removed: AtomicBool::new(false),
             source_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
-            leaf_tracker_notified: AtomicBool::new(false),
+            leaf_tracker_notified_fs_id: AtomicU64::new(0),
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
@@ -724,7 +728,7 @@ impl WriteGuard {
             target_removed: AtomicBool::new(false),
             source_removed: AtomicBool::new(false),
             rename_committed: AtomicBool::new(false),
-            leaf_tracker_notified: AtomicBool::new(false),
+            leaf_tracker_notified_fs_id: AtomicU64::new(0),
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),

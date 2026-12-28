@@ -246,7 +246,7 @@ pub(crate) enum PendingClaim {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RebootSyncClaim {
     ClaimedActive,
-    ClaimedPending,
+    DrainPending,
     Wait,
     AlreadyFinalized,
 }
@@ -344,7 +344,7 @@ pub(crate) struct FsLifecycle {
 }
 
 /// RAII barrier preventing background `drain_pending_fs_shutdowns()`, reboot
-/// `ClaimedPending`, or a competing `MNT_DETACH` from claiming a `PENDING(0)`
+/// `DrainPending`, or a competing `MNT_DETACH` from claiming a `PENDING(0)`
 /// ancestor lifecycle while the holding `MNT_DETACH` is still finalizing its
 /// detached descendants (A-R25-2 / B-R25-2).
 pub(crate) struct DetachOrderHoldGuard {
@@ -985,20 +985,10 @@ impl FsLifecycle {
                 if self.has_detach_order_hold() {
                     return RebootSyncClaim::Wait;
                 }
-                match self.state.compare_exchange_weak(
-                    cur,
-                    LIFECYCLE_PHASE_FINALIZING | LIFECYCLE_PUBLISHED_BIT,
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                ) {
-                    Ok(_) => {
-                        if let Some(ref counter) = self.pending_counter {
-                            counter.dec();
-                        }
-                        return RebootSyncClaim::ClaimedPending;
-                    }
-                    Err(actual) => cur = actual,
-                }
+                // Never claim `PENDING` out of `pending_seq` FIFO order: signal
+                // the reboot loop to drain pending shutdowns in strict child-
+                // before-parent order instead.
+                return RebootSyncClaim::DrainPending;
             } else {
                 let next = cur | LIFECYCLE_REBOOT_BIT;
                 match self.state.compare_exchange_weak(

@@ -7370,7 +7370,7 @@ impl FileSystem for RamFs {
             removed_ino,
             false,
         );
-        context.mark_leaf_tracker_notified();
+        context.mark_leaf_tracker_notified(self.fs_id);
         drop(parent_state);
 
         // The raw-map remove bypassed remove_child (which updates the parent dir timestamps);
@@ -7543,7 +7543,7 @@ impl FileSystem for RamFs {
                 dest.as_ref().map(|d| d.ino()),
                 false,
             );
-            context.mark_leaf_tracker_notified();
+            context.mark_leaf_tracker_notified(self.fs_id);
             victim
         } else {
             let new_next_cookie = new_parent.dir_next_cookie().ok_or(FsError::NotDir)?;
@@ -7591,7 +7591,7 @@ impl FileSystem for RamFs {
                 dest.as_ref().map(|d| d.ino()),
                 false,
             );
-            context.mark_leaf_tracker_notified();
+            context.mark_leaf_tracker_notified(self.fs_id);
             victim
         };
         if inode_is_dir {
@@ -7688,7 +7688,7 @@ impl FileSystem for RamFs {
                 inode_b.ino(),
                 false,
             );
-            context.mark_leaf_tracker_notified();
+            context.mark_leaf_tracker_notified(self.fs_id);
         } else {
             let (mut old_state, mut new_state) = if old_parent.ino() < new_parent.ino() {
                 let old = old_entries.write();
@@ -7718,7 +7718,7 @@ impl FileSystem for RamFs {
                 inode_b.ino(),
                 false,
             );
-            context.mark_leaf_tracker_notified();
+            context.mark_leaf_tracker_notified(self.fs_id);
         }
         if a_is_dir {
             *inode_a.parent.write() = parent_record_a;
@@ -7900,7 +7900,7 @@ impl FileSystem for RamFs {
                 dest.as_ref().map(|d| d.ino()),
                 false,
             );
-            context.mark_leaf_tracker_notified();
+            context.mark_leaf_tracker_notified(self.fs_id);
             victim
         } else {
             let new_next_cookie = new_parent.dir_next_cookie().ok_or(FsError::NotDir)?;
@@ -7955,7 +7955,7 @@ impl FileSystem for RamFs {
                 dest.as_ref().map(|d| d.ino()),
                 false,
             );
-            context.mark_leaf_tracker_notified();
+            context.mark_leaf_tracker_notified(self.fs_id);
             victim
         };
         if inode_is_dir {
