@@ -1730,6 +1730,11 @@ impl<K: Ord> AdmittedSet<K> {
         self.map.keys()
     }
 
+    #[inline]
+    pub fn range<R: RangeBounds<K>>(&self, range: R) -> impl DoubleEndedIterator<Item = &K> {
+        self.map.range(range).map(|(k, ())| k)
+    }
+
     pub fn prepare_capacity_for(
         &self,
         additional: usize,
