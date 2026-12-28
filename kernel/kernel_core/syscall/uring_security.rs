@@ -1799,10 +1799,15 @@ static IO_URING_CTRL_WQ: spin::Once<Option<Arc<crate::workqueue::Workqueue>>> = 
 static IO_URING_RINGS: spin::Mutex<mm::AdmittedMap<u64, alloc::sync::Weak<IoUringState>>> =
     spin::Mutex::new(mm::AdmittedMap::new(mm::HeapClass::CoreProcess));
 
-/// Event-driven poll subscriber index mapping watched `WaitKey -> [(ring_id, refcount)]`
+/// Monotonic subscription generation assigned on every new `(WaitKey, ring_id)`
+/// entry in `IO_URING_POLL_SUBS` so deferred tracked-key dispatch never notifies
+/// a replacement subscription installed after dirty-key extraction.
+static URING_POLL_SUB_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Event-driven poll subscriber index mapping watched `WaitKey -> [(ring_id, refcount, sub_gen)]`
 /// (strict leaf lock; reference count keeps concurrent registration/completion race-free).
 static IO_URING_POLL_SUBS: spin::Mutex<
-    mm::AdmittedMap<crate::wait_key::WaitKey, mm::AdmittedVec<(u64, u32)>>,
+    mm::AdmittedMap<crate::wait_key::WaitKey, mm::AdmittedVec<(u64, u32, u64)>>,
 > = spin::Mutex::new(mm::AdmittedMap::new(mm::HeapClass::CoreProcess));
 
 /// Pending `io-wq` async I/O jobs keyed by `req_id` (strict leaf lock).
@@ -1951,6 +1956,11 @@ impl TrackedUringKeyChunk {
 #[cfg(test)]
 static TEST_TRACKED_KEY_BEFORE_DIRTY_HOOK: spin::Mutex<Option<fn(u8, u64)>> =
     spin::Mutex::new(None);
+#[cfg(test)]
+static TEST_TRACKED_KEY_BEFORE_DISPATCH_HOOK: spin::Mutex<Option<fn(u8, u64)>> =
+    spin::Mutex::new(None);
+#[cfg(test)]
+static FORCE_URING_WQ_FAIL: AtomicBool = AtomicBool::new(false);
 
 static URING_TRACKED_STATIC_KEY_CHUNKS: [TrackedUringKeyChunk; URING_TRACKED_STATIC_CHUNKS] =
     [const { TrackedUringKeyChunk::new() }; URING_TRACKED_STATIC_CHUNKS];
@@ -2102,19 +2112,26 @@ fn register_uring_poll_sub(wait_key: crate::wait_key::WaitKey, ring_id: u64) -> 
     crate::wait_key::register_io_uring_deferred_wait_key_hook(enqueue_deferred_uring_wait_key_wake);
     let mut subs = IO_URING_POLL_SUBS.lock();
     if let Some(vec) = subs.get_mut(&wait_key) {
-        if let Some((_, ref mut rc)) = vec.as_mut_slice().iter_mut().find(|(id, _)| *id == ring_id)
+        if let Some((_, ref mut rc, _)) = vec
+            .as_mut_slice()
+            .iter_mut()
+            .find(|(id, _, _)| *id == ring_id)
         {
             *rc = rc.saturating_add(1);
             return true;
         }
-        if vec.try_push((ring_id, 1)).is_ok() {
-            vec.as_mut_slice().sort_unstable_by_key(|&(id, _)| id);
+        // Monotonic 64-bit subscription generation. lint-fetch-add: allow
+        let sub_gen = URING_POLL_SUB_GEN_SEQ.fetch_add(1, Ordering::AcqRel);
+        if vec.try_push((ring_id, 1, sub_gen)).is_ok() {
+            vec.as_mut_slice().sort_unstable_by_key(|&(id, _, _)| id);
             return true;
         }
         return false;
     }
     let mut vec = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-    if vec.try_push((ring_id, 1)).is_ok() {
+    // Monotonic 64-bit subscription generation. lint-fetch-add: allow
+    let sub_gen = URING_POLL_SUB_GEN_SEQ.fetch_add(1, Ordering::AcqRel);
+    if vec.try_push((ring_id, 1, sub_gen)).is_ok() {
         if !track_uring_key_locked(wait_key) {
             return false;
         }
@@ -2129,7 +2146,7 @@ fn register_uring_poll_sub(wait_key: crate::wait_key::WaitKey, ring_id: u64) -> 
 fn unregister_uring_poll_sub(wait_key: crate::wait_key::WaitKey, ring_id: u64) {
     let mut subs = IO_URING_POLL_SUBS.lock();
     let remove_key = if let Some(vec) = subs.get_mut(&wait_key) {
-        if let Some(pos) = vec.as_slice().iter().position(|&(id, _)| id == ring_id) {
+        if let Some(pos) = vec.as_slice().iter().position(|&(id, _, _)| id == ring_id) {
             let slot = &mut vec.as_mut_slice()[pos];
             if slot.1 > 1 {
                 slot.1 -= 1;
@@ -2147,18 +2164,55 @@ fn unregister_uring_poll_sub(wait_key: crate::wait_key::WaitKey, ring_id: u64) {
     }
 }
 
+/// Verify lock-free that tracked-key slot `flat_idx` still holds `expected_key`
+/// at exact generation `expected_seq` (no intervening unregister/re-register).
+#[inline]
+fn tracked_slot_still_at_seq(
+    flat_idx: usize,
+    expected_seq: u64,
+    expected_key: crate::wait_key::WaitKey,
+) -> bool {
+    let c_idx = flat_idx / URING_TRACKED_CHUNK_SLOTS;
+    let s_idx = flat_idx % URING_TRACKED_CHUNK_SLOTS;
+    let Some(chunk) = tracked_key_chunk_ref(c_idx) else {
+        return false;
+    };
+    let slot = &chunk.slots[s_idx];
+    let (exp_tag, exp_id) = expected_key.encode_tag_id();
+    slot.seq.load(Ordering::Acquire) == expected_seq
+        && slot.tag.load(Ordering::Acquire) == exp_tag
+        && slot.id.load(Ordering::Acquire) == exp_id
+}
+
 /// Callback invoked by `wait_key::notify_wait_key(key)` outside all wait-key and
 /// file locks whenever an underlying readiness source transitions while at least
 /// one async `IORING_OP_POLL_ADD` is armed.
 fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
+    io_uring_on_wait_key_notify_filtered(key, None, None);
+}
+
+fn io_uring_on_wait_key_notify_filtered(
+    key: crate::wait_key::WaitKey,
+    expected_slot: Option<(usize, u64)>,
+    max_sub_gen: Option<u64>,
+) {
     let mut last_rid: u64 = 0;
     loop {
         let mut ring_ids = [0u64; 16];
         let mut count = 0usize;
         {
             let subs = IO_URING_POLL_SUBS.lock();
+            if let Some((flat_idx, exp_seq)) = expected_slot {
+                if !tracked_slot_still_at_seq(flat_idx, exp_seq, key) {
+                    break;
+                }
+            }
             if let Some(vec) = subs.get(&key) {
-                for &(rid, _) in vec.as_slice().iter().filter(|&&(id, _)| id > last_rid) {
+                for &(rid, _, sub_gen) in vec
+                    .as_slice()
+                    .iter()
+                    .filter(|&&(id, _, sg)| id > last_rid && max_sub_gen.is_none_or(|m| sg <= m))
+                {
                     ring_ids[count] = rid;
                     count += 1;
                     if count == ring_ids.len() {
@@ -2172,6 +2226,11 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
         }
         last_rid = ring_ids[count - 1];
         for &rid in &ring_ids[..count] {
+            if let Some((flat_idx, exp_seq)) = expected_slot {
+                if !tracked_slot_still_at_seq(flat_idx, exp_seq, key) {
+                    return;
+                }
+            }
             let state = {
                 let rings = IO_URING_RINGS.lock();
                 rings.get(&rid).and_then(|w| w.upgrade())
@@ -2185,6 +2244,11 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
             let mut has_owner_multishot = false;
             {
                 let mut reqs = state.async_reqs.lock();
+                if let Some((flat_idx, exp_seq)) = expected_slot {
+                    if !tracked_slot_still_at_seq(flat_idx, exp_seq, key) {
+                        return;
+                    }
+                }
                 for req in reqs.as_mut_slice() {
                     match req.kind {
                         AsyncReqKind::IoWq {
@@ -2225,29 +2289,36 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
             {
+                #[cfg(test)]
+                let force_fail = FORCE_URING_WQ_FAIL.load(Ordering::Acquire);
+                #[cfg(not(test))]
+                let force_fail = false;
                 let mut queued = false;
-                if let Some(wq) = io_uring_ctrl_wq() {
-                    queued = wq
-                        .queue_work(io_uring_poll_recheck_work, rid as usize)
-                        .is_ok();
-                }
-                if !queued {
-                    if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
-                        queued = sys_wq
+                if !force_fail {
+                    if let Some(wq) = io_uring_ctrl_wq() {
+                        queued = wq
                             .queue_work(io_uring_poll_recheck_work, rid as usize)
                             .is_ok();
+                    }
+                    if !queued {
+                        if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
+                            queued = sys_wq
+                                .queue_work(io_uring_poll_recheck_work, rid as usize)
+                                .is_ok();
+                        }
                     }
                 }
                 if !queued {
                     state.poll_recheck_queued.store(false, Ordering::Release);
                     // Per-CPU non-reentrant guard prevents stack exhaustion if
-                    // a mixed epoll<->io_uring subscription graph hits
-                    // synchronous queue-failure fallback. Any nested ring whose
-                    // fallback is suppressed is retained in
-                    // `DEFERRED_URING_FALLBACK_RING_IDS` and drained by the
-                    // outermost fallback (or deferred process-context worker)
-                    // so acyclic downstream rings (Ring A -> Epoll -> Ring B)
-                    // are NEVER stranded.
+                    // a mixed epoll<->io_uring or ring-to-ring subscription graph
+                    // hits synchronous queue-failure fallback. Any nested ring
+                    // whose fallback is suppressed is retained in
+                    // `DEFERRED_URING_FALLBACK_RING_IDS` and drained iteratively
+                    // by the outermost fallback (or deferred process-context worker).
+                    // Actual CQE publication emits `notify_cqe_published`; never
+                    // emit a synthetic `notify_wait_key_direct(IoUring)` when
+                    // `check_async_polls` produces 0 CQEs.
                     let cpu = cpu_local::current_cpu_id() % cpu_local::MAX_CPUS;
                     if IO_URING_NOTIFY_FALLBACK_ACTIVE[cpu]
                         .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -2261,12 +2332,12 @@ fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
                             }
                         }
                         let _fb_guard = FallbackGuard(cpu);
-                        if !matches!(key, crate::wait_key::WaitKey::IoUring(_)) {
+                        if matches!(key, crate::wait_key::WaitKey::IoUring(src_rid) if src_rid == rid)
+                        {
+                            enqueue_deferred_uring_fallback_ring(rid);
+                        } else {
                             let _ = check_async_polls(&state);
                         }
-                        crate::wait_key::notify_wait_key_direct(crate::wait_key::WaitKey::IoUring(
-                            rid,
-                        ));
                         drain_suppressed_io_uring_fallback_rings(rid);
                     } else {
                         enqueue_deferred_uring_fallback_ring(rid);
@@ -2326,7 +2397,9 @@ fn notify_retired_io_uring_perf_events_process_ctx() {
                 {
                     let subs = IO_URING_POLL_SUBS.lock();
                     if let Some(vec) = subs.get(&key) {
-                        for &(rid, _) in vec.as_slice().iter().filter(|&&(rid, _)| rid > last_rid) {
+                        for &(rid, _, _) in
+                            vec.as_slice().iter().filter(|&&(rid, _, _)| rid > last_rid)
+                        {
                             ring_ids[rcnt] = rid;
                             rcnt += 1;
                             if rcnt == ring_ids.len() {
@@ -2388,9 +2461,6 @@ fn notify_retired_io_uring_perf_events_process_ctx() {
                         if !queued {
                             state.poll_recheck_queued.store(false, Ordering::Release);
                             let _ = check_async_polls(&state);
-                            crate::wait_key::notify_wait_key_direct(
-                                crate::wait_key::WaitKey::IoUring(rid),
-                            );
                         }
                     }
                 }
@@ -2663,7 +2733,6 @@ fn drain_suppressed_io_uring_fallback_rings(origin_rid: u64) {
         };
         if let Some(st) = sup_state {
             let _ = check_async_polls(&st);
-            crate::wait_key::notify_wait_key_direct(crate::wait_key::WaitKey::IoUring(sup_rid));
         }
     }
 }
@@ -2725,11 +2794,13 @@ fn drain_tracked_uring_keys_process_ctx() {
     let total_slots = chunk_count.saturating_mul(URING_TRACKED_CHUNK_SLOTS);
     let mut flat_idx = 0usize;
     while flat_idx < total_slots {
-        let mut batch = [crate::wait_key::WaitKey::ConsoleOut; 16];
+        let mut batch = [(crate::wait_key::WaitKey::ConsoleOut, 0usize, 0u64, 0u64); 16];
         let mut count = 0usize;
         {
             let _subs = IO_URING_POLL_SUBS.lock();
+            let cutoff_sub_gen = URING_POLL_SUB_GEN_SEQ.load(Ordering::Acquire);
             while flat_idx < total_slots && count < batch.len() {
+                let slot_flat_idx = flat_idx;
                 let c_idx = flat_idx / URING_TRACKED_CHUNK_SLOTS;
                 let s_idx = flat_idx % URING_TRACKED_CHUNK_SLOTS;
                 flat_idx += 1;
@@ -2754,17 +2825,32 @@ fn drain_tracked_uring_keys_process_ctx() {
                     );
                     let id = slot.id.load(Ordering::Relaxed);
                     if let Some(wk) = crate::wait_key::WaitKey::decode_tag_id(tag, id) {
-                        batch[count] = wk;
+                        batch[count] = (wk, slot_flat_idx, cur_seq, cutoff_sub_gen);
                         count += 1;
                     }
                 }
             }
         }
-        for &wk in batch.iter().take(count) {
+        for &(wk, slot_flat_idx, cur_seq, cutoff_sub_gen) in batch.iter().take(count) {
+            #[cfg(test)]
+            {
+                let hook = *TEST_TRACKED_KEY_BEFORE_DISPATCH_HOOK.lock();
+                if let Some(f) = hook {
+                    let (t, id) = wk.encode_tag_id();
+                    f(t, id);
+                }
+            }
+            if !tracked_slot_still_at_seq(slot_flat_idx, cur_seq, wk) {
+                continue;
+            }
             if let crate::wait_key::WaitKey::Epoll(ep_id) = wk {
                 let _ = crate::epoll::take_epoll_uring_deferred_pending(ep_id);
             }
-            io_uring_on_wait_key_notify(wk);
+            io_uring_on_wait_key_notify_filtered(
+                wk,
+                Some((slot_flat_idx, cur_seq)),
+                Some(cutoff_sub_gen),
+            );
         }
     }
 }
@@ -3016,7 +3102,6 @@ fn drain_deferred_uring_perf_wakes_process_ctx() {
                 };
                 if let Some(st) = state {
                     let _ = check_async_polls(&st);
-                    crate::wait_key::notify_wait_key_direct(crate::wait_key::WaitKey::IoUring(rid));
                 }
             }
         }
@@ -3042,9 +3127,6 @@ fn drain_deferred_uring_perf_wakes_process_ctx() {
                     let st = IO_URING_RINGS.lock().get(&rid).and_then(|w| w.upgrade());
                     if let Some(state) = st {
                         let _ = check_async_polls(&state);
-                        crate::wait_key::notify_wait_key_direct(crate::wait_key::WaitKey::IoUring(
-                            rid,
-                        ));
                     }
                 }
                 let Some(next) = rids[n - 1].checked_add(1) else {
@@ -3130,15 +3212,17 @@ pub(crate) fn drain_deferred_perf_process_ctx() {
     }
     if need_enomem && !schedule_deferred_uring_enomem_retry_work() {
         // Delayed-work submission unavailable or failed (cold boot, hosted
-        // harness, or saturated delayed queue): execute strictly ONE bounded
-        // retry pass once the monotonic backoff deadline has elapsed so
-        // persistent failure never spins and recovery is never indefinitely
-        // postponed even while workers are running.
+        // harness, or saturated delayed queue): atomically claim the monotonic
+        // backoff deadline via `fetch_update` so strictly ONE CPU executes a
+        // bounded retry pass per interval.
         let now = crate::time::monotonic_ns();
-        let next_ns = DEFERRED_URING_ENOMEM_RETRY_NEXT_NS.load(Ordering::Acquire);
-        if next_ns == 0 || now >= next_ns {
-            let next_deadline = now.saturating_add(DEFERRED_URING_ENOMEM_BACKOFF_NS);
-            DEFERRED_URING_ENOMEM_RETRY_NEXT_NS.store(next_deadline, Ordering::Release);
+        let next_deadline = now.saturating_add(DEFERRED_URING_ENOMEM_BACKOFF_NS);
+        let claimed = DEFERRED_URING_ENOMEM_RETRY_NEXT_NS
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur == 0 || now >= cur).then_some(next_deadline)
+            })
+            .is_ok();
+        if claimed {
             drain_deferred_uring_enomem_retries_once();
         }
     }
@@ -13909,6 +13993,46 @@ pub struct PerfRingBacking {
     writer_busy: AtomicBool,
 }
 
+#[cfg(test)]
+static TEST_PERF_SAMPLE_BEFORE_READINESS_GEN_HOOK: spin::Mutex<Option<fn(u64)>> =
+    spin::Mutex::new(None);
+
+/// Publish `(latest_notif_id, readiness_gen)` atomically under the per-event
+/// even/odd seqlock `readiness_seq` so `PerfEventState::poll_snapshot_with_notif()`
+/// NEVER observes a torn `(readiness_gen, latest_notif_id)` pair from two
+/// different sample/retirement publications.
+#[inline]
+fn publish_readiness_with_notif(
+    readiness_seq: &AtomicU64,
+    readiness_gen: &AtomicU64,
+    latest_notif_id: &AtomicU64,
+    notif_id: u64,
+    update_gen: impl FnOnce(&AtomicU64) -> bool,
+) -> bool {
+    let start_seq = loop {
+        let s = readiness_seq.load(Ordering::Acquire);
+        if (s & 1) == 0
+            && readiness_seq
+                .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            break s;
+        }
+        core::hint::spin_loop();
+    };
+    latest_notif_id.fetch_max(notif_id, Ordering::Release);
+    #[cfg(test)]
+    {
+        let hook = *TEST_PERF_SAMPLE_BEFORE_READINESS_GEN_HOOK.lock();
+        if let Some(f) = hook {
+            f(notif_id);
+        }
+    }
+    let updated = update_gen(readiness_gen);
+    readiness_seq.store(start_seq.wrapping_add(2), Ordering::Release);
+    updated
+}
+
 impl PerfRingBacking {
     fn try_new(
         data_pages: usize,
@@ -14025,10 +14149,10 @@ impl PerfRingBacking {
     }
 
     /// IRQ-safe lock-free write of one `PERF_RECORD_SAMPLE` into the circular ring,
-    /// atomically publishing `latest_notif_id` BEFORE the committed head in
-    /// `readiness_gen` while still holding `writer_busy` so
-    /// `PerfEventState::poll_snapshot()` and eager nested `EPOLLET` parent scans
-    /// ALWAYS observe a coherent `(readable, exact_monotonic_token, latest_notif_id)`.
+    /// publishing `(latest_notif_id, readiness_gen)` under `readiness_seq`
+    /// while holding `writer_busy` so `PerfEventState::poll_snapshot_with_notif()`
+    /// ALWAYS observes a seqlock-coherent `(PollStatus, readiness_gen, notif_id)`
+    /// tuple from a single publication.
     /// Returns `Some(notif_id)` iff a live sample edge was published (passing the
     /// exact token to `notify_perf_sampler_wake_irq`), or `None` if the ring was
     /// full/busy or the event had already published terminal `PERF_READINESS_DEAD_BIT`.
@@ -14042,6 +14166,7 @@ impl PerfRingBacking {
         timestamp_ns: u64,
         cpu: u32,
         period: u64,
+        readiness_seq: &AtomicU64,
         readiness_gen: &AtomicU64,
         latest_notif_id: &AtomicU64,
     ) -> Option<u64> {
@@ -14122,25 +14247,29 @@ impl PerfRingBacking {
             let new_head = head.wrapping_add(len as u64);
             self.head.store(new_head, Ordering::Release);
             self.meta_head_atomic().store(new_head, Ordering::Release);
-            // Publish `latest_notif_id` STRICTLY BEFORE `readiness_gen` so any
-            // nested `EPOLLET` parent scan observing this sample via
-            // `poll_snapshot()` sees the exact same `notif_id` that deferred
-            // sampler wake delivery later deduplicates against.
+            // Publish `(latest_notif_id, readiness_gen)` coherently under
+            // `readiness_seq` so nested `EPOLLET` parent scans ALWAYS read a
+            // matched `(PollStatus, readiness_gen, notif_id)` triple from ONE
+            // publication, keeping the terminal token strictly immutable once
+            // `PERF_READINESS_DEAD_BIT` has been published by retirement.
             let notif_id = next_perf_notif_id();
-            latest_notif_id.fetch_max(notif_id, Ordering::Release);
-            // Publish committed head atomically into `readiness_gen`, keeping
-            // the terminal token strictly immutable once `PERF_READINESS_DEAD_BIT`
-            // has been published by retirement.
             let head_bits = new_head & PERF_READINESS_HEAD_MASK;
-            let updated = readiness_gen
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-                    if (cur & PERF_READINESS_DEAD_BIT) != 0 {
-                        None
-                    } else {
-                        Some(PERF_READINESS_MAPPED_BIT | head_bits)
-                    }
-                })
-                .is_ok();
+            let updated = publish_readiness_with_notif(
+                readiness_seq,
+                readiness_gen,
+                latest_notif_id,
+                notif_id,
+                |rg| {
+                    rg.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                        if (cur & PERF_READINESS_DEAD_BIT) != 0 {
+                            None
+                        } else {
+                            Some(PERF_READINESS_MAPPED_BIT | head_bits)
+                        }
+                    })
+                    .is_ok()
+                },
+            );
             updated.then_some(notif_id)
         } else {
             None
@@ -14660,7 +14789,6 @@ static PERF_LIVE_URING_OVERFLOW: AtomicBool = AtomicBool::new(false);
 const PERF_RETIRE_WAKE_SLOTS: usize = 64;
 static PERF_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
 static PERF_RETIRE_POLL_WAKE_OVERFLOW: AtomicBool = AtomicBool::new(false);
-static PERF_RETIRE_POLL_WAKE_OVERFLOW_NOTIF: AtomicU64 = AtomicU64::new(0);
 static PERF_RETIRE_URING_WAKE_OVERFLOW: AtomicBool = AtomicBool::new(false);
 static PERF_RETIRE_POLL_WAKES: [PerfWakeSlot; PERF_RETIRE_WAKE_SLOTS] =
     [const { PerfWakeSlot::new() }; PERF_RETIRE_WAKE_SLOTS];
@@ -14807,12 +14935,6 @@ fn enqueue_perf_retire_poll_wake(state: &PerfEventState, notif_id: u64) {
         state
             .retire_poll_overflow_pending
             .store(true, Ordering::Release);
-        let token = if notif_id != 0 {
-            notif_id
-        } else {
-            next_perf_notif_id()
-        };
-        PERF_RETIRE_POLL_WAKE_OVERFLOW_NOTIF.fetch_max(token, Ordering::AcqRel);
         PERF_RETIRE_POLL_WAKE_OVERFLOW.store(true, Ordering::Release);
     }
     PERF_WAKE_PENDING.store(true, Ordering::Release);
@@ -15027,27 +15149,17 @@ pub(crate) fn drain_deferred_perf_wakes() {
         }
     }
 
-    // 3a. Poll/epoll retirement overflow recovery (strictly truly retired
-    // perf events whose retirement wake actually overflowed, using a stable
-    // recovery notification token across retries).
+    // 3a. Poll/epoll retirement overflow recovery: each recovered event uses
+    // its OWN immutable retirement `latest_notif_id()` (bounded by
+    // `snapshot_max_notif` so concurrent new overflows are never cleared before
+    // notification).
     if PERF_RETIRE_POLL_WAKE_OVERFLOW.swap(false, Ordering::AcqRel) {
-        let mut recovery_notif = PERF_RETIRE_POLL_WAKE_OVERFLOW_NOTIF.load(Ordering::Acquire);
-        if recovery_notif == 0 {
-            recovery_notif = next_perf_notif_id();
-            PERF_RETIRE_POLL_WAKE_OVERFLOW_NOTIF.fetch_max(recovery_notif, Ordering::AcqRel);
-        }
+        let snapshot_max_notif = next_perf_notif_id();
         let poll_ok = crate::wait_key::try_wake_all_perf_poll_slots();
-        let epoll_ok = crate::epoll::try_notify_retired_perf_watches_dedup(recovery_notif);
+        let epoll_ok = crate::epoll::try_notify_retired_perf_watches_dedup(snapshot_max_notif);
         if !poll_ok || !epoll_ok {
             PERF_RETIRE_POLL_WAKE_OVERFLOW.store(true, Ordering::Release);
             requeue = true;
-        } else {
-            let _ = PERF_RETIRE_POLL_WAKE_OVERFLOW_NOTIF.compare_exchange(
-                recovery_notif,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
         }
     }
 
@@ -15106,9 +15218,14 @@ fn schedule_deferred_perf_probe_work() {
     }
 }
 
-fn enqueue_deferred_probe_removal(ev_type: u32, probe_slot: u64) -> bool {
+/// Infallibly transfer deferred removal ownership for `(ev_type, probe_slot)`
+/// out of `PerfEventState`: inserts into `.bss` `DEFERRED_PERF_PROBE_REMOVALS`
+/// or, on queue saturation, atomically marks the `.bss` probe slot itself via
+/// lock-free monotonic `fetch_max` (`mark_int3_probe_deferred_remove`). Safe
+/// in hard-IRQ, softirq, process context, and final `PerfEventState::drop`.
+fn enqueue_deferred_probe_removal(ev_type: u32, probe_slot: u64) {
     if probe_slot == 0 {
-        return true;
+        return;
     }
     let stored = perf_without_irqs(|| {
         let mut q = DEFERRED_PERF_PROBE_REMOVALS.lock();
@@ -15118,24 +15235,11 @@ fn enqueue_deferred_probe_removal(ev_type: u32, probe_slot: u64) -> bool {
         }
         ok
     });
-    if stored {
-        schedule_deferred_perf_probe_work();
-        true
-    } else if matches!(ev_type, PERF_TYPE_KPROBE | PERF_TYPE_UPROBE) {
-        // Queue saturated (e.g. historical IDs awaiting sleepable drain):
-        // transfer identity-tagged removal ownership directly onto the `.bss`
-        // probe slot itself; preserve caller retry ownership if tagging fails.
-        if crate::probes::mark_int3_probe_deferred_remove(ev_type == PERF_TYPE_UPROBE, probe_slot) {
-            DEFERRED_PERF_PROBE_OVERFLOW.store(true, Ordering::Release);
-            schedule_deferred_perf_probe_work();
-            true
-        } else {
-            schedule_deferred_perf_probe_work();
-            false
-        }
-    } else {
-        false
+    if !stored && matches!(ev_type, PERF_TYPE_KPROBE | PERF_TYPE_UPROBE) {
+        crate::probes::mark_int3_probe_deferred_remove(ev_type == PERF_TYPE_UPROBE, probe_slot);
+        DEFERRED_PERF_PROBE_OVERFLOW.store(true, Ordering::Release);
     }
+    schedule_deferred_perf_probe_work();
 }
 
 fn drain_deferred_perf_probe_removals() {
@@ -15154,17 +15258,8 @@ fn drain_deferred_perf_probe_removals() {
             out
         });
         for (ev_type, slot_id) in batch {
-            if slot_id != 0
-                && !remove_probe_slot_direct(ev_type, slot_id)
-                && !enqueue_deferred_probe_removal(ev_type, slot_id)
-                && matches!(ev_type, PERF_TYPE_KPROBE | PERF_TYPE_UPROBE)
-            {
-                crate::probes::mark_int3_probe_deferred_remove_process_ctx(
-                    ev_type == PERF_TYPE_UPROBE,
-                    slot_id,
-                );
-                DEFERRED_PERF_PROBE_OVERFLOW.store(true, Ordering::Release);
-                schedule_deferred_perf_probe_work();
+            if slot_id != 0 && !remove_probe_slot_direct(ev_type, slot_id) {
+                enqueue_deferred_probe_removal(ev_type, slot_id);
             }
         }
     }
@@ -16118,6 +16213,7 @@ pub fn perf_on_timer_tick_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u32
                     timestamp_ns,
                     cpu,
                     period,
+                    &st.readiness_seq,
                     &st.readiness_gen,
                     &st.latest_notif_id,
                 ) {
@@ -16212,6 +16308,7 @@ pub fn perf_on_pmu_overflow_sample(timestamp_ns: u64, pid: u64, rip: u64, cpu: u
                     timestamp_ns,
                     cpu,
                     period,
+                    &st.readiness_seq,
                     &st.readiness_gen,
                     &st.latest_notif_id,
                 ) {
@@ -16291,6 +16388,7 @@ fn perf_on_tracepoint_hit(trace_id: u32, timestamp_ns: u64, cpu: u32) {
                     timestamp_ns,
                     cpu,
                     period,
+                    &st.readiness_seq,
                     &st.readiness_gen,
                     &st.latest_notif_id,
                 ) {
@@ -16384,6 +16482,7 @@ pub(crate) fn dispatch_probe_bpf_and_perf(
                     timestamp_ns,
                     cpu,
                     period,
+                    &st.readiness_seq,
                     &st.readiness_gen,
                     &st.latest_notif_id,
                 ) {
@@ -16610,26 +16709,14 @@ impl PendingRetireCleanup {
         drop(detached_bpf);
         drain_deferred_perf_probe_removals();
         if probe_slot_id != 0 {
-            if perf_can_sleep_for_probe_removal() {
-                if !remove_probe_slot_direct(ev_type, probe_slot_id)
-                    && !enqueue_deferred_probe_removal(ev_type, probe_slot_id)
-                {
-                    if matches!(ev_type, PERF_TYPE_KPROBE | PERF_TYPE_UPROBE) {
-                        crate::probes::mark_int3_probe_deferred_remove_process_ctx(
-                            ev_type == PERF_TYPE_UPROBE,
-                            probe_slot_id,
-                        );
-                        DEFERRED_PERF_PROBE_OVERFLOW.store(true, Ordering::Release);
-                        schedule_deferred_perf_probe_work();
-                    } else {
-                        state.probe_slot_id.store(probe_slot_id, Ordering::Release);
-                    }
-                }
-            } else if !enqueue_deferred_probe_removal(ev_type, probe_slot_id) {
-                state.probe_slot_id.store(probe_slot_id, Ordering::Release);
+            if !perf_can_sleep_for_probe_removal()
+                || !remove_probe_slot_direct(ev_type, probe_slot_id)
+            {
+                enqueue_deferred_probe_removal(ev_type, probe_slot_id);
             }
         }
-        if state.try_cleanup_probe_slot() && state.probe_slot_id.load(Ordering::Acquire) == 0 {
+        state.cleanup_probe_slot();
+        if state.probe_slot_id.load(Ordering::Acquire) == 0 {
             let mut lc = state.lifecycle.lock();
             if lc.phase == PerfEventPhase::Retiring
                 && lc.quiesced
@@ -16706,6 +16793,9 @@ pub struct PerfEventState {
     /// `attr.inherit` bit parsed from `perf_event_attr` (group members must
     /// match their leader's `inherit` setting per Linux `perf_event_open`).
     pub inherit: bool,
+    /// Even/odd seqlock protecting `(readiness_gen, latest_notif_id)` updates
+    /// so `poll_snapshot_with_notif()` always observes a coherent triple.
+    pub readiness_seq: AtomicU64,
     /// Exact, collision-free per-event monotonic readiness generation advanced
     /// strictly on sample publication and terminal retirement (`POLLHUP`).
     /// Used by `EPOLLET` watches via `OwnedPollProbe::readiness_epoch()` so
@@ -16805,7 +16895,7 @@ impl Drop for PerfEventFdOwner {
 
 impl Drop for PerfEventState {
     fn drop(&mut self) {
-        let _ = self.try_cleanup_probe_slot();
+        self.cleanup_probe_slot();
     }
 }
 
@@ -16865,57 +16955,66 @@ impl PerfEventState {
             .store(false, Ordering::Release);
     }
 
-    /// Coherent single-load Linux-compatible `perf_poll()` snapshot returning
-    /// `(PollStatus, exact_monotonic_token)` from ONE atomic load of
-    /// `self.readiness_gen`:
-    /// - Terminal (`PERF_READINESS_DEAD_BIT` set): returns `(POLLHUP, token)`
-    ///   with precedence over ring unread state (matching Linux `perf_poll()`).
-    /// - Live without an mmap'd ring buffer: returns `(POLLHUP, token)`.
-    /// - Live with an mmap'd ring buffer: compares `token & HEAD_MASK` (the
-    ///   exact head published with this token) against userspace `data_tail`,
-    ///   returning `POLLIN | POLLRDNORM` iff unread samples exist. Because
-    ///   readiness and token come from the same atomic load, a concurrent
-    ///   writer can NEVER expose a new unread sample with an older token or a
-    ///   terminal token with pre-retirement readiness.
     #[inline]
-    fn poll_snapshot(&self) -> (crate::poll::PollStatus, u64) {
-        let token = self.readiness_gen.load(Ordering::Acquire);
+    fn poll_status_for_token(&self, token: u64) -> crate::poll::PollStatus {
         if (token & PERF_READINESS_DEAD_BIT) != 0 {
-            return (
-                crate::poll::PollStatus {
-                    readable: false,
-                    writable: false,
-                    hup: true,
-                    err: false,
-                    rdhup: false,
-                },
-                token,
-            );
+            return crate::poll::PollStatus {
+                readable: false,
+                writable: false,
+                hup: true,
+                err: false,
+                rdhup: false,
+            };
         }
         let Some(ring) = self.ring.get() else {
-            return (
-                crate::poll::PollStatus {
-                    readable: false,
-                    writable: false,
-                    hup: true,
-                    err: false,
-                    rdhup: false,
-                },
-                token,
-            );
+            return crate::poll::PollStatus {
+                readable: false,
+                writable: false,
+                hup: true,
+                err: false,
+                rdhup: false,
+            };
         };
         let committed_head = token & PERF_READINESS_HEAD_MASK;
         let tail = ring.meta_tail_atomic().load(Ordering::Acquire) & PERF_READINESS_HEAD_MASK;
-        (
-            crate::poll::PollStatus {
-                readable: committed_head != tail,
-                writable: false,
-                hup: false,
-                err: false,
-                rdhup: false,
-            },
-            token,
-        )
+        crate::poll::PollStatus {
+            readable: committed_head != tail,
+            writable: false,
+            hup: false,
+            err: false,
+            rdhup: false,
+        }
+    }
+
+    /// Coherent single-load Linux-compatible `perf_poll()` snapshot returning
+    /// `(PollStatus, exact_monotonic_token)` from ONE atomic load of
+    /// `self.readiness_gen`.
+    #[inline]
+    fn poll_snapshot(&self) -> (crate::poll::PollStatus, u64) {
+        let token = self.readiness_gen.load(Ordering::Acquire);
+        (self.poll_status_for_token(token), token)
+    }
+
+    /// Seqlock-coherent `(PollStatus, exact_monotonic_token, latest_notif_id)`
+    /// snapshot guaranteeing `token` and `notif_id` belong to the exact same
+    /// sample or retirement publication (never pairing an older readable
+    /// snapshot with a newer concurrent `notif_id`).
+    #[inline]
+    fn poll_snapshot_with_notif(&self) -> (crate::poll::PollStatus, u64, u64) {
+        loop {
+            let s1 = self.readiness_seq.load(Ordering::Acquire);
+            if (s1 & 1) != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let token = self.readiness_gen.load(Ordering::Acquire);
+            let notif = self.latest_notif_id.load(Ordering::Acquire);
+            core::sync::atomic::fence(Ordering::Acquire);
+            if self.readiness_seq.load(Ordering::Acquire) == s1 {
+                return (self.poll_status_for_token(token), token, notif);
+            }
+            core::hint::spin_loop();
+        }
     }
 
     /// Publish the first-`mmap` ring backing and set `PERF_READINESS_MAPPED_BIT`
@@ -17032,46 +17131,20 @@ impl PerfEventState {
         .unwrap_or(TargetProbe::Dead(None))
     }
 
-    /// Clean up any attached `int3` kprobe/uprobe slot. Direct kprobe failures
-    /// or non-sleepable contexts durably transfer removal ownership to the
-    /// deferred queue (or, on queue saturation, to the `.bss` probe slot
-    /// itself) so cleanup ownership can never be lost.
-    fn try_cleanup_probe_slot(&self) -> bool {
-        let probe_slot = self.probe_slot_id.load(Ordering::Acquire);
+    /// Infallibly clean up any attached `int3` kprobe/uprobe slot: direct
+    /// sleepable removal in process context, or durable handoff to
+    /// `enqueue_deferred_probe_removal` (queue or infallible `.bss` slot
+    /// `fetch_max` marker) on direct failure or non-sleepable context
+    /// (including final `PerfEventState::drop`).
+    fn cleanup_probe_slot(&self) {
+        let probe_slot = self.probe_slot_id.swap(0, Ordering::AcqRel);
         if probe_slot == 0 {
-            return true;
+            return;
         }
-        if perf_can_sleep_for_probe_removal() {
-            if self
-                .probe_slot_id
-                .compare_exchange(probe_slot, 0, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-                && !remove_probe_slot_direct(self.ev_type, probe_slot)
-                && !enqueue_deferred_probe_removal(self.ev_type, probe_slot)
-            {
-                if matches!(self.ev_type, PERF_TYPE_KPROBE | PERF_TYPE_UPROBE) {
-                    crate::probes::mark_int3_probe_deferred_remove_process_ctx(
-                        self.ev_type == PERF_TYPE_UPROBE,
-                        probe_slot,
-                    );
-                    DEFERRED_PERF_PROBE_OVERFLOW.store(true, Ordering::Release);
-                    schedule_deferred_perf_probe_work();
-                } else {
-                    self.probe_slot_id.store(probe_slot, Ordering::Release);
-                    return false;
-                }
-            }
-            true
-        } else if enqueue_deferred_probe_removal(self.ev_type, probe_slot) {
-            let _ = self.probe_slot_id.compare_exchange(
-                probe_slot,
-                0,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-            true
-        } else {
-            false
+        if !perf_can_sleep_for_probe_removal()
+            || !remove_probe_slot_direct(self.ev_type, probe_slot)
+        {
+            enqueue_deferred_probe_removal(self.ev_type, probe_slot);
         }
     }
 
@@ -17241,11 +17314,19 @@ impl PerfEventState {
             {
                 lc.phase = PerfEventPhase::Retired;
             }
-            self.latest_notif_id
-                .fetch_max(retire_notif_id, Ordering::Release);
-            self.target_dead.store(true, Ordering::Release);
-            self.readiness_gen
-                .fetch_or(PERF_READINESS_DEAD_BIT, Ordering::AcqRel);
+            perf_without_irqs(|| {
+                let _ = publish_readiness_with_notif(
+                    &self.readiness_seq,
+                    &self.readiness_gen,
+                    &self.latest_notif_id,
+                    retire_notif_id,
+                    |rg| {
+                        self.target_dead.store(true, Ordering::Release);
+                        rg.fetch_or(PERF_READINESS_DEAD_BIT, Ordering::AcqRel);
+                        true
+                    },
+                );
+            });
         }
 
         let unlink_ledger = if unlink_from_ledger {
@@ -18242,6 +18323,28 @@ impl crate::process::FileOps for PerfEventFile {
             let _ = alloc::sync::Weak::into_raw(weak);
             snap
         }
+        unsafe fn perf_readiness_snapshot_with_notif(
+            ptr: *const (),
+        ) -> (crate::poll::PollStatus, u64, u64) {
+            let weak = alloc::sync::Weak::from_raw(ptr as *const PerfEventState);
+            let snap = if let Some(state) = weak.upgrade() {
+                state.poll_snapshot_with_notif()
+            } else {
+                (
+                    crate::poll::PollStatus {
+                        readable: false,
+                        writable: false,
+                        hup: true,
+                        err: false,
+                        rdhup: false,
+                    },
+                    u64::MAX,
+                    0,
+                )
+            };
+            let _ = alloc::sync::Weak::into_raw(weak);
+            snap
+        }
         unsafe fn perf_latest_notif_id(ptr: *const ()) -> u64 {
             let weak = alloc::sync::Weak::from_raw(ptr as *const PerfEventState);
             let notif = weak
@@ -18303,6 +18406,7 @@ impl crate::process::FileOps for PerfEventFile {
             )
             .with_readiness_epoch(perf_readiness_gen)
             .with_readiness_snapshot(perf_readiness_snapshot)
+            .with_readiness_snapshot_with_notif(perf_readiness_snapshot_with_notif)
             .with_latest_notif_id(perf_latest_notif_id)
             .with_retire_overflow_hooks(
                 perf_retire_poll_overflow_gen,
@@ -19021,15 +19125,8 @@ pub(super) fn sys_perf_event_open(
         fn drop(&mut self) {
             if self.probe_slot_id != 0
                 && !remove_probe_slot_direct(self.ev_type, self.probe_slot_id)
-                && !enqueue_deferred_probe_removal(self.ev_type, self.probe_slot_id)
-                && matches!(self.ev_type, PERF_TYPE_KPROBE | PERF_TYPE_UPROBE)
             {
-                crate::probes::mark_int3_probe_deferred_remove_process_ctx(
-                    self.ev_type == PERF_TYPE_UPROBE,
-                    self.probe_slot_id,
-                );
-                DEFERRED_PERF_PROBE_OVERFLOW.store(true, Ordering::Release);
-                schedule_deferred_perf_probe_work();
+                enqueue_deferred_probe_removal(self.ev_type, self.probe_slot_id);
             }
             if let Some(tp) = self.tp_ref.take() {
                 tp.release_perf_subscriber();
@@ -19080,6 +19177,7 @@ pub(super) fn sys_perf_event_open(
         target_exec_gen,
         opener_has_perfmon,
         inherit,
+        readiness_seq: AtomicU64::new(0),
         readiness_gen: AtomicU64::new(0),
         latest_notif_id: AtomicU64::new(0),
         live_poll_overflow_notif: AtomicU64::new(0),
@@ -27683,6 +27781,7 @@ mod uring_wave4_tests {
                     target_exec_gen: None,
                     opener_has_perfmon: true,
                     inherit: false,
+                    readiness_seq: AtomicU64::new(0),
                     readiness_gen: AtomicU64::new(0),
                     latest_notif_id: AtomicU64::new(0),
                     live_poll_overflow_notif: AtomicU64::new(0),
@@ -28499,6 +28598,7 @@ mod uring_wave4_tests {
             target_exec_gen: None,
             opener_has_perfmon: true,
             inherit: false,
+            readiness_seq: AtomicU64::new(0),
             readiness_gen: AtomicU64::new(0),
             latest_notif_id: AtomicU64::new(0),
             live_poll_overflow_notif: AtomicU64::new(0),
@@ -28593,6 +28693,7 @@ mod uring_wave4_tests {
             target_exec_gen: None,
             opener_has_perfmon: true,
             inherit: false,
+            readiness_seq: AtomicU64::new(0),
             readiness_gen: AtomicU64::new(0),
             latest_notif_id: AtomicU64::new(0),
             live_poll_overflow_notif: AtomicU64::new(0),
@@ -28673,6 +28774,7 @@ mod uring_wave4_tests {
             target_exec_gen: None,
             opener_has_perfmon: true,
             inherit: false,
+            readiness_seq: AtomicU64::new(0),
             readiness_gen: AtomicU64::new(0),
             latest_notif_id: AtomicU64::new(0),
             live_poll_overflow_notif: AtomicU64::new(0),
@@ -31065,6 +31167,7 @@ mod uring_wave4_tests {
             target_exec_gen,
             opener_has_perfmon,
             inherit: false,
+            readiness_seq: AtomicU64::new(0),
             readiness_gen: AtomicU64::new(0),
             latest_notif_id: AtomicU64::new(0),
             live_poll_overflow_notif: AtomicU64::new(0),
@@ -31520,6 +31623,7 @@ mod uring_wave4_tests {
                 100,
                 0,
                 1,
+                &st.readiness_seq,
                 &st.readiness_gen,
                 &st.latest_notif_id,
             )
@@ -31865,10 +31969,7 @@ mod uring_wave4_tests {
             MAX_DEFERRED_PERF_PROBES,
             crate::probes::MAX_INT3_KPROBES + crate::probes::MAX_INT3_UPROBES
         );
-        assert!(enqueue_deferred_probe_removal(
-            PERF_TYPE_KPROBE,
-            sentinel_slot
-        ));
+        enqueue_deferred_probe_removal(PERF_TYPE_KPROBE, sentinel_slot);
         drain_deferred_perf_probe_removals();
     }
 
@@ -32064,6 +32165,7 @@ mod uring_wave4_tests {
                 200,
                 0,
                 1,
+                &live_other.readiness_seq,
                 &live_other.readiness_gen,
                 &live_other.latest_notif_id,
             )
@@ -32477,6 +32579,7 @@ mod uring_wave4_tests {
                 300,
                 0,
                 1,
+                &live_53.readiness_seq,
                 &live_53.readiness_gen,
                 &live_53.latest_notif_id,
             )
@@ -32573,10 +32676,14 @@ mod uring_wave4_tests {
         let seq_53_before_retire = ep_53.begin_scan();
         let gen_53_before_retire = live_53.readiness_gen.load(Ordering::Acquire);
 
-        // Retire `PerfEvent(22)` AFTER consuming `PerfEvent(53)`'s initial edge:
+        // Retire `PerfEvent(22)` via phase 1 + IRQ epoch bump (simulating a
+        // softirq retirement whose poll/epoll wake overflowed before delivery):
         // even though `PerfEvent(22)` and `PerfEvent(53)` share bucket 70 in
         // `WAIT_KEY_EPOCHS`, `ep_53` MUST NOT re-deliver `PerfEvent(53)`.
-        retired_22.retire(None);
+        let _ = retired_22.retire_phase1_nonblocking(None, false);
+        crate::wait_key::bump_wait_key_epoch_irq(crate::wait_key::WaitKey::PerfEvent(
+            retired_22.id,
+        ));
         assert_eq!(ep_53.begin_scan(), seq_53_before_retire);
         assert_eq!(
             live_53.readiness_gen.load(Ordering::Acquire),
@@ -33910,7 +34017,7 @@ mod uring_wave4_tests {
         assert_ne!(id_a, id_b);
 
         // Stale overflow mark for `id_a` MUST NOT remove unrelated newer `id_b`.
-        assert!(crate::probes::mark_int3_probe_deferred_remove(false, id_a));
+        crate::probes::mark_int3_probe_deferred_remove(false, id_a);
         assert!(crate::probes::reap_deferred_perf_probes());
         assert_eq!(
             unsafe { core::ptr::read_volatile((base + 4) as *const u8) },
@@ -33920,8 +34027,8 @@ mod uring_wave4_tests {
 
         // Valid overflow mark for `id_b` disarms `id_b` cleanly (including
         // repeated idempotent marking on a live slot).
-        assert!(crate::probes::mark_int3_probe_deferred_remove(false, id_b));
-        assert!(crate::probes::mark_int3_probe_deferred_remove(false, id_b));
+        crate::probes::mark_int3_probe_deferred_remove(false, id_b);
+        crate::probes::mark_int3_probe_deferred_remove(false, id_b);
         assert!(crate::probes::reap_deferred_perf_probes());
         guard_b.0 = 0;
         assert_eq!(
@@ -34574,7 +34681,10 @@ mod uring_wave4_tests {
             0x33,
         )
         .expect("add overflowed");
-        overflowed.retire(None);
+        // Simulate an undelivered overflowed retirement (`retire_phase1_nonblocking`
+        // publishes `latest_notif_id` + `DEAD_BIT` without having delivered the
+        // wake yet) so overflow recovery delivers it strictly once.
+        let _ = overflowed.retire_phase1_nonblocking(None, false);
         overflowed
             .retire_poll_overflow_pending
             .store(true, Ordering::Release);
@@ -34809,28 +34919,29 @@ mod uring_wave4_tests {
         let ep = crate::epoll::create_epoll_instance().expect("ep");
         let _ep_guard = EpollCleanup(ep.id);
         let notif_id = next_perf_notif_id();
+        let src_id = 99995u64;
         let seq0 = ep.begin_scan();
         let (ep_ref_1, _, first_epoch_1) =
-            crate::epoll::try_notify_epoll_instance_dedup(ep.id, false, notif_id)
+            crate::epoll::try_notify_epoll_instance_dedup(ep.id, false, src_id, notif_id)
                 .expect("first dedup");
         let ep_pinned = ep_ref_1.expect("pinned ep");
         assert!(first_epoch_1);
         assert_eq!(ep.begin_scan(), seq0.wrapping_add(1));
 
-        // Retry BEFORE `ep_pinned.claim_uring_dedup(notif_id)`: epoch MUST NOT
+        // Retry BEFORE `ep_pinned.claim_uring_dedup(src_id, notif_id)`: epoch MUST NOT
         // bump again, while `claim_uring_dedup` succeeds strictly once.
         let (ep_ref_2, _, first_epoch_2) =
-            crate::epoll::try_notify_epoll_instance_dedup(ep.id, false, notif_id)
+            crate::epoll::try_notify_epoll_instance_dedup(ep.id, false, src_id, notif_id)
                 .expect("retry dedup");
         let ep_pinned_2 = ep_ref_2.expect("pinned ep 2");
         assert!(!first_epoch_2);
         assert_eq!(ep.begin_scan(), seq0.wrapping_add(1));
         assert!(
-            ep_pinned.claim_uring_dedup(notif_id),
+            ep_pinned.claim_uring_dedup(src_id, notif_id),
             "sole atomic claim for notif_id must succeed once"
         );
         assert!(
-            !ep_pinned_2.claim_uring_dedup(notif_id),
+            !ep_pinned_2.claim_uring_dedup(src_id, notif_id),
             "overlapping duplicate claim for the same notif_id must be suppressed atomically"
         );
 
@@ -35200,6 +35311,7 @@ mod uring_wave4_tests {
                 100,
                 0,
                 1,
+                &live.readiness_seq,
                 &live.readiness_gen,
                 &live.latest_notif_id,
             )
@@ -35551,6 +35663,7 @@ mod uring_wave4_tests {
                 10,
                 0,
                 1,
+                &live.readiness_seq,
                 &live.readiness_gen,
                 &live.latest_notif_id,
             )
@@ -35571,6 +35684,7 @@ mod uring_wave4_tests {
                     20,
                     0,
                     1,
+                    &live.readiness_seq,
                     &live.readiness_gen,
                     &live.latest_notif_id,
                 )
@@ -35758,8 +35872,8 @@ mod uring_wave4_tests {
         let mut guard_b = ProbeGuard(id_b);
         assert!(id_b > id_a, "probe slot IDs must be strictly monotonic");
 
-        assert!(crate::probes::mark_int3_probe_deferred_remove(false, id_b));
-        assert!(crate::probes::mark_int3_probe_deferred_remove(false, id_a));
+        crate::probes::mark_int3_probe_deferred_remove(false, id_b);
+        crate::probes::mark_int3_probe_deferred_remove(false, id_a);
         assert!(crate::probes::reap_deferred_perf_probes());
         // If stale `id_a` had overwritten or cleared `id_b`'s marker, `id_b`
         // would still be armed (`Ok(())` instead of `Err(ENOENT)`).
@@ -35942,8 +36056,10 @@ mod uring_wave4_tests {
         assert!(register_uring_poll_sub(key_a, ring_a_id));
 
         static PAUSE_STAGE: AtomicU64 = AtomicU64::new(0);
+        static PRODUCER_EXITED: AtomicBool = AtomicBool::new(false);
         static TARGET_KEY_A_ID: AtomicU64 = AtomicU64::new(980_001);
         PAUSE_STAGE.store(0, Ordering::Release);
+        PRODUCER_EXITED.store(false, Ordering::Release);
         fn before_dirty_hook(_tag: u8, id: u64) {
             if id == TARGET_KEY_A_ID.load(Ordering::Acquire) {
                 if PAUSE_STAGE
@@ -35958,12 +36074,36 @@ mod uring_wave4_tests {
         }
         *TEST_TRACKED_KEY_BEFORE_DIRTY_HOOK.lock() = Some(before_dirty_hook);
 
+        struct StageReleaseGuard<'a>(&'a AtomicU64, u64);
+        impl Drop for StageReleaseGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(self.1, Ordering::Release);
+            }
+        }
+
         std::thread::scope(|s| {
             let producer = s.spawn(|| {
+                struct ExitMark<'a>(&'a AtomicBool);
+                impl Drop for ExitMark<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _exited = ExitMark(&PRODUCER_EXITED);
                 assert!(mark_tracked_uring_key_dirty_lockfree(key_a));
             });
+            let _release_guard = StageReleaseGuard(&PAUSE_STAGE, 2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while PAUSE_STAGE.load(Ordering::Acquire) < 1 {
-                core::hint::spin_loop();
+                assert!(
+                    !PRODUCER_EXITED.load(Ordering::Acquire),
+                    "producer exited before entering hook"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for producer to reach stage 1"
+                );
+                std::thread::yield_now();
             }
             // While `producer` is paused AFTER reading key A's sequence `s1`
             // and BEFORE executing `slot.dirty_seq.fetch_max(s1)`, unregister
@@ -36163,7 +36303,6 @@ mod uring_wave4_tests {
             .try_insert(ring_id, Arc::downgrade(&ring))
             .expect("insert ring");
         assert!(register_uring_poll_sub(wk, ring_id));
-        crate::wait_key::inc_active_io_uring_polls();
         let _cleanup = RetireOverflowCleanup { ring_id, wk };
 
         let kind = match file.poll_arm() {
@@ -36199,6 +36338,7 @@ mod uring_wave4_tests {
                 deferred_chain: None,
             })
             .expect("push poll req");
+        crate::wait_key::inc_active_io_uring_polls();
 
         // Saturate all 64 `PERF_RETIRE_URING_WAKE_IDS` slots so `ev`'s
         // softirq retirement MUST take the overflow latch path.
@@ -36269,7 +36409,6 @@ mod uring_wave4_tests {
         impl Drop for ProbeCleanupGuard {
             fn drop(&mut self) {
                 crate::probes::set_test_probe_mark_after_validate_hook(None);
-                crate::probes::FORCE_PROBE_MARKER_CONTENTION.store(false, Ordering::Release);
                 perf_without_irqs(|| {
                     let _ = DEFERRED_PERF_PROBE_REMOVALS.lock().take_all();
                     DEFERRED_PERF_PROBE_PENDING.store(false, Ordering::Release);
@@ -36290,9 +36429,9 @@ mod uring_wave4_tests {
         };
 
         // Part A (B5-m2): Stale publisher A validates occupant `id_a`, pauses
-        // right before CAS; slot is disarmed, reused by `id_b > id_a`, and
-        // marked with `id_b`. When A resumes, monotonic CAS rejects `id_a`
-        // without clobbering `id_b`, and `reap_deferred_perf_probes()` disarms B!
+        // right before `fetch_max`; slot is disarmed, reused by `id_b > id_a`,
+        // and marked with `id_b`. When A resumes, monotonic `fetch_max` leaves
+        // `id_b` untouched, and `reap_deferred_perf_probes()` disarms B!
         let id_a = crate::probes::install_int3_kprobe(
             "aba_a",
             "sym_a",
@@ -36305,8 +36444,10 @@ mod uring_wave4_tests {
         guard.ids.push(id_a);
 
         static ABA_STAGE: AtomicU64 = AtomicU64::new(0);
+        static ABA_WORKER_EXITED: AtomicBool = AtomicBool::new(false);
         static ABA_TARGET_ID: AtomicU64 = AtomicU64::new(0);
         ABA_STAGE.store(0, Ordering::Release);
+        ABA_WORKER_EXITED.store(false, Ordering::Release);
         ABA_TARGET_ID.store(id_a, Ordering::Release);
         fn pause_after_validate(slot_id: u64) {
             if slot_id == ABA_TARGET_ID.load(Ordering::Acquire)
@@ -36321,11 +36462,37 @@ mod uring_wave4_tests {
         }
         crate::probes::set_test_probe_mark_after_validate_hook(Some(pause_after_validate));
 
+        struct AbaReleaseGuard<'a>(&'a AtomicU64, u64);
+        impl Drop for AbaReleaseGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(self.1, Ordering::Release);
+            }
+        }
+
         let mut id_b = 0u64;
         std::thread::scope(|s| {
-            let stale_t = s.spawn(|| crate::probes::mark_int3_probe_deferred_remove(false, id_a));
+            let stale_t = s.spawn(|| {
+                struct ExitMark<'a>(&'a AtomicBool);
+                impl Drop for ExitMark<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _exited = ExitMark(&ABA_WORKER_EXITED);
+                crate::probes::mark_int3_probe_deferred_remove(false, id_a);
+            });
+            let _release_guard = AbaReleaseGuard(&ABA_STAGE, 2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
             while ABA_STAGE.load(Ordering::Acquire) < 1 {
-                core::hint::spin_loop();
+                assert!(
+                    !ABA_WORKER_EXITED.load(Ordering::Acquire),
+                    "stale marker thread exited before entering hook"
+                );
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for stale marker thread"
+                );
+                std::thread::yield_now();
             }
             assert_eq!(crate::probes::remove_int3_kprobe(id_a), Ok(()));
             id_b = crate::probes::install_int3_kprobe(
@@ -36337,30 +36504,27 @@ mod uring_wave4_tests {
                 986_002,
             )
             .expect("install kprobe B");
+            guard.ids.push(id_b);
             assert!(id_b > id_a);
-            assert!(crate::probes::mark_int3_probe_deferred_remove(false, id_b));
+            crate::probes::mark_int3_probe_deferred_remove(false, id_b);
             ABA_STAGE.store(2, Ordering::Release);
-            let stale_ok = stale_t.join().expect("stale publisher join");
-            assert!(
-                stale_ok,
-                "stale publisher seeing newer occupant id_b > id_a must return true without clobbering"
-            );
+            stale_t.join().expect("stale publisher join");
         });
-        guard.ids.push(id_b);
         crate::probes::set_test_probe_mark_after_validate_hook(None);
 
         assert!(crate::probes::reap_deferred_perf_probes());
         assert_eq!(
             crate::probes::remove_int3_kprobe(id_b),
             Err(SyscallError::ENOENT),
-            "kprobe B's deferred-remove marker must survive stale A's delayed CAS and be disarmed by reap"
+            "kprobe B's deferred-remove marker must survive stale A's delayed fetch_max and be disarmed by reap"
         );
 
-        // Part B (A5-M2 / B5-M7): Under queue saturation + marker CAS contention,
-        // non-sleepable `try_cleanup_probe_slot()` MUST return `false` and
-        // preserve `probe_slot_id`; process-context fallback
-        // `mark_int3_probe_deferred_remove_process_ctx()` MUST durably tag the
-        // slot even while lock-free CAS contention is forced.
+        // Part B (A6-M3 / B6-M7): Under complete queue saturation (128/128),
+        // releasing the FINAL `Arc<PerfEventState>` inside non-sleepable
+        // `BhDisableGuard` MUST automatically transfer removal ownership onto
+        // the `.bss` probe slot via infallible `fetch_max` and automatically
+        // disarm kprobe C when `drain_deferred_perf_probe_removals()` runs
+        // (without manually calling any recovery helper!).
         let id_c = crate::probes::install_int3_kprobe(
             "own_c",
             "sym_c",
@@ -36392,31 +36556,23 @@ mod uring_wave4_tests {
             }
             DEFERRED_PERF_PROBE_PENDING.store(true, Ordering::Release);
         });
-        crate::probes::FORCE_PROBE_MARKER_CONTENTION.store(true, Ordering::Release);
 
         {
             let _bh = crate::softirq::BhDisableGuard::new();
+            // Drop the FINAL strong reference in non-sleepable context!
+            drop(st_c);
             assert!(
-                !st_c.try_cleanup_probe_slot(),
-                "saturated queue + marker contention in softirq must return false"
-            );
-            assert_eq!(
-                st_c.probe_slot_id.load(Ordering::Acquire),
-                id_c,
-                "failed non-sleepable cleanup must retain probe_slot_id ownership"
+                DEFERRED_PERF_PROBE_OVERFLOW.load(Ordering::Acquire),
+                "final non-sleepable Drop under saturated queue MUST arm DEFERRED_PERF_PROBE_OVERFLOW"
             );
         }
 
-        // Process-context infallible fallback tags the slot even while
-        // `FORCE_PROBE_MARKER_CONTENTION` is true.
-        crate::probes::mark_int3_probe_deferred_remove_process_ctx(false, id_c);
-        crate::probes::FORCE_PROBE_MARKER_CONTENTION.store(false, Ordering::Release);
-        st_c.probe_slot_id.store(0, Ordering::Release);
-        assert!(crate::probes::reap_deferred_perf_probes());
+        // Ordinary process-context deferred probe drain automatically disarms C!
+        drain_deferred_perf_probe_removals();
         assert_eq!(
             crate::probes::remove_int3_kprobe(id_c),
             Err(SyscallError::ENOENT),
-            "process-context infallible deferred marker must disarm kprobe C"
+            "final non-sleepable PerfEventState::drop must durably disarm kprobe C without manual intervention"
         );
     }
 
@@ -36878,6 +37034,7 @@ mod uring_wave4_tests {
                 1000,
                 0,
                 1,
+                &st.readiness_seq,
                 &st.readiness_gen,
                 &st.latest_notif_id,
             )
@@ -36911,6 +37068,7 @@ mod uring_wave4_tests {
                 2000,
                 0,
                 1,
+                &st.readiness_seq,
                 &st.readiness_gen,
                 &st.latest_notif_id,
             )
@@ -37163,5 +37321,1094 @@ mod uring_wave4_tests {
             Ok(())
         );
         let _ = &mut live_leader;
+    }
+
+    #[test]
+    fn perf_out_of_order_two_sources_and_seqlock_nested_epollet() {
+        extern crate std;
+        use crate::process::FileOps;
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _wake_guard = PERF_WAKE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct R6Cleanup {
+            ep_ids: alloc::vec::Vec<u64>,
+        }
+        impl Drop for R6Cleanup {
+            fn drop(&mut self) {
+                *TEST_PERF_SAMPLE_BEFORE_READINESS_GEN_HOOK.lock() = None;
+                *crate::epoll::TEST_NESTED_EPOLL_BEFORE_PROBE_HOOK.lock() = None;
+                for id in self.ep_ids.drain(..) {
+                    crate::epoll::close_epoll_instance(id);
+                }
+                drain_deferred_perf_wakes();
+            }
+        }
+        let mut cleanup = R6Cleanup {
+            ep_ids: alloc::vec::Vec::new(),
+        };
+
+        // Part A (A6-M1 / B6-M1 / C-M1): Two independent perf events A and B
+        // watched by the same child epoll. A allocates notif N, B allocates
+        // notif N+1 and delivers FIRST; waiter consumes B; then A delivers N < N+1.
+        // Per-source dedup MUST NOT suppress A's watch_epoch, notify_seq, or
+        // parent EPOLLET delivery!
+        let ev_a = make_test_perf_event_full(
+            992_001,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_CPU_CLOCK,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            0,
+        );
+        let ev_b = make_test_perf_event_full(
+            992_002,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_CPU_CLOCK,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            0,
+        );
+        ev_a.publish_mapped_ring(PerfRingBacking::try_new_hosted_for_test(1).expect("ring A"));
+        ev_b.publish_mapped_ring(PerfRingBacking::try_new_hosted_for_test(1).expect("ring B"));
+        let owner_a = Arc::try_new(PerfEventFdOwner {
+            state: Arc::clone(&ev_a),
+        })
+        .expect("owner A");
+        let owner_b = Arc::try_new(PerfEventFdOwner {
+            state: Arc::clone(&ev_b),
+        })
+        .expect("owner B");
+        let file_a = PerfEventFile {
+            owner: Arc::clone(&owner_a),
+        };
+        let file_b = PerfEventFile {
+            owner: Arc::clone(&owner_b),
+        };
+
+        let child = crate::epoll::create_epoll_instance().expect("child");
+        cleanup.ep_ids.push(child.id);
+        let parent = crate::epoll::create_epoll_instance().expect("parent");
+        cleanup.ep_ids.push(parent.id);
+
+        for (fd, ev, file) in [(1, &ev_a, &file_a), (2, &ev_b, &file_b)] {
+            let target = match file.poll_arm() {
+                crate::poll::PollArm::Dyn {
+                    probe, write_end, ..
+                } => crate::epoll::EpollTarget::Dyn { probe, write_end },
+                _ => panic!("expected Dyn"),
+            };
+            crate::epoll::epoll_ctl_add(
+                &child,
+                fd,
+                crate::wait_key::WaitKey::PerfEvent(ev.id),
+                0,
+                target,
+                crate::poll::POLLIN as u32,
+                fd as u64,
+            )
+            .expect("add perf to child");
+        }
+        crate::epoll::epoll_ctl_add(
+            &parent,
+            3,
+            crate::wait_key::WaitKey::Epoll(child.id),
+            0,
+            crate::epoll::EpollTarget::Epoll { epoll_id: child.id },
+            (crate::poll::POLLIN as u32) | crate::epoll::EPOLLET,
+            0x992,
+        )
+        .expect("nest child in parent");
+
+        let mut out = [crate::epoll::ReadyEpollEvent::default(); 4];
+        assert_eq!(parent.collect_ready_events(out.len(), &mut out), Ok(0));
+
+        // Event A allocates N first, Event B allocates N+1 second, B delivers first!
+        let notif_a = next_perf_notif_id();
+        let notif_b = ev_b
+            .ring
+            .get()
+            .unwrap()
+            .try_write_sample(
+                PERF_SAMPLE_IP,
+                ev_b.id,
+                0x4001,
+                1,
+                1,
+                100,
+                0,
+                1,
+                &ev_b.readiness_seq,
+                &ev_b.readiness_gen,
+                &ev_b.latest_notif_id,
+            )
+            .expect("sample B");
+        assert!(notif_b > notif_a);
+        assert!(crate::wait_key::try_notify_wait_key_no_epoch_dedup(
+            crate::wait_key::WaitKey::PerfEvent(ev_b.id),
+            notif_b,
+        ));
+        assert_eq!(parent.collect_ready_events(out.len(), &mut out), Ok(1));
+        assert_eq!(parent.collect_ready_events(out.len(), &mut out), Ok(0));
+
+        // Consume B's ring data so child returns to not-ready.
+        let head_b = ev_b.ring.get().unwrap().head.load(Ordering::Acquire);
+        ev_b.ring
+            .get()
+            .unwrap()
+            .meta_tail_atomic()
+            .store(head_b, Ordering::Release);
+        assert_eq!(parent.collect_ready_events(out.len(), &mut out), Ok(0));
+
+        // Now Event A publishes sample with the EARLIER `notif_a < notif_b`!
+        let seq_before_a = child.begin_scan();
+        let ep_before_a = crate::wait_key::current_epoch(crate::wait_key::WaitKey::Epoll(child.id));
+        let _ = publish_readiness_with_notif(
+            &ev_a.readiness_seq,
+            &ev_a.readiness_gen,
+            &ev_a.latest_notif_id,
+            notif_a,
+            |rg| {
+                let ring = ev_a.ring.get().unwrap();
+                ring.head.store(16, Ordering::Release);
+                ring.meta_head_atomic().store(16, Ordering::Release);
+                rg.store(PERF_READINESS_MAPPED_BIT | 16, Ordering::Release);
+                true
+            },
+        );
+        assert!(crate::wait_key::try_notify_wait_key_no_epoch_dedup(
+            crate::wait_key::WaitKey::PerfEvent(ev_a.id),
+            notif_a,
+        ));
+        assert!(
+            child.begin_scan() > seq_before_a,
+            "out-of-order notif_a < notif_b from independent source A MUST advance notify_seq"
+        );
+        assert!(
+            crate::wait_key::current_epoch(crate::wait_key::WaitKey::Epoll(child.id)) > ep_before_a,
+            "out-of-order notif_a < notif_b from independent source A MUST advance watch_epoch"
+        );
+        assert_eq!(
+            parent.collect_ready_events(out.len(), &mut out),
+            Ok(1),
+            "parent EPOLLET MUST observe independent source A despite earlier notif_b > notif_a"
+        );
+        assert_eq!(parent.collect_ready_events(out.len(), &mut out), Ok(0));
+
+        // Part B (A6-M2 / B6-M2 / C-M2):
+        // B1. Seqlock coherence: pause sample 2 AFTER `latest_notif_id` write
+        //     and BEFORE `readiness_gen` update; concurrent `poll_snapshot_with_notif`
+        //     MUST NEVER observe old `readiness_gen` paired with new `notif_id`.
+        let gen_before_s2 = ev_a.readiness_gen.load(Ordering::Acquire);
+        static SEQLOCK_STAGE: AtomicU64 = AtomicU64::new(0);
+        static SEQLOCK_EXITED: AtomicBool = AtomicBool::new(false);
+        static SEQLOCK_NEW_NOTIF: AtomicU64 = AtomicU64::new(0);
+        SEQLOCK_STAGE.store(0, Ordering::Release);
+        SEQLOCK_EXITED.store(false, Ordering::Release);
+        SEQLOCK_NEW_NOTIF.store(0, Ordering::Release);
+        fn seqlock_pause_hook(notif_id: u64) {
+            SEQLOCK_NEW_NOTIF.store(notif_id, Ordering::Release);
+            if SEQLOCK_STAGE
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                while SEQLOCK_STAGE.load(Ordering::Acquire) < 2 {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+        *TEST_PERF_SAMPLE_BEFORE_READINESS_GEN_HOOK.lock() = Some(seqlock_pause_hook);
+
+        struct SeqGuard<'a>(&'a AtomicU64, u64);
+        impl Drop for SeqGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(self.1, Ordering::Release);
+            }
+        }
+
+        let mut reader_snap = (crate::poll::PollStatus::default(), 0u64, 0u64);
+        let mut s2_notif = 0u64;
+        std::thread::scope(|s| {
+            let ev_w = Arc::clone(&ev_a);
+            let writer = s.spawn(move || {
+                struct ExitMark<'a>(&'a AtomicBool);
+                impl Drop for ExitMark<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::Release);
+                    }
+                }
+                let _ex = ExitMark(&SEQLOCK_EXITED);
+                ev_w.ring
+                    .get()
+                    .unwrap()
+                    .try_write_sample(
+                        PERF_SAMPLE_IP,
+                        ev_w.id,
+                        0x4002,
+                        1,
+                        1,
+                        200,
+                        0,
+                        1,
+                        &ev_w.readiness_seq,
+                        &ev_w.readiness_gen,
+                        &ev_w.latest_notif_id,
+                    )
+                    .expect("sample 2")
+            });
+            let _rel = SeqGuard(&SEQLOCK_STAGE, 2);
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while SEQLOCK_STAGE.load(Ordering::Acquire) < 1 {
+                assert!(!SEQLOCK_EXITED.load(Ordering::Acquire));
+                assert!(std::time::Instant::now() < deadline);
+                std::thread::yield_now();
+            }
+            let ev_r = Arc::clone(&ev_a);
+            let reader = s.spawn(move || ev_r.poll_snapshot_with_notif());
+            // Give reader a brief window to spin on odd seqlock, then release writer.
+            std::thread::yield_now();
+            SEQLOCK_STAGE.store(2, Ordering::Release);
+            s2_notif = writer.join().expect("writer join");
+            reader_snap = reader.join().expect("reader join");
+        });
+        *TEST_PERF_SAMPLE_BEFORE_READINESS_GEN_HOOK.lock() = None;
+        assert_eq!(reader_snap.2, s2_notif);
+        assert!(
+            reader_snap.1 > gen_before_s2,
+            "seqlock snapshot MUST NEVER pair old readiness_gen with new notif_id"
+        );
+
+        // B2. Concurrent notification winning BETWEEN parent capturing
+        //     `pre = child.watch_epoch` and `child.has_ready_events_visited()`:
+        //     parent MUST commit the exact `committed_watch_epoch` for `s2_notif`
+        //     so the next parent scan returns 0 (zero duplicate EPOLLET edge),
+        //     while a concurrent unrelated bump for B (E+2) is NOT suppressed!
+        static HOOK_CHILD_ID: AtomicU64 = AtomicU64::new(0);
+        static HOOK_EV_A_ID: AtomicU64 = AtomicU64::new(0);
+        static HOOK_S2_NOTIF: AtomicU64 = AtomicU64::new(0);
+        static HOOK_EV_B_ID: AtomicU64 = AtomicU64::new(0);
+        static HOOK_B2_NOTIF: AtomicU64 = AtomicU64::new(0);
+        static HOOK_ONCE: AtomicBool = AtomicBool::new(true);
+        HOOK_CHILD_ID.store(child.id, Ordering::Release);
+        HOOK_EV_A_ID.store(ev_a.id, Ordering::Release);
+        HOOK_S2_NOTIF.store(s2_notif, Ordering::Release);
+        HOOK_EV_B_ID.store(ev_b.id, Ordering::Release);
+        let notif_b2 = ev_b
+            .ring
+            .get()
+            .unwrap()
+            .try_write_sample(
+                PERF_SAMPLE_IP,
+                ev_b.id,
+                0x4003,
+                1,
+                1,
+                300,
+                0,
+                1,
+                &ev_b.readiness_seq,
+                &ev_b.readiness_gen,
+                &ev_b.latest_notif_id,
+            )
+            .expect("sample B2");
+        HOOK_B2_NOTIF.store(notif_b2, Ordering::Release);
+        HOOK_ONCE.store(true, Ordering::Release);
+
+        fn race_notify_during_parent_scan(child_id: u64) {
+            if child_id == HOOK_CHILD_ID.load(Ordering::Acquire)
+                && HOOK_ONCE.swap(false, Ordering::AcqRel)
+            {
+                // First, deferred wake for A's `s2_notif` claims and bumps child to E+1.
+                let _ = crate::epoll::try_notify_epoll_instance_dedup(
+                    child_id,
+                    false,
+                    HOOK_EV_A_ID.load(Ordering::Acquire),
+                    HOOK_S2_NOTIF.load(Ordering::Acquire),
+                );
+                // Second, unrelated event B's `notif_b2` bumps child to E+2!
+                let _ = crate::epoll::try_notify_epoll_instance_dedup(
+                    child_id,
+                    false,
+                    HOOK_EV_B_ID.load(Ordering::Acquire),
+                    HOOK_B2_NOTIF.load(Ordering::Acquire),
+                );
+            }
+        }
+        *crate::epoll::TEST_NESTED_EPOLL_BEFORE_PROBE_HOOK.lock() =
+            Some(race_notify_during_parent_scan);
+
+        // Parent captures `pre = E`, hook runs (A->E+1, B->E+2), then `child`
+        // scans Watch 0 (A, `s2_notif`), gets exact `committed_watch_epoch = E+1`!
+        assert_eq!(parent.collect_ready_events(out.len(), &mut out), Ok(1));
+        *crate::epoll::TEST_NESTED_EPOLL_BEFORE_PROBE_HOOK.lock() = None;
+        // Because parent committed E+1 (NOT E+2!), B's independent E+2 edge
+        // is STILL delivered on the next scan, and THEN returns 0 (no dup)!
+        assert_eq!(
+            parent.collect_ready_events(out.len(), &mut out),
+            Ok(1),
+            "parent committing A's exact E+1 must NOT suppress B's unrelated E+2 edge"
+        );
+        assert_eq!(
+            parent.collect_ready_events(out.len(), &mut out),
+            Ok(0),
+            "after E+2 is committed, no duplicate EPOLLET edge may occur"
+        );
+
+        drop(file_a);
+        drop(file_b);
+        drop(owner_a);
+        drop(owner_b);
+    }
+
+    #[test]
+    fn perf_retire_overflow_65_events_partial_contention_and_distinct_tokens() {
+        use crate::process::FileOps;
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _wake_guard = PERF_WAKE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct MultiEpCleanup {
+            ep_ids: alloc::vec::Vec<u64>,
+        }
+        impl Drop for MultiEpCleanup {
+            fn drop(&mut self) {
+                for id in self.ep_ids.drain(..) {
+                    crate::epoll::close_epoll_instance(id);
+                }
+                PERF_RETIRE_POLL_WAKE_OVERFLOW.store(false, Ordering::Release);
+                drain_deferred_perf_wakes();
+            }
+        }
+        let mut cleanup = MultiEpCleanup {
+            ep_ids: alloc::vec::Vec::new(),
+        };
+
+        // Part A (B6-M3 / C-M3): Two overflowed retired events A (`notif_a`)
+        // and B (`notif_b > notif_a`) watched by separate child epolls.
+        // Parent A eagerly observes A's retirement BEFORE overflow recovery.
+        // Recovery MUST use each event's own `latest_notif_id()`, so Parent A
+        // gets 0 duplicate edges while Parent B gets its 1 terminal edge!
+        let ev_a = make_test_perf_event_full(
+            993_001,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_CPU_CLOCK,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            0,
+        );
+        let ev_b = make_test_perf_event_full(
+            993_002,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_CPU_CLOCK,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            0,
+        );
+        ev_a.publish_mapped_ring(PerfRingBacking::try_new_hosted_for_test(1).expect("ring A"));
+        ev_b.publish_mapped_ring(PerfRingBacking::try_new_hosted_for_test(1).expect("ring B"));
+        let owner_a = Arc::try_new(PerfEventFdOwner {
+            state: Arc::clone(&ev_a),
+        })
+        .expect("owner A");
+        let owner_b = Arc::try_new(PerfEventFdOwner {
+            state: Arc::clone(&ev_b),
+        })
+        .expect("owner B");
+        let file_a = PerfEventFile {
+            owner: Arc::clone(&owner_a),
+        };
+        let file_b = PerfEventFile {
+            owner: Arc::clone(&owner_b),
+        };
+
+        let child_a = crate::epoll::create_epoll_instance().expect("child A");
+        let parent_a = crate::epoll::create_epoll_instance().expect("parent A");
+        let child_b = crate::epoll::create_epoll_instance().expect("child B");
+        let parent_b = crate::epoll::create_epoll_instance().expect("parent B");
+        for id in [child_a.id, parent_a.id, child_b.id, parent_b.id] {
+            cleanup.ep_ids.push(id);
+        }
+        for (child, parent, ev, file) in [
+            (&child_a, &parent_a, &ev_a, &file_a),
+            (&child_b, &parent_b, &ev_b, &file_b),
+        ] {
+            let t = match file.poll_arm() {
+                crate::poll::PollArm::Dyn {
+                    probe, write_end, ..
+                } => crate::epoll::EpollTarget::Dyn { probe, write_end },
+                _ => panic!("expected Dyn"),
+            };
+            crate::epoll::epoll_ctl_add(
+                child,
+                1,
+                crate::wait_key::WaitKey::PerfEvent(ev.id),
+                0,
+                t,
+                crate::poll::POLLIN as u32,
+                ev.id,
+            )
+            .expect("add perf");
+            crate::epoll::epoll_ctl_add(
+                parent,
+                2,
+                crate::wait_key::WaitKey::Epoll(child.id),
+                0,
+                crate::epoll::EpollTarget::Epoll { epoll_id: child.id },
+                (crate::poll::POLLIN as u32) | crate::epoll::EPOLLET,
+                child.id,
+            )
+            .expect("nest child");
+        }
+        let mut out = [crate::epoll::ReadyEpollEvent::default(); 4];
+        assert_eq!(parent_a.collect_ready_events(out.len(), &mut out), Ok(0));
+        assert_eq!(parent_b.collect_ready_events(out.len(), &mut out), Ok(0));
+
+        // Retire A (phase 1 only -> publishes `notif_a` + DEAD_BIT without notifying)
+        // and B (`notif_b > notif_a`), and mark both overflowed!
+        let _ = ev_a.retire_phase1_nonblocking(None, false);
+        let _ = ev_b.retire_phase1_nonblocking(None, false);
+        assert!(
+            ev_b.latest_notif_id.load(Ordering::Acquire)
+                > ev_a.latest_notif_id.load(Ordering::Acquire)
+        );
+        ev_a.retire_poll_overflow_pending
+            .store(true, Ordering::Release);
+        ev_b.retire_poll_overflow_pending
+            .store(true, Ordering::Release);
+
+        // Parent A eagerly scans and consumes A's terminal retirement FIRST.
+        assert_eq!(parent_a.collect_ready_events(out.len(), &mut out), Ok(1));
+        assert_eq!(parent_a.collect_ready_events(out.len(), &mut out), Ok(0));
+
+        // Now overflow recovery sweeps BOTH A and B:
+        PERF_RETIRE_POLL_WAKE_OVERFLOW.store(true, Ordering::Release);
+        PERF_WAKE_PENDING.store(true, Ordering::Release);
+        drain_deferred_perf_wakes();
+
+        assert_eq!(
+            parent_a.collect_ready_events(out.len(), &mut out),
+            Ok(0),
+            "overflow recovery MUST use event A's own notif_a (never B's notif_b) so Parent A sees 0 duplicates"
+        );
+        assert_eq!(
+            parent_b.collect_ready_events(out.len(), &mut out),
+            Ok(1),
+            "Parent B MUST receive its terminal retirement edge"
+        );
+        assert!(!ev_a.retire_poll_overflow_pending.load(Ordering::Acquire));
+        assert!(!ev_b.retire_poll_overflow_pending.load(Ordering::Acquire));
+
+        drop(file_a);
+        drop(file_b);
+        drop(owner_a);
+        drop(owner_b);
+
+        // Part B (A6-m1 / B6-M4 / C-M4): 65 distinct overflowed retired perf
+        // events across an epoll instance MUST ALL have their event-level
+        // `retire_poll_overflow_pending` markers cleared after recovery, with
+        // ZERO replay on newly added watches during a later unrelated overflow!
+        let ep_bulk = crate::epoll::create_epoll_instance().expect("ep_bulk");
+        cleanup.ep_ids.push(ep_bulk.id);
+        let mut events = alloc::vec::Vec::new();
+        let mut owners = alloc::vec::Vec::new();
+        let mut files = alloc::vec::Vec::new();
+        for i in 0..65u64 {
+            let st = make_test_perf_event_full(
+                993_100 + i,
+                PERF_TYPE_SOFTWARE,
+                PERF_COUNT_SW_CPU_CLOCK,
+                None,
+                None,
+                None,
+                None,
+                true,
+                true,
+                0,
+            );
+            let ow = Arc::try_new(PerfEventFdOwner {
+                state: Arc::clone(&st),
+            })
+            .expect("owner");
+            let fi = PerfEventFile {
+                owner: Arc::clone(&ow),
+            };
+            let t = match fi.poll_arm() {
+                crate::poll::PollArm::Dyn {
+                    probe, write_end, ..
+                } => crate::epoll::EpollTarget::Dyn { probe, write_end },
+                _ => panic!("expected Dyn"),
+            };
+            crate::epoll::epoll_ctl_add(
+                &ep_bulk,
+                100 + i as i32,
+                crate::wait_key::WaitKey::PerfEvent(st.id),
+                0,
+                t,
+                (crate::poll::POLLIN as u32) | crate::epoll::EPOLLET,
+                st.id,
+            )
+            .expect("add 65th event");
+            let _ = st.retire_phase1_nonblocking(None, false);
+            st.retire_poll_overflow_pending
+                .store(true, Ordering::Release);
+            events.push(st);
+            owners.push(ow);
+            files.push(fi);
+        }
+
+        PERF_RETIRE_POLL_WAKE_OVERFLOW.store(true, Ordering::Release);
+        PERF_WAKE_PENDING.store(true, Ordering::Release);
+        drain_deferred_perf_wakes();
+        assert!(
+            !PERF_RETIRE_POLL_WAKE_OVERFLOW.load(Ordering::Acquire),
+            "65-event recovery pass must complete cleanly without overflow"
+        );
+        for (idx, st) in events.iter().enumerate() {
+            assert!(
+                !st.retire_poll_overflow_pending.load(Ordering::Acquire),
+                "event {} of 65 MUST have retire_poll_overflow_pending cleared",
+                idx
+            );
+        }
+
+        // Attach a brand-new EPOLLET watch on event #64 (65th event) and
+        // confirm a subsequent unrelated overflow does NOT replay it.
+        let ep_late = crate::epoll::create_epoll_instance().expect("ep_late");
+        cleanup.ep_ids.push(ep_late.id);
+        let t_last = match files[64].poll_arm() {
+            crate::poll::PollArm::Dyn {
+                probe, write_end, ..
+            } => crate::epoll::EpollTarget::Dyn { probe, write_end },
+            _ => panic!("expected Dyn"),
+        };
+        crate::epoll::epoll_ctl_add(
+            &ep_late,
+            200,
+            crate::wait_key::WaitKey::PerfEvent(events[64].id),
+            0,
+            t_last,
+            (crate::poll::POLLIN as u32) | crate::epoll::EPOLLET,
+            0x65,
+        )
+        .expect("add late watch");
+        assert_eq!(ep_late.collect_ready_events(out.len(), &mut out), Ok(1));
+        let ep_late_before =
+            crate::wait_key::current_epoch(crate::wait_key::WaitKey::Epoll(ep_late.id));
+        PERF_RETIRE_POLL_WAKE_OVERFLOW.store(true, Ordering::Release);
+        PERF_WAKE_PENDING.store(true, Ordering::Release);
+        drain_deferred_perf_wakes();
+        assert_eq!(
+            crate::wait_key::current_epoch(crate::wait_key::WaitKey::Epoll(ep_late.id)),
+            ep_late_before,
+            "65th recovered event MUST NOT replay on subsequent unrelated overflow"
+        );
+        drop(files);
+        drop(owners);
+
+        // Part C (A6-m1 / B6-M4 / C-M4): Contention after acknowledging epoll
+        // #1's watch MUST NOT strand event #1's `retire_poll_overflow_pending`
+        // marker; the subsequent uncontended retry MUST clear BOTH event #1 and
+        // event #2's markers in Phase 2!
+        let ep_c1 = crate::epoll::create_epoll_instance().expect("ep_c1");
+        let ep_c2 = crate::epoll::create_epoll_instance().expect("ep_c2");
+        cleanup.ep_ids.push(ep_c1.id);
+        cleanup.ep_ids.push(ep_c2.id);
+        assert!(ep_c1.id < ep_c2.id);
+        let ev_c1 = make_test_perf_event_full(
+            993_301,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_CPU_CLOCK,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            0,
+        );
+        let ev_c2 = make_test_perf_event_full(
+            993_302,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_CPU_CLOCK,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            0,
+        );
+        let ow_c1 = Arc::try_new(PerfEventFdOwner {
+            state: Arc::clone(&ev_c1),
+        })
+        .expect("ow_c1");
+        let ow_c2 = Arc::try_new(PerfEventFdOwner {
+            state: Arc::clone(&ev_c2),
+        })
+        .expect("ow_c2");
+        let fi_c1 = PerfEventFile {
+            owner: Arc::clone(&ow_c1),
+        };
+        let fi_c2 = PerfEventFile {
+            owner: Arc::clone(&ow_c2),
+        };
+        for (ep, ev, fi) in [(&ep_c1, &ev_c1, &fi_c1), (&ep_c2, &ev_c2, &fi_c2)] {
+            let t = match fi.poll_arm() {
+                crate::poll::PollArm::Dyn {
+                    probe, write_end, ..
+                } => crate::epoll::EpollTarget::Dyn { probe, write_end },
+                _ => panic!("expected Dyn"),
+            };
+            crate::epoll::epoll_ctl_add(
+                ep,
+                1,
+                crate::wait_key::WaitKey::PerfEvent(ev.id),
+                0,
+                t,
+                (crate::poll::POLLIN as u32) | crate::epoll::EPOLLET,
+                ev.id,
+            )
+            .expect("add c");
+            let _ = ev.retire_phase1_nonblocking(None, false);
+            ev.retire_poll_overflow_pending
+                .store(true, Ordering::Release);
+        }
+        // Hold `ep_c2.inner` locked so Phase 1 acknowledges `ep_c1` and hits
+        // contention on `ep_c2` (returning `false` before Phase 2).
+        ep_c2.with_inner_locked_for_test(|| {
+            assert!(
+                !crate::epoll::try_notify_retired_perf_watches_dedup(next_perf_notif_id()),
+                "contention on ep_c2 must return false"
+            );
+            assert!(
+                ev_c1.retire_poll_overflow_pending.load(Ordering::Acquire),
+                "event marker must remain set until full sweep completes"
+            );
+        });
+        // Now uncontended retry finishes Phase 1 (skipping already-acknowledged
+        // ep_c1, delivering ep_c2) AND Phase 2 clears BOTH ev_c1 and ev_c2!
+        assert!(crate::epoll::try_notify_retired_perf_watches_dedup(
+            next_perf_notif_id()
+        ));
+        assert!(
+            !ev_c1.retire_poll_overflow_pending.load(Ordering::Acquire),
+            "previously acknowledged ev_c1 MUST still have its overflow marker cleared on retry"
+        );
+        assert!(
+            !ev_c2.retire_poll_overflow_pending.load(Ordering::Acquire),
+            "ev_c2 MUST have its overflow marker cleared on retry"
+        );
+        drop(fi_c1);
+        drop(fi_c2);
+        drop(ow_c1);
+        drop(ow_c2);
+    }
+
+    #[test]
+    fn uring_tracked_dispatch_gen_diamond_dedup_direct_softirq_and_ring_to_ring_fallback() {
+        use crate::process::FileOps;
+        let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _wait_key = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _test_guard = IO_URING_TEST_LOCK.lock();
+        let _wake_guard = PERF_WAKE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct R6UringCleanup {
+            ring_ids: alloc::vec::Vec<u64>,
+            subs: alloc::vec::Vec<(crate::wait_key::WaitKey, u64)>,
+            ep_ids: alloc::vec::Vec<u64>,
+        }
+        impl Drop for R6UringCleanup {
+            fn drop(&mut self) {
+                *TEST_TRACKED_KEY_BEFORE_DISPATCH_HOOK.lock() = None;
+                FORCE_URING_WQ_FAIL.store(false, Ordering::Release);
+                for (wk, rid) in self.subs.drain(..) {
+                    unregister_uring_poll_sub(wk, rid);
+                }
+                for rid in self.ring_ids.drain(..) {
+                    let _ = IO_URING_RINGS.lock().remove(&rid);
+                }
+                for id in self.ep_ids.drain(..) {
+                    crate::epoll::close_epoll_instance(id);
+                }
+                drain_deferred_uring_perf_wakes_process_ctx();
+                drain_deferred_perf_wakes();
+            }
+        }
+        let mut cleanup = R6UringCleanup {
+            ring_ids: alloc::vec::Vec::new(),
+            subs: alloc::vec::Vec::new(),
+            ep_ids: alloc::vec::Vec::new(),
+        };
+
+        // Part A (B6-M5): Unregister + re-register SAME WaitKey right after
+        // `drain_tracked_uring_keys_process_ctx` releases `IO_URING_POLL_SUBS`
+        // and BEFORE `io_uring_on_wait_key_notify_filtered` dispatches.
+        // The replacement subscription MUST receive 0 spurious notifications!
+        let key_k = crate::wait_key::WaitKey::EventFd(994_001);
+        let ring_old_id = 994_001u64;
+        let ring_new_id = 994_002u64;
+        let ring_old = make_test_io_uring_state(ring_old_id, 8, 8);
+        let ring_new = make_test_io_uring_state(ring_new_id, 8, 8);
+        IO_URING_RINGS
+            .lock()
+            .try_insert(ring_old_id, Arc::downgrade(&ring_old))
+            .expect("ring old");
+        cleanup.ring_ids.push(ring_old_id);
+        IO_URING_RINGS
+            .lock()
+            .try_insert(ring_new_id, Arc::downgrade(&ring_new))
+            .expect("ring new");
+        cleanup.ring_ids.push(ring_new_id);
+        assert!(register_uring_poll_sub(key_k, ring_old_id));
+
+        ring_new
+            .async_reqs
+            .lock()
+            .try_push(AsyncReqEntry {
+                req_id: 994_002,
+                user_data: 0x9942,
+                kind: AsyncReqKind::Poll {
+                    fd: 10,
+                    fixed: false,
+                    watch_mask: crate::poll::POLLIN,
+                    multishot: true,
+                    notify_pending: false,
+                    kind: Arc::try_new(super::poll::FdKind::EventFd {
+                        eventfd_id: 994_001,
+                    })
+                    .expect("kind"),
+                    file: None,
+                    wait_key: Some(key_k),
+                },
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: None,
+            })
+            .expect("push req");
+        crate::wait_key::inc_active_io_uring_polls();
+
+        static SWAP_ONCE: AtomicBool = AtomicBool::new(true);
+        SWAP_ONCE.store(true, Ordering::Release);
+        fn swap_same_key_before_dispatch(tag: u8, id: u64) {
+            if id == 994_001
+                && crate::wait_key::WaitKey::decode_tag_id(tag, id)
+                    == Some(crate::wait_key::WaitKey::EventFd(994_001))
+                && SWAP_ONCE.swap(false, Ordering::AcqRel)
+            {
+                unregister_uring_poll_sub(crate::wait_key::WaitKey::EventFd(994_001), 994_001);
+                assert!(register_uring_poll_sub(
+                    crate::wait_key::WaitKey::EventFd(994_001),
+                    994_002
+                ));
+            }
+        }
+        *TEST_TRACKED_KEY_BEFORE_DISPATCH_HOOK.lock() = Some(swap_same_key_before_dispatch);
+        assert!(mark_tracked_uring_key_dirty_lockfree(key_k));
+        drain_tracked_uring_keys_process_ctx();
+        *TEST_TRACKED_KEY_BEFORE_DISPATCH_HOOK.lock() = None;
+        cleanup.subs.push((key_k, ring_new_id));
+        {
+            let reqs = ring_new.async_reqs.lock();
+            let AsyncReqKind::Poll { notify_pending, .. } = reqs.as_slice()[0].kind else {
+                panic!("expected Poll");
+            };
+            assert!(
+                !notify_pending,
+                "generation check through dispatch MUST prevent stale wake from hitting replacement subscription on same key"
+            );
+        }
+
+        // Part B (B6-M6): Diamond epoll graph `perf -> {c1, c2} -> parent -> io_uring`
+        // in process context with `FORCE_URING_WQ_FAIL = true`: single retirement
+        // MUST emit strictly 1 multishot CQE on `parent`, NEVER 2!
+        FORCE_URING_WQ_FAIL.store(true, Ordering::Release);
+        let ev_d = make_test_perf_event_full(
+            994_010,
+            PERF_TYPE_SOFTWARE,
+            PERF_COUNT_SW_CPU_CLOCK,
+            None,
+            None,
+            None,
+            None,
+            true,
+            true,
+            0,
+        );
+        ev_d.publish_mapped_ring(PerfRingBacking::try_new_hosted_for_test(1).expect("ring d"));
+        let ow_d = Arc::try_new(PerfEventFdOwner {
+            state: Arc::clone(&ev_d),
+        })
+        .expect("ow_d");
+        let fi_d = PerfEventFile {
+            owner: Arc::clone(&ow_d),
+        };
+        let c1 = crate::epoll::create_epoll_instance().expect("c1");
+        let c2 = crate::epoll::create_epoll_instance().expect("c2");
+        let p_diam = crate::epoll::create_epoll_instance().expect("p_diam");
+        for id in [c1.id, c2.id, p_diam.id] {
+            cleanup.ep_ids.push(id);
+        }
+        for (idx, c) in [&c1, &c2].iter().enumerate() {
+            let t = match fi_d.poll_arm() {
+                crate::poll::PollArm::Dyn {
+                    probe, write_end, ..
+                } => crate::epoll::EpollTarget::Dyn { probe, write_end },
+                _ => panic!("expected Dyn"),
+            };
+            crate::epoll::epoll_ctl_add(
+                c,
+                10 + idx as i32,
+                crate::wait_key::WaitKey::PerfEvent(ev_d.id),
+                0,
+                t,
+                crate::poll::POLLIN as u32,
+                1,
+            )
+            .expect("add perf");
+            crate::epoll::epoll_ctl_add(
+                &p_diam,
+                20 + idx as i32,
+                crate::wait_key::WaitKey::Epoll(c.id),
+                0,
+                crate::epoll::EpollTarget::Epoll { epoll_id: c.id },
+                crate::poll::POLLIN as u32,
+                c.id,
+            )
+            .expect("add child to diamond parent");
+        }
+        let ring_d_id = 994_010u64;
+        let ring_d = make_test_io_uring_state(ring_d_id, 8, 8);
+        IO_URING_RINGS
+            .lock()
+            .try_insert(ring_d_id, Arc::downgrade(&ring_d))
+            .expect("ring_d");
+        cleanup.ring_ids.push(ring_d_id);
+        let p_diam_wk = crate::wait_key::WaitKey::Epoll(p_diam.id);
+        assert!(register_uring_poll_sub(p_diam_wk, ring_d_id));
+        cleanup.subs.push((p_diam_wk, ring_d_id));
+        ring_d
+            .async_reqs
+            .lock()
+            .try_push(AsyncReqEntry {
+                req_id: 994_010,
+                user_data: 0xd1a0,
+                kind: AsyncReqKind::Poll {
+                    fd: 30,
+                    fixed: false,
+                    watch_mask: crate::poll::POLLIN | crate::poll::POLLHUP,
+                    multishot: true,
+                    notify_pending: false,
+                    kind: Arc::try_new(super::poll::FdKind::Epoll {
+                        epoll_id: p_diam.id,
+                    })
+                    .expect("ep kind"),
+                    file: None,
+                    wait_key: Some(p_diam_wk),
+                },
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: None,
+            })
+            .expect("push diamond poll");
+        crate::wait_key::inc_active_io_uring_polls();
+
+        ev_d.retire(None);
+        let cqe1 = pop_test_cqe(&ring_d).expect("diamond parent MUST emit 1 CQE on retirement");
+        assert_eq!(cqe1.0, 0xd1a0);
+        assert!(
+            pop_test_cqe(&ring_d).is_none(),
+            "diamond epoll graph in process context MUST deduplicate derived io_uring hook (no 2nd CQE)"
+        );
+        drop(fi_d);
+        drop(ow_d);
+
+        // Part C (A6-m2 / B6-M8 + B6-M10):
+        // C1. Workqueue-failure fallback completing 0 CQEs MUST NOT emit a
+        //     synthetic EPOLLET edge on a ring with a pre-existing unread CQE.
+        // C2. Direct acyclic ring-to-ring (`Ring A -> Ring B`) with BOTH
+        //     workqueues failing MUST immediately deliver Ring B's CQE!
+        let ring_src_id = 994_020u64;
+        let ring_dep_id = 994_021u64;
+        let ring_src = make_test_io_uring_state(ring_src_id, 8, 8);
+        let ring_dep = make_test_io_uring_state(ring_dep_id, 8, 8);
+        IO_URING_RINGS
+            .lock()
+            .try_insert(ring_src_id, Arc::downgrade(&ring_src))
+            .expect("ring_src");
+        cleanup.ring_ids.push(ring_src_id);
+        IO_URING_RINGS
+            .lock()
+            .try_insert(ring_dep_id, Arc::downgrade(&ring_dep))
+            .expect("ring_dep");
+        cleanup.ring_ids.push(ring_dep_id);
+
+        // Seed 1 unread CQE on `ring_dep` and attach an EPOLLET observer to it.
+        assert!(publish_cqe(&ring_dep, 0x1000, 0, 0, false));
+        let ep_dep = crate::epoll::create_epoll_instance().expect("ep_dep");
+        cleanup.ep_ids.push(ep_dep.id);
+        let dep_probe = match (IoUringFile {
+            state: Arc::clone(&ring_dep),
+        })
+        .poll_arm()
+        {
+            crate::poll::PollArm::Dyn {
+                probe, write_end, ..
+            } => crate::epoll::EpollTarget::Dyn { probe, write_end },
+            _ => panic!("expected Dyn"),
+        };
+        crate::epoll::epoll_ctl_add(
+            &ep_dep,
+            40,
+            crate::wait_key::WaitKey::IoUring(ring_dep_id),
+            0,
+            dep_probe,
+            (crate::poll::POLLIN as u32) | crate::epoll::EPOLLET,
+            0x40,
+        )
+        .expect("add ring_dep to ep_dep");
+        let mut out = [crate::epoll::ReadyEpollEvent::default(); 4];
+        assert_eq!(ep_dep.collect_ready_events(out.len(), &mut out), Ok(1));
+        assert_eq!(ep_dep.collect_ready_events(out.len(), &mut out), Ok(0));
+
+        // Arm a poll on `ring_dep` watching `ring_src` (not yet readable!).
+        let src_wk = crate::wait_key::WaitKey::IoUring(ring_src_id);
+        assert!(register_uring_poll_sub(src_wk, ring_dep_id));
+        cleanup.subs.push((src_wk, ring_dep_id));
+        let src_kind = match (IoUringFile {
+            state: Arc::clone(&ring_src),
+        })
+        .poll_arm()
+        {
+            crate::poll::PollArm::Dyn {
+                probe,
+                write_end,
+                wait_key,
+            } => Arc::try_new(super::poll::FdKind::Dyn {
+                probe,
+                write_end,
+                wait_key,
+            })
+            .expect("src kind"),
+            _ => panic!("expected Dyn"),
+        };
+        ring_dep
+            .async_reqs
+            .lock()
+            .try_push(AsyncReqEntry {
+                req_id: 994_021,
+                user_data: 0x99421,
+                kind: AsyncReqKind::Poll {
+                    fd: 41,
+                    fixed: false,
+                    watch_mask: crate::poll::POLLIN,
+                    multishot: false,
+                    notify_pending: false,
+                    kind: src_kind,
+                    file: None,
+                    wait_key: Some(src_wk),
+                },
+                linked_timeout_id: None,
+                work_id: None,
+                deferred_chain: None,
+            })
+            .expect("push ring-to-ring poll");
+        crate::wait_key::inc_active_io_uring_polls();
+
+        // Trigger a zero-completion fallback notify on `src_wk` while `ring_src`
+        // has 0 CQEs (`FORCE_URING_WQ_FAIL = true`): `ep_dep` MUST see 0 edges!
+        io_uring_on_wait_key_notify(src_wk);
+        assert_eq!(
+            ep_dep.collect_ready_events(out.len(), &mut out),
+            Ok(0),
+            "zero-completion workqueue-failure fallback MUST NOT emit synthetic EPOLLET edge"
+        );
+
+        // Now publish a real CQE on `ring_src` with `FORCE_URING_WQ_FAIL = true`:
+        // `ring_dep` MUST immediately complete its poll CQE without stalling!
+        assert!(publish_cqe(&ring_src, 0x2000, 0, 0, false));
+        let _ = pop_test_cqe(&ring_dep); // consume seeded 0x1000
+        let dep_cqe = pop_test_cqe(&ring_dep)
+            .expect("direct ring-to-ring poll MUST complete under workqueue failure without stall");
+        assert_eq!(dep_cqe.0, 0x99421);
+
+        // Part D (B6-M9): Direct `try_notify_wait_key` for `Evdev` and
+        // `ConsoleStdin` with ZERO epoll subscribers MUST reach direct
+        // `io_uring` `POLL_ADD` subscriptions via deferred tracked keys!
+        FORCE_URING_WQ_FAIL.store(false, Ordering::Release);
+        let ring_irq_id = 994_030u64;
+        let ring_irq = make_test_io_uring_state(ring_irq_id, 8, 8);
+        IO_URING_RINGS
+            .lock()
+            .try_insert(ring_irq_id, Arc::downgrade(&ring_irq))
+            .expect("ring_irq");
+        cleanup.ring_ids.push(ring_irq_id);
+        let evdev_wk = crate::wait_key::WaitKey::Evdev(994_030);
+        let stdin_wk = crate::wait_key::WaitKey::ConsoleStdin;
+        assert!(register_uring_poll_sub(evdev_wk, ring_irq_id));
+        cleanup.subs.push((evdev_wk, ring_irq_id));
+        assert!(register_uring_poll_sub(stdin_wk, ring_irq_id));
+        cleanup.subs.push((stdin_wk, ring_irq_id));
+        for &(req_id, wk) in &[(994_030u64, evdev_wk), (994_031u64, stdin_wk)] {
+            ring_irq
+                .async_reqs
+                .lock()
+                .try_push(AsyncReqEntry {
+                    req_id,
+                    user_data: req_id,
+                    kind: AsyncReqKind::Poll {
+                        fd: 50,
+                        fixed: false,
+                        watch_mask: crate::poll::POLLIN,
+                        multishot: true,
+                        notify_pending: false,
+                        kind: Arc::try_new(super::poll::FdKind::EventFd { eventfd_id: req_id })
+                            .expect("kind"),
+                        file: None,
+                        wait_key: Some(wk),
+                    },
+                    linked_timeout_id: None,
+                    work_id: None,
+                    deferred_chain: None,
+                })
+                .expect("push direct softirq poll");
+            crate::wait_key::inc_active_io_uring_polls();
+        }
+        {
+            let _bh = crate::softirq::BhDisableGuard::new();
+            assert!(crate::wait_key::try_notify_wait_key(evdev_wk));
+            assert!(crate::wait_key::try_notify_wait_key(stdin_wk));
+        }
+        drain_deferred_uring_perf_wakes_process_ctx();
+        {
+            let reqs = ring_irq.async_reqs.lock();
+            for idx in 0..2 {
+                let AsyncReqKind::Poll { notify_pending, .. } = reqs.as_slice()[idx].kind else {
+                    panic!("expected Poll");
+                };
+                assert!(
+                    notify_pending,
+                    "direct try_notify_wait_key (evdev/stdin) MUST reach io_uring subscription even with 0 epoll subscribers"
+                );
+            }
+        }
     }
 }

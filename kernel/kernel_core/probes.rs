@@ -3385,10 +3385,6 @@ pub fn remove_int3_uprobe_or_defer(slot_id: u64) {
 }
 
 #[cfg(test)]
-pub(crate) static FORCE_PROBE_MARKER_CONTENTION: core::sync::atomic::AtomicBool =
-    core::sync::atomic::AtomicBool::new(false);
-
-#[cfg(test)]
 static TEST_PROBE_MARK_AFTER_VALIDATE_HOOK: spin::Mutex<Option<fn(u64)>> = spin::Mutex::new(None);
 
 #[cfg(test)]
@@ -3396,142 +3392,55 @@ pub(crate) fn set_test_probe_mark_after_validate_hook(hook: Option<fn(u64)>) {
     *TEST_PROBE_MARK_AFTER_VALIDATE_HOOK.lock() = hook;
 }
 
-/// Lock-free, IRQ/softirq-safe fallback that transfers deferred removal
-/// ownership onto the `.bss` probe slot tagged with the exact monotonic
-/// `slot_id` so queue saturation can never lose cleanup ownership or affect a
-/// reused slot with a different ID.
+/// Lock-free, IRQ/softirq-safe, infallible fallback that transfers deferred
+/// removal ownership onto the `.bss` probe slot tagged with the exact
+/// monotonic `slot_id` so queue saturation (including during final
+/// non-sleepable `PerfEventState::drop`) can NEVER lose cleanup ownership or
+/// disturb a reused slot with a newer ID.
 ///
 /// Monotonicity invariant: `next_probe_slot_id()` assigns strictly increasing
-/// non-zero 64-bit IDs (never wrapping). Therefore, a stale publisher for
-/// `old_id` can NEVER overwrite a newer occupant's `new_id > old_id` marker:
-/// - If `existing > slot_id`, a strictly newer occupant already owns or marked
-///   this slot, so `slot_id` is already disarmed/replaced and we return `true`
-///   without touching `deferred_remove_id`.
-/// - Only `existing == 0 || existing < slot_id` may be replaced via bounded CAS
-///   after loading `existing` and validating `slot.state == SLOT_ARMED &&
-///   slot.id == slot_id`.
-/// - Post-CAS revalidation revokes ONLY `slot_id` (`CAS(slot_id -> 0)`), so a
-///   newer occupant that concurrently replaced `slot_id` with `new_id > slot_id`
-///   is never disturbed.
-/// - If bounded atomic retries are exhausted while `slot_id` is still live,
-///   returns `false` so the caller preserves retry ownership.
-pub(crate) fn mark_int3_probe_deferred_remove(is_uprobe: bool, slot_id: u64) -> bool {
-    if slot_id == 0 {
-        return true;
-    }
-    const MAX_CAS_ATTEMPTS: usize = 16;
-    let try_mark = |state: &AtomicU8, id: &AtomicU64, deferred: &AtomicU64| -> Option<bool> {
-        if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id {
-            return None;
-        }
-        #[cfg(test)]
-        if FORCE_PROBE_MARKER_CONTENTION.load(Ordering::Acquire) {
-            return Some(false);
-        }
-        #[cfg(test)]
-        let mut hook_fired = false;
-        let mut published = false;
-        for _ in 0..MAX_CAS_ATTEMPTS {
-            // Load the existing marker BEFORE validating occupant identity so
-            // any concurrent reuse after this load either publishes a strictly
-            // larger `new_id > slot_id` (rejected by the check or CAS) or leaves
-            // a value `< slot_id` that only a strictly newer occupant can replace.
-            let existing = deferred.load(Ordering::Acquire);
-            if existing == slot_id {
-                published = true;
-                break;
-            }
-            if existing > slot_id {
-                // Strictly newer occupant already marked this physical slot;
-                // never clobber its removal marker.
-                return Some(true);
-            }
-            if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id
-            {
-                // Concurrently disarmed or reused while we prepared to tag it.
-                return Some(true);
-            }
-            #[cfg(test)]
-            if !hook_fired {
-                hook_fired = true;
-                let hook = *TEST_PROBE_MARK_AFTER_VALIDATE_HOOK.lock();
-                if let Some(f) = hook {
-                    f(slot_id);
-                }
-            }
-            if deferred
-                .compare_exchange(existing, slot_id, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                published = true;
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        if !published {
-            let still_live = state.load(Ordering::Acquire) == SLOT_ARMED
-                && id.load(Ordering::Acquire) == slot_id;
-            return Some(!still_live);
-        }
-        // Revalidate slot identity after publishing `deferred_remove_id`; if
-        // the slot was concurrently disarmed/reused, revoke ONLY our `slot_id`
-        // (leaving any newer `new_id > slot_id` untouched).
-        if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id {
-            let _ = deferred.compare_exchange(slot_id, 0, Ordering::AcqRel, Ordering::Acquire);
-        }
-        Some(true)
-    };
-    if is_uprobe {
-        for slot in UPROBE_SLOTS.iter() {
-            if let Some(ok) = try_mark(&slot.state, &slot.id, &slot.deferred_remove_id) {
-                return ok;
-            }
-        }
-    } else {
-        for slot in KPROBE_SLOTS.iter() {
-            if let Some(ok) = try_mark(&slot.state, &slot.id, &slot.deferred_remove_id) {
-                return ok;
-            }
-        }
-    }
-    // No armed slot holds `slot_id`: already disarmed or retired.
-    true
-}
-
-/// Sleepable process-context infallible variant of
-/// [`mark_int3_probe_deferred_remove`]: serializes with `KPROBE_ADMIN_LOCK` or
-/// `UPROBE_ADMIN` so slot reuse/disarm cannot race, guaranteeing durable
-/// deferred-removal publication onto any still-live occupant (used as the
-/// zero-allocation final fallback in `drain_deferred_perf_probe_removals` and
-/// `PerfOpenRollback::drop`).
-pub(crate) fn mark_int3_probe_deferred_remove_process_ctx(is_uprobe: bool, slot_id: u64) {
+/// non-zero 64-bit IDs (never wrapping). Therefore, monotonic `fetch_max`
+/// guarantees:
+/// - A stale publisher for `old_id` can NEVER overwrite a newer occupant's
+///   `new_id > old_id` marker.
+/// - Publishing `slot_id` onto an armed matching slot succeeds in a single
+///   lock-free atomic operation with zero retry failure path.
+/// - Post-publish revalidation revokes ONLY `slot_id` (`CAS(slot_id -> 0)`)
+///   when `prev < slot_id` and the slot was concurrently disarmed/reused,
+///   leaving any strictly newer occupant's marker untouched.
+pub(crate) fn mark_int3_probe_deferred_remove(is_uprobe: bool, slot_id: u64) {
     if slot_id == 0 {
         return;
     }
-    let publish_locked = |state: &AtomicU8, id: &AtomicU64, deferred: &AtomicU64| -> bool {
+    let mark_slot = |state: &AtomicU8, id: &AtomicU64, deferred: &AtomicU64| -> bool {
         if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id {
             return false;
         }
-        let _ = deferred.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
-            if cur >= slot_id {
-                None
-            } else {
-                Some(slot_id)
+        #[cfg(test)]
+        {
+            let hook = *TEST_PROBE_MARK_AFTER_VALIDATE_HOOK.lock();
+            if let Some(f) = hook {
+                f(slot_id);
             }
-        });
+        }
+        let prev = deferred.fetch_max(slot_id, Ordering::AcqRel);
+        if prev < slot_id
+            && (state.load(Ordering::Acquire) != SLOT_ARMED
+                || id.load(Ordering::Acquire) != slot_id)
+        {
+            let _ = deferred.compare_exchange(slot_id, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
         true
     };
     if is_uprobe {
-        let _admin = UPROBE_ADMIN.acquire();
         for slot in UPROBE_SLOTS.iter() {
-            if publish_locked(&slot.state, &slot.id, &slot.deferred_remove_id) {
+            if mark_slot(&slot.state, &slot.id, &slot.deferred_remove_id) {
                 return;
             }
         }
     } else {
-        let _admin = KPROBE_ADMIN_LOCK.lock();
         for slot in KPROBE_SLOTS.iter() {
-            if publish_locked(&slot.state, &slot.id, &slot.deferred_remove_id) {
+            if mark_slot(&slot.state, &slot.id, &slot.deferred_remove_id) {
                 return;
             }
         }

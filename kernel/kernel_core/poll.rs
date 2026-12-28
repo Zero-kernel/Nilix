@@ -97,6 +97,7 @@ pub struct OwnedPollProbe {
     drop_owner: unsafe fn(*const ()),
     readiness_epoch: Option<unsafe fn(*const ()) -> u64>,
     readiness_snapshot: Option<unsafe fn(*const ()) -> (PollStatus, u64)>,
+    readiness_snapshot_with_notif: Option<unsafe fn(*const ()) -> (PollStatus, u64, u64)>,
     latest_notif_id: Option<unsafe fn(*const ()) -> u64>,
     retire_poll_overflow_gen: Option<unsafe fn(*const ()) -> Option<u64>>,
     clear_retire_poll_overflow: Option<unsafe fn(*const ())>,
@@ -135,6 +136,7 @@ impl OwnedPollProbe {
             drop_owner,
             readiness_epoch: None,
             readiness_snapshot: None,
+            readiness_snapshot_with_notif: None,
             latest_notif_id: None,
             retire_poll_overflow_gen: None,
             clear_retire_poll_overflow: None,
@@ -170,6 +172,7 @@ impl OwnedPollProbe {
             drop_owner,
             readiness_epoch: None,
             readiness_snapshot: None,
+            readiness_snapshot_with_notif: None,
             latest_notif_id: None,
             retire_poll_overflow_gen: None,
             clear_retire_poll_overflow: None,
@@ -214,11 +217,27 @@ impl OwnedPollProbe {
         self
     }
 
+    /// Attach a seqlock-coherent `(PollStatus, exact_monotonic_epoch, notif_id)`
+    /// snapshot callback so eager nested `EPOLLET` parent scans ALWAYS pair
+    /// readiness status, generation, and notification token from ONE publication.
+    ///
+    /// # Safety
+    ///
+    /// `readiness_snapshot_with_notif` must operate solely on the same live
+    /// allocation as `ptr` and perform only lock-free atomic loads.
+    #[inline]
+    pub unsafe fn with_readiness_snapshot_with_notif(
+        mut self,
+        readiness_snapshot_with_notif: unsafe fn(*const ()) -> (PollStatus, u64, u64),
+    ) -> Self {
+        self.readiness_snapshot_with_notif = Some(readiness_snapshot_with_notif);
+        self
+    }
+
     /// Attach a lock-free monotonic notification-token callback returning the
-    /// latest published deferred notification token (`0` if none), allowing
-    /// nested `epoll` readiness scans that observe a transition BEFORE softirq
-    /// delivery to advance `last_dedup_notif_id` + `watch_epoch` once so the
-    /// subsequent deferred wake never manufactures a second parent `EPOLLET` edge.
+    /// latest published deferred notification token (`0` if none), used by
+    /// terminal retirement overflow recovery so each retired event recovers
+    /// using its own immutable notification token.
     ///
     /// # Safety
     ///
@@ -264,12 +283,29 @@ impl OwnedPollProbe {
 
     #[inline]
     pub fn has_exact_monotonic_epoch(&self) -> bool {
-        self.readiness_snapshot.is_some() || self.readiness_epoch.is_some()
+        self.readiness_snapshot_with_notif.is_some()
+            || self.readiness_snapshot.is_some()
+            || self.readiness_epoch.is_some()
     }
 
     #[inline]
     pub fn poll_status_read_with_epoch(&self) -> Option<(PollStatus, u64)> {
+        if let Some(f) = self.readiness_snapshot_with_notif {
+            let (st, ep, _) = unsafe { f(self.ptr) };
+            return Some((st, ep));
+        }
         self.readiness_snapshot.map(|f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn poll_status_read_with_epoch_and_notif(&self) -> Option<(PollStatus, u64, u64)> {
+        if let Some(f) = self.readiness_snapshot_with_notif {
+            return Some(unsafe { f(self.ptr) });
+        }
+        self.readiness_snapshot.map(|f| {
+            let (st, ep) = unsafe { f(self.ptr) };
+            (st, ep, 0)
+        })
     }
 
     #[inline]
@@ -331,6 +367,7 @@ impl Clone for OwnedPollProbe {
             drop_owner: self.drop_owner,
             readiness_epoch: self.readiness_epoch,
             readiness_snapshot: self.readiness_snapshot,
+            readiness_snapshot_with_notif: self.readiness_snapshot_with_notif,
             latest_notif_id: self.latest_notif_id,
             retire_poll_overflow_gen: self.retire_poll_overflow_gen,
             clear_retire_poll_overflow: self.clear_retire_poll_overflow,
