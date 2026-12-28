@@ -191,6 +191,10 @@ enum CancelCleanup {
         /// parent `".."` lookups returning root).
         allow_root: bool,
     },
+    /// Deferred VFS completion hook invoked strictly outside `self.inner.lock()`
+    /// if a canceled in-flight namespace mutation later receives a daemon reply.
+    /// Dropped without invoking on pre-dispatch cancellation or channel abort.
+    LateCallback(Box<dyn FnOnce(i32) + Send>),
 }
 
 impl CancelCleanup {
@@ -206,6 +210,7 @@ impl CancelCleanup {
                 let id = u64::from_le_bytes(reply[0..8].try_into().unwrap());
                 (id != 0).then_some(id)
             }
+            CancelCleanup::LateCallback(_) => None,
         }
     }
 
@@ -1827,6 +1832,7 @@ impl FuseChannel {
 
         loop {
             let mut batch = [0u64; BATCH];
+            let mut dropped_cleanups: [Option<CancelCleanup>; BATCH] = [const { None }; BATCH];
             let mut count = 0usize;
             let mut more = false;
             let mut detached_queues: Option<DetachedChannelQueues> = None;
@@ -1846,12 +1852,11 @@ impl FuseChannel {
                         } else {
                             st.pending_foreground = st.pending_foreground.saturating_sub(1);
                         }
-                        if matches!(
-                            req.cancel_release.lock().take(),
-                            Some(CancelCleanup::EntryForget { .. })
-                        ) {
+                        let cleanup = req.cancel_release.lock().take();
+                        if matches!(cleanup, Some(CancelCleanup::EntryForget { .. })) {
                             st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                         }
+                        dropped_cleanups[count] = cleanup;
                         *req.outcome.lock() = RequestOutcome::Aborted;
                         batch[count] = req.unique;
                         count += 1;
@@ -1859,12 +1864,11 @@ impl FuseChannel {
                         let next_key = st.in_flight.iter().next().map(|(&k, _)| k);
                         if let Some(k) = next_key {
                             if let Some(req) = st.in_flight.remove_retaining_capacity(&k) {
-                                if matches!(
-                                    req.cancel_release.lock().take(),
-                                    Some(CancelCleanup::EntryForget { .. })
-                                ) {
+                                let cleanup = req.cancel_release.lock().take();
+                                if matches!(cleanup, Some(CancelCleanup::EntryForget { .. })) {
                                     st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                                 }
+                                dropped_cleanups[count] = cleanup;
                                 *req.outcome.lock() = RequestOutcome::Aborted;
                                 batch[count] = req.unique;
                                 count += 1;
@@ -1891,8 +1895,9 @@ impl FuseChannel {
                 }
             }
 
-            // Free all detached release/forget nodes in O(N) strictly outside
-            // `self.inner.lock()` so abort never stalls concurrent channel users.
+            // Free all detached release/forget nodes and cancel cleanups strictly
+            // outside `self.inner.lock()` so abort never stalls concurrent users.
+            drop(dropped_cleanups);
             drop(detached_queues);
 
             for &u in &batch[..count] {
@@ -2345,6 +2350,31 @@ impl FuseChannel {
         Ok((reply, reservation, forget))
     }
 
+    /// Send a synchronous request carrying an optional late-reply callback.
+    ///
+    /// If the caller is interrupted after the daemon has picked up the request,
+    /// `on_late_reply(error)` runs strictly outside `self.inner.lock()` when
+    /// the daemon eventually writes its reply (or immediately if the reply
+    /// raced with cancellation). On normal completion, pre-dispatch
+    /// cancellation, or channel abort, the callback is dropped without being
+    /// invoked.
+    #[allow(clippy::too_many_arguments)]
+    pub fn call_with_late_callback(
+        &self,
+        opcode: u32,
+        nodeid: u64,
+        uid: u32,
+        gid: u32,
+        pid: u32,
+        payload: &[u8],
+        on_late_reply: Option<Box<dyn FnOnce(i32) + Send>>,
+    ) -> Result<Vec<u8>, i32> {
+        let spec = on_late_reply.map(CancelCleanup::LateCallback);
+        let (reply, _unused_spec) =
+            self.call_inner(opcode, nodeid, uid, gid, pid, payload, None, spec)?;
+        Ok(reply)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn call_inner(
         &self,
@@ -2474,6 +2504,9 @@ impl FuseChannel {
                                         res.commit_forget_inner(tid, 1, allow_root);
                                     }
                                 }
+                            }
+                            CancelCleanup::LateCallback(cb) => {
+                                cb(0);
                             }
                         }
                     }
@@ -2977,6 +3010,7 @@ impl FuseChannel {
                     if let Err(err) = commit(&dst[..len]) {
                         // Copyout failed: restore request back to pending queue if not aborted/canceled.
                         let mut frame_to_drop = Some(frame);
+                        let mut dropped_cleanup: Option<CancelCleanup> = None;
                         let (notify_dev, notify_reply_unique) = {
                             let mut st = self.inner.lock();
                             st.copyout_inflight = st.copyout_inflight.saturating_sub(1);
@@ -3010,12 +3044,11 @@ impl FuseChannel {
                                     // Copyout itself failed (`EFAULT`), so the daemon never
                                     // saw this canceled request; drop without requeueing and
                                     // unblock any RELEASE/FORGET waiting on it.
-                                    if matches!(
-                                        restored.cancel_release.lock().take(),
-                                        Some(CancelCleanup::EntryForget { .. })
-                                    ) {
+                                    let cleanup = restored.cancel_release.lock().take();
+                                    if matches!(cleanup, Some(CancelCleanup::EntryForget { .. })) {
                                         st.reserved_forgets = st.reserved_forgets.saturating_sub(1);
                                     }
+                                    dropped_cleanup = cleanup;
                                     let wake = st.untrack_request(&restored, true);
                                     (wake, None)
                                 } else {
@@ -3038,6 +3071,7 @@ impl FuseChannel {
                             st.reclaim_idle_tracking_capacity();
                             res
                         };
+                        drop(dropped_cleanup);
                         drop(frame_to_drop);
                         if notify_dev {
                             wait_key::notify_wait_key(dev_key);
@@ -3130,6 +3164,7 @@ impl FuseChannel {
         let mut completed_forget_node: Option<Box<PendingForgetNode>> = None;
         let mut dropped_canceled_req: Option<Arc<FusePendingRequest>> = None;
         let mut discarded_reply_copy: Option<FuseBuffer> = None;
+        let mut late_callback: Option<(Box<dyn FnOnce(i32) + Send>, i32)> = None;
         let handled = {
             let mut st = self.inner.lock();
             if st.aborted {
@@ -3260,6 +3295,9 @@ impl FuseChannel {
                                         }
                                     }
                                 }
+                                CancelCleanup::LateCallback(cb) => {
+                                    late_callback = Some((cb, error));
+                                }
                             }
                         }
                         wake_dev |= st.untrack_request(&req, true);
@@ -3345,6 +3383,9 @@ impl FuseChannel {
         drop(completed_release_node);
         drop(completed_forget_node);
         drop(dropped_canceled_req);
+        if let Some((cb, err)) = late_callback {
+            cb(err);
+        }
 
         match handled {
             ReplyHandled::Completed {

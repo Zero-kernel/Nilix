@@ -324,9 +324,17 @@ pub(crate) fn permission_bits_allow_dac(
     )
 }
 
+pub(crate) struct VfsSharedRegistry {
+    pub(crate) mount_tables:
+        RwLock<mm::AdmittedMap<NamespaceId, Arc<crate::path::NamespaceMountTable>>>,
+    pub(crate) exec_handles:
+        RwLock<mm::AdmittedVec<alloc::sync::Weak<crate::path::ExecFileHandle>>>,
+    pub(crate) unlocked_mutations: spin::Mutex<mm::AdmittedVec<operations::UnlockedEntryKey>>,
+}
+
 /// Global VFS registry; namespace identities own tables through their destruction hook.
 pub struct Vfs {
-    mount_tables: RwLock<mm::AdmittedMap<NamespaceId, Arc<crate::path::NamespaceMountTable>>>,
+    shared: spin::Once<Arc<VfsSharedRegistry>>,
     /// Lock-free cached handle for the immortal root mount namespace (`id == 0`),
     /// avoiding `mount_tables.read()` + `BTreeMap` lookup on every root-ns open.
     root_mount_table: spin::Once<Arc<crate::path::NamespaceMountTable>>,
@@ -339,7 +347,6 @@ pub struct Vfs {
     devfs_write_state: RwLock<Option<Arc<crate::path::FsWriteState>>>,
     devpts: RwLock<Option<Arc<crate::devpts::DevPtsFs>>>,
     retirement: RwLock<Option<Arc<crate::topology::Retirement<crate::path::Mount>>>>,
-    exec_handles: RwLock<mm::AdmittedVec<alloc::sync::Weak<crate::path::ExecFileHandle>>>,
 }
 
 impl Vfs {

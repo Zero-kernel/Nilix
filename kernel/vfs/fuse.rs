@@ -437,6 +437,22 @@ impl FuseFs {
             .map_err(map_fuse_errno)
     }
 
+    fn call_daemon_with_creds_and_late_callback(
+        &self,
+        opcode: u32,
+        nodeid: u64,
+        uid: u32,
+        gid: u32,
+        payload: &[u8],
+        late_cb: Option<alloc::boxed::Box<dyn FnOnce(i32) + Send>>,
+    ) -> Result<Vec<u8>, FsError> {
+        self.check_caller_access(uid)?;
+        let pid = current_pid().unwrap_or(0) as u32;
+        self.channel
+            .call_with_late_callback(opcode, nodeid, uid, gid, pid, payload, late_cb)
+            .map_err(map_fuse_errno)
+    }
+
     fn reserve_forget_slot(&self) -> Result<FuseForgetReservation<'_>, FsError> {
         self.channel.reserve_forget_slot().map_err(|e| match e {
             SyscallError::EAGAIN => FsError::Again,
@@ -954,8 +970,14 @@ impl FileSystem for FuseFs {
                 Err(e) => return Err(e),
             },
         };
-        let _ =
-            self.call_daemon_with_creds(opcode, parent_id, context.uid, context.gid, &payload)?;
+        let _ = self.call_daemon_with_creds_and_late_callback(
+            opcode,
+            parent_id,
+            context.uid,
+            context.gid,
+            &payload,
+            context.take_late_completion(),
+        )?;
         Ok(())
     }
 
@@ -1003,12 +1025,13 @@ impl FileSystem for FuseFs {
             payload.extend_from_slice(new_name.as_bytes());
             payload.push(0);
             let _ = self
-                .call_daemon_with_creds(
+                .call_daemon_with_creds_and_late_callback(
                     FUSE_RENAME2,
                     old_dir_id,
                     context.uid,
                     context.gid,
                     &payload,
+                    context.take_late_completion(),
                 )
                 .map_err(|err| match err {
                     FsError::NotSupported => FsError::Invalid,
@@ -1028,12 +1051,13 @@ impl FileSystem for FuseFs {
         payload.extend_from_slice(new_name.as_bytes());
         payload.push(0);
 
-        let _ = self.call_daemon_with_creds(
+        let _ = self.call_daemon_with_creds_and_late_callback(
             FUSE_RENAME,
             old_dir_id,
             context.uid,
             context.gid,
             &payload,
+            context.take_late_completion(),
         )?;
         Ok(())
     }
@@ -1080,7 +1104,14 @@ impl FileSystem for FuseFs {
         payload.extend_from_slice(new_name.as_bytes());
         payload.push(0);
         let _ = self
-            .call_daemon_with_creds(FUSE_RENAME2, old_dir_id, context.uid, context.gid, &payload)
+            .call_daemon_with_creds_and_late_callback(
+                FUSE_RENAME2,
+                old_dir_id,
+                context.uid,
+                context.gid,
+                &payload,
+                context.take_late_completion(),
+            )
             .map_err(|err| match err {
                 FsError::NotSupported => FsError::Invalid,
                 other => other,

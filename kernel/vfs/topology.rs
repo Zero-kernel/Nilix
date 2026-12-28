@@ -77,6 +77,12 @@ pub(crate) fn read() -> RwLockReadGuard<'static, ()> {
     TOPOLOGY.read()
 }
 
+#[cfg(test)]
+#[inline]
+pub(crate) fn is_write_locked() -> bool {
+    TOPOLOGY.try_read().is_none()
+}
+
 // A long parent walk can give a waiting writer a chance to enter by
 // unwinding its read transaction. Do not block new readers at read()
 // itself: a nested read must still be able to finish under an outer guard.
@@ -272,6 +278,10 @@ trait DeferredDrain: Send + Sync {
 
 /// Only a VFS write transaction can construct this token. Filesystem metadata
 /// mutators use its prepared host IDs; none reread ambient credentials.
+/// Late-reply callback attached to a `MutationContext` for userspace-blocking
+/// (FUSE) namespace mutations.
+pub(crate) type LateCompletionCallback = Box<dyn FnOnce(i32) + Send>;
+
 pub struct MutationContext<'a> {
     _guard: &'a WriteGuard,
     pub uid: u32,
@@ -280,12 +290,40 @@ pub struct MutationContext<'a> {
     /// caller runs in an unmapped child user namespace, so callers like cgroupfs
     /// never mistake the `65534` fallback for an explicitly delegated `nobody` UID).
     mapped: bool,
+    /// Set by backends (e.g. Ext2 cross-directory overwrite) immediately after
+    /// committing destination/victim removal so partial-failure error paths
+    /// know authoritatively without an allocating recovery lookup.
+    target_removed: AtomicBool,
+    /// Optional late-reply callback attached on userspace-blocking (FUSE)
+    /// namespace mutations so an interrupted in-flight RPC reconciles VFS
+    /// state if the daemon eventually replies with success.
+    late_completion: Mutex<Option<LateCompletionCallback>>,
 }
 
 impl MutationContext<'_> {
     #[inline]
     pub(crate) fn mapped_uid(&self) -> Option<u32> {
         self.mapped.then_some(self.uid)
+    }
+
+    #[inline]
+    pub(crate) fn mark_target_removed(&self) {
+        self.target_removed.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn target_removed(&self) -> bool {
+        self.target_removed.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn set_late_completion(&self, cb: LateCompletionCallback) {
+        *self.late_completion.lock() = Some(cb);
+    }
+
+    #[inline]
+    pub(crate) fn take_late_completion(&self) -> Option<LateCompletionCallback> {
+        self.late_completion.lock().take()
     }
 }
 
@@ -296,6 +334,8 @@ impl WriteGuard {
             uid: authority.fsuid.unwrap_or(65534),
             gid: authority.fsgid.unwrap_or(65534),
             mapped: authority.fsuid.is_some() && authority.fsgid.is_some(),
+            target_removed: AtomicBool::new(false),
+            late_completion: Mutex::new(None),
         }
     }
 
@@ -314,6 +354,8 @@ impl WriteGuard {
             uid,
             gid,
             mapped: true,
+            target_removed: AtomicBool::new(false),
+            late_completion: Mutex::new(None),
         })
     }
 
@@ -338,6 +380,8 @@ impl WriteGuard {
             uid,
             gid,
             mapped: true,
+            target_removed: AtomicBool::new(false),
+            late_completion: Mutex::new(None),
         })
     }
 
@@ -348,6 +392,8 @@ impl WriteGuard {
             uid,
             gid,
             mapped: true,
+            target_removed: AtomicBool::new(false),
+            late_completion: Mutex::new(None),
         }
     }
 
@@ -367,9 +413,11 @@ impl WriteGuard {
 
 impl Drop for WriteGuard {
     fn drop(&mut self) {
+        let mut flush_icache_outside_lock = false;
         if let Some(lock) = self.lock.take() {
             if self.untargeted_cache_flush {
-                crate::cache::invalidate_all();
+                crate::cache::invalidate_dcache_all();
+                flush_icache_outside_lock = true;
                 UNTARGETED_WRITE_ACTIVE.store(false, Ordering::Release);
             }
             // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
@@ -379,6 +427,9 @@ impl Drop for WriteGuard {
                 STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
             }
             drop(lock);
+        }
+        if flush_icache_outside_lock {
+            crate::cache::invalidate_icache_all();
         }
         for owner in self.deferred.get_mut().iter_mut() {
             if let Some((_, owner)) = owner.take() {

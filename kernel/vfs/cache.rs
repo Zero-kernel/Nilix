@@ -2104,10 +2104,9 @@ pub(crate) fn invalidate_fs(fs_id: u64) {
     }
 }
 
-/// Flush all entries from both `dcache` and `icache`.
-///
-/// Drops every cached `Arc<dyn Inode>` strictly outside all shard locks.
-pub(crate) fn invalidate_all() {
+/// Flush all entries from `dcache` (drops zero `Arc<dyn Inode>` references,
+/// safe while holding `topology::write()`).
+pub(crate) fn invalidate_dcache_all() {
     let mut dmask = DCACHE_NONEMPTY_MASK.load(Ordering::Acquire);
     while dmask != 0 {
         let shard_idx = dmask.trailing_zeros() as usize;
@@ -2121,7 +2120,12 @@ pub(crate) fn invalidate_all() {
             sync_dcache_bit(shard_idx, 0);
         }
     }
+}
 
+/// Flush all entries from `icache`, dropping cached `Arc<dyn Inode>` values
+/// strictly outside shard locks (call outside `topology` whenever cached
+/// inodes may hold the final filesystem/mount reference).
+pub(crate) fn invalidate_icache_all() {
     let mut imask = ICACHE_NONEMPTY_MASK.load(Ordering::Acquire);
     while imask != 0 {
         let shard_idx = imask.trailing_zeros() as usize;
@@ -2151,6 +2155,14 @@ pub(crate) fn invalidate_all() {
             }
         }
     }
+}
+
+/// Flush all entries from both `dcache` and `icache`.
+///
+/// Drops every cached `Arc<dyn Inode>` strictly outside all shard locks.
+pub(crate) fn invalidate_all() {
+    invalidate_dcache_all();
+    invalidate_icache_all();
 }
 
 // ============================================================================

@@ -19901,7 +19901,7 @@ impl FileSystem for Ext2Fs {
         noreplace: bool,
         expected_src_ino: u64,
         expected_dest_ino: Option<u64>,
-        _context: &crate::topology::MutationContext<'_>,
+        context: &crate::topology::MutationContext<'_>,
     ) -> Result<(), FsError> {
         self.ensure_io_healthy()?;
         // Name validation for both ends (including rejecting "." and "..").
@@ -20118,6 +20118,7 @@ impl FileSystem for Ext2Fs {
                 }
                 let src_dyn: Arc<dyn Inode> = src_inode.clone();
                 self.unlink_namespace(new_parent, new_name, dest_ino_u64, Some(false))?;
+                context.mark_target_removed();
                 self.link_namespace(new_parent, new_name, &src_dyn)?;
                 if let Err(err) =
                     self.unlink_namespace(old_parent, old_name, expected_src_ino, Some(false))
