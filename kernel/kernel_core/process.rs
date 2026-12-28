@@ -23536,13 +23536,21 @@ impl NprocReservation {
     /// the same critical section as `NPROC_COUNTS` reservation eliminates any
     /// stale-limit race against concurrent sibling `prlimit64`/`setrlimit` and
     /// guarantees the child inherits the exact limit pair enforced at admission.
+    /// When `expected_limit_epoch` is `Some(epoch)` (set for `CLONE_NEWUSER`
+    /// where `parent_nproc_limit` was stamped onto the child namespace during
+    /// preparation), fails with `EAGAIN` if `state.limit_epoch != epoch` so the
+    /// namespace's recorded ancestor ceiling and the live group limit never skew.
     pub(crate) fn try_acquire_standalone_from_group(
         parent_group: &Arc<ThreadGroup>,
         identity: NprocIdentity,
+        expected_limit_epoch: Option<u64>,
         bypass_limit: bool,
     ) -> Result<(Self, RLimit, u32), crate::syscall::SyscallError> {
         let (inherited_rlimit, parent_uid_epoch) = with_nproc_irq_disabled(|| {
             let state = parent_group.nproc.lock();
+            if expected_limit_epoch.is_some_and(|exp| exp != state.limit_epoch) {
+                return Err(NprocAcquireError::LimitExceeded);
+            }
             let inherited = state.rlimit_nproc;
             let parent_epoch = state.uid_epoch;
             let chain = identity.build_chain(inherited.rlim_cur);
@@ -24208,6 +24216,17 @@ impl ThreadGroup {
         with_nproc_irq_disabled(|| self.nproc.lock().rlimit_nproc.rlim_cur)
     }
 
+    /// Read the authoritative thread-group-shared `RLIMIT_NPROC` pair together
+    /// with its monotonic `limit_epoch` so `CLONE_NEWUSER` preparation can
+    /// verify the recorded ancestor ceiling did not drift before admission.
+    #[inline]
+    pub(crate) fn rlimit_nproc_with_epoch(&self) -> (RLimit, u64) {
+        with_nproc_irq_disabled(|| {
+            let state = self.nproc.lock();
+            (state.rlimit_nproc, state.limit_epoch)
+        })
+    }
+
     /// Install the thread-group-shared `RLIMIT_NPROC` pair (used on fork/clone
     /// inheritance).
     #[inline]
@@ -24221,37 +24240,6 @@ impl ThreadGroup {
                 state.limit_epoch = state.limit_epoch.wrapping_add(1);
             }
         });
-    }
-
-    /// Atomically read, validate, and install the thread-group-shared
-    /// `RLIMIT_NPROC` pair under a single `self.nproc` acquisition.
-    ///
-    /// Returns `Ok((old_limit, changed))` where `old_limit` is the exact
-    /// previous pair observed inside the serialized transaction, preventing
-    /// concurrent sibling `prlimit64`/`setrlimit` calls from raising a
-    /// concurrently lowered hard limit or observing stale `old_limit` pairs.
-    pub(crate) fn try_update_rlimit_nproc(
-        &self,
-        new_rlimit: RLimit,
-        can_raise_max: bool,
-    ) -> Result<(RLimit, bool), crate::syscall::SyscallError> {
-        with_nproc_irq_disabled(|| {
-            let mut state = self.nproc.lock();
-            let old = state.rlimit_nproc;
-            if new_rlimit.rlim_cur > new_rlimit.rlim_max {
-                return Err(crate::syscall::SyscallError::EINVAL);
-            }
-            if new_rlimit.rlim_max > old.rlim_max && !can_raise_max {
-                return Err(crate::syscall::SyscallError::EPERM);
-            }
-            let changed =
-                new_rlimit.rlim_cur != old.rlim_cur || new_rlimit.rlim_max != old.rlim_max;
-            if changed {
-                state.rlimit_nproc = new_rlimit;
-                state.limit_epoch = state.limit_epoch.wrapping_add(1);
-            }
-            Ok((old, changed))
-        })
     }
 
     #[inline]
@@ -42097,11 +42085,15 @@ mod cap_clone_reconcile_tests {
         assert_eq!(nproc_count_for((ns_id, UID_LIM)), 3);
 
         // Standalone acquisition from group enforces live limit 3 (total=3 >= 3 -> EAGAIN)
-        // and after raising to 4 returns the exact inherited pair `(4, 10)`.
+        // and after raising to 4 rejects a stale `expected_limit_epoch` (e.g.
+        // CLONE_NEWUSER prepared before a limit change) while accepting the
+        // matching epoch and returning the exact inherited pair `(4, 10)`.
+        let (_, stale_lim_epoch) = l_group.rlimit_nproc_with_epoch();
         assert_eq!(
             NprocReservation::try_acquire_standalone_from_group(
                 &l_group,
                 NprocIdentity::new(Arc::clone(&iso_ns), UID_LIM),
+                None,
                 false,
             )
             .err(),
@@ -42111,10 +42103,23 @@ mod cap_clone_reconcile_tests {
             rlim_cur: 4,
             rlim_max: 10,
         });
+        assert_eq!(
+            NprocReservation::try_acquire_standalone_from_group(
+                &l_group,
+                NprocIdentity::new(Arc::clone(&iso_ns), UID_LIM),
+                Some(stale_lim_epoch),
+                false,
+            )
+            .err(),
+            Some(crate::syscall::SyscallError::EAGAIN),
+            "stale CLONE_NEWUSER limit_epoch must fail standalone admission with EAGAIN"
+        );
+        let (_, fresh_lim_epoch) = l_group.rlimit_nproc_with_epoch();
         let (standalone_res, inherited_rl, ep_s) =
             NprocReservation::try_acquire_standalone_from_group(
                 &l_group,
                 NprocIdentity::new(Arc::clone(&iso_ns), UID_LIM),
+                Some(fresh_lim_epoch),
                 false,
             )
             .expect("standalone under live limit 4");

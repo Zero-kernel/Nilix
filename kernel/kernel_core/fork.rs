@@ -140,6 +140,10 @@ pub(crate) struct ForkCloneConfig {
     /// Parent credential generation observed when `new_user_ns` was created,
     /// so `fork` verifies creator metadata and child credentials match.
     pub new_user_ns_cred_gen: Option<u64>,
+    /// Parent `ThreadGroup::nproc.limit_epoch` observed when `new_user_ns`
+    /// recorded `parent_nproc_limit`, so `fork` rejects with `EAGAIN` if a
+    /// sibling updated `RLIMIT_NPROC` before standalone admission.
+    pub new_user_ns_limit_epoch: Option<u64>,
 }
 
 impl Default for ForkCloneConfig {
@@ -165,6 +169,7 @@ impl Default for ForkCloneConfig {
             new_net_ns: None,
             new_user_ns: None,
             new_user_ns_cred_gen: None,
+            new_user_ns_limit_epoch: None,
         }
     }
 }
@@ -658,6 +663,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         &parent_user_ns,
         child_nproc_user_ns,
         clone_config.new_user_ns_cred_gen,
+        clone_config.new_user_ns_limit_epoch,
     )?;
     // Clear caller's `PF_NPROC_EXCEEDED` on every passing admission (including
     // capability-exempt ones, matching Linux `copy_process`), guarded by
@@ -1388,6 +1394,7 @@ fn prepare_fork_credentials_and_nproc(
     parent_user_ns: &Arc<crate::user_namespace::UserNamespace>,
     child_nproc_user_ns: Arc<crate::user_namespace::UserNamespace>,
     new_user_ns_cred_gen: Option<u64>,
+    new_user_ns_limit_epoch: Option<u64>,
 ) -> Result<PreparedForkIdentity, ForkError> {
     // Declared BEFORE `parent_creds` so on any early return (such as OOM in
     // `Credentials::try_clone_from`), `parent_creds` releases FIRST and
@@ -1415,6 +1422,7 @@ fn prepare_fork_credentials_and_nproc(
         crate::process::NprocReservation::try_acquire_standalone_from_group(
             parent_thread_group,
             nproc_identity,
+            new_user_ns_limit_epoch,
             bypass,
         )
         .map_err(|_| ForkError::NprocLimitExceeded)?;
@@ -1529,6 +1537,7 @@ mod credential_preparation_tests {
                 &root_ns,
                 Arc::clone(&iso_ns),
                 None,
+                None,
             )
         });
         assert!(matches!(result, Err(ForkError::CredentialBusy)));
@@ -1568,6 +1577,10 @@ mod credential_preparation_tests {
         let bad_ptr = crate::usercopy::USER_SPACE_TOP + 0x1000;
 
         let sim_verify = |va: usize| -> Result<(), crate::syscall::SyscallError> {
+            assert!(
+                mm.lock().fork_in_progress,
+                "verify_word must run under ForkMmReservation so concurrent mmap cannot introduce MMIO"
+            );
             if va == ptr1 || va == ptr2 {
                 Ok(())
             } else {
@@ -2192,95 +2205,152 @@ impl PreparedUserWordWrites {
 
         const MAX_PIN_RETRIES: usize = 4;
         for _ in 0..MAX_PIN_RETRIES {
-            // Phase 0: Reject out-of-range, secret, vvar/vDSO, and device MMIO
-            // mappings BEFORE probing memory so device-backed mappings never
-            // observe a writable compare-exchange transaction.
-            Self::validate_mappings_allowed(mm, &active[..count])?;
-
-            // Phase 1: Fault in every requested destination (resolving demand
-            // mappings, swap-in, and COW) BEFORE taking `ForkMmReservation` or
-            // writing any byte to user memory.
-            for &(va, _) in &active[..count] {
-                verify_word(va)?;
-            }
-
-            // Phase 2: Pin `mm` against concurrent `munmap`/`mprotect`/`mremap`/
-            // swap-out/THP-collapse and re-validate exclusions + writable
-            // physical spans under the pin.
+            // Phase 1: Acquire `ForkMmReservation` FIRST to freeze VMA layout
+            // (`mmap`/`munmap`/`mremap`/`mprotect`/`madvise`) BEFORE validating
+            // exclusions or probing memory, eliminating any check-to-probe race
+            // where a concurrent thread could swap in a device MMIO mapping.
             let mm_pin = ForkMmReservation::acquire_waiting(Arc::clone(mm))
                 .map_err(|_| crate::syscall::SyscallError::EAGAIN)?;
+
+            Self::validate_mappings_allowed(mm, &active[..count])?;
 
             #[cfg(target_os = "none")]
             {
                 use mm::page_table::UserLeafEntry;
 
-                Self::validate_mappings_allowed(mm, &active[..count])?;
-                let mut words: [Option<PreparedUserWord>; 3] = [None; 3];
-                let mut all_pinned = true;
-
-                for (slot_idx, &(va, val)) in active[..count].iter().enumerate() {
-                    let spans = compute_child_set_tid_spans(va as u64)
-                        .map_err(|_| crate::syscall::SyscallError::EFAULT)?;
-                    let mut resolved: [Option<PreparedWordSpan>; 2] = [None; 2];
-                    for (span_idx, &(page_va, page_off, byte_start, byte_len)) in
-                        spans.iter().enumerate()
-                    {
-                        if byte_len == 0 {
-                            continue;
-                        }
-                        let leaf = unsafe {
-                            mm::page_table::with_user_root_manager(root_phys as u64, |mgr| {
-                                mgr.inspect_user_leaf(VirtAddr::new(page_va as u64))
-                            })
-                        }
-                        .flatten();
-                        let phys_base = match leaf {
-                            Some(UserLeafEntry::Leaf4K { frame, flags })
-                                if flags.contains(
-                                    PageTableFlags::PRESENT
-                                        | PageTableFlags::USER_ACCESSIBLE
-                                        | PageTableFlags::WRITABLE,
-                                ) && !flags.contains(mm::page_table::PTE_UFFD_WP)
-                                    && !crate::vdso::is_shared_frame(frame) =>
-                            {
-                                Some(frame.start_address())
+                let resolve_all_pinned = |words: &mut [Option<PreparedUserWord>; 3]| -> Result<(bool, bool), crate::syscall::SyscallError> {
+                    let mut all_pinned = true;
+                    let mut saw_non_present = false;
+                    for (slot_idx, &(va, val)) in active[..count].iter().enumerate() {
+                        let spans = compute_child_set_tid_spans(va as u64)
+                            .map_err(|_| crate::syscall::SyscallError::EFAULT)?;
+                        let mut resolved: [Option<PreparedWordSpan>; 2] = [None; 2];
+                        for (span_idx, &(page_va, page_off, byte_start, byte_len)) in
+                            spans.iter().enumerate()
+                        {
+                            if byte_len == 0 {
+                                continue;
                             }
-                            Some(UserLeafEntry::Huge2M { frame, flags })
-                                if flags.contains(
-                                    PageTableFlags::PRESENT
-                                        | PageTableFlags::USER_ACCESSIBLE
-                                        | PageTableFlags::WRITABLE,
-                                ) && !flags.contains(mm::page_table::PTE_UFFD_WP) =>
-                            {
-                                let offset_in_2m = (page_va & (mm::HUGE_PAGE_2M_SIZE - 1)) as u64;
-                                Some(frame.start_address() + offset_in_2m)
+                            let leaf = unsafe {
+                                mm::page_table::with_user_root_manager(root_phys as u64, |mgr| {
+                                    mgr.inspect_user_leaf(VirtAddr::new(page_va as u64))
+                                })
                             }
-                            _ => None,
-                        };
-                        let Some(phys_base) = phys_base else {
-                            all_pinned = false;
+                            .flatten();
+                            let phys_base = match leaf {
+                                Some(UserLeafEntry::Leaf4K { frame, flags })
+                                    if flags.contains(
+                                        PageTableFlags::PRESENT
+                                            | PageTableFlags::USER_ACCESSIBLE
+                                            | PageTableFlags::WRITABLE,
+                                    ) && !flags.contains(mm::page_table::PTE_UFFD_WP)
+                                        && !crate::vdso::is_shared_frame(frame) =>
+                                {
+                                    Some(frame.start_address())
+                                }
+                                Some(UserLeafEntry::Huge2M { frame, flags })
+                                    if flags.contains(
+                                        PageTableFlags::PRESENT
+                                            | PageTableFlags::USER_ACCESSIBLE
+                                            | PageTableFlags::WRITABLE,
+                                    ) && !flags.contains(mm::page_table::PTE_UFFD_WP) =>
+                                {
+                                    let offset_in_2m =
+                                        (page_va & (mm::HUGE_PAGE_2M_SIZE - 1)) as u64;
+                                    Some(frame.start_address() + offset_in_2m)
+                                }
+                                None => {
+                                    saw_non_present = true;
+                                    None
+                                }
+                                _ => None,
+                            };
+                            let Some(phys_base) = phys_base else {
+                                all_pinned = false;
+                                break;
+                            };
+                            resolved[span_idx] = Some(PreparedWordSpan {
+                                phys_base,
+                                page_off,
+                                byte_start,
+                                byte_len,
+                            });
+                        }
+                        if !all_pinned {
                             break;
-                        };
-                        resolved[span_idx] = Some(PreparedWordSpan {
-                            phys_base,
-                            page_off,
-                            byte_start,
-                            byte_len,
+                        }
+                        words[slot_idx] = Some(PreparedUserWord {
+                            user_va: va,
+                            value: val,
+                            spans: resolved,
                         });
                     }
-                    if !all_pinned {
-                        break;
-                    }
-                    words[slot_idx] = Some(PreparedUserWord {
-                        user_va: va,
-                        value: val,
-                        spans: resolved,
-                    });
-                }
+                    Ok((all_pinned, saw_non_present))
+                };
 
+                // Fast path: all destinations are already mapped writable
+                // non-MMIO/non-vDSO/non-secret under `mm_pin` — zero probes!
+                let mut words: [Option<PreparedUserWord>; 3] = [None; 3];
+                let (all_pinned, saw_non_present) = resolve_all_pinned(&mut words)?;
                 if all_pinned {
                     return Ok(Self {
                         words,
+                        len: count,
+                        _mm_pin: Some(mm_pin),
+                    });
+                }
+
+                // If a non-present PTE may be swapped out, resolve swap PTEs
+                // outside `mm_pin` using the pure software PTE path (which only
+                // acts on swap PTEs and never issues hardware memory probes).
+                if saw_non_present && crate::swap::has_active_swap() {
+                    if let Some(pid) = crate::process::current_pid() {
+                        drop(mm_pin);
+                        let mut swapped_any = 0usize;
+                        for &(va, _) in &active[..count] {
+                            swapped_any = swapped_any.saturating_add(
+                                crate::swap::try_swap_in_user_range_for_pid_access(
+                                    pid,
+                                    va,
+                                    core::mem::size_of::<i32>(),
+                                    true,
+                                ),
+                            );
+                        }
+                        if swapped_any > 0 {
+                            continue;
+                        }
+                        // Re-acquire pin after swap-in check before probing.
+                        let mm_pin = ForkMmReservation::acquire_waiting(Arc::clone(mm))
+                            .map_err(|_| crate::syscall::SyscallError::EAGAIN)?;
+                        Self::validate_mappings_allowed(mm, &active[..count])?;
+                        for &(va, _) in &active[..count] {
+                            verify_word(va)?;
+                        }
+                        let mut words2: [Option<PreparedUserWord>; 3] = [None; 3];
+                        let (pinned2, _) = resolve_all_pinned(&mut words2)?;
+                        if pinned2 {
+                            return Ok(Self {
+                                words: words2,
+                                len: count,
+                                _mm_pin: Some(mm_pin),
+                            });
+                        }
+                        drop(mm_pin);
+                        continue;
+                    }
+                }
+
+                // Fault in demand/COW pages while `mm_pin` keeps VMA layout
+                // frozen so no concurrent `mmap` can introduce an MMIO mapping.
+                for &(va, _) in &active[..count] {
+                    verify_word(va)?;
+                }
+                let mut words_after: [Option<PreparedUserWord>; 3] = [None; 3];
+                let (pinned_after, _) = resolve_all_pinned(&mut words_after)?;
+                if pinned_after {
+                    return Ok(Self {
+                        words: words_after,
                         len: count,
                         _mm_pin: Some(mm_pin),
                     });
@@ -2292,6 +2362,9 @@ impl PreparedUserWordWrites {
             #[cfg(not(target_os = "none"))]
             {
                 let _ = root_phys;
+                for &(va, _) in &active[..count] {
+                    verify_word(va)?;
+                }
                 let mut words: [Option<PreparedUserWord>; 3] = [None; 3];
                 for (slot_idx, &(va, val)) in active[..count].iter().enumerate() {
                     words[slot_idx] = Some(PreparedUserWord {
@@ -2309,6 +2382,20 @@ impl PreparedUserWordWrites {
         }
 
         Err(crate::syscall::SyscallError::EFAULT)
+    }
+
+    /// Mapping-stable writable preflight for a single 4-byte user word (used by
+    /// non-`CLONE_VM` `CLONE_CHILD_SETTID` / `CLONE_CHILD_CLEARTID` preflight)
+    /// so MMIO/secret/vvar/vDSO exclusions are enforced under `ForkMmReservation`
+    /// before any hardware compare-exchange probe.
+    pub(crate) fn preflight_writable(
+        mm: &Arc<crate::process::MmLock>,
+        root_phys: usize,
+        va: usize,
+    ) -> Result<(), crate::syscall::SyscallError> {
+        let plan = Self::prepare(mm, root_phys, &[(va, 0)])?;
+        drop(plan);
+        Ok(())
     }
 
     /// Infallibly write every prepared user word while `ForkMmReservation` pins

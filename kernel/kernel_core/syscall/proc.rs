@@ -1398,7 +1398,15 @@ fn sys_clone_with_extra(
         }
         validate_user_ptr_mut(child_tid as *mut u8, mem::size_of::<i32>())?;
         if flags & CLONE_CHILD_SETTID == 0 || flags & CLONE_VM == 0 {
-            verify_user_memory(child_tid as *const u8, mem::size_of::<i32>(), true)?;
+            let (p_mm, p_root) = {
+                let p = parent_arc.lock();
+                (Arc::clone(&p.mm), p.memory_space)
+            };
+            crate::fork::PreparedUserWordWrites::preflight_writable(
+                &p_mm,
+                p_root,
+                child_tid as usize,
+            )?;
         }
     }
 
@@ -1503,7 +1511,7 @@ fn sys_clone_with_extra(
             p_user_ns_for_children,
             p_uts_ns,
             p_cgroup_ns,
-            p_rlim_nproc,
+            p_thread_group,
         ) = {
             let mut parent = parent_arc.lock();
             if creating_user_ns && parent.fs.is_chrooted() {
@@ -1525,7 +1533,7 @@ fn sys_clone_with_extra(
                 parent.user_ns_for_children.clone(),
                 parent.uts_ns.clone(),
                 parent.cgroup_ns.clone(),
-                parent.thread_group.rlimit_nproc_cur(),
+                Arc::clone(&parent.thread_group),
             )
         };
 
@@ -1534,6 +1542,7 @@ fn sys_clone_with_extra(
             let auth = creds_arc.begin_authorization();
             let c = auth.read();
             if flags & CLONE_NEWUSER != 0 {
+                let (p_rlim_nproc, p_limit_epoch) = p_thread_group.rlimit_nproc_with_epoch();
                 let owner = c
                     .namespace_owner(&p_user_ns_for_children)
                     .ok_or(SyscallError::EPERM)?;
@@ -1547,11 +1556,17 @@ fn sys_clone_with_extra(
                 let nproc_limit = crate::process::enforced_nproc_rlimit(
                     &c,
                     &p_user_ns_for_children,
-                    p_rlim_nproc,
+                    p_rlim_nproc.rlim_cur,
                 );
                 (
                     host_euid,
-                    Some((owner, host_ruid, nproc_limit, creds_arc.generation())),
+                    Some((
+                        owner,
+                        host_ruid,
+                        nproc_limit,
+                        creds_arc.generation(),
+                        p_limit_epoch,
+                    )),
                 )
             } else {
                 let host_uid = c
@@ -1561,33 +1576,38 @@ fn sys_clone_with_extra(
                 (host_uid, None)
             }
         };
-        let (new_user_ns, new_user_ns_cred_gen) =
-            if let Some(((owner_euid, owner_egid), host_ruid, parent_nproc_limit, cred_gen)) =
-                user_ns_prep
-            {
-                (
-                    Some(
-                        crate::user_namespace::clone_user_namespace_with_owner_and_nproc(
-                            p_user_ns_for_children.clone(),
-                            Some((owner_euid, owner_egid)),
-                            Some(creator_host_uid),
-                            Some(host_ruid),
-                            parent_nproc_limit,
-                        )
-                        .map_err(|e| match e {
-                            crate::user_namespace::UserNsError::MaxDepthExceeded
-                            | crate::user_namespace::UserNsError::MaxNamespaces
-                            | crate::user_namespace::UserNsError::NamespaceIdOverflow => {
-                                SyscallError::ENOSPC
-                            }
-                            _ => SyscallError::ENOMEM,
-                        })?,
-                    ),
-                    Some(cred_gen),
-                )
-            } else {
-                (None, None)
-            };
+        let (new_user_ns, new_user_ns_cred_gen, new_user_ns_limit_epoch) = if let Some((
+            (owner_euid, owner_egid),
+            host_ruid,
+            parent_nproc_limit,
+            cred_gen,
+            limit_epoch,
+        )) = user_ns_prep
+        {
+            (
+                Some(
+                    crate::user_namespace::clone_user_namespace_with_owner_and_nproc(
+                        p_user_ns_for_children.clone(),
+                        Some((owner_euid, owner_egid)),
+                        Some(creator_host_uid),
+                        Some(host_ruid),
+                        parent_nproc_limit,
+                    )
+                    .map_err(|e| match e {
+                        crate::user_namespace::UserNsError::MaxDepthExceeded
+                        | crate::user_namespace::UserNsError::MaxNamespaces
+                        | crate::user_namespace::UserNsError::NamespaceIdOverflow => {
+                            SyscallError::ENOSPC
+                        }
+                        _ => SyscallError::ENOMEM,
+                    })?,
+                ),
+                Some(cred_gen),
+                Some(limit_epoch),
+            )
+        } else {
+            (None, None, None)
+        };
 
         let (new_mount_ns, mut new_mount_table_guard, new_mount_fs_state, new_mount_fs_permit) =
             if flags & CLONE_NEWNS != 0 {
@@ -1771,6 +1791,7 @@ fn sys_clone_with_extra(
             new_net_ns: new_net_ns.clone(),
             new_user_ns: new_user_ns.clone(),
             new_user_ns_cred_gen,
+            new_user_ns_limit_epoch,
         };
 
         match crate::fork::sys_fork_with_parent_and_clone_config_ex(parent_arc, clone_config) {
@@ -2226,13 +2247,13 @@ fn sys_clone_with_extra(
     // namespaces so a multi-flag `clone` charges every namespace kind against
     // the exact same creator UID. Handle CLONE_NEWUSER first so any accompanying
     // CLONE_NEWNS records the newly created user namespace as its owner.
-    let parent_rlim_nproc_pair = parent_thread_group.rlimit_nproc();
     let mut parent_rlimits = parent_rlimits;
-    parent_rlimits[crate::process::RLIMIT_NPROC] = parent_rlim_nproc_pair;
     let (clone_creator_host_uid, clone_user_ns_prep) = {
         let auth = parent_credentials_arc.begin_authorization();
         let c = auth.read();
         if flags & CLONE_NEWUSER != 0 {
+            let (parent_rlim_nproc_pair, parent_limit_epoch) =
+                parent_thread_group.rlimit_nproc_with_epoch();
             let owner = c
                 .namespace_owner(&parent_user_ns_for_children)
                 .ok_or(SyscallError::EPERM)?;
@@ -2255,6 +2276,7 @@ fn sys_clone_with_extra(
                     host_ruid,
                     nproc_limit,
                     parent_credentials_arc.generation(),
+                    parent_limit_epoch,
                 )),
             )
         } else {
@@ -2265,54 +2287,58 @@ fn sys_clone_with_extra(
             (host_uid, None)
         }
     };
-    let (new_user_ns, new_user_ns_cred_gen) =
-        if let Some(((owner_euid, owner_egid), host_ruid, parent_nproc_limit, cred_gen)) =
-            clone_user_ns_prep
-        {
-            match crate::user_namespace::clone_user_namespace_with_owner_and_nproc(
-                parent_user_ns_for_children.clone(),
-                Some((owner_euid, owner_egid)),
-                Some(clone_creator_host_uid),
-                Some(host_ruid),
-                parent_nproc_limit,
-            ) {
-                Ok(ns) => {
-                    // Audit emission moved to post-commit (after scheduler_permit.commit()).
-                    // Namespace creation succeeds here, but the audit SUCCESS record must reflect
-                    // the final committed state, not the prepare phase. Early emission causes audit
-                    // truth violation: a namespace that rolls back on later error still emitted SUCCESS.
-                    klog!(
-                        Info,
-                        "[sys_clone] Created new user namespace: id={}, level={}",
-                        ns.id().raw(),
-                        ns.level()
-                    );
+    let (new_user_ns, new_user_ns_cred_gen, new_user_ns_limit_epoch) = if let Some((
+        (owner_euid, owner_egid),
+        host_ruid,
+        parent_nproc_limit,
+        cred_gen,
+        limit_epoch,
+    )) = clone_user_ns_prep
+    {
+        match crate::user_namespace::clone_user_namespace_with_owner_and_nproc(
+            parent_user_ns_for_children.clone(),
+            Some((owner_euid, owner_egid)),
+            Some(clone_creator_host_uid),
+            Some(host_ruid),
+            parent_nproc_limit,
+        ) {
+            Ok(ns) => {
+                // Audit emission moved to post-commit (after scheduler_permit.commit()).
+                // Namespace creation succeeds here, but the audit SUCCESS record must reflect
+                // the final committed state, not the prepare phase. Early emission causes audit
+                // truth violation: a namespace that rolls back on later error still emitted SUCCESS.
+                klog!(
+                    Info,
+                    "[sys_clone] Created new user namespace: id={}, level={}",
+                    ns.id().raw(),
+                    ns.level()
+                );
 
-                    (Some(ns), Some(cred_gen))
-                }
-                Err(
-                    crate::user_namespace::UserNsError::MaxDepthExceeded
-                    | crate::user_namespace::UserNsError::MaxNamespaces
-                    | crate::user_namespace::UserNsError::NamespaceIdOverflow,
-                ) => {
-                    klog_ratelimited!(
+                (Some(ns), Some(cred_gen), Some(limit_epoch))
+            }
+            Err(
+                crate::user_namespace::UserNsError::MaxDepthExceeded
+                | crate::user_namespace::UserNsError::MaxNamespaces
+                | crate::user_namespace::UserNsError::NamespaceIdOverflow,
+            ) => {
+                klog_ratelimited!(
                     Error,
                     "[sys_clone] Failed to create user namespace: max depth/namespaces exceeded"
                 );
-                    return Err(SyscallError::ENOSPC);
-                }
-                Err(e) => {
-                    klog!(
-                        Error,
-                        "[sys_clone] Failed to create user namespace: {:?}",
-                        e
-                    );
-                    return Err(SyscallError::ENOMEM);
-                }
+                return Err(SyscallError::ENOSPC);
             }
-        } else {
-            (None, None)
-        };
+            Err(e) => {
+                klog!(
+                    Error,
+                    "[sys_clone] Failed to create user namespace: {:?}",
+                    e
+                );
+                return Err(SyscallError::ENOMEM);
+            }
+        }
+    } else {
+        (None, None, None)
+    };
 
     // Handle CLONE_NEWNS - create new mount namespace
     let (new_mount_ns, mut new_mount_table_guard, mut new_mount_fs_state, new_mount_fs_permit) =
@@ -2619,6 +2645,7 @@ fn sys_clone_with_extra(
                 crate::process::NprocReservation::try_acquire_standalone_from_group(
                     &parent_thread_group,
                     crate::process::NprocIdentity::new(child_nproc_ns, uid),
+                    new_user_ns_limit_epoch,
                     bypass,
                 )?;
             nproc_slot = slot;
@@ -7717,14 +7744,16 @@ pub(crate) fn begin_clone_thread_nproc_commit_gate(
 /// `HeapOwner` rebind) must leave credentials, their generation, accounting,
 /// and dumpability untouched, including the capability side of a root drop.
 ///
-/// Returns `(changed, displaced_nproc)` so the caller drops `displaced_nproc`
-/// strictly AFTER `SharedCredentials::mutate` releases the credential write
-/// guard (zero `Arc` drops under credential mutation lock).
+/// Returns `(changed, displaced_nproc)` on success and stashes any armed
+/// `NprocRebindPlan` into `aborted_plan` if `try_rebind_host_uid` fails, so
+/// BOTH displaced and aborted `Arc` references drop strictly OUTSIDE
+/// `SharedCredentials::mutate` (zero `Arc` drops under credential mutation lock).
 fn apply_accounted_uid(
     creds: &mut crate::process::Credentials,
     user_ns: &Arc<crate::user_namespace::UserNamespace>,
     owner: &mm::heap_admission::HeapOwner,
     nproc_group: Option<&Arc<crate::process::ThreadGroup>>,
+    aborted_plan: &mut Option<crate::process::NprocRebindPlan>,
     apply: impl FnOnce(&mut crate::process::Credentials) -> Result<bool, SyscallError>,
 ) -> Result<(bool, Option<crate::process::NprocDisplaced>), SyscallError> {
     let old = crate::process::FullCredentialsSnapshot::from_creds(creds);
@@ -7751,10 +7780,12 @@ fn apply_accounted_uid(
                 None
             };
             // Phase 2: Rebind HeapOwner outside accounting locks. On failure,
-            // `nproc_plan` drops and unpins cleanly.
-            owner
-                .try_rebind_host_uid(host)
-                .map_err(|_| SyscallError::EAGAIN)?;
+            // transfer `nproc_plan` into `aborted_plan` so unpinning and `Arc`
+            // drops execute strictly after `SharedCredentials::mutate` returns.
+            if owner.try_rebind_host_uid(host).is_err() {
+                *aborted_plan = nproc_plan;
+                return Err(SyscallError::EAGAIN);
+            }
             // Phase 3: Infallibly commit the aggregate NPROC transfer atomically
             // and advance the group's real-UID epoch for lazy per-task flags,
             // deferring `NprocDisplaced` drop until outside `mutate`.
@@ -7811,12 +7842,18 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
     let (shared, mm_arc, user_ns, group) = current_creds_and_mm()?;
     validate_mapped_uid(&user_ns, uid)?;
     let mut inner_err = None;
+    let mut aborted_plan = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
-        match apply_accounted_uid(creds, &user_ns, &group.heap_owner, Some(&group), |c| {
-            apply_setuid_locked(c, &user_ns, uid)
-        }) {
+        match apply_accounted_uid(
+            creds,
+            &user_ns,
+            &group.heap_owner,
+            Some(&group),
+            &mut aborted_plan,
+            |c| apply_setuid_locked(c, &user_ns, uid),
+        ) {
             Ok((true, displaced)) => {
                 changed = true;
                 let new = creds.local_uids(&user_ns);
@@ -7832,6 +7869,7 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
             }
         }
     });
+    drop(aborted_plan);
     match res {
         Ok(displaced) => {
             drop(displaced);
@@ -7896,12 +7934,18 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
     validate_mapped_uid(&user_ns, ruid)?;
     validate_mapped_uid(&user_ns, euid)?;
     let mut inner_err = None;
+    let mut aborted_plan = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
-        match apply_accounted_uid(creds, &user_ns, &group.heap_owner, Some(&group), |c| {
-            apply_setreuid_locked(c, &user_ns, ruid, euid)
-        }) {
+        match apply_accounted_uid(
+            creds,
+            &user_ns,
+            &group.heap_owner,
+            Some(&group),
+            &mut aborted_plan,
+            |c| apply_setreuid_locked(c, &user_ns, ruid, euid),
+        ) {
             Ok((true, displaced)) => {
                 changed = true;
                 let new = creds.local_uids(&user_ns);
@@ -7917,6 +7961,7 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
             }
         }
     });
+    drop(aborted_plan);
     match res {
         Ok(displaced) => {
             drop(displaced);
@@ -7983,12 +8028,18 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
     validate_mapped_uid(&user_ns, euid)?;
     validate_mapped_uid(&user_ns, suid)?;
     let mut inner_err = None;
+    let mut aborted_plan = None;
     let mut changed = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
-        match apply_accounted_uid(creds, &user_ns, &group.heap_owner, Some(&group), |c| {
-            apply_setresuid_locked(c, &user_ns, ruid, euid, suid)
-        }) {
+        match apply_accounted_uid(
+            creds,
+            &user_ns,
+            &group.heap_owner,
+            Some(&group),
+            &mut aborted_plan,
+            |c| apply_setresuid_locked(c, &user_ns, ruid, euid, suid),
+        ) {
             Ok((true, displaced)) => {
                 changed = true;
                 let new = creds.local_uids(&user_ns);
@@ -8004,6 +8055,7 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
             }
         }
     });
+    drop(aborted_plan);
     match res {
         Ok(displaced) => {
             drop(displaced);
@@ -9641,33 +9693,27 @@ mod waitid_oracle_tests {
         // change updates the same owner shared by CLONE_THREAD siblings.
         let owner = mm::heap_admission::HeapOwner::try_new_for_uid(0).unwrap();
         let sibling = Arc::clone(&owner);
+        let mut aborted = None;
         assert_eq!(
-            apply_accounted_uid(&mut root, &ns, &owner, None, |c| apply_setresuid_locked(
-                c,
-                &ns,
-                u32::MAX,
-                1000,
-                u32::MAX
-            ))
+            apply_accounted_uid(&mut root, &ns, &owner, None, &mut aborted, |c| {
+                apply_setresuid_locked(c, &ns, u32::MAX, 1000, u32::MAX)
+            })
             .map(|(changed, _)| changed),
             Ok(true)
         );
         assert_eq!(sibling.host_uid(), Some(0));
         assert_eq!(
-            apply_accounted_uid(&mut root, &ns, &owner, None, |c| apply_setreuid_locked(
-                c,
-                &ns,
-                u32::MAX,
-                0
-            ))
+            apply_accounted_uid(&mut root, &ns, &owner, None, &mut aborted, |c| {
+                apply_setreuid_locked(c, &ns, u32::MAX, 0)
+            })
             .map(|(changed, _)| changed),
             Ok(true)
         );
         assert_eq!(sibling.host_uid(), Some(0));
         assert_eq!(
-            apply_accounted_uid(&mut root, &ns, &owner, None, |c| apply_setuid_locked(
-                c, &ns, 1000
-            ))
+            apply_accounted_uid(&mut root, &ns, &owner, None, &mut aborted, |c| {
+                apply_setuid_locked(c, &ns, 1000)
+            })
             .map(|(changed, _)| changed),
             Ok(true)
         );
@@ -9805,19 +9851,20 @@ mod waitid_oracle_tests {
         assert_eq!(child.host_fs_ids(&nested), (Some(5000), Some(4000)));
         assert_eq!(child.host_group(&nested, 3000), Some(3000));
         let owner = mm::heap_admission::HeapOwner::try_new_for_uid(1000).unwrap();
+        let mut aborted = None;
         assert_eq!(
-            apply_accounted_uid(&mut c, &ns, &owner, None, |c| apply_setuid_locked(
-                c, &ns, 1111
-            ))
+            apply_accounted_uid(&mut c, &ns, &owner, None, &mut aborted, |c| {
+                apply_setuid_locked(c, &ns, 1111)
+            })
             .map(|(changed, _)| changed),
             Err(SyscallError::EINVAL)
         );
         assert_eq!(c.host_real_ids(&ns).0, Some(1000));
         assert_eq!(c.host_fs_ids(&ns).0, Some(5000));
         assert_eq!(
-            apply_accounted_uid(&mut c, &ns, &owner, None, |c| apply_setuid_locked(
-                c, &ns, 1000
-            ))
+            apply_accounted_uid(&mut c, &ns, &owner, None, &mut aborted, |c| {
+                apply_setuid_locked(c, &ns, 1000)
+            })
             .map(|(changed, _)| changed),
             Ok(true)
         );
@@ -10177,11 +10224,17 @@ mod waitid_oracle_tests {
         creds.cap_permitted = 1 << crate::process::CAP_SETUID;
         creds.keepcaps = true;
 
+        let mut aborted = None;
         // Effective-only change must NOT move NPROC charge or advance uid_epoch.
         assert_eq!(
-            apply_accounted_uid(&mut creds, &iso_ns, &group.heap_owner, Some(&group), |c| {
-                apply_setresuid_locked(c, &iso_ns, u32::MAX, 1000, u32::MAX)
-            })
+            apply_accounted_uid(
+                &mut creds,
+                &iso_ns,
+                &group.heap_owner,
+                Some(&group),
+                &mut aborted,
+                |c| apply_setresuid_locked(c, &iso_ns, u32::MAX, 1000, u32::MAX),
+            )
             .map(|(changed, _)| changed),
             Ok(true)
         );
@@ -10199,12 +10252,18 @@ mod waitid_oracle_tests {
         );
         let freeze_guard = crate::process::ExecNprocFreezeGuard::new(Arc::clone(&group));
         assert_eq!(
-            apply_accounted_uid(&mut creds, &iso_ns, &group.heap_owner, Some(&group), |c| {
-                apply_setresuid_locked(c, &iso_ns, 1000, 1000, 1000)
-            })
+            apply_accounted_uid(
+                &mut creds,
+                &iso_ns,
+                &group.heap_owner,
+                Some(&group),
+                &mut aborted,
+                |c| apply_setresuid_locked(c, &iso_ns, 1000, 1000, 1000),
+            )
             .map(|(changed, _)| changed),
             Err(SyscallError::EAGAIN)
         );
+        drop(aborted.take());
         assert_eq!(creds.uid, 0);
         assert_eq!(creds.euid, 1000);
         assert_eq!(group.heap_owner.host_uid(), Some(460_000));
@@ -10215,11 +10274,15 @@ mod waitid_oracle_tests {
         // Once freeze drops, real-UID transition into an already-occupied bucket succeeds
         // atomically for creds + HeapOwner + NPROC_COUNTS, and sets execve EAGAIN.
         let bystander = crate::process::NprocCharge::acquire_unconditional((ns_id, 460_002));
-        let (changed, displaced) =
-            apply_accounted_uid(&mut creds, &iso_ns, &group.heap_owner, Some(&group), |c| {
-                apply_setresuid_locked(c, &iso_ns, 2000, 2000, 2000)
-            })
-            .expect("uid transition");
+        let (changed, displaced) = apply_accounted_uid(
+            &mut creds,
+            &iso_ns,
+            &group.heap_owner,
+            Some(&group),
+            &mut aborted,
+            |c| apply_setresuid_locked(c, &iso_ns, 2000, 2000, 2000),
+        )
+        .expect("uid transition");
         assert!(changed);
         drop(displaced);
         assert_eq!(creds.uid, 2000);
@@ -10357,6 +10420,9 @@ mod waitid_oracle_tests {
                 cg.attach_task(tid).expect("attach task");
                 self.attached.push((cg.id(), tid));
             }
+            fn track_tentative_attach(&mut self, cg_id: crate::cgroup::CgroupId, tid: u64) {
+                self.attached.push((cg_id, tid));
+            }
             fn finish_checked(mut self) {
                 for &(cg_id, tid) in self.attached.iter().rev() {
                     crate::cgroup::detach_task_by_id(cg_id, tid);
@@ -10442,10 +10508,15 @@ mod waitid_oracle_tests {
             assert_eq!(crate::process::nproc_committed_for((ns_id, 471_001)), 1);
             assert_eq!(crate::process::nproc_count_for((ns_id, 471_001)), 2);
 
-            // Real mid-attach overlap: `child_pid` enters `child_cg`, then an
-            // overlapping ancestor `kill_subtree()` fires before verification,
-            // bumping `kill_seq`, forcing detachment of `child_pid` and
+            // Real mid-attach overlap: track tentative child attachment BEFORE
+            // entering the production helper so even a panic inside the hook
+            // cleanly detaches both child and parent on unwind (R2-C5).
+            // `child_pid` enters `child_cg`, then an overlapping ancestor
+            // `kill_subtree()` fires before verification — delivering real
+            // SIGKILL (`parent.pending_kill`) without any synthetic store,
+            // bumping `kill_seq`, forcing detachment of `child_pid`, and
             // returning `NeedWaitAndRetry`.
+            cg_scope.track_tentative_attach(child_cg_id, child_pid as u64);
             let seq_before = parent_cg.kill_seq();
             let mut saw_child_attached = false;
             let step = crate::cgroup::try_attach_once_against_kill_with_hook(
@@ -10455,17 +10526,20 @@ mod waitid_oracle_tests {
                 || {
                     saw_child_attached = child_cg.has_task(child_pid as u64);
                     parent_cg.kill_subtree().expect("ancestor kill_subtree");
-                    fixture
-                        .parent
-                        .lock()
-                        .pending_kill
-                        .store(true, core::sync::atomic::Ordering::Release);
                 },
             )
             .expect("overlap step");
             assert!(
                 saw_child_attached,
                 "child must actually enter cgroup before overlapping kill_subtree fires"
+            );
+            assert!(
+                fixture
+                    .parent
+                    .lock()
+                    .pending_kill
+                    .load(core::sync::atomic::Ordering::Acquire),
+                "production kill_subtree() itself must set parent.pending_kill"
             );
             assert_eq!(step, crate::cgroup::KillSafeAttachStep::NeedWaitAndRetry);
             assert_eq!(parent_cg.kill_seq(), seq_before + 1);
@@ -10517,6 +10591,40 @@ mod waitid_oracle_tests {
             assert_eq!(crate::process::nproc_count_for((ns_id, 471_001)), 0);
             assert_eq!(crate::process::nproc_committed_for((ns_id, 471_001)), 0);
         }
+
+        // R2-C5: Injected-panic regression proving `CgroupRollbackScope` detaches
+        // a tentatively attached child and cleanly deletes BOTH cgroups if the
+        // hook panics mid-attachment.
+        extern crate std;
+        let mut leaked_ids = (0u64, 0u64);
+        let unwind_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut cg_scope = CgroupRollbackScope::new();
+            let parent_cg = cg_scope.create(0);
+            let child_cg = cg_scope.create(parent_cg.id());
+            leaked_ids = (parent_cg.id(), child_cg.id());
+            let fixture = crate::process::child_creation_test_support::Fixture::new();
+            let (parent_pid, child_pid) = fixture.pids();
+            cg_scope.attach(&child_cg, parent_pid as u64);
+            cg_scope.track_tentative_attach(child_cg.id(), child_pid as u64);
+            let _ = crate::cgroup::try_attach_once_against_kill_with_hook(
+                child_cg.id(),
+                child_pid as u64,
+                true,
+                || {
+                    assert!(child_cg.has_task(child_pid as u64));
+                    panic!("injected mid-attach panic");
+                },
+            );
+        }));
+        assert!(unwind_res.is_err(), "injected panic must unwind");
+        assert!(
+            crate::cgroup::lookup_cgroup(leaked_ids.1).is_none(),
+            "child cgroup must be cleanly removed on mid-attach panic unwind"
+        );
+        assert!(
+            crate::cgroup::lookup_cgroup(leaked_ids.0).is_none(),
+            "parent cgroup must be cleanly removed on mid-attach panic unwind"
+        );
     }
 
     #[test]

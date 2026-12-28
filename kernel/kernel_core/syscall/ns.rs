@@ -1671,7 +1671,7 @@ mod unshare_nproc_rollback_tests {
         )
         .expect("ns_b");
         let b_id = ns_b.id().raw();
-        let mut prepared_plan = Some(
+        let prepared_plan = Some(
             crate::process::NprocRebindPlan::prepare_namespace_change(&group, &ns_b, CREATOR_RUID)
                 .expect("prepare unshare plan"),
         );

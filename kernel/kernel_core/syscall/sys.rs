@@ -226,43 +226,28 @@ pub(super) fn sys_prlimit64(
     };
 
     let idx = resource as usize;
-    let old = {
+    let old = if idx == crate::process::RLIMIT_NPROC {
+        prlimit64_update_nproc_authorized(self_proc, nv)?
+    } else {
         let mut proc = self_proc.lock();
-        if idx == crate::process::RLIMIT_NPROC {
-            // Prepare capability authorization before entering the serialized
-            // `ThreadGroup::nproc` transaction so read, hard-limit validation,
-            // lazy `PF_NPROC_EXCEEDED` sync, install, and previous-value
-            // capture execute atomically under ONE group lock across siblings.
-            let can_raise_max = proc.user_ns.is_root()
+        let old = proc.rlimits[idx];
+        // Raising the hard limit requires root-ns CAP_SYS_RESOURCE (Linux
+        // `do_prlimit`); check inline under PCB lock only when needed.
+        let can_raise_max = if nv.rlim_max > old.rlim_max {
+            proc.user_ns.is_root()
                 && proc
                     .try_credentials_read()
                     .map(|c| c.has_cap(crate::process::CAP_SYS_RESOURCE))
-                    .unwrap_or(false);
-            let (old, changed) = proc.try_update_rlimit_nproc_locked(nv, can_raise_max)?;
-            if changed {
-                crate::process::bump_syscall_slow_event_seq();
-            }
-            old
+                    .unwrap_or(false)
         } else {
-            let old = proc.rlimits[idx];
-            // Raising the hard limit requires root-ns CAP_SYS_RESOURCE (Linux
-            // `do_prlimit`); check inline under PCB lock only when needed.
-            let can_raise_max = if nv.rlim_max > old.rlim_max {
-                proc.user_ns.is_root()
-                    && proc
-                        .try_credentials_read()
-                        .map(|c| c.has_cap(crate::process::CAP_SYS_RESOURCE))
-                        .unwrap_or(false)
-            } else {
-                false
-            };
-            let stored = validate_rlimit_change(old, nv, can_raise_max)?;
-            if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
-                proc.rlimits[idx] = stored;
-                crate::process::bump_syscall_slow_event_seq();
-            }
-            old
+            false
+        };
+        let stored = validate_rlimit_change(old, nv, can_raise_max)?;
+        if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
+            proc.rlimits[idx] = stored;
+            crate::process::bump_syscall_slow_event_seq();
         }
+        old
     };
 
     if !old_ptr.is_null() {
@@ -272,6 +257,43 @@ pub(super) fn sys_prlimit64(
         copy_to_user(old_ptr, &buf)?;
     }
     Ok(0)
+}
+
+/// Authorized thread-group-shared `RLIMIT_NPROC` update for `prlimit64`/`setrlimit`.
+///
+/// Acquires `CredentialAuthorization` BEFORE locking `self_proc` and holds it
+/// across BOTH the `CAP_SYS_RESOURCE` check and the serialized `group.nproc`
+/// validation/installation transaction, preventing a concurrent sibling from
+/// revoking `CAP_SYS_RESOURCE` and lowering the hard limit between capability
+/// evaluation and limit installation (canonical order: `CredentialAuthorization`
+/// -> PCB -> `ThreadGroup::nproc`).
+pub(crate) fn prlimit64_update_nproc_authorized(
+    self_proc: &ProcessArc,
+    nv: crate::process::RLimit,
+) -> Result<crate::process::RLimit, SyscallError> {
+    const MAX_CRED_SWAP_RETRIES: usize = 4;
+    for _ in 0..MAX_CRED_SWAP_RETRIES {
+        let creds_arc = self_proc.lock().shared_credentials();
+        let cred_auth = creds_arc.begin_authorization();
+        let mut proc = self_proc.lock();
+        if !Arc::ptr_eq(&creds_arc, &proc.shared_credentials()) {
+            drop(proc);
+            drop(cred_auth);
+            continue;
+        }
+        let can_raise_max =
+            proc.user_ns.is_root() && cred_auth.read().has_cap(crate::process::CAP_SYS_RESOURCE);
+        let res = proc.try_update_rlimit_nproc_locked(nv, can_raise_max);
+        let changed = matches!(res, Ok((_, true)));
+        drop(proc);
+        drop(cred_auth);
+        let (old, _) = res?;
+        if changed {
+            crate::process::bump_syscall_slow_event_seq();
+        }
+        return Ok(old);
+    }
+    Err(SyscallError::EAGAIN)
 }
 
 // ============================================================================
@@ -4232,6 +4254,137 @@ mod sysinfo_rusage_priority_tests {
             assert_eq!(prlimit64_pid_matches_self_locked(&t, 9972), Ok(true));
             assert_eq!(prlimit64_pid_matches_self_locked(&t, 9971), Ok(false));
             assert_eq!(prlimit64_pid_matches_self_locked(&t, 12345), Ok(false));
+        }
+    }
+
+    #[test]
+    fn rlimit_nproc_prlimit64_serializes_cap_revocation_and_hard_limit_raise() {
+        extern crate std;
+        use std::sync::{Arc as StdArc, Barrier};
+        use std::thread;
+
+        mm::publish_heap_budgets();
+        let t1 = crate::process::Process::try_new_pcb(
+            9961,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("prlim-cap1", ""),
+            120,
+        )
+        .expect("t1");
+        let t2 = crate::process::Process::try_new_pcb(
+            9962,
+            1,
+            crate::process::ProcessNameSnapshot::from_parts("prlim-cap2", ""),
+            120,
+        )
+        .expect("t2");
+        let (group, creds) = {
+            let p = t1.lock();
+            (Arc::clone(&p.thread_group), p.shared_credentials())
+        };
+        let old_p2_creds = {
+            let mut p2 = t2.lock();
+            p2.thread_group = Arc::clone(&group);
+            p2.replace_credentials_arc(Arc::clone(&creds))
+        };
+        drop(old_p2_creds);
+
+        // Across repeated races between:
+        // - Thread 1: `prlimit64_update_nproc_authorized` raising hard limit 50 -> 200
+        // - Thread 2: `creds.mutate` revoking CAP_SYS_RESOURCE and lowering hard limit to 20
+        // holding `CredentialAuthorization` across the entire NPROC update
+        // guarantees strict linearizability:
+        // - Either Thread 1 linearized BEFORE revocation (succeeded with old=50/50,
+        //   then Thread 2 lowered to 20/20 -> final == 20/20)
+        // - Or Thread 2 linearized FIRST (revoked cap + lowered to 20/20), so
+        //   Thread 1 MUST see cap revoked and return Err(EPERM) (final == 20/20).
+        // Under NO interleaving can the final hard limit end up raised to 200
+        // after CAP_SYS_RESOURCE was revoked and lowered to 20!
+        for _ in 0..32 {
+            creds
+                .mutate(|c| {
+                    c.cap_effective = 1u64 << crate::process::CAP_SYS_RESOURCE;
+                    c.cap_permitted = 1u64 << crate::process::CAP_SYS_RESOURCE;
+                    Ok(crate::process::CredentialMutation::Changed(()))
+                })
+                .expect("grant cap");
+            group.set_rlimit_nproc(crate::process::RLimit {
+                rlim_cur: 50,
+                rlim_max: 50,
+            });
+
+            let start = StdArc::new(Barrier::new(2));
+            let (raise_res, lower_res) = thread::scope(|s| {
+                let b1 = StdArc::clone(&start);
+                let t1_ref = Arc::clone(&t1);
+                let h1 = s.spawn(move || {
+                    b1.wait();
+                    prlimit64_update_nproc_authorized(
+                        &t1_ref,
+                        crate::process::RLimit {
+                            rlim_cur: 100,
+                            rlim_max: 200,
+                        },
+                    )
+                });
+                start.wait();
+                creds
+                    .mutate(|c| {
+                        c.cap_effective = 0;
+                        c.cap_permitted = 0;
+                        Ok(crate::process::CredentialMutation::Changed(()))
+                    })
+                    .expect("revoke cap");
+                let lr = prlimit64_update_nproc_authorized(
+                    &t2,
+                    crate::process::RLimit {
+                        rlim_cur: 10,
+                        rlim_max: 20,
+                    },
+                );
+                (h1.join().expect("h1 join"), lr)
+            });
+
+            let final_lim = group.rlimit_nproc();
+            assert_eq!(
+                final_lim,
+                crate::process::RLimit {
+                    rlim_cur: 10,
+                    rlim_max: 20,
+                },
+                "revoked CAP_SYS_RESOURCE must never leave hard limit raised to 200"
+            );
+            match (raise_res, lower_res) {
+                (Err(SyscallError::EPERM), Ok(old_l)) => {
+                    assert_eq!(
+                        old_l,
+                        crate::process::RLimit {
+                            rlim_cur: 50,
+                            rlim_max: 50,
+                        }
+                    );
+                }
+                (Ok(old_r), Ok(old_l)) => {
+                    assert_eq!(
+                        old_r,
+                        crate::process::RLimit {
+                            rlim_cur: 50,
+                            rlim_max: 50,
+                        }
+                    );
+                    assert_eq!(
+                        old_l,
+                        crate::process::RLimit {
+                            rlim_cur: 100,
+                            rlim_max: 200,
+                        }
+                    );
+                }
+                other => panic!(
+                    "non-linearizable prlimit64 vs CAP_SYS_RESOURCE drop outcome: {:?}",
+                    other
+                ),
+            }
         }
     }
 }
