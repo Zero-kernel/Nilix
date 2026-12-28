@@ -779,6 +779,7 @@ fn revalidate_sibling_devpts_mount(
     {
         return Err(SyscallError::ENODEV);
     }
+    cur_mount.clear_expire_mark();
     Ok(cur_mount)
 }
 
@@ -804,6 +805,7 @@ pub fn open_slave_peer(
                 if m.fs.fs_id() != devpts_instance || m.is_unmounting() {
                     return Err(SyscallError::ENODEV);
                 }
+                m.clear_expire_mark();
                 Some(m)
             }
             DevPtsPeerSource::ExternalSibling {

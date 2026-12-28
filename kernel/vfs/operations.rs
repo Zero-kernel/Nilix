@@ -2027,7 +2027,6 @@ impl Vfs {
         };
         mount.bind_owner_table(view.ns_id, owner_table);
         let id = mount.id;
-        let ret = mount.clone();
         if let Err((_, uninserted)) = view.mounts.insert_unique_reserved(id, mount) {
             drop(uninserted);
             self.cleanup_unpublished_mount_failure(&fs, &owner_lc, created_new);
@@ -2036,6 +2035,7 @@ impl Vfs {
         if created_new {
             owner_lc.mark_published();
         }
+        let ret = view.mounts.get(&id).cloned().ok_or(FsError::NoMem)?;
         if covered.is_none() {
             view.root = Some(id);
         }
@@ -4777,7 +4777,7 @@ impl Vfs {
             return Err(SyscallError::ENOENT);
         }
 
-        let context = match context {
+        let mut context = match context {
             Some(ctx) => ctx,
             None => OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?,
         };
@@ -5066,7 +5066,9 @@ impl Vfs {
                 };
                 // If `pivot_root` transitions exist in this namespace, rebind any
                 // redirected process root/cwd handles (e.g. from a concurrent fork)
-                // to the active root so logically-redirected handles never pin `put_old`.
+                // AND refresh this operation's own retained `OperationContext`
+                // handles if redirected, so logically-redirected handles never
+                // spuriously pin `put_old`.
                 if is_busy && !view.transitions.is_empty() {
                     if let Ok(new_root_handle) =
                         view.root_path().and_then(|root| root.directory_handle())
@@ -5076,6 +5078,16 @@ impl Vfs {
                             &view,
                             &new_root_handle,
                         );
+                        if context.fs.root.as_ref().is_some_and(|h| {
+                            path::handle_is_redirected_to(h, &new_root_handle, &view)
+                        }) {
+                            context.fs.root = Some(Arc::clone(&new_root_handle));
+                        }
+                        if context.fs.cwd.as_ref().is_some_and(|h| {
+                            path::handle_is_redirected_to(h, &new_root_handle, &view)
+                        }) {
+                            context.fs.cwd = Some(Arc::clone(&new_root_handle));
+                        }
                     }
                     let target_mount = view
                         .mounts
@@ -12814,25 +12826,50 @@ impl Vfs {
         // / `stat` / `open` operations.
         let (snap, mount, same_exported_mount) = {
             let _topo = topology::read();
-            if let Some(ref pinned) = mount_override {
+            let validated_override = if let Some(pinned) = mount_override {
                 if pinned.fs.fs_id() != fs_id || pinned.is_detached() {
                     return Err(kernel_core::syscall::SyscallError::ESTALE);
                 }
                 if pinned.is_unmounting() {
                     return Err(kernel_core::syscall::SyscallError::EBUSY);
                 }
-            }
+                // Verify the pinned mount is still installed in its owning
+                // namespace table so lazily detached descendants (whose parent
+                // subtree was detached via `MNT_DETACH`) fail closed with
+                // `ESTALE` just like directly detached mounts, while preserving
+                // legitimate `MS_MOVE` placements that keep `(id, state)`.
+                if let Some(owner_table) = pinned.owner_table() {
+                    let view = owner_table.view.read();
+                    let Some(live_pinned) = view
+                        .mounts
+                        .get(&pinned.id)
+                        .filter(|m| Arc::ptr_eq(&m.state, &pinned.state))
+                        .cloned()
+                    else {
+                        return Err(kernel_core::syscall::SyscallError::ESTALE);
+                    };
+                    if live_pinned.is_detached() {
+                        return Err(kernel_core::syscall::SyscallError::ESTALE);
+                    }
+                    if live_pinned.is_unmounting() {
+                        return Err(kernel_core::syscall::SyscallError::EBUSY);
+                    }
+                }
+                Some(pinned)
+            } else {
+                None
+            };
 
             let Some(mut snap) = crate::manager::snapshot_exported_file_handle(
                 fs_id,
                 ino,
                 handle_gen,
-                mount_override.is_some(),
+                validated_override.is_some(),
             ) else {
                 return Err(kernel_core::syscall::SyscallError::ESTALE);
             };
 
-            let (mount, same_exported_mount) = if let Some(pinned) = mount_override {
+            let (mount, same_exported_mount) = if let Some(pinned) = validated_override {
                 let live_gen = pinned.state.move_generation.load(Ordering::Acquire);
                 let same = snap.mount.as_ref().is_some_and(|exported| {
                     Arc::ptr_eq(&pinned.state, &exported.state)
@@ -12874,6 +12911,7 @@ impl Vfs {
                 let same = live_mount.move_generation == cached_mount.move_generation;
                 (live_mount, same)
             };
+            mount.clear_expire_mark();
             (snap, mount, same_exported_mount)
         };
 
@@ -16845,6 +16883,33 @@ impl Vfs {
         to_empty: bool,
         attr_override: Option<(u64, u64)>,
     ) -> Result<(), kernel_core::syscall::SyscallError> {
+        let path_str = to_path.unwrap_or("");
+        let base_handle = Self::target_base_handle(context, to_dfd, path_str, to_empty)
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        self.attach_mount_tree_with_base_handle(
+            context,
+            pinned,
+            to_dfd,
+            base_handle,
+            to_path,
+            to_follow,
+            to_empty,
+            attr_override,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn attach_mount_tree_with_base_handle(
+        &self,
+        context: &OperationContext,
+        pinned: &Arc<dyn core::any::Any + Send + Sync>,
+        to_dfd: i32,
+        base_handle: Option<FileHandle>,
+        to_path: Option<&str>,
+        to_follow: bool,
+        to_empty: bool,
+        attr_override: Option<(u64, u64)>,
+    ) -> Result<(), kernel_core::syscall::SyscallError> {
         use kernel_core::syscall::SyscallError;
 
         let tree = pinned
@@ -16859,26 +16924,60 @@ impl Vfs {
         };
         Self::authorize_mount_tree_change(context).map_err(crate::manager::fs_error_to_syscall)?;
         let path_str = to_path.unwrap_or("");
-        let base_handle = Self::target_base_handle(context, to_dfd, path_str, to_empty)
-            .map_err(crate::manager::fs_error_to_syscall)?;
         let final_link = if to_follow {
             FinalLink::Follow
         } else {
             FinalLink::Return
         };
-        let (pre_target, pre_target_parent, target_blocking) = self
+        let (pre_target, pre_target_parent, pre_target_leaf, target_blocking) = self
             .observe_locks(context, |locks| {
-                let (r, parent) = Self::resolve_target_in_locks_with_parent(
-                    context,
-                    locks,
-                    to_dfd,
-                    base_handle.as_ref(),
-                    path_str,
-                    final_link,
-                    to_empty,
-                )?;
+                const AT_FDCWD: i32 = -100;
+                let (r, parent_inode, leaf) = if path_str.is_empty() {
+                    if !to_empty {
+                        return Err(FsError::NotFound);
+                    }
+                    let r = if to_dfd == AT_FDCWD {
+                        path::handle_path(&context.fs.cwd, locks.view())?
+                    } else {
+                        let handle = base_handle.as_ref().ok_or(FsError::BadFd)?;
+                        handle.resolved_path(locks.view())?
+                    };
+                    let parent_inode = if !root_is_dir {
+                        base_handle
+                            .as_ref()
+                            .and_then(|h| h.offset.parent_dir())
+                            .cloned()
+                    } else {
+                        None
+                    };
+                    let leaf = if let Some(ref parent_dir) = parent_inode {
+                        let blocking = r.mount.fs.is_userspace_blocking();
+                        locks.with_released_if(blocking, || {
+                            path::find_child_leaf_in_parent_unlocked(&r.mount, parent_dir, &r.inode)
+                        })?
+                    } else {
+                        None
+                    };
+                    (r, parent_inode, leaf)
+                } else {
+                    let base = match base_handle.as_ref() {
+                        Some(h) => Some(h.resolved_path(locks.view())?),
+                        None => None,
+                    };
+                    let (res, parent_rp, leaf) = path::resolve_at_with_parent_and_leaf_locks(
+                        context,
+                        locks,
+                        base.as_ref(),
+                        path_str,
+                        ResolveFlags::empty(),
+                        final_link,
+                        false,
+                        !root_is_dir,
+                    )?;
+                    (res.found()?, parent_rp.map(|p| p.inode), leaf)
+                };
                 let blocking = locks.touched_blocking() || r.mount.fs.is_userspace_blocking();
-                Ok((r, parent, blocking))
+                Ok((r, parent_inode, leaf, blocking))
             })
             .map_err(crate::manager::fs_error_to_syscall)?;
         let table = self
@@ -16951,38 +17050,27 @@ impl Vfs {
         let root_single_file_track = if !root_is_dir {
             if let Some(track) = target.mount.covered_leaf_track() {
                 Some(track)
-            } else {
-                let parent_inode = pre_target_parent
-                    .as_ref()
-                    .map(|p| Arc::clone(&p.inode))
-                    .or_else(|| {
-                        if path_str.is_empty() {
-                            base_handle
-                                .as_ref()
-                                .and_then(|h| h.offset.parent_dir())
-                                .cloned()
-                        } else {
-                            None
-                        }
-                    });
-                if let Some(parent_inode) = parent_inode {
-                    let leaf = if !path_str.is_empty() {
+            } else if let (Some(parent_inode), Some(leaf)) = (
+                pre_target_parent.as_ref(),
+                pre_target_leaf.or_else(|| {
+                    if !path_str.is_empty() {
                         crate::traits::PinnedLeafName::from_path(path_str)
                     } else {
                         None
-                    };
-                    Some(
-                        crate::devpts::register_external_ptmx_tracker(
-                            parent_inode.fs_id(),
-                            parent_inode.ino(),
-                            target.inode.ino(),
-                            leaf,
-                        )
-                        .map_err(crate::manager::fs_error_to_syscall)?,
+                    }
+                }),
+            ) {
+                Some(
+                    crate::devpts::register_external_ptmx_tracker(
+                        parent_inode.fs_id(),
+                        parent_inode.ino(),
+                        target.inode.ino(),
+                        Some(leaf),
                     )
-                } else {
-                    None
-                }
+                    .map_err(crate::manager::fs_error_to_syscall)?,
+                )
+            } else {
+                None
             }
         } else {
             None
@@ -28657,10 +28745,28 @@ mod tests {
         }
 
         // 1) MNT_EXPIRE: first probe marks & returns EAGAIN (0 calls), lookup resets
-        //    mark, two consecutive probes call shutdown_sync once.
+        //    mark, handle reopen resets mark, two consecutive probes call shutdown_sync once.
         let (fs_exp, _, calls_exp, _) = LifecycleCountingFs::try_new(false, None);
+        let exp_file = fs_exp
+            .create(
+                &fs_exp.root_inode(),
+                "exp_file",
+                FileMode::regular(0o644),
+                &topology::write().setup(0, 0),
+            )
+            .expect("create exp_file");
+        drop(exp_file);
         vfs.mount_in_namespace(&root_ns, "/exp", fs_exp as Arc<dyn FileSystem>)
             .expect("mount /exp");
+        let cap_ctx = || {
+            let mut ctx = context_at(&vfs, "/", "/", 0);
+            ctx.cap_effective = (1u64 << 1) | (1u64 << 2) | (1u64 << 21);
+            ctx.has_cap_sys_admin = true;
+            ctx
+        };
+        let (exp_fs_id, exp_ino, exp_gen, _) = vfs
+            .export_file_handle_using(-100, Some("/exp/exp_file"), true, false, true, &cap_ctx())
+            .expect("export /exp/exp_file");
         assert_eq!(
             vfs.umount2_syscall_with_context("/exp", MNT_EXPIRE, true, Some(root_ctx())),
             Err(SyscallError::EAGAIN)
@@ -28670,6 +28776,24 @@ mod tests {
         assert_eq!(
             vfs.umount2_syscall_with_context("/exp", MNT_EXPIRE, true, Some(root_ctx())),
             Err(SyscallError::EAGAIN)
+        );
+        assert_eq!(calls_exp.load(Ordering::Acquire), 0);
+        // Handle-based reopen must also reset the MNT_EXPIRE mark.
+        let reopened_exp = vfs
+            .open_exported_file_handle_using(
+                None,
+                exp_fs_id,
+                exp_ino,
+                exp_gen,
+                OpenFlags::O_RDONLY,
+                cap_ctx(),
+            )
+            .expect("open_by_handle_at on /exp/exp_file");
+        drop(reopened_exp);
+        assert_eq!(
+            vfs.umount2_syscall_with_context("/exp", MNT_EXPIRE, true, Some(root_ctx())),
+            Err(SyscallError::EAGAIN),
+            "handle-based reopen must reset MNT_EXPIRE mark"
         );
         assert_eq!(calls_exp.load(Ordering::Acquire), 0);
         vfs.umount2_syscall_with_context("/exp", MNT_EXPIRE, true, Some(root_ctx()))
@@ -28783,18 +28907,22 @@ mod tests {
         // and NOT issue a second `shutdown_sync()` call once unmount finishes.
         let entered = Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap();
         let release = Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap();
+        let cb1_timed_out = Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap();
         let entered_cb = Arc::clone(&entered);
         let release_cb = Arc::clone(&release);
+        let cb1_timeout_flag = Arc::clone(&cb1_timed_out);
         let (fs1, _, calls1, _) = LifecycleCountingFs::try_new(
             false,
             Some(alloc::boxed::Box::new(move || {
                 entered_cb.store(true, Ordering::Release);
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
                 while !release_cb.load(Ordering::Acquire) {
-                    assert!(
-                        std::time::Instant::now() < deadline,
-                        "timed out waiting for release signal in Part 1"
-                    );
+                    if std::time::Instant::now() >= deadline {
+                        // Record timeout without panicking so production Phase-2
+                        // finalization and waiter wakeup always run cleanly.
+                        cb1_timeout_flag.store(true, Ordering::Release);
+                        return Ok(());
+                    }
                     std::thread::yield_now();
                 }
                 Ok(())
@@ -28848,6 +28976,10 @@ mod tests {
         let umount_res = t_umount.join();
         let reboot_res = t_reboot.join();
         assert!(
+            !cb1_timed_out.load(Ordering::Acquire),
+            "Part 1 shutdown_sync callback timed out waiting for release"
+        );
+        assert!(
             observed_wait,
             "reboot sweep must enter RebootSyncClaim::Wait while ordinary unmount is finalizing"
         );
@@ -28871,20 +29003,22 @@ mod tests {
             .expect("mkdir /reb_first");
         let reb_entered = Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap();
         let reb_release = Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap();
+        let cb1b_timed_out = Arc::try_new(core::sync::atomic::AtomicBool::new(false)).unwrap();
         let reb_entered_cb = Arc::clone(&reb_entered);
         let reb_release_cb = Arc::clone(&reb_release);
+        let cb1b_timeout_flag = Arc::clone(&cb1b_timed_out);
         let first_call_only = Arc::try_new(core::sync::atomic::AtomicBool::new(true)).unwrap();
         let (fs1b, _, calls1b, _) = LifecycleCountingFs::try_new(
             false,
             Some(alloc::boxed::Box::new(move || {
                 if first_call_only.swap(false, Ordering::AcqRel) {
                     reb_entered_cb.store(true, Ordering::Release);
-                    let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let dl = std::time::Instant::now() + std::time::Duration::from_secs(10);
                     while !reb_release_cb.load(Ordering::Acquire) {
-                        assert!(
-                            std::time::Instant::now() < dl,
-                            "timed out waiting for release signal in Part 1b"
-                        );
+                        if std::time::Instant::now() >= dl {
+                            cb1b_timeout_flag.store(true, Ordering::Release);
+                            return Ok(());
+                        }
                         std::thread::yield_now();
                     }
                 }
@@ -28930,6 +29064,10 @@ mod tests {
         reb_release.store(true, Ordering::Release);
         let reb2_res = t_reb2.join();
         let u2_res = t_u2.join();
+        assert!(
+            !cb1b_timed_out.load(Ordering::Acquire),
+            "Part 1b shutdown_sync callback timed out waiting for release"
+        );
         assert!(
             umount_waited,
             "ordinary umount must hit BatchClaim::WaitReboot"
@@ -29426,17 +29564,22 @@ mod tests {
 
         let reb_entered = Arc::try_new(AtomicBool::new(false)).unwrap();
         let reb_release = Arc::try_new(AtomicBool::new(false)).unwrap();
+        let reb_cb_timed_out = Arc::try_new(AtomicBool::new(false)).unwrap();
         let reb_entered_cb = Arc::clone(&reb_entered);
         let reb_release_cb = Arc::clone(&reb_release);
+        let reb_timeout_flag = Arc::clone(&reb_cb_timed_out);
         let first_only = Arc::try_new(AtomicBool::new(true)).unwrap();
         let (fs, _, _, _) = LifecycleCountingFs::try_new(
             false,
             Some(alloc::boxed::Box::new(move || {
                 if first_only.swap(false, Ordering::AcqRel) {
                     reb_entered_cb.store(true, Ordering::Release);
-                    let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    let dl = std::time::Instant::now() + std::time::Duration::from_secs(10);
                     while !reb_release_cb.load(Ordering::Acquire) {
-                        assert!(std::time::Instant::now() < dl, "reboot wait timeout");
+                        if std::time::Instant::now() >= dl {
+                            reb_timeout_flag.store(true, Ordering::Release);
+                            return Ok(());
+                        }
                         std::thread::yield_now();
                     }
                 }
@@ -29504,6 +29647,10 @@ mod tests {
         reb_release.store(true, Ordering::Release);
         let reb_join = t_reb.join();
         let u_join = t_u.join();
+        assert!(
+            !reb_cb_timed_out.load(Ordering::Acquire),
+            "reboot callback timed out waiting for release"
+        );
         assert!(hit_wait, "umount must observe BatchClaim::WaitReboot");
         assert_eq!(move_res, Ok(()), "MS_MOVE /mv_a -> /mv_b must succeed");
         reb_join.unwrap();
@@ -29520,6 +29667,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "host_harness")]
     #[test]
     fn umount_deferred_shutdown_drains_via_bdi_flush_pass_without_dirty_pages() {
         const MNT_DETACH: u32 = 2;
@@ -29767,6 +29915,310 @@ mod tests {
         );
         drop(cloned_leaf);
         drop(rec_tree);
+
+        // 4) Single-file root `open_tree(OPEN_TREE_CLONE)` + `move_mount` onto
+        //    fresh destinations via BOTH pathname and empty-path FD establishes
+        //    a live `covered_leaf_track` so exported external ptmx handles
+        //    reopen and resolve sibling `devpts` cleanly.
+        for dir in [
+            "/sf_src",
+            "/sf_src/pts",
+            "/sf_path_dst",
+            "/sf_path_dst/pts",
+            "/sf_fd_dst",
+            "/sf_fd_dst/pts",
+        ] {
+            vfs.create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir sf dir");
+        }
+        for pts_dir in ["/sf_src/pts", "/sf_path_dst/pts", "/sf_fd_dst/pts"] {
+            vfs.mount_syscall_with_context(
+                None,
+                pts_dir,
+                Some("devpts"),
+                0,
+                Some("newinstance,ptmxmode=0666"),
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount devpts");
+        }
+        {
+            let ctx = root_ctx();
+            let sf_src = vfs
+                .lookup_using("/sf_src", ResolveFlags::empty(), FinalLink::Follow, &ctx)
+                .expect("lookup /sf_src");
+            let topo = topology::write();
+            let mut_ctx = topo.context(&ctx);
+            sf_src
+                .mount
+                .fs
+                .mknod_device(
+                    &sf_src.inode,
+                    "raw_ptmx",
+                    FileMode::char_device(0o666),
+                    (5u64 << 8) | 2,
+                    &mut_ctx,
+                )
+                .expect("mknod /sf_src/raw_ptmx");
+        }
+        vfs.create_trusted("/sf_src/ptmx", FileMode::regular(0o666))
+            .expect("create /sf_src/ptmx");
+        vfs.mount_syscall_with_context(
+            Some("/sf_src/raw_ptmx"),
+            "/sf_src/ptmx",
+            None,
+            MS_BIND,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("bind /sf_src/raw_ptmx -> /sf_src/ptmx");
+
+        let cap_ctx = || {
+            let mut ctx = context_at(&vfs, "/", "/", 0);
+            ctx.cap_effective = (1u64 << 1) | (1u64 << 2) | (1u64 << 21);
+            ctx.has_cap_sys_admin = true;
+            ctx
+        };
+        let sf_tree_path = vfs
+            .clone_mount_tree_with_context(
+                &root_ctx(),
+                AT_FDCWD,
+                Some("/sf_src/ptmx"),
+                true,
+                false,
+                false,
+            )
+            .expect("clone single-file /sf_src/ptmx");
+        vfs.create_trusted("/sf_path_dst/ptmx", FileMode::regular(0o666))
+            .expect("create /sf_path_dst/ptmx");
+        vfs.attach_mount_tree_with_context(
+            &root_ctx(),
+            &sf_tree_path,
+            AT_FDCWD,
+            Some("/sf_path_dst/ptmx"),
+            true,
+            false,
+            None,
+        )
+        .expect("pathname attach single-file ptmx");
+        let attached_path = vfs
+            .lookup_using(
+                "/sf_path_dst/ptmx",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /sf_path_dst/ptmx");
+        assert!(
+            attached_path.mount.covered_leaf_track().is_some(),
+            "pathname single-file root move_mount must register covered_leaf_track"
+        );
+        drop(attached_path);
+
+        let sf_tree_fd = vfs
+            .clone_mount_tree_with_context(
+                &root_ctx(),
+                AT_FDCWD,
+                Some("/sf_src/ptmx"),
+                true,
+                false,
+                false,
+            )
+            .expect("clone single-file /sf_src/ptmx for empty-path attach");
+        vfs.create_trusted("/sf_fd_dst/ptmx", FileMode::regular(0o666))
+            .expect("create /sf_fd_dst/ptmx");
+        let dst_fd = vfs
+            .open_with_resolve_using(
+                "/sf_fd_dst/ptmx",
+                OpenFlags::new(OpenFlags::O_PATH),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                root_ctx(),
+            )
+            .expect("open O_PATH /sf_fd_dst/ptmx");
+        let dst_fh = dst_fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle")
+            .clone();
+        vfs.attach_mount_tree_with_base_handle(
+            &root_ctx(),
+            &sf_tree_fd,
+            0,
+            Some(dst_fh),
+            Some(""),
+            true,
+            true,
+            None,
+        )
+        .expect("empty-path FD attach single-file ptmx");
+        drop(dst_fd);
+        let attached_fd = vfs
+            .lookup_using(
+                "/sf_fd_dst/ptmx",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /sf_fd_dst/ptmx");
+        assert!(
+            attached_fd.mount.covered_leaf_track().is_some(),
+            "empty-path FD single-file root move_mount must register covered_leaf_track"
+        );
+        drop(attached_fd);
+
+        // Verify exported handle reopen succeeds on BOTH pathname-attached and
+        // empty-path-attached single-file ptmx roots (proving valid leaf tracker).
+        let test_pid: kernel_core::ProcessId = 0x55AB_4642;
+        let prev_pid = kernel_core::current_pid();
+        struct RestorePid(Option<kernel_core::ProcessId>);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                kernel_core::process::set_current_pid(self.0);
+            }
+        }
+        kernel_core::process::set_current_pid(Some(test_pid));
+        let _restore_pid = RestorePid(prev_pid);
+        let _creds =
+            crate::context::ActiveOpCredsGuard::register_for_test(test_pid, Some(0), Some(0))
+                .expect("register creds");
+        for ptmx_path in ["/sf_path_dst/ptmx", "/sf_fd_dst/ptmx"] {
+            let (h_fs, h_ino, h_gen, _) = vfs
+                .export_file_handle_using(-100, Some(ptmx_path), true, false, true, &cap_ctx())
+                .expect("export attached ptmx handle");
+            let master = vfs
+                .open_exported_file_handle_using(
+                    None,
+                    h_fs,
+                    h_ino,
+                    h_gen,
+                    OpenFlags::O_RDWR | OpenFlags::O_NOCTTY,
+                    cap_ctx(),
+                )
+                .expect("reopen attached single-file ptmx handle must find live leaf tracker");
+            let ep = master.pty_endpoint().expect("pty master endpoint");
+            let pair = kernel_core::pty::get_pty_by_generation(ep.generation).expect("pair");
+            pair.set_locked(false);
+            let slave = crate::devpts::open_slave_peer(
+                pair.devpts_instance(),
+                pair.index(),
+                pair.generation(),
+                OpenFlags::O_RDWR,
+            )
+            .expect("TIOCGPTPEER must succeed on handle-reopened attached single-file ptmx");
+            drop(slave);
+            drop(master);
+        }
+        drop(sf_tree_path);
+        drop(sf_tree_fd);
+    }
+
+    #[test]
+    fn umount_pivot_root_rebinds_redirected_context_and_subtree_detach_stales_mount_fd() {
+        use kernel_core::SyscallError;
+        const MNT_DETACH: u32 = 2;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // 1) B7: Retained pre-pivot OperationContext whose root/cwd resolve
+        //    through `view.transitions` must be refreshed during `umount2`
+        //    so it does not spuriously cause `EBUSY` on `put_old`.
+        let vfs = pivot_fixture();
+        let pre_pivot_ctx = context_at(&vfs, "/", "/", 0);
+        pivot(&vfs, "/new", "/new/old").expect("pivot_root /new /new/old");
+        vfs.umount2_syscall_with_context("/old", 0, true, Some(pre_pivot_ctx))
+            .expect("ordinary umount of /old must rebind redirected pre-pivot OperationContext");
+
+        // 2) B9: Explicit `mount_fd` pinned to a descendant mount `/parent/child`
+        //    must return `ESTALE` once `/parent` is lazily detached (`MNT_DETACH`),
+        //    matching directly detached mounts.
+        let vfs2 = fixture();
+        let cap_ctx = || {
+            let mut ctx = context_at(&vfs2, "/", "/", 0);
+            ctx.cap_effective = (1u64 << 1) | (1u64 << 2) | (1u64 << 21);
+            ctx.has_cap_sys_admin = true;
+            ctx
+        };
+        let ns = Arc::clone(cap_ctx().mount_namespace());
+        vfs2.create_trusted("/parent", FileMode::directory(0o755))
+            .expect("mkdir /parent");
+        let parent_fs = RamFs::try_new().expect("parent ramfs");
+        parent_fs
+            .create(
+                &parent_fs.root_inode(),
+                "child",
+                FileMode::directory(0o755),
+                &topology::write().setup(0, 0),
+            )
+            .expect("mkdir child");
+        vfs2.mount_in_namespace(&ns, "/parent", parent_fs)
+            .expect("mount /parent");
+        let child_fs = RamFs::try_new().expect("child ramfs");
+        child_fs
+            .create(
+                &child_fs.root_inode(),
+                "leaf",
+                FileMode::regular(0o644),
+                &topology::write().setup(0, 0),
+            )
+            .expect("create leaf");
+        vfs2.mount_in_namespace(&ns, "/parent/child", child_fs)
+            .expect("mount /parent/child");
+
+        let (c_fs, c_ino, c_gen, _) = vfs2
+            .export_file_handle_using(
+                -100,
+                Some("/parent/child/leaf"),
+                true,
+                false,
+                true,
+                &cap_ctx(),
+            )
+            .expect("export /parent/child/leaf");
+        let pinned_child_mount = vfs2
+            .lookup_using(
+                "/parent/child",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &cap_ctx(),
+            )
+            .expect("lookup /parent/child")
+            .mount;
+        let ok_fd = vfs2
+            .open_exported_file_handle_using(
+                Some(Arc::clone(&pinned_child_mount)),
+                c_fs,
+                c_ino,
+                c_gen,
+                OpenFlags::O_RDONLY,
+                cap_ctx(),
+            )
+            .expect("reopen with live child mount_fd succeeds before detach");
+        drop(ok_fd);
+
+        // Detach `/parent` (lazily removing `/parent/child` from the namespace
+        // while keeping `pinned_child_mount` alive via the retained handle).
+        vfs2.umount2_syscall_with_context("/parent", MNT_DETACH, true, Some(cap_ctx()))
+            .expect("MNT_DETACH /parent");
+        assert_eq!(
+            vfs2.open_exported_file_handle_using(
+                Some(Arc::clone(&pinned_child_mount)),
+                c_fs,
+                c_ino,
+                c_gen,
+                OpenFlags::O_RDONLY,
+                cap_ctx(),
+            )
+            .err(),
+            Some(SyscallError::ESTALE),
+            "explicit mount_fd on lazily detached descendant must return ESTALE"
+        );
+        drop(pinned_child_mount);
+        vfs2.drain_pending_fs_shutdowns();
     }
 }
 

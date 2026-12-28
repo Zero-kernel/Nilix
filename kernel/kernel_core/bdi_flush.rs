@@ -144,10 +144,23 @@ pub(crate) fn service_pending_fs_shutdowns_process_context() {
         wakeup_bdi_flush();
         return;
     }
-    #[cfg(target_os = "none")]
-    if !crate::process::current_pid().is_some_and(|p| p != 0) {
-        // Avoid sleeping on the idle task stack; keep the deferred bit armed
-        // so the next schedulable task-context boundary drains it.
+    // Only claim and execute potentially sleepable `shutdown_sync()` directly
+    // on a verified runnable task (`Running` / `Ready`, `pid != 0`). When
+    // reached from idle, `Stopped`, `Blocked`, or terminal contexts, preserve
+    // `PENDING_FS_SHUTDOWN_HINT` and re-arm `DEFERRED_BIT_FS_SHUTDOWN` so a
+    // runnable task (or `bdi-flush` once started) performs the drain.
+    let runnable_ok = {
+        #[cfg(target_os = "none")]
+        {
+            crate::process::current_task_is_runnable_for_sleepable_drain()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            crate::process::current_pid().is_none()
+                || crate::process::current_task_is_runnable_for_sleepable_drain()
+        }
+    };
+    if !runnable_ok {
         crate::scheduler_hook::notify_deferred_work(
             crate::scheduler_hook::DEFERRED_BIT_FS_SHUTDOWN,
         );
@@ -502,5 +515,60 @@ mod tests {
         // Second call without new hint is a no-op.
         service_pending_fs_shutdowns_process_context();
         assert_eq!(CALLS.load(Ordering::Acquire), 1);
+
+        // Stopped or Blocked tasks must NOT claim the sleepable fallback drain;
+        // the hint stays pending until a Running/Ready task services it.
+        use alloc::sync::Arc;
+        mm::publish_heap_budgets();
+        let pid: ProcessId = 511;
+        let pcb = crate::process::Process::try_new_pcb(
+            pid,
+            0,
+            crate::process::ProcessNameSnapshot::from_parts("bdi-fallback-test", ""),
+            0,
+        )
+        .expect("allocate test pcb");
+        let prev_pid = crate::process::current_pid();
+        struct RestoreProc {
+            pid: ProcessId,
+            prev_pid: Option<ProcessId>,
+        }
+        impl Drop for RestoreProc {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.prev_pid);
+                crate::process::remove_process_for_test(self.pid);
+            }
+        }
+        crate::process::insert_process_for_test(pid, Arc::clone(&pcb));
+        crate::process::set_current_pid(Some(pid));
+        let _restore_proc = RestoreProc { pid, prev_pid };
+
+        pcb.lock().state = crate::process::ProcessState::Stopped;
+        note_pending_fs_shutdown();
+        service_pending_fs_shutdowns_process_context();
+        assert_eq!(
+            CALLS.load(Ordering::Acquire),
+            1,
+            "Stopped task must not claim sleepable deferred shutdown drain"
+        );
+        assert!(PENDING_FS_SHUTDOWN_HINT.load(Ordering::Acquire));
+
+        pcb.lock().state = crate::process::ProcessState::Blocked;
+        service_pending_fs_shutdowns_process_context();
+        assert_eq!(
+            CALLS.load(Ordering::Acquire),
+            1,
+            "Blocked task must not claim sleepable deferred shutdown drain"
+        );
+        assert!(PENDING_FS_SHUTDOWN_HINT.load(Ordering::Acquire));
+
+        pcb.lock().state = crate::process::ProcessState::Running;
+        service_pending_fs_shutdowns_process_context();
+        assert_eq!(
+            CALLS.load(Ordering::Acquire),
+            2,
+            "Running task must drain deferred shutdown once runnable"
+        );
+        assert!(!PENDING_FS_SHUTDOWN_HINT.load(Ordering::Acquire));
     }
 }

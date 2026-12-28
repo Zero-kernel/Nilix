@@ -152,7 +152,7 @@ const LIFECYCLE_PHASE_FINALIZED: u64 = 2u64 << LIFECYCLE_PHASE_SHIFT;
 const LIFECYCLE_PHASE_PENDING: u64 = 3u64 << LIFECYCLE_PHASE_SHIFT;
 
 /// Heap-charged shared counter tracking how many published lifecycles on a
-/// [`crate::Vfs`] are currently in `PENDING(0)` awaiting deferred shutdown.
+/// [`crate::manager::Vfs`] are currently in `PENDING(0)` awaiting deferred shutdown.
 pub(crate) struct PendingShutdownCounter {
     count: AtomicUsize,
     _charge: HeapCharge,

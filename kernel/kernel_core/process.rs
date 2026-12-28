@@ -28612,11 +28612,12 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         drop(exit_fs_handle);
         drop(exit_fs_state);
         if pid == 1 {
-            // Flush all live, detached, and pending filesystems BEFORE
-            // publishing `ProcessState::Zombie` / `teardown_done` so any
-            // sleepable wait for an in-flight `FINALIZING` unmount runs while
-            // PID 1 is still schedulable (never risking terminal scheduler
-            // handoff abandoning the sweep or `CI-EXIT`).
+            // Harvest and stage PID 1's dirty `MAP_SHARED` file-backed pages
+            // BEFORE flushing filesystems so writes made through shared
+            // mappings without an explicit `msync()` reach durable media before
+            // `CI-EXIT`, while PID 1 is still `Running` and schedulable (never
+            // risking terminal scheduler handoff abandoning the sweep).
+            harvest_and_stage_dirty_shared_mappings_for_exit(&process);
             crate::syscall::invoke_vfs_shutdown_sync();
         }
         {
@@ -33248,6 +33249,114 @@ impl DeferredProcessTeardown {
 /// memory uncharge during `terminate_process()` before detaching from
 /// `cgroup.procs`. Leaves `proc.memory_space = 0` and `proc.user_memory_space = 0`
 /// so `free_process_resources()` at reap time is 100% idempotent.
+/// Harvest and stage all dirty `MAP_SHARED` file-backed pages for `process`
+/// while it is still schedulable (`Running`), strictly outside PCB and `MmLock`
+/// spinlocks and without heap allocation. Used before PID 1's pre-Zombie
+/// `invoke_vfs_shutdown_sync()` so dirty shared mappings reach durable media
+/// before `CI-EXIT`.
+fn harvest_and_stage_dirty_shared_mappings_for_exit(process: &ProcessArc) {
+    let (memory_space, mm_arc) = {
+        let proc = process.lock();
+        (proc.memory_space, Arc::clone(&proc.mm))
+    };
+    if memory_space == 0 {
+        return;
+    }
+    let mut last_base: Option<usize> = None;
+    loop {
+        let next = {
+            let mm = mm_arc.lock();
+            let found = mm
+                .file_regions
+                .iter()
+                .find(|(&base, fr)| {
+                    last_base.is_none_or(|prev| base > prev)
+                        && fr.shared
+                        && fr.shared_pages.is_some()
+                })
+                .map(|(&base, fr)| {
+                    let (fp_start, fp_end) = fr.file_page_range();
+                    (
+                        base,
+                        fr.len,
+                        fr.file_offset,
+                        fp_start,
+                        fp_end,
+                        Arc::clone(fr.shared_pages.as_ref().unwrap()),
+                        fr.peer_state.clone(),
+                    )
+                });
+            found
+        };
+        let Some((base, len, file_offset, fp_start, fp_end, sfp, peer_state)) = next else {
+            break;
+        };
+        last_base = Some(base);
+        sfp.harvest_dirty_ptes_for_root(
+            memory_space as u64,
+            base,
+            file_offset,
+            base,
+            base.saturating_add(len),
+            false,
+        );
+        if let Err(err) = sfp.sync_range(fp_start, fp_end, false, false) {
+            if let Some(ref peer) = peer_state {
+                peer.record_writeback_error(err);
+            }
+        }
+    }
+}
+
+/// Return `true` if the current CPU is executing a normal runnable task
+/// (`pid != 0` with `ProcessState::Running` or `ProcessState::Ready`) that may
+/// safely execute sleepable deferred work without risking switching away while
+/// `Stopped`, `Blocked`, or `Zombie`.
+pub(crate) fn current_task_is_runnable_for_sleepable_drain() -> bool {
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    with_process_ref(pid, |proc_arc| {
+        proc_arc
+            .try_lock()
+            .is_some_and(|p| matches!(p.state, ProcessState::Running | ProcessState::Ready))
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(test)]
+pub(crate) fn insert_process_for_test(pid: ProcessId, proc_arc: ProcessArc) {
+    let mut table = PROCESS_TABLE.lock();
+    while table.len() <= pid {
+        table.try_push(None).expect("grow PROCESS_TABLE for test");
+    }
+    if table[pid].is_none() {
+        note_process_table_insert_locked();
+    }
+    table[pid] = Some(proc_arc);
+}
+
+#[cfg(test)]
+pub(crate) fn remove_process_for_test(pid: ProcessId) {
+    let removed = {
+        let mut table = PROCESS_TABLE.lock();
+        if pid < table.len() {
+            let old = table[pid].take();
+            if old.is_some() {
+                let prev = LIVE_PROCESS_COUNT.load(Ordering::Relaxed);
+                LIVE_PROCESS_COUNT.store(prev.saturating_sub(1), Ordering::Release);
+            }
+            old
+        } else {
+            None
+        }
+    };
+    drop(removed);
+}
+
 fn detach_sole_owner_mm_for_exit(
     proc: &mut Process,
     self_exit: bool,
