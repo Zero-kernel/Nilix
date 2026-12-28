@@ -169,6 +169,13 @@ where
     }
 }
 
+/// Test-only override for `AcctTarget::drop()` durability sync so hosted unit
+/// tests can verify `AcctTarget::drop()` -> `sync_target_with()` ->
+/// `AcctStats::sync_errors` end-to-end without VFS global callback registration.
+#[cfg(test)]
+static TEST_ACCT_SYNC_HOOK: Mutex<Option<fn(&FileDescriptor) -> Result<(), SyscallError>>> =
+    Mutex::new(None);
+
 impl Drop for AcctTarget {
     fn drop(&mut self) {
         // Best-effort durability barrier through the descriptor's own pinned
@@ -180,6 +187,11 @@ impl Drop for AcctTarget {
         // recorded in `AcctStats::sync_errors`.
         // Safe because the final `Arc<AcctTarget>` drops strictly from live
         // sleepable context (never in Zombie exit or under `ACCT_STATE`).
+        #[cfg(test)]
+        if let Some(test_sync) = *TEST_ACCT_SYNC_HOOK.lock() {
+            sync_target_with(&self.fd, test_sync);
+            return;
+        }
         if let Some(cbs) = VFS_ACCT_CALLBACKS.get() {
             sync_target_with(&self.fd, cbs.sync);
         }
@@ -1345,6 +1357,7 @@ mod tests {
     }
 
     fn reset_test_state() {
+        *TEST_ACCT_SYNC_HOOK.lock() = None;
         let (old_target, drained_entries) = {
             let mut state = ACCT_STATE.lock();
             ACCT_ACTIVE.store(false, Ordering::Release);
@@ -1930,49 +1943,63 @@ mod tests {
 
     #[test]
     fn acct_target_sync_retry_and_error_telemetry() {
-        let _guard = ACCT_TEST_LOCK.lock();
-        mm::publish_heap_budgets();
-        reset_test_state();
+        use core::sync::atomic::AtomicUsize;
 
-        let fd = FileDescriptor::try_new(
-            DummyAcctFile {
-                tag: 1,
-                drops: None,
-            },
-            mm::HeapClass::Vfs,
-        )
-        .expect("dummy fd");
-        // 1. Transient ENOMEM on first 2 attempts recovers cleanly on attempt 3
-        // with zero `sync_errors` recorded.
-        let mut attempts = 0usize;
-        sync_target_with(&fd, |_| {
-            attempts += 1;
-            if attempts < 3 {
-                Err(SyscallError::ENOMEM)
-            } else {
-                Ok(())
+        let _guard = AcctTestGuard::new();
+        mm::publish_heap_budgets();
+
+        // End-to-end `AcctTarget::drop()` -> `sync_target_with()` -> `AcctStats::sync_errors`
+        // coverage (proving actual target retirement invokes the sync hook,
+        // retries boundedly on transient ENOMEM, and records persistent errors).
+        static DROP_ATTEMPTS: AtomicUsize = AtomicUsize::new(0);
+        static DROP_MODE: AtomicUsize = AtomicUsize::new(0);
+        fn test_drop_sync(_fd: &FileDescriptor) -> Result<(), SyscallError> {
+            // lint-fetch-add: allow (test attempt counter)
+            let n = DROP_ATTEMPTS.fetch_add(1, Ordering::SeqCst) + 1;
+            match DROP_MODE.load(Ordering::Acquire) {
+                // Mode 0: transient ENOMEM twice, then succeed on attempt 3.
+                0 if n < 3 => Err(SyscallError::ENOMEM),
+                0 => Ok(()),
+                // Mode 1: persistent non-transient EIO (no retry).
+                1 => Err(SyscallError::EIO),
+                // Mode 2: exhausted transient ENOMEM retries.
+                _ => Err(SyscallError::ENOMEM),
             }
-        });
-        assert_eq!(attempts, 3);
+        }
+        *TEST_ACCT_SYNC_HOOK.lock() = Some(test_drop_sync);
+
+        let make_target = |tag: u32| {
+            let fd =
+                FileDescriptor::try_new(DummyAcctFile { tag, drops: None }, mm::HeapClass::Vfs)
+                    .expect("dummy fd");
+            AcctTarget::try_new(fd).expect("AcctTarget::try_new")
+        };
+
+        // 1. Transient ENOMEM on first 2 attempts recovers cleanly on attempt 3
+        // with zero `sync_errors` recorded when `AcctTarget` retires.
+        DROP_ATTEMPTS.store(0, Ordering::SeqCst);
+        DROP_MODE.store(0, Ordering::Release);
+        drop(make_target(1));
+        assert_eq!(DROP_ATTEMPTS.load(Ordering::SeqCst), 3);
         assert_eq!(stats().sync_errors, 0);
 
-        // 2. Persistent EIO after a successful append increments `sync_errors`
+        // 2. Persistent EIO on `AcctTarget::drop()` increments `sync_errors`
         // immediately without retrying non-transient I/O errors.
-        let mut io_attempts = 0usize;
-        sync_target_with(&fd, |_| {
-            io_attempts += 1;
-            Err(SyscallError::EIO)
-        });
-        assert_eq!(io_attempts, 1);
+        DROP_ATTEMPTS.store(0, Ordering::SeqCst);
+        DROP_MODE.store(1, Ordering::Release);
+        drop(make_target(2));
+        assert_eq!(DROP_ATTEMPTS.load(Ordering::SeqCst), 1);
         assert_eq!(stats().sync_errors, 1);
 
-        // 3. Exhausted transient ENOMEM retries also increment `sync_errors`.
-        let mut oom_attempts = 0usize;
-        sync_target_with(&fd, |_| {
-            oom_attempts += 1;
-            Err(SyscallError::ENOMEM)
-        });
-        assert_eq!(oom_attempts, ACCT_SYNC_TRANSIENT_RETRIES + 1);
+        // 3. Exhausted transient ENOMEM retries on `AcctTarget::drop()` also
+        // increment `sync_errors` after `ACCT_SYNC_TRANSIENT_RETRIES + 1` tries.
+        DROP_ATTEMPTS.store(0, Ordering::SeqCst);
+        DROP_MODE.store(2, Ordering::Release);
+        drop(make_target(3));
+        assert_eq!(
+            DROP_ATTEMPTS.load(Ordering::SeqCst),
+            ACCT_SYNC_TRANSIENT_RETRIES + 1
+        );
         assert_eq!(stats().sync_errors, 2);
     }
 }

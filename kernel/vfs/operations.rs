@@ -9602,6 +9602,12 @@ impl Vfs {
         let plan_locks = |locks: &mut path::ViewLock<'_>| {
             let (parent, name, trailing) = path::resolve_parent_locks(&context, locks, input)?;
             let blocking = parent.mount.fs.is_userspace_blocking();
+            // Userspace-blocking filesystems (FUSE, virtiofs, and userspace-backed
+            // OverlayFS) cannot perform an atomic identity-conditioned unlink
+            // under the VFS topology lock: fail closed before issuing any RPC.
+            if blocking && expected_inode.is_some() {
+                return Err(FsError::NotSupported);
+            }
             let victim = locks
                 .with_released_if(blocking, || parent.mount.fs.lookup(&parent.inode, &name))?;
             let stat = locks.with_released_if(blocking, || parent.inode.stat())?;

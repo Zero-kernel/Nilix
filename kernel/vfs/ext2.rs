@@ -31420,10 +31420,13 @@ mod ext2_fastpath_tests {
         vfs.umount2_syscall_with_context("/mnt", 2, true, Some(umount_ctx))
             .expect("umount2 MNT_DETACH /mnt");
 
-        // Append one 64-byte accounting record via buffered ext2 writeback, then
-        // run `sync_acct_target_handle` (the exact `AcctTarget::drop` /
-        // `VfsAcctCallbacks::sync` hook) and release `acct_fd` while `keep_fd`
-        // STILL keeps `Ext2Fs` alive (so `Ext2Fs::drop()` has NOT run).
+        // Append one 64-byte accounting record via buffered ext2 writeback, run
+        // the VFS durability hook (`sync_acct_target_handle`, invoked by
+        // `AcctTarget::drop` via `VfsAcctCallbacks::sync`), and drop `acct_fd`
+        // BEFORE snapshotting while `keep_fd` STILL keeps `Ext2Fs` alive (so
+        // `Ext2Fs::drop()` has NOT run). End-to-end `AcctTarget::drop` ->
+        // `sync_target_with` -> `AcctStats::sync_errors` wiring is verified in
+        // `kernel_core::acct::tests::acct_target_sync_retry_and_error_telemetry`.
         let record = [0xA5u8; 64];
         {
             let acct_handle = acct_fd
@@ -31437,10 +31440,11 @@ mod ext2_fastpath_tests {
             crate::manager::sync_acct_target_handle(acct_handle)
                 .expect("sync detached accounting target");
         }
+        drop(acct_fd);
 
-        // Snapshot durable on-disk bytes BEFORE dropping `keep_fd` or `vfs`
-        // (simulating immediate hardware power-off after `kacctd` retires the
-        // target while another task still pins the lazily detached filesystem).
+        // Snapshot durable on-disk bytes AFTER releasing `acct_fd` and BEFORE
+        // dropping `keep_fd` or `vfs` (simulating hardware power-off after
+        // retirement while another task still pins the lazily detached mount).
         let durable_img = dev.durable_snapshot();
         let verify_dev = Arc::try_new(CoalescingCrashDevice::new(durable_img)).unwrap();
         let verify_fs = Ext2Fs::mount(verify_dev).expect("remount durable snapshot");
@@ -31455,6 +31459,55 @@ mod ext2_fastpath_tests {
             "buffered ext2 accounting record on MNT_DETACH mount must be durable before power-off"
         );
         assert_eq!(pacct_ino.stat().unwrap().size, 64);
+
+        drop((pacct_ino, verify_root, verify_fs, keep_fd, vfs));
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying detached ext2 sync writeback error reporting and RamFS identity-checked coredump unlink)
+    fn ext2_acct_target_sync_writeback_error_and_ramfs_identity_unlink() {
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        // Separate ext3 fixture for writeback fault injection so failure-mode
+        // testing stays completely isolated from the durability retirement test.
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev.clone()).expect("mount ext3");
+        let root = fs.root_inode();
+        {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            let _ = fs
+                .create(&root, "pacct", FileMode::regular(0o600), &ctx)
+                .expect("create pacct");
+        }
+        drop(root);
+        FileSystem::shutdown_sync(&*fs).unwrap();
+
+        let vfs = crate::manager::Vfs::new();
+        let root_ns = &*kernel_core::ROOT_MNT_NAMESPACE;
+        let root_ramfs = crate::ramfs::RamFs::try_new().expect("root ramfs");
+        let root_dir = root_ramfs.root_inode();
+        vfs.mount_in_namespace(root_ns, "/", root_ramfs.clone())
+            .expect("mount root");
+        {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            let _ = root_ramfs
+                .create(&root_dir, "mnt", FileMode::directory(0o755), &ctx)
+                .expect("mkdir /mnt");
+        }
+        drop(root_dir);
+        vfs.mount_in_namespace(root_ns, "/mnt", fs)
+            .expect("mount ext3 at /mnt");
+
+        let acct_ctx = vfs.trusted_context(root_ns).expect("trusted ctx");
+        let acct_fd = vfs
+            .open_acct_target_with_context("/mnt/pacct", acct_ctx)
+            .expect("open_acct_target /mnt/pacct");
+        let umount_ctx = vfs.trusted_context(root_ns).expect("umount ctx");
+        vfs.umount2_syscall_with_context("/mnt", 2, true, Some(umount_ctx))
+            .expect("umount2 MNT_DETACH /mnt");
 
         // Fault-injection control: when the backing device starts failing writes
         // after a buffered append succeeds, `sync_acct_target_handle` MUST surface
@@ -31477,9 +31530,11 @@ mod ext2_fastpath_tests {
         }
         drop(acct_fd);
 
-        // Identity-checked coredump unlink control: `unlink_if_same_inode_with_context`
-        // MUST refuse to unlink a replacement file with a different inode number,
-        // while unlinking when `(fs_id, ino)` matches.
+        // Identity-checked coredump unlink control (topology-locked RamFS path):
+        // `unlink_if_same_inode_with_context` MUST refuse to unlink a replacement
+        // file with a different inode number, while unlinking when `(fs_id, ino)`
+        // matches. (Userspace-blocking FUSE fail-closed behavior is verified in
+        // `fuse::tests::test_fuse_unlink_if_same_inode_fails_closed_and_preserves_replacement`.)
         let rdir = root_ramfs.root_inode();
         let repl = {
             let topology = crate::topology::write();
@@ -31508,6 +31563,6 @@ mod ext2_fastpath_tests {
             "identity-checked unlink must remove file when (fs_id, ino) matches"
         );
 
-        drop((repl, rdir, pacct_ino, verify_root, verify_fs, keep_fd, vfs));
+        drop((repl, rdir, vfs));
     }
 }

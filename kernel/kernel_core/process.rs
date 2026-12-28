@@ -9784,14 +9784,6 @@ impl ThreadGroup {
             .is_ok()
     }
 
-    /// Record the thread group's core-dump outcome unconditionally (used by
-    /// unit tests and explicit callers that own the winning signal).
-    #[inline]
-    pub fn record_coredump_outcome(&self, sig: u32, dumped: bool) {
-        let encoded = ((sig as u8) & 0x7f) | if dumped { 0x80 } else { 0 };
-        self.group_term_outcome.store(encoded, Ordering::Release);
-    }
-
     /// Atomically commit `(sig, dumped = true)` ONLY when no distinct fatal
     /// signal has already been established on this thread group (current value
     /// is `0` or `sig & 0x7f`). Returns `false` if a distinct signal (e.g.
@@ -19598,8 +19590,7 @@ pub fn restore_or_release_ptrace_transfer(original_tid: ProcessId, transfer: Ptr
                                 ProcessState::Zombie | ProcessState::Terminated
                             )
                         {
-                            orig.group_fatal = true;
-                            orig.term_sig = crate::signal::Signal::SIGKILL.as_u8();
+                            record_deferred_sigkill_locked(&mut orig);
                             fatal =
                                 request_process_exit_locked(&mut orig, 128 + 9, crate::get_ticks());
                         }
@@ -19629,8 +19620,7 @@ pub fn restore_or_release_ptrace_transfer(original_tid: ProcessId, transfer: Ptr
                 && !orig.teardown_done.load(Ordering::Acquire)
                 && !matches!(orig.state, ProcessState::Zombie | ProcessState::Terminated)
             {
-                orig.group_fatal = true;
-                orig.term_sig = crate::signal::Signal::SIGKILL.as_u8();
+                record_deferred_sigkill_locked(&mut orig);
                 fatal = request_process_exit_locked(&mut orig, 128 + 9, crate::get_ticks());
             }
         }
@@ -20077,8 +20067,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
                         proc.ptrace_siginfo_uid_pending = false;
                         dec_active_ptrace_count();
                         if (transfer.options & PTRACE_O_EXITKILL_BIT) != 0 {
-                            proc.group_fatal = true;
-                            proc.term_sig = crate::signal::Signal::SIGKILL.as_u8();
+                            record_deferred_sigkill_locked(&mut proc);
                             fatal =
                                 request_process_exit_locked(&mut proc, 128 + 9, crate::get_ticks());
                         }
@@ -20092,8 +20081,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             if (transfer.options & PTRACE_O_EXITKILL_BIT) != 0 {
                 let fatal = {
                     let mut proc = process.lock();
-                    proc.group_fatal = true;
-                    proc.term_sig = crate::signal::Signal::SIGKILL.as_u8();
+                    record_deferred_sigkill_locked(&mut proc);
                     request_process_exit_locked(&mut proc, 128 + 9, crate::get_ticks())
                 };
                 let _ = finish_process_exit_request(fatal);
@@ -22793,13 +22781,54 @@ pub(crate) fn wait_for_job_control_resume(pid: ProcessId, generation: u64) {
 /// restores interrupts and returns so callers holding cloned handles/guards
 /// (e.g. TTY/PTY I/O paths) unwind cleanly before syscall-return termination.
 pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, defer_fatal: bool) {
-    use x86_64::instructions::interrupts;
+    #[cfg(not(any(test, feature = "host_harness")))]
+    #[inline(always)]
+    fn irq_are_enabled() -> bool {
+        x86_64::instructions::interrupts::are_enabled()
+    }
+    #[cfg(any(test, feature = "host_harness"))]
+    #[inline(always)]
+    fn irq_are_enabled() -> bool {
+        true
+    }
+    #[cfg(not(any(test, feature = "host_harness")))]
+    #[inline(always)]
+    fn irq_disable() {
+        x86_64::instructions::interrupts::disable();
+    }
+    #[cfg(any(test, feature = "host_harness"))]
+    #[inline(always)]
+    fn irq_disable() {}
+    #[cfg(not(any(test, feature = "host_harness")))]
+    #[inline(always)]
+    fn irq_enable() {
+        x86_64::instructions::interrupts::enable();
+    }
+    #[cfg(any(test, feature = "host_harness"))]
+    #[inline(always)]
+    fn irq_enable() {}
+    #[cfg(not(any(test, feature = "host_harness")))]
+    #[inline(always)]
+    fn irq_enable_and_hlt() {
+        x86_64::instructions::interrupts::enable_and_hlt();
+    }
+    #[cfg(test)]
+    #[inline(always)]
+    fn irq_enable_and_hlt() {
+        extern crate std;
+        std::thread::yield_now();
+    }
+    #[cfg(all(feature = "host_harness", not(test)))]
+    #[inline(always)]
+    fn irq_enable_and_hlt() {
+        core::hint::spin_loop();
+    }
 
     notify_job_stopped(pid);
-    let entered_with_interrupts = interrupts::are_enabled();
+    let entered_with_interrupts = irq_are_enabled();
     let mut attempted_schedule = false;
     loop {
-        interrupts::disable();
+        irq_disable();
         assert_eq!(current_pid(), Some(pid));
         // IF-off lookup and observation are try-only. All Arc/guard temporaries
         // are gone before either scheduling, HLT, or local fatal termination.
@@ -22876,7 +22905,7 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
             }
         };
         if let Some(creds_arc) = refresh_uid_creds {
-            interrupts::enable();
+            irq_enable();
             let ruid = creds_arc.begin_authorization().read().uid;
             if let Some(arc) = get_process(pid) {
                 let mut proc = arc.lock();
@@ -22888,21 +22917,21 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
             continue;
         }
         if let Some((tpid, stop_sig, stop_ev)) = notify_tracer {
-            interrupts::enable();
+            irq_enable();
             notify_tracer_of_ptrace_event(tpid, pid, stop_sig, stop_ev);
-            interrupts::disable();
+            irq_disable();
         }
         match state {
             StopBarrierState::Resumed => {
                 if entered_with_interrupts {
-                    interrupts::enable();
+                    irq_enable();
                 }
                 return;
             }
             StopBarrierState::Fatal(code) => {
                 if defer_fatal {
                     if entered_with_interrupts {
-                        interrupts::enable();
+                        irq_enable();
                     }
                     return;
                 }
@@ -22916,11 +22945,11 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
             // every wake repeats the identity/fatal/stop observation.
             let cpu_id = cpu_local::current_cpu_id();
             trace::watchdog::cpu_enter_idle(cpu_id, crate::time::monotonic_ns() / 1_000_000);
-            interrupts::enable_and_hlt();
+            irq_enable_and_hlt();
             trace::watchdog::cpu_heartbeat(cpu_id, crate::time::monotonic_ns() / 1_000_000);
             attempted_schedule = false;
         } else {
-            interrupts::enable();
+            irq_enable();
             if crate::scheduler_hook::process_deferred_work_ready()
                 && !cpu_local::current_cpu().in_irq()
             {
@@ -23230,12 +23259,14 @@ pub fn has_pending_process_exit(pid: ProcessId) -> bool {
 }
 
 /// Record explicit `SIGKILL` signal-death provenance on a victim PCB when a
-/// kernel subsystem (PID-namespace init-death cascade or global/cgroup OOM
-/// killer) posts a deferred exit request. Preserves the distinction from an
-/// ordinary user `exit_group(137)` request (`term_sig == 0`, `group_fatal == false`),
-/// and always publishes `SIGKILL` explicitly to the `ThreadGroup` so a stale
-/// pre-existing thread-only `term_sig` (e.g. a ptrace-stopped seccomp `SIGSYS`)
-/// is never promoted as the group-fatal signal.
+/// kernel subsystem (PID-namespace init-death cascade, global/cgroup OOM
+/// killer, or ptrace `PTRACE_KILL`/`PTRACE_O_EXITKILL`/SIGKILL delivery) posts
+/// a deferred exit request. Preserves the distinction from an ordinary user
+/// `exit_group(137)` request (`term_sig == 0`, `group_fatal == false`), and
+/// always publishes `SIGKILL` explicitly via CAS into
+/// `ThreadGroup::group_term_outcome` so a stale pre-existing thread-only
+/// `term_sig` (e.g. a ptrace-stopped seccomp `SIGSYS`) is never promoted as the
+/// group-fatal signal.
 #[inline]
 pub(crate) fn record_deferred_sigkill_locked(proc: &mut Process) {
     let sigkill = crate::signal::Signal::SIGKILL.as_u8();
@@ -29433,7 +29464,8 @@ fn publish_zombie_locked(proc: &mut Process, exit_code: i32) {
 }
 
 /// Update group-fatal termination metadata (`Process::group_fatal`,
-/// `Process::term_sig`, and `ThreadGroup::group_term_sig`) without diverging.
+/// `Process::term_sig`, and CAS-published `ThreadGroup::group_term_outcome`)
+/// without diverging.
 ///
 /// When `explicit_sig` is `Some(sig)` (confirmed hardware exception, seccomp
 /// `KillProcess`, fatal exec error, or real fatal signal), populates
@@ -29484,10 +29516,10 @@ pub fn terminate_group_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
     x86_64::instructions::interrupts::enable();
     let has_term_sig = if let Some(process) = get_process(pid) {
         let mut p = process.lock();
-        // Publish `p.term_sig` to `ThreadGroup::group_term_sig` only when the
-        // caller already established signal death (never infer a signal from
-        // numeric `exit_code`, because ptrace fault-stop returns can carry a
-        // plain `exit_group(137..=192)` status).
+        // Publish `p.term_sig` via CAS into `ThreadGroup::group_term_outcome`
+        // only when the caller already established signal death (never infer a
+        // signal from numeric `exit_code`, because ptrace fault-stop returns
+        // can carry a plain `exit_group(137..=192)` status).
         prepare_group_fatal_termination(&mut p, None)
     } else {
         false
@@ -29550,13 +29582,14 @@ pub fn terminate_user_exception_and_halt(pid: ProcessId, sig: u8) -> ! {
 /// into `ThreadGroup`.
 ///
 /// Key invariants:
-/// - `group_fatal && term_sig != 0` always publishes `AXSIG` and `group_term_sig`.
+/// - `group_fatal && term_sig != 0` always publishes `AXSIG` and CAS-publishes
+///   the signal into `ThreadGroup::group_term_outcome`.
 /// - Thread-only fatal signals (`!group_fatal && term_sig != 0`, e.g.
-///   `SECCOMP_RET_KILL_THREAD`) publish `AXSIG` and `group_term_sig` ONLY when
-///   `last_live == true`. A non-last leader still records its wait status
+///   `SECCOMP_RET_KILL_THREAD`) publish `AXSIG` and `group_term_outcome` ONLY
+///   when `last_live == true`. A non-last leader still records its wait status
 ///   (`term_sig`, matching Linux `do_exit(SIGSYS)`) WITHOUT setting sticky
-///   `AXSIG` or `group_term_sig` on the `ThreadGroup` so surviving siblings are
-///   neither poisoned on normal exit nor overridden on a later group-fatal crash.
+///   `AXSIG` or `group_term_outcome` on the `ThreadGroup` so surviving siblings
+///   are neither poisoned on normal exit nor overridden on a later group-fatal crash.
 #[inline]
 fn fold_member_exit_signal_and_leader_locked(
     proc: &Process,
@@ -29996,7 +30029,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // When a thread-only fatal signal (`SECCOMP_RET_KILL_THREAD` where
             // `!group_fatal && term_sig != 0`) is atomically the group's last
             // live member, promote `AXSIG` (+ `ACORE` if dumped) and
-            // `group_term_sig` (without overriding an already-established
+            // `group_term_outcome` (via CAS, without overriding an already-established
             // distinct group-fatal signal).
             if last_live && !proc.group_fatal && proc.term_sig != 0 {
                 fold_member_exit_signal_and_leader_locked(&proc, pid, exit_code, true);
@@ -32658,9 +32691,9 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                     }
                     proc.ptrace_stopped = false;
                     // PTRACE_O_EXITKILL terminates the entire tracee thread group
-                    // (matching ordinary SIGKILL group-fatal semantics).
-                    proc.group_fatal = true;
-                    proc.term_sig = crate::signal::Signal::SIGKILL.as_u8();
+                    // (matching ordinary SIGKILL group-fatal semantics) and
+                    // publishes SIGKILL into `ThreadGroup::group_term_outcome`.
+                    record_deferred_sigkill_locked(&mut proc);
                     // Signal 9 (SIGKILL) fatal exit encoding (128 + 9 = 137).
                     fatal_post =
                         fatal_post.merge(request_process_exit_locked(&mut proc, 128 + 9, now_tick));
@@ -32887,6 +32920,11 @@ static JOB_STOP_HOOK: core::sync::atomic::AtomicUsize = core::sync::atomic::Atom
 /// hand off any in-flight `wake_one` write baton to the next runnable writer.
 pub fn register_job_stop_hook(hook: fn(ProcessId)) {
     JOB_STOP_HOOK.store(hook as usize, core::sync::atomic::Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn swap_job_stop_hook_for_test(raw: usize) -> usize {
+    JOB_STOP_HOOK.swap(raw, core::sync::atomic::Ordering::AcqRel)
 }
 
 /// Notify the registered job-stop hook (if any) for `pid`. Must be called
@@ -39794,10 +39832,29 @@ mod cap_clone_reconcile_tests {
             }
             let _cur_pid_guard = CurrentPidGuard(current_pid());
             set_current_pid(Some(reg_pid));
-            assert_eq!(
-                try_defer_pending_process_exit(reg_pid),
-                IrqExitDefer::Local(131)
+            // Verify write-lock contention returns `Retry` WITHOUT consuming
+            // the pending exit request.
+            {
+                let _tbl_write = PROCESS_TABLE.lock();
+                assert_eq!(
+                    try_defer_pending_process_exit(reg_pid),
+                    IrqExitDefer::Retry,
+                    "contended PROCESS_TABLE must return Retry"
+                );
+            }
+            assert!(
+                has_pending_process_exit(reg_pid),
+                "contended Retry must leave pending exit intact"
             );
+            // Retry exclusively on `IrqExitDefer::Retry` under parallel test
+            // contention; any other outcome (NoRequest, Queued, wrong code)
+            // fails immediately.
+            let defer_outcome =
+                crate::retry_hosted_contention(|| match try_defer_pending_process_exit(reg_pid) {
+                    IrqExitDefer::Retry => None,
+                    result => Some(result),
+                });
+            assert_eq!(defer_outcome, IrqExitDefer::Local(131));
             drop(_cur_pid_guard);
             let _ = crate::coredump::maybe_write_coredump(reg_pid, 131);
             assert!(
@@ -39936,6 +39993,53 @@ mod cap_clone_reconcile_tests {
                 (9, false),
                 "deferred SIGKILL must publish SIGKILL (9) rather than promoting thread-only SIGSYS (31)"
             );
+
+            // PTRACE_KILL / PTRACE_O_EXITKILL during `PTRACE_EVENT_EXIT` after
+            // an early thread-only `SECCOMP_RET_KILL_THREAD` (SIGSYS = 31):
+            // even after `maybe_deliver_ptrace_exit_event()` restores local
+            // `term_sig = 31` (leaving `group_fatal = true`), folding the member
+            // exit MUST preserve the tracer's SIGKILL (9) as the group's winning
+            // fatal signal and wait/accounting status.
+            let [pid_pt_lead, pid_pt_sib] = reserve_test_pids::<2>();
+            let mut pt_leader =
+                Process::new(pid_pt_lead, 1, alloc::string::String::from("ptl"), 10);
+            pt_leader.tgid = pid_pt_lead;
+            let mut pt_sib = Process::new(pid_pt_sib, 1, alloc::string::String::from("pts"), 10);
+            pt_sib.tgid = pid_pt_lead;
+            pt_sib.thread_group = Arc::clone(&pt_leader.thread_group);
+            pt_leader.thread_group.join_locked();
+            // Step 1: thread-only SIGSYS while sibling is alive (no group outcome yet).
+            prepare_thread_fatal_signal(&mut pt_leader, 31);
+            assert!(!pt_leader.group_fatal);
+            assert_eq!(pt_leader.thread_group.coredump_outcome(), (0, false));
+            // Step 2: `PTRACE_EVENT_EXIT` saves local `(term_sig=31, core_dumped=false)`.
+            let saved_term_sig = pt_leader.term_sig;
+            let saved_core_dumped = pt_leader.core_dumped;
+            // Step 3: tracer issues `PTRACE_KILL` / `PTRACE_O_EXITKILL` via
+            // `record_deferred_sigkill_locked`, setting `group_fatal = true`
+            // and publishing SIGKILL (9) into `group_term_outcome`.
+            record_deferred_sigkill_locked(&mut pt_leader);
+            let _ = request_process_exit_locked(&mut pt_leader, 128 + 9, 1);
+            // Step 4: `maybe_deliver_ptrace_exit_event()` restores saved local
+            // status while leaving `group_fatal` intact.
+            pt_leader.term_sig = saved_term_sig;
+            pt_leader.core_dumped = saved_core_dumped;
+            assert!(pt_leader.group_fatal);
+            assert_eq!(pt_leader.term_sig, 31);
+            // Step 5: folding member exit MUST keep SIGKILL (9), never SIGSYS (31).
+            fold_member_exit_signal_and_leader_locked(&pt_leader, pid_pt_lead, 128 + 31, false);
+            assert_eq!(
+                pt_leader.thread_group.coredump_outcome(),
+                (9, false),
+                "tracer SIGKILL during PTRACE_EVENT_EXIT must win over restored thread-only SIGSYS"
+            );
+            assert_eq!(pt_leader.thread_group.acct_leader_ppid(), 1);
+            assert_eq!(pt_leader.thread_group.acct_leader_wait_status(), Some(9));
+            assert_eq!(
+                pt_leader.thread_group.acct_leader_raw_exit_code(),
+                Some(128 + 31)
+            );
+            assert_ne!(pt_leader.thread_group.acct_flags() & crate::acct::AXSIG, 0);
 
             let mut user_137 = Process::new(pid_u137, 1, alloc::string::String::from("u137"), 10);
             let post2 = request_process_exit_locked(&mut user_137, 137, 1);

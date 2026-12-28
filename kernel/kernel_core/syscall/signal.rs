@@ -4751,6 +4751,9 @@ fn deliver_exception_signal_on_return_inner(
                             };
                         let stop_gen = proc_guard.generation;
                         drop(proc_guard);
+                        // Drop `proc_arc` before parking so a fatal interruption inside
+                        // `wait_for_job_control_resume` cannot leak an `Arc<Process>` ref.
+                        drop(proc_arc);
                         if let Some(seq) = stop_seq {
                             let _ = crate::process::propagate_group_job_control(
                                 pid as ProcessId,

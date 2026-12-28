@@ -3489,6 +3489,178 @@ mod tests {
             rcnt
         );
     }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying fail-closed identity-checked unlink on FUSE)
+    fn test_fuse_unlink_if_same_inode_fails_closed_and_preserves_replacement() {
+        extern crate std;
+        use core::sync::atomic::{AtomicBool, AtomicUsize};
+        use std::sync::Arc as StdArc;
+
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        const REPL_INO: u64 = 99;
+        const ORIG_INO: u64 = 42;
+
+        let dev = FuseDevEndpoint::open_new().expect("open /dev/fuse");
+        let ch = dev.channel();
+        let fs = FuseFs::mount(ch, FuseMountOptions::default()).expect("mount fuse");
+
+        let unlink_cnt = StdArc::new(AtomicUsize::new(0));
+        let lookup_cnt = StdArc::new(AtomicUsize::new(0));
+        let file_exists = StdArc::new(AtomicBool::new(true));
+        let stop = StdArc::new(AtomicBool::new(false));
+
+        let d_unlink = unlink_cnt.clone();
+        let d_lookup = lookup_cnt.clone();
+        let d_exists = file_exists.clone();
+        let d_stop = stop.clone();
+
+        let daemon = std::thread::spawn(move || {
+            let mut req_buf = alloc::vec![0u8; 4096];
+            loop {
+                match dev.read(&mut req_buf, true) {
+                    Ok(n) if n >= FUSE_IN_HEADER_LEN => {
+                        let opcode = u32::from_le_bytes(req_buf[4..8].try_into().unwrap());
+                        let unique = u64::from_le_bytes(req_buf[8..16].try_into().unwrap());
+                        let nodeid = u64::from_le_bytes(req_buf[16..24].try_into().unwrap());
+                        match opcode {
+                            FUSE_INIT => {
+                                let mut init_out = [0u8; 64];
+                                init_out[0..4].copy_from_slice(&FUSE_KERNEL_VERSION.to_le_bytes());
+                                init_out[4..8]
+                                    .copy_from_slice(&FUSE_KERNEL_MINOR_VERSION.to_le_bytes());
+                                init_out[8..12].copy_from_slice(&(65536u32).to_le_bytes());
+                                init_out[20..24].copy_from_slice(&(32768u32).to_le_bytes());
+                                let reply = make_test_reply(unique, 0, &init_out);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_GETATTR => {
+                                let attr = if nodeid == FUSE_ROOT_ID {
+                                    make_fuse_attr(FUSE_ROOT_ID, 0, 0o040755)
+                                } else {
+                                    make_fuse_attr(nodeid, 128, 0o100600)
+                                };
+                                let mut out = [0u8; FUSE_ATTR_OUT_LEN];
+                                out[16..FUSE_ATTR_OUT_LEN].copy_from_slice(&attr);
+                                let reply = make_test_reply(unique, 0, &out);
+                                let _ = dev.write(&reply);
+                            }
+                            FUSE_LOOKUP => {
+                                // lint-fetch-add: allow (test lookup counter)
+                                d_lookup.fetch_add(1, Ordering::SeqCst);
+                                if d_exists.load(Ordering::Acquire) {
+                                    let attr = make_fuse_attr(REPL_INO, 128, 0o100600);
+                                    let mut entry = [0u8; FUSE_ENTRY_OUT_LEN];
+                                    entry[0..8].copy_from_slice(&REPL_INO.to_le_bytes());
+                                    entry[40..40 + FUSE_ATTR_LEN].copy_from_slice(&attr);
+                                    let reply = make_test_reply(unique, 0, &entry);
+                                    let _ = dev.write(&reply);
+                                } else {
+                                    let reply = make_test_reply(unique, -2, &[]);
+                                    let _ = dev.write(&reply);
+                                }
+                            }
+                            FUSE_UNLINK => {
+                                // lint-fetch-add: allow (test unlink counter)
+                                d_unlink.fetch_add(1, Ordering::SeqCst);
+                                d_exists.store(false, Ordering::Release);
+                                let reply = make_test_reply(unique, 0, &[]);
+                                let _ = dev.write(&reply);
+                            }
+                            _ => {
+                                let reply = make_test_reply(unique, 0, &[]);
+                                let _ = dev.write(&reply);
+                            }
+                        }
+                    }
+                    _ => {
+                        if d_stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::yield_now();
+                    }
+                }
+            }
+        });
+
+        struct DaemonGuard {
+            stop: StdArc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for DaemonGuard {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test unwind guard joining FUSE daemon)
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+        let _daemon_guard = DaemonGuard {
+            stop: stop.clone(),
+            handle: Some(daemon),
+        };
+
+        let vfs = crate::manager::Vfs::new();
+        let root_ns = &*kernel_core::ROOT_MNT_NAMESPACE;
+        let root_fs = crate::ramfs::RamFs::try_new().expect("root ramfs");
+        let root_dir = root_fs.root_inode();
+        vfs.mount_in_namespace(root_ns, "/", root_fs.clone())
+            .expect("mount root");
+        let _ = root_fs
+            .create(
+                &root_dir,
+                "fuse",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir /fuse");
+        drop(root_dir);
+        let fuse_fs_id = fs.fs_id();
+        vfs.mount_in_namespace(root_ns, "/fuse", fs.clone())
+            .expect("mount fuse");
+
+        // Identity-checked coredump cleanup on FUSE MUST fail closed with
+        // `NotSupported` without issuing FUSE_LOOKUP/FUSE_UNLINK RPCs,
+        // preserving the replacement file (REPL_INO = 99) regardless of whether
+        // the caller passed the original inode (42) or even the replacement's inode (99).
+        let ctx1 = vfs.trusted_context(root_ns).expect("ctx 1");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context("/fuse/core.123", fuse_fs_id, ORIG_INO, ctx1),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on FUSE must fail closed for mismatched inode"
+        );
+        let ctx2 = vfs.trusted_context(root_ns).expect("ctx 2");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context("/fuse/core.123", fuse_fs_id, REPL_INO, ctx2),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on FUSE must fail closed even for matching inode (non-atomic RPC)"
+        );
+        assert_eq!(
+            unlink_cnt.load(Ordering::SeqCst),
+            0,
+            "identity-checked unlink must never emit FUSE_UNLINK"
+        );
+        assert_eq!(
+            lookup_cnt.load(Ordering::SeqCst),
+            0,
+            "identity-checked unlink must fail closed before issuing FUSE_LOOKUP"
+        );
+        assert!(
+            file_exists.load(Ordering::Acquire),
+            "replacement file on FUSE must remain intact"
+        );
+
+        // Ordinary unlink on FUSE still operates normally.
+        vfs.unlink_trusted("/fuse/core.123", Some(false))
+            .expect("ordinary FUSE unlink still succeeds");
+        assert_eq!(unlink_cnt.load(Ordering::SeqCst), 1);
+        assert!(!file_exists.load(Ordering::Acquire));
+
+        drop((vfs, fs));
+    }
 }
 
 #[cfg(test)]
