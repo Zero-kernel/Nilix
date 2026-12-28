@@ -23173,6 +23173,39 @@ pub fn take_pending_process_exit(pid: ProcessId) -> Option<i32> {
     Some(proc.pending_exit_code.load(Ordering::Acquire))
 }
 
+/// Non-consuming check for whether `pid` has a pending cross-CPU exit request.
+///
+/// Used by syscall-context blocking waits (e.g. `madvise(MADV_POPULATE_*)`
+/// waiting on userfaultfd) that must unwind back to the syscall return path
+/// before `syscall_safe_point_locked` consumes the pending exit, avoiding
+/// stranded caller-owned `Arc`s on an abandoned kernel stack.
+pub fn has_pending_process_exit(pid: ProcessId) -> bool {
+    let Some(proc_arc) = get_process(pid) else {
+        return false;
+    };
+    let proc = proc_arc.lock();
+    if proc.teardown_claimed.load(Ordering::Acquire)
+        || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+    {
+        return false;
+    }
+    proc.pending_kill.load(Ordering::Acquire)
+}
+
+/// Record explicit `SIGKILL` signal-death provenance on a victim PCB when a
+/// kernel subsystem (PID-namespace init-death cascade or global/cgroup OOM
+/// killer) posts a deferred exit request. Preserves the distinction from an
+/// ordinary user `exit_group(137)` request (`term_sig == 0`, `group_fatal == false`).
+#[inline]
+pub(crate) fn record_deferred_sigkill_locked(proc: &mut Process) {
+    proc.group_fatal = true;
+    if proc.term_sig == 0 {
+        proc.term_sig = crate::signal::Signal::SIGKILL.as_u8();
+    }
+    proc.thread_group
+        .record_term_sig_if_unset(proc.term_sig as u32);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum IrqExitDefer {
     NoRequest,
@@ -29442,6 +29475,77 @@ pub fn terminate_group_with_signal_and_halt(pid: ProcessId, sig: u8) -> ! {
     terminate_self_and_halt(pid, exit_code)
 }
 
+/// Terminate the current Ring-3 task for a hardware exception whose signal
+/// delivery did not produce a redirected frame or resolved `Fatal(code)`.
+///
+/// Enables interrupts first (exception handlers arrive with `IF=0`), then
+/// honors any pending process exit (e.g. a sibling's ordinary `exit_group(code)`
+/// or deferred namespace/OOM kill that cancelled signal-frame delivery) before
+/// falling back to group-fatal termination with explicit `sig`.
+pub fn terminate_user_exception_and_halt(pid: ProcessId, sig: u8) -> ! {
+    x86_64::instructions::interrupts::enable();
+    if let Some(exit_code) = take_pending_process_exit(pid) {
+        terminate_self_and_halt(pid, exit_code);
+    }
+    terminate_group_with_signal_and_halt(pid, sig)
+}
+
+/// Fold per-thread signal/core accounting flags and leader exit wait status
+/// into `ThreadGroup`.
+///
+/// Key invariants:
+/// - `group_fatal && term_sig != 0` always publishes `AXSIG` and `group_term_sig`.
+/// - Thread-only fatal signals (`!group_fatal && term_sig != 0`, e.g.
+///   `SECCOMP_RET_KILL_THREAD`) publish `AXSIG` and `group_term_sig` ONLY when
+///   `last_live == true`. A non-last leader still records its wait status
+///   (`term_sig`, matching Linux `do_exit(SIGSYS)`) WITHOUT setting sticky
+///   `AXSIG` or `group_term_sig` on the `ThreadGroup` so surviving siblings are
+///   neither poisoned on normal exit nor overridden on a later group-fatal crash.
+#[inline]
+fn fold_member_exit_signal_and_leader_locked(
+    proc: &Process,
+    pid: ProcessId,
+    exit_code: i32,
+    last_live: bool,
+) {
+    let mut acct_bits = 0u8;
+    if proc.core_dumped {
+        acct_bits |= crate::acct::ACORE;
+    }
+    let publish_group_sig = proc.term_sig != 0 && (proc.group_fatal || last_live);
+    if publish_group_sig {
+        acct_bits |= crate::acct::AXSIG;
+        proc.thread_group
+            .record_term_sig_if_unset(proc.term_sig as u32);
+    }
+    if proc.tgid == pid {
+        let (grp_sig, grp_dumped) = proc.thread_group.coredump_outcome();
+        let (eff_sig, eff_dumped) = if grp_sig != 0 {
+            (grp_sig as i32, grp_dumped)
+        } else if proc.term_sig != 0 {
+            (proc.term_sig as i32, proc.core_dumped)
+        } else {
+            (0, false)
+        };
+        if eff_dumped {
+            acct_bits |= crate::acct::ACORE;
+        }
+        if grp_sig != 0 {
+            acct_bits |= crate::acct::AXSIG;
+        }
+        let leader_wait_status = if eff_sig != 0 {
+            eff_sig | if eff_dumped { 0x80 } else { 0 }
+        } else {
+            (exit_code & 0xff) << 8
+        };
+        proc.thread_group
+            .record_acct_leader_exit(proc.ppid, leader_wait_status, exit_code);
+    }
+    if acct_bits != 0 {
+        proc.thread_group.record_acct_flags(acct_bits);
+    }
+}
+
 /// Terminate ONLY the current thread with an explicit fatal signal number
 /// (`SECCOMP_RET_KILL_THREAD` / `SIGSYS`), preserving sibling threads while
 /// recording `term_sig` so single-threaded or last-live termination accurately
@@ -29747,8 +29851,46 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // Removed mmap_snapshot (allocation-free validation)
 
         let detached_fs_sentinel = detached_zombie_fs_preallocated();
+        // Thread-only fatal signal (`SECCOMP_RET_KILL_THREAD` where
+        // `!group_fatal && term_sig != 0`): atomically establish `last_live`
+        // via `leave_live()` BEFORE releasing `files`/`fs` so a single-threaded
+        // or last-live thread writes an eligible SIGSYS core dump while its
+        // cwd/root and address space are still intact, whereas a non-last
+        // thread leaves surviving siblings untouched without setting `AXSIG`
+        // or `group_term_sig`.
+        let mut early_leave_live: Option<(bool, u64)> = None;
         {
             let mut proc = process.lock();
+            if !proc.group_fatal && proc.term_sig != 0 {
+                let thread_only_sig = proc.term_sig;
+                let returned = proc.return_claimed_signals(u64::MAX);
+                let chosen = core::mem::take(&mut proc.shared_chosen);
+                let released = returned | chosen;
+                let self_s = proc.sys_ticks as u64;
+                let self_u = proc.cpu_time.saturating_sub(self_s);
+                proc.thread_group.record_acct_member_ticks(self_u, self_s);
+                // Publish provisional non-last leader wait status strictly
+                // BEFORE `leave_live()` (`AcqRel`) without setting sticky
+                // `AXSIG` or `group_term_sig`.
+                fold_member_exit_signal_and_leader_locked(&proc, pid, exit_code, false);
+                let early_last_live = if core::mem::take(&mut proc.group_live) {
+                    proc.thread_group.leave_live()
+                } else {
+                    true
+                };
+                if early_last_live {
+                    drop(proc);
+                    if current_pid() == Some(pid) {
+                        let _ = crate::coredump::maybe_write_coredump(
+                            pid,
+                            128 + i32::from(thread_only_sig),
+                        );
+                    }
+                    proc = process.lock();
+                    fold_member_exit_signal_and_leader_locked(&proc, pid, exit_code, true);
+                }
+                early_leave_live = Some((early_last_live, released));
+            }
             tgid = proc.tgid;
             // exec step 2 (review F5/F6): a handoff this leader never
             // took is dropped now, not when the zombie is reaped; its fd-table
@@ -29794,80 +29936,37 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         drop(exit_fs_state);
         {
             let mut proc = process.lock();
-            // G7 (review D3): group signals this task claimed but never
-            // delivered MUST return to `thread_group.shared_rt_sigqueue`
-            // strictly BEFORE `leave_live()` (`AcqRel`), so the sibling that
-            // observes `last_live == true` is guaranteed to drain every
-            // returned entry via `take_shared_pending()` without stranding
-            // `RLIMIT_SIGPENDING` charges in an unreaped zombie `ThreadGroup`.
-            let returned = proc.return_claimed_signals(u64::MAX);
-            let chosen = core::mem::take(&mut proc.shared_chosen);
-            let released = returned | chosen;
-            // Fold per-thread CPU ticks, signal/core flags, and leader exit
-            // metadata into `ThreadGroup` strictly BEFORE `leave_live()`
-            // (`AcqRel`) so whichever sibling observes `last_live == true`
-            // sees complete group-level accounting data.
-            {
+            let released = if let Some((early_ll, early_rel)) = early_leave_live {
+                last_live = early_ll;
+                early_rel
+            } else {
+                // G7 (review D3): group signals this task claimed but never
+                // delivered MUST return to `thread_group.shared_rt_sigqueue`
+                // strictly BEFORE `leave_live()` (`AcqRel`), so the sibling that
+                // observes `last_live == true` is guaranteed to drain every
+                // returned entry via `take_shared_pending()` without stranding
+                // `RLIMIT_SIGPENDING` charges in an unreaped zombie `ThreadGroup`.
+                let returned = proc.return_claimed_signals(u64::MAX);
+                let chosen = core::mem::take(&mut proc.shared_chosen);
+                // Fold per-thread CPU ticks, signal/core flags, and leader exit
+                // metadata into `ThreadGroup` strictly BEFORE `leave_live()`
+                // (`AcqRel`) so whichever sibling observes `last_live == true`
+                // sees complete group-level accounting data.
                 let self_s = proc.sys_ticks as u64;
                 let self_u = proc.cpu_time.saturating_sub(self_s);
                 proc.thread_group.record_acct_member_ticks(self_u, self_s);
-                let mut acct_bits = 0u8;
-                if proc.core_dumped {
-                    acct_bits |= crate::acct::ACORE;
-                }
-                if proc.term_sig != 0 && proc.group_fatal {
-                    acct_bits |= crate::acct::AXSIG;
-                    proc.thread_group
-                        .record_term_sig_if_unset(proc.term_sig as u32);
-                }
-                if proc.tgid == pid {
-                    let (grp_sig, grp_dumped) = proc.thread_group.coredump_outcome();
-                    let eff_sig = if proc.term_sig != 0 {
-                        proc.term_sig as i32
-                    } else {
-                        grp_sig as i32
-                    };
-                    let eff_dumped = proc.core_dumped || (proc.term_sig == 0 && grp_dumped);
-                    if eff_dumped {
-                        acct_bits |= crate::acct::ACORE;
-                    }
-                    if eff_sig != 0 {
-                        acct_bits |= crate::acct::AXSIG;
-                    }
-                    let leader_wait_status = if eff_sig != 0 {
-                        eff_sig | if eff_dumped { 0x80 } else { 0 }
-                    } else {
-                        (exit_code & 0xff) << 8
-                    };
-                    proc.thread_group.record_acct_leader_exit(
-                        proc.ppid,
-                        leader_wait_status,
-                        exit_code,
-                    );
-                }
-                if acct_bits != 0 {
-                    proc.thread_group.record_acct_flags(acct_bits);
-                }
-            }
-            // G8: leave the live set exactly once. A leader that exits
-            // before its last thread keeps its PID-namespace identity (its tgid
-            // stays resolvable for kill(2), a namespace init stays the init);
-            // the group's last live member detaches it (see below).
-            last_live = if core::mem::take(&mut proc.group_live) {
-                proc.thread_group.leave_live()
-            } else {
-                true
+                fold_member_exit_signal_and_leader_locked(&proc, pid, exit_code, false);
+                // G8: leave the live set exactly once. A leader that exits
+                // before its last thread keeps its PID-namespace identity (its tgid
+                // stays resolvable for kill(2), a namespace init stays the init);
+                // the group's last live member detaches it (see below).
+                last_live = if core::mem::take(&mut proc.group_live) {
+                    proc.thread_group.leave_live()
+                } else {
+                    true
+                };
+                returned | chosen
             };
-            // For a thread-only fatal signal (`SECCOMP_RET_KILL_THREAD` where
-            // `group_fatal == false`), publish `AXSIG` and `group_term_sig`
-            // ONLY when this thread is atomically the group's last live member
-            // so surviving sibling threads are not poisoned on a thread kill,
-            // while single-threaded or last-live thread kills report SIGSYS.
-            if last_live && !proc.group_fatal && proc.term_sig != 0 {
-                proc.thread_group.record_acct_flags(crate::acct::AXSIG);
-                proc.thread_group
-                    .record_term_sig_if_unset(proc.term_sig as u32);
-            }
             retarget_group =
                 (!last_live && released != 0).then(|| (Arc::clone(&proc.thread_group), released));
             // Only the last member can drop its lock here. A following
@@ -30944,15 +31043,16 @@ struct ClaimedGroupExit {
 
 impl ClaimedGroupExit {
     fn from_leader_locked(leader: &Process) -> Self {
-        let mut term_sig = leader.term_sig;
-        let mut core_dumped = leader.core_dumped;
-        if term_sig == 0 {
-            let (grp_sig, grp_dumped) = leader.thread_group.coredump_outcome();
-            if grp_sig != 0 {
-                term_sig = grp_sig as u8;
-                core_dumped = grp_dumped;
-            }
-        }
+        // Prefer an established group-fatal outcome (from any member's fatal
+        // signal or core dump) over an earlier non-group-fatal thread-only
+        // leader signal (e.g. `SECCOMP_RET_KILL_THREAD` followed by a sibling's
+        // group-fatal SIGSEGV), matching accounting and `zombie_wait_event_locked`.
+        let (grp_sig, grp_dumped) = leader.thread_group.coredump_outcome();
+        let (term_sig, core_dumped) = if grp_sig != 0 {
+            (grp_sig as u8, grp_dumped)
+        } else {
+            (leader.term_sig, leader.core_dumped)
+        };
         Self {
             ppid: leader.ppid,
             leader_generation: leader.generation,
@@ -30981,12 +31081,10 @@ fn claim_group_exit_report_locked(
         if !Arc::ptr_eq(&leader.thread_group, group) || leader.state != ProcessState::Zombie {
             return None;
         }
-        if leader.term_sig == 0 {
-            let (grp_sig, grp_dumped) = group.coredump_outcome();
-            if grp_sig != 0 {
-                leader.term_sig = grp_sig as u8;
-                leader.core_dumped = grp_dumped;
-            }
+        let (grp_sig, grp_dumped) = group.coredump_outcome();
+        if grp_sig != 0 {
+            leader.term_sig = grp_sig as u8;
+            leader.core_dumped = grp_dumped;
         }
         let reportable =
             !leader.ptrace_exit_pending_reap && leader.teardown_done.load(Ordering::Acquire);
@@ -33908,7 +34006,11 @@ pub(crate) fn request_namespace_exit_locked(
     if !crate::pid_namespace::is_visible_in_namespace(shutting_namespace, &proc.pid_ns_chain) {
         return FatalExitPost::None;
     }
-    request_process_exit_locked(proc, exit_code, now)
+    let post = request_process_exit_locked(proc, exit_code, now);
+    if post != FatalExitPost::None {
+        record_deferred_sigkill_locked(proc);
+    }
+    post
 }
 
 /// G8: claim zombie `pid` for one waiter; false when another waiter of
@@ -36974,7 +37076,7 @@ pub fn oom_kill(pid: ProcessId, generation: u64, exit_code: i32) -> bool {
     // The threads share the victim's memory, so killing one
     // frees nothing; its teardown ends the whole group.
     if post != FatalExitPost::None {
-        proc.group_fatal = true;
+        record_deferred_sigkill_locked(&mut proc);
         proc.thread_group
             .oom_victim_pid
             .store(pid as u32, Ordering::Release);
@@ -39462,16 +39564,25 @@ mod cap_clone_reconcile_tests {
             139
         );
         // Verify `coredump::maybe_write_coredump` itself refuses numeric
-        // exit_code 139 when `term_sig == 0` on a registered dumpable process.
+        // exit_code 139 when `term_sig == 0` BEFORE consuming `core_dump_claimed`
+        // (proving the `term_sig` guard fired rather than a missing VFS callback),
+        // and DOES reach & consume `core_dump_claimed` on a positive control
+        // (`term_sig == 11`, `exit_code == 139`), while restoring `PROCESS_TABLE`.
         {
             let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
             mm::publish_heap_budgets();
-            struct SingleSlotCleanup(usize);
+            struct SingleSlotCleanup {
+                pid: usize,
+                orig_len: usize,
+            }
             impl Drop for SingleSlotCleanup {
                 fn drop(&mut self) {
                     let mut table = PROCESS_TABLE.lock();
-                    if let Some(slot) = table.get_mut(self.0) {
+                    if let Some(slot) = table.get_mut(self.pid) {
                         *slot = None;
+                    }
+                    while table.len() > self.orig_len && table.last().is_some_and(Option::is_none) {
+                        let _ = table.pop();
                     }
                 }
             }
@@ -39488,16 +39599,29 @@ mod cap_clone_reconcile_tests {
                 assert!(!prepare_group_fatal_termination(&mut p, None));
                 assert_eq!(p.term_sig, 0);
             }
-            let reg_pid = {
+            let (reg_pid, orig_len) = {
                 let mut table = PROCESS_TABLE.lock();
+                let orig_len = table.len();
+                if table.is_empty() {
+                    table.try_push(None).expect("reserve PID 0 slot");
+                }
                 let idx = table.len();
-                p_arc.lock().pid = idx;
+                {
+                    let mut p = p_arc.lock();
+                    p.pid = idx;
+                    p.tgid = idx;
+                }
                 table
                     .try_push(Some(Arc::clone(&p_arc)))
                     .expect("push test PROCESS_TABLE slot");
-                idx
+                (idx, orig_len)
             };
-            let _cleanup = SingleSlotCleanup(reg_pid);
+            let _cleanup = SingleSlotCleanup {
+                pid: reg_pid,
+                orig_len,
+            };
+            // Negative control: `term_sig == 0`, `exit_code == 139` -> rejected
+            // BEFORE claiming `core_dump_claimed`.
             let dumped = crate::coredump::maybe_write_coredump(reg_pid, 139);
             assert!(
                 !dumped,
@@ -39508,16 +39632,132 @@ mod cap_clone_reconcile_tests {
                 (0, false),
                 "coredump rejection must leave group_term_sig and group_core_dumped clear"
             );
+            // Positive control 1: mismatching signal (`term_sig == 11`, `exit_code == 133`,
+            // e.g. breakpoint SIGSEGV frame failure) must NOT consume `core_dump_claimed`.
+            p_arc.lock().term_sig = 11;
+            assert!(!crate::coredump::maybe_write_coredump(reg_pid, 133));
+            // Confirm `core_dump_claimed` is still unclaimed until matching `139` runs!
+            // Positive control 2: matching `(term_sig == 11, exit_code == 139)` passes
+            // the guard and consumes `core_dump_claimed` (even without VFS callbacks).
+            let _ = crate::coredump::maybe_write_coredump(reg_pid, 139);
+            assert!(
+                !p_arc.lock().thread_group.try_claim_coredump(),
+                "matching (term_sig == 11, exit_code == 139) must pass the guard and claim coredump"
+            );
+            // Independent negative-control proof: fresh process with `term_sig == 0`
+            // keeps `try_claim_coredump() == true` after `maybe_write_coredump(..., 139)`.
+            let neg_arc =
+                Process::try_new_pcb(104, 1, ProcessNameSnapshot::from_parts("negctrl", ""), 10)
+                    .expect("negctrl PCB");
+            {
+                let mut p = neg_arc.lock();
+                p.pid = reg_pid;
+                p.tgid = reg_pid;
+                p.memory_space = 0x1000;
+                p.rlimits[crate::process::RLIMIT_CORE].rlim_cur = 64 * 1024 * 1024;
+                p.mm.lock().dumpable = true;
+            }
+            PROCESS_TABLE.lock()[reg_pid] = Some(Arc::clone(&neg_arc));
+            assert!(!crate::coredump::maybe_write_coredump(reg_pid, 139));
+            assert!(
+                neg_arc.lock().thread_group.try_claim_coredump(),
+                "term_sig == 0 guard must reject BEFORE consuming thread_group.core_dump_claimed"
+            );
+            // Also verify `has_pending_process_exit` vs `take_pending_process_exit`
+            // (used by interruptible userfaultfd waits and `terminate_user_exception_and_halt`).
+            {
+                let mut p = neg_arc.lock();
+                let post = request_process_exit_locked(&mut p, 0, 1);
+                assert!(post != FatalExitPost::None);
+            }
+            assert!(has_pending_process_exit(reg_pid));
+            assert_eq!(take_pending_process_exit(reg_pid), Some(0));
+            assert!(!has_pending_process_exit(reg_pid));
+            assert_eq!(neg_arc.lock().term_sig, 0);
+            drop(_cleanup);
+            assert_eq!(
+                PROCESS_TABLE.lock().len(),
+                orig_len,
+                "SingleSlotCleanup must restore PROCESS_TABLE length cleanly"
+            );
         }
 
-        // 3d. Thread-only seccomp kill (`SECCOMP_RET_KILL_THREAD`, SIGSYS=31)
-        // sets `term_sig = 31` while keeping `group_fatal = false` and leaving
-        // `group_term_sig = 0` so surviving siblings are not poisoned.
-        let mut seccomp_thread = Process::new(105, 1, alloc::string::String::from("seccomp"), 10);
-        prepare_thread_fatal_signal(&mut seccomp_thread, 31);
-        assert_eq!(seccomp_thread.term_sig, 31);
-        assert!(!seccomp_thread.group_fatal);
-        assert_eq!(seccomp_thread.thread_group.coredump_outcome(), (0, false));
+        // 3d. Thread-only seccomp kill (`SECCOMP_RET_KILL_THREAD`, SIGSYS=31):
+        // (i) Non-last leader sets `term_sig = 31` (`group_fatal = false`),
+        // records wait status `31` WITHOUT setting sticky `AXSIG` or
+        // `group_term_sig`, so:
+        //   - if surviving sibling exits normally, sticky `AXSIG` remains 0;
+        //   - if surviving sibling dies from group-fatal SIGSEGV (`RLIMIT_CORE == 0`),
+        //     accounting AND `ClaimedGroupExit::from_leader_locked` BOTH agree on SIGSEGV (11)!
+        // (ii) Last-live / single-threaded `SECCOMP_RET_KILL_THREAD` sets `AXSIG`
+        // and `group_term_sig = 31`.
+        {
+            let mut leader = Process::new(105, 1, alloc::string::String::from("leader"), 10);
+            let tg = Arc::clone(&leader.thread_group);
+            prepare_thread_fatal_signal(&mut leader, 31);
+            assert_eq!(leader.term_sig, 31);
+            assert!(!leader.group_fatal);
+            // Non-last leader fold (`last_live == false`):
+            fold_member_exit_signal_and_leader_locked(&leader, 105, 128 + 31, false);
+            assert_eq!(tg.coredump_outcome(), (0, false));
+            assert_eq!(tg.acct_flags() & crate::acct::AXSIG, 0);
+            assert_eq!(tg.acct_leader_wait_status(), Some(31));
+            // Surviving sibling normal exit (`last_live == true`, `term_sig == 0`):
+            let mut normal_sib = Process::new(106, 1, alloc::string::String::from("sibnorm"), 10);
+            normal_sib.tgid = 105;
+            normal_sib.thread_group = Arc::clone(&tg);
+            fold_member_exit_signal_and_leader_locked(&normal_sib, 106, 0, true);
+            assert_eq!(tg.acct_flags() & crate::acct::AXSIG, 0);
+            assert_eq!(tg.coredump_outcome(), (0, false));
+            // Surviving sibling group-fatal SIGSEGV (`RLIMIT_CORE == 0`):
+            let mut crash_sib = Process::new(107, 1, alloc::string::String::from("sibcrash"), 10);
+            crash_sib.tgid = 105;
+            crash_sib.thread_group = Arc::clone(&tg);
+            assert!(prepare_group_fatal_termination(&mut crash_sib, Some(11)));
+            fold_member_exit_signal_and_leader_locked(&crash_sib, 107, 128 + 11, true);
+            assert_eq!(tg.coredump_outcome(), (11, false));
+            assert_ne!(tg.acct_flags() & crate::acct::AXSIG, 0);
+            let claimed = ClaimedGroupExit::from_leader_locked(&leader);
+            assert_eq!(claimed.term_sig, 11);
+            assert!(!claimed.core_dumped);
+
+            // Last-live / single-threaded `SECCOMP_RET_KILL_THREAD`:
+            let mut solo = Process::new(108, 1, alloc::string::String::from("solo"), 10);
+            prepare_thread_fatal_signal(&mut solo, 31);
+            fold_member_exit_signal_and_leader_locked(&solo, 108, 128 + 31, true);
+            assert_eq!(solo.thread_group.coredump_outcome(), (31, false));
+            assert_ne!(solo.thread_group.acct_flags() & crate::acct::AXSIG, 0);
+        }
+
+        // 3e. Deferred kernel SIGKILL (PID-namespace shutdown cascade / OOM)
+        // establishes explicit `group_fatal = true, term_sig = 9, group_term_sig = 9`,
+        // distinct from an ordinary user `exit_group(137)` (`term_sig == 0`).
+        {
+            let mut ns_victim = Process::new(109, 1, alloc::string::String::from("nsvic"), 10);
+            let child_ns = crate::pid_namespace::PidNamespace::new_child(Arc::clone(
+                &crate::pid_namespace::ROOT_PID_NAMESPACE,
+            ))
+            .expect("child pid_ns");
+            ns_victim
+                .pid_ns_chain
+                .try_push(crate::pid_namespace::PidNamespaceMembership {
+                    ns: Arc::clone(&child_ns),
+                    pid: 2,
+                })
+                .expect("push pid_ns_chain");
+            let post = request_namespace_exit_locked(&mut ns_victim, &child_ns, 137, 1);
+            assert!(post != FatalExitPost::None);
+            assert!(ns_victim.group_fatal);
+            assert_eq!(ns_victim.term_sig, 9);
+            assert_eq!(ns_victim.thread_group.coredump_outcome(), (9, false));
+
+            let mut user_137 = Process::new(110, 1, alloc::string::String::from("u137"), 10);
+            let post2 = request_process_exit_locked(&mut user_137, 137, 1);
+            assert!(post2 != FatalExitPost::None);
+            assert!(!user_137.group_fatal);
+            assert_eq!(user_137.term_sig, 0);
+            assert_eq!(user_137.thread_group.coredump_outcome(), (0, false));
+        }
 
         // 4. `sample_acct_vsize_kb` sums pure virtual spans (ELF segments
         // including unfaulted BSS/demand pages, stack, vvar/vDSO, brk, and

@@ -996,7 +996,7 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
     if tgid != pid {
         if let Some(leader_arc) = get_process(tgid) {
             let mut leader = leader_arc.lock();
-            if leader.term_sig == 0 {
+            if leader.term_sig == 0 || !leader.group_fatal {
                 leader.term_sig = sig_u32 as u8;
                 leader.core_dumped = true;
             }

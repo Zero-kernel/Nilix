@@ -17280,12 +17280,17 @@ fn madvise_populate_range(
                             )
                         };
                         if let Some(uffd) = uffd_opt {
-                            if crate::userfaultfd::handle_userfault_block(pid, uffd, va, true, true)
-                                .is_err()
-                            {
-                                return Err(SyscallError::EFAULT);
+                            match crate::userfaultfd::handle_userfault_block_interruptible(
+                                pid, uffd, va, true, true,
+                            ) {
+                                Ok(()) => continue,
+                                Err(crate::userfaultfd::UserfaultBlockError::Interrupted) => {
+                                    return Err(SyscallError::EINTR);
+                                }
+                                Err(crate::userfaultfd::UserfaultBlockError::Aborted) => {
+                                    return Err(SyscallError::EFAULT);
+                                }
                             }
-                            continue;
                         }
                         return Err(SyscallError::EFAULT);
                     }
@@ -17356,12 +17361,17 @@ fn madvise_populate_range(
                         is_write: uw,
                         is_wp,
                     } => {
-                        if crate::userfaultfd::handle_userfault_block(pid, uffd, page_va, uw, is_wp)
-                            .is_err()
-                        {
-                            return Err(SyscallError::EFAULT);
+                        match crate::userfaultfd::handle_userfault_block_interruptible(
+                            pid, uffd, page_va, uw, is_wp,
+                        ) {
+                            Ok(()) => continue,
+                            Err(crate::userfaultfd::UserfaultBlockError::Interrupted) => {
+                                return Err(SyscallError::EINTR);
+                            }
+                            Err(crate::userfaultfd::UserfaultBlockError::Aborted) => {
+                                return Err(SyscallError::EFAULT);
+                            }
                         }
-                        continue;
                     }
                     SharedFaultResult::NeedsReclaim => {
                         if crate::fork::reclaim_for_page_fault() {

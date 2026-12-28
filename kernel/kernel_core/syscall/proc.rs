@@ -4096,17 +4096,20 @@ impl WaitEventKind {
 /// `claim_group_exit_report_locked`).
 #[inline]
 fn zombie_wait_event_locked(child: &crate::process::Process) -> WaitEventKind {
-    if child.term_sig != 0 {
-        return WaitEventKind::Signaled {
-            sig: child.term_sig,
-            dumped: child.core_dumped,
-        };
-    }
+    // Prefer an established group-fatal outcome (from any member's fatal signal
+    // or core dump) over an earlier non-group-fatal thread-only leader signal
+    // (e.g. `SECCOMP_RET_KILL_THREAD` followed by a sibling's group-fatal SIGSEGV).
     let (grp_sig, grp_dumped) = child.thread_group.coredump_outcome();
     if grp_sig != 0 {
         return WaitEventKind::Signaled {
             sig: grp_sig as u8,
             dumped: grp_dumped,
+        };
+    }
+    if child.term_sig != 0 {
+        return WaitEventKind::Signaled {
+            sig: child.term_sig,
+            dumped: child.core_dumped,
         };
     }
     WaitEventKind::Exited(child.exit_code.unwrap_or(0))

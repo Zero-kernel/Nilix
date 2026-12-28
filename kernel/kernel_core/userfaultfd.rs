@@ -765,13 +765,25 @@ pub unsafe fn probe_uffd_wp_fault(pid: ProcessId, fault_addr: usize) -> UffdWpPr
     }
 }
 
+/// Failure cause returned by [`handle_userfault_block_interruptible`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserfaultBlockError {
+    /// The userfaultfd was closed, unregistered, or failed to admit the fault event.
+    Aborted,
+    /// A pending process exit or fatal signal interrupted the wait; syscall callers
+    /// must unwind cleanly and return `EINTR` so the syscall-return safe point
+    /// terminates the task without stranding caller-owned `Arc`s on the stack.
+    Interrupted,
+}
+
 /// Block the faulting thread in `#PF` until user space resolves `page_va` via
 /// `UFFDIO_COPY`, `UFFDIO_ZEROPAGE`, `UFFDIO_WRITEPROTECT` (unprotect),
 /// `UFFDIO_WAKE`, `UFFDIO_UNREGISTER`, or closes the `userfaultfd`.
 ///
 /// # Safety / Caller Contract
 ///
-/// MUST be invoked with **zero kernel spinlocks held** and `IF=1` (from Ring-3 `#PF`).
+/// MUST be invoked with **zero kernel spinlocks held**, **zero caller-owned
+/// `ProcessArc`/`MmState` handles on the stack**, and `IF=1` (from Ring-3 `#PF`).
 pub fn handle_userfault_block(
     pid: ProcessId,
     uffd: Arc<UserfaultfdState>,
@@ -779,8 +791,34 @@ pub fn handle_userfault_block(
     is_write: bool,
     is_wp: bool,
 ) -> Result<(), ()> {
+    handle_userfault_block_inner(pid, uffd, page_va, is_write, is_wp, true).map_err(|_| ())
+}
+
+/// Syscall-context userfaultfd wait (e.g. `madvise(MADV_POPULATE_*)`).
+///
+/// Returns `Err(UserfaultBlockError::Interrupted)` instead of diverging when a
+/// pending process exit or fatal signal arrives, so callers drop their `ProcessArc`
+/// and `mm_arc` references cleanly before syscall-return termination runs.
+pub fn handle_userfault_block_interruptible(
+    pid: ProcessId,
+    uffd: Arc<UserfaultfdState>,
+    page_va: usize,
+    is_write: bool,
+    is_wp: bool,
+) -> Result<(), UserfaultBlockError> {
+    handle_userfault_block_inner(pid, uffd, page_va, is_write, is_wp, false)
+}
+
+fn handle_userfault_block_inner(
+    pid: ProcessId,
+    uffd: Arc<UserfaultfdState>,
+    page_va: usize,
+    is_write: bool,
+    is_wp: bool,
+    diverge_on_exit: bool,
+) -> Result<(), UserfaultBlockError> {
     if uffd.is_closed() {
-        return Err(());
+        return Err(UserfaultBlockError::Aborted);
     }
     let page_base = page_va & !0xfff;
     let mut flags = 0u64;
@@ -805,10 +843,10 @@ pub fn handle_userfault_block(
     let waiter_id = {
         let mut inner = uffd.inner.lock();
         if uffd.is_closed() {
-            return Err(());
+            return Err(UserfaultBlockError::Aborted);
         }
         if inner.queue.len() >= MAX_PENDING_UFFD_MSGS {
-            return Err(());
+            return Err(UserfaultBlockError::Aborted);
         }
         let wid = inner.next_waiter_id;
         inner.next_waiter_id = inner.next_waiter_id.wrapping_add(1).max(1);
@@ -823,11 +861,11 @@ pub fn handle_userfault_block(
             })
             .is_err()
         {
-            return Err(());
+            return Err(UserfaultBlockError::Aborted);
         }
         if inner.queue.try_push(msg).is_err() {
             inner.waiters.retain(|w| w.id != wid);
-            return Err(());
+            return Err(UserfaultBlockError::Aborted);
         }
         wid
     };
@@ -861,35 +899,47 @@ pub fn handle_userfault_block(
                     return Ok(());
                 }
                 if w.aborted || uffd.is_closed() {
-                    return Err(());
+                    return Err(UserfaultBlockError::Aborted);
                 }
             } else {
                 return Ok(());
             }
         }
-        // Handle pending ordinary `exit_group(code)` requests BEFORE checking
-        // `pending_fatal_signal()` (which synthesizes `SIGKILL` whenever
-        // `pending_kill` is set) so an ordinary group exit never turns into a
-        // false SIGKILL accounting/wait outcome.
-        if let Some(code) = crate::process::take_pending_process_exit(pid) {
-            drop(_cleanup);
-            drop(guard);
-            drop(uffd);
-            crate::process::terminate_self_and_halt(pid, code);
-        }
-        // Only abort for unblocked fatal signals (e.g. SIGKILL/SIGTERM with SIG_DFL);
-        // breaking out for catchable signals would re-trap the same `#PF` on `IRETQ`
-        // and flood `inner.queue`.
-        if let Some(sig) = crate::signal::pending_fatal_signal(pid) {
-            // Explicitly drop all RAII guards and Arcs before diverging (`-> !`) so
-            // global `PollWaitSlot`s, waiter entries, and `UserfaultfdState` never leak.
-            drop(_cleanup);
-            drop(guard);
-            drop(uffd);
+        if !diverge_on_exit {
+            // Syscall context (`madvise(MADV_POPULATE_*)`): do not consume
+            // `pending_kill` or diverge here; unwind cleanly so caller-held
+            // `ProcessArc`/`mm_arc` drop before `finish_syscall_tail_raw`
+            // terminates the task.
+            if crate::process::has_pending_process_exit(pid)
+                || crate::signal::pending_fatal_signal(pid).is_some()
+            {
+                return Err(UserfaultBlockError::Interrupted);
+            }
+        } else {
+            // Handle pending ordinary `exit_group(code)` requests BEFORE checking
+            // `pending_fatal_signal()` (which synthesizes `SIGKILL` whenever
+            // `pending_kill` is set) so an ordinary group exit never turns into a
+            // false SIGKILL accounting/wait outcome.
             if let Some(code) = crate::process::take_pending_process_exit(pid) {
+                drop(_cleanup);
+                drop(guard);
+                drop(uffd);
                 crate::process::terminate_self_and_halt(pid, code);
             }
-            crate::process::terminate_group_with_signal_and_halt(pid, sig as u8);
+            // Only abort for unblocked fatal signals (e.g. SIGKILL/SIGTERM with SIG_DFL);
+            // breaking out for catchable signals would re-trap the same `#PF` on `IRETQ`
+            // and flood `inner.queue`.
+            if let Some(sig) = crate::signal::pending_fatal_signal(pid) {
+                // Explicitly drop all RAII guards and Arcs before diverging (`-> !`) so
+                // global `PollWaitSlot`s, waiter entries, and `UserfaultfdState` never leak.
+                drop(_cleanup);
+                drop(guard);
+                drop(uffd);
+                if let Some(code) = crate::process::take_pending_process_exit(pid) {
+                    crate::process::terminate_self_and_halt(pid, code);
+                }
+                crate::process::terminate_group_with_signal_and_halt(pid, sig as u8);
+            }
         }
         if let Some(ref g) = guard {
             let _ = g.wait_with_timeout(Some(50_000_000));
