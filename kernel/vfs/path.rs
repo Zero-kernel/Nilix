@@ -775,6 +775,13 @@ pub(crate) struct MountState {
     /// traversal from retained descriptors stops at the detached mount root instead
     /// of escaping through its former parent edge.
     pub detached: AtomicBool,
+    /// Set on EVERY mount permanently removed from its owning namespace table
+    /// (including descendant mounts removed as part of an ancestor `MNT_DETACH`
+    /// subtree whose own `detached` flag stays `false` so internal `..` traversal
+    /// up to the detached subtree root still works). Remains `true` even after
+    /// the owning `NamespaceMountTable` is destroyed, so `open_by_handle_at`
+    /// with a retained descendant `mount_fd` always fails closed with `ESTALE`.
+    pub unlinked_from_ns: AtomicBool,
     /// Set during Phase 1 of an ordinary two-phase unmount while `shutdown_sync()`
     /// runs outside `topology::write()`. Keeps the mountpoint covered against
     /// concurrent `rmdir`/replacement `mount` while rejecting new path crossings
@@ -875,6 +882,7 @@ impl MountState {
             peer_group: AtomicU64::new(peer_group),
             expire_marked: AtomicBool::new(false),
             detached: AtomicBool::new(false),
+            unlinked_from_ns: AtomicBool::new(false),
             unmounting: AtomicBool::new(false),
             locked: AtomicBool::new(false),
             owner_ns_id: AtomicU64::new(0),
@@ -1320,12 +1328,23 @@ impl Mount {
 
     #[inline]
     pub(crate) fn mark_detached(&self) {
+        self.state.unlinked_from_ns.store(true, Ordering::Release);
         self.state.detached.store(true, Ordering::Release);
     }
 
     #[inline]
     pub(crate) fn is_detached(&self) -> bool {
         self.state.detached.load(Ordering::Acquire)
+    }
+
+    #[inline]
+    pub(crate) fn mark_unlinked_from_ns(&self) {
+        self.state.unlinked_from_ns.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn is_unlinked_from_ns(&self) -> bool {
+        self.state.unlinked_from_ns.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -3911,6 +3930,96 @@ pub(crate) fn find_child_leaf_in_parent_unlocked(
             Err(_) => return Ok(None),
         }
     }
+}
+
+/// Recover a verified `(parent_dir, leaf)` for non-directory `child` inside
+/// `mount` when an empty-path destination FD (`O_RDONLY` with IMA disabled) did
+/// not retain `offset.parent_dir()`. Bounded BFS from `mount.root_inode()` over
+/// the same filesystem (`fs_id`), cycle-safe via visited directory inode numbers.
+pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
+    mount: &Arc<Mount>,
+    child: &Arc<dyn Inode>,
+) -> Result<Option<(Arc<dyn Inode>, crate::traits::PinnedLeafName)>, FsError> {
+    if child.is_dir() {
+        return Ok(None);
+    }
+    let root = mount.root_inode();
+    let child_fs_id = child.fs_id();
+    let child_ino = child.ino();
+    if !root.is_dir() || root.fs_id() != child_fs_id {
+        return Ok(None);
+    }
+    const MAX_SCAN_DIRS: usize = 512;
+    let blocking = mount.fs.is_userspace_blocking();
+    let mut queue: mm::AdmittedVec<Arc<dyn Inode>> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+    let mut visited: mm::AdmittedSet<u64> = mm::AdmittedSet::new(mm::HeapClass::Vfs);
+    visited.try_insert(root.ino()).map_err(|_| FsError::NoMem)?;
+    queue.try_push(root).map_err(|_| FsError::NoMem)?;
+    let mut cursor = 0usize;
+    while cursor < queue.len() {
+        let dir = Arc::clone(&queue.as_slice()[cursor]);
+        cursor += 1;
+        let scan_dir = match dir.open_dir_scan(&dir) {
+            Ok(d) => d,
+            Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => return Err(err),
+            Err(_) => continue,
+        };
+        let mut offset = 0usize;
+        let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
+        loop {
+            match scan_dir.readdir(offset) {
+                Ok(Some((next_off, entry))) => {
+                    if !cycle.step(offset, next_off) {
+                        break;
+                    }
+                    offset = next_off;
+                    if entry.name == "." || entry.name == ".." {
+                        continue;
+                    }
+                    let maybe_child = blocking
+                        || entry.ino == child_ino
+                        || entry.ino == 0
+                        || entry.ino == u64::MAX;
+                    let maybe_dir = queue.len() < MAX_SCAN_DIRS
+                        && (blocking
+                            || entry.file_type == crate::types::FileType::Directory
+                            || entry.ino == 0
+                            || entry.ino == u64::MAX);
+                    if !maybe_child && !maybe_dir {
+                        continue;
+                    }
+                    match mount.fs.lookup(&dir, &entry.name) {
+                        Ok(resolved) => {
+                            if resolved.fs_id() == child_fs_id && resolved.ino() == child_ino {
+                                if let Some(leaf) =
+                                    crate::traits::PinnedLeafName::from_path(&entry.name)
+                                {
+                                    return Ok(Some((dir, leaf)));
+                                }
+                            } else if resolved.is_dir()
+                                && resolved.fs_id() == child_fs_id
+                                && queue.len() < MAX_SCAN_DIRS
+                                && visited
+                                    .try_insert(resolved.ino())
+                                    .map_err(|_| FsError::NoMem)?
+                            {
+                                queue.try_push(resolved).map_err(|_| FsError::NoMem)?;
+                            }
+                        }
+                        Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => {
+                            return Err(err);
+                        }
+                        Err(FsError::NotFound) => continue,
+                        Err(_) => continue,
+                    }
+                }
+                Ok(None) => break,
+                Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => return Err(err),
+                Err(_) => break,
+            }
+        }
+    }
+    Ok(None)
 }
 
 pub(crate) fn walk_landlock_ancestors(

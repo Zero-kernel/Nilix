@@ -961,6 +961,46 @@ impl OperationContext {
         }
         Ok(())
     }
+
+    /// Return `true` if `proc_arc` / `slot_pid` is the live process that owns
+    /// this `OperationContext` snapshot.
+    #[inline]
+    pub(crate) fn matches_process_slot(
+        &self,
+        proc_arc: &ProcessArc,
+        slot_pid: kernel_core::ProcessId,
+    ) -> bool {
+        if let Some(p) = self.process.as_ref() {
+            Arc::ptr_eq(p, proc_arc)
+        } else {
+            self.snapshot_pid == Some(slot_pid)
+        }
+    }
+
+    /// Synchronize this `OperationContext`'s cached `FsContextState` after
+    /// `rebind_redirected_fs_handles_locked` replaces `pivot_root`-redirected
+    /// handles. Advances `self.fs.generation` by 1 ONLY when the owning
+    /// process's own `FsContextHandle` was rebound in that same sweep (clearing
+    /// `snapshot_seq` so the next `revalidate()` performs full PCB verification
+    /// and still rejects any concurrent `chdir`/`chroot`).
+    pub(crate) fn sync_after_redirected_fs_rebind(
+        &mut self,
+        proc_rebound: bool,
+        new_root_handle: &Arc<dyn kernel_core::fs_context::FsDirectoryHandle>,
+        rebind_root: bool,
+        rebind_cwd: bool,
+    ) {
+        if rebind_root {
+            self.fs.root = Some(Arc::clone(new_root_handle));
+        }
+        if rebind_cwd {
+            self.fs.cwd = Some(Arc::clone(new_root_handle));
+        }
+        if proc_rebound {
+            self.fs.generation = self.fs.generation.wrapping_add(1);
+            self.snapshot_seq = 0;
+        }
+    }
 }
 
 #[cfg(test)]

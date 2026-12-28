@@ -497,6 +497,7 @@ mod tests {
             // lint-fetch-add: allow
             CALLS.fetch_add(1, Ordering::AcqRel);
         }
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         CALLS.store(0, Ordering::Release);
         let prev = swap_vfs_pending_shutdown_drain_callback_for_test(Some(test_drain));
         struct Restore(Option<fn()>);
@@ -520,7 +521,7 @@ mod tests {
         // the hint stays pending until a Running/Ready task services it.
         use alloc::sync::Arc;
         mm::publish_heap_budgets();
-        let pid: ProcessId = 511;
+        let [pid] = crate::process::reserve_test_pids();
         let pcb = crate::process::Process::try_new_pcb(
             pid,
             0,
@@ -531,17 +532,22 @@ mod tests {
         let prev_pid = crate::process::current_pid();
         struct RestoreProc {
             pid: ProcessId,
+            pcb: crate::process::ProcessArc,
             prev_pid: Option<ProcessId>,
         }
         impl Drop for RestoreProc {
             fn drop(&mut self) {
                 crate::process::set_current_pid(self.prev_pid);
-                crate::process::remove_process_for_test(self.pid);
+                crate::process::remove_process_for_test(self.pid, &self.pcb);
             }
         }
         crate::process::insert_process_for_test(pid, Arc::clone(&pcb));
         crate::process::set_current_pid(Some(pid));
-        let _restore_proc = RestoreProc { pid, prev_pid };
+        let _restore_proc = RestoreProc {
+            pid,
+            pcb: Arc::clone(&pcb),
+            prev_pid,
+        };
 
         pcb.lock().state = crate::process::ProcessState::Stopped;
         note_pending_fs_shutdown();

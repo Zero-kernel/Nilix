@@ -28612,11 +28612,31 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         drop(exit_fs_handle);
         drop(exit_fs_state);
         if pid == 1 {
-            // Harvest and stage PID 1's dirty `MAP_SHARED` file-backed pages
-            // BEFORE flushing filesystems so writes made through shared
-            // mappings without an explicit `msync()` reach durable media before
-            // `CI-EXIT`, while PID 1 is still `Running` and schedulable (never
-            // risking terminal scheduler handoff abandoning the sweep).
+            // Complete PID 1's exit-time user memory writes (`robust_list`
+            // OWNER_DIED marks and `clear_child_tid` zeroing) BEFORE harvesting
+            // dirty `MAP_SHARED` PTEs and flushing filesystems, while PID 1 is
+            // still `Running` and schedulable (with `teardown_claimed == true`),
+            // so neither user-mode nor kernel-exit writes to shared file
+            // mappings can be stranded after `invoke_vfs_shutdown_sync()`.
+            let (p1_has_robust, p1_clear_child_tid, p1_gen, p1_owner_tid, p1_mm_space) = {
+                let proc = process.lock();
+                let owner_tid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                    .unwrap_or(pid);
+                (
+                    proc.robust_list_head != 0,
+                    proc.clear_child_tid,
+                    proc.generation,
+                    owner_tid,
+                    proc.memory_space,
+                )
+            };
+            if p1_has_robust {
+                notify_robust_futex_cleanup(pid, tgid, p1_gen, p1_owner_tid);
+                process.lock().robust_list_head = 0;
+            }
+            if p1_clear_child_tid != 0 && p1_mm_space != 0 {
+                perform_exit_clear_child_tid(&process, pid, tgid, p1_clear_child_tid, p1_mm_space);
+            }
             harvest_and_stage_dirty_shared_mappings_for_exit(&process);
             crate::syscall::invoke_vfs_shutdown_sync();
         }
@@ -29130,86 +29150,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // sibling that loads the word while it is cleared byte by byte can see
         // its own TID in it.
         if clear_child_tid != 0 && memory_space != 0 {
-            let tid_addr = clear_child_tid as usize;
-            let self_exit = current_pid() == Some(pid);
-
-            // If the page holding `clear_child_tid` was swapped out before
-            // registration (or is in a transient `PTE_SWAP_WP` state), bring it
-            // resident from schedulable (`IF=1`) context OUTSIDE
-            // `with_temporary_address_space` before performing the guarded write.
-            // Self-exit already pre-resolved this while `Running` (before
-            // publishing `Zombie`), so only remote teardown needs to swap in here.
-            if !self_exit
-                && (crate::swap::has_active_swap() || mm::thp::has_thp_collapse_wp_started())
-            {
-                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-                let can_swap_in = x86_64::instructions::interrupts::are_enabled();
-                #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-                let can_swap_in = true;
-                if can_swap_in {
-                    let _ = crate::swap::try_swap_in_user_range_for_pid_access(
-                        pid,
-                        tid_addr,
-                        core::mem::size_of::<u32>(),
-                        true,
-                    );
-                }
-            }
-
-            // 写入 0 到 clear_child_tid 地址（SMAP + fault-tolerant）
-            // Self-exiting threads are already executing on their own `memory_space`,
-            // skipping `with_temporary_address_space` (`TEMP_AS_ACTIVE_COUNT` SeqCst
-            // bounce + IRQ disable + CR3 read).
-            let cleared =
-                if self_exit && mm::tlb_shootdown::current_cpu_cr3() == memory_space as u64 {
-                    store_user_tid_word(tid_addr, 0).is_ok()
-                } else {
-                    unsafe {
-                        use x86_64::structures::paging::PhysFrame;
-                        use x86_64::PhysAddr;
-
-                        let target = PhysAddr::try_new(memory_space as u64)
-                            .ok()
-                            .filter(|_| memory_space & 0xfff == 0)
-                            .map(PhysFrame::containing_address);
-                        target.is_some_and(|target| {
-                            mm::tlb_shootdown::with_temporary_address_space(target, || {
-                                store_user_tid_word(tid_addr, 0).is_ok()
-                            })
-                        })
-                    }
-                };
-            process.lock().clear_child_tid = 0;
-
-            // Perf Phase 7: For a self-exiting non-leader CLONE_VM thread, switch
-            // this CPU off the shared CR3 STRICTLY BEFORE waking the joining parent
-            // via `clear_child_tid` futex. This ensures `TRACKED_CR3[this_cpu]` is
-            // already `boot_cr3` when the woken parent immediately calls `munmap`
-            // on the exited thread's stack, avoiding an unnecessary SMP TLB shootdown IPI.
-            if tgid != pid && self_exit {
-                activate_memory_space(0, Some(0));
-            }
-
-            if cleared {
-                // 唤醒等待在 clear_child_tid 地址上的 futex
-                let woken = notify_futex_wake(tgid, tid_addr, 1);
-                if woken > 0 {
-                    // Gate address-revealing log behind debug_assertions
-                    kprintln!(
-                        "  Woke {} waiters on clear_child_tid=0x{:x}",
-                        woken,
-                        clear_child_tid
-                    );
-                    let _ = woken; // suppress unused warning in release
-                }
-            } else {
-                // A misaligned word can fault after a partial byte copy.
-                #[cfg(debug_assertions)]
-                kprintln!(
-                    "[terminate_process] clear_child_tid write to 0x{:x} failed; no wake",
-                    clear_child_tid
-                );
-            }
+            perform_exit_clear_child_tid(&process, pid, tgid, clear_child_tid, memory_space);
         }
 
         // N4: If this exiting task is a `CLONE_VFORK` child that never called
@@ -33245,10 +33186,96 @@ impl DeferredProcessTeardown {
     }
 }
 
-/// Detach a sole-owner dying task's user address space and collect its cgroup
-/// memory uncharge during `terminate_process()` before detaching from
-/// `cgroup.procs`. Leaves `proc.memory_space = 0` and `proc.user_memory_space = 0`
-/// so `free_process_resources()` at reap time is 100% idempotent.
+/// Clear `clear_child_tid` in `process`'s address space and wake one futex
+/// waiter on success. Used both on the normal post-Zombie exit path and on
+/// PID 1's pre-Zombie flush path (strictly before dirty `MAP_SHARED` harvest
+/// and `invoke_vfs_shutdown_sync()`).
+fn perform_exit_clear_child_tid(
+    process: &ProcessArc,
+    pid: ProcessId,
+    tgid: ProcessId,
+    clear_child_tid: u64,
+    memory_space: usize,
+) {
+    let tid_addr = clear_child_tid as usize;
+    let self_exit = current_pid() == Some(pid);
+
+    // If the page holding `clear_child_tid` was swapped out before
+    // registration (or is in a transient `PTE_SWAP_WP` state), bring it
+    // resident from schedulable (`IF=1`) context OUTSIDE
+    // `with_temporary_address_space` before performing the guarded write.
+    // Self-exit already pre-resolved this while `Running` (before
+    // publishing `Zombie`), so only remote teardown needs to swap in here.
+    if !self_exit && (crate::swap::has_active_swap() || mm::thp::has_thp_collapse_wp_started()) {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        let can_swap_in = x86_64::instructions::interrupts::are_enabled();
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        let can_swap_in = true;
+        if can_swap_in {
+            let _ = crate::swap::try_swap_in_user_range_for_pid_access(
+                pid,
+                tid_addr,
+                core::mem::size_of::<u32>(),
+                true,
+            );
+        }
+    }
+
+    // 写入 0 到 clear_child_tid 地址（SMAP + fault-tolerant）
+    // Self-exiting threads are already executing on their own `memory_space`,
+    // skipping `with_temporary_address_space` (`TEMP_AS_ACTIVE_COUNT` SeqCst
+    // bounce + IRQ disable + CR3 read).
+    let cleared = if self_exit && mm::tlb_shootdown::current_cpu_cr3() == memory_space as u64 {
+        store_user_tid_word(tid_addr, 0).is_ok()
+    } else {
+        unsafe {
+            use x86_64::structures::paging::PhysFrame;
+            use x86_64::PhysAddr;
+
+            let target = PhysAddr::try_new(memory_space as u64)
+                .ok()
+                .filter(|_| memory_space & 0xfff == 0)
+                .map(PhysFrame::containing_address);
+            target.is_some_and(|target| {
+                mm::tlb_shootdown::with_temporary_address_space(target, || {
+                    store_user_tid_word(tid_addr, 0).is_ok()
+                })
+            })
+        }
+    };
+    process.lock().clear_child_tid = 0;
+
+    // Perf Phase 7: For a self-exiting non-leader CLONE_VM thread, switch
+    // this CPU off the shared CR3 STRICTLY BEFORE waking the joining parent
+    // via `clear_child_tid` futex. This ensures `TRACKED_CR3[this_cpu]` is
+    // already `boot_cr3` when the woken parent immediately calls `munmap`
+    // on the exited thread's stack, avoiding an unnecessary SMP TLB shootdown IPI.
+    if tgid != pid && self_exit {
+        activate_memory_space(0, Some(0));
+    }
+
+    if cleared {
+        // 唤醒等待在 clear_child_tid 地址上的 futex
+        let woken = notify_futex_wake(tgid, tid_addr, 1);
+        if woken > 0 {
+            // Gate address-revealing log behind debug_assertions
+            kprintln!(
+                "  Woke {} waiters on clear_child_tid=0x{:x}",
+                woken,
+                clear_child_tid
+            );
+            let _ = woken; // suppress unused warning in release
+        }
+    } else {
+        // A misaligned word can fault after a partial byte copy.
+        #[cfg(debug_assertions)]
+        kprintln!(
+            "[terminate_process] clear_child_tid write to 0x{:x} failed; no wake",
+            clear_child_tid
+        );
+    }
+}
+
 /// Harvest and stage all dirty `MAP_SHARED` file-backed pages for `process`
 /// while it is still schedulable (`Running`), strictly outside PCB and `MmLock`
 /// spinlocks and without heap allocation. Used before PID 1's pre-Zombie
@@ -33266,14 +33293,14 @@ fn harvest_and_stage_dirty_shared_mappings_for_exit(process: &ProcessArc) {
     loop {
         let next = {
             let mm = mm_arc.lock();
+            let start_bound = match last_base {
+                Some(prev) => core::ops::Bound::Excluded(prev),
+                None => core::ops::Bound::Unbounded,
+            };
             let found = mm
                 .file_regions
-                .iter()
-                .find(|(&base, fr)| {
-                    last_base.is_none_or(|prev| base > prev)
-                        && fr.shared
-                        && fr.shared_pages.is_some()
-                })
+                .range((start_bound, core::ops::Bound::Unbounded))
+                .find(|(_, fr)| fr.shared && fr.shared_pages.is_some())
                 .map(|(&base, fr)| {
                     let (fp_start, fp_end) = fr.file_page_range();
                     (
@@ -33298,7 +33325,7 @@ fn harvest_and_stage_dirty_shared_mappings_for_exit(process: &ProcessArc) {
             file_offset,
             base,
             base.saturating_add(len),
-            false,
+            true,
         );
         if let Err(err) = sfp.sync_range(fp_start, fp_end, false, false) {
             if let Some(ref peer) = peer_state {
@@ -33328,26 +33355,50 @@ pub(crate) fn current_task_is_runnable_for_sleepable_drain() -> bool {
 }
 
 #[cfg(test)]
-pub(crate) fn insert_process_for_test(pid: ProcessId, proc_arc: ProcessArc) {
-    let mut table = PROCESS_TABLE.lock();
-    while table.len() <= pid {
-        table.try_push(None).expect("grow PROCESS_TABLE for test");
-    }
-    if table[pid].is_none() {
-        note_process_table_insert_locked();
-    }
-    table[pid] = Some(proc_arc);
+fn test_pid_placeholder() -> &'static ProcessArc {
+    // Never dropped, so that filling a slot does not free it under the table lock.
+    static PLACEHOLDER: spin::Once<ProcessArc> = spin::Once::new();
+    PLACEHOLDER.call_once(|| {
+        let name = ProcessNameSnapshot::from_parts("reserved", "");
+        let pcb = Process::try_new_pcb(0, 0, name, 120).expect("create placeholder pcb");
+        pcb.lock().state = ProcessState::Provisioning;
+        pcb
+    })
 }
 
 #[cfg(test)]
-pub(crate) fn remove_process_for_test(pid: ProcessId) {
+pub(crate) fn insert_process_for_test(pid: ProcessId, proc_arc: ProcessArc) {
+    let placeholder = test_pid_placeholder();
+    let displaced = {
+        let mut table = PROCESS_TABLE.lock();
+        while table.len() <= pid {
+            table.try_push(None).expect("grow PROCESS_TABLE for test");
+        }
+        assert!(
+            table[pid]
+                .as_ref()
+                .is_none_or(|slot| Arc::ptr_eq(slot, placeholder)),
+            "insert_process_for_test: slot {} already occupied",
+            pid
+        );
+        note_process_table_insert_locked();
+        table[pid].replace(proc_arc)
+    };
+    drop(displaced);
+}
+
+#[cfg(test)]
+pub(crate) fn remove_process_for_test(pid: ProcessId, expected: &ProcessArc) {
     let removed = {
         let mut table = PROCESS_TABLE.lock();
-        if pid < table.len() {
+        if pid < table.len()
+            && table[pid]
+                .as_ref()
+                .is_some_and(|slot| Arc::ptr_eq(slot, expected))
+        {
             let old = table[pid].take();
             if old.is_some() {
-                let prev = LIVE_PROCESS_COUNT.load(Ordering::Relaxed);
-                LIVE_PROCESS_COUNT.store(prev.saturating_sub(1), Ordering::Release);
+                note_process_table_remove_locked();
             }
             old
         } else {
@@ -33357,6 +33408,10 @@ pub(crate) fn remove_process_for_test(pid: ProcessId) {
     drop(removed);
 }
 
+/// Detach a sole-owner dying task's user address space and collect its cgroup
+/// memory uncharge during `terminate_process()` before detaching from
+/// `cgroup.procs`. Leaves `proc.memory_space = 0` and `proc.user_memory_space = 0`
+/// so `free_process_resources()` at reap time is 100% idempotent.
 fn detach_sole_owner_mm_for_exit(
     proc: &mut Process,
     self_exit: bool,
@@ -34880,14 +34935,7 @@ fn oom_resident_pages(state: &MmState) -> u64 {
 /// `reclaim_empty_process_table` frees the whole table.
 #[cfg(test)]
 pub(crate) fn reserve_test_pids<const N: usize>() -> [ProcessId; N] {
-    // Never dropped, so that filling a slot does not free it under the table lock.
-    static PLACEHOLDER: spin::Once<ProcessArc> = spin::Once::new();
-    let placeholder = PLACEHOLDER.call_once(|| {
-        let name = ProcessNameSnapshot::from_parts("reserved", "");
-        let pcb = Process::try_new_pcb(0, 0, name, 120).expect("create placeholder pcb");
-        pcb.lock().state = ProcessState::Provisioning;
-        pcb
-    });
+    let placeholder = test_pid_placeholder();
     let mut table = PROCESS_TABLE.write();
     while table.len() < 2 {
         table.try_push(None).expect("grow test PROCESS_TABLE");

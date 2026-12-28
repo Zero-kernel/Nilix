@@ -2662,7 +2662,8 @@ pub(crate) fn exit_robust_futexes_with_tid(
         let proc = process.lock();
         if proc.generation != generation
             || proc.tgid != tgid
-            || proc.state != process::ProcessState::Zombie
+            || (proc.state != process::ProcessState::Zombie
+                && !proc.teardown_claimed.load(Ordering::Acquire))
         {
             return;
         }

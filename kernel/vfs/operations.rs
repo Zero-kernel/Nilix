@@ -19,6 +19,10 @@ static TEST_REBOOT_WAIT_COUNT: core::sync::atomic::AtomicUsize =
 static TEST_UMOUNT_WAIT_REBOOT_COUNT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(0);
 
+#[cfg(test)]
+static ATTACH_MOUNT_PRE_COMMIT_HOOK: spin::Mutex<Option<alloc::boxed::Box<dyn FnOnce() + Send>>> =
+    spin::Mutex::new(None);
+
 /// One node of a detached mount tree captured by `open_tree(OPEN_TREE_CLONE)`
 /// or `fsmount(432)`.
 struct PinnedMountNode {
@@ -4928,6 +4932,12 @@ impl Vfs {
                 for (vtable, mid, mark_root_detached) in detach_plan.as_slice() {
                     let mut vview = vtable.write_view();
                     if let Some(m) = vview.mounts.remove(mid) {
+                        // Mark every mount permanently removed from its owning
+                        // namespace table as unlinked (persisting even if the
+                        // owning namespace is later destroyed), while setting
+                        // `detached` only on the subtree root so internal `..`
+                        // traversal within the detached subtree stays intact.
+                        m.mark_unlinked_from_ns();
                         if *mark_root_detached {
                             // Disconnect the detached subtree root from its former
                             // parent edge so `..` from retained descriptors stays at
@@ -5073,21 +5083,25 @@ impl Vfs {
                     if let Ok(new_root_handle) =
                         view.root_path().and_then(|root| root.directory_handle())
                     {
-                        let _rebound_init = Self::rebind_redirected_fs_handles_locked(
-                            &caller_mount_ns,
-                            &view,
+                        let rebind_root = context.fs.root.as_ref().is_some_and(|h| {
+                            path::handle_is_redirected_to(h, &new_root_handle, &view)
+                        });
+                        let rebind_cwd = context.fs.cwd.as_ref().is_some_and(|h| {
+                            path::handle_is_redirected_to(h, &new_root_handle, &view)
+                        });
+                        let (_rebound_init, ctx_proc_rebound) =
+                            Self::rebind_redirected_fs_handles_locked(
+                                &caller_mount_ns,
+                                &view,
+                                &new_root_handle,
+                                Some(&context),
+                            );
+                        context.sync_after_redirected_fs_rebind(
+                            ctx_proc_rebound,
                             &new_root_handle,
+                            rebind_root,
+                            rebind_cwd,
                         );
-                        if context.fs.root.as_ref().is_some_and(|h| {
-                            path::handle_is_redirected_to(h, &new_root_handle, &view)
-                        }) {
-                            context.fs.root = Some(Arc::clone(&new_root_handle));
-                        }
-                        if context.fs.cwd.as_ref().is_some_and(|h| {
-                            path::handle_is_redirected_to(h, &new_root_handle, &view)
-                        }) {
-                            context.fs.cwd = Some(Arc::clone(&new_root_handle));
-                        }
                     }
                     let target_mount = view
                         .mounts
@@ -12827,17 +12841,20 @@ impl Vfs {
         let (snap, mount, same_exported_mount) = {
             let _topo = topology::read();
             let validated_override = if let Some(pinned) = mount_override {
-                if pinned.fs.fs_id() != fs_id || pinned.is_detached() {
+                if pinned.fs.fs_id() != fs_id
+                    || pinned.is_detached()
+                    || pinned.is_unlinked_from_ns()
+                {
                     return Err(kernel_core::syscall::SyscallError::ESTALE);
                 }
                 if pinned.is_unmounting() {
                     return Err(kernel_core::syscall::SyscallError::EBUSY);
                 }
                 // Verify the pinned mount is still installed in its owning
-                // namespace table so lazily detached descendants (whose parent
-                // subtree was detached via `MNT_DETACH`) fail closed with
-                // `ESTALE` just like directly detached mounts, while preserving
-                // legitimate `MS_MOVE` placements that keep `(id, state)`.
+                // namespace table so lazily detached descendants (including
+                // after private namespace destruction) fail closed with
+                // `ESTALE`, while preserving legitimate `MS_MOVE` placements
+                // that keep `(id, state)`.
                 if let Some(owner_table) = pinned.owner_table() {
                     let view = owner_table.view.read();
                     let Some(live_pinned) = view
@@ -12848,12 +12865,15 @@ impl Vfs {
                     else {
                         return Err(kernel_core::syscall::SyscallError::ESTALE);
                     };
-                    if live_pinned.is_detached() {
+                    if live_pinned.is_detached() || live_pinned.is_unlinked_from_ns() {
                         return Err(kernel_core::syscall::SyscallError::ESTALE);
                     }
                     if live_pinned.is_unmounting() {
                         return Err(kernel_core::syscall::SyscallError::EBUSY);
                     }
+                } else if pinned.owner_ns_id() != 0 {
+                    // Owning namespace table has already been destroyed.
+                    return Err(kernel_core::syscall::SyscallError::ESTALE);
                 }
                 Some(pinned)
             } else {
@@ -16898,6 +16918,14 @@ impl Vfs {
         )
     }
 
+    #[cfg(test)]
+    fn maybe_run_attach_mount_pre_commit_hook() {
+        let cb = ATTACH_MOUNT_PRE_COMMIT_HOOK.lock().take();
+        if let Some(f) = cb {
+            f();
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn attach_mount_tree_with_base_handle(
         &self,
@@ -16929,7 +16957,7 @@ impl Vfs {
         } else {
             FinalLink::Return
         };
-        let (pre_target, pre_target_parent, pre_target_leaf, target_blocking) = self
+        let (pre_target, pre_track, target_blocking) = self
             .observe_locks(context, |locks| {
                 const AT_FDCWD: i32 = -100;
                 let (r, parent_inode, leaf) = if path_str.is_empty() {
@@ -16942,23 +16970,33 @@ impl Vfs {
                         let handle = base_handle.as_ref().ok_or(FsError::BadFd)?;
                         handle.resolved_path(locks.view())?
                     };
-                    let parent_inode = if !root_is_dir {
-                        base_handle
+                    if !root_is_dir && r.mount.covered_leaf_track().is_none() {
+                        let blocking = r.mount.fs.is_userspace_blocking();
+                        if let Some(parent_dir) = base_handle
                             .as_ref()
                             .and_then(|h| h.offset.parent_dir())
                             .cloned()
+                        {
+                            let leaf = locks.with_released_if(blocking, || {
+                                path::find_child_leaf_in_parent_unlocked(
+                                    &r.mount,
+                                    &parent_dir,
+                                    &r.inode,
+                                )
+                            })?;
+                            (r, Some(parent_dir), leaf)
+                        } else if let Some((parent_dir, leaf)) = locks
+                            .with_released_if(blocking, || {
+                                path::find_parent_and_leaf_in_mount_unlocked(&r.mount, &r.inode)
+                            })?
+                        {
+                            (r, Some(parent_dir), Some(leaf))
+                        } else {
+                            (r, None, None)
+                        }
                     } else {
-                        None
-                    };
-                    let leaf = if let Some(ref parent_dir) = parent_inode {
-                        let blocking = r.mount.fs.is_userspace_blocking();
-                        locks.with_released_if(blocking, || {
-                            path::find_child_leaf_in_parent_unlocked(&r.mount, parent_dir, &r.inode)
-                        })?
-                    } else {
-                        None
-                    };
-                    (r, parent_inode, leaf)
+                        (r, None, None)
+                    }
                 } else {
                     let base = match base_handle.as_ref() {
                         Some(h) => Some(h.resolved_path(locks.view())?),
@@ -16974,12 +17012,54 @@ impl Vfs {
                         false,
                         !root_is_dir,
                     )?;
-                    (res.found()?, parent_rp.map(|p| p.inode), leaf)
+                    let found = res.found()?;
+                    let resolved_leaf =
+                        leaf.or_else(|| crate::traits::PinnedLeafName::from_path(path_str));
+                    (found, parent_rp.map(|p| p.inode), resolved_leaf)
+                };
+                // Register and verify the leaf tracker inside `observe_locks`
+                // BEFORE releasing locks so any concurrent rename/unlink during
+                // the gap before `topology::write()` updates or invalidates the
+                // tracker deterministically.
+                let pre_track = if !root_is_dir && r.mount.covered_leaf_track().is_none() {
+                    if let (Some(parent_inode), Some(leaf)) = (parent_inode, leaf) {
+                        let fs_blocking = r.mount.fs.is_userspace_blocking();
+                        let epoch_before = locks.view().epoch;
+                        let track = crate::devpts::register_external_ptmx_tracker(
+                            parent_inode.fs_id(),
+                            parent_inode.ino(),
+                            r.inode.ino(),
+                            Some(leaf),
+                        )?;
+                        match crate::devpts::verify_tracked_ptmx_leaf(
+                            &track,
+                            locks,
+                            fs_blocking,
+                            &r.mount.fs,
+                            &parent_inode,
+                            &r.inode,
+                        ) {
+                            Ok(()) => {
+                                if fs_blocking && locks.view().epoch != epoch_before {
+                                    return Err(FsError::Again);
+                                }
+                                Some((parent_inode, track))
+                            }
+                            Err(FsError::NoSuchDevice) => return Err(FsError::Again),
+                            Err(err) => return Err(err),
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    None
                 };
                 let blocking = locks.touched_blocking() || r.mount.fs.is_userspace_blocking();
-                Ok((r, parent_inode, leaf, blocking))
+                Ok((r, pre_track, blocking))
             })
             .map_err(crate::manager::fs_error_to_syscall)?;
+        #[cfg(test)]
+        Self::maybe_run_attach_mount_pre_commit_hook();
         let table = self
             .ensure_namespace_table(context.mount_namespace())
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -16997,8 +17077,65 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)?;
 
         let target = if target_blocking {
-            view.canonical_same_mount(&pre_target)
-                .map_err(crate::manager::fs_error_to_syscall)?
+            let resolved = view
+                .canonical_same_mount(&pre_target)
+                .map_err(crate::manager::fs_error_to_syscall)?;
+            if !root_is_dir
+                && resolved.mount.covered_leaf_track().is_none()
+                && pre_track
+                    .as_ref()
+                    .is_some_and(|(_, track)| track.current_leaf_with_gen().is_none())
+            {
+                return Err(SyscallError::EAGAIN);
+            }
+            resolved
+        } else if !path_str.is_empty() {
+            let base = match base_handle.as_ref() {
+                Some(h) => Some(
+                    h.resolved_path(&view)
+                        .map_err(crate::manager::fs_error_to_syscall)?,
+                ),
+                None => None,
+            };
+            let mut borrowed = path::ViewLock::Borrowed(&view);
+            let (res, cur_parent, _cur_leaf) = path::resolve_at_with_parent_and_leaf_locks(
+                context,
+                &mut borrowed,
+                base.as_ref(),
+                path_str,
+                ResolveFlags::empty(),
+                final_link,
+                false,
+                !root_is_dir,
+            )
+            .map_err(crate::manager::fs_error_to_syscall)?;
+            let resolved = res.found().map_err(crate::manager::fs_error_to_syscall)?;
+            if !resolved.same(&pre_target) {
+                return Err(SyscallError::EAGAIN);
+            }
+            if !root_is_dir && resolved.mount.covered_leaf_track().is_none() {
+                if let Some((ref parent_inode, ref track)) = pre_track {
+                    if !cur_parent.as_ref().is_some_and(|p| {
+                        p.inode.fs_id() == parent_inode.fs_id()
+                            && p.inode.ino() == parent_inode.ino()
+                    }) {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    match crate::devpts::verify_tracked_ptmx_leaf(
+                        track,
+                        &mut borrowed,
+                        false,
+                        &resolved.mount.fs,
+                        parent_inode,
+                        &resolved.inode,
+                    ) {
+                        Ok(()) => {}
+                        Err(FsError::NoSuchDevice) => return Err(SyscallError::EAGAIN),
+                        Err(err) => return Err(crate::manager::fs_error_to_syscall(err)),
+                    }
+                }
+            }
+            resolved
         } else {
             let resolved = Self::resolve_target_in_view(
                 context,
@@ -17012,6 +17149,23 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)?;
             if !resolved.same(&pre_target) {
                 return Err(SyscallError::EAGAIN);
+            }
+            if !root_is_dir && resolved.mount.covered_leaf_track().is_none() {
+                if let Some((ref parent_inode, ref track)) = pre_track {
+                    let mut borrowed = path::ViewLock::Borrowed(&view);
+                    match crate::devpts::verify_tracked_ptmx_leaf(
+                        track,
+                        &mut borrowed,
+                        false,
+                        &resolved.mount.fs,
+                        parent_inode,
+                        &resolved.inode,
+                    ) {
+                        Ok(()) => {}
+                        Err(FsError::NoSuchDevice) => return Err(SyscallError::EAGAIN),
+                        Err(err) => return Err(crate::manager::fs_error_to_syscall(err)),
+                    }
+                }
             }
             resolved
         };
@@ -17048,30 +17202,10 @@ impl Vfs {
             return Err(SyscallError::EBUSY);
         }
         let root_single_file_track = if !root_is_dir {
-            if let Some(track) = target.mount.covered_leaf_track() {
-                Some(track)
-            } else if let (Some(parent_inode), Some(leaf)) = (
-                pre_target_parent.as_ref(),
-                pre_target_leaf.or_else(|| {
-                    if !path_str.is_empty() {
-                        crate::traits::PinnedLeafName::from_path(path_str)
-                    } else {
-                        None
-                    }
-                }),
-            ) {
-                Some(
-                    crate::devpts::register_external_ptmx_tracker(
-                        parent_inode.fs_id(),
-                        parent_inode.ino(),
-                        target.inode.ino(),
-                        Some(leaf),
-                    )
-                    .map_err(crate::manager::fs_error_to_syscall)?,
-                )
-            } else {
-                None
-            }
+            target
+                .mount
+                .covered_leaf_track()
+                .or_else(|| pre_track.map(|(_, track)| track))
         } else {
             None
         };
@@ -18413,7 +18547,11 @@ impl Vfs {
         mount_ns: &Arc<MountNamespace>,
         view: &MountView,
         new_root_handle: &Arc<dyn kernel_core::fs_context::FsDirectoryHandle>,
-    ) -> Option<Arc<dyn kernel_core::fs_context::FsDirectoryHandle>> {
+        ctx_match: Option<&OperationContext>,
+    ) -> (
+        Option<Arc<dyn kernel_core::fs_context::FsDirectoryHandle>>,
+        bool,
+    ) {
         let old_init = if mount_ns.id() == ROOT_MNT_NAMESPACE.id() {
             kernel_core::fs_context::rebind_initial_directory_if(
                 |h| path::handle_is_redirected_to(h, new_root_handle, view),
@@ -18422,8 +18560,9 @@ impl Vfs {
         } else {
             None
         };
+        let mut ctx_proc_rebound = false;
         let table = kernel_core::process::PROCESS_TABLE.read();
-        for slot in table.iter() {
+        for (slot_pid, slot) in table.iter().enumerate() {
             let Some(proc_arc) = slot else {
                 continue;
             };
@@ -18437,10 +18576,15 @@ impl Vfs {
                     new_root_handle,
                 )
             };
+            if (old_root.is_some() || old_cwd.is_some())
+                && ctx_match.is_some_and(|ctx| ctx.matches_process_slot(proc_arc, slot_pid))
+            {
+                ctx_proc_rebound = true;
+            }
             drop(old_root);
             drop(old_cwd);
         }
-        old_init
+        (old_init, ctx_proc_rebound)
     }
 
     fn pivot_authorized<H>(
@@ -18503,10 +18647,11 @@ impl Vfs {
             let prepared = view.prepare_pivot(&current_new, &current_old, &retirement)?;
             let new_root_handle = prepared.root_path()?.directory_handle()?;
             let old_view = core::mem::replace(&mut *view, prepared);
-            let old_init = Self::rebind_redirected_fs_handles_locked(
+            let (old_init, _) = Self::rebind_redirected_fs_handles_locked(
                 context.mount_namespace(),
                 &view,
                 &new_root_handle,
+                None,
             );
             (old_view, old_init)
         };
@@ -29772,7 +29917,7 @@ mod tests {
 
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
-        let vfs = fixture();
+        let vfs = Arc::new(fixture());
         let root_ctx = || context_at(&vfs, "/", "/", 0);
         let ns = Arc::clone(root_ctx().mount_namespace());
 
@@ -30070,8 +30215,235 @@ mod tests {
         );
         drop(attached_fd);
 
-        // Verify exported handle reopen succeeds on BOTH pathname-attached and
-        // empty-path-attached single-file ptmx roots (proving valid leaf tracker).
+        // 5) B6-R3a: Ordinary `O_RDONLY` destination FD (with IMA disabled, so
+        //    `h.offset.parent_dir()` is `None`) must still recover `(parent, leaf)`
+        //    and establish a live `covered_leaf_track` on empty-path `move_mount`.
+        for dir in ["/sf_rdonly_dst", "/sf_rdonly_dst/pts"] {
+            vfs.create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir sf_rdonly_dst");
+        }
+        vfs.mount_syscall_with_context(
+            None,
+            "/sf_rdonly_dst/pts",
+            Some("devpts"),
+            0,
+            Some("newinstance,ptmxmode=0666"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount devpts /sf_rdonly_dst/pts");
+        vfs.create_trusted("/sf_rdonly_dst/ptmx", FileMode::regular(0o666))
+            .expect("create /sf_rdonly_dst/ptmx");
+        assert_eq!(lsm::ima_mode(), lsm::ImaMode::Disabled);
+        let rdonly_fd = vfs
+            .open_with_resolve_using(
+                "/sf_rdonly_dst/ptmx",
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                root_ctx(),
+            )
+            .expect("open O_RDONLY /sf_rdonly_dst/ptmx");
+        let rdonly_fh = rdonly_fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle")
+            .clone();
+        assert!(
+            rdonly_fh.offset.parent_dir().is_none(),
+            "ordinary O_RDONLY open with IMA disabled leaves parent_dir unset"
+        );
+        let sf_tree_rdonly = vfs
+            .clone_mount_tree_with_context(
+                &root_ctx(),
+                AT_FDCWD,
+                Some("/sf_src/ptmx"),
+                true,
+                false,
+                false,
+            )
+            .expect("clone single-file /sf_src/ptmx for O_RDONLY attach");
+        vfs.attach_mount_tree_with_base_handle(
+            &root_ctx(),
+            &sf_tree_rdonly,
+            0,
+            Some(rdonly_fh),
+            Some(""),
+            true,
+            true,
+            None,
+        )
+        .expect("O_RDONLY empty-path FD attach single-file ptmx");
+        drop(rdonly_fd);
+        let attached_rdonly = vfs
+            .lookup_using(
+                "/sf_rdonly_dst/ptmx",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /sf_rdonly_dst/ptmx");
+        assert!(
+            attached_rdonly.mount.covered_leaf_track().is_some(),
+            "O_RDONLY empty-path single-file move_mount must recover covered_leaf_track"
+        );
+        drop(attached_rdonly);
+
+        // 6) A17 / B6-R3b: Deterministic rename-between-observation-and-publication
+        //    on `MOVE_MOUNT_T_EMPTY_PATH`:
+        //    (a) Same-directory rename `ptmx_race -> ptmx_race_renamed` updates
+        //        the pre-registered tracker in flight so the committed mount tracks
+        //        the NEW leaf name (never the stale old name).
+        //    (b) Cross-directory rename `/sf_race/ptmx_xdir -> /sf_other/ptmx_xdir`
+        //        invalidates the tracker and fails publication with `EAGAIN`.
+        for dir in ["/sf_race", "/sf_race/pts", "/sf_other"] {
+            vfs.create_trusted(dir, FileMode::directory(0o755))
+                .expect("mkdir sf_race");
+        }
+        vfs.mount_syscall_with_context(
+            None,
+            "/sf_race/pts",
+            Some("devpts"),
+            0,
+            Some("newinstance,ptmxmode=0666"),
+            true,
+            Some(root_ctx()),
+        )
+        .expect("mount devpts /sf_race/pts");
+        vfs.create_trusted("/sf_race/ptmx_race", FileMode::regular(0o666))
+            .expect("create /sf_race/ptmx_race");
+        let race_fd = vfs
+            .open_with_resolve_using(
+                "/sf_race/ptmx_race",
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                root_ctx(),
+            )
+            .expect("open /sf_race/ptmx_race");
+        let race_fh = race_fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle")
+            .clone();
+        let sf_tree_race = vfs
+            .clone_mount_tree_with_context(
+                &root_ctx(),
+                AT_FDCWD,
+                Some("/sf_src/ptmx"),
+                true,
+                false,
+                false,
+            )
+            .expect("clone single-file for same-dir rename race");
+        struct ClearAttachHook;
+        impl Drop for ClearAttachHook {
+            fn drop(&mut self) {
+                *ATTACH_MOUNT_PRE_COMMIT_HOOK.lock() = None;
+            }
+        }
+        {
+            let _clear_hook = ClearAttachHook;
+            let vfs_weak = Arc::downgrade(&vfs);
+            // lint-fallible: INFALLIBLE-OK(hosted unit test)
+            *ATTACH_MOUNT_PRE_COMMIT_HOOK.lock() = Some(alloc::boxed::Box::new(move || {
+                if let Some(v) = vfs_weak.upgrade() {
+                    v.rename_trusted("/sf_race/ptmx_race", "/sf_race/ptmx_race_renamed", false)
+                        .expect("same-dir rename between observe and commit");
+                }
+            }));
+            vfs.attach_mount_tree_with_base_handle(
+                &root_ctx(),
+                &sf_tree_race,
+                0,
+                Some(race_fh),
+                Some(""),
+                true,
+                true,
+                None,
+            )
+            .expect("same-dir rename during gap must update pre-registered tracker cleanly");
+        }
+        drop(race_fd);
+        let attached_renamed = vfs
+            .lookup_using(
+                "/sf_race/ptmx_race_renamed",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .expect("lookup /sf_race/ptmx_race_renamed");
+        let committed_leaf = attached_renamed
+            .mount
+            .covered_leaf_track()
+            .and_then(|t| t.current_leaf_with_gen())
+            .and_then(|(_, l)| l.as_str().map(alloc::string::String::from));
+        assert_eq!(
+            committed_leaf.as_deref(),
+            Some("ptmx_race_renamed"),
+            "committed tracker must record renamed leaf, never stale pre-rename name"
+        );
+        drop(attached_renamed);
+
+        vfs.create_trusted("/sf_race/ptmx_xdir", FileMode::regular(0o666))
+            .expect("create /sf_race/ptmx_xdir");
+        let xdir_fd = vfs
+            .open_with_resolve_using(
+                "/sf_race/ptmx_xdir",
+                OpenFlags::new(OpenFlags::O_PATH),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                root_ctx(),
+            )
+            .expect("open /sf_race/ptmx_xdir");
+        let xdir_fh = xdir_fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle")
+            .clone();
+        let sf_tree_xdir = vfs
+            .clone_mount_tree_with_context(
+                &root_ctx(),
+                AT_FDCWD,
+                Some("/sf_src/ptmx"),
+                true,
+                false,
+                false,
+            )
+            .expect("clone single-file for cross-dir rename race");
+        {
+            let _clear_hook = ClearAttachHook;
+            let vfs_weak = Arc::downgrade(&vfs);
+            // lint-fallible: INFALLIBLE-OK(hosted unit test)
+            *ATTACH_MOUNT_PRE_COMMIT_HOOK.lock() = Some(alloc::boxed::Box::new(move || {
+                if let Some(v) = vfs_weak.upgrade() {
+                    v.rename_trusted("/sf_race/ptmx_xdir", "/sf_other/ptmx_xdir", false)
+                        .expect("cross-dir rename between observe and commit");
+                }
+            }));
+            assert_eq!(
+                vfs.attach_mount_tree_with_base_handle(
+                    &root_ctx(),
+                    &sf_tree_xdir,
+                    0,
+                    Some(xdir_fh),
+                    Some(""),
+                    true,
+                    true,
+                    None,
+                )
+                .err(),
+                Some(kernel_core::SyscallError::EAGAIN),
+                "cross-dir rename between observe and commit must abort with EAGAIN"
+            );
+        }
+        drop(xdir_fd);
+
+        // Verify exported handle reopen succeeds on pathname-attached, O_PATH
+        // empty-path, O_RDONLY empty-path, and same-dir-renamed single-file ptmx roots.
         let test_pid: kernel_core::ProcessId = 0x55AB_4642;
         let prev_pid = kernel_core::current_pid();
         struct RestorePid(Option<kernel_core::ProcessId>);
@@ -30085,7 +30457,12 @@ mod tests {
         let _creds =
             crate::context::ActiveOpCredsGuard::register_for_test(test_pid, Some(0), Some(0))
                 .expect("register creds");
-        for ptmx_path in ["/sf_path_dst/ptmx", "/sf_fd_dst/ptmx"] {
+        for ptmx_path in [
+            "/sf_path_dst/ptmx",
+            "/sf_fd_dst/ptmx",
+            "/sf_rdonly_dst/ptmx",
+            "/sf_race/ptmx_race_renamed",
+        ] {
             let (h_fs, h_ino, h_gen, _) = vfs
                 .export_file_handle_using(-100, Some(ptmx_path), true, false, true, &cap_ctx())
                 .expect("export attached ptmx handle");
@@ -30114,36 +30491,209 @@ mod tests {
         }
         drop(sf_tree_path);
         drop(sf_tree_fd);
+        drop(sf_tree_rdonly);
+        drop(sf_tree_race);
+        drop(sf_tree_xdir);
     }
 
     #[test]
     fn umount_pivot_root_rebinds_redirected_context_and_subtree_detach_stales_mount_fd() {
+        extern crate std;
         use kernel_core::SyscallError;
         const MNT_DETACH: u32 = 2;
 
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
-        // 1) B7: Retained pre-pivot OperationContext whose root/cwd resolve
-        //    through `view.transitions` must be refreshed during `umount2`
-        //    so it does not spuriously cause `EBUSY` on `put_old`.
+        // 1a) B7: Retained pre-pivot OperationContext whose root/cwd resolve
+        //     through `view.transitions` must be refreshed during `umount2`
+        //     so it does not spuriously cause `EBUSY` on `put_old`.
         let vfs = pivot_fixture();
         let pre_pivot_ctx = context_at(&vfs, "/", "/", 0);
         pivot(&vfs, "/new", "/new/old").expect("pivot_root /new /new/old");
         vfs.umount2_syscall_with_context("/old", 0, true, Some(pre_pivot_ctx))
             .expect("ordinary umount of /old must rebind redirected pre-pivot OperationContext");
 
-        // 2) B9: Explicit `mount_fd` pinned to a descendant mount `/parent/child`
-        //    must return `ESTALE` once `/parent` is lazily detached (`MNT_DETACH`),
-        //    matching directly detached mounts.
+        // 1b) B7-R3: Process-backed OperationContext with redirected `pivot_root`
+        //     handles + `BatchClaim::WaitReboot` retry must synchronize
+        //     `context.fs.generation` after `rebind_redirected_fs_handles_locked`
+        //     so `context.revalidate()` on retry succeeds (never failing `EACCES`).
+        {
+            use core::sync::atomic::AtomicBool;
+            use kernel_core::process::{Process, ProcessNameSnapshot, PROCESS_TABLE};
+            let vfs_pb = Arc::new(Vfs::new());
+            let entered_reboot = Arc::new(AtomicBool::new(false));
+            let release_reboot = Arc::new(AtomicBool::new(false));
+            let timeout_hit = Arc::new(AtomicBool::new(false));
+            let er_cb = Arc::clone(&entered_reboot);
+            let rr_cb = Arc::clone(&release_reboot);
+            let th_cb = Arc::clone(&timeout_hit);
+            let (old_root_fs, _, _, _) = LifecycleCountingFs::try_new(
+                false,
+                Some(alloc::boxed::Box::new(move || {
+                    er_cb.store(true, Ordering::Release);
+                    let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                    while !rr_cb.load(Ordering::Acquire) {
+                        if std::time::Instant::now() >= dl {
+                            th_cb.store(true, Ordering::Release);
+                            return Ok(());
+                        }
+                        std::thread::yield_now();
+                    }
+                    Ok(())
+                })),
+            );
+            vfs_pb
+                .mount_in_namespace(&ROOT_MNT_NAMESPACE, "/", old_root_fs as Arc<dyn FileSystem>)
+                .expect("mount counting old root");
+            vfs_pb
+                .create_trusted("/new", FileMode::directory(0o755))
+                .expect("mkdir /new");
+            let new_root_fs = RamFs::try_new().expect("new root ramfs");
+            vfs_pb
+                .mount_in_namespace(&ROOT_MNT_NAMESPACE, "/new", new_root_fs)
+                .expect("mount /new");
+            vfs_pb
+                .create_trusted("/new/old", FileMode::directory(0o755))
+                .expect("mkdir /new/old");
+
+            let old_root_handle = vfs_pb
+                .trusted_context(&ROOT_MNT_NAMESPACE)
+                .expect("trusted ctx")
+                .fs
+                .root
+                .expect("old root handle");
+
+            // Pivot root FIRST (while no process holds old_root), then register a
+            // process holding the redirected pre-pivot root/cwd handle (modeling
+            // a concurrent fork that inherited the pre-pivot handle) and snapshot
+            // its process-backed `OperationContext`.
+            pivot(&vfs_pb, "/new", "/new/old").expect("pivot_root /new /new/old");
+
+            let proc_arc = Process::try_new_pcb(
+                0,
+                0,
+                ProcessNameSnapshot::from_parts("pivot-rebind", ""),
+                10,
+            )
+            .expect("alloc test pcb");
+            proc_arc
+                .lock()
+                .fs
+                .replace(kernel_core::fs_context::FsContextState {
+                    root: Some(Arc::clone(&old_root_handle)),
+                    cwd: Some(Arc::clone(&old_root_handle)),
+                    generation: 1,
+                    chrooted: false,
+                });
+            drop(old_root_handle);
+            let pid = {
+                let mut table = PROCESS_TABLE.lock();
+                if table.is_empty() {
+                    table.try_push(None).expect("reserve slot 0");
+                }
+                let slot = table.len();
+                table
+                    .try_push(Some(Arc::clone(&proc_arc)))
+                    .expect("insert test pcb");
+                {
+                    let mut p = proc_arc.lock();
+                    p.pid = slot;
+                    p.tgid = slot;
+                }
+                slot
+            };
+            struct CleanupPbProc(usize);
+            impl Drop for CleanupPbProc {
+                fn drop(&mut self) {
+                    let removed = {
+                        let mut table = PROCESS_TABLE.lock();
+                        table.get_mut(self.0).and_then(Option::take)
+                    };
+                    drop(removed);
+                }
+            }
+            let _cleanup_pb = CleanupPbProc(pid);
+
+            let mut proc_ctx = OperationContext::from_process(pid, Arc::clone(&proc_arc), None)
+                .expect("process-backed context");
+            proc_ctx.has_cap_sys_admin = true;
+            let gen_before = proc_arc.lock().fs.state().generation;
+
+            // Start a concurrent `shutdown_all_filesystems()` that parks inside
+            // `/old`'s `shutdown_sync`, forcing `umount2` to first rebind the
+            // process-backed context's redirected handles AND then hit
+            // `BatchClaim::WaitReboot` and retry with `context.revalidate()`.
+            TEST_UMOUNT_WAIT_REBOOT_COUNT.store(0, Ordering::Release);
+            let vfs_reb = Arc::clone(&vfs_pb);
+            let t_reboot = std::thread::spawn(move || {
+                vfs_reb.shutdown_sync_all_filesystems();
+            });
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !entered_reboot.load(Ordering::Acquire) {
+                assert!(
+                    std::time::Instant::now() < dl,
+                    "timed out waiting for reboot sweep on /old"
+                );
+                std::thread::yield_now();
+            }
+            let vfs_um = Arc::clone(&vfs_pb);
+            let t_umount = std::thread::spawn(move || {
+                vfs_um.umount2_syscall_with_context("/old", 0, true, Some(proc_ctx))
+            });
+            let dl2 = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while TEST_UMOUNT_WAIT_REBOOT_COUNT.load(Ordering::Acquire) == 0 {
+                assert!(
+                    std::time::Instant::now() < dl2,
+                    "timed out waiting for umount2 WaitReboot after rebind"
+                );
+                std::thread::yield_now();
+            }
+            release_reboot.store(true, Ordering::Release);
+            // lint-fallible: INFALLIBLE-OK(hosted unit test)
+            t_reboot.join().expect("reboot thread join");
+            // lint-fallible: INFALLIBLE-OK(hosted unit test)
+            let um_res = t_umount.join().expect("umount thread join");
+            assert!(
+                !timeout_hit.load(Ordering::Acquire),
+                "reboot hook timed out"
+            );
+            assert_eq!(
+                um_res,
+                Ok(()),
+                "process-backed umount2 must succeed across rebind + WaitReboot retry"
+            );
+            assert!(
+                proc_arc.lock().fs.state().generation > gen_before,
+                "rebind_redirected_fs_handles_locked must have advanced process FsContext generation"
+            );
+            proc_arc
+                .lock()
+                .fs
+                .replace(kernel_core::fs_context::FsContextState::empty());
+        }
+
+        // 2) A16 / B9: Explicit `mount_fd` pinned to a descendant mount
+        //    `/parent/child` in a private mount namespace must return `ESTALE`
+        //    once `/parent` is lazily detached (`MNT_DETACH`) AND must CONTINUE
+        //    returning `ESTALE` even after the private mount namespace is
+        //    destroyed (`owner_table()` becomes `None`).
         let vfs2 = fixture();
-        let cap_ctx = || {
+        let priv_ns = MountNamespace::new_child(Arc::clone(&ROOT_MNT_NAMESPACE)).expect("priv ns");
+        vfs2.materialize_namespace(&priv_ns)
+            .expect("materialize priv ns");
+        let priv_cap_ctx = |ns_ref: &Arc<MountNamespace>| {
+            let mut ctx = vfs2.trusted_context(ns_ref).expect("trusted priv ctx");
+            ctx.cap_effective = (1u64 << 1) | (1u64 << 2) | (1u64 << 21);
+            ctx.has_cap_sys_admin = true;
+            ctx
+        };
+        let root_cap_ctx = || {
             let mut ctx = context_at(&vfs2, "/", "/", 0);
             ctx.cap_effective = (1u64 << 1) | (1u64 << 2) | (1u64 << 21);
             ctx.has_cap_sys_admin = true;
             ctx
         };
-        let ns = Arc::clone(cap_ctx().mount_namespace());
         vfs2.create_trusted("/parent", FileMode::directory(0o755))
             .expect("mkdir /parent");
         let parent_fs = RamFs::try_new().expect("parent ramfs");
@@ -30155,8 +30705,8 @@ mod tests {
                 &topology::write().setup(0, 0),
             )
             .expect("mkdir child");
-        vfs2.mount_in_namespace(&ns, "/parent", parent_fs)
-            .expect("mount /parent");
+        vfs2.mount_in_namespace(&priv_ns, "/parent", parent_fs)
+            .expect("mount /parent in priv ns");
         let child_fs = RamFs::try_new().expect("child ramfs");
         child_fs
             .create(
@@ -30166,8 +30716,8 @@ mod tests {
                 &topology::write().setup(0, 0),
             )
             .expect("create leaf");
-        vfs2.mount_in_namespace(&ns, "/parent/child", child_fs)
-            .expect("mount /parent/child");
+        vfs2.mount_in_namespace(&priv_ns, "/parent/child", child_fs)
+            .expect("mount /parent/child in priv ns");
 
         let (c_fs, c_ino, c_gen, _) = vfs2
             .export_file_handle_using(
@@ -30176,7 +30726,7 @@ mod tests {
                 true,
                 false,
                 true,
-                &cap_ctx(),
+                &priv_cap_ctx(&priv_ns),
             )
             .expect("export /parent/child/leaf");
         let pinned_child_mount = vfs2
@@ -30184,7 +30734,7 @@ mod tests {
                 "/parent/child",
                 ResolveFlags::empty(),
                 FinalLink::Follow,
-                &cap_ctx(),
+                &priv_cap_ctx(&priv_ns),
             )
             .expect("lookup /parent/child")
             .mount;
@@ -30195,15 +30745,20 @@ mod tests {
                 c_ino,
                 c_gen,
                 OpenFlags::O_RDONLY,
-                cap_ctx(),
+                priv_cap_ctx(&priv_ns),
             )
             .expect("reopen with live child mount_fd succeeds before detach");
         drop(ok_fd);
 
-        // Detach `/parent` (lazily removing `/parent/child` from the namespace
-        // while keeping `pinned_child_mount` alive via the retained handle).
-        vfs2.umount2_syscall_with_context("/parent", MNT_DETACH, true, Some(cap_ctx()))
-            .expect("MNT_DETACH /parent");
+        // Detach `/parent` (lazily removing `/parent/child` from the private
+        // namespace while keeping `pinned_child_mount` alive via the retained handle).
+        vfs2.umount2_syscall_with_context(
+            "/parent",
+            MNT_DETACH,
+            true,
+            Some(priv_cap_ctx(&priv_ns)),
+        )
+        .expect("MNT_DETACH /parent");
         assert_eq!(
             vfs2.open_exported_file_handle_using(
                 Some(Arc::clone(&pinned_child_mount)),
@@ -30211,11 +30766,34 @@ mod tests {
                 c_ino,
                 c_gen,
                 OpenFlags::O_RDONLY,
-                cap_ctx(),
+                priv_cap_ctx(&priv_ns),
             )
             .err(),
             Some(SyscallError::ESTALE),
             "explicit mount_fd on lazily detached descendant must return ESTALE"
+        );
+
+        // Now destroy the private mount namespace so `pinned_child_mount.owner_table()`
+        // returns `None`: reopening with `pinned_child_mount` must STILL return `ESTALE`!
+        let priv_ns_id = priv_ns.id();
+        drop(priv_ns);
+        vfs2.remove_namespace_id(priv_ns_id);
+        assert!(
+            pinned_child_mount.owner_table().is_none(),
+            "destroyed private namespace table must drop weak owner_table"
+        );
+        assert_eq!(
+            vfs2.open_exported_file_handle_using(
+                Some(Arc::clone(&pinned_child_mount)),
+                c_fs,
+                c_ino,
+                c_gen,
+                OpenFlags::O_RDONLY,
+                root_cap_ctx(),
+            )
+            .err(),
+            Some(SyscallError::ESTALE),
+            "detached descendant mount_fd must remain ESTALE after owning namespace destruction"
         );
         drop(pinned_child_mount);
         vfs2.drain_pending_fs_shutdowns();
