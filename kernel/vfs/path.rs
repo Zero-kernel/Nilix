@@ -492,6 +492,35 @@ impl FsLifecycle {
         }
     }
 
+    /// Revert a failed ordinary unmount from `FINALIZING` to `PENDING(0)` when
+    /// every namespace owning a victim mount was destroyed during unlocked
+    /// `shutdown_sync()`. Increments `pending_counter` so deferred drain retries
+    /// shutdown cleanly with zero phantom `ACTIVE` owner.
+    pub(crate) fn abort_finalizing_to_pending(&self) -> bool {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let phase = cur & LIFECYCLE_PHASE_MASK;
+            if phase != LIFECYCLE_PHASE_FINALIZING {
+                return false;
+            }
+            let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
+            let published_bit = cur & LIFECYCLE_PUBLISHED_BIT;
+            let next = LIFECYCLE_PHASE_PENDING | reboot_bit | published_bit;
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    if let Some(ref counter) = self.pending_counter {
+                        counter.inc();
+                    }
+                    return true;
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     /// Commit terminal finalization (`FINALIZING(_) -> FINALIZED(0)`). Caller
     /// must call [`Self::notify_waiters`] after releasing topology and registry locks.
     pub(crate) fn complete_finalizing(&self) {

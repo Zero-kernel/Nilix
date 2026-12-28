@@ -86,9 +86,10 @@ pub(crate) fn validate_rcu_walk(seq: u64) -> bool {
     TOPOLOGY_SEQ.load(Ordering::Relaxed) == seq
 }
 
-/// RAII read guard over `TOPOLOGY`. Releasing the guard triggers a bounded,
-/// non-blocking handoff check for any deferred global-VFS namespace retirement
-/// queued while readers held `TOPOLOGY`.
+/// RAII read guard over `TOPOLOGY`. Releasing the guard runs an uncapped,
+/// non-blocking post-unlock handoff loop until global deferred namespace
+/// retirements are clear or another active `TOPOLOGY` holder takes
+/// responsibility upon its own guard drop.
 pub(crate) struct ReadGuard {
     lock: Option<RwLockReadGuard<'static, ()>>,
 }
@@ -577,6 +578,23 @@ impl<T: ?Sized> Retirement<T> {
             _charge: charge,
         })
         .map_err(|_| FsError::NoMem)
+    }
+
+    /// Return `true` iff zero deferred holds are active, no drain is running,
+    /// and no retired edges remain queued.
+    #[inline]
+    pub(crate) fn is_idle(&self) -> bool {
+        let state = self.state.lock();
+        state.holds == 0 && !state.draining && state.head.is_none()
+    }
+
+    /// Spin outside all topology and mount-view locks until every active
+    /// deferred hold and pending retired edge has finished draining.
+    /// Caller MUST NOT hold `TOPOLOGY` or any `MountView` lock.
+    pub(crate) fn wait_until_drained(&self) {
+        while !self.is_idle() {
+            core::hint::spin_loop();
+        }
     }
 
     fn retire(&self, mut link: Box<Link<T>>) {
