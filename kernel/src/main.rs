@@ -1480,12 +1480,11 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     kernel_core::register_timer_callback(kernel_core::workqueue::workqueue_timer_tick)
         .expect("Workqueue timer callback slots exhausted");
     kernel_core::scheduler_hook::register_orphan_dispatch(vfs::ext2::dispatch_released_orphans);
+    kernel_core::scheduler_hook::register_loop_autoclear_dispatch(
+        vfs::loopdev::dispatch_deferred_autoclears,
+    );
     kernel_core::register_soft_progress_callback(vfs::devfs::drain_pending_drm_flip)
         .expect("DRM vblank deferred flip callback slots exhausted");
-    kernel_core::register_soft_progress_callback(
-        vfs::loopdev::drain_deferred_autoclears_soft_progress,
-    )
-    .expect("Loop autoclear deferred progress callback slots exhausted");
     kernel_core::register_timer_callback(vfs::devfs::drm_vblank_timer_tick_irq)
         .expect("DRM vblank timer callback slots exhausted");
     net::register_net_rx_softirq_hook(kernel_core::request_soft_progress_from_irq);

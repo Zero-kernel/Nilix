@@ -7371,14 +7371,26 @@ mod tests {
             let _ = tx_r.send(res);
         });
 
-        let swap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while dm.capacity_sectors() != 16 {
-            assert!(
-                std::time::Instant::now() < swap_deadline,
-                "live reload failed to publish generation B"
-            );
-            std::thread::yield_now();
-        }
+        let dm_wait = Arc::clone(&dm);
+        let (tx_swap, rx_swap) = std::sync::mpsc::channel();
+        let t_swap = std::thread::spawn(move || {
+            let swap_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while dm_wait.capacity_sectors() != 16 {
+                if std::time::Instant::now() >= swap_deadline {
+                    let _ = tx_swap.send(false);
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            let _ = tx_swap.send(true);
+        });
+        assert!(
+            rx_swap
+                .recv_timeout(std::time::Duration::from_secs(6))
+                .expect("watchdog: capacity_sectors probe timed out"),
+            "live reload failed to publish generation B"
+        );
+        t_swap.join().expect("join swap waiter");
 
         // While generation A's write is STILL stalled:
         // 1) Ordinary I/O on generation B (including the grown sector 12) MUST
@@ -7544,15 +7556,26 @@ mod tests {
             let res = dm_r.reload_inactive_table();
             let _ = tx_r.send(res);
         });
-        let susp_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut probe_buf = [0u8; 512];
-        while dm.read_sync(1, &mut probe_buf) != Err(BlockError::Suspended) {
-            assert!(
-                std::time::Instant::now() < susp_deadline,
-                "ro downgrade reload failed to quiesce admission"
-            );
-            std::thread::yield_now();
-        }
+        let dm_susp = Arc::clone(&dm);
+        let (tx_s, rx_s) = std::sync::mpsc::channel();
+        let t_s = std::thread::spawn(move || {
+            let susp_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut probe_buf = [0u8; 512];
+            while dm_susp.read_sync(1, &mut probe_buf) != Err(BlockError::Suspended) {
+                if std::time::Instant::now() >= susp_deadline {
+                    let _ = tx_s.send(false);
+                    return;
+                }
+                std::thread::yield_now();
+            }
+            let _ = tx_s.send(true);
+        });
+        assert!(
+            rx_s.recv_timeout(std::time::Duration::from_secs(6))
+                .expect("watchdog: read_sync quiesce probe timed out"),
+            "ro downgrade reload failed to quiesce admission"
+        );
+        t_s.join().expect("join susp waiter");
         let dm_wprobe = Arc::clone(&dm);
         let (tx_wp, rx_wp) = std::sync::mpsc::channel();
         let t_wp = std::thread::spawn(move || {

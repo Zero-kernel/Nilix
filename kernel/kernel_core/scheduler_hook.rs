@@ -71,7 +71,7 @@ pub type ReschedCallback = fn(force: bool, origin: ReschedOrigin);
 
 /// 全局定时器回调列表（支持多个回调，按注册顺序依次调用）
 const MAX_TIMER_CALLBACKS: usize = 8;
-const MAX_DEFERRED_CALLBACKS: usize = 16;
+const MAX_DEFERRED_CALLBACKS: usize = 8;
 static TIMER_CBS: Mutex<CallbackSlots<MAX_TIMER_CALLBACKS>> = Mutex::new(CallbackSlots::new());
 static SOFT_PROGRESS_CBS: Mutex<CallbackSlots<MAX_DEFERRED_CALLBACKS>> =
     Mutex::new(CallbackSlots::new());
@@ -258,12 +258,14 @@ pub const DEFERRED_BIT_BALANCE_DUE: u32 = 1 << 10;
 pub const DEFERRED_BIT_SOFTIRQ: u32 = 1 << 11;
 pub(crate) const DEFERRED_BIT_IPC_RETIREMENT: u32 = 1 << 12;
 const DEFERRED_BIT_ORPHAN_DISPATCH: u32 = 1 << 13;
+const DEFERRED_BIT_LOOP_AUTOCLEAR: u32 = 1 << 14;
 pub(crate) const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
 const DEFERRED_WORK_CLEAR_MASK: u32 = !DEFERRED_BIT_NOT_READY;
 
 // A first workqueue submission can start or wait for an executor. Dispatch
 // only from a full process-context boundary, never from IRQ/soft progress.
 static ORPHAN_DISPATCH: Once<fn()> = Once::new();
+static LOOP_AUTOCLEAR_DISPATCH: Once<fn()> = Once::new();
 
 pub fn register_orphan_dispatch(dispatch: fn()) {
     ORPHAN_DISPATCH.call_once(|| dispatch);
@@ -271,6 +273,18 @@ pub fn register_orphan_dispatch(dispatch: fn()) {
 
 pub fn request_orphan_dispatch() {
     notify_deferred_work(DEFERRED_BIT_ORPHAN_DISPATCH);
+}
+
+/// Register the process-context deferred loop autoclear recovery callback.
+/// Runs strictly from full process-context boundaries (never IRQ/softirq/soft-progress)
+/// so workqueue re-enqueue and backing-filesystem teardown obey kernel context rules.
+pub fn register_loop_autoclear_dispatch(dispatch: fn()) {
+    LOOP_AUTOCLEAR_DISPATCH.call_once(|| dispatch);
+}
+
+/// Request process-context deferred loop autoclear recovery (lock-free, IRQ-safe).
+pub fn request_loop_autoclear_dispatch() {
+    notify_deferred_work(DEFERRED_BIT_LOOP_AUTOCLEAR);
 }
 
 /// Mark one or more coalesced deferred-work bits pending (`SeqCst`).
@@ -701,6 +715,11 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
     }
     if claimed_bits & (DEFERRED_BIT_ORPHAN_DISPATCH | DEFERRED_BIT_PERIODIC_TICK) != 0 {
         if let Some(dispatch) = ORPHAN_DISPATCH.get() {
+            dispatch();
+        }
+    }
+    if claimed_bits & (DEFERRED_BIT_LOOP_AUTOCLEAR | DEFERRED_BIT_PERIODIC_TICK) != 0 {
+        if let Some(dispatch) = LOOP_AUTOCLEAR_DISPATCH.get() {
             dispatch();
         }
     }

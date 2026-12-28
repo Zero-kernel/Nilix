@@ -840,6 +840,13 @@ impl PartitionBlockDevice {
         g.retired = false;
     }
 
+    /// Return `true` iff this partition currently has at least one active open,
+    /// mount, or DM holder reference (non-mutating eligibility probe; callers
+    /// must still call [`Self::try_begin_retire`] before committing teardown).
+    pub fn has_open_holders(&self) -> bool {
+        self.holder_gate.lock().open_holders > 0
+    }
+
     /// Return `true` iff this partition has been retired by a live rescan.
     pub fn is_retired(&self) -> bool {
         self.holder_gate.lock().retired
@@ -1055,6 +1062,10 @@ impl BlockDevice for PartitionBlockDevice {
     }
 }
 
+/// Named list of staged `(partition_name, device)` pairs constructed during a
+/// transactional partition rescan.
+pub type StagedPartitionDevices = Vec<(String, Arc<dyn BlockDevice>)>;
+
 /// Construct validated staged `(name, device)` pairs for `descs` without modifying
 /// [`crate::BLOCK_REGISTRY`]. Each staged partition starts closed to opens, mounts,
 /// and I/O until [`PartitionBlockDevice::publish`] is called after all registrations
@@ -1062,7 +1073,7 @@ impl BlockDevice for PartitionBlockDevice {
 pub fn build_staged_partition_devices(
     parent: &Arc<dyn BlockDevice>,
     descs: Vec<PartitionDescriptor>,
-) -> Result<Vec<(String, Arc<dyn BlockDevice>)>, BlockError> {
+) -> Result<StagedPartitionDevices, BlockError> {
     let geom = parent.geometry()?;
     build_staged_partition_devices_for_geometry(parent, geom, descs)
 }
@@ -1074,8 +1085,8 @@ pub fn build_staged_partition_devices_for_geometry(
     parent: &Arc<dyn BlockDevice>,
     geom: BlockGeometry,
     descs: Vec<PartitionDescriptor>,
-) -> Result<Vec<(String, Arc<dyn BlockDevice>)>, BlockError> {
-    let mut built: Vec<(String, Arc<dyn BlockDevice>)> = Vec::new();
+) -> Result<StagedPartitionDevices, BlockError> {
+    let mut built: StagedPartitionDevices = Vec::new();
     built
         .try_reserve_exact(descs.len())
         .map_err(|_| BlockError::NoMem)?;
