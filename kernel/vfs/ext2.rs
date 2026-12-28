@@ -31437,7 +31437,6 @@ mod ext2_fastpath_tests {
             crate::manager::sync_acct_target_handle(acct_handle)
                 .expect("sync detached accounting target");
         }
-        drop(acct_fd);
 
         // Snapshot durable on-disk bytes BEFORE dropping `keep_fd` or `vfs`
         // (simulating immediate hardware power-off after `kacctd` retires the
@@ -31457,6 +31456,58 @@ mod ext2_fastpath_tests {
         );
         assert_eq!(pacct_ino.stat().unwrap().size, 64);
 
-        drop((pacct_ino, verify_root, verify_fs, keep_fd, vfs));
+        // Fault-injection control: when the backing device starts failing writes
+        // after a buffered append succeeds, `sync_acct_target_handle` MUST surface
+        // an error (observed by `AcctTarget::drop` -> `AcctStats::sync_errors`).
+        {
+            let acct_handle = acct_fd
+                .as_any()
+                .downcast_ref::<crate::traits::FileHandle>()
+                .expect("FileHandle");
+            assert_eq!(
+                crate::manager::append_acct_record_to_handle(acct_handle, &[0x5Au8; 64]),
+                Ok(64)
+            );
+            dev.fail_writes.store(true, Ordering::SeqCst);
+            assert!(
+                crate::manager::sync_acct_target_handle(acct_handle).is_err(),
+                "writeback failure during detached target sync must return Err"
+            );
+            dev.fail_writes.store(false, Ordering::SeqCst);
+        }
+        drop(acct_fd);
+
+        // Identity-checked coredump unlink control: `unlink_if_same_inode_with_context`
+        // MUST refuse to unlink a replacement file with a different inode number,
+        // while unlinking when `(fs_id, ino)` matches.
+        let rdir = root_ramfs.root_inode();
+        let repl = {
+            let topology = crate::topology::write();
+            let ctx = topology.setup(0, 0);
+            root_ramfs
+                .create(&rdir, "core.test", FileMode::regular(0o600), &ctx)
+                .expect("create /core.test")
+        };
+        let wrong_ctx = vfs.trusted_context(root_ns).expect("unlink ctx 1");
+        vfs.unlink_if_same_inode_with_context(
+            "/core.test",
+            repl.fs_id(),
+            repl.ino().wrapping_add(1),
+            wrong_ctx,
+        )
+        .expect("mismatched unlink is a no-op");
+        assert!(
+            root_ramfs.lookup(&rdir, "core.test").is_ok(),
+            "identity-checked unlink must preserve replacement file with different inode"
+        );
+        let right_ctx = vfs.trusted_context(root_ns).expect("unlink ctx 2");
+        vfs.unlink_if_same_inode_with_context("/core.test", repl.fs_id(), repl.ino(), right_ctx)
+            .expect("matching unlink succeeds");
+        assert!(
+            root_ramfs.lookup(&rdir, "core.test").is_err(),
+            "identity-checked unlink must remove file when (fs_id, ino) matches"
+        );
+
+        drop((repl, rdir, pacct_ino, verify_root, verify_fs, keep_fd, vfs));
     }
 }

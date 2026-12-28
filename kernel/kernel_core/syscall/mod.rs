@@ -6272,7 +6272,7 @@ fn syscall_dispatcher_full(
                     }
                     ptrace::PtraceSyscallEntryOutcome::Fatal(exit_code) => {
                         increment_counter(TraceCounter::SyscallExit, 1);
-                        terminate_self_and_halt(pid, exit_code);
+                        crate::process::terminate_pending_exit_and_halt(pid, exit_code);
                     }
                 }
             } else {
@@ -7938,7 +7938,7 @@ fn finish_syscall_tail_raw(
                     ptrace::maybe_ptrace_syscall_exit_stop(pid, &mut ret_val, &mut restart_nr)
                 {
                     increment_counter(TraceCounter::SyscallExit, 1);
-                    terminate_self_and_halt(pid, exit_code);
+                    crate::process::terminate_pending_exit_and_halt(pid, exit_code);
                 }
             }
         }
@@ -7997,7 +7997,7 @@ fn finish_syscall_tail_raw(
                             &mut no_restart,
                         ) {
                             increment_counter(TraceCounter::SyscallExit, 1);
-                            terminate_self_and_halt(pid, exit_code);
+                            crate::process::terminate_pending_exit_and_halt(pid, exit_code);
                         }
                     }
                     if let Some(handoff_arc) = get_process(pid) {

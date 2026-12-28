@@ -9589,6 +9589,16 @@ impl Vfs {
         must_dir: Option<bool>,
         context: OperationContext,
     ) -> Result<(), FsError> {
+        self.unlink_using_inner(input, must_dir, None, context)
+    }
+
+    fn unlink_using_inner(
+        &self,
+        input: &str,
+        must_dir: Option<bool>,
+        expected_inode: Option<(u64, u64)>,
+        context: OperationContext,
+    ) -> Result<(), FsError> {
         let plan_locks = |locks: &mut path::ViewLock<'_>| {
             let (parent, name, trailing) = path::resolve_parent_locks(&context, locks, input)?;
             let blocking = parent.mount.fs.is_userspace_blocking();
@@ -9751,6 +9761,14 @@ impl Vfs {
             let mount_id = current.mount.id;
             let parent_ino = current.inode.ino();
             let victim_ino = current_victim.ino();
+            // Identity-checked unlink (used by coredump cleanup): under the
+            // topology write lock, refuse to remove the entry if `input` was
+            // replaced by a different file since our descriptor was created.
+            if let Some((exp_fs_id, exp_ino)) = expected_inode {
+                if fs_id != exp_fs_id || victim_ino != exp_ino {
+                    return Ok(());
+                }
+            }
             let victim_stat = current_victim.stat().ok();
             let victim_is_dir = victim_stat.as_ref().is_some_and(|s| s.mode.is_dir());
             let last_link = victim_stat.as_ref().is_some_and(|s| s.nlink <= 1);
@@ -9807,6 +9825,36 @@ impl Vfs {
     }
     pub fn unlink(&self, name: &str, must_dir: Option<bool>) -> Result<(), FsError> {
         self.unlink_using(name, must_dir, OperationContext::current_for_path(name)?)
+    }
+    /// Atomically unlink `name` ONLY if the resolved non-directory child still
+    /// matches `(expected_fs_id, expected_ino)` under the topology write lock.
+    pub fn unlink_if_same_inode(
+        &self,
+        name: &str,
+        expected_fs_id: u64,
+        expected_ino: u64,
+    ) -> Result<(), FsError> {
+        self.unlink_using_inner(
+            name,
+            Some(false),
+            Some((expected_fs_id, expected_ino)),
+            OperationContext::current_for_path(name)?,
+        )
+    }
+    #[cfg(test)]
+    pub(crate) fn unlink_if_same_inode_with_context(
+        &self,
+        name: &str,
+        expected_fs_id: u64,
+        expected_ino: u64,
+        context: OperationContext,
+    ) -> Result<(), FsError> {
+        self.unlink_using_inner(
+            name,
+            Some(false),
+            Some((expected_fs_id, expected_ino)),
+            context,
+        )
     }
     pub fn unlink_trusted(&self, name: &str, must_dir: Option<bool>) -> Result<(), FsError> {
         self.unlink_using(name, must_dir, self.trusted_context(&ROOT_MNT_NAMESPACE)?)

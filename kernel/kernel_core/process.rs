@@ -9220,11 +9220,12 @@ pub struct ThreadGroup {
     /// Single-winner atomic claim preventing concurrent SMP sibling threads from
     /// racing to write duplicate core dumps on the same thread group.
     core_dump_claimed: AtomicBool,
-    /// Fatal signal recorded for the thread group (propagated to leader on exit
-    /// so `wait4`/`waitid` observes `WIFSIGNALED`/`WCOREDUMP` even if a non-leader crashed).
-    group_term_sig: core::sync::atomic::AtomicU8,
-    /// True iff a core dump succeeded for this thread group.
-    group_core_dumped: AtomicBool,
+    /// Packed atomic termination outcome: bits `0..7` hold the winning fatal
+    /// signal (`0..=64`), bit `7` (`0x80`) holds `core_dumped`. Packing both
+    /// into a single `AtomicU8` guarantees zero torn reads and atomic
+    /// compare-exchange commits that can never overwrite a previously
+    /// established distinct fatal signal (e.g. concurrent `SIGKILL`).
+    group_term_outcome: core::sync::atomic::AtomicU8,
     /// Accumulated user/system ticks (ms) from already-exited non-leader threads in this group.
     exited_utime_ticks: core::sync::atomic::AtomicU32,
     exited_stime_ticks: core::sync::atomic::AtomicU32,
@@ -9313,8 +9314,7 @@ impl ThreadGroup {
             ctty: AtomicU64::new(0),
             job_wait_state: AtomicU64::new(0),
             core_dump_claimed: AtomicBool::new(false),
-            group_term_sig: core::sync::atomic::AtomicU8::new(0),
-            group_core_dumped: AtomicBool::new(false),
+            group_term_outcome: core::sync::atomic::AtomicU8::new(0),
             exited_utime_ticks: core::sync::atomic::AtomicU32::new(0),
             exited_stime_ticks: core::sync::atomic::AtomicU32::new(0),
             children_utime_ticks: core::sync::atomic::AtomicU32::new(0),
@@ -9364,8 +9364,7 @@ impl ThreadGroup {
         self.ctty.store(0, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
         self.core_dump_claimed.store(false, Ordering::Release);
-        self.group_term_sig.store(0, Ordering::Release);
-        self.group_core_dumped.store(false, Ordering::Release);
+        self.group_term_outcome.store(0, Ordering::Release);
         self.exited_utime_ticks.store(0, Ordering::Release);
         self.exited_stime_ticks.store(0, Ordering::Release);
         self.children_utime_ticks.store(0, Ordering::Release);
@@ -9785,12 +9784,44 @@ impl ThreadGroup {
             .is_ok()
     }
 
-    /// Record the thread group's core-dump outcome so the leader zombie exposes
-    /// `WIFSIGNALED | WCOREDUMP` / `CLD_DUMPED` even when a non-leader crashed.
+    /// Record the thread group's core-dump outcome unconditionally (used by
+    /// unit tests and explicit callers that own the winning signal).
     #[inline]
     pub fn record_coredump_outcome(&self, sig: u32, dumped: bool) {
-        self.group_core_dumped.store(dumped, Ordering::Release);
-        self.group_term_sig.store(sig as u8, Ordering::Release);
+        let encoded = ((sig as u8) & 0x7f) | if dumped { 0x80 } else { 0 };
+        self.group_term_outcome.store(encoded, Ordering::Release);
+    }
+
+    /// Atomically commit `(sig, dumped = true)` ONLY when no distinct fatal
+    /// signal has already been established on this thread group (current value
+    /// is `0` or `sig & 0x7f`). Returns `false` if a distinct signal (e.g.
+    /// concurrent `SIGKILL` or `SIGTERM`) already won, preserving it intact.
+    #[inline]
+    pub fn try_record_coredump_outcome(&self, sig: u32) -> bool {
+        let sig_byte = (sig as u8) & 0x7f;
+        if sig_byte == 0 {
+            return false;
+        }
+        let target = sig_byte | 0x80;
+        let mut cur = self.group_term_outcome.load(Ordering::Acquire);
+        loop {
+            let cur_sig = cur & 0x7f;
+            if cur_sig != 0 && cur_sig != sig_byte {
+                return false;
+            }
+            if cur == target {
+                return true;
+            }
+            match self.group_term_outcome.compare_exchange_weak(
+                cur,
+                target,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Record a fatal terminating signal on the thread group if none has been
@@ -9798,17 +9829,23 @@ impl ThreadGroup {
     /// even when a non-leader died from a non-coredumping signal (e.g. `SIGPIPE`).
     #[inline]
     pub fn record_term_sig_if_unset(&self, sig: u32) {
-        let _ =
-            self.group_term_sig
-                .compare_exchange(0, sig as u8, Ordering::AcqRel, Ordering::Acquire);
+        let sig_byte = (sig as u8) & 0x7f;
+        if sig_byte == 0 {
+            return;
+        }
+        let _ = self.group_term_outcome.compare_exchange(
+            0,
+            sig_byte,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
     }
 
-    /// Read `(group_term_sig, group_core_dumped)` recorded for this thread group.
+    /// Read `(group_term_sig, group_core_dumped)` atomically from this thread group.
     #[inline]
     pub fn coredump_outcome(&self) -> (u32, bool) {
-        let sig = self.group_term_sig.load(Ordering::Acquire) as u32;
-        let dumped = self.group_core_dumped.load(Ordering::Acquire);
-        (sig, dumped)
+        let v = self.group_term_outcome.load(Ordering::Acquire);
+        ((v & 0x7f) as u32, (v & 0x80) != 0)
     }
 
     // ── N2.5: Process group, session, ctty, and job-control wait ledger ──
@@ -22869,7 +22906,7 @@ pub(crate) fn wait_for_job_control_resume_opts(pid: ProcessId, generation: u64, 
                     }
                     return;
                 }
-                terminate_self_and_halt(pid, code);
+                terminate_pending_exit_and_halt(pid, code);
             }
             StopBarrierState::Wait => {}
         }
@@ -39682,8 +39719,41 @@ mod cap_clone_reconcile_tests {
                 "established group-fatal SIGTERM must block thread-only SIGSYS coredump claim"
             );
 
+            // Control 3b (concurrent SIGKILL arrived AFTER `group_fatal` flipped
+            // to `true`, while `term_sig == 31` from thread-only seccomp and
+            // `group_term_sig == 9` from SIGKILL): MUST be rejected BEFORE
+            // claiming `core_dump_claimed`, AND atomic `try_record_coredump_outcome(31)`
+            // MUST refuse to overwrite `(9, false)`.
+            let neg_sigkill_race = make_dumpable_pcb(reg_pid, "sigkillr");
+            {
+                let mut p = neg_sigkill_race.lock();
+                prepare_thread_fatal_signal(&mut p, 31);
+                record_deferred_sigkill_locked(&mut p);
+                assert!(p.group_fatal);
+                assert_eq!(p.term_sig, 31);
+                assert_eq!(p.thread_group.coredump_outcome(), (9, false));
+            }
+            swap_slot(reg_pid, Arc::clone(&neg_sigkill_race));
+            assert!(!crate::coredump::maybe_write_coredump(reg_pid, 128 + 31));
+            assert!(
+                neg_sigkill_race.lock().thread_group.try_claim_coredump(),
+                "established SIGKILL (9) must reject SIGSYS (31) coredump BEFORE claim even when group_fatal == true"
+            );
+            assert!(
+                !neg_sigkill_race
+                    .lock()
+                    .thread_group
+                    .try_record_coredump_outcome(31),
+                "atomic try_record_coredump_outcome(31) must never overwrite established SIGKILL (9)"
+            );
+            assert_eq!(
+                neg_sigkill_race.lock().thread_group.coredump_outcome(),
+                (9, false)
+            );
+
             // Control 4 (positive): fresh PCB with matching `(term_sig == 11,
-            // exit_code == 139)` passes the guard and consumes `core_dump_claimed`.
+            // exit_code == 139)` passes the guard and consumes `core_dump_claimed`,
+            // and atomic `try_record_coredump_outcome(11)` succeeds cleanly.
             let pos_match = make_dumpable_pcb(reg_pid, "posmatch");
             {
                 let mut p = pos_match.lock();
@@ -39696,10 +39766,16 @@ mod cap_clone_reconcile_tests {
                 !pos_match.lock().thread_group.try_claim_coredump(),
                 "matching (term_sig == 11, exit_code == 139) must pass guard and claim coredump"
             );
+            assert!(pos_match
+                .lock()
+                .thread_group
+                .try_record_coredump_outcome(11));
+            assert_eq!(pos_match.lock().thread_group.coredump_outcome(), (11, true));
 
             // Control 5 (pending SIGQUIT = 3 core-dumping signal consumed via
-            // `take_pending_process_exit`): matching `exit_code == 131` passes the
-            // coredump guard and claims `core_dump_claimed`.
+            // `try_defer_pending_process_exit` -> `IrqExitDefer::Local(131)`):
+            // matching `exit_code == 131` passes the coredump guard and claims
+            // `core_dump_claimed` when routed through `terminate_pending_exit_and_halt`.
             let _emerg_reg = EmergencyPidGuard::capture(reg_pid);
             let pending_sigquit = make_dumpable_pcb(reg_pid, "sigquit");
             {
@@ -39710,11 +39786,23 @@ mod cap_clone_reconcile_tests {
                 assert!(post != FatalExitPost::None);
             }
             swap_slot(reg_pid, Arc::clone(&pending_sigquit));
-            assert_eq!(take_pending_process_exit(reg_pid), Some(131));
+            struct CurrentPidGuard(Option<ProcessId>);
+            impl Drop for CurrentPidGuard {
+                fn drop(&mut self) {
+                    set_current_pid(self.0);
+                }
+            }
+            let _cur_pid_guard = CurrentPidGuard(current_pid());
+            set_current_pid(Some(reg_pid));
+            assert_eq!(
+                try_defer_pending_process_exit(reg_pid),
+                IrqExitDefer::Local(131)
+            );
+            drop(_cur_pid_guard);
             let _ = crate::coredump::maybe_write_coredump(reg_pid, 131);
             assert!(
                 !pending_sigquit.lock().thread_group.try_claim_coredump(),
-                "pending SIGQUIT (131) with established term_sig == 3 must claim coredump"
+                "timer-consumed SIGQUIT (131) with established term_sig == 3 must claim coredump"
             );
 
             // Verify `has_pending_process_exit` vs `take_pending_process_exit`

@@ -2252,7 +2252,7 @@ extern "C" fn debug_handler(
                 }
             }
             kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
-                kernel_core::process::terminate_self_and_halt(pid, code);
+                kernel_core::process::terminate_pending_exit_and_halt(pid, code);
             }
         }
     }
@@ -2522,7 +2522,7 @@ extern "C" fn breakpoint_handler(
                     }
                 }
                 kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
-                    kernel_core::process::terminate_self_and_halt(pid, code);
+                    kernel_core::process::terminate_pending_exit_and_halt(pid, code);
                 }
             }
         }
@@ -3586,8 +3586,8 @@ extern "C" fn page_fault_handler(
             // SIGSEGV 的退出码为 128 + 11 = 139
             // Do NOT return after terminate — IRET would resume the
             // zombie on freed page tables. Halt loop prevents UAF.
-            // Use centralized terminate_self_and_halt().
-            kernel_core::process::terminate_self_and_halt(pid, 139);
+            // SIGSEGV (11 / 139) — explicit group-fatal signal termination.
+            kernel_core::process::terminate_group_with_signal_and_halt(pid, 11);
         }
 
         // Only the no-PID kernel panic may use the blocking diagnostic.
@@ -4749,8 +4749,9 @@ extern "C" fn timer_irq_exit_user(
         match kernel_core::process::try_defer_pending_process_exit(pid) {
             kernel_core::process::IrqExitDefer::Local(code) => {
                 // EOI and irq_exit are complete on the task's own stack.
-                // Keep the task schedulable through blocking file releases.
-                kernel_core::process::terminate_self_and_halt(pid, code);
+                // Keep the task schedulable through blocking file releases and
+                // attempt eligible core dumps for remotely delivered signals.
+                kernel_core::process::terminate_pending_exit_and_halt(pid, code);
             }
             kernel_core::process::IrqExitDefer::Queued => {
                 // Queue claim, pending consumption, and provisional
@@ -5042,7 +5043,7 @@ extern "C" fn timer_irq_exit_user(
                 }
                 kernel_core::syscall::PtraceTrapOutcome::Fatal(pid, code) => {
                     x86_interrupts::disable();
-                    kernel_core::process::terminate_self_and_halt(pid, code);
+                    kernel_core::process::terminate_pending_exit_and_halt(pid, code);
                 }
             }
         }

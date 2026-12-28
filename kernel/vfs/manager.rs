@@ -1405,8 +1405,10 @@ pub fn register_syscall_callbacks() {
                     .ok_or(SyscallError::EBADF)?;
                 let st = handle.inode().stat().map_err(fs_error_to_syscall)?;
                 if !st.mode.is_file() || st.nlink != 1 {
+                    let fs_id = handle.inode().fs_id();
+                    let ino = handle.inode().ino();
+                    let _ = VFS.unlink_if_same_inode(path, fs_id, ino);
                     drop(fd);
-                    let _ = VFS.unlink(path, Some(false));
                     return Err(SyscallError::EACCES);
                 }
                 Ok(fd)
@@ -1418,7 +1420,16 @@ pub fn register_syscall_callbacks() {
                     .ok_or(SyscallError::EBADF)?;
                 handle.write(buf).map_err(fs_error_to_syscall)
             },
-            unlink: |path| VFS.unlink(path, Some(false)).map_err(fs_error_to_syscall),
+            unlink: |path, fd| {
+                let handle = fd
+                    .as_any()
+                    .downcast_ref::<crate::traits::FileHandle>()
+                    .ok_or(SyscallError::EBADF)?;
+                let fs_id = handle.inode().fs_id();
+                let ino = handle.inode().ino();
+                VFS.unlink_if_same_inode(path, fs_id, ino)
+                    .map_err(fs_error_to_syscall)
+            },
         },
     );
     kernel_core::syscall::register_vfs_bpf_callbacks(kernel_core::syscall::VfsBpfCallbacks {

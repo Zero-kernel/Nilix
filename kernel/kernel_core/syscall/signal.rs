@@ -3427,13 +3427,13 @@ pub(super) fn finish_signal_tail_step(
             SignalTailStep::Done | SignalTailStep::ExecHandoff => return false,
             SignalTailStep::Exit(exit_code) => {
                 drop(proc_arc);
-                terminate_self_and_halt(pid, exit_code);
+                crate::process::terminate_pending_exit_and_halt(pid, exit_code);
             }
             SignalTailStep::PendingKill => {
                 // The PCB reference must not outlive the abandoned stack.
                 drop(proc_arc);
                 if let Some(code) = crate::process::take_pending_process_exit(pid) {
-                    terminate_self_and_halt(pid, code);
+                    crate::process::terminate_pending_exit_and_halt(pid, code);
                 }
                 poll_restore_sigmask_tail(pid);
                 return false;
@@ -3507,7 +3507,7 @@ pub(super) fn finish_signal_tail_step(
                         return false;
                     }
                     super::ptrace::PtraceSignalDecision::Fatal(exit_code) => {
-                        terminate_self_and_halt(pid, exit_code);
+                        crate::process::terminate_pending_exit_and_halt(pid, exit_code);
                     }
                     super::ptrace::PtraceSignalDecision::Deliver(_deliver_sig) => {
                         // Apply the tracer-selected signal on THIS exact thread
@@ -3634,7 +3634,7 @@ fn finish_signal_handler(
             }
             Err(()) => {
                 drop(proc_arc);
-                terminate_self_and_halt(pid, 128 + 11);
+                crate::process::terminate_group_with_signal_and_halt(pid, 11);
             }
         }
     }
@@ -3800,7 +3800,7 @@ fn finish_signal_handler(
     drop(proc_arc);
     if has_pending_kill {
         if let Some(code) = crate::process::take_pending_process_exit(pid) {
-            terminate_self_and_halt(pid, code);
+            crate::process::terminate_pending_exit_and_halt(pid, code);
         }
     }
     true
@@ -3838,7 +3838,7 @@ pub(super) fn deliver_seccomp_trap_signal(
             drop(proc);
             drop(proc_arc);
             if let Some(code) = crate::process::take_pending_process_exit(pid) {
-                terminate_self_and_halt(pid, code);
+                crate::process::terminate_pending_exit_and_halt(pid, code);
             }
             crate::process::terminate_group_with_signal_and_halt(pid, 31);
         }

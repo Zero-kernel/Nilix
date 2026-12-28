@@ -4477,7 +4477,7 @@ pub fn handle_ptrace_first_user_entry_stop(
         }
     }
     if let Some(code) = fatal_kill {
-        crate::process::terminate_self_and_halt(pid, code);
+        crate::process::terminate_pending_exit_and_halt(pid, code);
     }
     if let Some(creds_arc) = refresh_creds {
         let ruid = creds_arc.begin_authorization().read().uid;
@@ -4492,7 +4492,7 @@ pub fn handle_ptrace_first_user_entry_stop(
 
     match park_ring3_interrupt_stop(frame, rip, rflags, Ring3TrapKind::TimerIrq, false) {
         PtraceTrapOutcome::Fatal(p, code) => {
-            crate::process::terminate_self_and_halt(p, code);
+            crate::process::terminate_pending_exit_and_halt(p, code);
         }
         PtraceTrapOutcome::ResumedWithHandler => {
             let mut fpu_state = if let Some(proc_arc) = get_process(pid) {
@@ -4542,7 +4542,7 @@ pub fn handle_ptrace_first_user_entry_stop(
         }
     });
     if let Some(code) = post_fatal {
-        crate::process::terminate_self_and_halt(pid, code);
+        crate::process::terminate_pending_exit_and_halt(pid, code);
     }
 }
 

@@ -95,6 +95,9 @@ pub struct AcctStats {
     pub short_writes: u64,
     /// Subsequent records skipped for a session after a partial/misaligned write.
     pub poisoned_skips: u64,
+    /// Target retirement durability sync barriers (`fsync` / `shutdown_sync`)
+    /// that still failed after bounded transient retries.
+    pub sync_errors: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,17 +125,63 @@ struct AcctTarget {
     _charge: mm::HeapCharge,
 }
 
+/// Maximum retry attempts on transient admission/contention errors
+/// (`ENOMEM`/`EAGAIN`) during sleepable accounting target retirement sync.
+const ACCT_SYNC_TRANSIENT_RETRIES: usize = 3;
+
+/// Run a best-effort durability sync on a retiring accounting target outside
+/// `ACCT_STATE`, retrying boundedly on transient admission failures and
+/// recording persistent errors in `AcctStats::sync_errors` with rate-limited
+/// logging.
+fn sync_target_with<F>(fd: &FileDescriptor, mut sync_fn: F)
+where
+    F: FnMut(&FileDescriptor) -> Result<(), SyscallError>,
+{
+    let mut last_err = None;
+    for attempt in 0..=ACCT_SYNC_TRANSIENT_RETRIES {
+        match sync_fn(fd) {
+            Ok(()) => return,
+            Err(err @ (SyscallError::ENOMEM | SyscallError::EAGAIN))
+                if attempt < ACCT_SYNC_TRANSIENT_RETRIES =>
+            {
+                last_err = Some(err);
+                crate::scheduler_hook::cond_resched();
+            }
+            Err(err) => {
+                last_err = Some(err);
+                break;
+            }
+        }
+    }
+    if let Some(err) = last_err {
+        let count = {
+            let mut state = ACCT_STATE.lock();
+            state.stats.sync_errors = state.stats.sync_errors.saturating_add(1);
+            state.stats.sync_errors
+        };
+        if count <= 8 || count.is_power_of_two() {
+            klog_always!(
+                "acct: retiring target durability sync failed (err={:?}, sync_errors={})",
+                err,
+                count
+            );
+        }
+    }
+}
+
 impl Drop for AcctTarget {
     fn drop(&mut self) {
-        // Persist any buffered accounting writes through the descriptor's own
-        // pinned filesystem reference BEFORE releasing `self.fd` (and its
+        // Best-effort durability barrier through the descriptor's own pinned
+        // filesystem reference BEFORE releasing `self.fd` (and its
         // `MountWriterGuard`), so lazily detached mounts (`MNT_DETACH`) with
-        // other retained references still flush every drained record to media
-        // before rotation, `acct(NULL)`, or terminal shutdown power-off.
+        // other retained references flush drained records to media before
+        // rotation, `acct(NULL)`, or terminal shutdown power-off. Transient
+        // admission failures are retried boundedly; persistent failures are
+        // recorded in `AcctStats::sync_errors`.
         // Safe because the final `Arc<AcctTarget>` drops strictly from live
         // sleepable context (never in Zombie exit or under `ACCT_STATE`).
         if let Some(cbs) = VFS_ACCT_CALLBACKS.get() {
-            let _ = (cbs.sync)(&self.fd);
+            sync_target_with(&self.fd, cbs.sync);
         }
     }
 }
@@ -267,6 +316,7 @@ impl AcctState {
                 write_errors: 0,
                 short_writes: 0,
                 poisoned_skips: 0,
+                sync_errors: 0,
             },
         }
     }
@@ -1876,5 +1926,53 @@ mod tests {
         );
         assert_eq!(ACCT_STATE.lock().completed_seq, 2);
         assert_eq!(ACCT_STATE.lock().in_flight_seq, None);
+    }
+
+    #[test]
+    fn acct_target_sync_retry_and_error_telemetry() {
+        let _guard = ACCT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        reset_test_state();
+
+        let fd = FileDescriptor::try_new(
+            DummyAcctFile {
+                tag: 1,
+                drops: None,
+            },
+            mm::HeapClass::Vfs,
+        )
+        .expect("dummy fd");
+        // 1. Transient ENOMEM on first 2 attempts recovers cleanly on attempt 3
+        // with zero `sync_errors` recorded.
+        let mut attempts = 0usize;
+        sync_target_with(&fd, |_| {
+            attempts += 1;
+            if attempts < 3 {
+                Err(SyscallError::ENOMEM)
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(attempts, 3);
+        assert_eq!(stats().sync_errors, 0);
+
+        // 2. Persistent EIO after a successful append increments `sync_errors`
+        // immediately without retrying non-transient I/O errors.
+        let mut io_attempts = 0usize;
+        sync_target_with(&fd, |_| {
+            io_attempts += 1;
+            Err(SyscallError::EIO)
+        });
+        assert_eq!(io_attempts, 1);
+        assert_eq!(stats().sync_errors, 1);
+
+        // 3. Exhausted transient ENOMEM retries also increment `sync_errors`.
+        let mut oom_attempts = 0usize;
+        sync_target_with(&fd, |_| {
+            oom_attempts += 1;
+            Err(SyscallError::ENOMEM)
+        });
+        assert_eq!(oom_attempts, ACCT_SYNC_TRANSIENT_RETRIES + 1);
+        assert_eq!(stats().sync_errors, 2);
     }
 }
