@@ -5787,6 +5787,55 @@ mod tests {
         assert_qdisc_invariants(&qr);
         drop(qr);
 
+        // Verify GC compaction budget boundary (C-R8-m1): on a 5-expired-flow ns
+        // with capacity >= 16 (5 -> 4 crosses 4x threshold), `budget = 2` skips
+        // compaction (len 4 > remaining 1) and reclaims 2 flows without shrinking,
+        // while `budget = 5` reclaims 1 flow and spends the remaining 4 units
+        // compacting `ns.idle_heap` down cleanly.
+        for &(budget, expect_reclaimed, expect_compacted) in
+            &[(2usize, 2usize, false), (5, 1, true)]
+        {
+            let mut qb: FqPacingQdisc<()> = FqPacingQdisc::new(FqConfig::default());
+            let bns = 95u64;
+            for f in 0..16u64 {
+                let ts = if f < 5 { t0 + 2_000 } else { t0 };
+                qb.enqueue_for_ns(bns, f, (), 1000, 0, ts)
+                    .expect("seed budget fixture");
+                qb.dequeue(ts).expect("drain budget fixture");
+            }
+            // Reclaim the 11 earliest flows (`t0`), leaving 5 idle flows with cap >= 16.
+            assert_eq!(qb.gc_idle_flows_budgeted(t0, 64), 11);
+            let slot = qb.ns_lookup(bns).expect("bns slot");
+            let cap_before = ns_slot_ref(qb.ns_slots.as_slice(), slot)
+                .expect("bns")
+                .idle_heap
+                .capacity();
+            assert_eq!(ns_slot_ref(qb.ns_slots.as_slice(), slot).unwrap().flows, 5);
+            assert!(cap_before >= 16);
+
+            let got = qb.gc_idle_flows_budgeted(t0 + 2_000, budget);
+            assert_eq!(
+                got, expect_reclaimed,
+                "gc budget={budget} reclaimed mismatch"
+            );
+            let cap_after = ns_slot_ref(qb.ns_slots.as_slice(), slot)
+                .expect("bns after")
+                .idle_heap
+                .capacity();
+            if expect_compacted {
+                assert!(
+                    cap_after < cap_before && cap_after <= 8,
+                    "budget={budget} must compact ns.idle_heap ({cap_before} -> {cap_after})"
+                );
+            } else {
+                assert_eq!(
+                    cap_after, cap_before,
+                    "budget={budget} must skip compaction when remaining budget < idle_heap.len()"
+                );
+            }
+            assert_qdisc_invariants(&qb);
+        }
+
         // Also exercise 254 cooling flows + 2 expired flows with staggered
         // timestamps (`t0 + 1us` and `t0 + 2us`) replaced back-to-back before
         // draining either replacement, repeated 10x (A-R4-MINOR 2 / A-R5-MINOR 1):
