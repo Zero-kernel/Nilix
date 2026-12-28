@@ -437,7 +437,7 @@ pub(super) fn rseq_on_syscall_return(pid: ProcessId) {
         }
         Err(()) => {
             drop(proc_arc);
-            terminate_self_and_halt(pid, 128 + 11);
+            crate::process::terminate_group_with_signal_and_halt(pid, 11);
         }
     }
 }

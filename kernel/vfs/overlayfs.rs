@@ -163,6 +163,7 @@ impl OverlayLayer {
 pub struct OverlayFs {
     fs_id: u64,
     stack_depth: u8,
+    userspace_blocking: bool,
     config: OverlayConfig,
     upper: Option<OverlayLayer>,
     work: Option<OverlayLayer>,
@@ -381,6 +382,18 @@ pub struct OverlayInode {
     copyup_active: AtomicBool,
     inner: RwLock<OverlayInodeState>,
     _heap_charge: Option<HeapCharge>,
+}
+
+impl OverlayInode {
+    /// True if any backing layer of this overlay mount is a userspace-blocking
+    /// filesystem (FUSE, virtiofs, etc.). Fails closed (`true`) if the parent
+    /// `OverlayFs` has already been torn down.
+    pub(crate) fn is_userspace_backed(&self) -> bool {
+        let Some(fs) = self.fs.get().and_then(|w| w.upgrade()) else {
+            return true;
+        };
+        fs.is_userspace_blocking()
+    }
 }
 
 impl Drop for OverlayInode {
@@ -1022,9 +1035,17 @@ impl OverlayFs {
         .map_err(|_| FsError::NoMem)?;
         root.self_weak.call_once(|| Arc::downgrade(&root));
 
+        let layer_is_userspace_blocking = |layer: &OverlayLayer| {
+            layer.fs.is_userspace_blocking() || matches!(layer.fs.fs_type(), "fuse" | "virtiofs")
+        };
+        let userspace_blocking = upper.as_ref().is_some_and(layer_is_userspace_blocking)
+            || work.as_ref().is_some_and(layer_is_userspace_blocking)
+            || lowers.as_slice().iter().any(layer_is_userspace_blocking);
+
         let fs = Arc::try_new(Self {
             fs_id,
             stack_depth,
+            userspace_blocking,
             config,
             upper,
             work,
@@ -3485,6 +3506,18 @@ impl FileSystem for OverlayFs {
         self.upper.is_none()
     }
 
+    fn is_userspace_blocking(&self) -> bool {
+        self.userspace_blocking
+    }
+
+    fn supports_acct_target(&self) -> bool {
+        !self.userspace_blocking
+            && self
+                .upper
+                .as_ref()
+                .is_some_and(|u| u.fs.supports_acct_target())
+    }
+
     fn is_loop_backed(&self) -> bool {
         self.upper.as_ref().is_some_and(|u| u.fs.is_loop_backed())
             || self.lowers.as_slice().iter().any(|l| l.fs.is_loop_backed())
@@ -5549,6 +5582,64 @@ impl Inode for OverlayInode {
         let fs = self.upgrade_fs()?;
         let upper = fs.copy_up_data_standalone(self, false)?;
         upper.append_write_buffered(data)
+    }
+
+    fn append_write_aligned(&self, data: &[u8], align: u64) -> Result<(usize, u64), FsError> {
+        if self.file_type == FileType::Directory {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.upgrade_fs()?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
+        upper.append_write_aligned(data, align)
+    }
+
+    fn append_write_buffered_aligned(
+        &self,
+        data: &[u8],
+        align: u64,
+    ) -> Result<(usize, u64), FsError> {
+        if self.file_type == FileType::Directory {
+            return Err(FsError::IsDir);
+        }
+        let fs = self.upgrade_fs()?;
+        let upper = fs.copy_up_data_standalone(self, false)?;
+        upper.append_write_buffered_aligned(data, align)
+    }
+
+    fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {
+        let fs = self.upgrade_fs()?;
+        if fs.is_inherently_readonly() {
+            return Err(FsError::ReadOnly);
+        }
+        if !fs.supports_acct_target() {
+            return Err(FsError::PermDenied);
+        }
+        // Inspect the active upper inode (if already copied up) without
+        // mutating or triggering copy-up for a lower-only or metacopy file;
+        // verify that the logical `size + record_len` fits within the upper
+        // filesystem's representable file-size ceiling BEFORE writable open
+        // can trigger persistent data copy-up.
+        let (upper, is_metacopy) = {
+            let guard = self.inner.read();
+            (guard.upper.clone(), guard.metacopy)
+        };
+        let needs_logical_size_check = upper.is_none() || is_metacopy;
+        if let Some(up) = upper {
+            if crate::traits::inode_is_write_blocked(up.as_ref()) {
+                return Err(FsError::Busy);
+            }
+            up.check_acct_appendable(record_len)?;
+        }
+        if needs_logical_size_check {
+            if let Some(ref upper_layer) = fs.upper {
+                let cur_size = self.stat()?.size;
+                let end = cur_size.checked_add(record_len).ok_or(FsError::Invalid)?;
+                if end > upper_layer.fs.max_acct_file_size() {
+                    return Err(FsError::Invalid);
+                }
+            }
+        }
+        Ok(())
     }
 
     fn truncate(&self, len: u64) -> Result<(), FsError> {

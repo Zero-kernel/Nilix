@@ -897,7 +897,9 @@ pub unsafe fn probe_uffd_wp_fault(pid: ProcessId, fault_addr: usize) -> UffdWpPr
 
 #[inline]
 fn interruptible_uffd_should_abort(pid: ProcessId) -> bool {
-    crate::process::wait_should_abort(pid) || crate::signal::pending_fatal_signal(pid).is_some()
+    crate::process::wait_should_abort(pid)
+        || crate::process::has_pending_process_exit(pid)
+        || crate::signal::pending_fatal_signal(pid).is_some()
 }
 
 /// Syscall-safe, interruptible variant of [`handle_userfault_block`] for
@@ -1288,12 +1290,23 @@ pub fn handle_userfault_block(
     match handle_userfault_block_for_syscall(pid, Arc::clone(&uffd), page_va, is_write, is_wp) {
         Ok(()) => Ok(()),
         Err(SyscallError::EINTR) => {
+            // Handle pending ordinary `exit_group(code)` requests BEFORE checking
+            // `pending_fatal_signal()` (which synthesizes `SIGKILL` whenever
+            // `pending_kill` is set) so an ordinary group exit never turns into a
+            // false SIGKILL accounting/wait outcome.
+            if let Some(code) = crate::process::take_pending_process_exit(pid) {
+                drop(uffd);
+                crate::process::terminate_pending_exit_and_halt(pid, code);
+            }
             // Fatal signals / `cgroup.kill` take precedence over `exec_handoff`.
             // Waiter, PollWaitGuard, and any unread event were already cleaned
             // up before `handle_userfault_block_interruptible` returned.
             if let Some(sig) = crate::signal::pending_fatal_signal(pid) {
                 drop(uffd);
-                crate::process::terminate_group_self_and_halt(pid, 128 + sig as i32);
+                if let Some(code) = crate::process::take_pending_process_exit(pid) {
+                    crate::process::terminate_pending_exit_and_halt(pid, code);
+                }
+                crate::process::terminate_group_with_signal_and_halt(pid, sig as u8);
             }
             // Sibling `exec_handoff` aborted the wait; return `Ok(())` so `#PF`
             // redirects Ring-3 `RIP` to the exec trampoline.
