@@ -802,11 +802,12 @@ pub(crate) struct MountState {
     /// Upstream master peer-group ID for slave and Linux shared+slave mounts
     /// (`0` when this mount does not receive propagation from a master group).
     pub master_group: AtomicU64,
-    /// Set while a mount is provisionally inserted during a multi-namespace
-    /// mount/bind propagation transaction before commit succeeds; excluded from
-    /// filesystem visibility snapshots (`visible_filesystems`,
-    /// `all_mounted_filesystems`, `try_all_mounted_filesystems`) until cleared.
-    pub tx_unpublished: AtomicBool,
+    /// Propagation transaction sequence number (`0` for non-transactional
+    /// mounts; non-zero `tx_seq` while provisionally inserted inside a
+    /// propagation transaction). Excluded from filesystem visibility snapshots
+    /// (`visible_filesystems`, `all_mounted_filesystems`,
+    /// `try_all_mounted_filesystems`) while `tx_seq > vfs.tx_committed_seq`.
+    pub tx_seq: AtomicU64,
     /// Two-step `MNT_EXPIRE` probe latch (cleared whenever a non-umount operation uses the mount).
     pub expire_marked: AtomicBool,
     /// Set when this mount is lazily detached (`MNT_DETACH`) or unmounted so `..`
@@ -857,7 +858,7 @@ pub(crate) struct MountState {
     _charge: HeapCharge,
 }
 
-fn allocate_peer_group_id() -> Result<u64, FsError> {
+pub(crate) fn allocate_peer_group_id() -> Result<u64, FsError> {
     NEXT_PEER_GROUP
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
         .map_err(|_| FsError::NoMem)
@@ -919,7 +920,7 @@ impl MountState {
             propagation: AtomicU32::new(propagation),
             peer_group: AtomicU64::new(peer_group),
             master_group: AtomicU64::new(0),
-            tx_unpublished: AtomicBool::new(false),
+            tx_seq: AtomicU64::new(0),
             expire_marked: AtomicBool::new(false),
             detached: AtomicBool::new(false),
             unlinked_from_ns: AtomicBool::new(false),
@@ -1530,6 +1531,15 @@ impl Mount {
                     .store(MOUNT_PROP_PRIVATE, Ordering::Release);
             }
         }
+    }
+
+    #[inline]
+    pub(crate) fn restore_propagation_state(&self, prop: u32, peer_group: u64, master_group: u64) {
+        self.state.peer_group.store(peer_group, Ordering::Release);
+        self.state
+            .master_group
+            .store(master_group, Ordering::Release);
+        self.state.propagation.store(prop, Ordering::Release);
     }
 
     #[inline]

@@ -34306,8 +34306,9 @@ fn stage_acct_exit_info(
 }
 
 /// Execute PID 1's pre-Zombie durability sequence in strict order:
-/// 1. `robust_list` cleanup (clearing `robust_list_head` afterward so the
-///    post-Zombie path skips a second walk),
+/// 1. `robust_list` and PI-futex cleanup (clearing `robust_list_head` and
+///    publishing `futex_cleanup_done` afterward so the post-Zombie path skips
+///    a second walk),
 /// 2. `clear_child_tid` zeroing + futex wake,
 /// 3. dirty `MAP_SHARED` PTE harvest & page-cache staging,
 /// 4. atomic last-live claim (`ThreadGroup::try_leave_if_last_live`, `1 -> 0`)

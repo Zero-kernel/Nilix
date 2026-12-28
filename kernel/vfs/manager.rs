@@ -353,6 +353,14 @@ pub struct Vfs {
     /// Lazily-allocated count of `PENDING(0)` entries in `fs_registry` awaiting
     /// safe process-context `shutdown_sync()` (charged to `HeapClass::Vfs`).
     pending_shutdown_count: RwLock<Option<Arc<crate::path::PendingShutdownCounter>>>,
+    /// Monotonic sequence generator for multi-mount/peer propagation
+    /// transactions (allocated exclusively under `topology::write()`).
+    tx_next_seq: core::sync::atomic::AtomicU64,
+    /// Highest committed propagation transaction sequence number. Any mount
+    /// with `MountState::tx_seq > tx_committed_seq` is still provisional and
+    /// excluded from filesystem visibility snapshots until a single Release
+    /// store publishes the entire transaction atomically across all namespaces.
+    tx_committed_seq: core::sync::atomic::AtomicU64,
 }
 
 impl Vfs {

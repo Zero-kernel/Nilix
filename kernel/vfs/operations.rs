@@ -689,6 +689,10 @@ static TEST_PROPAGATION_FAIL_AFTER_N_PEERS: core::sync::atomic::AtomicUsize =
 
 #[cfg(test)]
 static TEST_PROPAGATION_MID_HOOK: spin::Mutex<Option<fn(&Vfs)>> = spin::Mutex::new(None);
+#[cfg(test)]
+static TEST_PROPAGATION_PRE_COMMIT_HOOK: spin::Mutex<Option<fn(&Vfs)>> = spin::Mutex::new(None);
+#[cfg(test)]
+static TEST_PROPAGATION_POST_COMMIT_HOOK: spin::Mutex<Option<fn(&Vfs)>> = spin::Mutex::new(None);
 
 /// Resolve initial propagation mode for a newly created mount (Mode 5 overlay
 /// or generic mount, including detached `fsmount` attachment) against its
@@ -736,8 +740,12 @@ fn bind_clone_propagation(
 ) -> (u32, Option<u64>, u64) {
     if src_prop == crate::path::MOUNT_PROP_UNBINDABLE && !dst_parent_is_shared {
         (crate::path::MOUNT_PROP_UNBINDABLE, None, 0)
-    } else if src_prop == crate::path::MOUNT_PROP_SHARED && src_pg != 0 {
-        (crate::path::MOUNT_PROP_SHARED, Some(src_pg), src_mg)
+    } else if src_prop == crate::path::MOUNT_PROP_SHARED {
+        (
+            crate::path::MOUNT_PROP_SHARED,
+            (src_pg != 0).then_some(src_pg),
+            src_mg,
+        )
     } else if src_prop == crate::path::MOUNT_PROP_SLAVE && src_mg != 0 {
         if dst_parent_is_shared {
             (crate::path::MOUNT_PROP_SHARED, None, src_mg)
@@ -752,14 +760,16 @@ fn bind_clone_propagation(
 }
 
 #[inline]
-fn mount_receives_from_groups(m: &Mount, groups: &[u64]) -> bool {
+fn mount_receives_from_groups(m: &Mount, groups: &[(u64, u64)]) -> bool {
     let prop = m.propagation();
-    (prop == crate::path::MOUNT_PROP_SHARED && groups.contains(&m.peer_group()))
+    let pg = m.peer_group();
+    let mg = m.master_group();
+    (prop == crate::path::MOUNT_PROP_SHARED && pg != 0 && groups.iter().any(|&(g, _)| g == pg))
         || (matches!(
             prop,
             crate::path::MOUNT_PROP_SHARED | crate::path::MOUNT_PROP_SLAVE
-        ) && m.master_group() != 0
-            && groups.contains(&m.master_group()))
+        ) && mg != 0
+            && groups.iter().any(|&(g, _)| g == mg))
 }
 
 #[inline]
@@ -828,12 +838,17 @@ struct FrozenPeerRecipient {
 
 struct ValidatedPeerPropagation {
     recipients: mm::AdmittedVec<FrozenPeerRecipient>,
+    /// Transitive closure of `(group_id, upstream_group_id)` in BFS order,
+    /// seeded with `(origin_parent_pg, 0)` so `propagate_subtree_transactional`
+    /// can allocate distinct downstream child peer groups per shared+slave hop.
+    prop_groups: mm::AdmittedVec<(u64, u64)>,
 }
 
 impl ValidatedPeerPropagation {
     fn new() -> Self {
         Self {
             recipients: mm::AdmittedVec::new(mm::HeapClass::Vfs),
+            prop_groups: mm::AdmittedVec::new(mm::HeapClass::Vfs),
         }
     }
 }
@@ -869,6 +884,30 @@ impl Vfs {
             exec_handles: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
             fs_registry: RwLock::new(mm::AdmittedMap::new(HeapClass::Vfs)),
             pending_shutdown_count: RwLock::new(None),
+            tx_next_seq: core::sync::atomic::AtomicU64::new(0),
+            tx_committed_seq: core::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// Allocate a fresh non-zero propagation transaction sequence number.
+    /// Caller MUST hold `topology::write()`.
+    #[inline]
+    fn begin_propagation_tx(&self) -> Result<u64, FsError> {
+        let next = self
+            .tx_next_seq
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or(FsError::NoMem)?;
+        self.tx_next_seq.store(next, Ordering::Relaxed);
+        Ok(next)
+    }
+
+    /// Atomically publish EVERY mount tagged with `tx_seq` across all
+    /// namespaces via a single Release store. Caller MUST hold `topology::write()`.
+    #[inline]
+    fn commit_propagation_tx(&self, tx_seq: u64) {
+        if tx_seq != 0 {
+            self.tx_committed_seq.store(tx_seq, Ordering::Release);
         }
     }
 
@@ -1083,9 +1122,11 @@ impl Vfs {
         }
     }
 
-    /// Snapshot every filesystem currently tracked in `fs_registry` (mounted,
-    /// ordinary-unmounting, detached-busy, unattached `open_tree`, and pending
-    /// deferred shutdowns) together with its [`path::FsLifecycle`].
+    /// Snapshot every published filesystem currently tracked in `fs_registry`
+    /// (mounted, ordinary-unmounting, detached-busy, unattached `open_tree`,
+    /// and pending deferred shutdowns) together with its [`path::FsLifecycle`].
+    /// Unpublished provisional lifecycles from in-flight mount transactions are
+    /// excluded until publication commits.
     fn all_lifecycle_filesystems(
         &self,
     ) -> Result<mm::AdmittedVec<LifecycleSnapshotEntry>, FsError> {
@@ -2147,7 +2188,7 @@ impl Vfs {
             idmap,
             retirement,
             false,
-            false,
+            0,
             None,
         )?;
         Ok(mount)
@@ -2168,7 +2209,7 @@ impl Vfs {
         idmap: Option<Arc<kernel_core::user_namespace::MountIdmap>>,
         retirement: &Arc<Retirement<Mount>>,
         defer_publish: bool,
-        tx_provisional: bool,
+        tx_seq: u64,
         tx_owner_lifecycle: Option<&Arc<path::FsLifecycle>>,
     ) -> Result<(Arc<Mount>, Option<Arc<path::FsLifecycle>>), FsError> {
         if view.mounts.len() >= effective_max_mounts_per_ns() {
@@ -2250,11 +2291,11 @@ impl Vfs {
                 return Err(err);
             }
         };
-        if tx_provisional {
+        if tx_seq != 0 {
             mount
                 .state
-                .tx_unpublished
-                .store(true, core::sync::atomic::Ordering::Release);
+                .tx_seq
+                .store(tx_seq, core::sync::atomic::Ordering::Release);
         }
         mount.bind_owner_table(view.ns_id, owner_table);
         let id = mount.id;
@@ -2281,25 +2322,26 @@ impl Vfs {
         Ok((ret, deferred_lc))
     }
 
-    /// Collect the transitive closure of peer groups receiving propagation from
-    /// `root_pg`: starts with `[root_pg]` and expands through any `SHARED+SLAVE`
-    /// mount whose `master_group` is in the set and whose downstream
-    /// `peer_group` is non-zero.
+    /// Collect the transitive closure of `(group_id, upstream_group_id)` pairs
+    /// receiving propagation from `root_pg` in BFS topological order: starts
+    /// with `(root_pg, 0)` and expands through any `SHARED+SLAVE` mount whose
+    /// `master_group` is in the set and whose downstream `peer_group` is
+    /// non-zero.
     fn collect_propagation_groups(
         tables: &[Arc<NamespaceMountTable>],
         origin_locked: Option<(&Arc<NamespaceMountTable>, &MountView)>,
         origin_ns_id: u64,
         caller_is_root_userns: bool,
         root_pg: u64,
-    ) -> Result<mm::AdmittedVec<u64>, FsError> {
-        let mut groups: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+    ) -> Result<mm::AdmittedVec<(u64, u64)>, FsError> {
+        let mut groups: mm::AdmittedVec<(u64, u64)> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         if root_pg == 0 {
             return Ok(groups);
         }
-        groups.try_push(root_pg).map_err(|_| FsError::NoMem)?;
+        groups.try_push((root_pg, 0)).map_err(|_| FsError::NoMem)?;
         let mut g_idx = 0usize;
         while g_idx < groups.len() {
-            let cur_pg = groups.as_slice()[g_idx];
+            let cur_pg = groups.as_slice()[g_idx].0;
             g_idx += 1;
             let mut scan_view = |v: &MountView| -> Result<(), FsError> {
                 if !caller_is_root_userns && v.ns_id != origin_ns_id {
@@ -2310,8 +2352,12 @@ impl Vfs {
                         && m.propagation() == crate::path::MOUNT_PROP_SHARED
                     {
                         let downstream_pg = m.peer_group();
-                        if downstream_pg != 0 && !groups.as_slice().contains(&downstream_pg) {
-                            groups.try_push(downstream_pg).map_err(|_| FsError::NoMem)?;
+                        if downstream_pg != 0
+                            && !groups.as_slice().iter().any(|&(g, _)| g == downstream_pg)
+                        {
+                            groups
+                                .try_push((downstream_pg, cur_pg))
+                                .map_err(|_| FsError::NoMem)?;
                         }
                     }
                 }
@@ -2752,6 +2798,7 @@ impl Vfs {
                 collect_mounts(other_table, &other_view)?;
             }
         }
+        out.prop_groups = prop_groups;
         Ok(out)
     }
 
@@ -2829,14 +2876,26 @@ impl Vfs {
         subtree: &[PropagationSubtreeNode],
         validated: &ValidatedPeerPropagation,
         retirement: &Arc<Retirement<Mount>>,
+        tx_seq: u64,
+        unpublished_lc: Option<&Arc<path::FsLifecycle>>,
     ) -> Result<(), FsError> {
-        if subtree.is_empty() || validated.recipients.is_empty() {
-            for node in subtree.iter() {
-                node.mount
-                    .state
-                    .tx_unpublished
-                    .store(false, core::sync::atomic::Ordering::Release);
+        let publish_tx = || {
+            #[cfg(test)]
+            if let Some(hook) = *TEST_PROPAGATION_PRE_COMMIT_HOOK.lock() {
+                hook(self);
             }
+            if let Some(lc) = unpublished_lc {
+                lc.mark_published();
+            }
+            self.commit_propagation_tx(tx_seq);
+            #[cfg(test)]
+            if let Some(hook) = *TEST_PROPAGATION_POST_COMMIT_HOOK.lock() {
+                hook(self);
+            }
+        };
+        let group_count = validated.prop_groups.len();
+        if subtree.is_empty() || validated.recipients.is_empty() || group_count == 0 {
+            publish_tx();
             return Ok(());
         }
         let rollback_origin = || {
@@ -2860,7 +2919,6 @@ impl Vfs {
         struct InsertedPeerMount {
             table: Arc<NamespaceMountTable>,
             id: u64,
-            mount: Arc<Mount>,
         }
         let mut inserted_peer_mounts: mm::AdmittedVec<InsertedPeerMount> =
             mm::AdmittedVec::new(mm::HeapClass::Vfs);
@@ -2879,27 +2937,16 @@ impl Vfs {
             rollback_origin();
             return Err(FsError::NoMem);
         }
+        let restore_origin_props = |prevs: &[(u32, u64, u64)]| {
+            for (prev_node, &(prev_prop, prev_pg, prev_mg)) in subtree.iter().zip(prevs.iter()) {
+                prev_node
+                    .mount
+                    .restore_propagation_state(prev_prop, prev_pg, prev_mg);
+            }
+        };
         for node in subtree.iter() {
             if node.mount.is_unbindable() {
-                for (prev_node, &(prev_prop, prev_pg, prev_mg)) in
-                    subtree.iter().zip(prev_node_props.as_slice().iter())
-                {
-                    prev_node
-                        .mount
-                        .state
-                        .propagation
-                        .store(prev_prop, core::sync::atomic::Ordering::Release);
-                    prev_node
-                        .mount
-                        .state
-                        .peer_group
-                        .store(prev_pg, core::sync::atomic::Ordering::Release);
-                    prev_node
-                        .mount
-                        .state
-                        .master_group
-                        .store(prev_mg, core::sync::atomic::Ordering::Release);
-                }
+                restore_origin_props(prev_node_props.as_slice());
                 rollback_origin();
                 return Err(FsError::Invalid);
             }
@@ -2909,6 +2956,46 @@ impl Vfs {
             let _ = prev_node_props.try_push((prev_prop, prev_pg, prev_mg));
             if prev_prop != crate::path::MOUNT_PROP_SHARED || prev_pg == 0 {
                 node.mount.set_propagation(crate::path::MOUNT_PROP_SHARED);
+            }
+        }
+        // Build per-(subtree node, recipient parent group) child propagation
+        // tuples `(child_peer_group, child_master_group)` in BFS topological
+        // order so direct peers join the origin child's peer group while every
+        // downstream shared+slave group receives its own fresh downstream child
+        // peer group mastered by the corresponding upstream child group (never
+        // collapsing one-way boundaries back to the original master).
+        let mut child_groups: mm::AdmittedVec<(u64, u64)> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let child_group_slots = subtree.len().saturating_mul(group_count);
+        if child_groups.try_reserve(child_group_slots).is_err() {
+            restore_origin_props(prev_node_props.as_slice());
+            rollback_origin();
+            return Err(FsError::NoMem);
+        }
+        for (node_idx, node) in subtree.iter().enumerate() {
+            let orig_pg = node.mount.peer_group();
+            let orig_mg = node.mount.master_group();
+            for g_idx in 0..group_count {
+                if g_idx == 0 {
+                    let _ = child_groups.try_push((orig_pg, orig_mg));
+                } else {
+                    let (_, upstream_pg) = validated.prop_groups.as_slice()[g_idx];
+                    let u_idx = validated.prop_groups.as_slice()[..g_idx]
+                        .iter()
+                        .position(|&(g, _)| g == upstream_pg)
+                        .unwrap_or(0);
+                    let upstream_child_pg =
+                        child_groups.as_slice()[node_idx * group_count + u_idx].0;
+                    let fresh_pg = match crate::path::allocate_peer_group_id() {
+                        Ok(pg) => pg,
+                        Err(err) => {
+                            restore_origin_props(prev_node_props.as_slice());
+                            rollback_origin();
+                            return Err(err);
+                        }
+                    };
+                    let _ = child_groups.try_push((fresh_pg, upstream_child_pg));
+                }
             }
         }
 
@@ -2942,8 +3029,29 @@ impl Vfs {
             if !peer_still_present {
                 continue;
             }
-            let rec_is_shared = rec.peer_mount.propagation() == crate::path::MOUNT_PROP_SHARED;
-            let rec_child_prop = if rec_is_shared {
+            let pm_prop = rec.peer_mount.propagation();
+            let pm_pg = rec.peer_mount.peer_group();
+            let pm_mg = rec.peer_mount.master_group();
+            let shared_g_idx = if pm_prop == crate::path::MOUNT_PROP_SHARED && pm_pg != 0 {
+                validated
+                    .prop_groups
+                    .as_slice()
+                    .iter()
+                    .position(|&(g, _)| g == pm_pg)
+            } else {
+                None
+            };
+            let slave_u_idx = if shared_g_idx.is_none() {
+                validated
+                    .prop_groups
+                    .as_slice()
+                    .iter()
+                    .position(|&(g, _)| g == pm_mg)
+                    .unwrap_or(0)
+            } else {
+                0
+            };
+            let rec_child_prop = if shared_g_idx.is_some() {
                 crate::path::MOUNT_PROP_SHARED
             } else {
                 crate::path::MOUNT_PROP_SLAVE
@@ -2958,8 +3066,6 @@ impl Vfs {
                     };
                     Arc::clone(&peer_nodes.as_slice()[pidx])
                 };
-                let node_pg = node.mount.peer_group();
-                let node_mg = node.mount.master_group();
                 let peer_covered = ResolvedPath {
                     mount: dst_parent,
                     inode: Arc::clone(&node.covered_inode),
@@ -2978,32 +3084,34 @@ impl Vfs {
                     node.mount.state.idmap.clone(),
                     retirement,
                     false,
-                    true,
+                    tx_seq,
                     Some(node.mount.state.owner.lifecycle()),
                 ) {
                     Ok((prop_mount, _)) => {
-                        if rec_is_shared {
-                            if node_pg != 0 {
-                                prop_mount
-                                    .state
-                                    .peer_group
-                                    .store(node_pg, core::sync::atomic::Ordering::Release);
+                        if let Some(g_idx) = shared_g_idx {
+                            let (target_pg, target_mg) =
+                                child_groups.as_slice()[idx * group_count + g_idx];
+                            prop_mount.restore_propagation_state(
+                                crate::path::MOUNT_PROP_SHARED,
+                                target_pg,
+                                target_mg,
+                            );
+                        } else {
+                            let (upstream_child_pg, _) =
+                                child_groups.as_slice()[idx * group_count + slave_u_idx];
+                            if upstream_child_pg != 0 {
+                                prop_mount.restore_propagation_state(
+                                    crate::path::MOUNT_PROP_SLAVE,
+                                    0,
+                                    upstream_child_pg,
+                                );
+                            } else {
+                                prop_mount.restore_propagation_state(
+                                    crate::path::MOUNT_PROP_PRIVATE,
+                                    0,
+                                    0,
+                                );
                             }
-                            if node_mg != 0 {
-                                prop_mount
-                                    .state
-                                    .master_group
-                                    .store(node_mg, core::sync::atomic::Ordering::Release);
-                            }
-                        } else if node_pg != 0 {
-                            prop_mount
-                                .state
-                                .peer_group
-                                .store(0, core::sync::atomic::Ordering::Release);
-                            prop_mount
-                                .state
-                                .master_group
-                                .store(node_pg, core::sync::atomic::Ordering::Release);
                         }
                         if node.mount.is_locked() {
                             prop_mount.mark_locked();
@@ -3041,7 +3149,6 @@ impl Vfs {
                             .try_push(InsertedPeerMount {
                                 table: Arc::clone(&rec.table),
                                 id: pid,
-                                mount: Arc::clone(&prop_mount),
                             })
                             .is_err()
                             || peer_nodes.try_push(prop_mount).is_err()
@@ -3072,39 +3179,125 @@ impl Vfs {
                 v.recompute_covered_bloom();
             }
             drop(inserted_peer_mounts);
-            for (node, &(prev_prop, prev_pg, prev_mg)) in
-                subtree.iter().zip(prev_node_props.as_slice().iter())
-            {
-                node.mount
-                    .state
-                    .propagation
-                    .store(prev_prop, core::sync::atomic::Ordering::Release);
-                node.mount
-                    .state
-                    .peer_group
-                    .store(prev_pg, core::sync::atomic::Ordering::Release);
-                node.mount
-                    .state
-                    .master_group
-                    .store(prev_mg, core::sync::atomic::Ordering::Release);
-            }
+            restore_origin_props(prev_node_props.as_slice());
             rollback_origin();
             return Err(err);
         }
-        for node in subtree.iter() {
-            node.mount
-                .state
-                .tx_unpublished
-                .store(false, core::sync::atomic::Ordering::Release);
-        }
-        for entry in inserted_peer_mounts.iter() {
-            entry
-                .mount
-                .state
-                .tx_unpublished
-                .store(false, core::sync::atomic::Ordering::Release);
-        }
+        publish_tx();
         Ok(())
+    }
+
+    /// Apply a propagation mode change (`MS_SHARED`, `MS_SLAVE`, `MS_PRIVATE`,
+    /// `MS_UNBINDABLE`) to `target_ids` in `origin_table` while holding
+    /// `topology::write()`.
+    ///
+    /// When demoting or privatizing the LAST surviving `SHARED` mount in a
+    /// peer group `old_pg`, re-parents any remaining slaves of `old_pg` to the
+    /// departing mount's upstream `master_group` (normalizing masterless slaves
+    /// to `PRIVATE`) and preserves `old_mg` on the demoted mount itself instead
+    /// of creating an orphaned empty master group.
+    fn apply_propagation_change_under_write(
+        tables: &[Arc<NamespaceMountTable>],
+        origin_table: &Arc<NamespaceMountTable>,
+        origin_view: &MountView,
+        target_ids: &[u64],
+        new_prop: u32,
+    ) {
+        if new_prop == crate::path::MOUNT_PROP_SHARED {
+            for &mid in target_ids {
+                if let Some(m) = origin_view.mounts.get(&mid) {
+                    m.set_propagation(crate::path::MOUNT_PROP_SHARED);
+                }
+            }
+            return;
+        }
+        let origin_ns_id = origin_view.ns_id;
+        for &mid in target_ids {
+            let Some(m) = origin_view.mounts.get(&mid) else {
+                continue;
+            };
+            let old_pg = m.peer_group();
+            let old_mg = m.master_group();
+            let mut has_surviving_peer = false;
+            if old_pg != 0 {
+                let check_view = |v: &MountView| -> bool {
+                    v.mounts.values().any(|other| {
+                        !(v.ns_id == origin_ns_id && other.id == mid)
+                            && other.propagation() == crate::path::MOUNT_PROP_SHARED
+                            && other.peer_group() == old_pg
+                    })
+                };
+                for tbl in tables {
+                    let found = if Arc::ptr_eq(tbl, origin_table) {
+                        check_view(origin_view)
+                    } else {
+                        let v = tbl.view.read();
+                        check_view(&v)
+                    };
+                    if found {
+                        has_surviving_peer = true;
+                        break;
+                    }
+                }
+                if !has_surviving_peer {
+                    // `m` is the last shared member of `old_pg`: re-parent all
+                    // slaves of `old_pg` to `old_mg` (normalizing masterless
+                    // pure slaves to `PRIVATE`) so no mount points to an empty
+                    // master group.
+                    let reparent_view = |v: &MountView| {
+                        for other in v.mounts.values() {
+                            if v.ns_id == origin_ns_id && other.id == mid {
+                                continue;
+                            }
+                            if other.master_group() == old_pg {
+                                if old_mg != 0 {
+                                    other
+                                        .state
+                                        .master_group
+                                        .store(old_mg, core::sync::atomic::Ordering::Release);
+                                } else {
+                                    other
+                                        .state
+                                        .master_group
+                                        .store(0, core::sync::atomic::Ordering::Release);
+                                    if other.propagation() == crate::path::MOUNT_PROP_SLAVE {
+                                        other.state.propagation.store(
+                                            crate::path::MOUNT_PROP_PRIVATE,
+                                            core::sync::atomic::Ordering::Release,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    };
+                    for tbl in tables {
+                        if Arc::ptr_eq(tbl, origin_table) {
+                            reparent_view(origin_view);
+                        } else {
+                            let v = tbl.view.read();
+                            reparent_view(&v);
+                        }
+                    }
+                }
+            }
+            match new_prop {
+                crate::path::MOUNT_PROP_SLAVE => {
+                    if old_pg != 0 && has_surviving_peer {
+                        m.restore_propagation_state(crate::path::MOUNT_PROP_SLAVE, 0, old_pg);
+                    } else if old_mg != 0 {
+                        m.restore_propagation_state(crate::path::MOUNT_PROP_SLAVE, 0, old_mg);
+                    } else {
+                        m.restore_propagation_state(crate::path::MOUNT_PROP_PRIVATE, 0, 0);
+                    }
+                }
+                crate::path::MOUNT_PROP_UNBINDABLE => {
+                    m.restore_propagation_state(crate::path::MOUNT_PROP_UNBINDABLE, 0, 0);
+                }
+                _ => {
+                    m.restore_propagation_state(crate::path::MOUNT_PROP_PRIVATE, 0, 0);
+                }
+            }
+        }
     }
 
     /// Pre-evaluate mount-tree containment for userspace-blocking mounts
@@ -3490,24 +3683,18 @@ impl Vfs {
         Ok(())
     }
 
-    /// Collect matching peer subtrees for `MNT_DETACH` propagation into
-    /// `plan` (`(table, mount_id, mark_detached_root)`) BEFORE mutating any
-    /// mount table so removal is completely allocation-free under `topology::write()`.
-    #[allow(clippy::too_many_arguments)]
-    fn collect_propagated_detach_peers(
+    /// Expand a `MNT_DETACH` removal plan (`(table, mount_id, parent_id)`) to
+    /// fixpoint across every mount in `plan` (root target, every removed
+    /// descendant, and every transitively discovered peer/slave subtree),
+    /// validating `!is_unmounting()` on every candidate BEFORE mutating any
+    /// mount table so removal is completely allocation-free under
+    /// `topology::write()`.
+    fn expand_propagated_detach_plan(
         &self,
         origin_ns_id: u64,
-        parent_pg: u64,
-        covered_fs_id: u64,
-        covered_ino: u64,
-        target_fs_id: u64,
-        target_root_ino: u64,
         caller_is_root_userns: bool,
-        plan: &mut mm::AdmittedVec<(Arc<NamespaceMountTable>, u64, bool)>,
+        plan: &mut mm::AdmittedVec<(Arc<NamespaceMountTable>, u64, u64)>,
     ) -> Result<(), FsError> {
-        if parent_pg == 0 {
-            return Ok(());
-        }
         let mut tables: mm::AdmittedVec<Arc<NamespaceMountTable>> =
             mm::AdmittedVec::new(mm::HeapClass::Vfs);
         {
@@ -3521,64 +3708,99 @@ impl Vfs {
                     .map_err(|_| FsError::NoMem)?;
             }
         }
-        let prop_groups = Self::collect_propagation_groups(
-            tables.as_slice(),
-            None,
-            origin_ns_id,
-            caller_is_root_userns,
-            parent_pg,
-        )?;
-        for other_table in tables.iter() {
-            let other_view = other_table.view.read();
-            if !caller_is_root_userns && other_view.ns_id != origin_ns_id {
+        let mut idx = 0usize;
+        while idx < plan.len() {
+            let (cur_table, cur_mid) = {
+                let (t, mid, _) = &plan.as_slice()[idx];
+                (Arc::clone(t), *mid)
+            };
+            idx += 1;
+            let prop_info = {
+                let cv = cur_table.view.read();
+                cv.mounts.get(&cur_mid).and_then(|cm| {
+                    let p = cm.parent.as_ref()?;
+                    if p.propagation() == crate::path::MOUNT_PROP_SHARED && p.peer_group() != 0 {
+                        Some((
+                            p.peer_group(),
+                            cm.covered_fs_id,
+                            cm.covered_ino,
+                            Arc::clone(&cm.fs),
+                            cm.root_inode().ino(),
+                        ))
+                    } else {
+                        None
+                    }
+                })
+            };
+            let Some((parent_pg, covered_fs_id, covered_ino, target_fs, target_root_ino)) =
+                prop_info
+            else {
                 continue;
-            }
-            let mut victim_ids: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
-            for m in other_view.mounts.values() {
-                if Some(m.id) == other_view.root {
+            };
+            let target_fs_id = target_fs.fs_id();
+            let prop_groups = Self::collect_propagation_groups(
+                tables.as_slice(),
+                None,
+                origin_ns_id,
+                caller_is_root_userns,
+                parent_pg,
+            )?;
+            for other_table in tables.iter() {
+                let other_view = other_table.view.read();
+                if !caller_is_root_userns && other_view.ns_id != origin_ns_id {
                     continue;
                 }
-                if m.covered_fs_id != covered_fs_id
-                    || m.covered_ino != covered_ino
-                    || m.fs.fs_id() != target_fs_id
-                    || m.root_inode().ino() != target_root_ino
-                {
-                    continue;
-                }
-                let parent_matches = m
-                    .parent
-                    .as_ref()
-                    .is_some_and(|p| mount_receives_from_groups(p, prop_groups.as_slice()));
-                if !parent_matches {
-                    continue;
-                }
-                if m.is_unmounting() {
-                    return Err(FsError::Busy);
-                }
-                let already = plan
-                    .as_slice()
-                    .iter()
-                    .any(|(t, id, _)| t.ns_id() == other_view.ns_id && *id == m.id);
-                if !already {
-                    victim_ids.try_push(m.id).map_err(|_| FsError::NoMem)?;
-                }
-            }
-            for &vid in victim_ids.iter() {
-                let ids = Self::collect_mount_subtree_ids(&other_view.mounts, vid)
-                    .map_err(|_| FsError::NoMem)?;
-                for &mid in ids.iter() {
-                    if let Some(m) = other_view.mounts.get(&mid) {
-                        if m.is_unmounting() {
-                            return Err(FsError::Busy);
-                        }
+                let mut victim_ids: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                for m in other_view.mounts.values() {
+                    if Some(m.id) == other_view.root {
+                        continue;
+                    }
+                    if m.covered_fs_id != covered_fs_id
+                        || m.covered_ino != covered_ino
+                        || m.fs.fs_id() != target_fs_id
+                        || !Arc::ptr_eq(&m.fs, &target_fs)
+                        || m.root_inode().ino() != target_root_ino
+                    {
+                        continue;
+                    }
+                    let parent_matches = m
+                        .parent
+                        .as_ref()
+                        .is_some_and(|p| mount_receives_from_groups(p, prop_groups.as_slice()));
+                    if !parent_matches {
+                        continue;
+                    }
+                    if m.is_unmounting() {
+                        return Err(FsError::Busy);
                     }
                     let already = plan
                         .as_slice()
                         .iter()
-                        .any(|(t, id, _)| t.ns_id() == other_view.ns_id && *id == mid);
+                        .any(|(t, id, _)| t.ns_id() == other_view.ns_id && *id == m.id);
                     if !already {
-                        plan.try_push((Arc::clone(other_table), mid, mid == vid))
-                            .map_err(|_| FsError::NoMem)?;
+                        victim_ids.try_push(m.id).map_err(|_| FsError::NoMem)?;
+                    }
+                }
+                for &vid in victim_ids.iter() {
+                    let ids = Self::collect_mount_subtree_ids(&other_view.mounts, vid)
+                        .map_err(|_| FsError::NoMem)?;
+                    for &mid in ids.iter() {
+                        let parent_id = if let Some(m) = other_view.mounts.get(&mid) {
+                            if m.is_unmounting() {
+                                return Err(FsError::Busy);
+                            }
+                            m.parent_id
+                        } else {
+                            continue;
+                        };
+                        let already = plan
+                            .as_slice()
+                            .iter()
+                            .any(|(t, id, _)| t.ns_id() == other_view.ns_id && *id == mid);
+                        if !already {
+                            plan.try_push((Arc::clone(other_table), mid, parent_id))
+                                .map_err(|_| FsError::NoMem)?;
+                        }
                     }
                 }
             }
@@ -4576,6 +4798,9 @@ impl Vfs {
                 1,
             )
             .map_err(crate::manager::fs_error_to_syscall)?;
+            let bind_tx_seq = self
+                .begin_propagation_tx()
+                .map_err(crate::manager::fs_error_to_syscall)?;
             let (root_bind, _) = self
                 .insert_mount_with_publish_control(
                     &table,
@@ -4590,7 +4815,7 @@ impl Vfs {
                     current_src.mount.state.idmap.clone(),
                     &retirement,
                     false,
-                    true,
+                    bind_tx_seq,
                     None,
                 )
                 .map_err(crate::manager::fs_error_to_syscall)?;
@@ -4829,7 +5054,7 @@ impl Vfs {
                             child.state.idmap.clone(),
                             &retirement,
                             false,
-                            true,
+                            bind_tx_seq,
                             None,
                         ) {
                             Ok((cloned_child, _)) => {
@@ -4900,6 +5125,8 @@ impl Vfs {
                 prop_subtree.as_slice(),
                 &validated_bind_peers,
                 &retirement,
+                bind_tx_seq,
+                None,
             )
             .map_err(crate::manager::fs_error_to_syscall)?;
             return Ok(());
@@ -4921,6 +5148,19 @@ impl Vfs {
                 _ => return Err(SyscallError::EINVAL),
             };
             let _topology = topology::write();
+            let mut prop_tables: mm::AdmittedVec<Arc<NamespaceMountTable>> =
+                mm::AdmittedVec::new(mm::HeapClass::Vfs);
+            if new_prop != crate::path::MOUNT_PROP_SHARED {
+                let registry = self.mount_tables.read();
+                prop_tables
+                    .try_reserve(registry.len())
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                for tbl in registry.values() {
+                    prop_tables
+                        .push_reserved(Arc::clone(tbl))
+                        .map_err(|_| SyscallError::ENOMEM)?;
+                }
+            }
             let view = table.write_view();
             context
                 .revalidate()
@@ -4967,13 +5207,21 @@ impl Vfs {
                         return Err(SyscallError::EBUSY);
                     }
                 }
-                for &mid in subtree_ids.iter() {
-                    if let Some(m) = view.mounts.get(&mid) {
-                        m.set_propagation(new_prop);
-                    }
-                }
+                Self::apply_propagation_change_under_write(
+                    prop_tables.as_slice(),
+                    &table,
+                    &view,
+                    subtree_ids.as_slice(),
+                    new_prop,
+                );
             } else {
-                current.mount.set_propagation(new_prop);
+                Self::apply_propagation_change_under_write(
+                    prop_tables.as_slice(),
+                    &table,
+                    &view,
+                    &[current.mount.id],
+                    new_prop,
+                );
             }
             return Ok(());
         }
@@ -6172,6 +6420,9 @@ impl Vfs {
                     1,
                 )
                 .map_err(crate::manager::fs_error_to_syscall)?;
+                let ovl_tx_seq = self
+                    .begin_propagation_tx()
+                    .map_err(crate::manager::fs_error_to_syscall)?;
                 let (created_ovl, unpublished_ovl_lc) = self
                     .insert_mount_with_publish_control(
                         &table,
@@ -6186,7 +6437,7 @@ impl Vfs {
                         init_idmap.clone(),
                         &retirement,
                         true,
-                        true,
+                        ovl_tx_seq,
                         None,
                     )
                     .map_err(crate::manager::fs_error_to_syscall)?;
@@ -6203,6 +6454,8 @@ impl Vfs {
                     &ovl_node,
                     &validated_ovl_peers,
                     &retirement,
+                    ovl_tx_seq,
+                    unpublished_ovl_lc.as_ref(),
                 ) {
                     drop(ovl_node);
                     if let (Some(lc), Some(ref fs_keep)) = (unpublished_ovl_lc, &_ovl_fs_keepalive)
@@ -6210,9 +6463,6 @@ impl Vfs {
                         self.cleanup_unpublished_mount_failure(fs_keep, &lc, true);
                     }
                     return Err(crate::manager::fs_error_to_syscall(err));
-                }
-                if let Some(lc) = unpublished_ovl_lc {
-                    lc.mark_published();
                 }
                 return Ok(());
             }
@@ -6599,6 +6849,9 @@ impl Vfs {
         } else {
             None
         };
+        let mount_tx_seq = self
+            .begin_propagation_tx()
+            .map_err(crate::manager::fs_error_to_syscall)?;
         let (created_mount, unpublished_lc) = self
             .insert_mount_with_publish_control(
                 &table,
@@ -6613,7 +6866,7 @@ impl Vfs {
                 init_idmap,
                 &retirement,
                 true,
-                true,
+                mount_tx_seq,
                 None,
             )
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -6630,15 +6883,14 @@ impl Vfs {
             &root_node,
             &validated_peers,
             &retirement,
+            mount_tx_seq,
+            unpublished_lc.as_ref(),
         ) {
             drop(root_node);
             if let Some(lc) = unpublished_lc {
                 self.cleanup_unpublished_mount_failure(&_fs_keepalive, &lc, true);
             }
             return Err(crate::manager::fs_error_to_syscall(err));
-        }
-        if let Some(lc) = unpublished_lc {
-            lc.mark_published();
         }
         if let Some((fuse_fs, reserved)) = reserved_fuse {
             fuse_fs.finalize_reserved_mount(reserved);
@@ -6791,59 +7043,58 @@ impl Vfs {
                         return Err(SyscallError::EBUSY);
                     }
                 }
-                let umount_prop_info = view.mounts.get(&target_mount_id).and_then(|tm| {
-                    let p = tm.parent.as_ref()?;
-                    if p.propagation() == crate::path::MOUNT_PROP_SHARED && p.peer_group() != 0 {
-                        Some((
-                            p.peer_group(),
-                            tm.covered_fs_id,
-                            tm.covered_ino,
-                            tm.fs.fs_id(),
-                            tm.root_inode().ino(),
-                        ))
-                    } else {
-                        None
-                    }
-                });
-                let mut detach_plan: mm::AdmittedVec<(Arc<NamespaceMountTable>, u64, bool)> =
+                let mut detach_plan: mm::AdmittedVec<(Arc<NamespaceMountTable>, u64, u64)> =
                     mm::AdmittedVec::new(mm::HeapClass::Vfs);
                 detach_plan
                     .try_reserve(to_remove.len())
                     .map_err(|_| SyscallError::ENOMEM)?;
                 for &mid in to_remove.iter() {
+                    let parent_id = view.mounts.get(&mid).map(|m| m.parent_id).unwrap_or(0);
                     detach_plan
-                        .push_reserved((Arc::clone(&table), mid, mid == target_mount_id))
+                        .push_reserved((Arc::clone(&table), mid, parent_id))
                         .map_err(|_| SyscallError::ENOMEM)?;
                 }
                 drop(view);
-                if let Some((parent_pg, cov_fs, cov_ino, tgt_fs, tgt_root)) = umount_prop_info {
-                    self.collect_propagated_detach_peers(
-                        origin_ns_id,
-                        parent_pg,
-                        cov_fs,
-                        cov_ino,
-                        tgt_fs,
-                        tgt_root,
-                        caller_is_root_userns,
-                        &mut detach_plan,
-                    )
-                    .map_err(crate::manager::fs_error_to_syscall)?;
+                self.expand_propagated_detach_plan(
+                    origin_ns_id,
+                    caller_is_root_userns,
+                    &mut detach_plan,
+                )
+                .map_err(crate::manager::fs_error_to_syscall)?;
+                let mut detached_roots: mm::AdmittedVec<bool> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                detached_roots
+                    .try_reserve(detach_plan.len())
+                    .map_err(|_| SyscallError::ENOMEM)?;
+                for (vtable, _mid, parent_id) in detach_plan.as_slice() {
+                    let parent_in_plan = detach_plan
+                        .as_slice()
+                        .iter()
+                        .any(|(t, id, _)| t.ns_id() == vtable.ns_id() && *id == *parent_id);
+                    detached_roots
+                        .push_reserved(!parent_in_plan)
+                        .map_err(|_| SyscallError::ENOMEM)?;
                 }
                 let mut detached: mm::AdmittedVec<Arc<Mount>> =
                     mm::AdmittedVec::new(mm::HeapClass::Vfs);
                 detached
                     .try_reserve(detach_plan.len())
                     .map_err(|_| SyscallError::ENOMEM)?;
-                for (vtable, mid, mark_root_detached) in detach_plan.as_slice() {
+                for ((vtable, mid, _), &mark_root_detached) in detach_plan
+                    .as_slice()
+                    .iter()
+                    .zip(detached_roots.as_slice().iter())
+                {
                     let mut vview = vtable.write_view();
                     if let Some(m) = vview.mounts.remove(mid) {
                         // Mark every mount permanently removed from its owning
                         // namespace table as unlinked (persisting even if the
                         // owning namespace is later destroyed), while setting
-                        // `detached` only on the subtree root so internal `..`
-                        // traversal within the detached subtree stays intact.
+                        // `detached` only on each detached subtree root (whose
+                        // parent is not in `detach_plan`) so internal `..`
+                        // traversal within every detached subtree stays intact.
                         m.mark_unlinked_from_ns();
-                        if *mark_root_detached {
+                        if mark_root_detached {
                             // Disconnect the detached subtree root from its former
                             // parent edge so `..` from retained descriptors stays at
                             // the detached root instead of escaping above the mount.
@@ -17921,7 +18172,56 @@ impl Vfs {
             let tree = pinned
                 .downcast_ref::<PinnedMountTree>()
                 .ok_or(FsError::Invalid)?;
-            {
+            let root_final_prop = {
+                // When demoting a detached tree via `MS_SLAVE`, inspect surviving
+                // live `SHARED` peers under `topology::read()` BEFORE taking
+                // `tree.nodes.lock()` for the mutation (preserving global lock
+                // order `mt_state -> topology -> {mount_tables -> view, tree.nodes}`)
+                // so a detached singleton never acquires an orphaned empty master.
+                let _topo = if new_prop == Some(crate::path::MOUNT_PROP_SLAVE) {
+                    Some(topology::read())
+                } else {
+                    None
+                };
+                let mut live_shared_pgs: mm::AdmittedVec<u64> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                if new_prop == Some(crate::path::MOUNT_PROP_SLAVE) {
+                    let mut candidate_pgs: mm::AdmittedVec<u64> =
+                        mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                    {
+                        let nodes = tree.nodes.lock();
+                        if nodes.is_empty() {
+                            return Err(FsError::Invalid);
+                        }
+                        let target_len = if recursive { nodes.len() } else { 1 };
+                        for node in &nodes.as_slice()[..target_len] {
+                            if node.peer_group != 0
+                                && !candidate_pgs.as_slice().contains(&node.peer_group)
+                            {
+                                candidate_pgs
+                                    .try_push(node.peer_group)
+                                    .map_err(|_| FsError::NoMem)?;
+                            }
+                        }
+                    }
+                    if !candidate_pgs.is_empty() {
+                        let registry = self.mount_tables.read();
+                        for tbl in registry.values() {
+                            let v = tbl.view.read();
+                            for m in v.mounts.values() {
+                                if m.propagation() == crate::path::MOUNT_PROP_SHARED {
+                                    let pg = m.peer_group();
+                                    if pg != 0
+                                        && candidate_pgs.as_slice().contains(&pg)
+                                        && !live_shared_pgs.as_slice().contains(&pg)
+                                    {
+                                        live_shared_pgs.try_push(pg).map_err(|_| FsError::NoMem)?;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 let mut nodes = tree.nodes.lock();
                 if nodes.is_empty() {
                     return Err(FsError::Invalid);
@@ -17938,6 +18238,22 @@ impl Vfs {
                         return Err(FsError::Invalid);
                     }
                 }
+                // Check whether any non-target node in the same detached tree
+                // keeps a peer group alive across this non-recursive demotion.
+                let mut non_target_shared_pgs: mm::AdmittedVec<u64> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                if new_prop == Some(crate::path::MOUNT_PROP_SLAVE) {
+                    for node in &nodes.as_slice()[target_len..] {
+                        if node.propagation == crate::path::MOUNT_PROP_SHARED
+                            && node.peer_group != 0
+                            && !non_target_shared_pgs.as_slice().contains(&node.peer_group)
+                        {
+                            non_target_shared_pgs
+                                .try_push(node.peer_group)
+                                .map_err(|_| FsError::NoMem)?;
+                        }
+                    }
+                }
                 for node in &mut nodes.as_mut_slice()[..target_len] {
                     node.flags = (node.flags & !ms_clr) | ms_set;
                     if let Some(p) = new_prop {
@@ -17946,14 +18262,21 @@ impl Vfs {
                                 node.propagation = crate::path::MOUNT_PROP_SHARED;
                             }
                             crate::path::MOUNT_PROP_SLAVE => {
-                                if node.peer_group != 0 {
-                                    node.master_group = node.peer_group;
+                                let old_pg = node.peer_group;
+                                if old_pg != 0
+                                    && (live_shared_pgs.as_slice().contains(&old_pg)
+                                        || non_target_shared_pgs.as_slice().contains(&old_pg))
+                                {
+                                    node.master_group = old_pg;
                                     node.peer_group = 0;
                                     node.propagation = crate::path::MOUNT_PROP_SLAVE;
-                                } else if node.master_group != 0 {
-                                    node.propagation = crate::path::MOUNT_PROP_SLAVE;
                                 } else {
-                                    node.propagation = crate::path::MOUNT_PROP_PRIVATE;
+                                    node.peer_group = 0;
+                                    if node.master_group != 0 {
+                                        node.propagation = crate::path::MOUNT_PROP_SLAVE;
+                                    } else {
+                                        node.propagation = crate::path::MOUNT_PROP_PRIVATE;
+                                    }
                                 }
                             }
                             crate::path::MOUNT_PROP_UNBINDABLE => {
@@ -17972,10 +18295,11 @@ impl Vfs {
                         node.idmap = Some(Arc::clone(idm));
                     }
                 }
-            }
+                nodes.as_slice()[0].propagation
+            };
             st.ms_flags = (st.ms_flags & !ms_clr) | ms_set;
-            if let Some(p) = new_prop {
-                st.propagation = Some(p);
+            if new_prop.is_some() {
+                st.propagation = Some(root_final_prop);
             }
             if let Some(idm) = idmap {
                 st.idmap = Some(idm);
@@ -18164,6 +18488,19 @@ impl Vfs {
         })?;
         let table = self.ensure_namespace_table(context.mount_namespace())?;
         let _topology = topology::write();
+        let mut prop_tables: mm::AdmittedVec<Arc<NamespaceMountTable>> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        if matches!(new_prop, Some(p) if p != crate::path::MOUNT_PROP_SHARED) {
+            let registry = self.mount_tables.read();
+            prop_tables
+                .try_reserve(registry.len())
+                .map_err(|_| FsError::NoMem)?;
+            for tbl in registry.values() {
+                prop_tables
+                    .push_reserved(Arc::clone(tbl))
+                    .map_err(|_| FsError::NoMem)?;
+            }
+        }
         let view = table.view.read();
         context.revalidate()?;
         let resolved = if pre_blocking {
@@ -18221,43 +18558,48 @@ impl Vfs {
                 return Err(FsError::Busy);
             }
         }
-        // Save previous (mid, flags, propagation) before each mutation so any
-        // failure partway through a recursive subtree rolls back atomically.
-        let mut applied: mm::AdmittedVec<(u64, u64, u32)> =
+        // Apply all fallible flag updates first (rolling back on `EINVAL`/`EBUSY`)
+        // before mutating propagation state, so any failure partway through a
+        // recursive subtree leaves `(flags, propagation, peer_group, master_group)`
+        // completely unchanged across every mount.
+        let mut applied_flags: mm::AdmittedVec<(u64, u64)> =
             mm::AdmittedVec::new(mm::HeapClass::Vfs);
-        applied
+        applied_flags
             .try_reserve(target_ids.len())
             .map_err(|_| FsError::NoMem)?;
         for &mid in target_ids.as_slice() {
             if let Some(m) = view.mounts.get(&mid) {
                 let old_flags = m.flags();
-                let old_prop = m.propagation();
                 // Linux `MNT_LOCKED`: clearing any currently set locked flag in
                 // a non-root mount namespace is forbidden (`EINVAL`).
                 if m.is_locked() && !context.is_root_mount_ns() && ((old_flags & ms_clr) != 0) {
-                    for &(prev_id, prev_flags, prev_prop) in applied.as_slice().iter().rev() {
+                    for &(prev_id, prev_flags) in applied_flags.as_slice().iter().rev() {
                         if let Some(pm) = view.mounts.get(&prev_id) {
                             let _ = pm.try_set_flags(prev_flags, true);
-                            pm.set_propagation(prev_prop);
                         }
                     }
                     return Err(FsError::Invalid);
                 }
                 let updated = (old_flags & !ms_clr) | ms_set;
                 if let Err(err) = m.try_set_flags(updated, true) {
-                    for &(prev_id, prev_flags, prev_prop) in applied.as_slice().iter().rev() {
+                    for &(prev_id, prev_flags) in applied_flags.as_slice().iter().rev() {
                         if let Some(pm) = view.mounts.get(&prev_id) {
                             let _ = pm.try_set_flags(prev_flags, true);
-                            pm.set_propagation(prev_prop);
                         }
                     }
                     return Err(err);
                 }
-                if let Some(p) = new_prop {
-                    m.set_propagation(p);
-                }
-                let _ = applied.try_push((mid, old_flags, old_prop));
+                let _ = applied_flags.try_push((mid, old_flags));
             }
+        }
+        if let Some(p) = new_prop {
+            Self::apply_propagation_change_under_write(
+                prop_tables.as_slice(),
+                &table,
+                &view,
+                target_ids.as_slice(),
+                p,
+            );
         }
         Ok(())
     }
@@ -18379,10 +18721,74 @@ impl Vfs {
         Ok(written)
     }
 
-    /// `statmount(457)` - populate Linux 512-byte `struct statmount` header
-    /// plus trailing NUL-terminated string buffer for `mnt_id` in caller's namespace.
-    pub fn statmount_ns(
-        &self,
+    fn encode_statmount_mnt_basic(mount: &Mount, out: &mut [u8]) {
+        let parent_id = if mount.parent_id == 0 {
+            mount.id
+        } else {
+            mount.parent_id
+        };
+        let mflags = mount.flags();
+        let mut mnt_attr = 0u64;
+        if (mflags & crate::path::MOUNT_FLAG_RDONLY) != 0 {
+            mnt_attr |= 0x1;
+        }
+        if (mflags & crate::path::MOUNT_FLAG_NOSUID) != 0 {
+            mnt_attr |= 0x2;
+        }
+        if (mflags & crate::path::MOUNT_FLAG_NODEV) != 0 {
+            mnt_attr |= 0x4;
+        }
+        if (mflags & crate::path::MOUNT_FLAG_NOEXEC) != 0 {
+            mnt_attr |= 0x8;
+        }
+        if (mflags & crate::path::MOUNT_FLAG_NOATIME) != 0 {
+            mnt_attr |= 0x10;
+        }
+        if (mflags & crate::path::MOUNT_FLAG_NODIRATIME) != 0 {
+            mnt_attr |= 0x80;
+        }
+        if (mflags & crate::path::MOUNT_FLAG_NOSYMFOLLOW) != 0 {
+            mnt_attr |= 0x0020_0000;
+        }
+        if mount.is_idmapped() {
+            mnt_attr |= 0x0010_0000; // MOUNT_ATTR_IDMAP
+        }
+        let prop = mount
+            .state
+            .propagation
+            .load(core::sync::atomic::Ordering::Acquire);
+        let pg = mount.peer_group();
+        let mg = mount.master_group();
+        let (prop_flag, mnt_peer_group, mnt_master): (u64, u64, u64) = match prop {
+            crate::path::MOUNT_PROP_UNBINDABLE => (1u64 << 17, 0, 0),
+            crate::path::MOUNT_PROP_SLAVE => {
+                if mg != 0 {
+                    (1u64 << 19, 0, mg)
+                } else {
+                    (1u64 << 18, 0, 0)
+                }
+            }
+            crate::path::MOUNT_PROP_SHARED => {
+                if mg != 0 {
+                    ((1u64 << 20) | (1u64 << 19), pg, mg)
+                } else {
+                    (1u64 << 20, pg, 0)
+                }
+            }
+            _ => (1u64 << 18, 0, 0), // MS_PRIVATE
+        };
+        out[40..48].copy_from_slice(&mount.id.to_ne_bytes());
+        out[48..56].copy_from_slice(&parent_id.to_ne_bytes());
+        out[56..60].copy_from_slice(&(mount.id as u32).to_ne_bytes());
+        out[60..64].copy_from_slice(&(parent_id as u32).to_ne_bytes());
+        out[64..72].copy_from_slice(&mnt_attr.to_ne_bytes());
+        out[72..80].copy_from_slice(&prop_flag.to_ne_bytes());
+        out[80..88].copy_from_slice(&mnt_peer_group.to_ne_bytes());
+        out[88..96].copy_from_slice(&mnt_master.to_ne_bytes());
+    }
+
+    fn statmount_ns_fast_in_view(
+        view: &MountView,
         mnt_id: u64,
         req_mask: u64,
         out: &mut [u8],
@@ -18409,6 +18815,108 @@ impl Vfs {
         if out.len() < STATMOUNT_HDR_SIZE {
             return Err(SyscallError::EINVAL);
         }
+        let resolved_id = if mnt_id == u64::MAX {
+            view.root.ok_or(SyscallError::ENOENT)?
+        } else {
+            mnt_id
+        };
+        let mount = view.mounts.get(&resolved_id).ok_or(SyscallError::ENOENT)?;
+        let fs_type = mount.fs.fs_type();
+        let sb_source = mount
+            .state
+            .source
+            .as_ref()
+            .map(|s| s.as_str())
+            .unwrap_or(fs_type);
+        out[..STATMOUNT_HDR_SIZE].fill(0);
+        let mut str_cursor = 0usize;
+        let append_str =
+            |buf: &mut [u8], cursor: &mut usize, s: &str| -> Result<u32, SyscallError> {
+                let bytes = s.as_bytes();
+                let need = bytes.len().checked_add(1).ok_or(SyscallError::ENOMEM)?;
+                let start = STATMOUNT_HDR_SIZE + *cursor;
+                if start.checked_add(need).is_none_or(|e| e > buf.len()) {
+                    return Err(SyscallError::EOVERFLOW);
+                }
+                buf[start..start + bytes.len()].copy_from_slice(bytes);
+                buf[start + bytes.len()] = 0;
+                let off = *cursor as u32;
+                *cursor += need;
+                Ok(off)
+            };
+        let mut got_mask = 0u64;
+        if (req_mask & STATMOUNT_SB_BASIC) != 0 {
+            got_mask |= STATMOUNT_SB_BASIC;
+            let magic: u64 = match fs_type {
+                "ramfs" => 0x8584_58f6,
+                "tmpfs" => 0x0102_1994,
+                "hugetlbfs" => 0x9584_58f6,
+                "ext2" | "ext4" => 0xef53,
+                "vfat" | "fat32" | "msdos" => 0x4d44,
+                "squashfs" => u64::from(crate::squashfs::SQUASHFS_MAGIC),
+                "iso9660" => u64::from(crate::iso9660::ISO9660_MAGIC),
+                "fuse" | "fuseblk" | "virtiofs" => 0x6573_5546,
+                "proc" | "procfs" => 0x9fa0,
+                "overlay" => 0x794c_7630,
+                "sysfs" => 0x6265_6572,
+                "cgroup2" => 0x6367_7270,
+                "bpf" => crate::bpffs::BPF_FS_MAGIC,
+                "tracefs" => 0x7472_6163,
+                _ => 0x0102_1994,
+            };
+            let sb_flags: u32 = if mount.is_readonly() { 1 } else { 0 };
+            out[24..32].copy_from_slice(&magic.to_ne_bytes());
+            out[32..36].copy_from_slice(&sb_flags.to_ne_bytes());
+        }
+        if (req_mask & STATMOUNT_MNT_BASIC) != 0 {
+            got_mask |= STATMOUNT_MNT_BASIC;
+            Self::encode_statmount_mnt_basic(mount, out);
+        }
+        if (req_mask & STATMOUNT_FS_TYPE) != 0 {
+            let off = append_str(out, &mut str_cursor, fs_type)?;
+            out[36..40].copy_from_slice(&off.to_ne_bytes());
+            got_mask |= STATMOUNT_FS_TYPE;
+        }
+        if (req_mask & STATMOUNT_MNT_ROOT) != 0 {
+            let off = append_str(out, &mut str_cursor, "/")?;
+            out[104..108].copy_from_slice(&off.to_ne_bytes());
+            got_mask |= STATMOUNT_MNT_ROOT;
+        }
+        if (req_mask & STATMOUNT_MNT_NS_ID) != 0 {
+            let ns_id = view.ns_id;
+            out[112..120].copy_from_slice(&ns_id.to_ne_bytes());
+            got_mask |= STATMOUNT_MNT_NS_ID;
+        }
+        if (req_mask & STATMOUNT_SB_SOURCE) != 0 {
+            let off = append_str(out, &mut str_cursor, sb_source)?;
+            out[124..128].copy_from_slice(&off.to_ne_bytes());
+            got_mask |= STATMOUNT_SB_SOURCE;
+        }
+        if (req_mask & STATMOUNT_SUPPORTED_MASK) != 0 {
+            out[144..152].copy_from_slice(&SUPPORTED.to_ne_bytes());
+            got_mask |= STATMOUNT_SUPPORTED_MASK;
+        }
+        let total_size = STATMOUNT_HDR_SIZE + str_cursor;
+        out[0..4].copy_from_slice(&(total_size as u32).to_ne_bytes());
+        out[8..16].copy_from_slice(&got_mask.to_ne_bytes());
+        Ok(total_size)
+    }
+
+    /// `statmount(457)` - populate Linux 512-byte `struct statmount` header
+    /// plus trailing NUL-terminated string buffer for `mnt_id` in caller's namespace.
+    pub fn statmount_ns(
+        &self,
+        mnt_id: u64,
+        req_mask: u64,
+        out: &mut [u8],
+    ) -> Result<usize, kernel_core::syscall::SyscallError> {
+        use kernel_core::syscall::SyscallError;
+        const STATMOUNT_HDR_SIZE: usize = 512;
+        const STATMOUNT_MNT_POINT: u64 = 0x0000_0010;
+
+        if out.len() < STATMOUNT_HDR_SIZE {
+            return Err(SyscallError::EINVAL);
+        }
 
         // Fast path: caller is in the root mount namespace and does not request
         // mountpoint path reconstruction (zero `OperationContext`, zero heap allocs).
@@ -18421,157 +18929,9 @@ impl Vfs {
                             let _topology = topology::read();
                             let view = table.view.read();
                             if kernel_core::process::syscall_slow_event_seq() == event_seq {
-                                let resolved_id = if mnt_id == u64::MAX {
-                                    view.root.ok_or(SyscallError::ENOENT)?
-                                } else {
-                                    mnt_id
-                                };
-                                let mount =
-                                    view.mounts.get(&resolved_id).ok_or(SyscallError::ENOENT)?;
-                                let fs_type = mount.fs.fs_type();
-                                let sb_source = mount
-                                    .state
-                                    .source
-                                    .as_ref()
-                                    .map(|s| s.as_str())
-                                    .unwrap_or(fs_type);
-                                out[..STATMOUNT_HDR_SIZE].fill(0);
-                                let mut str_cursor = 0usize;
-                                let append_str =
-                                    |buf: &mut [u8],
-                                     cursor: &mut usize,
-                                     s: &str|
-                                     -> Result<u32, SyscallError> {
-                                        let bytes = s.as_bytes();
-                                        let need = bytes
-                                            .len()
-                                            .checked_add(1)
-                                            .ok_or(SyscallError::ENOMEM)?;
-                                        let start = STATMOUNT_HDR_SIZE + *cursor;
-                                        if start.checked_add(need).is_none_or(|e| e > buf.len()) {
-                                            return Err(SyscallError::EOVERFLOW);
-                                        }
-                                        buf[start..start + bytes.len()].copy_from_slice(bytes);
-                                        buf[start + bytes.len()] = 0;
-                                        let off = *cursor as u32;
-                                        *cursor += need;
-                                        Ok(off)
-                                    };
-                                let mut got_mask = 0u64;
-                                if (req_mask & STATMOUNT_SB_BASIC) != 0 {
-                                    got_mask |= STATMOUNT_SB_BASIC;
-                                    let magic: u64 = match fs_type {
-                                        "ramfs" => 0x8584_58f6,
-                                        "tmpfs" => 0x0102_1994,
-                                        "hugetlbfs" => 0x9584_58f6,
-                                        "ext2" | "ext4" => 0xef53,
-                                        "vfat" | "fat32" | "msdos" => 0x4d44,
-                                        "squashfs" => u64::from(crate::squashfs::SQUASHFS_MAGIC),
-                                        "iso9660" => u64::from(crate::iso9660::ISO9660_MAGIC),
-                                        "fuse" | "fuseblk" | "virtiofs" => 0x6573_5546,
-                                        "proc" | "procfs" => 0x9fa0,
-                                        "overlay" => 0x794c_7630,
-                                        "sysfs" => 0x6265_6572,
-                                        "cgroup2" => 0x6367_7270,
-                                        "bpf" => crate::bpffs::BPF_FS_MAGIC,
-                                        "tracefs" => 0x7472_6163,
-                                        _ => 0x0102_1994,
-                                    };
-                                    let sb_flags: u32 = if mount.is_readonly() { 1 } else { 0 };
-                                    out[24..32].copy_from_slice(&magic.to_ne_bytes());
-                                    out[32..36].copy_from_slice(&sb_flags.to_ne_bytes());
-                                }
-                                if (req_mask & STATMOUNT_MNT_BASIC) != 0 {
-                                    got_mask |= STATMOUNT_MNT_BASIC;
-                                    let parent_id = if mount.parent_id == 0 {
-                                        mount.id
-                                    } else {
-                                        mount.parent_id
-                                    };
-                                    let mflags = mount.flags();
-                                    let mut mnt_attr = 0u64;
-                                    if (mflags & crate::path::MOUNT_FLAG_RDONLY) != 0 {
-                                        mnt_attr |= 0x1;
-                                    }
-                                    if (mflags & crate::path::MOUNT_FLAG_NOSUID) != 0 {
-                                        mnt_attr |= 0x2;
-                                    }
-                                    if (mflags & crate::path::MOUNT_FLAG_NODEV) != 0 {
-                                        mnt_attr |= 0x4;
-                                    }
-                                    if (mflags & crate::path::MOUNT_FLAG_NOEXEC) != 0 {
-                                        mnt_attr |= 0x8;
-                                    }
-                                    if (mflags & crate::path::MOUNT_FLAG_NOATIME) != 0 {
-                                        mnt_attr |= 0x10;
-                                    }
-                                    if (mflags & crate::path::MOUNT_FLAG_NODIRATIME) != 0 {
-                                        mnt_attr |= 0x80;
-                                    }
-                                    if (mflags & crate::path::MOUNT_FLAG_NOSYMFOLLOW) != 0 {
-                                        mnt_attr |= 0x0020_0000;
-                                    }
-                                    if mount.is_idmapped() {
-                                        mnt_attr |= 0x0010_0000; // MOUNT_ATTR_IDMAP
-                                    }
-                                    let prop_flag: u64 = match mount
-                                        .state
-                                        .propagation
-                                        .load(core::sync::atomic::Ordering::Acquire)
-                                    {
-                                        crate::path::MOUNT_PROP_UNBINDABLE => 1u64 << 17,
-                                        crate::path::MOUNT_PROP_SLAVE => {
-                                            if mount.master_group() != 0 {
-                                                1u64 << 19
-                                            } else {
-                                                1u64 << 18
-                                            }
-                                        }
-                                        crate::path::MOUNT_PROP_SHARED => {
-                                            if mount.master_group() != 0 {
-                                                (1u64 << 20) | (1u64 << 19)
-                                            } else {
-                                                1u64 << 20
-                                            }
-                                        }
-                                        _ => 1u64 << 18,
-                                    };
-                                    out[40..48].copy_from_slice(&mount.id.to_ne_bytes());
-                                    out[48..56].copy_from_slice(&parent_id.to_ne_bytes());
-                                    out[56..60].copy_from_slice(&(mount.id as u32).to_ne_bytes());
-                                    out[60..64].copy_from_slice(&(parent_id as u32).to_ne_bytes());
-                                    out[64..72].copy_from_slice(&mnt_attr.to_ne_bytes());
-                                    out[72..80].copy_from_slice(&prop_flag.to_ne_bytes());
-                                }
-                                if (req_mask & STATMOUNT_FS_TYPE) != 0 {
-                                    let off = append_str(out, &mut str_cursor, fs_type)?;
-                                    out[36..40].copy_from_slice(&off.to_ne_bytes());
-                                    got_mask |= STATMOUNT_FS_TYPE;
-                                }
-                                if (req_mask & STATMOUNT_MNT_ROOT) != 0 {
-                                    let off = append_str(out, &mut str_cursor, "/")?;
-                                    out[104..108].copy_from_slice(&off.to_ne_bytes());
-                                    got_mask |= STATMOUNT_MNT_ROOT;
-                                }
-                                if (req_mask & STATMOUNT_MNT_NS_ID) != 0 {
-                                    let ns_id =
-                                        kernel_core::mount_namespace::ROOT_MNT_NAMESPACE.id().raw();
-                                    out[112..120].copy_from_slice(&ns_id.to_ne_bytes());
-                                    got_mask |= STATMOUNT_MNT_NS_ID;
-                                }
-                                if (req_mask & STATMOUNT_SB_SOURCE) != 0 {
-                                    let off = append_str(out, &mut str_cursor, sb_source)?;
-                                    out[124..128].copy_from_slice(&off.to_ne_bytes());
-                                    got_mask |= STATMOUNT_SB_SOURCE;
-                                }
-                                if (req_mask & STATMOUNT_SUPPORTED_MASK) != 0 {
-                                    out[144..152].copy_from_slice(&SUPPORTED.to_ne_bytes());
-                                    got_mask |= STATMOUNT_SUPPORTED_MASK;
-                                }
-                                let total_size = STATMOUNT_HDR_SIZE + str_cursor;
-                                out[0..4].copy_from_slice(&(total_size as u32).to_ne_bytes());
-                                out[8..16].copy_from_slice(&got_mask.to_ne_bytes());
-                                return Ok(total_size);
+                                return Self::statmount_ns_fast_in_view(
+                                    &view, mnt_id, req_mask, out,
+                                );
                             }
                         }
                     }
@@ -18580,6 +18940,38 @@ impl Vfs {
         }
 
         let context = OperationContext::current().map_err(crate::manager::fs_error_to_syscall)?;
+        self.statmount_ns_with_context(&context, mnt_id, req_mask, out)
+    }
+
+    fn statmount_ns_with_context(
+        &self,
+        context: &OperationContext,
+        mnt_id: u64,
+        req_mask: u64,
+        out: &mut [u8],
+    ) -> Result<usize, kernel_core::syscall::SyscallError> {
+        use kernel_core::syscall::SyscallError;
+        const STATMOUNT_HDR_SIZE: usize = 512;
+        const STATMOUNT_SB_BASIC: u64 = 0x0000_0001;
+        const STATMOUNT_MNT_BASIC: u64 = 0x0000_0002;
+        const STATMOUNT_MNT_ROOT: u64 = 0x0000_0008;
+        const STATMOUNT_MNT_POINT: u64 = 0x0000_0010;
+        const STATMOUNT_FS_TYPE: u64 = 0x0000_0020;
+        const STATMOUNT_MNT_NS_ID: u64 = 0x0000_0040;
+        const STATMOUNT_SB_SOURCE: u64 = 0x0000_0200;
+        const STATMOUNT_SUPPORTED_MASK: u64 = 0x0000_1000;
+        const SUPPORTED: u64 = STATMOUNT_SB_BASIC
+            | STATMOUNT_MNT_BASIC
+            | STATMOUNT_MNT_ROOT
+            | STATMOUNT_MNT_POINT
+            | STATMOUNT_FS_TYPE
+            | STATMOUNT_MNT_NS_ID
+            | STATMOUNT_SB_SOURCE
+            | STATMOUNT_SUPPORTED_MASK;
+
+        if out.len() < STATMOUNT_HDR_SIZE {
+            return Err(SyscallError::EINVAL);
+        }
         let table = self
             .ensure_namespace_table(context.mount_namespace())
             .map_err(crate::manager::fs_error_to_syscall)?;
@@ -18694,65 +19086,7 @@ impl Vfs {
         }
         if (req_mask & STATMOUNT_MNT_BASIC) != 0 {
             got_mask |= STATMOUNT_MNT_BASIC;
-            let parent_id = if mount.parent_id == 0 {
-                mount.id
-            } else {
-                mount.parent_id
-            };
-            let mflags = mount.flags();
-            let mut mnt_attr = 0u64;
-            if (mflags & crate::path::MOUNT_FLAG_RDONLY) != 0 {
-                mnt_attr |= 0x1;
-            }
-            if (mflags & crate::path::MOUNT_FLAG_NOSUID) != 0 {
-                mnt_attr |= 0x2;
-            }
-            if (mflags & crate::path::MOUNT_FLAG_NODEV) != 0 {
-                mnt_attr |= 0x4;
-            }
-            if (mflags & crate::path::MOUNT_FLAG_NOEXEC) != 0 {
-                mnt_attr |= 0x8;
-            }
-            if (mflags & crate::path::MOUNT_FLAG_NOATIME) != 0 {
-                mnt_attr |= 0x10;
-            }
-            if (mflags & crate::path::MOUNT_FLAG_NODIRATIME) != 0 {
-                mnt_attr |= 0x80;
-            }
-            if (mflags & crate::path::MOUNT_FLAG_NOSYMFOLLOW) != 0 {
-                mnt_attr |= 0x0020_0000;
-            }
-            if mount.is_idmapped() {
-                mnt_attr |= 0x0010_0000; // MOUNT_ATTR_IDMAP
-            }
-            let prop_flag: u64 = match mount
-                .state
-                .propagation
-                .load(core::sync::atomic::Ordering::Acquire)
-            {
-                crate::path::MOUNT_PROP_UNBINDABLE => 1u64 << 17,
-                crate::path::MOUNT_PROP_SLAVE => {
-                    if mount.master_group() != 0 {
-                        1u64 << 19
-                    } else {
-                        1u64 << 18
-                    }
-                }
-                crate::path::MOUNT_PROP_SHARED => {
-                    if mount.master_group() != 0 {
-                        (1u64 << 20) | (1u64 << 19)
-                    } else {
-                        1u64 << 20
-                    }
-                }
-                _ => 1u64 << 18, // MS_PRIVATE
-            };
-            out[40..48].copy_from_slice(&mount.id.to_ne_bytes());
-            out[48..56].copy_from_slice(&parent_id.to_ne_bytes());
-            out[56..60].copy_from_slice(&(mount.id as u32).to_ne_bytes());
-            out[60..64].copy_from_slice(&(parent_id as u32).to_ne_bytes());
-            out[64..72].copy_from_slice(&mnt_attr.to_ne_bytes());
-            out[72..80].copy_from_slice(&prop_flag.to_ne_bytes());
+            Self::encode_statmount_mnt_basic(&mount, out);
         }
         if (req_mask & STATMOUNT_FS_TYPE) != 0 {
             let off = append_str(out, &mut str_cursor, fs_type)?;
@@ -19874,6 +20208,9 @@ impl Vfs {
         prop_subtree
             .try_reserve(nodes_guard.len())
             .map_err(|_| SyscallError::ENOMEM)?;
+        let attach_tx_seq = self
+            .begin_propagation_tx()
+            .map_err(crate::manager::fs_error_to_syscall)?;
 
         for (i, node) in nodes_guard.as_slice().iter().enumerate() {
             let covered_rp = if i == 0 {
@@ -19939,8 +20276,8 @@ impl Vfs {
             };
             mount
                 .state
-                .tx_unpublished
-                .store(true, core::sync::atomic::Ordering::Release);
+                .tx_seq
+                .store(attach_tx_seq, core::sync::atomic::Ordering::Release);
             if let Some(pg) = eff_pg {
                 mount
                     .state
@@ -20012,6 +20349,8 @@ impl Vfs {
             prop_subtree.as_slice(),
             &validated_attach_peers,
             &retirement,
+            attach_tx_seq,
+            None,
         )
         .map_err(crate::manager::fs_error_to_syscall)?;
         Ok(())
@@ -21858,6 +22197,7 @@ impl Vfs {
         ns: &Arc<MountNamespace>,
     ) -> Result<mm::AdmittedVec<Arc<dyn FileSystem>>, FsError> {
         let table = self.ensure_namespace_table(ns)?;
+        let committed_tx = self.tx_committed_seq.load(Ordering::Acquire);
         let mut filesystems = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         let view = table.view.read();
         filesystems
@@ -21865,7 +22205,7 @@ impl Vfs {
             .map_err(|_| FsError::NoMem)?;
         for mount in view.mounts.values() {
             if !mount.state.owner.lifecycle().is_published()
-                || mount.state.tx_unpublished.load(Ordering::Acquire)
+                || mount.state.tx_seq.load(Ordering::Acquire) > committed_tx
             {
                 continue;
             }
@@ -21889,6 +22229,7 @@ impl Vfs {
     pub(crate) fn all_mounted_filesystems(
         &self,
     ) -> Result<mm::AdmittedVec<Arc<dyn FileSystem>>, FsError> {
+        let committed_tx = self.tx_committed_seq.load(Ordering::Acquire);
         let mut tables = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         {
             let registry = self.mount_tables.read();
@@ -21906,7 +22247,7 @@ impl Vfs {
             let view = table.view.read();
             for mount in view.mounts.values() {
                 if !mount.state.owner.lifecycle().is_published()
-                    || mount.state.tx_unpublished.load(Ordering::Acquire)
+                    || mount.state.tx_seq.load(Ordering::Acquire) > committed_tx
                 {
                     continue;
                 }
@@ -21929,6 +22270,7 @@ impl Vfs {
     pub(crate) fn try_all_mounted_filesystems(
         &self,
     ) -> Result<mm::AdmittedVec<Arc<dyn FileSystem>>, FsError> {
+        let committed_tx = self.tx_committed_seq.load(Ordering::Acquire);
         let mut tables = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         {
             let Some(registry) = self.mount_tables.try_read() else {
@@ -21950,7 +22292,7 @@ impl Vfs {
             };
             for mount in view.mounts.values() {
                 if !mount.state.owner.lifecycle().is_published()
-                    || mount.state.tx_unpublished.load(Ordering::Acquire)
+                    || mount.state.tx_seq.load(Ordering::Acquire) > committed_tx
                 {
                     continue;
                 }
@@ -26760,6 +27102,18 @@ mod tests {
         nf.write_at(0, b"RBIND-NESTED").expect("write nested token");
         drop(nf);
 
+        // Share `/rec_src` recursively before binding `/rec_dst` so `/rec_dst`
+        // has a surviving shared peer when step 4 demotes `/rec_dst` to `MS_SLAVE`.
+        vfs.mount_syscall_with_context(
+            None,
+            "/rec_src",
+            None,
+            MS_SHARED | MS_REC,
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("MS_SHARED | MS_REC on /rec_src");
         vfs.mount_syscall_with_context(
             Some("/rec_src"),
             "/rec_dst",
@@ -31746,6 +32100,8 @@ mod tests {
                 &nodes,
                 &validated_peers,
                 &retirement,
+                0,
+                None,
             )
             .unwrap();
         }
@@ -37875,6 +38231,149 @@ mod tests {
             assert_eq!(origin_table.view.read().mounts.len(), origin_len_p3 + 2);
             assert_eq!(peer_table.view.read().mounts.len(), peer1_len_p3 + 1);
             assert_eq!(peer2_table.view.read().mounts.len(), peer2_len_p3 + 1);
+
+            // (5) B-R13-6: Successful recursive-bind publication across multiple
+            //     mounts and namespaces must be atomic via `tx_committed_seq`:
+            //     immediately BEFORE the single Release commit store, recipient
+            //     snapshots observe NEITHER the root nor the child FS;
+            //     immediately AFTER commit, every snapshot observes BOTH.
+            const MS_REC_TX: u64 = 16384;
+            iso_vfs
+                .create_trusted("/sh/rec_pub_target", FileMode::directory(0o755))
+                .expect("mkdir /sh/rec_pub_target");
+            iso_vfs
+                .create_trusted("/rec_pub_src", FileMode::directory(0o755))
+                .expect("mkdir /rec_pub_src");
+            iso_vfs
+                .mount_syscall_with_context(
+                    Some("ramfs"),
+                    "/rec_pub_src",
+                    Some("ramfs"),
+                    0,
+                    None,
+                    true,
+                    Some(iso_root_ctx()),
+                )
+                .expect("mount /rec_pub_src");
+            iso_vfs
+                .create_trusted("/rec_pub_src/child", FileMode::directory(0o755))
+                .expect("mkdir /rec_pub_src/child");
+            iso_vfs
+                .mount_syscall_with_context(
+                    Some("ramfs"),
+                    "/rec_pub_src/child",
+                    Some("ramfs"),
+                    0,
+                    None,
+                    true,
+                    Some(iso_root_ctx()),
+                )
+                .expect("mount /rec_pub_src/child");
+            let rec_root_fs_id = iso_vfs
+                .lookup_using(
+                    "/rec_pub_src",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &iso_root_ctx(),
+                )
+                .expect("lookup /rec_pub_src")
+                .mount
+                .fs
+                .fs_id();
+            let rec_child_fs_id = iso_vfs
+                .lookup_using(
+                    "/rec_pub_src/child",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &iso_root_ctx(),
+                )
+                .expect("lookup /rec_pub_src/child")
+                .mount
+                .fs
+                .fs_id();
+            static PUB_NS1: spin::Mutex<Option<Arc<MountNamespace>>> = spin::Mutex::new(None);
+            static PUB_NS2: spin::Mutex<Option<Arc<MountNamespace>>> = spin::Mutex::new(None);
+            static PUB_FS_IDS: spin::Mutex<(u64, u64)> = spin::Mutex::new((0, 0));
+            static PRE_COMMIT_SAW: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(usize::MAX);
+            static POST_COMMIT_SAW: core::sync::atomic::AtomicUsize =
+                core::sync::atomic::AtomicUsize::new(0);
+            struct ClearCommitHooks;
+            impl Drop for ClearCommitHooks {
+                fn drop(&mut self) {
+                    *TEST_PROPAGATION_PRE_COMMIT_HOOK.lock() = None;
+                    *TEST_PROPAGATION_POST_COMMIT_HOOK.lock() = None;
+                    *PUB_NS1.lock() = None;
+                    *PUB_NS2.lock() = None;
+                }
+            }
+            let _clear_commit = ClearCommitHooks;
+            *PUB_NS1.lock() = Some(Arc::clone(&peer_ns));
+            *PUB_NS2.lock() = Some(Arc::clone(&peer_ns_2));
+            *PUB_FS_IDS.lock() = (rec_root_fs_id, rec_child_fs_id);
+            PRE_COMMIT_SAW.store(usize::MAX, Ordering::Release);
+            POST_COMMIT_SAW.store(0, Ordering::Release);
+            fn count_peer_seen(v: &Vfs) -> usize {
+                let (r_id, c_id) = *PUB_FS_IDS.lock();
+                let mut total = 0usize;
+                for ns_slot in [&PUB_NS1, &PUB_NS2] {
+                    if let Some(ref ns_ref) = *ns_slot.lock() {
+                        let vis = v.visible_filesystems(ns_ref).expect("vis");
+                        if vis.iter().any(|f| f.fs_id() == r_id) {
+                            total += 1;
+                        }
+                        if vis.iter().any(|f| f.fs_id() == c_id) {
+                            total += 1;
+                        }
+                    }
+                }
+                total
+            }
+            fn pre_commit_hook(v: &Vfs) {
+                PRE_COMMIT_SAW.store(count_peer_seen(v), Ordering::Release);
+            }
+            fn post_commit_hook(v: &Vfs) {
+                POST_COMMIT_SAW.store(count_peer_seen(v), Ordering::Release);
+            }
+            *TEST_PROPAGATION_PRE_COMMIT_HOOK.lock() = Some(pre_commit_hook);
+            *TEST_PROPAGATION_POST_COMMIT_HOOK.lock() = Some(post_commit_hook);
+            iso_vfs
+                .mount_syscall_with_context(
+                    Some("/rec_pub_src"),
+                    "/sh/rec_pub_target",
+                    None,
+                    MS_BIND | MS_REC_TX,
+                    None,
+                    true,
+                    Some(iso_root_ctx()),
+                )
+                .expect("recursive bind propagation commit must succeed");
+            assert_eq!(
+                PRE_COMMIT_SAW.load(Ordering::Acquire),
+                0,
+                "before single atomic tx_committed_seq publish store, peer snapshots must observe 0 of 4 mounts"
+            );
+            assert_eq!(
+                POST_COMMIT_SAW.load(Ordering::Acquire),
+                4,
+                "immediately after single atomic tx_committed_seq publish store, peer snapshots must observe all 4 mounts (root + child in both peers)"
+            );
+            let all_after = iso_vfs
+                .all_mounted_filesystems()
+                .expect("all_mounted_filesystems");
+            assert!(
+                all_after.iter().any(|f| f.fs_id() == rec_root_fs_id)
+                    && all_after.iter().any(|f| f.fs_id() == rec_child_fs_id),
+                "all_mounted_filesystems must observe both root and child FS after commit"
+            );
+            let try_all_after = iso_vfs
+                .try_all_mounted_filesystems()
+                .expect("try_all_mounted_filesystems");
+            assert!(
+                try_all_after.iter().any(|f| f.fs_id() == rec_root_fs_id)
+                    && try_all_after.iter().any(|f| f.fs_id() == rec_child_fs_id),
+                "try_all_mounted_filesystems must observe both root and child FS after commit"
+            );
         }
 
         // (p) B-R9-6: Non-blocking `MNT_LOCKED` containment check must preserve
@@ -38523,9 +39022,20 @@ mod tests {
                     "umount on master must propagate downstream to slave clone {slot_p}"
                 );
             }
-            // B-R12-1: Mounting/unmounting on a shared+slave clone (both direct
-            // and recursive!) MUST propagate to its downstream shared sibling
-            // while NEVER propagating back to `/r11_master/rev` or `/r11_slave_orig/rev`!
+            // B-R12-1 / C-MINOR-3: Mounting/unmounting on a shared+slave clone
+            // (both direct and recursive!) MUST propagate to its downstream shared
+            // sibling while NEVER propagating back to `/r11_master/rev` or
+            // `/r11_slave_orig/rev`!
+            let slave_orig_mid = vfs
+                .lookup_using(
+                    "/r11_slave_orig",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r11_slave_orig")
+                .mount
+                .id;
             for (src_rev, sib_rev, sib_base) in [
                 (
                     "/r11_sh_dst_b/box/sl/rev",
@@ -38586,6 +39096,20 @@ mod tests {
                     master_rev_mid, master_mid,
                     "shared+slave mount on {src_rev} must NEVER propagate back to original master"
                 );
+                let slave_orig_rev_mid = vfs
+                    .lookup_using(
+                        "/r11_slave_orig/rev",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("lookup /r11_slave_orig/rev")
+                    .mount
+                    .id;
+                assert_eq!(
+                    slave_orig_rev_mid, slave_orig_mid,
+                    "shared+slave mount on {src_rev} must NEVER propagate to /r11_slave_orig/rev"
+                );
                 vfs.umount2_syscall_with_context(src_rev, 0, true, Some(root_ctx()))
                     .expect("umount on shared+slave clone");
                 let sib_rev_after = vfs
@@ -38601,6 +39125,223 @@ mod tests {
                 assert_eq!(
                     sib_rev_after, sib_base_mid,
                     "shared+slave umount on {src_rev} MUST propagate to sibling {sib_rev}"
+                );
+            }
+
+            // A-R13-MAJOR-1 / B-R13-1: Nested propagation under a propagated
+            // child of a downstream shared+slave mount MUST preserve the
+            // one-way boundary — mounting/unmounting beneath
+            // `/r11_sh_dst_a/direct_sl/slot/nested` propagates to sibling
+            // `/r11_sh_dst_b/direct_sl/slot/nested` while NEVER propagating
+            // backwards to `/r11_master/slot/nested` or `/r11_slave_orig/slot/nested`!
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r11_master/slot",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /r11_master/slot for nested check");
+            vfs.create_trusted("/r11_master/slot/nested", FileMode::directory(0o755))
+                .expect("mkdir /r11_master/slot/nested");
+            let master_slot_rp = vfs
+                .lookup_using(
+                    "/r11_master/slot",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r11_master/slot");
+            let slave_orig_slot_rp = vfs
+                .lookup_using(
+                    "/r11_slave_orig/slot",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r11_slave_orig/slot");
+            let sh_a_slot_rp = vfs
+                .lookup_using(
+                    "/r11_sh_dst_a/direct_sl/slot",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r11_sh_dst_a/direct_sl/slot");
+            let sh_b_slot_rp = vfs
+                .lookup_using(
+                    "/r11_sh_dst_b/direct_sl/slot",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r11_sh_dst_b/direct_sl/slot");
+            assert_eq!(
+                sh_a_slot_rp.mount.propagation(),
+                crate::path::MOUNT_PROP_SHARED
+            );
+            assert_eq!(
+                sh_b_slot_rp.mount.propagation(),
+                crate::path::MOUNT_PROP_SHARED
+            );
+            assert_eq!(
+                sh_a_slot_rp.mount.peer_group(),
+                sh_b_slot_rp.mount.peer_group(),
+                "downstream shared+slave propagated children must share a downstream peer group"
+            );
+            assert_ne!(
+                sh_a_slot_rp.mount.peer_group(),
+                master_slot_rp.mount.peer_group(),
+                "downstream shared+slave propagated child must NOT join upstream master child's peer group"
+            );
+            assert_eq!(
+                sh_a_slot_rp.mount.master_group(),
+                master_slot_rp.mount.peer_group(),
+                "downstream shared+slave propagated child must be mastered by upstream master child's peer group"
+            );
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r11_sh_dst_a/direct_sl/slot/nested",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /r11_sh_dst_a/direct_sl/slot/nested");
+            let sh_b_nested_mid = vfs
+                .lookup_using(
+                    "/r11_sh_dst_b/direct_sl/slot/nested",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r11_sh_dst_b/direct_sl/slot/nested")
+                .mount
+                .id;
+            assert_ne!(
+                sh_b_nested_mid, sh_b_slot_rp.mount.id,
+                "nested mount on downstream shared+slave child must propagate to its sibling"
+            );
+            let master_nested_mid = vfs
+                .lookup_using(
+                    "/r11_master/slot/nested",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r11_master/slot/nested")
+                .mount
+                .id;
+            assert_eq!(
+                master_nested_mid, master_slot_rp.mount.id,
+                "nested mount on downstream shared+slave child must NEVER propagate back to master"
+            );
+            let slave_orig_nested_mid = vfs
+                .lookup_using(
+                    "/r11_slave_orig/slot/nested",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r11_slave_orig/slot/nested")
+                .mount
+                .id;
+            assert_eq!(
+                slave_orig_nested_mid, slave_orig_slot_rp.mount.id,
+                "nested mount on downstream shared+slave child must NEVER propagate to unrelated slave"
+            );
+            vfs.umount2_syscall_with_context(
+                "/r11_sh_dst_a/direct_sl/slot/nested",
+                0,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("umount nested downstream mount");
+            assert_eq!(
+                vfs.lookup_using(
+                    "/r11_sh_dst_b/direct_sl/slot/nested",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup sibling nested after umount")
+                .mount
+                .id,
+                sh_b_slot_rp.mount.id,
+                "nested umount on downstream shared+slave child must propagate to sibling"
+            );
+            drop((
+                master_slot_rp,
+                slave_orig_slot_rp,
+                sh_a_slot_rp,
+                sh_b_slot_rp,
+            ));
+            vfs.umount2_syscall_with_context("/r11_master/slot", 0, true, Some(root_ctx()))
+                .expect("umount /r11_master/slot after nested check");
+
+            // A-R13-MINOR-1 / B-R13-7 / C-MINOR-5: Verify `statmount`
+            // (`STATMOUNT_MNT_BASIC`) bytes `72..80` (`mnt_propagation`),
+            // `80..88` (`mnt_peer_group`), and `88..96` (`mnt_master`) across
+            // BOTH fast-path and slow-path encoders for pure shared, pure slave,
+            // and shared+slave mounts!
+            {
+                const STATMOUNT_MNT_BASIC: u64 = 0x0000_0002;
+                const STATMOUNT_MNT_POINT: u64 = 0x0000_0010;
+                let ns_tbl = vfs.ensure_namespace_table(&ns).expect("ns table");
+                let check_statmount = |path: &str, exp_prop: u64, exp_pg: u64, exp_mg: u64| {
+                    let mid = vfs
+                        .lookup_using(path, ResolveFlags::empty(), FinalLink::Follow, &root_ctx())
+                        .expect("lookup for statmount")
+                        .mount
+                        .id;
+                    let mut fast_buf = [0u8; 512];
+                    {
+                        let view = ns_tbl.view.read();
+                        Vfs::statmount_ns_fast_in_view(
+                            &view,
+                            mid,
+                            STATMOUNT_MNT_BASIC,
+                            &mut fast_buf,
+                        )
+                        .expect("statmount fast path");
+                    }
+                    let mut slow_buf = [0u8; 768];
+                    vfs.statmount_ns_with_context(
+                        &root_ctx(),
+                        mid,
+                        STATMOUNT_MNT_BASIC | STATMOUNT_MNT_POINT,
+                        &mut slow_buf,
+                    )
+                    .expect("statmount slow path");
+                    for (label, buf) in [("fast", &fast_buf[..]), ("slow", &slow_buf[..])] {
+                        let got_prop = u64::from_ne_bytes(buf[72..80].try_into().unwrap());
+                        let got_pg = u64::from_ne_bytes(buf[80..88].try_into().unwrap());
+                        let got_mg = u64::from_ne_bytes(buf[88..96].try_into().unwrap());
+                        assert_eq!(
+                            (got_prop, got_pg, got_mg),
+                            (exp_prop, exp_pg, exp_mg),
+                            "statmount ({label}) mismatch for {path}"
+                        );
+                    }
+                };
+                let sh_sl_rp = vfs
+                    .lookup_using(
+                        "/r11_sh_dst_a/direct_sl",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("lookup shared+slave");
+                check_statmount("/r11_master", 1u64 << 20, master_pg, 0);
+                check_statmount("/r11_slave_orig", 1u64 << 19, 0, master_pg);
+                check_statmount(
+                    "/r11_sh_dst_a/direct_sl",
+                    (1u64 << 20) | (1u64 << 19),
+                    sh_sl_rp.mount.peer_group(),
+                    master_pg,
                 );
             }
         }
@@ -38782,10 +39523,11 @@ mod tests {
                 TEST_MAX_MOUNTS_PER_NS_OVERRIDE.store(0, Ordering::Release);
             }
 
-            // A-R12-MAJOR-2 / B-R12-2: Detached `open_tree(OPEN_TREE_CLONE)`
-            // tree configured `MS_UNBINDABLE` via `mount_setattr` must ALSO fail
-            // `EINVAL` under shared `/r11_unb_sh/slot`, while a bindable detached
-            // tree MUST attach AND propagate to `/r11_unb_peer/slot`!
+            // A-R12-MAJOR-2 / B-R12-2 / C-MINOR-4: Detached `open_tree(OPEN_TREE_CLONE)`
+            // tree configured `MS_UNBINDABLE` via real `MountTreeFile` +
+            // `apply_mount_tree_attr_state_with_context` must fail `EINVAL` under
+            // shared `/r11_unb_sh/slot`, while a bindable detached tree MUST
+            // attach AND propagate to `/r11_unb_peer/slot`!
             vfs.create_trusted("/r11_ot_src", FileMode::directory(0o755))
                 .expect("mkdir /r11_ot_src");
             vfs.mount_syscall_with_context(
@@ -38808,13 +39550,25 @@ mod tests {
                     false,
                 )
                 .expect("clone /r11_ot_src");
-            ot_unb
-                .downcast_ref::<PinnedMountTree>()
-                .expect("pinned tree")
-                .nodes
-                .lock()
-                .as_mut_slice()[0]
-                .propagation = crate::path::MOUNT_PROP_UNBINDABLE;
+            let ot_unb_file = kernel_core::syscall::MountTreeFile::try_new_with_pinned(
+                "bind",
+                "",
+                "",
+                MS_BIND,
+                true,
+                Some(Arc::clone(&ot_unb)),
+            )
+            .expect("wrap detached open_tree in MountTreeFile");
+            vfs.apply_mount_tree_attr_state_with_context(
+                &root_ctx(),
+                &ot_unb_file.state,
+                0,
+                0,
+                1u64 << 17, // MS_UNBINDABLE
+                None,
+                false,
+            )
+            .expect("configure detached open_tree MS_UNBINDABLE via mount_setattr");
             assert_eq!(
                 vfs.attach_mount_tree_with_context(
                     &root_ctx(),
@@ -38873,11 +39627,11 @@ mod tests {
                 peer_slot_mid, peer_unb_mid,
                 "detached open_tree attached under shared parent must propagate to shared peer"
             );
-            drop((ot_unb, ot_ok));
+            drop((ot_unb_file, ot_unb, ot_ok));
 
-            // B-R12-6: Fresh masterless `MOUNT_PROP_SLAVE` attached on a non-shared
-            // parent must normalize to `MOUNT_PROP_PRIVATE` (consistent across both
-            // `Mount::propagation()`/`statmount` and `/proc/mountinfo`).
+            // B-R12-6 / C-MINOR-5: Fresh masterless `MOUNT_PROP_SLAVE` attached on
+            // a non-shared parent must normalize to `MOUNT_PROP_PRIVATE` (consistent
+            // across `Mount::propagation()`, `statmount` fast+slow, and `/proc/mountinfo`).
             vfs.create_trusted("/r11_fresh_slave", FileMode::directory(0o755))
                 .expect("mkdir /r11_fresh_slave");
             vfs.mount_syscall_with_context_and_attrs(
@@ -38908,6 +39662,39 @@ mod tests {
                 "masterless fresh slave mount must normalize to MOUNT_PROP_PRIVATE"
             );
             assert_eq!(fs_rp.mount.master_group(), 0);
+            {
+                const STATMOUNT_MNT_BASIC: u64 = 0x0000_0002;
+                const STATMOUNT_MNT_POINT: u64 = 0x0000_0010;
+                let ns_tbl = vfs.ensure_namespace_table(&ns).expect("ns tbl");
+                let mut fbuf = [0u8; 512];
+                {
+                    let view = ns_tbl.view.read();
+                    Vfs::statmount_ns_fast_in_view(
+                        &view,
+                        fs_rp.mount.id,
+                        STATMOUNT_MNT_BASIC,
+                        &mut fbuf,
+                    )
+                    .expect("statmount fast private");
+                }
+                let mut sbuf = [0u8; 768];
+                vfs.statmount_ns_with_context(
+                    &root_ctx(),
+                    fs_rp.mount.id,
+                    STATMOUNT_MNT_BASIC | STATMOUNT_MNT_POINT,
+                    &mut sbuf,
+                )
+                .expect("statmount slow private");
+                for buf in [&fbuf[..], &sbuf[..]] {
+                    assert_eq!(
+                        u64::from_ne_bytes(buf[72..80].try_into().unwrap()),
+                        1u64 << 18,
+                        "masterless normalized slave must report MS_PRIVATE in statmount"
+                    );
+                    assert_eq!(u64::from_ne_bytes(buf[80..88].try_into().unwrap()), 0);
+                    assert_eq!(u64::from_ne_bytes(buf[88..96].try_into().unwrap()), 0);
+                }
+            }
             let mi = vfs
                 .render_mountinfo_for_process(&ns, &root_ctx().fs.root)
                 .expect("render mountinfo");
@@ -38919,6 +39706,468 @@ mod tests {
             assert!(
                 !line.contains("master:") && !line.contains("shared:"),
                 "normalized fresh private mount must not report master/shared tag in mountinfo: {line}"
+            );
+
+            // A-R13-MAJOR-2 / B-R13-2: Detached private AND detached slave
+            // `open_tree` configured `MS_SHARED` via `mount_setattr` MUST stay
+            // `SHARED` (with fresh non-zero peer group, and retaining upstream
+            // master for detached slave) when attached beneath a PRIVATE parent!
+            for d in ["/r13_det_sh_priv_dst", "/r13_det_sh_sl_dst"] {
+                vfs.create_trusted(d, FileMode::directory(0o755))
+                    .expect("mkdir r13 det sh dst");
+            }
+            let ot_priv_sh = vfs
+                .clone_mount_tree_with_context(
+                    &root_ctx(),
+                    AT_FDCWD,
+                    Some("/r11_ot_src"),
+                    true,
+                    false,
+                    false,
+                )
+                .expect("clone private /r11_ot_src");
+            let ot_priv_sh_file = kernel_core::syscall::MountTreeFile::try_new_with_pinned(
+                "bind",
+                "",
+                "",
+                MS_BIND,
+                true,
+                Some(Arc::clone(&ot_priv_sh)),
+            )
+            .expect("wrap private open_tree");
+            vfs.apply_mount_tree_attr_state_with_context(
+                &root_ctx(),
+                &ot_priv_sh_file.state,
+                0,
+                0,
+                MS_SHARED_FLAG,
+                None,
+                false,
+            )
+            .expect("set detached private tree MS_SHARED");
+            vfs.attach_mount_tree_with_context(
+                &root_ctx(),
+                &ot_priv_sh,
+                AT_FDCWD,
+                Some("/r13_det_sh_priv_dst"),
+                true,
+                false,
+                None,
+            )
+            .expect("attach detached MS_SHARED onto private dst");
+            let priv_sh_rp = vfs
+                .lookup_using(
+                    "/r13_det_sh_priv_dst",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r13_det_sh_priv_dst");
+            assert_eq!(
+                priv_sh_rp.mount.propagation(),
+                crate::path::MOUNT_PROP_SHARED,
+                "detached private open_tree + MS_SHARED must remain SHARED under private parent"
+            );
+            assert_ne!(priv_sh_rp.mount.peer_group(), 0);
+            assert_eq!(priv_sh_rp.mount.master_group(), 0);
+
+            let master_pg_10s = vfs
+                .lookup_using(
+                    "/r11_master",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r11_master")
+                .mount
+                .peer_group();
+            let ot_sl_sh = vfs
+                .clone_mount_tree_with_context(
+                    &root_ctx(),
+                    AT_FDCWD,
+                    Some("/r11_slave_orig"),
+                    true,
+                    false,
+                    false,
+                )
+                .expect("clone slave /r11_slave_orig");
+            let ot_sl_sh_file = kernel_core::syscall::MountTreeFile::try_new_with_pinned(
+                "bind",
+                "",
+                "",
+                MS_BIND,
+                true,
+                Some(Arc::clone(&ot_sl_sh)),
+            )
+            .expect("wrap slave open_tree");
+            vfs.apply_mount_tree_attr_state_with_context(
+                &root_ctx(),
+                &ot_sl_sh_file.state,
+                0,
+                0,
+                MS_SHARED_FLAG,
+                None,
+                false,
+            )
+            .expect("promote detached slave tree to MS_SHARED");
+            vfs.attach_mount_tree_with_context(
+                &root_ctx(),
+                &ot_sl_sh,
+                AT_FDCWD,
+                Some("/r13_det_sh_sl_dst"),
+                true,
+                false,
+                None,
+            )
+            .expect("attach detached slave+MS_SHARED onto private dst");
+            let sl_sh_rp = vfs
+                .lookup_using(
+                    "/r13_det_sh_sl_dst",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r13_det_sh_sl_dst");
+            assert_eq!(sl_sh_rp.mount.propagation(), crate::path::MOUNT_PROP_SHARED);
+            assert_ne!(sl_sh_rp.mount.peer_group(), 0);
+            assert_eq!(
+                sl_sh_rp.mount.master_group(),
+                master_pg_10s,
+                "detached slave promoted to MS_SHARED must retain upstream master on private attach"
+            );
+            drop((ot_priv_sh_file, ot_priv_sh, ot_sl_sh_file, ot_sl_sh));
+
+            // A-R13-MAJOR-3 / B-R13-3: Recursive `mount_setattr` failure (EBUSY
+            // on writable descendant) MUST roll back without altering ancestor
+            // `(flags, propagation, peer_group, master_group)`!
+            const MOUNT_ATTR_RDONLY: u64 = 0x1;
+            const MS_SLAVE_FLAG: u64 = 1 << 19;
+            const MS_PRIVATE_FLAG: u64 = 1 << 18;
+            vfs.create_trusted("/r13_rb_child", FileMode::directory(0o755))
+                .expect("mkdir /r13_rb_child");
+            let rb_parent_before = vfs
+                .lookup_using(
+                    "/r13_det_sh_sl_dst",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r13_det_sh_sl_dst");
+            let rb_before_tuple = (
+                rb_parent_before.mount.flags(),
+                rb_parent_before.mount.propagation(),
+                rb_parent_before.mount.peer_group(),
+                rb_parent_before.mount.master_group(),
+            );
+            vfs.create_trusted("/r13_det_sh_sl_dst/rb_sub", FileMode::directory(0o755))
+                .expect("mkdir /r13_det_sh_sl_dst/rb_sub");
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r13_det_sh_sl_dst/rb_sub",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /r13_det_sh_sl_dst/rb_sub");
+            let busy_writer = vfs
+                .open_with_resolve_using(
+                    "/r13_det_sh_sl_dst/rb_sub/busy_w",
+                    OpenFlags::new(OpenFlags::O_CREAT | OpenFlags::O_RDWR),
+                    0o644,
+                    ResolveFlags::empty(),
+                    PreparedFileHandle::try_new,
+                    root_ctx(),
+                )
+                .expect("open busy writer");
+            for prop_try in [MS_SLAVE_FLAG, MS_PRIVATE_FLAG] {
+                assert_eq!(
+                    vfs.mount_setattr_at_with_context(
+                        &root_ctx(),
+                        AT_FDCWD,
+                        Some("/r13_det_sh_sl_dst"),
+                        0,
+                        MOUNT_ATTR_RDONLY,
+                        0,
+                        prop_try,
+                        None,
+                        true,
+                    )
+                    .err(),
+                    Some(FsError::Busy),
+                    "recursive mount_setattr with busy writer descendant must fail EBUSY"
+                );
+                let rb_after = vfs
+                    .lookup_using(
+                        "/r13_det_sh_sl_dst",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("lookup parent after failed recursive mount_setattr");
+                assert_eq!(
+                    (
+                        rb_after.mount.flags(),
+                        rb_after.mount.propagation(),
+                        rb_after.mount.peer_group(),
+                        rb_after.mount.master_group(),
+                    ),
+                    rb_before_tuple,
+                    "failed recursive mount_setattr must preserve exact (flags, propagation, peer_group, master_group)"
+                );
+            }
+            drop(busy_writer);
+            vfs.umount2_syscall_with_context(
+                "/r13_det_sh_sl_dst/rb_sub",
+                0,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("umount rb_sub");
+
+            // A-R13-MAJOR-4 / B-R13-4: Demoting a singleton shared+slave mount
+            // via `MS_SLAVE` must preserve its upstream master (never point to
+            // its own now-empty peer group), and demoting a singleton masterless
+            // shared mount must normalize to `PRIVATE`!
+            let demote_mid_before = sl_sh_rp.mount.id;
+            vfs.mount_syscall_with_context(
+                None,
+                "/r13_det_sh_sl_dst",
+                None,
+                MS_SLAVE_FLAG,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("demote singleton shared+slave back to MS_SLAVE");
+            let demoted_sl = vfs
+                .lookup_using(
+                    "/r13_det_sh_sl_dst",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup demoted singleton shared+slave");
+            assert_eq!(
+                demoted_sl.mount.propagation(),
+                crate::path::MOUNT_PROP_SLAVE
+            );
+            assert_eq!(demoted_sl.mount.peer_group(), 0);
+            assert_eq!(
+                demoted_sl.mount.master_group(),
+                master_pg_10s,
+                "demoting singleton shared+slave must retain upstream master group"
+            );
+            // Verify propagation from `/r11_master` STILL reaches `/r13_det_sh_sl_dst/slot`!
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r11_master/slot",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /r11_master/slot to verify surviving master link");
+            assert_ne!(
+                vfs.lookup_using(
+                    "/r13_det_sh_sl_dst/slot",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r13_det_sh_sl_dst/slot")
+                .mount
+                .id,
+                demote_mid_before,
+                "demoted singleton shared+slave must still receive propagation from upstream master"
+            );
+            vfs.umount2_syscall_with_context("/r11_master/slot", 0, true, Some(root_ctx()))
+                .expect("umount /r11_master/slot");
+
+            // Demoting a singleton masterless shared mount (`/r13_det_sh_priv_dst`)
+            // via `MS_SLAVE` must normalize to `MOUNT_PROP_PRIVATE`!
+            vfs.mount_syscall_with_context(
+                None,
+                "/r13_det_sh_priv_dst",
+                None,
+                MS_SLAVE_FLAG,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("demote singleton masterless shared mount");
+            let demoted_priv = vfs
+                .lookup_using(
+                    "/r13_det_sh_priv_dst",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup demoted singleton masterless shared mount");
+            assert_eq!(
+                demoted_priv.mount.propagation(),
+                crate::path::MOUNT_PROP_PRIVATE,
+                "demoting singleton masterless shared mount must normalize to PRIVATE"
+            );
+            assert_eq!(demoted_priv.mount.peer_group(), 0);
+            assert_eq!(demoted_priv.mount.master_group(), 0);
+
+            // Detached tree equivalent: promote detached slave to MS_SHARED then
+            // demote back to MS_SLAVE -> keeps upstream master; detached private
+            // promoted to MS_SHARED then demoted to MS_SLAVE -> normalizes to PRIVATE.
+            {
+                let det_sl = vfs
+                    .clone_mount_tree_with_context(
+                        &root_ctx(),
+                        AT_FDCWD,
+                        Some("/r11_slave_orig"),
+                        true,
+                        false,
+                        false,
+                    )
+                    .expect("clone slave for detached demote");
+                let det_sl_file = kernel_core::syscall::MountTreeFile::try_new_with_pinned(
+                    "bind",
+                    "",
+                    "",
+                    MS_BIND,
+                    true,
+                    Some(Arc::clone(&det_sl)),
+                )
+                .expect("wrap det_sl");
+                vfs.apply_mount_tree_attr_state_with_context(
+                    &root_ctx(),
+                    &det_sl_file.state,
+                    0,
+                    0,
+                    MS_SHARED_FLAG,
+                    None,
+                    false,
+                )
+                .expect("det_sl -> MS_SHARED");
+                vfs.apply_mount_tree_attr_state_with_context(
+                    &root_ctx(),
+                    &det_sl_file.state,
+                    0,
+                    0,
+                    MS_SLAVE_FLAG,
+                    None,
+                    false,
+                )
+                .expect("det_sl -> MS_SLAVE");
+                let n0 = &det_sl
+                    .downcast_ref::<PinnedMountTree>()
+                    .expect("pinned")
+                    .nodes
+                    .lock();
+                assert_eq!(n0.as_slice()[0].propagation, crate::path::MOUNT_PROP_SLAVE);
+                assert_eq!(n0.as_slice()[0].peer_group, 0);
+                assert_eq!(n0.as_slice()[0].master_group, master_pg_10s);
+            }
+
+            // B-R13-5: `MNT_DETACH` on a shared mount `/r13_det_p` beneath a
+            // PRIVATE parent `/` (with peer `/r13_det_q` and child mount
+            // `/r13_det_p/child` propagated to `/r13_det_q/child`) MUST propagate
+            // the detach of `/r13_det_p/child` to `/r13_det_q/child` while
+            // leaving `/r13_det_q` mounted!
+            for d in ["/r13_det_p", "/r13_det_q"] {
+                vfs.create_trusted(d, FileMode::directory(0o755))
+                    .expect("mkdir r13_det dir");
+            }
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r13_det_p",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /r13_det_p");
+            vfs.mount_syscall_with_context(
+                None,
+                "/r13_det_p",
+                None,
+                MS_SHARED_FLAG,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("make /r13_det_p MS_SHARED");
+            vfs.create_trusted("/r13_det_p/child", FileMode::directory(0o755))
+                .expect("mkdir /r13_det_p/child");
+            vfs.mount_syscall_with_context(
+                Some("/r13_det_p"),
+                "/r13_det_q",
+                None,
+                MS_BIND,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("bind peer /r13_det_q");
+            let q_base_mid = vfs
+                .lookup_using(
+                    "/r13_det_q",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r13_det_q")
+                .mount
+                .id;
+            vfs.mount_syscall_with_context(
+                Some("ramfs"),
+                "/r13_det_p/child",
+                Some("ramfs"),
+                0,
+                None,
+                true,
+                Some(root_ctx()),
+            )
+            .expect("mount /r13_det_p/child");
+            assert_ne!(
+                vfs.lookup_using(
+                    "/r13_det_q/child",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r13_det_q/child before detach")
+                .mount
+                .id,
+                q_base_mid,
+                "/r13_det_p/child must propagate to /r13_det_q/child"
+            );
+            const MNT_DETACH_R13: u32 = 2;
+            vfs.umount2_syscall_with_context("/r13_det_p", MNT_DETACH_R13, true, Some(root_ctx()))
+                .expect("lazy detach /r13_det_p under private parent");
+            assert_eq!(
+                vfs.lookup_using(
+                    "/r13_det_q",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("/r13_det_q must remain mounted")
+                .mount
+                .id,
+                q_base_mid
+            );
+            assert_eq!(
+                vfs.lookup_using(
+                    "/r13_det_q/child",
+                    ResolveFlags::empty(),
+                    FinalLink::Follow,
+                    &root_ctx(),
+                )
+                .expect("lookup /r13_det_q/child after detach")
+                .mount
+                .id,
+                q_base_mid,
+                "lazy detach of /r13_det_p must propagate descendant detach to /r13_det_q/child"
             );
         }
 
