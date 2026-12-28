@@ -1824,6 +1824,22 @@ pub fn invalidate_weight_scale_cache_for_test(cgroup_id: CgroupId) {
     slot.seq.store(s.wrapping_add(2), Ordering::Release);
 }
 
+/// Returns the current global publication attempt sequence counter (`#[cfg(test)]`
+/// helper for deterministic rollback-ABA verification — `A26-1 / B26-01 / C26-m2`).
+#[cfg(test)]
+pub fn weight_pub_seq_for_test() -> u64 {
+    CGROUP_WEIGHT_PUB_SEQ.load(Ordering::Acquire)
+}
+
+/// Hold `CGROUP_REGISTRY.write()` across `f` so exhausted-pool fallback tests
+/// can deterministically exercise simultaneous `WEIGHT_HIST_INDEX_SEQ` +
+/// `CGROUP_REGISTRY` write contention (`C26-M4`).
+#[cfg(test)]
+pub fn with_cgroup_registry_write_lock<R>(f: impl FnOnce() -> R) -> R {
+    let _guard = CGROUP_REGISTRY.write();
+    f()
+}
+
 /// Returns the active commit-stage attempt sequence (`0` when quiescent).
 #[inline]
 pub fn weight_active_pub_seq() -> u64 {
@@ -2404,17 +2420,19 @@ fn init_new_cgroup_slot_with_registry_locked(
         return;
     };
     let slot = &WEIGHT_HIST_SLOTS[slot_idx];
-    let s = slot.seq.load(Ordering::Acquire);
-    slot.seq.store(s.wrapping_add(1), Ordering::Release);
-    core::sync::atomic::fence(Ordering::Release);
-    slot.initial_gen.store(com_gen.max(1), Ordering::Relaxed);
-    slot.initial_scale.store(
-        inherited_scale.min(u32::MAX as u64) as u32,
-        Ordering::Relaxed,
-    );
-    slot.quota_active
-        .store(u8::from(quota_active), Ordering::Relaxed);
-    slot.seq.store(s.wrapping_add(2), Ordering::Release);
+    without_irqs_cgroup(|| {
+        let s = slot.seq.load(Ordering::Acquire);
+        slot.seq.store(s.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+        slot.initial_gen.store(com_gen.max(1), Ordering::Relaxed);
+        slot.initial_scale.store(
+            inherited_scale.min(u32::MAX as u64) as u32,
+            Ordering::Relaxed,
+        );
+        slot.quota_active
+            .store(u8::from(quota_active), Ordering::Relaxed);
+        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+    });
 }
 
 /// Record one per-cgroup hierarchical weight transition into `cgroup_id`'s
@@ -2743,12 +2761,21 @@ pub fn try_collect_weight_transitions_after(
     let Some(slot_idx) = slot_idx_opt else {
         return Err(());
     };
-    collect_weight_transitions_from_slot(slot_idx, cgroup_id, after_gen, up_to_gen, out)
+    collect_weight_transitions_from_slot(slot_idx, cgroup_id, after_gen, up_to_gen, out, false, 4)
 }
 
-/// Non-blocking registry-backed per-cgroup transition collector used ONLY as an
-/// exhausted-pool fallback when `WEIGHT_HIST_INDEX_SEQ` is contended and all
-/// inline + overflow storage is simultaneously full (`A25-2 / B25-02 / C25-M1`).
+/// Lock-free / non-blocking exhausted-pool per-cgroup transition collector used
+/// ONLY when all inline + general overflow storage is simultaneously full and
+/// primary lookup failed (`A25-2 / B25-02 / C25-M1 / A26-3 / B26-02 / C26-M4`):
+/// - Fast path: O(1) lookup of `CgroupNode::weight_hist_slot_plus_one` via
+///   `CGROUP_REGISTRY.try_read()`.
+/// - Contended registry fallback (`C26-M4`): direct lock-free scan of
+///   `WEIGHT_HIST_SLOTS[0..MAX_CGROUPS]` bypassing BOTH `WEIGHT_HIST_INDEX_SEQ`
+///   and `CGROUP_REGISTRY`.
+/// - Prefers validated per-slot committed `pub_mono_ns` (`prefer_slot_mono =
+///   true`), bypassing `WEIGHT_GEN_PUB_MONO` seqlock contention (`B26-02`).
+/// - Bounded 64-iteration slot-seqlock retry (`A26-3`; all writers run under
+///   `without_irqs_cgroup`).
 pub fn try_collect_weight_transitions_via_registry_after(
     cgroup_id: CgroupId,
     after_gen: u64,
@@ -2764,16 +2791,32 @@ pub fn try_collect_weight_transitions_via_registry_after(
     if WEIGHT_HIST_OVERFLOW_GEN.load(Ordering::Acquire) > after_gen {
         return Ok((0, false));
     }
-    let registry = CGROUP_REGISTRY.try_read().ok_or(())?;
-    let Some(node) = registry.get(&cgroup_id) else {
-        return Ok((0, true));
+    let slot_idx = if let Some(registry) = CGROUP_REGISTRY.try_read() {
+        let Some(node) = registry.get(&cgroup_id) else {
+            return Ok((0, true));
+        };
+        let slot_plus_one = node.weight_hist_slot_plus_one.load(Ordering::Acquire) as usize;
+        drop(registry);
+        if slot_plus_one == 0 || slot_plus_one > MAX_CGROUPS {
+            return Ok((0, true));
+        }
+        slot_plus_one - 1
+    } else {
+        // `CGROUP_REGISTRY` write-contended: locate the dedicated slot directly
+        // in `WEIGHT_HIST_SLOTS` without acquiring any lock (`C26-M4`).
+        let mut found = None;
+        for (idx, slot) in WEIGHT_HIST_SLOTS.iter().enumerate() {
+            if slot.cgroup_id.load(Ordering::Acquire) == cgroup_id {
+                found = Some(idx);
+                break;
+            }
+        }
+        let Some(idx) = found else {
+            return Ok((0, true));
+        };
+        idx
     };
-    let slot_plus_one = node.weight_hist_slot_plus_one.load(Ordering::Acquire) as usize;
-    drop(registry);
-    if slot_plus_one == 0 || slot_plus_one > MAX_CGROUPS {
-        return Ok((0, true));
-    }
-    collect_weight_transitions_from_slot(slot_plus_one - 1, cgroup_id, after_gen, up_to_gen, out)
+    collect_weight_transitions_from_slot(slot_idx, cgroup_id, after_gen, up_to_gen, out, true, 64)
 }
 
 fn collect_weight_transitions_from_slot(
@@ -2782,9 +2825,11 @@ fn collect_weight_transitions_from_slot(
     after_gen: u64,
     up_to_gen: u64,
     out: &mut [WeightTransition],
+    prefer_slot_mono: bool,
+    max_slot_retries: usize,
 ) -> Result<(usize, bool), ()> {
     let slot = &WEIGHT_HIST_SLOTS[slot_idx];
-    for _ in 0..4 {
+    for _ in 0..max_slot_retries.max(1) {
         let s1 = slot.seq.load(Ordering::Acquire);
         if (s1 & 1) != 0 {
             core::hint::spin_loop();
@@ -2840,6 +2885,9 @@ fn collect_weight_transitions_from_slot(
             ((write_idx as usize) + WEIGHT_HIST_PER_CG_CAP - stored) & (WEIGHT_HIST_PER_CG_CAP - 1);
         let mut count = 0usize;
         let resolve_mono = |g: u64, slot_mono: u64, slot_valid: u8| -> Result<Option<u64>, ()> {
+            if prefer_slot_mono && slot_valid != 0 {
+                return Ok(Some(slot_mono));
+            }
             match read_weight_gen_pub_info_checked(g) {
                 Ok(Some((mono, _, true))) => Ok(Some(mono)),
                 Ok(Some((_, _, false))) => Ok(None),
@@ -3113,11 +3161,13 @@ fn set_cgroup_quota_active_locked(cgroup_id: CgroupId, active: bool) {
         }
     };
     let slot = &WEIGHT_HIST_SLOTS[slot_idx];
-    let s = slot.seq.load(Ordering::Acquire);
-    slot.seq.store(s.wrapping_add(1), Ordering::Release);
-    core::sync::atomic::fence(Ordering::Release);
-    slot.quota_active.store(u8::from(active), Ordering::Relaxed);
-    slot.seq.store(s.wrapping_add(2), Ordering::Release);
+    without_irqs_cgroup(|| {
+        let s = slot.seq.load(Ordering::Acquire);
+        slot.seq.store(s.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+        slot.quota_active.store(u8::from(active), Ordering::Relaxed);
+        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+    });
 }
 
 /// Refresh per-hierarchy `quota_active` across `root_cgroup_id`'s subtree under
@@ -6209,20 +6259,22 @@ impl CgroupNode {
                             prev,
                         );
                     }
-                    CGROUP_WEIGHT_COMMIT_STAGE.store(0, Ordering::Release);
-                    CGROUP_WEIGHT_ACTIVE_PUB_SEQ.store(0, Ordering::Release);
-                    PUBLISHING_ROOT_CGROUP_ID.store(0, Ordering::Release);
-                    CGROUP_WEIGHT_PUBLISHING_GEN.store(self.prev_com_gen, Ordering::Release);
-                    // Advance `CGROUP_WEIGHT_PUB_SEQ` again AFTER restoring
-                    // `CGROUP_WEIGHT_PUBLISHING_GEN` so any reader that sampled
-                    // `seq1` after sequence reservation and observed tentative
-                    // weights before rollback is guaranteed to see `seq2 != seq1`
-                    // (`A25-7 / B25-06`).
+                    // Advance `CGROUP_WEIGHT_PUB_SEQ` BEFORE exposing the
+                    // restored quiescent `CGROUP_WEIGHT_PUBLISHING_GEN` (and
+                    // clearing `PUBLISHING_ROOT_CGROUP_ID`) so NO reader that
+                    // sampled `seq1` after sequence reservation and read a
+                    // tentative weight can ever validate `seq2 == seq1 &&
+                    // pub2 == com2` in the gap between stores (`A25-7 / B25-06 /
+                    // A26-1 / B26-01 / C26-m2`).
                     let _ = CGROUP_WEIGHT_PUB_SEQ.fetch_update(
                         Ordering::AcqRel,
                         Ordering::Acquire,
                         |s| Some(s.wrapping_add(1).max(1)),
                     );
+                    CGROUP_WEIGHT_COMMIT_STAGE.store(0, Ordering::Release);
+                    CGROUP_WEIGHT_ACTIVE_PUB_SEQ.store(0, Ordering::Release);
+                    PUBLISHING_ROOT_CGROUP_ID.store(0, Ordering::Release);
+                    CGROUP_WEIGHT_PUBLISHING_GEN.store(self.prev_com_gen, Ordering::Release);
                 }
             }
         }
@@ -8915,20 +8967,22 @@ fn populate_weight_scale_cache(
     if pub_after == gen_before && com_after == gen_before && seq_after == pub_seq_before {
         let cache_idx = (cgroup_id as usize) & (CGROUP_WEIGHT_CACHE_SLOTS - 1);
         let slot = &CGROUP_WEIGHT_SCALE_CACHE[cache_idx];
-        let s = slot.seq.load(Ordering::Acquire);
-        if (s & 1) == 0
-            && slot
-                .seq
-                .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        {
-            slot.gen.store(gen_before, Ordering::Relaxed);
-            slot.id_and_scale
-                .store((cgroup_id << 16) | (scale & 0xFFFF), Ordering::Relaxed);
-            slot.last_pub_mono_ns
-                .store(last_pub_mono_ns, Ordering::Relaxed);
-            slot.seq.store(s.wrapping_add(2), Ordering::Release);
-        }
+        without_irqs_cgroup(|| {
+            let s = slot.seq.load(Ordering::Acquire);
+            if (s & 1) == 0
+                && slot
+                    .seq
+                    .compare_exchange(s, s.wrapping_add(1), Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                slot.gen.store(gen_before, Ordering::Relaxed);
+                slot.id_and_scale
+                    .store((cgroup_id << 16) | (scale & 0xFFFF), Ordering::Relaxed);
+                slot.last_pub_mono_ns
+                    .store(last_pub_mono_ns, Ordering::Relaxed);
+                slot.seq.store(s.wrapping_add(2), Ordering::Release);
+            }
+        });
     }
 }
 
@@ -11525,8 +11579,12 @@ fn reconcile_subtree_after_weight_change_locked(
     });
     *prev_pub_mono_out = Some(prev_slot);
     on_after_sample_before_commit();
-    let _ = record_weight_gen_pub_mono_locked(published_gen, pub_mono_ns, pub_seq, true);
+    // Backfill per-slot committed `pub_mono_ns` BEFORE exposing global
+    // `committed = true` so the gap between committed timestamp publication
+    // and `CGROUP_WEIGHT_COMMITTED_GEN` is minimized to one store and every
+    // per-slot timestamp is immediately valid upon commit (`B25-04 / B26-04`).
     backfill_weight_hist_pub_mono_locked(published_gen, pub_mono_ns);
+    let _ = record_weight_gen_pub_mono_locked(published_gen, pub_mono_ns, pub_seq, true);
     CGROUP_WEIGHT_COMMITTED_GEN.store(published_gen, Ordering::Release);
     PUBLISHING_ROOT_CGROUP_ID.store(0, Ordering::Release);
     CGROUP_WEIGHT_COMMIT_STAGE.store(0, Ordering::Release);
@@ -16022,8 +16080,8 @@ mod cgroup_limit_tests {
         assert!(lookup_cgroup(c_id).is_none());
         assert_eq!(pg_g.owner_cgroup_id(), p_id);
         assert_eq!(pg_c.owner_cgroup_id(), p_id);
-        assert_eq!(shared.slot(0).unwrap().owner, p_id);
-        assert_eq!(shared.slot(1).unwrap().owner, p_id);
+        assert_eq!(shared.with_slot_ref(0, |s| s.unwrap().owner), p_id);
+        assert_eq!(shared.with_slot_ref(1, |s| s.unwrap().owner), p_id);
         assert_eq!(p.stats.mem_pinned.load(Ordering::SeqCst), expected_total);
         assert_eq!(
             p.stats.memory_current.load(Ordering::SeqCst),
