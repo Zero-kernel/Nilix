@@ -2747,17 +2747,30 @@ const fn sqe_audit_args(sqe: &IoUringSqe) -> [u64; 6] {
     }
 }
 
-fn resolve_io_uring_audit_subject(owner_ctx: Option<&IoUringOwnerCtx>) -> (u32, u32, u32) {
+fn resolve_io_uring_audit_subject(owner_ctx: Option<&IoUringOwnerCtx>) -> (u32, u32, u32, u64) {
     // Always preserve the submission-time credentials snapshotted on
     // `owner_ctx` rather than substituting completion-time credentials if the
     // process changed UID/GID or user namespace between submit and completion.
+    let extract = |owner: &IoUringOwnerCtx| -> (u32, u32, u32, u64) {
+        let ns_id = if owner.user_ns.is_root() {
+            audit::AuditSubject::ROOT_USER_NS_ID
+        } else {
+            owner.user_ns.id().raw()
+        };
+        (owner.audit_tgid, owner.audit_euid, owner.audit_egid, ns_id)
+    };
     if let Some(owner) = owner_ctx {
-        return (owner.audit_tgid, owner.audit_euid, owner.audit_egid);
+        return extract(owner);
     }
     if let Some(live) = IoUringOwnerCtx::capture_current() {
-        return (live.audit_tgid, live.audit_euid, live.audit_egid);
+        return extract(&live);
     }
-    (0, 0, 0)
+    (
+        0,
+        audit::AuditSubject::UNKNOWN_ID,
+        audit::AuditSubject::UNKNOWN_ID,
+        audit::AuditSubject::ROOT_USER_NS_ID,
+    )
 }
 
 #[cfg(all(test, feature = "host_harness"))]
@@ -2835,7 +2848,7 @@ fn audit_io_uring_sqe_result(
     } else {
         audit::AuditOutcome::Success
     };
-    let (tgid, euid, egid) = resolve_io_uring_audit_subject(owner_ctx);
+    let (tgid, euid, egid, user_ns_id) = resolve_io_uring_audit_subject(owner_ctx);
     #[cfg(all(test, feature = "host_harness"))]
     {
         if let Some(mut log) = TEST_IO_URING_AUDIT_EVENTS.try_lock() {
@@ -2850,7 +2863,7 @@ fn audit_io_uring_sqe_result(
             });
         }
     }
-    let _ = audit::emit_syscall_fast(
+    let _ = audit::emit_syscall_fast_in_user_ns(
         syscall_nr,
         args,
         false,
@@ -2859,6 +2872,7 @@ fn audit_io_uring_sqe_result(
         tgid,
         euid,
         egid,
+        user_ns_id,
         crate::time::get_ticks(),
     );
 }
@@ -12096,33 +12110,48 @@ pub(super) fn try_secretmem_ftruncate_for_process(
 }
 
 /// Extract a cloned `Arc<SecretMemState>` and `owner_cgroup` under PCB lock if
-/// `fd` refers to a `memfd_secret(447)` descriptor.
+/// `fd` refers to a `memfd_secret(447)` descriptor, dropping `FdRef` before
+/// returning so callers never nest the files-table lock with `MmState` locks.
 pub(super) fn extract_secretmem_for_mmap(
     proc: &crate::process::Process,
     fd: i32,
 ) -> Option<(Arc<SecretMemState>, crate::cgroup::CgroupId)> {
-    let desc = proc.get_fd(fd)?;
-    let sm = desc.as_any().downcast_ref::<SecretMemFile>()?;
-    Some((Arc::clone(&sm.state), proc.cgroup_id))
+    let state = {
+        let desc = proc.get_fd(fd)?;
+        let sm = desc.as_any().downcast_ref::<SecretMemFile>()?;
+        Arc::clone(&sm.state)
+    };
+    Some((state, proc.cgroup_id))
 }
 
-/// Validate `mmap()` parameters for a `memfd_secret(447)` descriptor and eagerly
-/// allocate + unmap its backing physical pages from the kernel direct map.
+/// Validate `mmap()` parameters for a `memfd_secret(447)` descriptor, enforce
+/// and reserve `RLIMIT_MEMLOCK` against the full backing size, eagerly
+/// materialize + direct-map-unmap its pages, attach the VMA, and publish the
+/// backing only after attachment succeeds.
 ///
-/// Called outside `Process`/`MmState` locks because direct-map page unmapping
-/// acquires the kernel page-table lock and broadcasts a global TLB shootdown.
-pub(super) fn init_secretmem_mmap_backing(
+/// Called outside `Process`/`MmState` locks so neither `SecretMemState::inner`
+/// nor direct-map TLB shootdowns ever nest with `Process`/`MmState` locks, and
+/// so any rollback or failure drops `SharedAnonPages` strictly outside locks.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mmap_secretmem_fd(
+    process: &crate::process::ProcessArc,
     state: &Arc<SecretMemState>,
     owner_cgroup: crate::cgroup::CgroupId,
-    offset: u64,
+    addr: usize,
     length_aligned: usize,
+    offset: u64,
     is_shared: bool,
     prot: i32,
-) -> Result<(Arc<crate::fork::SharedAnonPages>, usize), SyscallError> {
+    fixed: bool,
+    remap: bool,
+) -> Result<usize, SyscallError> {
     if !is_shared {
         return Err(SyscallError::EINVAL);
     }
     if (offset & 0xfff) != 0 || length_aligned == 0 || (length_aligned & 0xfff) != 0 {
+        return Err(SyscallError::EINVAL);
+    }
+    if (fixed || remap) && (addr == 0 || (addr & 0xfff) != 0) {
         return Err(SyscallError::EINVAL);
     }
     // Reject unknown prot bits or PROT_NONE (secretmem must be mapped with real perms).
@@ -12160,8 +12189,23 @@ pub(super) fn init_secretmem_mmap_backing(
         }
     };
 
-    let backing = match existing_or_size {
-        Ok(existing) => existing,
+    match existing_or_size {
+        Ok(existing) => {
+            // Keep `existing` alive on our stack until attachment returns so the
+            // backing can never drop its final reference under Process/MmState locks.
+            let res = super::memory::mmap_attach_shared_backing_slice(
+                addr,
+                length_aligned,
+                prot,
+                fixed,
+                remap,
+                Arc::clone(&existing),
+                page_offset,
+                None,
+            );
+            drop(existing);
+            res
+        }
         Err(size_aligned) => {
             struct CreatingGuard<'a> {
                 state: &'a SecretMemState,
@@ -12179,23 +12223,69 @@ pub(super) fn init_secretmem_mmap_backing(
                 committed: false,
             };
 
+            // Atomically validate and reserve the full backing size against
+            // `RLIMIT_MEMLOCK` BEFORE allocating or unmapping any physical pages.
+            let remap_range = if remap {
+                Some((addr, length_aligned))
+            } else {
+                None
+            };
+            let memlock_charge = super::memory::reserve_secretmem_memlock(
+                process,
+                size_aligned as u64,
+                remap_range,
+            )?;
+
             // Materialize and direct-map-unmap every page BEFORE publishing `backing`,
-            // so OOM drops `created` cleanly without wedging `ftruncate` or leaving a
-            // half-unmapped backing published.
-            let created = crate::fork::SharedAnonPages::try_new_secret(size_aligned)
-                .map_err(|()| SyscallError::ENOMEM)?;
-            created
+            // so OOM or attachment failure tears down `created` cleanly outside locks
+            // and refunds `memlock_charge` without wedging `ftruncate` or leaking RAM.
+            let created =
+                crate::fork::SharedAnonPages::try_new_secret_charged(size_aligned, memlock_charge)
+                    .map_err(|()| SyscallError::ENOMEM)?;
+            if created
                 .ensure_all_secret_pages_allocated(owner_cgroup)
-                .map_err(|()| SyscallError::ENOMEM)?;
+                .is_err()
+            {
+                if let Some(pages) = Arc::into_inner(created) {
+                    pages.drain_secret_pages(true);
+                    drop(pages);
+                }
+                return Err(SyscallError::ENOMEM);
+            }
+
+            // Retain `created` on our stack across attachment so a failed attach
+            // never drops the final backing reference under Process/MmState locks.
+            // When `MAP_FIXED` displacement credit was used (`remap == true`),
+            // revalidate the combined memlock ceiling post-eviction under `MmState`
+            // lock so a concurrent `mremap` moving the displaced VMA away cannot
+            // push combined usage over `RLIMIT_MEMLOCK`.
+            let base = match super::memory::mmap_attach_secret_backing_slice(
+                addr,
+                length_aligned,
+                prot,
+                fixed,
+                remap,
+                Arc::clone(&created),
+                page_offset,
+                remap,
+            ) {
+                Ok(base) => base,
+                Err(e) => {
+                    if let Some(pages) = Arc::into_inner(created) {
+                        pages.drain_secret_pages(true);
+                        drop(pages);
+                    }
+                    return Err(e);
+                }
+            };
 
             let mut guard = state.inner.lock();
-            guard.backing = Some(Arc::clone(&created));
+            guard.backing = Some(created);
             guard.creating = false;
             creating_guard.committed = true;
-            created
+            Ok(base)
         }
-    };
-    Ok((backing, page_offset))
+    }
 }
 
 /// map_shadow_stack(453) - map an Intel CET hardware shadow stack.
@@ -21162,6 +21252,10 @@ pub(super) fn sys_bpf(cmd: i32, attr_ptr: *mut u8, size: u32) -> SyscallResult {
 #[cfg(all(test, feature = "host_harness"))]
 #[path = "../regression_tests/uring_denial_audit.rs"]
 mod denial_audit_regression_tests;
+
+#[cfg(all(test, feature = "host_harness"))]
+#[path = "../regression_tests/memfd_secret_memlock.rs"]
+mod memfd_secret_memlock_regression_tests;
 
 #[cfg(test)]
 mod uring_wave4_tests {

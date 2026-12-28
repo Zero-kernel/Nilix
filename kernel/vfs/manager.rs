@@ -2849,7 +2849,7 @@ const MAX_EXPORTED_FILE_HANDLES: usize = 8192;
 struct ExportedFileHandleEntry {
     seq: u64,
     handle_gen: u64,
-    inode: alloc::sync::Weak<dyn Inode>,
+    inode: Option<alloc::sync::Weak<dyn Inode>>,
     inode_gen: Option<u64>,
     inode_token: Option<Arc<dyn core::any::Any + Send + Sync>>,
     mount: alloc::sync::Weak<crate::path::Mount>,
@@ -2902,9 +2902,20 @@ pub(crate) fn register_exported_file_handle(
     };
     let parent_payload = parent_token.map(|tok| tok.payload);
     let inode_ptr = Arc::as_ptr(&inode) as *const ();
-    let inode_weak = Arc::downgrade(&inode);
+    // When a filesystem supplies a reconstructible export token (`inode_token` /
+    // `parent_token`), avoid retaining a redundant `Weak<dyn Inode>` shell that
+    // would pin the `ArcInner` allocation past the strong-drop admission charge.
+    let inode_weak = if inode_payload.is_some() {
+        None
+    } else {
+        Some(Arc::downgrade(&inode))
+    };
     let mount_weak = Arc::downgrade(&mount);
-    let parent_weak = parent.as_ref().map(Arc::downgrade);
+    let parent_weak = if parent_payload.is_some() {
+        None
+    } else {
+        parent.as_ref().map(Arc::downgrade)
+    };
     // Monotonic FIFO eviction timestamp and ABA-free row tag.
     // lint-fetch-add: allow
     let seq = NEXT_EXPORTED_HANDLE_SEQ.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
@@ -2921,7 +2932,10 @@ pub(crate) fn register_exported_file_handle(
         let mut dead_keys = [(0u64, 0u64); 16];
         let mut dead_len = 0usize;
         for (&k, entry) in tbl.iter() {
-            if k != key && entry.inode.strong_count() == 0 && entry.inode_token.is_none() {
+            if k != key
+                && entry.inode.as_ref().is_none_or(|w| w.strong_count() == 0)
+                && entry.inode_token.is_none()
+            {
                 dead_keys[dead_len] = k;
                 dead_len += 1;
                 if dead_len == dead_keys.len() {
@@ -2941,8 +2955,9 @@ pub(crate) fn register_exported_file_handle(
                 && existing.inode_gen == inode_gen;
             let same_strong_file = existing.inode_token.is_none()
                 && inode_payload.is_none()
-                && existing.inode.strong_count() > 0
-                && (existing.inode.as_ptr() as *const () == inode_ptr);
+                && existing.inode.as_ref().is_some_and(|w| {
+                    w.strong_count() > 0 && (w.as_ptr() as *const () == inode_ptr)
+                });
             let reused_gen = if same_token_file || same_strong_file {
                 existing.handle_gen
             } else {
@@ -2997,7 +3012,9 @@ pub(crate) fn register_exported_file_handle(
                     let mut oldest_key = None;
                     let mut oldest_seq = u64::MAX;
                     for (&k, e) in tbl.iter() {
-                        if e.inode.strong_count() == 0 && e.inode_token.is_none() {
+                        if e.inode.as_ref().is_none_or(|w| w.strong_count() == 0)
+                            && e.inode_token.is_none()
+                        {
                             fallback_key = Some(k);
                             break;
                         }
@@ -3061,7 +3078,7 @@ pub(crate) fn evict_exported_file_handle_on_unlink(
                 (removed, None, None)
             }
             Some(entry) => {
-                if let Some(arc) = entry.inode.upgrade() {
+                if let Some(arc) = entry.inode.as_ref().and_then(alloc::sync::Weak::upgrade) {
                     (None, Some((entry.seq, arc)), None)
                 } else if let Some(tok) = entry.inode_token.clone() {
                     (None, None, Some((entry.seq, tok)))
@@ -3147,7 +3164,7 @@ pub(crate) fn snapshot_exported_file_handle(
                     // fail with ESTALE without disturbing the newer live row.
                     return None;
                 }
-                let inode = entry.inode.upgrade();
+                let inode = entry.inode.as_ref().and_then(alloc::sync::Weak::upgrade);
                 let mount = entry.mount.upgrade();
                 let parent = entry.parent.as_ref().and_then(alloc::sync::Weak::upgrade);
                 if inode.is_none() && entry.inode_token.is_none() {
@@ -3200,12 +3217,12 @@ pub(crate) fn refresh_exported_file_handle_inode(
     expected_seq: u64,
     inode: &Arc<dyn Inode>,
 ) {
-    let new_weak = Arc::downgrade(inode);
+    let new_weak = Some(Arc::downgrade(inode));
     let old_weak = {
         let mut tbl = EXPORTED_FILE_HANDLES.lock();
         if let Some(entry) = tbl.get_mut(&(fs_id, ino)) {
-            if entry.seq == expected_seq {
-                Some(core::mem::replace(&mut entry.inode, new_weak))
+            if entry.seq == expected_seq && entry.inode_token.is_none() {
+                core::mem::replace(&mut entry.inode, new_weak)
             } else {
                 None
             }
@@ -3226,7 +3243,7 @@ pub(crate) fn refresh_exported_file_handle_parent(
     let old_weak = {
         let mut tbl = EXPORTED_FILE_HANDLES.lock();
         if let Some(entry) = tbl.get_mut(&(fs_id, ino)) {
-            if entry.seq == expected_seq {
+            if entry.seq == expected_seq && entry.parent_token.is_none() {
                 core::mem::replace(&mut entry.parent, new_weak)
             } else {
                 None
@@ -3243,7 +3260,8 @@ pub(crate) fn evict_exported_file_handle_if_seq(fs_id: u64, ino: u64, expected_s
         let mut tbl = EXPORTED_FILE_HANDLES.lock();
         let key = (fs_id, ino);
         let matches = tbl.get(&key).is_some_and(|cur| {
-            let dead = cur.inode.strong_count() == 0 && cur.inode_token.is_none();
+            let dead = cur.inode.as_ref().is_none_or(|w| w.strong_count() == 0)
+                && cur.inode_token.is_none();
             dead || cur.seq == expected_seq
         });
         if matches {
