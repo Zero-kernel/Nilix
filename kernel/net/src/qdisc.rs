@@ -1338,6 +1338,19 @@ impl<T> FqPacingQdisc<T> {
         self.flow_hash_unlink(slot_idx, net_ns_id, flow_hash);
         let remove_ns = if let Some(ns) = ns_slot_mut(self.ns_slots.as_mut_slice(), ns_slot) {
             ns.flows = ns.flows.saturating_sub(1);
+            if ns.flows > 0
+                && ns.idle_heap.capacity() >= 16
+                && ns.idle_heap.capacity() >= ns.flows.saturating_mul(4)
+            {
+                let mut compact: mm::AdmittedVec<(u64, u32)> =
+                    mm::AdmittedVec::new(mm::HeapClass::SocketPayload);
+                if compact.try_reserve_exact(ns.flows).is_ok() {
+                    for &entry in ns.idle_heap.as_slice() {
+                        let _ = compact.push_reserved(entry);
+                    }
+                    ns.idle_heap = compact;
+                }
+            }
             ns.flows == 0 && ns.packets == 0
         } else {
             false
@@ -1721,6 +1734,12 @@ impl<T> FqPacingQdisc<T> {
             });
         let need_fresh_ns_idle = need_ns || victim_frees_same_ns;
         let mut fresh_ns_idle = if need_fresh_ns_idle {
+            #[cfg(test)]
+            if self.should_fail_prepare(7) {
+                self.stats.drops_nomem += 1;
+                let rejected = queue.pop_front_retaining_capacity().unwrap();
+                return Err((FqEnqueueError::NoMemory, rejected.payload));
+            }
             let mut v: mm::AdmittedVec<(u64, u32)> =
                 mm::AdmittedVec::new(mm::HeapClass::SocketPayload);
             if v.try_reserve(1).is_err() {
@@ -1736,27 +1755,33 @@ impl<T> FqPacingQdisc<T> {
             let victim_in_same_ns = victim.is_some_and(|v| {
                 slot_ref(self.slots.as_slice(), v).is_some_and(|f| f.ns_slot == s)
             });
-            match ns_slot_mut(self.ns_slots.as_mut_slice(), s) {
-                Some(ns) => {
-                    let target_ns_flows = ns
-                        .flows
-                        .saturating_sub(usize::from(victim_in_same_ns))
-                        .saturating_add(1);
-                    let need = target_ns_flows.saturating_sub(ns.idle_heap.len());
-                    if need > 0 {
-                        match ns.idle_heap.prepare_capacity_for(need) {
-                            Ok(p) => p,
-                            Err(_) => {
-                                self.stats.drops_nomem += 1;
-                                let rejected = queue.pop_front_retaining_capacity().unwrap();
-                                return Err((FqEnqueueError::NoMemory, rejected.payload));
-                            }
-                        }
-                    } else {
-                        None
-                    }
+            let need = ns_slot_ref(self.ns_slots.as_slice(), s).map_or(0, |ns| {
+                let target_ns_flows = ns
+                    .flows
+                    .saturating_sub(usize::from(victim_in_same_ns))
+                    .saturating_add(1);
+                target_ns_flows.saturating_sub(ns.idle_heap.len())
+            });
+            if need > 0 {
+                #[cfg(test)]
+                if self.should_fail_prepare(8) {
+                    self.stats.drops_nomem += 1;
+                    let rejected = queue.pop_front_retaining_capacity().unwrap();
+                    return Err((FqEnqueueError::NoMemory, rejected.payload));
                 }
-                None => None,
+                match ns_slot_mut(self.ns_slots.as_mut_slice(), s) {
+                    Some(ns) => match ns.idle_heap.prepare_capacity_for(need) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            self.stats.drops_nomem += 1;
+                            let rejected = queue.pop_front_retaining_capacity().unwrap();
+                            return Err((FqEnqueueError::NoMemory, rejected.payload));
+                        }
+                    },
+                    None => None,
+                }
+            } else {
+                None
             }
         } else {
             None
@@ -2296,6 +2321,12 @@ impl<T> FqPacingQdisc<T> {
                     let last_inflight = flow.in_flight == 0;
                     if last_inflight {
                         flow.inflight_time_next_packet_ns = 0;
+                        // Reconcile pacing debt when releasing the last in-flight
+                        // reservation so any previously discarded stale in-flight
+                        // sibling token cannot leave phantom pacing debt behind.
+                        let tail_next = flow.queue.back().map_or(0, |p| p.next_pkt_time_ns);
+                        flow.time_next_packet_ns =
+                            tail_next.max(flow.committed_time_next_packet_ns);
                     }
                     let mut newly_bp_deferred = false;
                     if pushed {
@@ -2380,6 +2411,13 @@ impl<T> FqPacingQdisc<T> {
                 if deferred_edt > now_ns {
                     self.move_ready_to_throttled(slot_idx, old_state, deferred_edt);
                 } else {
+                    if defer_ns == 0 {
+                        // Even if a concurrent enqueue reactivated this flow at
+                        // the active-list tail while in flight, restore head
+                        // scheduling position on zero-delay speculative rollback.
+                        self.unlink_active(slot_idx, old_state);
+                        self.link_active_front(slot_idx, was_new);
+                    }
                     self.heap_update(HeapKind::Ready, slot_idx, deferred_edt);
                 }
             }
@@ -2716,6 +2754,18 @@ impl FqTxState {
             core::sync::atomic::Ordering::Release,
         );
     }
+
+    #[inline]
+    fn publish_backpressure(&self, now_ns: Option<u64>) -> bool {
+        let still_due = match (self.qdisc.next_wakeup_ns(), now_ns) {
+            (Some(wake), Some(now)) => wake <= now,
+            _ => false,
+        };
+        let active_backpressure =
+            self.qdisc.has_backpressure_deferred() && !still_due && !self.qdisc.is_empty();
+        FQ_TX_BACKPRESSURED.store(active_backpressure, core::sync::atomic::Ordering::Release);
+        still_due
+    }
 }
 
 static FQ_TX_QDISC: Mutex<FqTxState> = Mutex::new(FqTxState::new(FqConfig {
@@ -2870,6 +2920,7 @@ pub fn fq_enqueue_tcp_v4(
 
 struct FqDrainGuard {
     armed: bool,
+    effective_now_ns: u64,
 }
 
 impl Drop for FqDrainGuard {
@@ -2879,10 +2930,9 @@ impl Drop for FqDrainGuard {
             state.qdisc.release_all_inflight_on_unwind();
             state.drain_active = false;
             state.drain_pending = false;
-            FQ_TX_BACKPRESSURED.store(
-                state.qdisc.has_backpressure_deferred() && !state.qdisc.is_empty(),
-                core::sync::atomic::Ordering::Release,
-            );
+            let now = crate::socket::socket_wait_hooks_monotonic_ns()
+                .map_or(self.effective_now_ns, |m| m.max(self.effective_now_ns));
+            let _ = state.publish_backpressure(Some(now));
             FQ_TX_DRAIN_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
             state.publish_mirrors();
         }
@@ -3032,7 +3082,10 @@ where
         return 0;
     }
     let mut effective_now_ns = now_ns;
-    let mut guard = FqDrainGuard { armed: false };
+    let mut guard = FqDrainGuard {
+        armed: false,
+        effective_now_ns,
+    };
     let first_item = {
         let mut state = FQ_TX_QDISC.lock();
         if state.drain_active {
@@ -3069,6 +3122,7 @@ where
                 if let Some(mono) = crate::socket::socket_wait_hooks_monotonic_ns() {
                     effective_now_ns = effective_now_ns.max(mono);
                 }
+                guard.effective_now_ns = effective_now_ns;
                 if step.has_work() {
                     let (n, non_deferred) =
                         apply_drain_step(&mut state, &mut step, effective_now_ns);
@@ -3102,6 +3156,7 @@ where
         if let Some(mono) = crate::socket::socket_wait_hooks_monotonic_ns() {
             effective_now_ns = effective_now_ns.max(mono);
         }
+        guard.effective_now_ns = effective_now_ns;
         if flush_step.has_work() {
             let (n, _) = apply_drain_step(&mut state, &mut flush_step, effective_now_ns);
             sent += n;
@@ -3120,20 +3175,14 @@ where
                 continue;
             }
         }
-        let still_due = state
-            .qdisc
-            .next_wakeup_ns()
-            .is_some_and(|w| w <= effective_now_ns);
         // Backpressured flows were deferred to `now + FQ_BACKPRESSURE_DEFER_NS`,
         // so `still_due` is false when only backpressured flows remain (suppressing
         // immediate softirq spin), and true when independent healthy flows still
         // have matured work waiting after budget exhaustion. Checking live
         // `has_backpressure_deferred()` ensures neither concurrent stale-device
         // purges, stale-token discards, nor same-pass retries leave stale true.
+        let still_due = state.publish_backpressure(Some(effective_now_ns));
         let kick = still_due;
-        let active_backpressure =
-            state.qdisc.has_backpressure_deferred() && !still_due && !state.qdisc.is_empty();
-        FQ_TX_BACKPRESSURED.store(active_backpressure, core::sync::atomic::Ordering::Release);
         FQ_TX_RESCHED_PENDING.store(kick, core::sync::atomic::Ordering::Release);
         if state.qdisc.idle_flow_count() > 0 {
             let _ = state
@@ -3184,19 +3233,12 @@ pub fn fq_purge_stale_device_tx(device_idx: u32, current_owner: Option<(u64, u64
         _ => false,
     });
     if purged > 0 {
+        let now_opt = crate::socket::socket_wait_hooks_monotonic_ns();
+        let _ = state.publish_backpressure(now_opt);
         let next_wake = state.qdisc.next_wakeup_ns();
-        let still_due = match (next_wake, crate::socket::socket_wait_hooks_monotonic_ns()) {
-            (Some(wake), Some(now)) => wake <= now,
-            _ => false,
-        };
-        let active_backpressure =
-            state.qdisc.has_backpressure_deferred() && !still_due && !state.qdisc.is_empty();
-        FQ_TX_BACKPRESSURED.store(active_backpressure, core::sync::atomic::Ordering::Release);
         if next_wake.is_none() {
             FQ_TX_RESCHED_PENDING.store(false, core::sync::atomic::Ordering::Release);
-        } else if let (Some(wake), Some(now)) =
-            (next_wake, crate::socket::socket_wait_hooks_monotonic_ns())
-        {
+        } else if let (Some(wake), Some(now)) = (next_wake, now_opt) {
             if wake > now {
                 FQ_TX_RESCHED_PENDING.store(false, core::sync::atomic::Ordering::Release);
             }
@@ -4514,9 +4556,10 @@ mod tests {
         mm::heap_admission::set_current_owner(Some(alloc::sync::Arc::clone(&owner)));
         let _owner_guard = OwnerGuard;
 
-        // 1. Empty qdisc failure across every detached prepare stage (0..=5):
-        //    zero retained capacities and exact zero owner byte charge.
-        for stage in 0..=5u8 {
+        // 1. Empty qdisc failure across every detached prepare stage (0..=5 and
+        //    stage 7 for `fresh_ns_idle.try_reserve(1)`): zero retained capacities
+        //    and exact zero owner byte charge.
+        for stage in [0u8, 1, 2, 3, 4, 5, 7] {
             let before_bytes = owner.snapshot().used_bytes;
             let mut q: FqPacingQdisc<u32> = FqPacingQdisc::new(FqConfig::default());
             q.fail_prepare_at = Some(stage);
@@ -4618,6 +4661,30 @@ mod tests {
             .enqueue_for_ns(7, 99_999, 777, 1000, 1_000_000, t_expired)
             .is_ok());
         assert!(!q.has_live_flow(7, 0));
+
+        // 2d. Existing-namespace `ns.idle_heap.prepare_capacity_for(need)` OOM (stage 8):
+        //     must return payload, preserve existing flows & owner charges, and succeed on retry.
+        assert!(q
+            .enqueue_for_ns(9, 1, 101, 1000, 1_000_000, t_expired)
+            .is_ok());
+        let ns9_bytes = owner.snapshot().used_bytes;
+        let ns9_drops = q.stats().drops_nomem;
+        q.fail_prepare_at = Some(8);
+        let (err, ret) = q
+            .enqueue_for_ns(9, 2, 202, 1000, 1_000_000, t_expired)
+            .unwrap_err();
+        assert_eq!(err, FqEnqueueError::NoMemory);
+        assert_eq!(ret, 202);
+        assert!(q.has_live_flow(9, 1));
+        assert!(!q.has_live_flow(9, 2));
+        assert_eq!(q.stats().drops_nomem, ns9_drops + 1);
+        assert_eq!(owner.snapshot().used_bytes, ns9_bytes);
+        assert_qdisc_invariants(&q);
+        assert!(q
+            .enqueue_for_ns(9, 2, 202, 1000, 1_000_000, t_expired)
+            .is_ok());
+        assert!(q.has_live_flow(9, 2));
+        assert_qdisc_invariants(&q);
         assert!(q.has_live_flow(7, 99_999));
         assert_qdisc_invariants(&q);
     }
@@ -5564,18 +5631,18 @@ mod tests {
         assert_qdisc_invariants(&q);
 
         // Repeatedly replace the sole expired tail flow behind 255 cooling flows
-        // 10 consecutive times: EVERY replacement must stay O(1) via `min_idle_slot`
-        // / `hint_idle_slot` without rescanning the 255 cooling flows!
+        // 10 consecutive times: EVERY replacement must use `ns.idle_heap` for O(1)
+        // minimum lookup + O(log N) maintenance without scanning the 255 cooling flows!
         for rep in 1..=10u64 {
             let new_flow = 50_000 + rep;
             let now = t0 + rep * 1_000;
             q.reset_visits();
             q.enqueue_for_ns(ns, new_flow, new_flow as u32, 1000, 0, now)
-                .expect("O(1) repeated tail expired victim reclamation");
+                .expect("indexed per-ns expired victim reclamation");
             let visits = q.visits();
             assert!(
                 visits <= 24,
-                "repeated replacement #{rep} must stay O(1), got {visits} visits"
+                "repeated replacement #{rep} must stay O(log N), got {visits} visits"
             );
             assert!(!q.has_live_flow(ns, prev_tail));
             assert!(q.has_live_flow(ns, new_flow));
@@ -5586,6 +5653,33 @@ mod tests {
             assert_qdisc_invariants(&q);
             prev_tail = new_flow;
         }
+
+        // Verify per-namespace `idle_heap` compacts excess peak capacity once most
+        // flows are reclaimed while one flow remains resident (A-R6-MINOR 1):
+        let ns_slot = q.ns_lookup(ns).expect("ns slot");
+        assert!(
+            ns_slot_ref(q.ns_slots.as_slice(), ns_slot)
+                .expect("ns")
+                .idle_heap
+                .capacity()
+                >= FQ_MAX_FLOWS_PER_NS
+        );
+        // Keep one flow far in the future so 255 flows expire while 1 survives.
+        q.enqueue_for_ns(ns, 0, 0, 1000, 1, t0 + 100_000)
+            .expect("long-cooling survivor");
+        let _ = q.dequeue(t0 + 100_000);
+        let reclaimed = q.gc_idle_flows_budgeted(t0 + 20_000_000_000, FQ_MAX_FLOWS);
+        assert_eq!(reclaimed, FQ_MAX_FLOWS_PER_NS - 1);
+        let ns_slot_after = q.ns_lookup(ns).expect("surviving ns slot");
+        let compact_cap = ns_slot_ref(q.ns_slots.as_slice(), ns_slot_after)
+            .expect("surviving ns")
+            .idle_heap
+            .capacity();
+        assert!(
+            compact_cap <= 16,
+            "per-ns idle_heap must compact peak 256-flow capacity down after GC, got {compact_cap}"
+        );
+        assert_qdisc_invariants(&q);
 
         // Also exercise 254 cooling flows + 2 expired flows with staggered
         // timestamps (`t0 + 1us` and `t0 + 2us`) replaced back-to-back before
@@ -5697,6 +5791,32 @@ mod tests {
             .expect("healthy packet after stale discard must not hit HorizonExceeded");
         assert_eq!(edt_healthy, t0 + 1_000);
         assert_qdisc_invariants(&qd);
+
+        // 3. A-R6-MAJOR 1: Mixed settlement (same-flow A with 1ms debt + B with 100s
+        //    debt both in flight; B discarded as stale first while A remains in flight,
+        //    then A rolled back on QueueFull releasing the final in-flight reservation).
+        //    Rollback must reconcile `time_next_packet_ns` back to A's deadline so a
+        //    subsequent healthy enqueue does NOT hit `HorizonExceeded` from B's 100s debt!
+        let mut qm: FqPacingQdisc<u32> = FqPacingQdisc::new(FqConfig::default());
+        assert_eq!(qm.enqueue(99, 1, 1000, 1_000_000, t0).expect("A 1ms"), t0);
+        assert_eq!(
+            qm.enqueue(99, 2, 1000, 10, t0).expect("B 100s"),
+            t0 + 1_000_000
+        );
+        let t_both = t0 + 1_000_000;
+        let tok_a = qm.dequeue_inflight(t_both).expect("dequeue A");
+        let tok_b = qm.dequeue_inflight(t_both).expect("dequeue B");
+        // Discard B first (in_flight 2 -> 1), then roll back A (in_flight 1 -> 0).
+        qm.commit_inflight(tok_b.slot_idx, tok_b.net_ns_id, false, 0);
+        assert!(qm.rollback_inflight(tok_a, t_both, FQ_BACKPRESSURE_DEFER_NS));
+        let edt_after_mixed = qm.enqueue(99, 3, 1000, 1_000_000, t_both + 1_000).expect(
+            "healthy enqueue after mixed stale discard + rollback must not inherit 100s debt",
+        );
+        assert!(
+            edt_after_mixed <= t_both + 2_000_000,
+            "mixed rollback must strip discarded B's 100s debt, got edt={edt_after_mixed}"
+        );
+        assert_qdisc_invariants(&qm);
     }
 
     #[test]
@@ -5793,6 +5913,30 @@ mod tests {
             let _ = fq_drain_ready_tcp_v4(u64::MAX - 1, FQ_DEFAULT_PLIMIT, |_| {});
             let _ = fq_gc_idle_flows(u64::MAX - 1, FQ_MAX_FLOWS);
         }
+
+        // B6-m1: Concurrent enqueue reactivating flow B at the active-list tail
+        // behind flow C while B is speculatively in flight must STILL restore B
+        // to the active-list head on zero-delay rollback (`defer_ns == 0`).
+        let mut q: FqPacingQdisc<u32> = FqPacingQdisc::new(FqConfig::default());
+        let t1 = 120_000_000u64;
+        q.enqueue(1, 10, 1000, 0, t1).expect("A");
+        q.enqueue(2, 20, 1000, 0, t1).expect("B1");
+        q.enqueue(3, 30, 1000, 0, t1).expect("C");
+        let tok_a = q.dequeue_inflight(t1).expect("pop A");
+        let tok_b1 = q.dequeue_inflight(t1).expect("pop B1");
+        assert_eq!(tok_a.item.payload, 10);
+        assert_eq!(tok_b1.item.payload, 20);
+        // Concurrent CPU enqueues B2 while B1 is in flight -> B reactivates at tail behind C!
+        q.enqueue(2, 21, 1000, 0, t1).expect("concurrent B2");
+        // A hits QueueFull (deferred); B1 gets zero-delay speculative rollback:
+        assert!(q.rollback_inflight(tok_b1, t1, 0));
+        assert!(q.rollback_inflight(tok_a, t1, FQ_BACKPRESSURE_DEFER_NS));
+        assert_qdisc_invariants(&q);
+        // B1 MUST be served BEFORE C (head position restored despite concurrent reactivation)!
+        assert_eq!(q.dequeue(t1).expect("B1 first").payload, 20);
+        assert_eq!(q.dequeue(t1).expect("B2 second").payload, 21);
+        assert_eq!(q.dequeue(t1).expect("C third").payload, 30);
+        assert_qdisc_invariants(&q);
     }
 
     #[test]
