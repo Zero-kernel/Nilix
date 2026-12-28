@@ -8320,33 +8320,29 @@ fn check_async_polls(state: &IoUringState) -> usize {
                 continue;
             };
             let submitter_pid_gen = item.4;
-            let (revents, obs_perf_gen, psi_consume) = match probe_poll_kind_with_gens(
-                &kind,
-                watch_mask,
-                multishot,
-                submitter_pid_gen,
-            ) {
-                Ok(triple) => triple,
-                Err(_) => {
-                    drop(kind);
-                    {
-                        let mut reqs = state.async_reqs.lock();
-                        if let Some(entry) =
-                            reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
+            let (revents, obs_perf_gen, psi_consume) =
+                match probe_poll_kind_with_gens(&kind, watch_mask, multishot, submitter_pid_gen) {
+                    Ok(triple) => triple,
+                    Err(_) => {
+                        drop(kind);
                         {
-                            if let AsyncReqKind::Poll {
-                                ref mut notify_pending,
-                                ..
-                            } = entry.kind
+                            let mut reqs = state.async_reqs.lock();
+                            if let Some(entry) =
+                                reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
                             {
-                                *notify_pending = true;
+                                if let AsyncReqKind::Poll {
+                                    ref mut notify_pending,
+                                    ..
+                                } = entry.kind
+                                {
+                                    *notify_pending = true;
+                                }
                             }
                         }
+                        enqueue_deferred_uring_enomem_retry(state.id);
+                        continue;
                     }
-                    enqueue_deferred_uring_enomem_retry(state.id);
-                    continue;
-                }
-            };
+                };
             drop(kind);
             #[cfg(test)]
             if let Some(obs_gen) = obs_perf_gen {
@@ -59374,11 +59370,19 @@ mod uring_wave4_tests {
 
     #[cfg(feature = "host_harness")]
     #[cfg(feature = "host_harness")]
+    struct ClearIrqPollGuard;
+    impl Drop for ClearIrqPollGuard {
+        fn drop(&mut self) {
+            crate::softirq::clear_pending_softirq_for_test(crate::softirq::SoftirqVec::IrqPoll);
+        }
+    }
+
     #[test]
     fn io_uring_iowq_throttled_parking_does_not_starve_other_rings() {
         use core::sync::atomic::AtomicUsize;
 
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _clear_irq_poll = ClearIrqPollGuard;
         let _test_guard = IO_URING_TEST_LOCK.lock();
 
         struct MockDiskDirect {
@@ -59569,9 +59573,10 @@ mod uring_wave4_tests {
                 user_data: 0xA000 + i as u64,
                 ..IoUringSqe::default()
             };
-            *slot = try_dispatch_iowq_sqe(&ring_a, &sqe, false, Some(&owner_a), &mut None, None, None)
-                .expect("dispatch a")
-                .expect("queued a");
+            *slot =
+                try_dispatch_iowq_sqe(&ring_a, &sqe, false, Some(&owner_a), &mut None, None, None)
+                    .expect("dispatch a")
+                    .expect("queued a");
         }
         for &rid in &req_ids_a {
             io_uring_iowq_run_job_at(rid, t0);
@@ -59594,9 +59599,17 @@ mod uring_wave4_tests {
             user_data: 0xB001,
             ..IoUringSqe::default()
         };
-        let rid_b = try_dispatch_iowq_sqe(&ring_b, &sqe_b, false, Some(&owner_b), &mut None, None, None)
-            .expect("dispatch b")
-            .expect("queued b");
+        let rid_b = try_dispatch_iowq_sqe(
+            &ring_b,
+            &sqe_b,
+            false,
+            Some(&owner_b),
+            &mut None,
+            None,
+            None,
+        )
+        .expect("dispatch b")
+        .expect("queued b");
         io_uring_iowq_run_job_at(rid_b, t0);
         assert_eq!(calls_b.load(Ordering::SeqCst), 1);
         assert_eq!(
@@ -59630,6 +59643,7 @@ mod uring_wave4_tests {
         use core::sync::atomic::AtomicUsize;
 
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _clear_irq_poll = ClearIrqPollGuard;
         let _test_guard = IO_URING_TEST_LOCK.lock();
 
         struct MockDiskDirect {
@@ -59944,6 +59958,7 @@ mod uring_wave4_tests {
         use core::sync::atomic::AtomicUsize;
 
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _clear_irq_poll = ClearIrqPollGuard;
         let _test_guard = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -60119,9 +60134,10 @@ mod uring_wave4_tests {
             user_data: 0xD001,
             ..IoUringSqe::default()
         };
-        let rid1 = try_dispatch_iowq_sqe(&ring, &sqe_grow, false, Some(&owner), &mut None, None, None)
-            .expect("disp1")
-            .expect("q1");
+        let rid1 =
+            try_dispatch_iowq_sqe(&ring, &sqe_grow, false, Some(&owner), &mut None, None, None)
+                .expect("disp1")
+                .expect("q1");
         io_uring_iowq_run_job_at(rid1, t0); // reserves 8B of 10B, parks!
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         // File grows to 32 KiB while parked!
@@ -60158,9 +60174,10 @@ mod uring_wave4_tests {
             user_data: 0xD002,
             ..IoUringSqe::default()
         };
-        let rid2 = try_dispatch_iowq_sqe(&ring, &sqe_gen, false, Some(&owner), &mut None, None, None)
-            .expect("disp2")
-            .expect("q2");
+        let rid2 =
+            try_dispatch_iowq_sqe(&ring, &sqe_gen, false, Some(&owner), &mut None, None, None)
+                .expect("disp2")
+                .expect("q2");
         io_uring_iowq_run_job_at(rid2, t2); // parks as gen 1 with cookie_1
         let (cookie_1, gen_1) = {
             let reqs = ring.async_reqs.lock();
@@ -60232,9 +60249,10 @@ mod uring_wave4_tests {
             user_data: 0xD003,
             ..IoUringSqe::default()
         };
-        let rid3 = try_dispatch_iowq_sqe(&ring, &sqe_fail, false, Some(&owner), &mut None, None, None)
-            .expect("disp3")
-            .expect("q3");
+        let rid3 =
+            try_dispatch_iowq_sqe(&ring, &sqe_fail, false, Some(&owner), &mut None, None, None)
+                .expect("disp3")
+                .expect("q3");
         {
             let mut reqs = ring.async_reqs.lock();
             if let Some(e) = reqs.as_mut_slice().iter_mut().find(|r| r.req_id == rid3) {
@@ -60292,9 +60310,10 @@ mod uring_wave4_tests {
             user_data: 0xD004,
             ..IoUringSqe::default()
         };
-        let rid4 = try_dispatch_iowq_sqe(&ring, &sqe_lt, false, Some(&owner), &mut None, None, None)
-            .expect("disp4")
-            .expect("q4");
+        let rid4 =
+            try_dispatch_iowq_sqe(&ring, &sqe_lt, false, Some(&owner), &mut None, None, None)
+                .expect("disp4")
+                .expect("q4");
         // Simulate linked timeout firing while worker is in pre-submission admission (`running=true`).
         let lt4 = next_async_req_id().unwrap();
         {
@@ -60359,9 +60378,10 @@ mod uring_wave4_tests {
             user_data: 0xD005,
             ..IoUringSqe::default()
         };
-        let rid5 = try_dispatch_iowq_sqe(&ring, &sqe_eof, false, Some(&owner), &mut None, None, None)
-            .expect("disp5")
-            .expect("q5");
+        let rid5 =
+            try_dispatch_iowq_sqe(&ring, &sqe_eof, false, Some(&owner), &mut None, None, None)
+                .expect("disp5")
+                .expect("q5");
         io_uring_iowq_run_job_at(rid5, t4);
         assert_eq!(
             pop_test_cqe(&ring),
@@ -60395,10 +60415,17 @@ mod uring_wave4_tests {
             user_data: 0xD006,
             ..IoUringSqe::default()
         };
-        let rid6 =
-            try_dispatch_iowq_sqe(&ring, &sqe_bad_direct, false, Some(&owner), &mut None, None, None)
-                .expect("disp6")
-                .expect("q6");
+        let rid6 = try_dispatch_iowq_sqe(
+            &ring,
+            &sqe_bad_direct,
+            false,
+            Some(&owner),
+            &mut None,
+            None,
+            None,
+        )
+        .expect("disp6")
+        .expect("q6");
         io_uring_iowq_run_job_at(rid6, t4);
         assert_eq!(
             pop_test_cqe(&ring),
@@ -60499,6 +60526,7 @@ mod uring_wave4_tests {
     #[test]
     fn io_uring_parked_psi_settlement_on_cancel_timeout_exit_and_vector_iops_parity() {
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _clear_irq_poll = ClearIrqPollGuard;
         let _serial = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let _ = crate::workqueue::init_system_workqueues();
@@ -60642,9 +60670,17 @@ mod uring_wave4_tests {
             user_data: 0xF001,
             ..IoUringSqe::default()
         };
-        let rid_c = try_dispatch_iowq_sqe(&ring, &sqe_cancel, false, Some(&owner), &mut None, None, None)
-            .expect("disp c")
-            .expect("q c");
+        let rid_c = try_dispatch_iowq_sqe(
+            &ring,
+            &sqe_cancel,
+            false,
+            Some(&owner),
+            &mut None,
+            None,
+            None,
+        )
+        .expect("disp c")
+        .expect("q c");
         io_uring_iowq_run_job_at(rid_c, t0);
         let cancel_sqe = IoUringSqe {
             opcode: IORING_OP_ASYNC_CANCEL,
@@ -60681,9 +60717,10 @@ mod uring_wave4_tests {
             user_data: 0xF002,
             ..IoUringSqe::default()
         };
-        let rid_lt = try_dispatch_iowq_sqe(&ring, &sqe_lt, false, Some(&owner), &mut None, None, None)
-            .expect("disp lt")
-            .expect("q lt");
+        let rid_lt =
+            try_dispatch_iowq_sqe(&ring, &sqe_lt, false, Some(&owner), &mut None, None, None)
+                .expect("disp lt")
+                .expect("q lt");
         io_uring_iowq_run_job_at(rid_lt, t1);
         {
             let mut reqs = ring.async_reqs.lock();
@@ -60742,9 +60779,10 @@ mod uring_wave4_tests {
             user_data: 0xF003,
             ..IoUringSqe::default()
         };
-        let rid_ex = try_dispatch_iowq_sqe(&ring, &sqe_ex, false, Some(&owner), &mut None, None, None)
-            .expect("disp ex")
-            .expect("q ex");
+        let rid_ex =
+            try_dispatch_iowq_sqe(&ring, &sqe_ex, false, Some(&owner), &mut None, None, None)
+                .expect("disp ex")
+                .expect("q ex");
         io_uring_iowq_run_job_at(rid_ex, t2);
         // Drop owner PCB while job is parked so weak upgrade fails (ESRCH).
         drop(proc_arc);
@@ -61141,6 +61179,7 @@ mod uring_wave4_tests {
     #[test]
     fn io_uring_round2_direct_append_prefix_shared_offset_atomicity_and_retarget() {
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _clear_irq_poll = ClearIrqPollGuard;
         let _serial = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -61432,6 +61471,7 @@ mod uring_wave4_tests {
     #[test]
     fn io_uring_round3_positioned_writev_split_iovec_and_shared_readv_partial_prefix() {
         let _cpu_context = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _clear_irq_poll = ClearIrqPollGuard;
         let _serial = IO_URING_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -62122,5 +62162,4 @@ mod uring_wave4_tests {
         drain_cq();
         drop(fixture);
     }
-
 }

@@ -2770,6 +2770,7 @@ pub fn init_system_workqueues() -> Result<(), WorkqueueError> {
         },
         true,
     )?;
+    let _ = highpri.try_preallocate_pending(8);
     let _ = SYSTEM_HIGHPRI_WQ.call_once(|| highpri);
 
     let unbound = Workqueue::try_new_inner(

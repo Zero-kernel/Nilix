@@ -1490,6 +1490,15 @@ pub struct PsiResourceState {
     /// Highest evaluation timestamp acknowledged across all registered triggers
     /// on this resource, allowing stale already-evaluated spans to be pruned.
     acked_eval_ns: AtomicU64,
+    /// Earliest / latest trigger eligibility timestamps (`reg_ns` before first
+    /// fire, `last_fire_ns + window_ns` after first fire) across registered
+    /// `some` and `full` triggers (`0` when no trigger of that type exists).
+    /// Enables completed-span pruning and eviction to protect cooldown-eligible
+    /// evidence from longer cooldown-blocked spans and short noise bursts.
+    some_min_eligible_ns: AtomicU64,
+    some_max_eligible_ns: AtomicU64,
+    full_min_eligible_ns: AtomicU64,
+    full_max_eligible_ns: AtomicU64,
     /// Lock-free seqlock-protected completed uninterrupted `some` stall spans
     /// `(start_ns, end_ns, end_total_ns)` sorted chronologically by `end_ns`.
     some_completed_seq: AtomicU64,
@@ -1528,6 +1537,10 @@ impl PsiResourceState {
             some_active_since_ns: AtomicU64::new(PSI_ACTIVE_SINCE_NONE),
             full_active_since_ns: AtomicU64::new(PSI_ACTIVE_SINCE_NONE),
             acked_eval_ns: AtomicU64::new(0),
+            some_min_eligible_ns: AtomicU64::new(0),
+            some_max_eligible_ns: AtomicU64::new(0),
+            full_min_eligible_ns: AtomicU64::new(0),
+            full_max_eligible_ns: AtomicU64::new(0),
             some_completed_seq: AtomicU64::new(0),
             some_completed_spans: [const { PsiCompletedSpanSlot::new() }; PSI_COMPLETED_SPAN_SLOTS],
             full_completed_seq: AtomicU64::new(0),
@@ -1550,10 +1563,44 @@ impl PsiResourceState {
     }
 
     #[inline]
+    fn refresh_eligible_watermarks_locked(&self, list: &[PsiTriggerEntry]) {
+        let mut some_min = u64::MAX;
+        let mut some_max = 0u64;
+        let mut full_min = u64::MAX;
+        let mut full_max = 0u64;
+        for trig in list {
+            let elig = if trig.has_fired_once {
+                trig.last_fire_ns.saturating_add(trig.window_ns)
+            } else {
+                trig.reg_ns
+            };
+            if trig.is_full {
+                full_min = full_min.min(elig);
+                full_max = full_max.max(elig);
+            } else {
+                some_min = some_min.min(elig);
+                some_max = some_max.max(elig);
+            }
+        }
+        self.some_min_eligible_ns.store(
+            if some_min == u64::MAX { 0 } else { some_min },
+            Ordering::Release,
+        );
+        self.some_max_eligible_ns.store(some_max, Ordering::Release);
+        self.full_min_eligible_ns.store(
+            if full_min == u64::MAX { 0 } else { full_min },
+            Ordering::Release,
+        );
+        self.full_max_eligible_ns.store(full_max, Ordering::Release);
+    }
+
+    #[inline]
     fn write_completed_span(
         seq: &AtomicU64,
         slots: &[PsiCompletedSpanSlot; PSI_COMPLETED_SPAN_SLOTS],
         acked_eval_ns: u64,
+        min_eligible_ns: u64,
+        max_eligible_ns: u64,
         start_ns: u64,
         end_ns: u64,
         end_total_ns: u64,
@@ -1561,17 +1608,23 @@ impl PsiResourceState {
         if end_ns <= start_ns {
             return;
         }
+        if min_eligible_ns > 0 && end_ns < min_eligible_ns {
+            return;
+        }
         // Single-writer under `io_psi_tracker.lock()`:
-        // Retain all un-acknowledged spans (`e > acked_eval_ns`) up to 8 slots,
-        // evicting only the shortest prior span when full so the 7 longest
-        // un-acknowledged spans plus the latest completion are always preserved.
+        // Retain un-acknowledged spans that are eligible for at least one
+        // registered trigger (`e > acked_eval_ns && (min_eligible_ns == 0 || e >= min_eligible_ns)`).
+        // When full, protect the latest span, the longest span eligible for ALL
+        // triggers (`e >= max_eligible_ns`), and the longest span overall, then
+        // evict the shortest remaining span (preferring spans ineligible for
+        // `max_eligible_ns` on ties).
         let mut buf = [(0u64, 0u64, 0u64); PSI_COMPLETED_SPAN_SLOTS];
         let mut len = 0usize;
         for slot in slots {
             let s = slot.start_ns.load(Ordering::Relaxed);
             let e = slot.end_ns.load(Ordering::Relaxed);
             let t = slot.end_total_ns.load(Ordering::Relaxed);
-            if e > s && e > acked_eval_ns {
+            if e > s && e > acked_eval_ns && (min_eligible_ns == 0 || e >= min_eligible_ns) {
                 buf[len] = (s, e, t);
                 len += 1;
             }
@@ -1580,21 +1633,51 @@ impl PsiResourceState {
             buf[len] = (start_ns, end_ns, end_total_ns);
             len += 1;
         } else {
-            // Sort chronologically first and evict the shortest span from the
-            // older half `buf[0..HALF]` so neither older cooldown-blocked spans
-            // nor trailing short noise bursts can evict a recent qualifying span.
-            buf[..len].sort_unstable_by_key(|&(_, e, _)| e);
-            let older_half = PSI_COMPLETED_SPAN_SLOTS / 2;
-            let mut drop_idx = 0usize;
-            let mut min_dur = buf[0].1.saturating_sub(buf[0].0);
-            for (idx, &(s, e, _)) in buf[..older_half].iter().enumerate().skip(1) {
+            let mut all = [(0u64, 0u64, 0u64); PSI_COMPLETED_SPAN_SLOTS + 1];
+            all[..PSI_COMPLETED_SPAN_SLOTS].copy_from_slice(&buf);
+            all[PSI_COMPLETED_SPAN_SLOTS] = (start_ns, end_ns, end_total_ns);
+            all.sort_unstable_by_key(|&(_, e, _)| e);
+
+            let latest_idx = PSI_COMPLETED_SPAN_SLOTS;
+            let mut best_all_idx: Option<usize> = None;
+            let mut best_all_dur = 0u64;
+            let mut best_max_el_idx: Option<usize> = None;
+            let mut best_max_el_dur = 0u64;
+            for (idx, &(s, e, _)) in all.iter().enumerate() {
                 let dur = e.saturating_sub(s);
-                if dur < min_dur || (dur == min_dur && e < buf[drop_idx].1) {
-                    min_dur = dur;
+                if best_all_idx.is_none() || dur >= best_all_dur {
+                    best_all_idx = Some(idx);
+                    best_all_dur = dur;
+                }
+                if e >= max_eligible_ns && (best_max_el_idx.is_none() || dur >= best_max_el_dur) {
+                    best_max_el_idx = Some(idx);
+                    best_max_el_dur = dur;
+                }
+            }
+            let mut drop_idx = 0usize;
+            let mut best_victim_key: Option<(u8, u64, u64)> = None;
+            for (idx, &(s, e, _)) in all.iter().enumerate() {
+                if idx == latest_idx || Some(idx) == best_all_idx || Some(idx) == best_max_el_idx {
+                    continue;
+                }
+                // Evict spans blocked by `max_eligible_ns` before spans eligible
+                // for all triggers; within each group evict shortest then oldest.
+                let group = if e < max_eligible_ns { 0u8 } else { 1u8 };
+                let dur = e.saturating_sub(s);
+                let key = (group, dur, e);
+                if best_victim_key.is_none_or(|cur| key < cur) {
+                    best_victim_key = Some(key);
                     drop_idx = idx;
                 }
             }
-            buf[drop_idx] = (start_ns, end_ns, end_total_ns);
+            let mut out = 0usize;
+            for (idx, &item) in all.iter().enumerate() {
+                if idx != drop_idx {
+                    buf[out] = item;
+                    out += 1;
+                }
+            }
+            len = out;
         }
         buf[..len].sort_unstable_by_key(|&(_, e, _)| e);
 
@@ -1653,11 +1736,15 @@ impl PsiResourceState {
             return;
         }
         let acked = self.acked_eval_ns.load(Ordering::Acquire);
+        let min_el = self.some_min_eligible_ns.load(Ordering::Acquire);
+        let max_el = self.some_max_eligible_ns.load(Ordering::Acquire);
         let end_total = self.some_total_ns.load(Ordering::Acquire);
         Self::write_completed_span(
             &self.some_completed_seq,
             &self.some_completed_spans,
             acked,
+            min_el,
+            max_el,
             start_ns,
             end_ns,
             end_total,
@@ -1670,10 +1757,14 @@ impl PsiResourceState {
             return;
         }
         let acked = self.acked_eval_ns.load(Ordering::Acquire);
+        let min_el = self.full_min_eligible_ns.load(Ordering::Acquire);
+        let max_el = self.full_max_eligible_ns.load(Ordering::Acquire);
         Self::write_completed_span(
             &self.full_completed_seq,
             &self.full_completed_spans,
             acked,
+            min_el,
+            max_el,
             start_ns,
             end_ns,
             end_total,
@@ -1698,6 +1789,10 @@ impl PsiResourceState {
     #[inline]
     fn clear_completed_spans(&self) {
         self.acked_eval_ns.store(0, Ordering::Release);
+        self.some_min_eligible_ns.store(0, Ordering::Release);
+        self.some_max_eligible_ns.store(0, Ordering::Release);
+        self.full_min_eligible_ns.store(0, Ordering::Release);
+        self.full_max_eligible_ns.store(0, Ordering::Release);
         let s = self.some_completed_seq.load(Ordering::Relaxed);
         self.some_completed_seq
             .store(s.wrapping_add(1), Ordering::Release);
@@ -2026,6 +2121,7 @@ impl PsiResourceState {
                 }
             }
             self.note_all_triggers_evaluated_at(now_ns);
+            self.refresh_eligible_watermarks_locked(list.as_slice());
         }
         let mut delivered = [(0u64, 0u64); MAX_PSI_TRIGGERS_PER_RESOURCE];
         let mut delivered_len = 0usize;
@@ -2082,6 +2178,10 @@ impl PsiResourceState {
             if list.len() >= MAX_PSI_TRIGGERS_PER_RESOURCE {
                 return Err(CgroupError::OutOfMemory);
             }
+            // Reserve trigger storage BEFORE evaluating pre-existing triggers so
+            // heap-admission OOM never mutates existing trigger state or skips
+            // delivery of newly latched notifications (`B14-m2`).
+            list.try_reserve(1).map_err(|_| CgroupError::OutOfMemory)?;
             // Evaluate all pre-existing triggers at `now_ns` before installing the
             // new trigger so `acked_eval_ns` advances to `now_ns`, purging any
             // pre-registration completed spans from the 8-slot span buffer.
@@ -2116,7 +2216,7 @@ impl PsiResourceState {
             } else {
                 self.some_total_ns.load(Ordering::Acquire)
             };
-            list.try_push(PsiTriggerEntry::new(
+            list.push_reserved(PsiTriggerEntry::new(
                 id,
                 is_full,
                 threshold_ns,
@@ -2125,6 +2225,7 @@ impl PsiResourceState {
                 now_ns,
             ))
             .map_err(|_| CgroupError::OutOfMemory)?;
+            self.refresh_eligible_watermarks_locked(list.as_slice());
             self.has_triggers.store(true, Ordering::Release);
             // lint-fetch-add: allow (bounded active PSI trigger count)
             PSI_ACTIVE_TRIGGER_COUNT.fetch_add(1, Ordering::AcqRel);
@@ -2182,6 +2283,7 @@ impl PsiResourceState {
         let mut list = self.triggers.lock();
         if let Some(pos) = list.as_slice().iter().position(|t| t.id == trigger_id) {
             let _ = list.remove(pos);
+            self.refresh_eligible_watermarks_locked(list.as_slice());
             self.has_triggers.store(!list.is_empty(), Ordering::Release);
             let _ =
                 PSI_ACTIVE_TRIGGER_COUNT.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
@@ -2249,6 +2351,7 @@ impl PsiResourceState {
                 }
             }
             self.note_all_triggers_evaluated_at(now_ns);
+            self.refresh_eligible_watermarks_locked(list.as_slice());
         }
         let mut delivered = [(0u64, 0u64); MAX_PSI_TRIGGERS_PER_RESOURCE];
         let mut delivered_len = 0usize;
@@ -2889,6 +2992,15 @@ enum SoftirqPsiOutcome {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LifecycleUpToOutcome {
+    Settled,
+    DirtyEndSync,
+    BudgetExhausted,
+}
+
+const MAX_SOFTIRQ_PSI_LIFECYCLE_OPS: usize = 64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingIoPsiOpKind {
     BeginSync(Option<u64>),
     EndSync(Option<u64>),
@@ -2919,6 +3031,10 @@ struct IoPsiStallTracker {
     stalled_task_len: usize,
     overflow_tasks: AdmittedVec<(u64, u32)>,
     stalled_anon_tasks: u32,
+    /// Total outstanding synchronous stall references across all distinct PIDs
+    /// (including repeated-PID nested stalls and anonymous sync stalls) so
+    /// lifecycle closure reservation covers EVERY pending `EndSync` (`B14-M10`).
+    total_sync_stall_refs: usize,
     parked_async: u32,
     last_update_ns: u64,
     /// Cached `full` classification for the currently open stall interval,
@@ -2985,6 +3101,7 @@ impl IoPsiStallTracker {
             stalled_task_len: 0,
             overflow_tasks: AdmittedVec::new(HeapClass::Cgroup),
             stalled_anon_tasks: 0,
+            total_sync_stall_refs: 0,
             parked_async: 0,
             last_update_ns: 0,
             prev_is_full: false,
@@ -3033,9 +3150,7 @@ impl IoPsiStallTracker {
 
     #[inline]
     fn active_or_pending_stall_count(&self) -> usize {
-        self.stalled_task_len
-            .saturating_add(self.overflow_tasks.len())
-            .saturating_add(self.stalled_anon_tasks as usize)
+        self.total_sync_stall_refs
             .saturating_add(self.parked_async as usize)
             .saturating_add(self.pending_begin_syncs)
             .saturating_add(self.pending_begin_asyncs)
@@ -3107,7 +3222,7 @@ impl IoPsiStallTracker {
             let deficit = required_free - inline_free.saturating_add(overflow_tail_free);
             let target_cap = self
                 .pending_lifecycle_overflow
-                .len()
+                .capacity()
                 .saturating_add(deficit)
                 .min(IO_PSI_PENDING_LIFECYCLE_OVERFLOW_CAP);
             if target_cap > self.pending_lifecycle_overflow.capacity() {
@@ -3296,7 +3411,10 @@ impl IoPsiStallTracker {
         Option<mm::RetiredAdmittedVecCapacity<(u64, u32)>>,
         Option<mm::RetiredAdmittedVecCapacity<PendingIoPsiLifecycleOp>>,
     ) {
-        let r1 = if self.overflow_tasks.is_empty() && !self.has_sync_task_stall() {
+        let r1 = if self.overflow_tasks.is_empty()
+            && !self.has_sync_task_stall()
+            && self.pending_begin_syncs == 0
+        {
             self.overflow_tasks.take_empty_capacity()
         } else {
             None
@@ -3318,18 +3436,30 @@ impl IoPsiStallTracker {
         Option<mm::RetiredAdmittedVecCapacity<(u64, u32)>>,
         Option<mm::RetiredAdmittedVecCapacity<PendingIoPsiLifecycleOp>>,
     ) {
+        if self.has_any_stall() {
+            let _ =
+                ANY_IO_PSI_STALL_ACTIVE.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                    Some(cur.saturating_sub(1))
+                });
+        }
         self.deleted = true;
+        self.stalled_tasks = [(0, 0); IO_PSI_STALLED_TASK_CAP];
+        self.stalled_task_len = 0;
+        self.overflow_tasks.clear_retaining_capacity();
+        self.stalled_anon_tasks = 0;
+        self.total_sync_stall_refs = 0;
+        self.parked_async = 0;
+        self.prev_is_full = false;
+        self.full_state_dirty = false;
+        self.unresolved_full_ns = 0;
+        self.known_other_runnable = None;
         self.pending_lifecycle_inline_len = 0;
         self.pending_lifecycle_overflow.clear_retaining_capacity();
         self.pending_lifecycle_overflow_head = 0;
         self.pending_begin_syncs = 0;
         self.pending_begin_asyncs = 0;
         let r2 = self.pending_lifecycle_overflow.take_empty_capacity();
-        let r1 = if self.overflow_tasks.is_empty() {
-            self.overflow_tasks.take_empty_capacity()
-        } else {
-            None
-        };
+        let r1 = self.overflow_tasks.take_empty_capacity();
         (r1, r2)
     }
 
@@ -3411,6 +3541,7 @@ impl IoPsiStallTracker {
     }
 
     fn add_task_noalloc(&mut self, pid: Option<u64>) {
+        self.total_sync_stall_refs = self.total_sync_stall_refs.saturating_add(1);
         if let Some(p) = pid.filter(|&v| v != 0) {
             for slot in &mut self.stalled_tasks[..self.stalled_task_len] {
                 if slot.0 == p {
@@ -3458,6 +3589,7 @@ impl IoPsiStallTracker {
                             }
                         }
                     }
+                    self.total_sync_stall_refs = self.total_sync_stall_refs.saturating_sub(1);
                     return;
                 }
             }
@@ -3472,10 +3604,14 @@ impl IoPsiStallTracker {
                 } else {
                     let _ = self.overflow_tasks.remove_retaining_capacity(pos);
                 }
+                self.total_sync_stall_refs = self.total_sync_stall_refs.saturating_sub(1);
                 return;
             }
         }
-        self.stalled_anon_tasks = self.stalled_anon_tasks.saturating_sub(1);
+        if self.stalled_anon_tasks > 0 {
+            self.stalled_anon_tasks -= 1;
+            self.total_sync_stall_refs = self.total_sync_stall_refs.saturating_sub(1);
+        }
     }
 }
 
@@ -3602,6 +3738,133 @@ impl PsiOverflowSummary {
         self.cur_delta = self.cur_delta.saturating_add(step);
     }
 
+    /// Chronologically append a subsequent `PsiOverflowSummary` (`next` strictly
+    /// after `self`) without discarding accumulated histogram or min-delta run
+    /// pressure evidence (`B14-M7 / C14-M6`).
+    fn append_chronological(&mut self, next: &Self) {
+        if !next.active {
+            return;
+        }
+        if !self.active {
+            *self = *next;
+            return;
+        }
+        let d1 = self.cur_delta;
+        if next.first_ts_ns < self.last_ts_ns
+            || (next.first_seq != 0 && self.last_seq != 0 && next.first_seq < self.last_seq)
+        {
+            self.out_of_order = true;
+            self.last_ts_ns = self.last_ts_ns.max(next.last_ts_ns);
+            self.last_seq = self.last_seq.max(next.last_seq);
+            self.cur_delta = d1.saturating_add(next.cur_delta);
+            return;
+        }
+        // Account the gap `[self.last_ts_ns, next.first_ts_ns]` at delta `d1`.
+        let gap = next.first_ts_ns.saturating_sub(self.last_ts_ns);
+        if gap > 0 {
+            for r in 0..PSI_OVERFLOW_HIST_LEVELS {
+                if d1 <= -(r as i32) {
+                    self.time_at_le_neg[r] = self.time_at_le_neg[r].saturating_add(gap);
+                }
+            }
+            if d1 < self.min_delta {
+                self.min_delta = d1;
+                self.time_at_min_delta_ns = gap;
+                self.cur_min_run_active = true;
+                self.cur_min_run_start_ns = self.last_ts_ns;
+                self.best_min_run_start_ns = self.last_ts_ns;
+                self.best_min_run_end_ns = next.first_ts_ns;
+                self.best_min_run_cum_ns = gap;
+            } else if d1 == self.min_delta {
+                self.time_at_min_delta_ns = self.time_at_min_delta_ns.saturating_add(gap);
+                if !self.cur_min_run_active {
+                    self.cur_min_run_active = true;
+                    self.cur_min_run_start_ns = self.last_ts_ns;
+                }
+                let run_len = next.first_ts_ns.saturating_sub(self.cur_min_run_start_ns);
+                let best_len = self
+                    .best_min_run_end_ns
+                    .saturating_sub(self.best_min_run_start_ns);
+                if run_len >= best_len {
+                    self.best_min_run_start_ns = self.cur_min_run_start_ns;
+                    self.best_min_run_end_ns = next.first_ts_ns;
+                    self.best_min_run_cum_ns = self.time_at_min_delta_ns;
+                }
+            } else {
+                self.cur_min_run_active = false;
+            }
+        }
+        if self.out_of_order || next.out_of_order {
+            self.out_of_order = true;
+        } else {
+            for r in 0..PSI_OVERFLOW_HIST_LEVELS {
+                let k = (r as i32).saturating_add(d1);
+                if k >= 0 && (k as usize) < PSI_OVERFLOW_HIST_LEVELS {
+                    self.time_at_le_neg[r] =
+                        self.time_at_le_neg[r].saturating_add(next.time_at_le_neg[k as usize]);
+                } else if k >= PSI_OVERFLOW_HIST_LEVELS as i32 {
+                    if next.min_delta != i32::MAX && next.min_delta == -k {
+                        self.time_at_le_neg[r] =
+                            self.time_at_le_neg[r].saturating_add(next.time_at_min_delta_ns);
+                    } else if next.min_delta != i32::MAX && next.min_delta < -k {
+                        self.out_of_order = true;
+                    }
+                } else if next.last_ts_ns > next.first_ts_ns {
+                    self.out_of_order = true;
+                }
+            }
+            if next.min_delta != i32::MAX {
+                let shifted_min = d1.saturating_add(next.min_delta);
+                if shifted_min < self.min_delta {
+                    self.min_delta = shifted_min;
+                    self.time_at_min_delta_ns = next.time_at_min_delta_ns;
+                    self.cur_min_run_active = next.cur_min_run_active;
+                    self.cur_min_run_start_ns = next.cur_min_run_start_ns;
+                    self.best_min_run_start_ns = next.best_min_run_start_ns;
+                    self.best_min_run_end_ns = next.best_min_run_end_ns;
+                    self.best_min_run_cum_ns = next.best_min_run_cum_ns;
+                } else if shifted_min == self.min_delta {
+                    let prev_cum = self.time_at_min_delta_ns;
+                    self.time_at_min_delta_ns = self
+                        .time_at_min_delta_ns
+                        .saturating_add(next.time_at_min_delta_ns);
+                    let bridged_start = if self.cur_min_run_active
+                        && next.best_min_run_start_ns == next.first_ts_ns
+                    {
+                        self.cur_min_run_start_ns
+                    } else {
+                        next.best_min_run_start_ns
+                    };
+                    let cand_len = next.best_min_run_end_ns.saturating_sub(bridged_start);
+                    let best_len = self
+                        .best_min_run_end_ns
+                        .saturating_sub(self.best_min_run_start_ns);
+                    if cand_len >= best_len {
+                        self.best_min_run_start_ns = bridged_start;
+                        self.best_min_run_end_ns = next.best_min_run_end_ns;
+                        self.best_min_run_cum_ns =
+                            prev_cum.saturating_add(next.best_min_run_cum_ns);
+                    }
+                    if next.cur_min_run_active {
+                        if !(self.cur_min_run_active
+                            && next.cur_min_run_start_ns == next.first_ts_ns)
+                        {
+                            self.cur_min_run_start_ns = next.cur_min_run_start_ns;
+                        }
+                        self.cur_min_run_active = true;
+                    } else {
+                        self.cur_min_run_active = false;
+                    }
+                } else {
+                    self.cur_min_run_active = false;
+                }
+            }
+        }
+        self.last_ts_ns = self.last_ts_ns.max(next.last_ts_ns);
+        self.last_seq = self.last_seq.max(next.last_seq);
+        self.cur_delta = d1.saturating_add(next.cur_delta);
+    }
+
     fn take(&mut self) -> Self {
         let out = *self;
         *self = Self::new();
@@ -3660,46 +3923,44 @@ impl Drop for PsiOverflowPendingFlag {
 
 const PSI_OVERFLOW_SPILL_CAP: usize = 32;
 
-/// Spill-first per-cgroup overflow container holding:
+/// Head-summary + recent-spill per-cgroup overflow container holding:
+/// - `head_summary`: lossless O(1) relative-delta histogram + min-delta run
+///   accumulator absorbing the OLDEST transitions evicted from `spill[0]` in
+///   strict chronological order whenever >32 transitions arrive.
 /// - `spill`: exact sorted `(seq, ts_ns, pid, became_runnable)` buffer for the
-///   first 32 saturated-ring transitions so any delayed lifecycle boundary
-///   splits them at exact timestamps and exact PIDs with zero stale freeze state.
-/// - `tail_summary`: lossless O(1) relative-delta histogram + min-delta run
-///   accumulator absorbing the 33rd+ transition so overflow recording NEVER
-///   rejects or drops a transition and NEVER traps a global ring slot.
+///   32 MOST RECENT saturated-ring transitions so any delayed lifecycle boundary
+///   near the tail splits exact transitions with zero precision loss (`B14-M5/M7`).
 #[derive(Debug, Clone, Copy)]
 struct PsiOverflowState {
+    head_summary: PsiOverflowSummary,
     spill: [(u64, u64, u64, bool); PSI_OVERFLOW_SPILL_CAP],
     spill_len: usize,
-    tail_summary: PsiOverflowSummary,
-    spill_overflowed: bool,
     deleted: bool,
 }
 
 impl PsiOverflowState {
     const fn new() -> Self {
         Self {
+            head_summary: PsiOverflowSummary::new(),
             spill: [(0, 0, 0, false); PSI_OVERFLOW_SPILL_CAP],
             spill_len: 0,
-            tail_summary: PsiOverflowSummary::new(),
-            spill_overflowed: false,
             deleted: false,
         }
     }
 
     #[inline]
     fn is_active(&self) -> bool {
-        self.spill_len > 0 || self.tail_summary.active
+        self.head_summary.active || self.spill_len > 0
     }
 
     #[inline]
     fn min_seq(&self) -> u64 {
         let mut m = u64::MAX;
+        if self.head_summary.active && self.head_summary.first_seq != 0 {
+            m = m.min(self.head_summary.first_seq);
+        }
         if self.spill_len > 0 && self.spill[0].0 != 0 {
             m = m.min(self.spill[0].0);
-        }
-        if self.tail_summary.active && self.tail_summary.first_seq != 0 {
-            m = m.min(self.tail_summary.first_seq);
         }
         if m == u64::MAX {
             0
@@ -3710,8 +3971,8 @@ impl PsiOverflowState {
 
     #[inline]
     fn max_seq(&self) -> u64 {
-        let mut m = if self.tail_summary.active {
-            self.tail_summary.last_seq
+        let mut m = if self.head_summary.active {
+            self.head_summary.last_seq
         } else {
             0
         };
@@ -3735,7 +3996,16 @@ impl PsiOverflowState {
         if self.deleted {
             return;
         }
-        if !self.spill_overflowed && self.spill_len < PSI_OVERFLOW_SPILL_CAP {
+        // If `head_summary` is already active and this event strictly precedes
+        // `head_summary.last_seq`, fold directly into `head_summary`.
+        if self.head_summary.active && seq != 0 && seq < self.head_summary.last_seq {
+            self.head_summary.record(became_runnable, seq, now_ns);
+            if hints_overflowed {
+                self.head_summary.out_of_order = true;
+            }
+            return;
+        }
+        if self.spill_len < PSI_OVERFLOW_SPILL_CAP {
             let item = (seq, now_ns, pid.unwrap_or(0), became_runnable);
             let mut pos = self.spill_len;
             while pos > 0 && self.spill[pos - 1].0 > seq {
@@ -3746,59 +4016,59 @@ impl PsiOverflowState {
             self.spill_len += 1;
             return;
         }
-        self.spill_overflowed = true;
-        if self.spill_len > 0 && seq != 0 && seq < self.spill[self.spill_len - 1].0 {
-            // Preserve chronological causal order across `spill` -> `tail_summary`
-            // by inserting the earlier `seq` into `spill` and folding the displaced
-            // tail element into `tail_summary`.
-            let evicted = self.spill[self.spill_len - 1];
-            let mut pos = self.spill_len - 1;
-            while pos > 0 && self.spill[pos - 1].0 > seq {
-                self.spill[pos] = self.spill[pos - 1];
-                pos -= 1;
-            }
-            self.spill[pos] = (seq, now_ns, pid.unwrap_or(0), became_runnable);
-            self.tail_summary.record(evicted.3, evicted.0, evicted.1);
+        // `spill` is full (32 entries). If the incoming event is older than
+        // `spill[0]`, fold it directly into `head_summary`; otherwise evict
+        // `spill[0]` (strictly oldest in `spill` and chronologically after
+        // `head_summary`) into `head_summary` and insert the newer event into
+        // `spill` in sorted `seq` order!
+        if seq != 0 && seq < self.spill[0].0 {
+            self.head_summary.record(became_runnable, seq, now_ns);
             if hints_overflowed {
-                self.tail_summary.out_of_order = true;
+                self.head_summary.out_of_order = true;
             }
             return;
         }
-        self.tail_summary.record(became_runnable, seq, now_ns);
+        let oldest = self.spill[0];
+        self.head_summary.record(oldest.3, oldest.0, oldest.1);
         if hints_overflowed {
-            self.tail_summary.out_of_order = true;
+            self.head_summary.out_of_order = true;
         }
+        self.spill.copy_within(1..PSI_OVERFLOW_SPILL_CAP, 0);
+        let item = (seq, now_ns, pid.unwrap_or(0), became_runnable);
+        let mut pos = PSI_OVERFLOW_SPILL_CAP - 1;
+        while pos > 0 && self.spill[pos - 1].0 > seq {
+            self.spill[pos] = self.spill[pos - 1];
+            pos -= 1;
+        }
+        self.spill[pos] = item;
     }
 
     #[inline]
-    fn prepend_unplayed(&mut self, mut rem: PsiOverflowState) {
+    fn prepend_unplayed(&mut self, rem: PsiOverflowState) {
         if self.deleted {
             return;
         }
-        // Re-insert any newly arrived entries from `self` after `rem`, preserving
-        // exact causal order if settlement paused partway at a dirty `EndSync`.
+        // `rem` holds earlier unplayed transitions; `self` holds newly arrived
+        // transitions that raced while `rem` was being settled. Preserve exact
+        // chronological order across both `head_summary` and `spill`.
+        let cur_head = self.head_summary;
         let cur_spill = self.spill;
         let cur_len = self.spill_len;
-        let cur_tail = self.tail_summary;
-        let cur_ov = self.spill_overflowed;
         *self = rem;
+        if cur_head.active {
+            // Fold all of `self.spill` into `self.head_summary` first so
+            // `self.head_summary` precedes `cur_head` chronologically, then
+            // merge `cur_head` losslessly via `append_chronological`!
+            for idx in 0..self.spill_len {
+                let (s, ts, _, became) = self.spill[idx];
+                self.head_summary.record(became, s, ts);
+            }
+            self.spill_len = 0;
+            self.head_summary.append_chronological(&cur_head);
+        }
         for &(seq, ts_ns, pid_raw, became) in &cur_spill[..cur_len] {
             let pid = (pid_raw != 0).then_some(pid_raw);
             self.record_event(pid, became, seq, ts_ns, false);
-        }
-        if cur_tail.active {
-            self.spill_overflowed = true;
-            if !self.tail_summary.active {
-                self.tail_summary = cur_tail;
-            } else {
-                self.tail_summary.out_of_order = true;
-                self.tail_summary.last_ts_ns =
-                    self.tail_summary.last_ts_ns.max(cur_tail.last_ts_ns);
-                self.tail_summary.last_seq = self.tail_summary.last_seq.max(cur_tail.last_seq);
-            }
-        }
-        if cur_ov {
-            self.spill_overflowed = true;
         }
     }
 
@@ -5960,11 +6230,11 @@ pub struct CgroupNode {
     /// Interval-based IO PSI stall tracker (avoids overlapping-waiter double-counting
     /// and accounts `full` pressure when all tasks in this cgroup are stalled).
     io_psi_tracker: Mutex<IoPsiStallTracker>,
-    /// Lock-free mirror of up to 4 actively stalled PIDs so saturated deferred
+    /// Lock-free mirror of up to 16 actively stalled PIDs so saturated deferred
     /// overflow recording can ignore transitions by already-stalled tasks without
     /// acquiring `io_psi_tracker`.
-    io_psi_stalled_pid_hints: [AtomicU64; 4],
-    /// Set when >4 tasks or anonymous tasks are simultaneously stalled (causes
+    io_psi_stalled_pid_hints: [AtomicU64; 16],
+    /// Set when >16 tasks or anonymous tasks are simultaneously stalled (causes
     /// overflow drain to fall back to dirty reconciliation instead of trusting hints).
     io_psi_stalled_hints_overflow: AtomicBool,
     /// Set when `io_psi_overflow` holds unapplied saturated-ring transitions.
@@ -6042,7 +6312,7 @@ impl CgroupNode {
                 cpu_quota: CpuQuotaState::new(), // CPU quota tracking
                 io_throttle: IoThrottleState::new(), // IO throttle state
                 io_psi_tracker: Mutex::new(IoPsiStallTracker::new()),
-                io_psi_stalled_pid_hints: [const { AtomicU64::new(0) }; 4],
+                io_psi_stalled_pid_hints: [const { AtomicU64::new(0) }; 16],
                 io_psi_stalled_hints_overflow: AtomicBool::new(false),
                 psi_overflow_pending: PsiOverflowPendingFlag::new(),
                 psi_pending_lifecycle: PsiPendingLifecycleFlag::new(),
@@ -6513,7 +6783,7 @@ impl CgroupNode {
                 cpu_quota: CpuQuotaState::new(), // CPU quota tracking
                 io_throttle: IoThrottleState::new(), // IO throttle state
                 io_psi_tracker: Mutex::new(IoPsiStallTracker::new()),
-                io_psi_stalled_pid_hints: [const { AtomicU64::new(0) }; 4],
+                io_psi_stalled_pid_hints: [const { AtomicU64::new(0) }; 16],
                 io_psi_stalled_hints_overflow: AtomicBool::new(false),
                 psi_overflow_pending: PsiOverflowPendingFlag::new(),
                 psi_pending_lifecycle: PsiPendingLifecycleFlag::new(),
@@ -7725,15 +7995,29 @@ impl CgroupNode {
 
     #[inline]
     fn sync_stalled_pid_hints_locked(&self, tr: &IoPsiStallTracker) {
-        let len = tr.stalled_task_len;
-        let overflow = len > self.io_psi_stalled_pid_hints.len()
-            || !tr.overflow_tasks.is_empty()
-            || tr.stalled_anon_tasks > 0;
+        let cap = self.io_psi_stalled_pid_hints.len();
+        let total_distinct = tr.stalled_task_len.saturating_add(tr.overflow_tasks.len());
+        let overflow = total_distinct > cap || tr.stalled_anon_tasks > 0;
         self.io_psi_stalled_hints_overflow
             .store(overflow, Ordering::Release);
-        for i in 0..self.io_psi_stalled_pid_hints.len() {
-            let pid = if i < len { tr.stalled_tasks[i].0 } else { 0 };
-            self.io_psi_stalled_pid_hints[i].store(pid, Ordering::Release);
+        let mut idx = 0usize;
+        for &(pid, _) in &tr.stalled_tasks[..tr.stalled_task_len] {
+            if idx >= cap {
+                break;
+            }
+            self.io_psi_stalled_pid_hints[idx].store(pid, Ordering::Release);
+            idx += 1;
+        }
+        for &(pid, _) in tr.overflow_tasks.as_slice() {
+            if idx >= cap {
+                break;
+            }
+            self.io_psi_stalled_pid_hints[idx].store(pid, Ordering::Release);
+            idx += 1;
+        }
+        while idx < cap {
+            self.io_psi_stalled_pid_hints[idx].store(0, Ordering::Release);
+            idx += 1;
         }
     }
 
@@ -7750,12 +8034,11 @@ impl CgroupNode {
         false
     }
 
-    /// Record a runnable-state transition into this node's spill-first
+    /// Record a runnable-state transition into this node's head-summary + recent-spill
     /// `PsiOverflowState` without blocking or acquiring `io_psi_tracker`.
-    /// Never rejects a transition when `spill` fills (excess transitions fold
-    /// into `tail_summary`), and skips stale `sync_stall_active`/`pid` early
-    /// filtering while deferred lifecycle ops are pending so causal boundaries
-    /// are evaluated against exact live stall membership on settlement.
+    /// Uses `ov.deleted` (set strictly after irrevocable registry removal) rather
+    /// than provisional `self.deleted` (`B14-M16`), and retries the 50ns leaf lock
+    /// briefly before reporting contention (`B14-M8`).
     fn try_record_psi_overflow_event_with_mode(
         &self,
         pid: Option<u64>,
@@ -7764,9 +8047,6 @@ impl CgroupNode {
         now_ns: u64,
         _force_spill: bool,
     ) -> bool {
-        if self.deleted.load(Ordering::Acquire) {
-            return true;
-        }
         let has_pending_lc = self.psi_pending_lifecycle.load(Ordering::SeqCst);
         if !has_pending_lc && !self.io_psi_sync_stall_active.load(Ordering::Acquire) {
             return true;
@@ -7775,20 +8055,22 @@ impl CgroupNode {
         if !has_pending_lc && !hints_overflowed && self.is_stalled_pid_hint(pid) {
             return true;
         }
-        let Some(mut ov) = self.io_psi_overflow.try_lock() else {
+        let mut ov_opt = None;
+        for _ in 0..16 {
+            if let Some(g) = self.io_psi_overflow.try_lock() {
+                ov_opt = Some(g);
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        let Some(mut ov) = ov_opt else {
             return false;
         };
         if ov.deleted {
             return true;
         }
         let was_active = ov.is_active();
-        ov.record_event(
-            pid,
-            became_runnable,
-            seq,
-            now_ns,
-            hints_overflowed || has_pending_lc,
-        );
+        ov.record_event(pid, became_runnable, seq, now_ns, hints_overflowed);
         if seq != 0 && ov.is_active() {
             if !was_active {
                 self.psi_overflow_first_seq.store(seq, Ordering::SeqCst);
@@ -7823,11 +8105,7 @@ impl CgroupNode {
         seq: u64,
         now_ns: u64,
     ) {
-        if self.deleted.load(Ordering::Acquire) {
-            return;
-        }
-        let hints_overflowed = self.io_psi_stalled_hints_overflow.load(Ordering::Acquire)
-            || self.psi_pending_lifecycle.load(Ordering::SeqCst);
+        let hints_overflowed = self.io_psi_stalled_hints_overflow.load(Ordering::Acquire);
         let mut ov = self.io_psi_overflow.lock();
         if ov.deleted {
             return;
@@ -7884,54 +8162,43 @@ impl CgroupNode {
         drop(retired);
     }
 
-    /// Settle a taken `PsiOverflowState` (exact sorted `spill` entries first,
-    /// followed by `tail_summary` for 33rd+ burst transitions) under
-    /// `io_psi_tracker.lock()`. If a dirty deferred `EndSync` blocks timestamp
-    /// progression, stops cleanly and returns `Some(remaining)` so no transition
-    /// is lost and dirty closures are never bypassed.
+    /// Settle a taken `PsiOverflowState` (oldest `head_summary` FIRST, followed
+    /// by exact sorted recent `spill` entries) under `io_psi_tracker.lock()`.
+    /// Propagates `budget` so softirq/IRQ replay never exceeds 64 lifecycle ops
+    /// (`B14-M12 / C14-M5`). Returns `Some((remaining, stopped_at_dirty_end_sync))`
+    /// if a dirty deferred `EndSync` or budget limit paused replay.
     fn settle_taken_psi_overflow_locked(
         &self,
         tr: &mut IoPsiStallTracker,
         ov_state: PsiOverflowState,
-    ) -> Option<PsiOverflowState> {
+        mut budget: Option<&mut usize>,
+    ) -> Option<(PsiOverflowState, bool)> {
         if !ov_state.is_active() {
             return None;
         }
-        for idx in 0..ov_state.spill_len {
-            let (seq, ts_ns, pid_raw, became_runnable) = ov_state.spill[idx];
-            let pid = (pid_raw != 0).then_some(pid_raw);
-            let ok = if became_runnable {
-                self.note_subtree_task_became_runnable_locked(tr, pid, seq, ts_ns)
-            } else {
-                self.note_subtree_task_left_runnable_locked(tr, pid, seq, ts_ns)
-            };
-            if !ok {
-                let mut rem = PsiOverflowState::new();
-                let rem_len = ov_state.spill_len - idx;
-                rem.spill[..rem_len].copy_from_slice(&ov_state.spill[idx..ov_state.spill_len]);
-                rem.spill_len = rem_len;
-                rem.tail_summary = ov_state.tail_summary;
-                rem.spill_overflowed = ov_state.spill_overflowed;
-                return Some(rem);
-            }
-        }
-        let ov = ov_state.tail_summary;
+        let ov = ov_state.head_summary;
         if ov.active {
-            if tr.has_pending_lifecycle()
-                && !self.settle_pending_lifecycle_up_to_locked(tr, ov.first_ts_ns)
-            {
-                let mut rem = PsiOverflowState::new();
-                rem.tail_summary = ov;
-                rem.spill_overflowed = ov_state.spill_overflowed;
-                return Some(rem);
+            if tr.has_pending_lifecycle() {
+                match self.settle_pending_lifecycle_up_to_locked(
+                    tr,
+                    ov.first_ts_ns,
+                    budget.as_deref_mut(),
+                ) {
+                    LifecycleUpToOutcome::Settled => {}
+                    LifecycleUpToOutcome::DirtyEndSync => {
+                        return Some((ov_state, true));
+                    }
+                    LifecycleUpToOutcome::BudgetExhausted => {
+                        return Some((ov_state, false));
+                    }
+                }
             }
             tr.state_epoch = tr.state_epoch.wrapping_add(1);
             if ov.last_seq != 0 {
                 tr.last_applied_seq = tr.last_applied_seq.max(ov.last_seq);
             }
             if tr.has_sync_task_stall() {
-                // 1. Settle `[tr.last_update_ns, ov.first_ts_ns]` using the exact state
-                //    left by the last preceding spill/ring event.
+                // 1. Settle `[tr.last_update_ns, ov.first_ts_ns]` using exact prior state.
                 if ov.first_ts_ns > tr.last_update_ns {
                     let dt0 = ov.first_ts_ns - tr.last_update_ns;
                     let full0 = if tr.prev_is_full {
@@ -7947,9 +8214,6 @@ impl CgroupNode {
                     self.stats.psi.io.record_stall_deferred_only(dt0, full0);
                     tr.last_update_ns = tr.last_update_ns.max(ov.first_ts_ns);
                 }
-                // Check if an unplayed deferred lifecycle boundary falls strictly
-                // inside `(ov.first_ts_ns, ov.last_ts_ns]`: clamp to that boundary
-                // and mark dirty rather than crediting post-closure time as full.
                 let boundary_cuts_summary = tr
                     .peek_earliest_pending_lifecycle()
                     .is_some_and(|op| op.ts_ns < ov.last_ts_ns);
@@ -7961,7 +8225,7 @@ impl CgroupNode {
                 };
                 // 2. Settle `[tr.last_update_ns, eff_last_ts]` from either the exact
                 //    relative-delta histogram (r0 < 8) or exact `(min_delta, time_at_min_delta_ns)`
-                //    tracking (arbitrary r0 >= 8), and update `known_other_runnable` / `prev_is_full`.
+                //    tracking (arbitrary r0 >= 8).
                 let prev_full_since = self.stats.psi.io.active_since_for(true);
                 let dt_ov = eff_last_ts.saturating_sub(tr.last_update_ns);
                 let exact_full_ov = tr
@@ -7980,7 +8244,6 @@ impl CgroupNode {
                             } else if min_d == neg_r0 {
                                 ov.time_at_min_delta_ns.min(dt_ov)
                             } else {
-                                // Observed delta dropped below -r0 (drifted count): fall back to dirty.
                                 return None;
                             }
                         };
@@ -7990,30 +8253,32 @@ impl CgroupNode {
                     if dt_ov > 0 {
                         let base_full_total =
                             self.stats.psi.io.full_total_ns.load(Ordering::Acquire);
+                        // Finish any preceding full span BEFORE adding `full_ov` so its
+                        // recorded cumulative total equals exact `base_full_total` (`B14-M18`).
+                        if full_ov < dt_ov {
+                            self.stats.psi.io.finish_full_active_since(ov.first_ts_ns);
+                        }
                         self.stats.psi.io.record_stall_deferred_only(dt_ov, full_ov);
                         if full_ov == dt_ov {
                             self.stats
                                 .psi
                                 .io
                                 .set_full_active_since_if_none(ov.first_ts_ns);
-                        } else {
-                            self.stats.psi.io.finish_full_active_since(ov.first_ts_ns);
-                            if ov.min_delta as i64 == -(r0 as i64)
-                                && ov.best_min_run_end_ns > ov.best_min_run_start_ns
-                            {
-                                let run_start = if ov.best_min_run_start_ns == ov.first_ts_ns {
-                                    prev_full_since.unwrap_or(ov.best_min_run_start_ns)
-                                } else {
-                                    ov.best_min_run_start_ns
-                                };
-                                let span_end_total = base_full_total
-                                    .saturating_add(ov.best_min_run_cum_ns.min(full_ov));
-                                self.stats.psi.io.record_completed_full_span_with_total(
-                                    run_start,
-                                    ov.best_min_run_end_ns,
-                                    span_end_total,
-                                );
-                            }
+                        } else if ov.min_delta as i64 == -(r0 as i64)
+                            && ov.best_min_run_end_ns > ov.best_min_run_start_ns
+                        {
+                            let run_start = if ov.best_min_run_start_ns == ov.first_ts_ns {
+                                prev_full_since.unwrap_or(ov.best_min_run_start_ns)
+                            } else {
+                                ov.best_min_run_start_ns
+                            };
+                            let span_end_total =
+                                base_full_total.saturating_add(ov.best_min_run_cum_ns.min(full_ov));
+                            self.stats.psi.io.record_completed_full_span_with_total(
+                                run_start,
+                                ov.best_min_run_end_ns,
+                                span_end_total,
+                            );
                         }
                     }
                     let next_signed = (r0 as i64).saturating_add(ov.cur_delta as i64);
@@ -8046,6 +8311,36 @@ impl CgroupNode {
                     self.stats.psi.io.clear_full_active_since();
                 }
                 tr.last_update_ns = tr.last_update_ns.max(eff_last_ts);
+            }
+        }
+        // Now replay the 32 MOST RECENT exact `spill` entries in strict order so
+        // delayed lifecycle closures near the tail split exact timestamps!
+        for idx in 0..ov_state.spill_len {
+            let (seq, ts_ns, pid_raw, became_runnable) = ov_state.spill[idx];
+            let pid = (pid_raw != 0).then_some(pid_raw);
+            let outcome = if became_runnable {
+                self.note_subtree_task_became_runnable_locked_budgeted(
+                    tr,
+                    pid,
+                    seq,
+                    ts_ns,
+                    budget.as_deref_mut(),
+                )
+            } else {
+                self.note_subtree_task_left_runnable_locked_budgeted(
+                    tr,
+                    pid,
+                    seq,
+                    ts_ns,
+                    budget.as_deref_mut(),
+                )
+            };
+            if outcome != LifecycleUpToOutcome::Settled {
+                let mut rem = PsiOverflowState::new();
+                let rem_len = ov_state.spill_len - idx;
+                rem.spill[..rem_len].copy_from_slice(&ov_state.spill[idx..ov_state.spill_len]);
+                rem.spill_len = rem_len;
+                return Some((rem, outcome == LifecycleUpToOutcome::DirtyEndSync));
             }
         }
         None
@@ -8230,14 +8525,14 @@ impl CgroupNode {
     }
 
     /// Settle any deferred stall lifecycle ops with `op.ts_ns <= max_ts_ns`
-    /// immediately before applying a causally ordered later event at `max_ts_ns`.
-    /// Returns `false` if a dirty `EndSync` requires task-context PCB
-    /// reconciliation before advancing past `op.ts_ns`.
+    /// immediately before applying a causally ordered later event at `max_ts_ns`,
+    /// honoring `budget` in IRQ/softirq contexts (`B14-M12 / C14-M5`).
     fn settle_pending_lifecycle_up_to_locked(
         &self,
         tr: &mut IoPsiStallTracker,
         max_ts_ns: u64,
-    ) -> bool {
+        mut budget: Option<&mut usize>,
+    ) -> LifecycleUpToOutcome {
         while let Some(op) = tr.peek_earliest_pending_lifecycle() {
             if op.ts_ns > max_ts_ns {
                 break;
@@ -8246,7 +8541,13 @@ impl CgroupNode {
                 && tr.has_sync_task_stall()
                 && (tr.full_state_dirty || tr.known_other_runnable.is_none())
             {
-                return false;
+                return LifecycleUpToOutcome::DirtyEndSync;
+            }
+            if let Some(ref mut rem) = budget {
+                if **rem == 0 {
+                    return LifecycleUpToOutcome::BudgetExhausted;
+                }
+                **rem -= 1;
             }
             let _ = tr.pop_earliest_pending_lifecycle();
             self.apply_pending_lifecycle_op_locked(tr, op);
@@ -8254,7 +8555,7 @@ impl CgroupNode {
         if !tr.has_pending_lifecycle() {
             self.psi_pending_lifecycle.store(false, Ordering::SeqCst);
         }
-        true
+        LifecycleUpToOutcome::Settled
     }
 
     /// Strictly non-blocking, zero-allocation, O(1)-per-op bounded softirq
@@ -8264,6 +8565,7 @@ impl CgroupNode {
     fn settle_pending_lifecycle_nonblocking(
         &self,
         tr: &mut IoPsiStallTracker,
+        budget: &mut usize,
     ) -> SoftirqPsiOutcome {
         if !tr.has_pending_lifecycle() {
             if self.psi_pending_lifecycle.load(Ordering::Acquire) {
@@ -8278,24 +8580,19 @@ impl CgroupNode {
         {
             return SoftirqPsiOutcome::RetrySoftirq;
         }
-        const MAX_SOFTIRQ_LIFECYCLE_OPS: usize = 64;
-        let mut applied = 0usize;
         while let Some(op) = tr.peek_earliest_pending_lifecycle() {
             if matches!(op.kind, PendingIoPsiOpKind::EndSync(_))
                 && tr.has_sync_task_stall()
                 && (tr.full_state_dirty || tr.known_other_runnable.is_none())
             {
-                // Preserve dirty synchronous closure for validated task-context
-                // reconciliation via the control workqueue instead of discarding
-                // `unresolved_full_ns` or spin-looping softirq indefinitely.
                 return SoftirqPsiOutcome::NeedsTaskContextReconcile;
             }
-            if applied >= MAX_SOFTIRQ_LIFECYCLE_OPS {
+            if *budget == 0 {
                 return SoftirqPsiOutcome::RetrySoftirq;
             }
+            *budget -= 1;
             let _ = tr.pop_earliest_pending_lifecycle();
             self.apply_pending_lifecycle_op_locked(tr, op);
-            applied += 1;
         }
         self.psi_pending_lifecycle.store(false, Ordering::SeqCst);
         SoftirqPsiOutcome::Settled
@@ -8303,7 +8600,9 @@ impl CgroupNode {
 
     /// Blocking task-context settlement of all deferred stall lifecycle ops,
     /// performing validated outside-lock PCB sampling before settling any dirty
-    /// `EndSync` closure so `unresolved_full_ns` is never discarded.
+    /// `EndSync` closure AND reconstructing historical runnable counts by
+    /// subtracting any unplayed future transitions held in `io_psi_overflow`
+    /// (`B14-M2 / C14-M3`) with strictly O(1) non-recursive stack depth (`B14-B1`).
     fn settle_pending_lifecycle_blocking(&self) -> bool {
         for _ in 0..256 {
             let (need_dirty_sample, retired_step) = {
@@ -8352,9 +8651,6 @@ impl CgroupNode {
                         dirty_snap = Some((tr.state_epoch, inl, len, ov, unt));
                         break;
                     }
-                    // If an unplayed overflow remainder is still pending, do NOT
-                    // advance past a non-dirty op whose timestamp exceeds the
-                    // remaining overflow's earliest event.
                     if ov_res == BlockingOvDrain::StoppedAtDirtyEndSync {
                         break;
                     }
@@ -8377,12 +8673,14 @@ impl CgroupNode {
             };
             let (seq_before, mig_before, dirty_before) = snapshot_psi_pub_state();
             if dirty_before {
-                if !drain_pending_psi_state_events(true) {
+                // Strictly non-recursive ring-only drain (`B14-B1`): O(1) stack depth!
+                let (ring_ok, _, _, _) = drain_pending_psi_ring_only(true);
+                if !ring_ok {
                     return false;
                 }
                 continue;
             }
-            let Some(cnt) =
+            let Some(cnt_now) =
                 self.io_psi_count_other_runnable_outside_lock(&inl[..len], ov.as_ref(), unt)
             else {
                 return false;
@@ -8393,10 +8691,36 @@ impl CgroupNode {
                 continue;
             }
             if tr.has_sync_task_stall() && tr.state_epoch == sample_epoch {
-                tr.known_other_runnable = Some(cnt);
-                tr.prev_is_full = cnt == 0;
+                // Reconstruct the exact historical runnable count at the dirty
+                // `EndSync` boundary by subtracting all unplayed future transitions
+                // currently retained in `self.io_psi_overflow` (`B14-M2 / C14-M3`).
+                let unplayed_delta: i64 = {
+                    let ov_guard = self.io_psi_overflow.lock();
+                    let mut delta = if ov_guard.head_summary.active {
+                        ov_guard.head_summary.cur_delta as i64
+                    } else {
+                        0i64
+                    };
+                    for &(seq, _ts_ns, pid_raw, became_runnable) in
+                        &ov_guard.spill[..ov_guard.spill_len]
+                    {
+                        if seq != 0 && seq <= tr.last_applied_seq {
+                            continue;
+                        }
+                        if pid_raw != 0 && tr.is_task_stalled(pid_raw) {
+                            continue;
+                        }
+                        delta = delta.saturating_add(if became_runnable { 1 } else { -1 });
+                    }
+                    delta
+                };
+                let hist_cnt = (cnt_now as i64)
+                    .saturating_sub(unplayed_delta)
+                    .clamp(0, u32::MAX as i64) as u32;
+                tr.known_other_runnable = Some(hist_cnt);
+                tr.prev_is_full = hist_cnt == 0;
                 tr.full_state_dirty = false;
-                if cnt == 0 {
+                if hist_cnt == 0 {
                     self.stats.psi.io.set_full_active_since_if_none(
                         tr.last_update_ns.saturating_sub(tr.unresolved_full_ns),
                     );
@@ -8436,7 +8760,7 @@ impl CgroupNode {
             self.psi_overflow_pending.store(false, Ordering::SeqCst);
             taken
         };
-        if let Some(rem) = self.settle_taken_psi_overflow_locked(tr, ov) {
+        if let Some((rem, _dirty)) = self.settle_taken_psi_overflow_locked(tr, ov, None) {
             let mut guard = self.io_psi_overflow.lock();
             guard.prepend_unplayed(rem);
             if guard.is_active() {
@@ -8459,39 +8783,65 @@ impl CgroupNode {
 
     /// Strictly non-blocking softirq drain of coalesced per-node overflow
     /// transitions under an already-held `io_psi_tracker` guard.
-    fn try_drain_psi_overflow_nonblocking(&self, tr: &mut IoPsiStallTracker) -> SoftirqPsiOutcome {
+    /// Releases `io_psi_overflow` immediately after `take()` (`B14-M8`) and
+    /// propagates the shared softirq lifecycle budget (`B14-M12 / C14-M5`).
+    fn try_drain_psi_overflow_nonblocking(
+        &self,
+        tr: &mut IoPsiStallTracker,
+        budget: &mut usize,
+    ) -> SoftirqPsiOutcome {
         if !self.psi_overflow_pending.load(Ordering::Acquire) {
             return SoftirqPsiOutcome::Settled;
         }
-        let Some(mut guard) = self.io_psi_overflow.try_lock() else {
-            return SoftirqPsiOutcome::RetrySoftirq;
-        };
-        if !guard.is_active() {
+        let taken = {
+            let Some(mut guard) = self.io_psi_overflow.try_lock() else {
+                return SoftirqPsiOutcome::RetrySoftirq;
+            };
+            if !guard.is_active() {
+                self.psi_overflow_first_seq.store(0, Ordering::Release);
+                self.psi_overflow_pending.store(false, Ordering::SeqCst);
+                return SoftirqPsiOutcome::Settled;
+            }
+            let max_seq = guard.max_seq();
+            let (cutoff, any_inflight) = compute_psi_drain_seq_cutoff();
+            if cutoff <= PSI_INFLIGHT_RESERVING
+                || (max_seq != 0 && max_seq >= cutoff)
+                || (max_seq == 0 && any_inflight)
+                || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
+                || PENDING_PSI_DRAINING.load(Ordering::SeqCst)
+            {
+                return SoftirqPsiOutcome::RetrySoftirq;
+            }
+            let t = guard.take();
             self.psi_overflow_first_seq.store(0, Ordering::Release);
             self.psi_overflow_pending.store(false, Ordering::SeqCst);
-            return SoftirqPsiOutcome::Settled;
-        }
-        let max_seq = guard.max_seq();
-        let (cutoff, any_inflight) = compute_psi_drain_seq_cutoff();
-        if cutoff <= PSI_INFLIGHT_RESERVING
-            || (max_seq != 0 && max_seq >= cutoff)
-            || (max_seq == 0 && any_inflight)
-            || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
-            || PENDING_PSI_DRAINING.load(Ordering::SeqCst)
+            t
+        };
+        if let Some((rem, dirty_end_sync)) =
+            self.settle_taken_psi_overflow_locked(tr, taken, Some(budget))
         {
-            return SoftirqPsiOutcome::RetrySoftirq;
-        }
-        let taken = guard.take();
-        if let Some(rem) = self.settle_taken_psi_overflow_locked(tr, taken) {
+            // Strict leaf lock (`io_psi_tracker -> io_psi_overflow`), held ~50ns.
+            let mut guard = self.io_psi_overflow.lock();
             guard.prepend_unplayed(rem);
-            let min_s = guard.min_seq();
-            self.psi_overflow_first_seq.store(min_s, Ordering::SeqCst);
-            self.psi_overflow_pending
-                .store(guard.is_active(), Ordering::SeqCst);
-            return SoftirqPsiOutcome::NeedsTaskContextReconcile;
+            if guard.is_active() {
+                let min_s = guard.min_seq();
+                if min_s != 0 {
+                    let prev = self.psi_overflow_first_seq.load(Ordering::SeqCst);
+                    if prev == 0 {
+                        self.psi_overflow_first_seq.store(min_s, Ordering::SeqCst);
+                    } else {
+                        self.psi_overflow_first_seq
+                            .fetch_min(min_s, Ordering::SeqCst);
+                    }
+                }
+                self.psi_overflow_pending.store(true, Ordering::SeqCst);
+            }
+            return if dirty_end_sync {
+                SoftirqPsiOutcome::NeedsTaskContextReconcile
+            } else {
+                SoftirqPsiOutcome::RetrySoftirq
+            };
         }
-        self.psi_overflow_first_seq.store(0, Ordering::Release);
-        self.psi_overflow_pending.store(false, Ordering::SeqCst);
         SoftirqPsiOutcome::Settled
     }
 
@@ -8505,8 +8855,8 @@ impl CgroupNode {
 
     /// Strictly O(1), zero-allocation, non-blocking softirq flush: never
     /// allocates, never deallocates, never acquires `PROCESS_TABLE`, and never
-    /// traverses subtrees. Returns `NeedsTaskContextReconcile` if a dirty
-    /// deferred `EndSync` requires task-context PCB reconciliation.
+    /// traverses subtrees. Enforces a single shared 64-op lifecycle budget across
+    /// both overflow replay and deferred lifecycle settlement (`B14-M12 / C14-M5`).
     fn flush_active_io_psi_softirq_only(&self, now_ns: u64) -> SoftirqPsiOutcome {
         let Some(mut tr) = self.io_psi_tracker.try_lock() else {
             return SoftirqPsiOutcome::RetrySoftirq;
@@ -8524,11 +8874,12 @@ impl CgroupNode {
         {
             return SoftirqPsiOutcome::RetrySoftirq;
         }
-        match self.try_drain_psi_overflow_nonblocking(&mut tr) {
+        let mut budget: usize = MAX_SOFTIRQ_PSI_LIFECYCLE_OPS;
+        match self.try_drain_psi_overflow_nonblocking(&mut tr, &mut budget) {
             SoftirqPsiOutcome::Settled => {}
             other => return other,
         }
-        match self.settle_pending_lifecycle_nonblocking(&mut tr) {
+        match self.settle_pending_lifecycle_nonblocking(&mut tr, &mut budget) {
             SoftirqPsiOutcome::Settled => {}
             other => return other,
         }
@@ -8697,14 +9048,47 @@ impl CgroupNode {
     /// Enter synchronous IO PSI stall tracking for `pid` at `now_ns`.
     /// Pre-reserves guaranteed closure + task-identity capacity before accepting
     /// the stall; returns `false` (fail-closed, zero phantom stall) if the cgroup
-    /// is deleted or heap admission / bounded capacity cannot guarantee lossless
-    /// future closure.
+    /// is irrevocably deleted (`tr.deleted`, `B14-M16`) or capacity cannot be
+    /// guaranteed. Publishes `BeginSync(pid) @ now_ns` BEFORE draining any
+    /// buffered ring/overflow transitions so a delayed start is never overtaken
+    /// (`B14-M4`).
     fn begin_task_io_psi_stall_at(&self, pid: Option<u64>, now_ns: u64) -> bool {
-        if self.deleted.load(Ordering::Acquire) {
-            return false;
-        }
-        if let Some(wq) = crate::workqueue::system_wq() {
-            let _ = wq.try_preallocate_pending(4);
+        preallocate_psi_reconcile_workqueues();
+        let has_buffered = has_any_inflight_psi_producer()
+            || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
+            || PENDING_PSI_DRAINING.load(Ordering::SeqCst)
+            || self.psi_overflow_pending.load(Ordering::SeqCst)
+            || self.psi_pending_lifecycle.load(Ordering::SeqCst);
+        if has_buffered {
+            let deferred = {
+                let mut tr = self.io_psi_tracker.lock();
+                if !tr.try_reserve_for_new_stall(Some(pid)) {
+                    return false;
+                }
+                if tr.has_any_stall()
+                    || tr.has_pending_lifecycle()
+                    || self.psi_overflow_pending.load(Ordering::SeqCst)
+                    || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
+                    || PENDING_PSI_DRAINING.load(Ordering::SeqCst)
+                    || has_any_inflight_psi_producer()
+                {
+                    if !self.defer_lifecycle_op_locked(
+                        &mut tr,
+                        now_ns,
+                        PendingIoPsiOpKind::BeginSync(pid),
+                    ) {
+                        return false;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if deferred {
+                let _ = drain_pending_psi_state_events(true);
+                let _ = self.settle_pending_lifecycle_blocking();
+                return true;
+            }
         }
         let flushed = self.flush_active_io_psi_at(now_ns);
         let (
@@ -8755,9 +9139,8 @@ impl CgroupNode {
         };
         for attempt in 0..2 {
             if attempt > 0 {
-                if !drain_pending_psi_state_events(true)
-                    || !self.settle_pending_lifecycle_blocking()
-                {
+                let (ring_ok, _, _, _) = drain_pending_psi_ring_only(true);
+                if !ring_ok || !self.settle_pending_lifecycle_blocking() {
                     break;
                 }
                 let mut tr = self.io_psi_tracker.lock();
@@ -8820,20 +9203,47 @@ impl CgroupNode {
     }
 
     fn end_task_io_psi_stall_at(&self, pid: Option<u64>, now_ns: u64) {
-        if !drain_pending_psi_state_events(true) || !self.settle_pending_lifecycle_blocking() {
-            let mut tr = self.io_psi_tracker.lock();
-            if (tr.has_sync_task_stall() || tr.has_pending_lifecycle())
-                && self.defer_lifecycle_op_locked(&mut tr, now_ns, PendingIoPsiOpKind::EndSync(pid))
-            {
-                return;
+        // Publish `EndSync(pid) @ now_ns` into `pending_lifecycle` BEFORE
+        // draining any buffered ring/overflow transitions so a delayed closure
+        // can NEVER be overtaken by a later buffered transition (`B14-M4`).
+        if has_any_inflight_psi_producer()
+            || PSI_MIGRATION_INFLIGHT.load(Ordering::SeqCst) != 0
+            || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
+            || PENDING_PSI_DRAINING.load(Ordering::SeqCst)
+            || self.psi_overflow_pending.load(Ordering::SeqCst)
+            || self.psi_pending_lifecycle.load(Ordering::SeqCst)
+        {
+            let deferred = {
+                let mut tr = self.io_psi_tracker.lock();
+                if tr.has_sync_task_stall() || tr.has_pending_lifecycle() {
+                    let _ = self.defer_lifecycle_op_locked(
+                        &mut tr,
+                        now_ns,
+                        PendingIoPsiOpKind::EndSync(pid),
+                    );
+                    true
+                } else {
+                    false
+                }
+            };
+            if deferred {
+                let _ = drain_pending_psi_state_events(true);
+                if self.settle_pending_lifecycle_blocking()
+                    && self.stats.psi.io.has_triggers.load(Ordering::Acquire)
+                {
+                    let _ = self.stats.psi.io.evaluate_triggers(now_ns);
+                }
             }
             return;
         }
         let (need_sample, sample_epoch, inline_pids, inline_len, overflow_pids, has_untracked) = {
             let mut tr = self.io_psi_tracker.lock();
             tr.sync_overflow_epoch();
-            if self.drain_psi_overflow_locked(&mut tr) != BlockingOvDrain::Settled
-                || tr.has_pending_lifecycle()
+            if tr.has_pending_lifecycle()
+                || self.psi_overflow_pending.load(Ordering::SeqCst)
+                || has_any_inflight_psi_producer()
+                || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
+                || PENDING_PSI_DRAINING.load(Ordering::SeqCst)
             {
                 if tr.has_sync_task_stall() || tr.has_pending_lifecycle() {
                     let _ = self.defer_lifecycle_op_locked(
@@ -8841,6 +9251,13 @@ impl CgroupNode {
                         now_ns,
                         PendingIoPsiOpKind::EndSync(pid),
                     );
+                }
+                drop(tr);
+                let _ = drain_pending_psi_state_events(true);
+                if self.settle_pending_lifecycle_blocking()
+                    && self.stats.psi.io.has_triggers.load(Ordering::Acquire)
+                {
+                    let _ = self.stats.psi.io.evaluate_triggers(now_ns);
                 }
                 return;
             }
@@ -8872,9 +9289,10 @@ impl CgroupNode {
             || PSI_MIGRATION_INFLIGHT.load(Ordering::SeqCst) != 0
             || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
             || PENDING_PSI_DRAINING.load(Ordering::SeqCst)
+            || self.psi_overflow_pending.load(Ordering::SeqCst)
             || self.psi_pending_lifecycle.load(Ordering::SeqCst)
         {
-            if !drain_pending_psi_state_events(true) || !self.settle_pending_lifecycle_blocking() {
+            let deferred = {
                 let mut tr = self.io_psi_tracker.lock();
                 if tr.has_sync_task_stall() || tr.has_pending_lifecycle() {
                     let _ = self.defer_lifecycle_op_locked(
@@ -8882,9 +9300,20 @@ impl CgroupNode {
                         now_ns,
                         PendingIoPsiOpKind::EndSync(pid),
                     );
+                    true
+                } else {
+                    false
                 }
-                return;
+            };
+            if deferred {
+                let _ = drain_pending_psi_state_events(true);
+                if self.settle_pending_lifecycle_blocking()
+                    && self.stats.psi.io.has_triggers.load(Ordering::Acquire)
+                {
+                    let _ = self.stats.psi.io.evaluate_triggers(now_ns);
+                }
             }
+            return;
         }
         let mut recorded = false;
         let mut ended_some_since = None;
@@ -9056,14 +9485,45 @@ impl CgroupNode {
 
     /// Enter asynchronous IO PSI stall tracking at `now_ns`.
     /// Pre-reserves guaranteed closure capacity before accepting the stall;
-    /// returns `false` (fail-closed, zero phantom stall) if deleted or capacity
-    /// cannot be guaranteed.
+    /// returns `false` (fail-closed, zero phantom stall) if irrevocably deleted
+    /// (`tr.deleted`, `B14-M16`) or capacity cannot be guaranteed.
     fn begin_async_io_psi_stall_at(&self, now_ns: u64) -> bool {
-        if self.deleted.load(Ordering::Acquire) {
-            return false;
-        }
-        if let Some(wq) = crate::workqueue::system_wq() {
-            let _ = wq.try_preallocate_pending(4);
+        preallocate_psi_reconcile_workqueues();
+        if has_any_inflight_psi_producer()
+            || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
+            || PENDING_PSI_DRAINING.load(Ordering::SeqCst)
+            || self.psi_overflow_pending.load(Ordering::SeqCst)
+            || self.psi_pending_lifecycle.load(Ordering::SeqCst)
+        {
+            let deferred = {
+                let mut tr = self.io_psi_tracker.lock();
+                if !tr.try_reserve_for_new_stall(None) {
+                    return false;
+                }
+                if tr.has_any_stall()
+                    || tr.has_pending_lifecycle()
+                    || self.psi_overflow_pending.load(Ordering::SeqCst)
+                    || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
+                    || PENDING_PSI_DRAINING.load(Ordering::SeqCst)
+                    || has_any_inflight_psi_producer()
+                {
+                    if !self.defer_lifecycle_op_locked(
+                        &mut tr,
+                        now_ns,
+                        PendingIoPsiOpKind::BeginAsync,
+                    ) {
+                        return false;
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if deferred {
+                let _ = drain_pending_psi_state_events(true);
+                let _ = self.settle_pending_lifecycle_blocking();
+                return true;
+            }
         }
         let flushed = self.flush_active_io_psi_at(now_ns);
         let mut tr = self.io_psi_tracker.lock();
@@ -9091,6 +9551,38 @@ impl CgroupNode {
     }
 
     fn end_async_io_psi_stall_at(&self, now_ns: u64) {
+        // Publish `EndAsync @ now_ns` BEFORE draining buffered ring/overflow
+        // transitions so a delayed async closure is never overtaken (`B14-M4`).
+        if has_any_inflight_psi_producer()
+            || PSI_MIGRATION_INFLIGHT.load(Ordering::SeqCst) != 0
+            || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
+            || PENDING_PSI_DRAINING.load(Ordering::SeqCst)
+            || self.psi_overflow_pending.load(Ordering::SeqCst)
+            || self.psi_pending_lifecycle.load(Ordering::SeqCst)
+        {
+            let deferred = {
+                let mut tr = self.io_psi_tracker.lock();
+                if tr.parked_async > 0 || tr.has_pending_lifecycle() {
+                    let _ = self.defer_lifecycle_op_locked(
+                        &mut tr,
+                        now_ns,
+                        PendingIoPsiOpKind::EndAsync,
+                    );
+                    true
+                } else {
+                    false
+                }
+            };
+            if deferred {
+                let _ = drain_pending_psi_state_events(true);
+                if self.settle_pending_lifecycle_blocking()
+                    && self.stats.psi.io.has_triggers.load(Ordering::Acquire)
+                {
+                    let _ = self.stats.psi.io.evaluate_triggers(now_ns);
+                }
+            }
+            return;
+        }
         let flushed = self.flush_active_io_psi_at(now_ns);
         let mut recorded = false;
         let mut ended_some_since = None;
@@ -9100,7 +9592,7 @@ impl CgroupNode {
             let mut tr = self.io_psi_tracker.lock();
             if !flushed
                 || tr.has_pending_lifecycle()
-                || self.drain_psi_overflow_locked(&mut tr) != BlockingOvDrain::Settled
+                || self.psi_overflow_pending.load(Ordering::SeqCst)
                 || has_any_inflight_psi_producer()
                 || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
                 || PENDING_PSI_DRAINING.load(Ordering::SeqCst)
@@ -9111,6 +9603,13 @@ impl CgroupNode {
                         now_ns,
                         PendingIoPsiOpKind::EndAsync,
                     );
+                }
+                drop(tr);
+                let _ = drain_pending_psi_state_events(true);
+                if self.settle_pending_lifecycle_blocking()
+                    && self.stats.psi.io.has_triggers.load(Ordering::Acquire)
+                {
+                    let _ = self.stats.psi.io.evaluate_triggers(now_ns);
                 }
                 return;
             }
@@ -9173,6 +9672,18 @@ impl CgroupNode {
         seq: u64,
         now_ns: u64,
     ) -> bool {
+        self.note_subtree_task_became_runnable_locked_budgeted(tr, pid, seq, now_ns, None)
+            == LifecycleUpToOutcome::Settled
+    }
+
+    fn note_subtree_task_became_runnable_locked_budgeted(
+        &self,
+        tr: &mut IoPsiStallTracker,
+        pid: Option<u64>,
+        seq: u64,
+        now_ns: u64,
+        budget: Option<&mut usize>,
+    ) -> LifecycleUpToOutcome {
         tr.sync_overflow_epoch();
         if seq != 0 && seq <= tr.last_applied_seq {
             // Out-of-order replay after a concurrent direct transition:
@@ -9182,20 +9693,23 @@ impl CgroupNode {
             tr.full_state_dirty = true;
             tr.state_epoch = tr.state_epoch.wrapping_add(1);
             self.stats.psi.io.clear_full_active_since();
-            return true;
+            return LifecycleUpToOutcome::Settled;
         }
-        if tr.has_pending_lifecycle() && !self.settle_pending_lifecycle_up_to_locked(tr, now_ns) {
-            return false;
+        if tr.has_pending_lifecycle() {
+            let res = self.settle_pending_lifecycle_up_to_locked(tr, now_ns, budget);
+            if res != LifecycleUpToOutcome::Settled {
+                return res;
+            }
         }
         if seq != 0 {
             tr.last_applied_seq = seq;
         }
         if !tr.has_any_stall() {
-            return true;
+            return LifecycleUpToOutcome::Settled;
         }
         if let Some(p) = pid {
             if tr.is_task_stalled(p) {
-                return true;
+                return LifecycleUpToOutcome::Settled;
             }
         }
         if tr.has_untracked_stalled() {
@@ -9216,7 +9730,7 @@ impl CgroupNode {
                 .psi
                 .io
                 .finish_full_active_since(tr.last_update_ns);
-            return true;
+            return LifecycleUpToOutcome::Settled;
         }
         tr.state_epoch = tr.state_epoch.wrapping_add(1);
         if tr.prev_is_full {
@@ -9256,7 +9770,7 @@ impl CgroupNode {
         } else if tr.unresolved_full_ns == 0 {
             tr.full_state_dirty = false;
         }
-        true
+        LifecycleUpToOutcome::Settled
     }
 
     fn note_subtree_task_left_runnable_locked(
@@ -9266,6 +9780,18 @@ impl CgroupNode {
         seq: u64,
         now_ns: u64,
     ) -> bool {
+        self.note_subtree_task_left_runnable_locked_budgeted(tr, pid, seq, now_ns, None)
+            == LifecycleUpToOutcome::Settled
+    }
+
+    fn note_subtree_task_left_runnable_locked_budgeted(
+        &self,
+        tr: &mut IoPsiStallTracker,
+        pid: Option<u64>,
+        seq: u64,
+        now_ns: u64,
+        budget: Option<&mut usize>,
+    ) -> LifecycleUpToOutcome {
         tr.sync_overflow_epoch();
         if seq != 0 && seq <= tr.last_applied_seq {
             // Out-of-order replay after a concurrent direct transition:
@@ -9274,20 +9800,23 @@ impl CgroupNode {
             tr.full_state_dirty = true;
             tr.state_epoch = tr.state_epoch.wrapping_add(1);
             self.stats.psi.io.clear_full_active_since();
-            return true;
+            return LifecycleUpToOutcome::Settled;
         }
-        if tr.has_pending_lifecycle() && !self.settle_pending_lifecycle_up_to_locked(tr, now_ns) {
-            return false;
+        if tr.has_pending_lifecycle() {
+            let res = self.settle_pending_lifecycle_up_to_locked(tr, now_ns, budget);
+            if res != LifecycleUpToOutcome::Settled {
+                return res;
+            }
         }
         if seq != 0 {
             tr.last_applied_seq = seq;
         }
         if !tr.has_sync_task_stall() {
-            return true;
+            return LifecycleUpToOutcome::Settled;
         }
         if let Some(p) = pid {
             if tr.is_task_stalled(p) {
-                return true;
+                return LifecycleUpToOutcome::Settled;
             }
         }
         if tr.has_untracked_stalled() {
@@ -9301,7 +9830,7 @@ impl CgroupNode {
             tr.known_other_runnable = None;
             tr.full_state_dirty = true;
             self.stats.psi.io.clear_full_active_since();
-            return true;
+            return LifecycleUpToOutcome::Settled;
         }
         tr.state_epoch = tr.state_epoch.wrapping_add(1);
         if now_ns > tr.last_update_ns {
@@ -9352,15 +9881,12 @@ impl CgroupNode {
             }
             Some(_) => {}
         }
-        true
+        LifecycleUpToOutcome::Settled
     }
 
     /// IRQ-safe leaf-lock notification called when a task attached to this cgroup
-    /// subtree becomes runnable (`Blocked` -> `Ready`) mid-interval. Returns
-    /// `false` if `io_psi_tracker` was contended, a dirty `EndSync` prevented
-    /// immediate timestamp progression, or (for non-replay direct calls) an
-    /// earlier producer, pending ring event, active drain, or pending overflow
-    /// requires deferred causal ordering.
+    /// subtree becomes runnable (`Blocked` -> `Ready`) mid-interval. Enforces the
+    /// bounded 64-op lifecycle budget (`B14-M12 / C14-M5`).
     fn note_subtree_task_became_runnable_at(
         &self,
         pid: Option<u64>,
@@ -9368,27 +9894,45 @@ impl CgroupNode {
         now_ns: u64,
         from_replay: bool,
     ) -> bool {
-        if let Some(mut tr) = self.io_psi_tracker.try_lock() {
-            if !from_replay
-                && (self.psi_overflow_pending.load(Ordering::SeqCst)
-                    || has_earlier_inflight_psi_producer(seq)
-                    || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
-                    || PENDING_PSI_DRAINING.load(Ordering::SeqCst))
-            {
-                return false;
-            }
-            self.note_subtree_task_became_runnable_locked(&mut tr, pid, seq, now_ns)
-        } else {
-            false
+        let mut budget = MAX_SOFTIRQ_PSI_LIFECYCLE_OPS;
+        self.note_subtree_task_became_runnable_at_budgeted(
+            pid,
+            seq,
+            now_ns,
+            from_replay,
+            &mut budget,
+        ) == Some(LifecycleUpToOutcome::Settled)
+    }
+
+    fn note_subtree_task_became_runnable_at_budgeted(
+        &self,
+        pid: Option<u64>,
+        seq: u64,
+        now_ns: u64,
+        from_replay: bool,
+        budget: &mut usize,
+    ) -> Option<LifecycleUpToOutcome> {
+        let mut tr = self.io_psi_tracker.try_lock()?;
+        if !from_replay
+            && (self.psi_overflow_pending.load(Ordering::SeqCst)
+                || has_earlier_inflight_psi_producer(seq)
+                || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
+                || PENDING_PSI_DRAINING.load(Ordering::SeqCst))
+        {
+            return None;
         }
+        Some(self.note_subtree_task_became_runnable_locked_budgeted(
+            &mut tr,
+            pid,
+            seq,
+            now_ns,
+            Some(budget),
+        ))
     }
 
     /// IRQ-safe leaf-lock notification called when a task attached to this cgroup
     /// subtree leaves runnable state (`Ready`/`Running` -> `Blocked`/`Stopped`/`Zombie`)
-    /// mid-interval. Returns `false` if `io_psi_tracker` was contended, a dirty
-    /// `EndSync` prevented immediate timestamp progression, or (for non-replay
-    /// direct calls) an earlier producer, pending ring event, active drain, or
-    /// pending overflow requires deferred causal ordering.
+    /// mid-interval. Enforces the bounded 64-op lifecycle budget (`B14-M12 / C14-M5`).
     fn note_subtree_task_left_runnable_at(
         &self,
         pid: Option<u64>,
@@ -9396,19 +9940,35 @@ impl CgroupNode {
         now_ns: u64,
         from_replay: bool,
     ) -> bool {
-        if let Some(mut tr) = self.io_psi_tracker.try_lock() {
-            if !from_replay
-                && (self.psi_overflow_pending.load(Ordering::SeqCst)
-                    || has_earlier_inflight_psi_producer(seq)
-                    || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
-                    || PENDING_PSI_DRAINING.load(Ordering::SeqCst))
-            {
-                return false;
-            }
-            self.note_subtree_task_left_runnable_locked(&mut tr, pid, seq, now_ns)
-        } else {
-            false
+        let mut budget = MAX_SOFTIRQ_PSI_LIFECYCLE_OPS;
+        self.note_subtree_task_left_runnable_at_budgeted(pid, seq, now_ns, from_replay, &mut budget)
+            == Some(LifecycleUpToOutcome::Settled)
+    }
+
+    fn note_subtree_task_left_runnable_at_budgeted(
+        &self,
+        pid: Option<u64>,
+        seq: u64,
+        now_ns: u64,
+        from_replay: bool,
+        budget: &mut usize,
+    ) -> Option<LifecycleUpToOutcome> {
+        let mut tr = self.io_psi_tracker.try_lock()?;
+        if !from_replay
+            && (self.psi_overflow_pending.load(Ordering::SeqCst)
+                || has_earlier_inflight_psi_producer(seq)
+                || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0
+                || PENDING_PSI_DRAINING.load(Ordering::SeqCst))
+        {
+            return None;
         }
+        Some(self.note_subtree_task_left_runnable_locked_budgeted(
+            &mut tr,
+            pid,
+            seq,
+            now_ns,
+            Some(budget),
+        ))
     }
 
     #[cfg(test)]
@@ -9801,6 +10361,10 @@ struct PendingPsiEventSlot {
     flags: core::sync::atomic::AtomicU8, // bit 0: became_runnable, bit 1: single_node_only
 }
 
+/// Sentinel for `PendingPsiEventSlot.parent_cgroup_id` when no surviving parent
+/// fallback applies (distinct from root cgroup ID `0`, `B14-M15`).
+const PSI_PARENT_NONE: CgroupId = u64::MAX;
+
 impl PendingPsiEventSlot {
     const fn new() -> Self {
         Self {
@@ -9808,7 +10372,7 @@ impl PendingPsiEventSlot {
             seq: AtomicU64::new(0),
             ts_ns: AtomicU64::new(0),
             cgroup_id: AtomicU64::new(0),
-            parent_cgroup_id: AtomicU64::new(0),
+            parent_cgroup_id: AtomicU64::new(PSI_PARENT_NONE),
             pid: AtomicU64::new(0),
             flags: core::sync::atomic::AtomicU8::new(0),
         }
@@ -10141,7 +10705,16 @@ fn enqueue_single_node_psi_state_event(
         mark_psi_deferred_notify_pending();
         return;
     }
-    if try_push_pending_psi_ring_slot(node.id, 0, pid, became_runnable, true, true, seq, now_ns) {
+    if try_push_pending_psi_ring_slot(
+        node.id,
+        PSI_PARENT_NONE,
+        pid,
+        became_runnable,
+        true,
+        true,
+        seq,
+        now_ns,
+    ) {
         return;
     }
     let force_spill = has_earlier_inflight_psi_producer(seq)
@@ -10196,11 +10769,11 @@ fn enqueue_pending_psi_state_event(
     // `drain_pending_psi_state_events` replays in strict `seq` order!
     let mut saw_overflow_or_order_dep = node_hint.is_none();
     let parent_id = if single_node_only {
-        0
+        PSI_PARENT_NONE
     } else {
         node_hint
             .and_then(|n| n.parent().map(|p| p.id))
-            .unwrap_or(0)
+            .unwrap_or(PSI_PARENT_NONE)
     };
     if let Some(node) = node_hint {
         if chain_has_pending_psi_overflow(node, single_node_only) {
@@ -10277,7 +10850,8 @@ fn release_pending_psi_slot(slot_idx: usize) {
     slot.seq.store(0, Ordering::Relaxed);
     slot.ts_ns.store(0, Ordering::Relaxed);
     slot.cgroup_id.store(0, Ordering::Relaxed);
-    slot.parent_cgroup_id.store(0, Ordering::Relaxed);
+    slot.parent_cgroup_id
+        .store(PSI_PARENT_NONE, Ordering::Relaxed);
     slot.pid.store(0, Ordering::Relaxed);
     slot.flags.store(0, Ordering::Relaxed);
     slot.state.store(PSI_SLOT_FREE, Ordering::Release);
@@ -10326,27 +10900,27 @@ fn record_deferred_psi_node(
     }
 }
 
-/// Drain pending deferred runnable-state transition events in strict global
-/// `seq` order. Establishes a publication boundary (`compute_psi_drain_seq_cutoff`)
-/// so no batch can ever claim or replay `N+1` while an earlier transition `N` is
-/// still in-flight or unpublished, and retains claimed slots in `PSI_SLOT_READING`
-/// until applied (or restored in-place to `PSI_SLOT_READY` on contention).
-fn drain_pending_psi_state_events(blocking: bool) -> bool {
+/// Single-pass ring drain that claims and replays ready ring slots strictly in
+/// global `seq` order WITHOUT recursively calling `settle_pending_lifecycle_blocking()`
+/// (`B14-B1`). Returns `(all_ok, touched_overflow_nodes, len, need_task_reconcile)`.
+fn drain_pending_psi_ring_only(blocking: bool) -> (bool, [Option<CgroupArc>; 16], usize, bool) {
+    let mut overflow_nodes: [Option<CgroupArc>; 16] = [const { None }; 16];
+    let mut overflow_node_len = 0usize;
     if !has_any_inflight_psi_producer()
         && PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) == 0
         && !PENDING_PSI_DRAINING.load(Ordering::SeqCst)
     {
-        return true;
+        return (true, overflow_nodes, 0, false);
     }
     if cpu_local::try_current_online_cpu_in_irq_context().unwrap_or(false) {
-        return false;
+        return (false, overflow_nodes, 0, false);
     }
     let _drain_guard = if blocking {
         PENDING_PSI_DRAIN_LOCK.lock()
     } else {
         match PENDING_PSI_DRAIN_LOCK.try_lock() {
             Some(g) => g,
-            None => return false,
+            None => return (false, overflow_nodes, 0, false),
         }
     };
     PENDING_PSI_DRAINING.store(true, Ordering::SeqCst);
@@ -10365,7 +10939,7 @@ fn drain_pending_psi_state_events(blocking: bool) -> bool {
         compute_psi_drain_seq_cutoff()
     };
     if seq_cutoff <= PSI_INFLIGHT_RESERVING {
-        return false;
+        return (false, overflow_nodes, 0, false);
     }
     let mut events = [(0u64, 0u64, 0u64, 0u64, 0u64, 0u8, 0usize); MAX_PENDING_PSI_STATE_EVENTS];
     let mut len = 0usize;
@@ -10374,9 +10948,6 @@ fn drain_pending_psi_state_events(blocking: bool) -> bool {
         if slot.state.load(Ordering::Acquire) != PSI_SLOT_READY {
             continue;
         }
-        // Only claim slots strictly below the publication boundary so a
-        // concurrent producer publishing N into an earlier slot and N+1 into a
-        // later slot can NEVER cause N+1 to be claimed without N.
         let slot_seq = slot.seq.load(Ordering::Acquire);
         if slot_seq >= seq_cutoff {
             saw_above_cutoff = true;
@@ -10408,17 +10979,20 @@ fn drain_pending_psi_state_events(blocking: bool) -> bool {
         }
     }
     if len == 0 {
-        return !saw_above_cutoff && !any_inflight_earlier;
+        return (
+            !saw_above_cutoff && !any_inflight_earlier,
+            overflow_nodes,
+            0,
+            false,
+        );
     }
-    // Sort by global monotonic sequence number for strict causal replay order.
     events[..len].sort_unstable_by_key(|&(seq, _, _, _, _, _, _)| seq);
     let mut all_ok = !saw_above_cutoff && !any_inflight_earlier;
     let mut need_task_reconcile = false;
-    let mut overflow_nodes: [Option<CgroupArc>; 16] = [const { None }; 16];
-    let mut overflow_node_len = 0usize;
     let mut deferred_nodes = [0u64; MAX_PENDING_PSI_STATE_EVENTS];
     let mut deferred_len = 0usize;
     let mut defer_all_remaining = false;
+    let mut softirq_budget = MAX_SOFTIRQ_PSI_LIFECYCLE_OPS;
     for &(seq, ts_ns, cgroup_id, parent_id, pid_raw, flags, slot_idx) in &events[..len] {
         let single_node_only = (flags & PSI_SLOT_FLAG_SINGLE_NODE) != 0;
         let became_runnable = (flags & PSI_SLOT_FLAG_BECAME_RUNNABLE) != 0;
@@ -10450,10 +11024,9 @@ fn drain_pending_psi_state_events(blocking: bool) -> bool {
         };
         if cur_opt.is_none() && !single_node_only {
             // Origin cgroup was deleted while this whole-chain event was queued:
-            // deliver directly to its surviving parent chain, or bump the global
-            // overflow epoch if the parent is also gone so surviving ancestors
-            // reconcile cleanly without retaining stale runnable counts.
-            if parent_id != 0 {
+            // deliver directly to its surviving parent chain (including root `id == 0`,
+            // `B14-M15`), or bump the global overflow epoch if the parent is also gone.
+            if parent_id != PSI_PARENT_NONE {
                 match lookup_node(parent_id) {
                     Ok(Some(p)) => {
                         cur_opt = Some(p);
@@ -10500,10 +11073,6 @@ fn drain_pending_psi_state_events(blocking: bool) -> bool {
                         }
                     };
                     if !applied {
-                        // Dirty deferred `EndSync` blocked timestamp progression:
-                        // spill into `io_psi_overflow` so the global ring slot is
-                        // released and post-drain blocking reconciliation settles
-                        // the dirty closure before replaying this transition.
                         cur.record_psi_overflow_blocking(pid, became_runnable, seq, ts_ns);
                     }
                 }
@@ -10514,20 +11083,37 @@ fn drain_pending_psi_state_events(blocking: bool) -> bool {
                 } else if newer_than_overflow {
                     cur.try_record_psi_overflow_event(pid, became_runnable, seq, ts_ns)
                 } else {
-                    let ok = if became_runnable {
-                        cur.note_subtree_task_became_runnable_at(pid, seq, ts_ns, true)
+                    let res = if became_runnable {
+                        cur.note_subtree_task_became_runnable_at_budgeted(
+                            pid,
+                            seq,
+                            ts_ns,
+                            true,
+                            &mut softirq_budget,
+                        )
                     } else {
-                        cur.note_subtree_task_left_runnable_at(pid, seq, ts_ns, true)
+                        cur.note_subtree_task_left_runnable_at_budgeted(
+                            pid,
+                            seq,
+                            ts_ns,
+                            true,
+                            &mut softirq_budget,
+                        )
                     };
-                    if ok {
-                        true
-                    } else if cur.psi_pending_lifecycle.load(Ordering::Acquire) {
-                        // Likely stopped at a dirty `EndSync`: spill losslessly so
-                        // the global ring slot frees and task-context reconcile can run!
-                        need_task_reconcile = true;
-                        cur.try_record_psi_overflow_event(pid, became_runnable, seq, ts_ns)
-                    } else {
-                        false
+                    match res {
+                        Some(LifecycleUpToOutcome::Settled) => true,
+                        Some(LifecycleUpToOutcome::DirtyEndSync) => {
+                            need_task_reconcile = true;
+                            cur.try_record_psi_overflow_event(pid, became_runnable, seq, ts_ns)
+                        }
+                        Some(LifecycleUpToOutcome::BudgetExhausted) => {
+                            // Softirq 64-op lifecycle budget exhausted: preserve
+                            // exact causal order cleanly in `io_psi_overflow` or
+                            // retain the ring slot for the next softirq pass (`B14-M12`).
+                            all_ok = false;
+                            false
+                        }
+                        None => false,
                     }
                 };
                 if !applied {
@@ -10555,9 +11141,9 @@ fn drain_pending_psi_state_events(blocking: bool) -> bool {
                         }
                     }
                     let next_p = if single_node_only {
-                        0
+                        PSI_PARENT_NONE
                     } else {
-                        cur.parent().map_or(0, |p| p.id)
+                        cur.parent().map_or(PSI_PARENT_NONE, |p| p.id)
                     };
                     deferred_at = Some((cur.id, next_p));
                     all_ok = false;
@@ -10590,82 +11176,158 @@ fn drain_pending_psi_state_events(blocking: bool) -> bool {
             release_pending_psi_slot(slot_idx);
         }
     }
-    // Release BOTH `PENDING_PSI_DRAINING` AND `PENDING_PSI_DRAIN_LOCK` BEFORE
-    // invoking post-drain `settle_pending_lifecycle_blocking()` so nested
-    // blocking drains triggered by concurrent producers during outside-lock PCB
-    // sampling can NEVER recursively re-acquire `PENDING_PSI_DRAIN_LOCK`.
     drop(draining_guard);
     drop(_drain_guard);
-    for node in overflow_nodes[..overflow_node_len].iter().flatten() {
-        if blocking {
-            let ov_res = {
-                let mut tr = node.io_psi_tracker.lock();
-                node.drain_psi_overflow_locked(&mut tr)
-            };
-            if ov_res == BlockingOvDrain::BlockedByProducer
-                || !node.settle_pending_lifecycle_blocking()
-            {
-                all_ok = false;
-            }
-        } else if let Some(mut tr) = node.io_psi_tracker.try_lock() {
-            match node.try_drain_psi_overflow_nonblocking(&mut tr) {
-                SoftirqPsiOutcome::Settled => {}
-                SoftirqPsiOutcome::NeedsTaskContextReconcile => {
-                    need_task_reconcile = true;
-                    all_ok = false;
-                    continue;
-                }
-                SoftirqPsiOutcome::RetrySoftirq => {
-                    all_ok = false;
-                    continue;
-                }
-            }
-            match node.settle_pending_lifecycle_nonblocking(&mut tr) {
-                SoftirqPsiOutcome::Settled => {}
-                SoftirqPsiOutcome::NeedsTaskContextReconcile => {
-                    need_task_reconcile = true;
-                    all_ok = false;
-                }
-                SoftirqPsiOutcome::RetrySoftirq => {
-                    all_ok = false;
-                }
-            }
-        } else {
-            all_ok = false;
-        }
-    }
-    if !blocking && need_task_reconcile {
-        let _ = schedule_psi_reconcile_work_nonblocking();
-    }
-    all_ok
+    (
+        all_ok,
+        overflow_nodes,
+        overflow_node_len,
+        need_task_reconcile,
+    )
 }
 
-const PSI_RECONCILE_IDLE: u8 = 0;
-const PSI_RECONCILE_SCHEDULING: u8 = 1;
-const PSI_RECONCILE_QUEUED_SYS: u8 = 2;
-const PSI_RECONCILE_QUEUED_UNBOUND: u8 = 3;
-const PSI_RECONCILE_RUNNING: u8 = 4;
-const PSI_RECONCILE_RERUN: u8 = 5;
+/// Drain pending deferred runnable-state transition events in strict global
+/// `seq` order using a strictly iterative, O(1)-stack-depth loop (`B14-B1`).
+fn drain_pending_psi_state_events(blocking: bool) -> bool {
+    let max_passes = if blocking { 8 } else { 1 };
+    let mut final_ok = true;
+    for _ in 0..max_passes {
+        let (mut all_ok, overflow_nodes, overflow_node_len, mut need_task_reconcile) =
+            drain_pending_psi_ring_only(blocking);
+        for node in overflow_nodes[..overflow_node_len].iter().flatten() {
+            if blocking {
+                let ov_res = {
+                    let mut tr = node.io_psi_tracker.lock();
+                    node.drain_psi_overflow_locked(&mut tr)
+                };
+                if ov_res == BlockingOvDrain::BlockedByProducer
+                    || !node.settle_pending_lifecycle_blocking()
+                {
+                    all_ok = false;
+                }
+            } else if let Some(mut tr) = node.io_psi_tracker.try_lock() {
+                let mut budget = MAX_SOFTIRQ_PSI_LIFECYCLE_OPS;
+                match node.try_drain_psi_overflow_nonblocking(&mut tr, &mut budget) {
+                    SoftirqPsiOutcome::Settled => {}
+                    SoftirqPsiOutcome::NeedsTaskContextReconcile => {
+                        need_task_reconcile = true;
+                        all_ok = false;
+                        continue;
+                    }
+                    SoftirqPsiOutcome::RetrySoftirq => {
+                        all_ok = false;
+                        continue;
+                    }
+                }
+                match node.settle_pending_lifecycle_nonblocking(&mut tr, &mut budget) {
+                    SoftirqPsiOutcome::Settled => {}
+                    SoftirqPsiOutcome::NeedsTaskContextReconcile => {
+                        need_task_reconcile = true;
+                        all_ok = false;
+                    }
+                    SoftirqPsiOutcome::RetrySoftirq => {
+                        all_ok = false;
+                    }
+                }
+            } else {
+                all_ok = false;
+            }
+        }
+        if !blocking && need_task_reconcile {
+            let _ = schedule_psi_reconcile_work_nonblocking();
+        }
+        final_ok = all_ok;
+        if !blocking
+            || (all_ok
+                && PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) == 0
+                && !has_any_inflight_psi_producer())
+        {
+            break;
+        }
+    }
+    final_ok
+}
 
-static PSI_RECONCILE_WORK_STATE: core::sync::atomic::AtomicU8 =
-    core::sync::atomic::AtomicU8::new(PSI_RECONCILE_IDLE);
+const PSI_RECONCILE_STATE_MASK: u64 = 0xF;
+const PSI_RECONCILE_GEN_SHIFT: u32 = 4;
+const PSI_RECONCILE_IDLE: u64 = 0;
+const PSI_RECONCILE_SCHEDULING: u64 = 1;
+const PSI_RECONCILE_QUEUED_SYS: u64 = 2;
+const PSI_RECONCILE_QUEUED_HIGHPRI: u64 = 3;
+const PSI_RECONCILE_QUEUED_UNBOUND: u64 = 4;
+const PSI_RECONCILE_RUNNING: u64 = 5;
+const PSI_RECONCILE_RERUN: u64 = 6;
+
+/// Generation-tagged reconciliation state `(gen: u60 << 4) | (state: u4)` so
+/// workqueue submission publication uses a generation-guarded CAS and can NEVER
+/// overwrite a worker that already started, completed, or transitioned to `IDLE`
+/// (`B14-M1 / C14-M4`).
+static PSI_RECONCILE_WORK_STATE: AtomicU64 = AtomicU64::new(PSI_RECONCILE_IDLE);
+
+/// Persistent round-robin cursor for `reconcile_pending_psi_cgroups_blocking()`
+/// so higher-ID cgroups across the 4096-node registry are never starved when
+/// lower-ID cgroups repeatedly contend (`B14-M13`).
+static PSI_RECONCILE_CURSOR_ID: AtomicU64 = AtomicU64::new(0);
+
+/// Set whenever non-blocking softirq workqueue handoff fails across all 3 system
+/// workqueues so the next task-context entry point provisions capacity / starts
+/// workers and reconciles pending dirty closures (`B14-M14`).
+static PSI_RECONCILE_NEEDS_PROCESS_FALLBACK: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+const fn pack_psi_reconcile_state(gen: u64, st: u64) -> u64 {
+    (gen << PSI_RECONCILE_GEN_SHIFT) | (st & PSI_RECONCILE_STATE_MASK)
+}
+
+#[inline]
+const fn psi_reconcile_gen(v: u64) -> u64 {
+    v >> PSI_RECONCILE_GEN_SHIFT
+}
+
+#[inline]
+const fn psi_reconcile_st(v: u64) -> u64 {
+    v & PSI_RECONCILE_STATE_MASK
+}
+
+/// Task-context helper that preallocates non-blocking pending workqueue slots on
+/// all three system workqueues (`system_wq`, `system_highpri_wq`, `system_unbound_wq`)
+/// and recovers any prior softirq handoff admission failure (`B14-M14`).
+fn preallocate_psi_reconcile_workqueues() {
+    if let Some(wq) = crate::workqueue::system_wq() {
+        let _ = wq.try_preallocate_pending(4);
+    }
+    if let Some(wq) = crate::workqueue::system_highpri_wq() {
+        let _ = wq.try_preallocate_pending(4);
+    }
+    if let Some(wq) = crate::workqueue::system_unbound_wq() {
+        let _ = wq.try_preallocate_pending(4);
+    }
+    if PSI_RECONCILE_NEEDS_PROCESS_FALLBACK.swap(false, Ordering::AcqRel) {
+        #[cfg(not(feature = "host_harness"))]
+        if crate::scheduler_hook::process_deferred_work_ready() {
+            let _ = crate::workqueue::start_system_workqueue_workers();
+        }
+        if !schedule_psi_reconcile_work_nonblocking() {
+            reconcile_pending_psi_cgroups_blocking_limited(4);
+        }
+    }
+}
 
 /// Non-blocking handoff from softirq to task-context workqueue for dirty
 /// deferred `EndSync` closures that require validated outside-lock PCB scans.
-/// Returns `true` when task-context execution is durably scheduled and woken
-/// (or already running/re-armed), so softirq need not spin-loop.
+/// Uses generation-tagged CAS publication (`B14-M1 / C14-M4`) and tries
+/// `system_wq`, `system_highpri_wq` (`MEM_RECLAIM`), and `system_unbound_wq`
+/// (`B14-M14`).
 fn schedule_psi_reconcile_work_nonblocking() -> bool {
     loop {
         let cur = PSI_RECONCILE_WORK_STATE.load(Ordering::Acquire);
-        match cur {
+        let gen = psi_reconcile_gen(cur);
+        match psi_reconcile_st(cur) {
             PSI_RECONCILE_IDLE => {
+                let next_gen = gen.wrapping_add(1);
+                let claimed = pack_psi_reconcile_state(next_gen, PSI_RECONCILE_SCHEDULING);
                 if PSI_RECONCILE_WORK_STATE
-                    .compare_exchange(
-                        PSI_RECONCILE_IDLE,
-                        PSI_RECONCILE_SCHEDULING,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
+                    .compare_exchange(cur, claimed, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
                     let mut target = PSI_RECONCILE_IDLE;
@@ -10679,6 +11341,16 @@ fn schedule_psi_reconcile_work_nonblocking() -> bool {
                         }
                     }
                     if target == PSI_RECONCILE_IDLE {
+                        if let Some(wq) = crate::workqueue::system_highpri_wq() {
+                            if let Ok((_wid, w)) =
+                                wq.try_queue_work_nonblocking(psi_reconcile_work_fn, 0)
+                            {
+                                target = PSI_RECONCILE_QUEUED_HIGHPRI;
+                                woken = w;
+                            }
+                        }
+                    }
+                    if target == PSI_RECONCILE_IDLE {
                         if let Some(wq) = crate::workqueue::system_unbound_wq() {
                             if let Ok((_wid, w)) =
                                 wq.try_queue_work_nonblocking(psi_reconcile_work_fn, 0)
@@ -10688,8 +11360,17 @@ fn schedule_psi_reconcile_work_nonblocking() -> bool {
                             }
                         }
                     }
-                    PSI_RECONCILE_WORK_STATE.store(target, Ordering::Release);
-                    return target != PSI_RECONCILE_IDLE && woken;
+                    let published = pack_psi_reconcile_state(next_gen, target);
+                    let cas_ok = PSI_RECONCILE_WORK_STATE
+                        .compare_exchange(claimed, published, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok();
+                    if target == PSI_RECONCILE_IDLE {
+                        PSI_RECONCILE_NEEDS_PROCESS_FALLBACK.store(true, Ordering::Release);
+                        return false;
+                    }
+                    // If `cas_ok == false`, the worker ALREADY claimed/ran/finished
+                    // this submission and advanced the generation; never overwrite it!
+                    return !cas_ok || woken;
                 }
             }
             PSI_RECONCILE_SCHEDULING => return false,
@@ -10697,18 +11378,18 @@ fn schedule_psi_reconcile_work_nonblocking() -> bool {
                 return crate::workqueue::system_wq()
                     .is_some_and(|wq| wq.try_notify_waiters_nonblocking());
             }
+            PSI_RECONCILE_QUEUED_HIGHPRI => {
+                return crate::workqueue::system_highpri_wq()
+                    .is_some_and(|wq| wq.try_notify_waiters_nonblocking());
+            }
             PSI_RECONCILE_QUEUED_UNBOUND => {
                 return crate::workqueue::system_unbound_wq()
                     .is_some_and(|wq| wq.try_notify_waiters_nonblocking());
             }
             PSI_RECONCILE_RUNNING => {
+                let rerun = pack_psi_reconcile_state(gen, PSI_RECONCILE_RERUN);
                 if PSI_RECONCILE_WORK_STATE
-                    .compare_exchange(
-                        PSI_RECONCILE_RUNNING,
-                        PSI_RECONCILE_RERUN,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    )
+                    .compare_exchange(cur, rerun, Ordering::AcqRel, Ordering::Acquire)
                     .is_ok()
                 {
                     return true;
@@ -10721,16 +11402,26 @@ fn schedule_psi_reconcile_work_nonblocking() -> bool {
 }
 
 fn reconcile_pending_psi_cgroups_blocking() {
+    reconcile_pending_psi_cgroups_blocking_limited(64);
+}
+
+fn reconcile_pending_psi_cgroups_blocking_limited(max_batches: usize) {
     let _ = drain_pending_psi_state_events(true);
     let now_ns = io_throttle_now_ns();
-    let mut cursor = 0u64;
-    for _ in 0..64 {
+    let start_cursor = PSI_RECONCILE_CURSOR_ID.load(Ordering::Acquire);
+    let mut cursor = start_cursor;
+    let mut wrapped = false;
+    let mut final_next_cursor = 0u64;
+    for _ in 0..max_batches {
         let mut batch: [Option<CgroupArc>; 16] = [const { None }; 16];
         let mut len = 0usize;
         let mut next_cursor: Option<u64> = None;
         {
             let registry = CGROUP_REGISTRY.read();
             for (&id, cg) in registry.range(cursor..) {
+                if wrapped && id >= start_cursor {
+                    break;
+                }
                 if !cg.psi_pending_lifecycle.load(Ordering::Acquire)
                     && !cg.psi_overflow_pending.load(Ordering::Acquire)
                 {
@@ -10749,23 +11440,48 @@ fn reconcile_pending_psi_cgroups_blocking() {
             let _ = cg.flush_active_io_psi_at(now_ns);
         }
         match next_cursor {
-            Some(next) => cursor = next,
-            None => break,
+            Some(next) => {
+                cursor = next;
+                final_next_cursor = next;
+            }
+            None => {
+                if !wrapped && start_cursor > 0 {
+                    wrapped = true;
+                    cursor = 0;
+                    final_next_cursor = 0;
+                    continue;
+                }
+                final_next_cursor = 0;
+                break;
+            }
         }
     }
+    PSI_RECONCILE_CURSOR_ID.store(final_next_cursor, Ordering::Release);
 }
 
 fn psi_reconcile_work_fn(_arg: usize) {
     loop {
-        PSI_RECONCILE_WORK_STATE.store(PSI_RECONCILE_RUNNING, Ordering::SeqCst);
-        reconcile_pending_psi_cgroups_blocking();
-        if PSI_RECONCILE_WORK_STATE
-            .compare_exchange(
+        let running_val = loop {
+            let cur = PSI_RECONCILE_WORK_STATE.load(Ordering::Acquire);
+            let next = pack_psi_reconcile_state(
+                psi_reconcile_gen(cur).wrapping_add(1),
                 PSI_RECONCILE_RUNNING,
-                PSI_RECONCILE_IDLE,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            )
+            );
+            if PSI_RECONCILE_WORK_STATE
+                .compare_exchange(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                break next;
+            }
+        };
+        PSI_RECONCILE_NEEDS_PROCESS_FALLBACK.store(false, Ordering::Release);
+        reconcile_pending_psi_cgroups_blocking();
+        let idle_val = pack_psi_reconcile_state(
+            psi_reconcile_gen(running_val).wrapping_add(1),
+            PSI_RECONCILE_IDLE,
+        );
+        if PSI_RECONCILE_WORK_STATE
+            .compare_exchange(running_val, idle_val, Ordering::SeqCst, Ordering::SeqCst)
             .is_ok()
         {
             if ANY_PSI_PENDING_LIFECYCLE.load(Ordering::SeqCst) != 0
@@ -11142,12 +11858,24 @@ fn notify_psi_task_migrated(
                                 now_ns,
                             );
                         } else {
-                            node.note_subtree_task_left_runnable_locked(
+                            let applied = node.note_subtree_task_left_runnable_locked(
                                 &mut tr,
                                 Some(task),
                                 seq,
                                 now_ns,
                             );
+                            drop(tr);
+                            if !applied {
+                                enqueue_pending_psi_state_event(
+                                    node.id,
+                                    Some(node),
+                                    Some(task),
+                                    false,
+                                    true,
+                                    seq,
+                                    now_ns,
+                                );
+                            }
                         }
                     }
                 }
@@ -11182,12 +11910,24 @@ fn notify_psi_task_migrated(
                                 now_ns,
                             );
                         } else {
-                            node.note_subtree_task_became_runnable_locked(
+                            let applied = node.note_subtree_task_became_runnable_locked(
                                 &mut tr,
                                 Some(task),
                                 seq,
                                 now_ns,
                             );
+                            drop(tr);
+                            if !applied {
+                                enqueue_pending_psi_state_event(
+                                    node.id,
+                                    Some(node),
+                                    Some(task),
+                                    true,
+                                    true,
+                                    seq,
+                                    now_ns,
+                                );
+                            }
                         }
                     }
                 }
@@ -17399,6 +18139,7 @@ fn io_throttle_handle_ptrace_stop(
 /// Never sleeps or yields. Returns `Ok(IoChargeLease)` if tokens are immediately
 /// available without throttling, or `Err((IoThrottleStatus::WouldBlock, wait_until_ns))`
 /// when throttled or called outside basic task context.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TryLeaseFailure {
     WouldBlock(u64),
     Migrated,
@@ -21051,6 +21792,31 @@ mod cgroup_limit_tests {
     use std::sync::Arc as StdArc;
     use std::thread;
 
+    /// Serializes hosted PSI/io.max tests against `HOSTED_CPU_CONTEXT_TEST_LOCK`
+    /// and clears any pending `SoftirqVec::IrqPoll` bit raised by deferred PSI
+    /// notifications BEFORE releasing the CPU-context lock, preventing parallel
+    /// `BhDisableGuard::drop()` tests in `uring_security` from observing a
+    /// foreign `IrqPoll` raise on simulated CPU 0.
+    struct ClearIrqPollOnDrop;
+    impl Drop for ClearIrqPollOnDrop {
+        fn drop(&mut self) {
+            crate::softirq::clear_pending_softirq_for_test(crate::softirq::SoftirqVec::IrqPoll);
+        }
+    }
+    struct HostedPsiSoftirqGuard {
+        _clear: ClearIrqPollOnDrop,
+        _cpu_ctx: spin::MutexGuard<'static, ()>,
+    }
+    impl HostedPsiSoftirqGuard {
+        fn enter() -> Self {
+            let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+            Self {
+                _clear: ClearIrqPollOnDrop,
+                _cpu_ctx,
+            }
+        }
+    }
+
     /// HIGH-1/U06-1 regression: a deferred uncharge must wait for a registry
     /// writer and complete, rather than treating read-lock contention as a
     /// successful (but dropped) operation. The writer is held before the
@@ -21134,6 +21900,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn fault_memory_charge_soft_deferred_allows_pt_overshoot_and_tracks_pin() {
+        let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         init();
         let node = create_cgroup(0, CgroupControllers::MEMORY).expect("create soft-pt test cgroup");
@@ -21450,6 +22217,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn cgroup_psi_freeze_peaks_nice_and_descendants_contract() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _throttle_serial = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -21702,6 +22470,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn memcg_subtree_reclaim_and_high_breach_queue_reclaim_only_target_subtree() {
+        let _cg_reg = THROTTLE_TEST_LOCK.lock();
         let parent = create_cgroup(0, CgroupControllers::MEMORY).expect("parent");
         let child = create_cgroup(parent.id(), CgroupControllers::MEMORY).expect("child");
         let sibling = create_cgroup(0, CgroupControllers::MEMORY).expect("sibling");
@@ -21770,6 +22539,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn batch11a_delegated_migrate_requires_delegated_lca() {
+        let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         init();
         let strict = create_cgroup(0, CgroupControllers::MEMORY).expect("strict");
@@ -22005,6 +22775,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn delete_cgroup_reparents_page_cache_and_shared_anon_without_underflow() {
+        let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         init();
         let _ = mem_unpin_underflow_take();
@@ -22135,6 +22906,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_bps_and_hierarchical_stat_and_episode_counting() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let parent = create_cgroup(0, CgroupControllers::IO).expect("create parent io cgroup");
@@ -22194,6 +22966,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_iops_one_makes_steady_progress_under_frequent_wakeups() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let iops_cg = create_cgroup(0, CgroupControllers::IO).expect("create iops=1 cgroup");
@@ -22238,6 +23011,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_sigkill_interrupt_aborts_and_refunds_partial_reservation() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let cg = create_cgroup(0, CgroupControllers::IO).expect("create sigkill cgroup");
@@ -22282,6 +23056,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_oversized_request_after_idle_and_sibling_fairness() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let cg = create_cgroup(0, CgroupControllers::IO).expect("create oversized cgroup");
@@ -22405,6 +23180,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_transactional_ancestor_admission_no_partial_leak() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let parent = create_cgroup(0, CgroupControllers::IO).expect("create parent");
@@ -22470,6 +23246,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_dynamic_limit_updates_and_generation_safe_refunds() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let parent = create_cgroup(0, CgroupControllers::IO).expect("create parent");
@@ -22612,6 +23389,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_migration_and_deletion_surviving_ancestor_accounting() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let parent =
@@ -22720,6 +23498,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_iops_not_consumed_until_final_admission_and_no_parent_byte_hoarding() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let parent =
@@ -22781,6 +23560,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_enabling_unlimited_ancestor_mid_reservation_restarts_cleanly() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let parent =
@@ -22868,6 +23648,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_non_sleepable_context_returns_wouldblock_and_refunds_partial() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let cg = create_cgroup(0, CgroupControllers::IO).expect("cg");
@@ -22903,6 +23684,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_byte_plus_iops_exhaustion_to_pure_iops_wait_releases_parent_turn() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let parent =
@@ -22974,7 +23756,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_demand_fault_ptrace_and_atomic_interrupt_classification() {
-        let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let cg = create_cgroup(0, CgroupControllers::IO).expect("cg");
@@ -23064,6 +23846,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_nine_plus_waiters_overflow_fairness_and_origin_missing_rebind() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let parent =
@@ -23203,7 +23986,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn io_max_bounded_waiter_ttl_slow_child_non_hol_and_mem_only_child_psi() {
-        let _hosted = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         root_cgroup().reset_io_psi_tracker_for_test();
@@ -23506,6 +24289,7 @@ mod cgroup_limit_tests {
         use core::sync::atomic::AtomicBool;
         use std::sync::Arc as StdArc;
 
+        let _hosted = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -23528,11 +24312,18 @@ mod cgroup_limit_tests {
         let created_ids = StdArc::new(spin::Mutex::new(alloc::vec::Vec::new()));
         let done = StdArc::new(AtomicBool::new(false));
         let p_id = p.id;
+        let p_for_producer = Arc::clone(&p);
         let p_for_deleter = Arc::clone(&p);
         let created_prod = StdArc::clone(&created_ids);
         let done_prod = StdArc::clone(&done);
         let producer = std::thread::spawn(move || {
             for _ in 0..128 {
+                for _ in 0..1000 {
+                    if p_for_producer.children.lock().len() < 16 {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
                 if let Ok(child) = create_cgroup(p_id, CgroupControllers::all()) {
                     created_prod.lock().push(child.id);
                 }
@@ -23713,10 +24504,18 @@ mod cgroup_limit_tests {
                     SOFTIRQ_RESULT.store(code, Ordering::Release);
                 }
             }
-            struct RestoreSoftirq;
+            struct RestoreSoftirq {
+                prev_ready: bool,
+            }
             impl Drop for RestoreSoftirq {
                 fn drop(&mut self) {
+                    crate::softirq::clear_pending_softirq_for_test(
+                        crate::softirq::SoftirqVec::IrqPoll,
+                    );
                     crate::softirq::register_default_softirqs();
+                    crate::scheduler_hook::set_process_deferred_work_ready_for_test(
+                        self.prev_ready,
+                    );
                 }
             }
             let cg_sirq = create_cgroup(0, CgroupControllers::IO).expect("cg_sirq");
@@ -23733,8 +24532,10 @@ mod cgroup_limit_tests {
             );
             SOFTIRQ_RESULT.store(0, Ordering::Release);
             SOFTIRQ_CGID.store(cg_sirq.id(), Ordering::Release);
-            let _restore = RestoreSoftirq;
-            crate::scheduler_hook::mark_process_deferred_work_ready();
+            let prev_ready = crate::scheduler_hook::process_deferred_work_ready();
+            let _restore = RestoreSoftirq { prev_ready };
+            crate::scheduler_hook::set_process_deferred_work_ready_for_test(true);
+            crate::softirq::clear_pending_softirq_for_test(crate::softirq::SoftirqVec::IrqPoll);
             crate::softirq::register_default_softirqs();
             crate::softirq::open_softirq(crate::softirq::SoftirqVec::Block, test_softirq_io_probe);
             crate::softirq::raise_softirq(crate::softirq::SoftirqVec::Block);
@@ -25302,7 +26103,7 @@ mod cgroup_limit_tests {
                     // [C8-M2] Non-blocking softirq drain while `cg` tracker is still locked:
                     assert!(!drain_pending_psi_state_events(false));
                     assert!(
-                        !cg.io_psi_overflow.lock().tail_summary.out_of_order,
+                        !cg.io_psi_overflow.lock().head_summary.out_of_order,
                         "failed non-blocking replay of older ring entries must NOT append behind newer PsiOverflowSummary"
                     );
                 }
@@ -25527,7 +26328,7 @@ mod cgroup_limit_tests {
                     t_r9c + 60_000_000,
                 );
                 assert!(
-                    !cg_p.io_psi_overflow.lock().tail_summary.out_of_order,
+                    !cg_p.io_psi_overflow.lock().head_summary.out_of_order,
                     "descendant cg_c2 arrival must append chronologically to ancestor P's overflow"
                 );
                 assert!(drain_pending_psi_state_events(true));
@@ -25807,7 +26608,7 @@ mod cgroup_limit_tests {
                     t_r10b + 70_000_000,
                 );
                 assert_eq!(PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst), 2);
-                assert!(!cg_p.io_psi_overflow.lock().tail_summary.out_of_order);
+                assert!(!cg_p.io_psi_overflow.lock().head_summary.out_of_order);
                 assert!(drain_pending_psi_state_events(true));
                 assert_eq!(PENDING_PSI_OVERFLOW_BARRIER_COUNT.load(Ordering::SeqCst), 0);
                 cg_p.end_task_io_psi_stall_at(Some(pid_a as u64), t_r10b + 100_000_000);
@@ -25963,7 +26764,7 @@ mod cgroup_limit_tests {
                     t_r11a + 70_000_000,
                 );
                 assert_eq!(PENDING_PSI_OVERFLOW_BARRIER_COUNT.load(Ordering::SeqCst), 2);
-                assert!(!cg_p.io_psi_overflow.lock().tail_summary.out_of_order);
+                assert!(!cg_p.io_psi_overflow.lock().head_summary.out_of_order);
                 assert!(drain_pending_psi_state_events(true));
                 assert_eq!(PENDING_PSI_OVERFLOW_BARRIER_COUNT.load(Ordering::SeqCst), 0);
                 cg_p.end_task_io_psi_stall_at(Some(pid_a as u64), t_r11a + 100_000_000);
@@ -25993,8 +26794,9 @@ mod cgroup_limit_tests {
                         BlockingOvDrain::BlockedByProducer,
                         "A11-M3: blocking overflow drain must refuse to settle while guard.last_seq >= cutoff"
                     );
+                    let mut budget_r11b = MAX_SOFTIRQ_PSI_LIFECYCLE_OPS;
                     assert_eq!(
-                        cg_p.try_drain_psi_overflow_nonblocking(&mut tr),
+                        cg_p.try_drain_psi_overflow_nonblocking(&mut tr, &mut budget_r11b),
                         SoftirqPsiOutcome::RetrySoftirq,
                         "A11-M3: non-blocking overflow drain must refuse to settle while guard.last_seq >= cutoff"
                     );
@@ -26312,33 +27114,64 @@ mod cgroup_limit_tests {
                     "A12-M6/B12-M4/C12-M3: overflow departure@10ms + frozen closure@40ms + arrival@70ms must credit exact 30ms full"
                 );
 
-                // (t) [B12-M6] Sole task sync stall [0, 50ms] starts AND ends while unrelated
-                //     producer guard is held (leaving `full_state_dirty == true`). Once guard drops,
-                //     blocking settlement MUST reconcile dirty closure and credit exact 50ms full!
+                // (t) [B12-M6 / B14-M4] Sole task sync stall [0, 50ms]:
+                //     (t.1) Both start and end while unrelated producer guard is held ->
+                //           both defer into `pending_lifecycle` so an in-flight producer can
+                //           never be overtaken; softirq returns `NeedsTaskContextReconcile`
+                //           and blocking settlement credits exact 50ms some & 50ms full.
+                //     (t.2) Start under PCB contention (leaving `full_state_dirty == true`),
+                //           then end while producer guard is held -> dirty deferred closure
+                //           reconciles via task-context sample yielding exact 50ms full.
                 let t_r12t = t_r12s + 200_000_000;
                 let snap_r12t_before = cg_c.psi_snapshot(PsiResource::Io);
                 p_b.lock().state = crate::process::ProcessState::Blocked;
                 {
                     let _earlier_guard = PsiProducerGuard::enter();
-                    cg_c.begin_task_io_psi_stall_at(Some(pid_a as u64), t_r12t);
-                    assert!(cg_c.io_psi_tracker.lock().full_state_dirty);
+                    assert!(cg_c.begin_task_io_psi_stall_at(Some(pid_a as u64), t_r12t));
+                    assert!(cg_c.psi_pending_lifecycle.load(Ordering::Acquire));
                     cg_c.end_task_io_psi_stall_at(Some(pid_a as u64), t_r12t + 50_000_000);
                     assert!(cg_c.psi_pending_lifecycle.load(Ordering::Acquire));
                 }
-                // Softirq must NOT discard unresolved dirty closure:
                 assert_eq!(
                     cg_c.flush_active_io_psi_softirq_only(t_r12t + 60_000_000),
                     SoftirqPsiOutcome::NeedsTaskContextReconcile
                 );
-                // Blocking task-context flush reconciles dirty state and credits full 50ms:
                 assert!(cg_c.flush_active_io_psi_at(t_r12t + 60_000_000));
-                let snap_r12t_after = cg_c.psi_snapshot(PsiResource::Io);
+                let snap_r12t_mid = cg_c.psi_snapshot(PsiResource::Io);
                 assert_eq!(
-                    snap_r12t_after.some_total_us - snap_r12t_before.some_total_us,
+                    snap_r12t_mid.some_total_us - snap_r12t_before.some_total_us,
                     50_000
                 );
                 assert_eq!(
-                    snap_r12t_after.full_total_us - snap_r12t_before.full_total_us,
+                    snap_r12t_mid.full_total_us - snap_r12t_before.full_total_us,
+                    50_000,
+                    "B14-M4: deferred [BeginSync, EndSync] under producer guard must credit exact +50ms full"
+                );
+                let t_r12t2 = t_r12t + 100_000_000;
+                {
+                    let _hold_pb = p_b.lock();
+                    assert!(cg_c.begin_task_io_psi_stall_at(Some(pid_a as u64), t_r12t2));
+                    assert!(cg_c.io_psi_tracker.lock().full_state_dirty);
+                }
+                {
+                    let _earlier_guard = PsiProducerGuard::enter();
+                    cg_c.end_task_io_psi_stall_at(Some(pid_a as u64), t_r12t2 + 50_000_000);
+                    assert!(cg_c.psi_pending_lifecycle.load(Ordering::Acquire));
+                }
+                // Softirq must NOT discard unresolved dirty closure:
+                assert_eq!(
+                    cg_c.flush_active_io_psi_softirq_only(t_r12t2 + 60_000_000),
+                    SoftirqPsiOutcome::NeedsTaskContextReconcile
+                );
+                // Blocking task-context flush reconciles dirty state and credits full 50ms:
+                assert!(cg_c.flush_active_io_psi_at(t_r12t2 + 60_000_000));
+                let snap_r12t_after = cg_c.psi_snapshot(PsiResource::Io);
+                assert_eq!(
+                    snap_r12t_after.some_total_us - snap_r12t_mid.some_total_us,
+                    50_000
+                );
+                assert_eq!(
+                    snap_r12t_after.full_total_us - snap_r12t_mid.full_total_us,
                     50_000,
                     "B12-M6: dirty deferred closure must reconcile via task-context sample yielding exact +50ms full"
                 );
@@ -26347,6 +27180,7 @@ mod cgroup_limit_tests {
                 //     baseline under BOTH producer contention AND PCB contention (unresolved full
                 //     pressure): MUST fail with `WouldBlock`, preserve non-advancing poll/probe,
                 //     and after retry only post-registration pressure may fire the new trigger!
+                cg_c.reset_io_psi_tracker_for_test();
                 let t_r12u = io_throttle_now_ns();
                 p_b.lock().state = crate::process::ProcessState::Blocked;
                 assert!(cg_c.begin_task_io_psi_stall_at(Some(pid_a as u64), t_r12u));
@@ -26371,21 +27205,25 @@ mod cgroup_limit_tests {
                 }
                 // Once contention clears, registration settles the 400ms pre-registration
                 // full pressure into the baseline so the newly registered 100ms/500ms trigger
-                // does NOT fire on pre-registration stall time!
+                // does NOT fire on pre-registration stall time, while a fresh post-registration
+                // 120ms stall DOES fire, consume, and clear (`C14-m2`)!
+                let full_before_reg_u = cg_c.stats.psi.io.full_total_ns.load(Ordering::Acquire);
                 let trig_r12u = cg_c
                     .register_psi_trigger(PsiResource::Io, true, 100_000, 500_000)
                     .expect("C13-m2: retry registration must succeed once baseline settles");
-                let eval_before_u = cg_c
-                    .stats
-                    .psi
-                    .io
-                    .triggers
-                    .lock()
-                    .as_slice()
-                    .iter()
-                    .find(|t| t.id == trig_r12u)
-                    .expect("trig_r12u present")
-                    .last_eval_ns;
+                let (eval_before_u, base_u, reg_ns_u) = {
+                    let list = cg_c.stats.psi.io.triggers.lock();
+                    let t = list
+                        .as_slice()
+                        .iter()
+                        .find(|t| t.id == trig_r12u)
+                        .expect("trig_r12u present");
+                    (t.last_eval_ns, t.base_total_ns, t.reg_ns)
+                };
+                assert!(
+                    base_u >= full_before_reg_u.saturating_add(400_000_000),
+                    "C14-m2: pre-registration 400ms full pressure must be settled into trigger base_total_ns"
+                );
                 {
                     let _earlier_guard = PsiProducerGuard::enter();
                     assert_eq!(
@@ -26414,7 +27252,23 @@ mod cgroup_limit_tests {
                     !cg_c.poll_psi_trigger(PsiResource::Io, trig_r12u, false),
                     "B13-M14/C13-M1: pre-registration 400ms full pressure must NOT fire post-registration 100ms trigger"
                 );
-                let end_u = io_throttle_now_ns().max(t_r12u + 5_000_000);
+                // Positive post-registration crossing: advance active full stall by +120ms!
+                let post_u_ts = reg_ns_u.saturating_add(120_000_000);
+                assert!(cg_c.flush_active_io_psi_at(post_u_ts));
+                let gen_u = cg_c
+                    .probe_psi_trigger_gen(PsiResource::Io, trig_r12u)
+                    .flatten()
+                    .expect("C14-m2: fresh post-registration 120ms full stall must fire 100ms/500ms trigger");
+                assert!(
+                    cg_c.consume_psi_trigger_if_gen(PsiResource::Io, trig_r12u, gen_u),
+                    "C14-m2: consume_psi_trigger_if_gen must acknowledge fired generation"
+                );
+                assert_eq!(
+                    cg_c.probe_psi_trigger_gen(PsiResource::Io, trig_r12u),
+                    Some(None),
+                    "C14-m2: subsequent probe after consume must be clear"
+                );
+                let end_u = io_throttle_now_ns().max(post_u_ts + 5_000_000);
                 cg_c.end_task_io_psi_stall_at(Some(pid_a as u64), end_u);
                 assert!(cg_c.stats.psi.io.unregister_trigger(trig_r12u));
 
@@ -26669,37 +27523,44 @@ mod cgroup_limit_tests {
                     }
                 }
                 assert!(ANY_PSI_PENDING_LIFECYCLE.load(Ordering::SeqCst) >= 17);
-                // Hold z_cgs[0].io_psi_tracker during batch 1 starting at z_cgs[0].id() and
-                // assert actual cursor advancement past batch 1 (retrying any parallel
-                // `CGROUP_REGISTRY.try_read()` contention deterministically).
-                PSI_DRAIN_CURSOR_ID.store(z_cgs[0].id(), Ordering::Release);
+                // Hold a shared `CGROUP_REGISTRY.read()` pin across batch 1 and the
+                // settling passes so no parallel test writer can contend
+                // `CGROUP_REGISTRY.try_read()` (`C14-m1`), guaranteeing deterministic
+                // exact cursor advancement to `z_cgs[16].id()` on the VERY FIRST call!
                 {
-                    let _hold_z0 = z_cgs[0].io_psi_tracker.lock();
-                    for _ in 0..16 {
+                    let _reg_pin = CGROUP_REGISTRY.read();
+                    PSI_DRAIN_CURSOR_ID.store(z_cgs[0].id(), Ordering::Release);
+                    {
+                        let _hold_z0 = z_cgs[0].io_psi_tracker.lock();
                         drain_deferred_psi_notifications();
-                        if PSI_DRAIN_CURSOR_ID.load(Ordering::Acquire) != z_cgs[0].id() {
+                    }
+                    let cursor_after_batch1 = PSI_DRAIN_CURSOR_ID.load(Ordering::Acquire);
+                    assert!(
+                        cursor_after_batch1 > z_cgs[0].id()
+                            && cursor_after_batch1 <= z_cgs[16].id(),
+                        "C14-m1: single batch-1 drain must deterministically advance PSI_DRAIN_CURSOR_ID past z_cgs[0] (got {}, expected in ({}, {}])",
+                        cursor_after_batch1,
+                        z_cgs[0].id(),
+                        z_cgs[16].id()
+                    );
+                    assert!(
+                        PSI_DEFERRED_NOTIFY_PENDING.load(Ordering::Acquire),
+                        "A12-M7/B12-M7: truncated/contended batch must keep PSI_DEFERRED_NOTIFY_PENDING armed"
+                    );
+                    for _ in 0..8 {
+                        if z_cgs
+                            .iter()
+                            .all(|zc| !zc.psi_pending_lifecycle.load(Ordering::SeqCst))
+                        {
                             break;
                         }
+                        drain_deferred_psi_notifications();
                     }
-                }
-                assert_ne!(
-                    PSI_DRAIN_CURSOR_ID.load(Ordering::Acquire),
-                    z_cgs[0].id(),
-                    "C13-m1: batch 1 must advance PSI_DRAIN_CURSOR_ID past z_cgs[0]"
-                );
-                assert!(
-                    PSI_DEFERRED_NOTIFY_PENDING.load(Ordering::Acquire),
-                    "A12-M7/B12-M7: truncated/contended batch must keep PSI_DEFERRED_NOTIFY_PENDING armed"
-                );
-                // Drain until cursor wraps and EVERY one of the 17 cgroups settles!
-                for _ in 0..32 {
-                    if z_cgs
-                        .iter()
-                        .all(|zc| !zc.psi_pending_lifecycle.load(Ordering::SeqCst))
-                    {
-                        break;
-                    }
-                    drain_deferred_psi_notifications();
+                    assert_eq!(
+                        PSI_DRAIN_CURSOR_ID.load(Ordering::Acquire),
+                        0,
+                        "C14-m1: cursor must wrap cleanly to 0 after all 17 cgroups settle"
+                    );
                 }
                 for zc in &z_cgs {
                     assert!(
@@ -26755,52 +27616,63 @@ mod cgroup_limit_tests {
                 }
                 cg_c.end_task_io_psi_stall_at(Some(pid_a as u64), t_r13 + 40_000_000);
 
-                // (ab) [B13-M2 / B13-M3 / B13-M4 / B13-M5 / C13-M6]
-                //      Delayed closure@40ms AFTER overflow transitions@10ms & @70ms already recorded
-                //      MUST split exact at 40ms -> +30ms full! AND a second episode with >32 overflow
-                //      transitions must fold losslessly into tail_summary without trapping ring slots!
+                // (ab) [B13-M2..M5 / C13-M6 / B14-M4 / B14-M5 / C14-M6]
+                //      1. Delayed closure@40ms with NO active producer guard when ring already
+                //         holds buffered departure@10ms + arrival@70ms MUST publish EndSync@40ms
+                //         BEFORE draining -> exact 30ms full / 40ms some (`B14-M4`).
+                //      2. Combined 34-transition overflow (16x 1ms full + departure@40ms +
+                //         arrival@70ms) + delayed closure@60ms MUST split exact in recent `spill`
+                //         while oldest transitions fold into `head_summary` -> exact 36ms full /
+                //         60ms some (`B14-M5 / C14-M6`).
                 let t_r13b = t_r13 + 200_000_000;
                 let snap_r13b_before = cg_c.psi_snapshot(PsiResource::Io);
                 p_b.lock().state = crate::process::ProcessState::Ready;
                 assert!(cg_c.begin_task_io_psi_stall_at(Some(pid_a as u64), t_r13b));
-                {
-                    let _earlier_guard = PsiProducerGuard::enter();
-                    assert!(cg_c.try_record_psi_overflow_event(
-                        Some(pid_b as u64),
-                        false,
-                        next_psi_state_seq(),
-                        t_r13b + 10_000_000,
-                    ));
-                    assert!(cg_c.try_record_psi_overflow_event(
-                        Some(pid_b as u64),
-                        true,
-                        next_psi_state_seq(),
-                        t_r13b + 70_000_000,
-                    ));
-                    // Delayed closure sampled at 40ms arrives AFTER 10ms & 70ms already overflowed!
-                    cg_c.end_task_io_psi_stall_at(Some(pid_a as u64), t_r13b + 40_000_000);
-                }
+                // Buffer departure@10ms and arrival@70ms in the global ring, THEN drop the
+                // producer guard so NO producer is active when delayed closure@40ms executes!
+                enqueue_pending_psi_state_event(
+                    cg_c.id(),
+                    Some(&cg_c),
+                    Some(pid_b as u64),
+                    false,
+                    true,
+                    next_psi_state_seq(),
+                    t_r13b + 10_000_000,
+                );
+                enqueue_pending_psi_state_event(
+                    cg_c.id(),
+                    Some(&cg_c),
+                    Some(pid_b as u64),
+                    true,
+                    true,
+                    next_psi_state_seq(),
+                    t_r13b + 70_000_000,
+                );
+                // NO PsiProducerGuard held here (`B14-M4`)!
+                cg_c.end_task_io_psi_stall_at(Some(pid_a as u64), t_r13b + 40_000_000);
                 assert!(cg_c.flush_active_io_psi_at(t_r13b + 80_000_000));
                 let snap_r13b_after = cg_c.psi_snapshot(PsiResource::Io);
                 assert_eq!(
                     snap_r13b_after.some_total_us - snap_r13b_before.some_total_us,
                     40_000,
-                    "B13-M5: delayed closure@40ms must split pre-recorded overflow transitions at 40ms"
+                    "B14-M4: delayed closure@40ms without producer guard must split buffered ring at 40ms"
                 );
                 assert_eq!(
                     snap_r13b_after.full_total_us - snap_r13b_before.full_total_us,
                     30_000,
-                    "B13-M5: [10ms,40ms] before delayed closure must credit exact 30ms full (not 60ms)"
+                    "B14-M4: [10ms,40ms] before delayed closure must credit exact 30ms full (not 60ms)"
                 );
-                // Second episode: 36 alternating transitions (> PSI_OVERFLOW_SPILL_CAP = 32):
-                // 18 pairs of 1ms full -> exact 18ms full, zero trapped ring slots!
+                // Combined 34-transition overflow + delayed closure@60ms (`B14-M5 / C14-M6`):
+                // 32 transitions (16x 1ms full at t=1..32ms) + departure@40ms + arrival@70ms
+                // + delayed EndSync@60ms -> head_summary folds oldest 2, spill keeps recent 32
+                // -> exact 16ms + 20ms = 36ms full, 60ms some!
                 let t_r13b2 = t_r13b + 200_000_000;
                 let snap_r13b2_before = cg_c.psi_snapshot(PsiResource::Io);
                 p_b.lock().state = crate::process::ProcessState::Ready;
                 assert!(cg_c.begin_task_io_psi_stall_at(Some(pid_a as u64), t_r13b2));
                 {
                     let _earlier_guard = PsiProducerGuard::enter();
-                    for k in 0..18u64 {
+                    for k in 0..16u64 {
                         assert!(cg_c.try_record_psi_overflow_event(
                             Some(pid_b as u64),
                             false,
@@ -26814,30 +27686,60 @@ mod cgroup_limit_tests {
                             t_r13b2 + (k * 2 + 2) * 1_000_000,
                         ));
                     }
-                    assert!(cg_c.io_psi_overflow.lock().tail_summary.active);
+                    assert!(cg_c.try_record_psi_overflow_event(
+                        Some(pid_b as u64),
+                        false,
+                        next_psi_state_seq(),
+                        t_r13b2 + 40_000_000,
+                    ));
+                    assert!(cg_c.try_record_psi_overflow_event(
+                        Some(pid_b as u64),
+                        true,
+                        next_psi_state_seq(),
+                        t_r13b2 + 70_000_000,
+                    ));
+                    assert!(cg_c.io_psi_overflow.lock().head_summary.active);
+                    cg_c.end_task_io_psi_stall_at(Some(pid_a as u64), t_r13b2 + 60_000_000);
                 }
-                assert!(cg_c.flush_active_io_psi_at(t_r13b2 + 50_000_000));
-                cg_c.end_task_io_psi_stall_at(Some(pid_a as u64), t_r13b2 + 50_000_000);
+                assert!(cg_c.flush_active_io_psi_at(t_r13b2 + 80_000_000));
                 let snap_r13b2_after = cg_c.psi_snapshot(PsiResource::Io);
                 assert_eq!(
+                    snap_r13b2_after.some_total_us - snap_r13b2_before.some_total_us,
+                    60_000,
+                    "B14-M5/C14-M6: combined 34-transition overflow + delayed closure@60ms must credit exact 60ms some"
+                );
+                assert_eq!(
                     snap_r13b2_after.full_total_us - snap_r13b2_before.full_total_us,
-                    18_000,
-                    "B13-M2/B13-M3/B13-M4: 36 transitions (>32 spill cap) must fold losslessly into tail_summary -> exact 18ms full"
+                    36_000,
+                    "B14-M5/C14-M6: combined 34-transition overflow + delayed closure@60ms must credit exact 36ms full"
                 );
 
-                // (ac) [B13-B1 / C13-B1 / B13-M9 / C13-M3 / B13-M10 / C13-M4]
-                //      Dirty deferred `EndSync@50ms` followed by later runnable event `arrival@70ms`:
-                //      timestamp replay MUST NOT bypass dirty `EndSync`, blocking drain MUST NOT
-                //      self-deadlock on `PENDING_PSI_DRAIN_LOCK`, and softirq MUST hand off dirty
-                //      reconciliation to `system_wq` so autonomous dispatch credits exact +50ms full!
+                // (ac) [B13-B1 / C13-B1 / B14-M1 / C14-M4 / B14-M2 / C14-M3 / B14-m3]
+                //      1. Dirty deferred `EndSync@50ms` followed by `p_b` ACTUALLY transitioning
+                //         to `Ready` at `70ms`: softirq MUST autonomously queue
+                //         `psi_reconcile_work_fn` on `system_wq`, and running that worker inline
+                //         MUST reconstruct historical `cnt=0` (subtracting unplayed arrival@70ms)
+                //         and credit exact `+50_000_000 ns` raw `full_total_ns` WITHOUT calling
+                //         `psi_snapshot()` or manual blocking drain!
+                //      2. Worker-completes-before-publish race (`B14-M1 / C14-M4`): stale CAS
+                //         from an earlier generation MUST NOT overwrite post-worker `IDLE`, and
+                //         a second dirty closure must autonomously schedule and settle!
+                let _ = crate::workqueue::init_system_workqueues();
+                let sys_wq = crate::workqueue::system_wq().expect("system_wq initialized");
+                let _ = sys_wq.try_preallocate_pending(16);
+                sys_wq.clear_test_pending_items();
+                sys_wq.set_test_virtual_worker_ready(true);
+                PSI_RECONCILE_WORK_STATE.store(PSI_RECONCILE_IDLE, Ordering::SeqCst);
+
                 let t_r13c = t_r13b2 + 200_000_000;
-                let snap_r13c_before = cg_c.psi_snapshot(PsiResource::Io);
+                let raw_full_before_c = cg_c.stats.psi.io.full_total_ns.load(Ordering::Acquire);
                 p_b.lock().state = crate::process::ProcessState::Blocked;
                 {
                     let _prod_c = PsiProducerGuard::enter();
                     assert!(cg_c.begin_task_io_psi_stall_at(Some(pid_a as u64), t_r13c));
                     cg_c.end_task_io_psi_stall_at(Some(pid_a as u64), t_r13c + 50_000_000);
-                    // Queue a later runnable arrival at +70ms into the global ring:
+                    // Now sibling `p_b` genuinely transitions to `Ready` at 70ms (`B14-M2 / C14-M3`)!
+                    p_b.lock().state = crate::process::ProcessState::Ready;
                     enqueue_pending_psi_state_event(
                         cg_c.id(),
                         Some(&cg_c),
@@ -26848,21 +27750,82 @@ mod cgroup_limit_tests {
                         t_r13c + 70_000_000,
                     );
                 }
-                // Non-blocking drain must NOT bypass dirty EndSync@50ms when replaying arrival@70ms:
+                // Non-blocking drain spills arrival@70ms behind dirty EndSync@50ms and queues
+                // `psi_reconcile_work_fn` onto `system_wq`!
                 let _ = drain_pending_psi_state_events(false);
                 assert!(
                     cg_c.psi_pending_lifecycle.load(Ordering::Acquire),
                     "B13-M9/C13-M3: nonblocking timestamp replay must NOT bypass dirty EndSync@50ms"
                 );
-                // Blocking drain (with `_drain_guard` released before post-drain settlement)
-                // reconciles dirty EndSync@50ms cleanly without recursive mutex deadlock!
-                assert!(drain_pending_psi_state_events(true));
-                let snap_r13c_after = cg_c.psi_snapshot(PsiResource::Io);
-                assert_eq!(
-                    snap_r13c_after.full_total_us - snap_r13c_before.full_total_us,
-                    50_000,
-                    "B13-B1/B13-M9: dirty EndSync@50ms + arrival@70ms must reconcile exact +50ms full without deadlock"
+                assert!(
+                    sys_wq.test_pending_has_fn(psi_reconcile_work_fn),
+                    "B14-m3/C14-M4: softirq must autonomously enqueue psi_reconcile_work_fn on system_wq"
                 );
+                // Execute the queued workqueue item directly and assert raw `full_total_ns`
+                // WITHOUT calling `psi_snapshot()` or `drain_pending_psi_state_events(true)`!
+                assert!(sys_wq.run_pending_inline(8) > 0);
+                assert!(
+                    !cg_c.psi_pending_lifecycle.load(Ordering::Acquire)
+                        && !cg_c.psi_overflow_pending.load(Ordering::Acquire),
+                    "B14-m3: autonomous worker must completely settle dirty EndSync and unplayed arrival"
+                );
+                let raw_full_after_c = cg_c.stats.psi.io.full_total_ns.load(Ordering::Acquire);
+                assert_eq!(
+                    raw_full_after_c - raw_full_before_c,
+                    50_000_000,
+                    "B14-M2/C14-M3/B14-m3: autonomous worker must reconstruct hist_cnt=0 despite p_b=Ready and credit exact +50ms full"
+                );
+                // B14-M1 / C14-M4 publication-race check: simulate worker running & returning
+                // to IDLE BEFORE producer's publication CAS executes!
+                {
+                    let cur0 = PSI_RECONCILE_WORK_STATE.load(Ordering::Acquire);
+                    let claimed_gen = psi_reconcile_gen(cur0).wrapping_add(1);
+                    let claimed_val =
+                        pack_psi_reconcile_state(claimed_gen, PSI_RECONCILE_SCHEDULING);
+                    assert!(PSI_RECONCILE_WORK_STATE
+                        .compare_exchange(cur0, claimed_val, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok());
+                    // Worker executes BEFORE producer publishes QUEUED_SYS:
+                    psi_reconcile_work_fn(0);
+                    let after_worker = PSI_RECONCILE_WORK_STATE.load(Ordering::Acquire);
+                    assert_eq!(psi_reconcile_st(after_worker), PSI_RECONCILE_IDLE);
+                    // Stale producer CAS must fail cleanly and leave state IDLE:
+                    let stale_pub = pack_psi_reconcile_state(claimed_gen, PSI_RECONCILE_QUEUED_SYS);
+                    assert!(PSI_RECONCILE_WORK_STATE
+                        .compare_exchange(
+                            claimed_val,
+                            stale_pub,
+                            Ordering::AcqRel,
+                            Ordering::Acquire
+                        )
+                        .is_err());
+                    assert_eq!(
+                        psi_reconcile_st(PSI_RECONCILE_WORK_STATE.load(Ordering::Acquire)),
+                        PSI_RECONCILE_IDLE,
+                        "B14-M1/C14-M4: stale publication CAS must never overwrite post-worker IDLE"
+                    );
+                    // Second dirty closure must now independently schedule and settle:
+                    let raw_full_before_c2 =
+                        cg_c.stats.psi.io.full_total_ns.load(Ordering::Acquire);
+                    p_b.lock().state = crate::process::ProcessState::Blocked;
+                    {
+                        let _prod_c2 = PsiProducerGuard::enter();
+                        assert!(cg_c
+                            .begin_task_io_psi_stall_at(Some(pid_a as u64), t_r13c + 100_000_000));
+                        cg_c.end_task_io_psi_stall_at(Some(pid_a as u64), t_r13c + 130_000_000);
+                    }
+                    assert!(schedule_psi_reconcile_work_nonblocking());
+                    assert!(sys_wq.test_pending_has_fn(psi_reconcile_work_fn));
+                    assert!(sys_wq.run_pending_inline(8) > 0);
+                    assert_eq!(
+                        cg_c.stats.psi.io.full_total_ns.load(Ordering::Acquire)
+                            - raw_full_before_c2,
+                        30_000_000,
+                        "B14-M1/C14-M4: second dirty closure after publication race must autonomously schedule and settle +30ms full"
+                    );
+                }
+                sys_wq.clear_test_pending_items();
+                sys_wq.set_test_virtual_worker_ready(false);
 
                 // (ad) [B13-M11] Dirty `EndSync` while `PsiMigrationGuard` is active MUST defer
                 //      instead of committing stale `prev_is_full`!
@@ -27069,7 +28032,9 @@ mod cgroup_limit_tests {
                 }
                 assert!(cg_g.flush_active_io_psi_at(t_r13g + 30_000_000));
                 assert_eq!(cg_g.psi_snapshot(PsiResource::Io).some_total_us, 25_000);
-                // Hard-cap exhaustion test (B13-M7/C13-M2):
+                // Hard-cap exhaustion test (`B14-M9 / C14-M1`): configured capacity is
+                // 8 inline + 576 overflow = 584 slots, which must accept EXACTLY 292
+                // guarded starts (292 BeginAsync + 292 reserved EndAsync) before failing closed!
                 {
                     let _prod_cap = PsiProducerGuard::enter();
                     let mut accepted = 0usize;
@@ -27083,8 +28048,9 @@ mod cgroup_limit_tests {
                         }
                     }
                     assert!(
-                        saw_reject && accepted > 0,
-                        "B13-M7/C13-M2: lifecycle queue hard cap must fail closed cleanly before overflow"
+                        saw_reject && accepted == 292,
+                        "B14-M9/C14-M1: lifecycle queue capacity (584 slots) must admit exact 292 guarded starts (got {})",
+                        accepted
                     );
                     for step in 0..accepted as u64 {
                         cg_g.end_async_io_psi_stall_at(t_r13g + 60_000_000 + step);
@@ -27096,43 +28062,368 @@ mod cgroup_limit_tests {
                     0,
                     "B13-M7/C13-M2: every accepted stall must close cleanly with zero phantom stalls"
                 );
-                // B13-m1: FIFO waiter with full tokens must return future `wait_until_ns > now_ns`!
+                // Repeated-PID nested sync stall closure reservation (`B14-M10 / C14-M2`):
+                // 12 overlapping starts for the SAME PID must reserve 12 closure slots so
+                // deferring all 12 closures settles cleanly with 0 phantom refs!
+                for step in 0..12u64 {
+                    assert!(
+                        cg_g.begin_task_io_psi_stall_at(
+                            Some(pid_a as u64),
+                            t_r13g + 71_000_000 + step
+                        ),
+                        "B14-M10/C14-M2: repeated-PID sync start {} must reserve closure slot",
+                        step
+                    );
+                }
+                assert_eq!(cg_g.io_psi_tracker.lock().total_sync_stall_refs, 12);
+                {
+                    let _prod_rep = PsiProducerGuard::enter();
+                    for step in 0..12u64 {
+                        cg_g.end_task_io_psi_stall_at(
+                            Some(pid_a as u64),
+                            t_r13g + 72_000_000 + step,
+                        );
+                    }
+                }
+                assert!(cg_g.flush_active_io_psi_at(t_r13g + 75_000_000));
+                assert_eq!(
+                    cg_g.io_psi_tracker.lock().total_sync_stall_refs,
+                    0,
+                    "B14-M10/C14-M2: all 12 repeated-PID deferred closures must settle with 0 phantom refs"
+                );
+                assert!(!cg_g.io_psi_tracker.lock().has_sync_task_stall());
+
+                // B13-m1 / C14-m3: FIFO waiter priority + `revalidate_current = true`
+                // migration & PCB-contention checks asserting unchanged token balances!
                 cg_g.set_limit(CgroupLimits {
                     io_max_bytes_per_sec: Some(1_000_000),
+                    io_max_iops_per_sec: Some(100),
                     ..Default::default()
                 })
                 .expect("set io.max on cg_g");
+                let now_m1 = t_r13g + 80_000_000;
                 {
                     let mut io = cg_g.io_throttle.state.lock();
-                    io.aggregate.refill(t_r13g + 80_000_000);
+                    io.aggregate.refill(now_m1);
                     io.aggregate.byte_tokens = IoBucketState::byte_burst_cap(1_000_000);
+                    io.aggregate.iops_tokens = IoBucketState::iops_burst_cap(100);
                     io.aggregate
-                        .enqueue_or_refresh_waiter(1, 99_999, t_r13g + 180_000_000);
+                        .enqueue_or_refresh_waiter(1, 99_999, now_m1 + 100_000_000);
                 }
-                let res_m1 = try_acquire_io_lease_trylock_for_device(
-                    cg_g.id(),
-                    IoDeviceKey::WILDCARD,
-                    512,
-                    IoDirection::Read,
-                    t_r13g + 80_000_000,
-                    false,
-                );
-                match res_m1 {
-                    Err(TryLeaseFailure::WouldBlock(wait_until)) => {
-                        assert!(
-                            wait_until > t_r13g + 80_000_000,
-                            "B13-m1: FIFO waiter contention with full tokens must return future deadline > now_ns"
-                        );
-                    }
-                    _ => panic!("B13-m1: expected WouldBlock when FIFO waiter owns priority"),
+                {
+                    // Pin `CGROUP_REGISTRY.read()` so registry contention cannot mask the FIFO branch!
+                    let _reg_pin = CGROUP_REGISTRY.read();
+                    let res_m1 = try_acquire_io_lease_trylock_for_device(
+                        cg_g.id(),
+                        IoDeviceKey::WILDCARD,
+                        512,
+                        IoDirection::Read,
+                        now_m1,
+                        false,
+                    );
+                    assert_eq!(
+                        res_m1.err(),
+                        Some(TryLeaseFailure::WouldBlock(now_m1 + 1_000_000)),
+                        "B13-m1/C14-m3: FIFO waiter branch must return exact now_ns + 1ms retry deadline"
+                    );
                 }
                 {
                     let mut io = cg_g.io_throttle.state.lock();
                     io.aggregate.remove_waiter(99_999);
                 }
+                // Separate `revalidate_current = true` migration & PCB-contention checks (`C14-m3`):
+                let prev_cur_pid = crate::process::current_pid();
+                let (saved_b, saved_i) = {
+                    let io = cg_g.io_throttle.state.lock();
+                    (io.aggregate.byte_tokens, io.aggregate.iops_tokens)
+                };
+                crate::process::set_current_pid(Some(pid_a));
+                // Case 1: current task `pid_a` belongs to `cg_c != cg_g` (migrated away) -> Retry + unchanged balances!
+                {
+                    let _reg_pin = CGROUP_REGISTRY.read();
+                    let res_mig = try_acquire_io_lease_trylock_for_device(
+                        cg_g.id(),
+                        IoDeviceKey::WILDCARD,
+                        512,
+                        IoDirection::Read,
+                        now_m1,
+                        true,
+                    );
+                    assert!(
+                        matches!(res_mig, Err(TryLeaseFailure::Migrated)),
+                        "C14-m3: revalidate_current=true after migration must fail with Migrated"
+                    );
+                    let io = cg_g.io_throttle.state.lock();
+                    assert_eq!(
+                        (io.aggregate.byte_tokens, io.aggregate.iops_tokens),
+                        (saved_b, saved_i),
+                        "C14-m3: rejected migrated nonblocking lease must leave byte & IOPS balances unchanged"
+                    );
+                }
+                // Case 2: current task `pid_a` PCB locked (contended) -> WouldBlock + unchanged balances!
+                {
+                    let _reg_pin = CGROUP_REGISTRY.read();
+                    let _hold_pa = p_a.lock();
+                    let res_pcb = try_acquire_io_lease_trylock_for_device(
+                        cg_g.id(),
+                        IoDeviceKey::WILDCARD,
+                        512,
+                        IoDirection::Read,
+                        now_m1,
+                        true,
+                    );
+                    assert!(
+                        matches!(res_pcb, Err(TryLeaseFailure::WouldBlock(_))),
+                        "C14-m3: revalidate_current=true under PCB contention must fail with WouldBlock"
+                    );
+                    let io = cg_g.io_throttle.state.lock();
+                    assert_eq!(
+                        (io.aggregate.byte_tokens, io.aggregate.iops_tokens),
+                        (saved_b, saved_i),
+                        "C14-m3: PCB-contended nonblocking lease must leave byte & IOPS balances unchanged"
+                    );
+                }
+                crate::process::set_current_pid(prev_cur_pid);
                 let g_id = cg_g.id();
                 drop(cg_g);
                 let _ = delete_cgroup(g_id);
+
+                // (ah) [B14-M12/C14-M5, B14-M15, B14-M17/C14-M7, B14-M18, B14-m1] Round 14 regressions:
+                //      1. >64 deferred lifecycle ops followed by a runnable transition: single
+                //         softirq pass enforces 64-op budget and preserves unplayed remainder!
+                //      2. Direct child of root deleted while whole-chain departure is queued:
+                //         root (`id == 0`) receives the departure cleanly (`PSI_PARENT_NONE`)!
+                //      3. Cooldown-blocked 3x 110ms spans + eligible 100ms span + 5x 1ms noise:
+                //         delayed eval MUST STILL FIRE!
+                //      4. Preceding full span `[25ms,525ms]` + summary full `[550ms,800ms]`:
+                //         preceding span's recorded total equals `base_full_total` (no +250ms overcharge)!
+                //      5. Deleted externally pinned node with active `parked_async` immediately
+                //         decrements `ANY_IO_PSI_STALL_ACTIVE`!
+                let t_r14 = t_r13g + 500_000_000;
+                // (ah.1) 70 deferred async ops + runnable transition bounded by 64-op softirq budget:
+                let cg_bgt =
+                    create_cgroup(cg_p.id(), CgroupControllers::IO).expect("r14 budget cg");
+                {
+                    let _prod_bgt = PsiProducerGuard::enter();
+                    for k in 0..35u64 {
+                        assert!(cg_bgt.begin_async_io_psi_stall_at(t_r14 + k * 2_000_000));
+                        cg_bgt.end_async_io_psi_stall_at(t_r14 + (k * 2 + 1) * 2_000_000);
+                    }
+                    assert!(cg_bgt.try_record_psi_overflow_event(
+                        Some(pid_b as u64),
+                        true,
+                        next_psi_state_seq(),
+                        t_r14 + 200_000_000,
+                    ));
+                }
+                assert_eq!(
+                    cg_bgt.flush_active_io_psi_softirq_only(t_r14 + 210_000_000),
+                    SoftirqPsiOutcome::RetrySoftirq,
+                    "B14-M12/C14-M5: >64 eligible lifecycle ops before runnable transition must stop at 64-op budget"
+                );
+                assert!(
+                    cg_bgt.io_psi_tracker.lock().total_pending_lifecycle_len() > 0,
+                    "B14-M12/C14-M5: unplayed ops beyond 64 must remain queued for next softirq pass"
+                );
+                assert_eq!(
+                    cg_bgt.flush_active_io_psi_softirq_only(t_r14 + 210_000_000),
+                    SoftirqPsiOutcome::Settled,
+                    "B14-M12/C14-M5: second softirq pass must settle remaining lifecycle ops cleanly"
+                );
+                let bgt_id = cg_bgt.id();
+                drop(cg_bgt);
+                let _ = delete_cgroup(bgt_id);
+
+                // (ah.2) Direct child of root (`parent_id == 0`) deleted while whole-chain event queued (`B14-M15`):
+                let cg_root_child =
+                    create_cgroup(0, CgroupControllers::IO).expect("r14 direct child of root");
+                let rc_id = cg_root_child.id();
+                let root_cg = lookup_cgroup(0).expect("root cgroup");
+                let seq_rc = next_psi_state_seq();
+                let root_prev_seq = root_cg.io_psi_tracker.lock().last_applied_seq;
+                enqueue_pending_psi_state_event(
+                    rc_id,
+                    Some(&cg_root_child),
+                    Some(pid_b as u64),
+                    false,
+                    false,
+                    seq_rc,
+                    t_r14 + 300_000_000,
+                );
+                drop(cg_root_child);
+                delete_cgroup(rc_id).expect("delete direct child of root");
+                let ov_epoch_before_rc = PENDING_PSI_OVERFLOW_EPOCH.load(Ordering::Acquire);
+                assert!(drain_pending_psi_state_events(true));
+                assert_eq!(
+                    PENDING_PSI_OVERFLOW_EPOCH.load(Ordering::Acquire),
+                    ov_epoch_before_rc,
+                    "B14-M15: deleting direct child of root must deliver to root (id=0) instead of bumping overflow epoch"
+                );
+                assert!(
+                    root_cg.io_psi_tracker.lock().last_applied_seq >= seq_rc
+                        && root_cg.io_psi_tracker.lock().last_applied_seq > root_prev_seq,
+                    "B14-M15: root cgroup (id=0) must directly receive deleted child's queued transition"
+                );
+
+                // (ah.3) Cooldown-eligible evidence protection (`B14-M17 / C14-M7`):
+                //        100ms/500ms trigger fires at 500ms -> 3x 110ms spans in cooldown (610,720,830ms)
+                //        -> 1x 100ms eligible span (1100ms) -> 5x 1ms noise spans (1110..1150ms) ->
+                //        delayed eval at 1200ms MUST STILL FIRE!
+                let t_r14c = t_r14 + 500_000_000;
+                cg_c.reset_io_psi_tracker_for_test();
+                let trig_r14c = cg_c
+                    .stats
+                    .psi
+                    .io
+                    .register_trigger(true, 100_000, 500_000, t_r14c)
+                    .expect("r14c trigger");
+                p_b.lock().state = crate::process::ProcessState::Blocked;
+                assert!(cg_c.begin_task_io_psi_stall_at(Some(pid_a as u64), t_r14c));
+                assert!(cg_c.flush_active_io_psi_at(t_r14c + 500_000_000));
+                assert!(
+                    cg_c.stats
+                        .psi
+                        .io
+                        .poll_trigger(trig_r14c, t_r14c + 500_000_000, true),
+                    "B14-M17/C14-M7: initial fire at 500ms"
+                );
+                p_b.lock().state = crate::process::ProcessState::Ready;
+                on_task_became_runnable_pid_at(cg_c.id(), Some(pid_b as u64), t_r14c + 500_000_000);
+                // 3x 110ms spans during cooldown [500, 1000ms]:
+                for &(s, e) in &[(500u64, 610), (610, 720), (720, 830)] {
+                    p_b.lock().state = crate::process::ProcessState::Blocked;
+                    on_task_left_runnable_pid_at(
+                        cg_c.id(),
+                        Some(pid_b as u64),
+                        t_r14c + s * 1_000_000,
+                    );
+                    p_b.lock().state = crate::process::ProcessState::Ready;
+                    on_task_became_runnable_pid_at(
+                        cg_c.id(),
+                        Some(pid_b as u64),
+                        t_r14c + e * 1_000_000,
+                    );
+                }
+                // 1x qualifying 100ms span after cooldown [1000, 1100ms]:
+                p_b.lock().state = crate::process::ProcessState::Blocked;
+                on_task_left_runnable_pid_at(cg_c.id(), Some(pid_b as u64), t_r14c + 1_000_000_000);
+                p_b.lock().state = crate::process::ProcessState::Ready;
+                on_task_became_runnable_pid_at(
+                    cg_c.id(),
+                    Some(pid_b as u64),
+                    t_r14c + 1_100_000_000,
+                );
+                // 5x 1ms noise spans [1110..1150ms] before delayed eval at 1200ms:
+                for k in 0..5u64 {
+                    let ns_start = t_r14c + (1_110 + k * 10) * 1_000_000;
+                    p_b.lock().state = crate::process::ProcessState::Blocked;
+                    on_task_left_runnable_pid_at(cg_c.id(), Some(pid_b as u64), ns_start);
+                    p_b.lock().state = crate::process::ProcessState::Ready;
+                    on_task_became_runnable_pid_at(
+                        cg_c.id(),
+                        Some(pid_b as u64),
+                        ns_start + 1_000_000,
+                    );
+                }
+                assert!(
+                    cg_c.stats
+                        .psi
+                        .io
+                        .poll_trigger(trig_r14c, t_r14c + 1_200_000_000, true),
+                    "B14-M17/C14-M7: 3x 110ms cooldown-blocked spans + 5x 1ms noise must NOT evict qualifying 100ms span"
+                );
+                cg_c.end_task_io_psi_stall_at(Some(pid_a as u64), t_r14c + 1_210_000_000);
+                assert!(cg_c.stats.psi.io.unregister_trigger(trig_r14c));
+
+                // (ah.4) Preceding full span total not overcharged by head_summary (`B14-M18`):
+                let t_r14d = t_r14c + 2_000_000_000;
+                cg_c.reset_io_psi_tracker_for_test();
+                let trig_r14d = cg_c
+                    .stats
+                    .psi
+                    .io
+                    .register_trigger(true, 500_000, 500_000, t_r14d)
+                    .expect("r14d trigger");
+                p_b.lock().state = crate::process::ProcessState::Ready;
+                assert!(cg_c.begin_task_io_psi_stall_at(Some(pid_a as u64), t_r14d));
+                // Start uninterrupted full span at +25ms:
+                p_b.lock().state = crate::process::ProcessState::Blocked;
+                on_task_left_runnable_pid_at(cg_c.id(), Some(pid_b as u64), t_r14d + 25_000_000);
+                let full_base_d = cg_c.stats.psi.io.full_total_ns.load(Ordering::Acquire);
+                // Put arrival@525ms + departure@550ms + arrival@800ms into head_summary (by
+                // filling 32 newer transitions after 800ms):
+                {
+                    let _prod_d = PsiProducerGuard::enter();
+                    assert!(cg_c.try_record_psi_overflow_event(
+                        Some(pid_b as u64),
+                        true,
+                        next_psi_state_seq(),
+                        t_r14d + 525_000_000,
+                    ));
+                    assert!(cg_c.try_record_psi_overflow_event(
+                        Some(pid_b as u64),
+                        false,
+                        next_psi_state_seq(),
+                        t_r14d + 550_000_000,
+                    ));
+                    assert!(cg_c.try_record_psi_overflow_event(
+                        Some(pid_b as u64),
+                        true,
+                        next_psi_state_seq(),
+                        t_r14d + 800_000_000,
+                    ));
+                    for k in 0..32u64 {
+                        assert!(cg_c.try_record_psi_overflow_event(
+                            Some(pid_b as u64),
+                            (k & 1) == 1,
+                            next_psi_state_seq(),
+                            t_r14d + (810 + k) * 1_000_000,
+                        ));
+                    }
+                    assert!(cg_c.io_psi_overflow.lock().head_summary.active);
+                }
+                assert!(cg_c.flush_active_io_psi_at(t_r14d + 900_000_000));
+                let spans_d = cg_c
+                    .stats
+                    .psi
+                    .io
+                    .completed_spans_for(true)
+                    .expect("full completed spans");
+                let span_525 = spans_d.spans[..spans_d.len]
+                    .iter()
+                    .find(|&&(_, e, _)| e == t_r14d + 525_000_000)
+                    .expect("B14-M18: preceding [25,525ms] span must be recorded");
+                assert_eq!(
+                    span_525.2 - full_base_d,
+                    500_000_000,
+                    "B14-M18: preceding [25,525ms] span end_total must equal exact +500ms (must NOT include subsequent +250ms tail credit)"
+                );
+                cg_c.end_task_io_psi_stall_at(Some(pid_a as u64), t_r14d + 910_000_000);
+                assert!(cg_c.stats.psi.io.unregister_trigger(trig_r14d));
+
+                // (ah.5) Deleted externally pinned node with active `parked_async` clears
+                //        `ANY_IO_PSI_STALL_ACTIVE` immediately on `delete_cgroup()` (`B14-m1`):
+                let cg_pin_del =
+                    create_cgroup(cg_p.id(), CgroupControllers::IO).expect("r14 pinned del cg");
+                let pin_del_id = cg_pin_del.id();
+                let active_before_pin = ANY_IO_PSI_STALL_ACTIVE.load(Ordering::Acquire);
+                assert!(cg_pin_del.begin_async_io_psi_stall_at(t_r14d + 1_000_000_000));
+                assert_eq!(
+                    ANY_IO_PSI_STALL_ACTIVE.load(Ordering::Acquire),
+                    active_before_pin + 1
+                );
+                delete_cgroup(pin_del_id).expect("delete pinned cg with active async stall");
+                assert_eq!(
+                    ANY_IO_PSI_STALL_ACTIVE.load(Ordering::Acquire),
+                    active_before_pin,
+                    "B14-m1: delete_cgroup must decrement ANY_IO_PSI_STALL_ACTIVE immediately even while Arc is still pinned"
+                );
+                drop(cg_pin_del);
+                assert_eq!(
+                    ANY_IO_PSI_STALL_ACTIVE.load(Ordering::Acquire),
+                    active_before_pin,
+                    "B14-m1: dropping already-cleared deleted node must not double-decrement ANY_IO_PSI_STALL_ACTIVE"
+                );
 
                 // Restore pid_a/pid_b to `cg` before deleting `cg_c`/`cg_c2`/`cg_p`.
                 let _ = cg_c.detach_task(pid_a as u64);
