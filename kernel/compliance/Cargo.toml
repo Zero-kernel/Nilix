@@ -17,3 +17,5 @@ livepatch = { path = "../livepatch" }
 
 [dev-dependencies]
 mm = { path = "../mm", features = ["host_harness"] }
+audit = { path = "../audit", features = ["test_fault_hooks"] }
+security = { path = "../security", features = ["test_hooks"] }

@@ -19,7 +19,7 @@ use mm::page_table::{
 };
 use x86_64::{
     structures::paging::page_table::PageTableEntry,
-    structures::paging::{PageTable, PageTableFlags},
+    structures::paging::{Page, PageTable, PageTableFlags},
     PhysAddr, VirtAddr,
 };
 
@@ -67,7 +67,7 @@ pub enum HardeningError {
 pub struct NxEnforcementSummary {
     /// Pages marked as R-X (text/code)
     pub text_rx_pages: usize,
-    /// Pages marked as R-- (rodata)
+    /// Pages marked as R-- (rodata and RELRO)
     pub ro_pages: usize,
     /// Pages marked as RW- with NX (data/bss)
     pub data_nx_pages: usize,
@@ -85,6 +85,8 @@ extern "C" {
     static kpti_text_end: u8;
     static rodata_start: u8;
     static rodata_end: u8;
+    static data_rel_ro_start: u8;
+    static data_rel_ro_end: u8;
     static kpti_data_start: u8;
     static kpti_data_end: u8;
     static data_start: u8;
@@ -111,6 +113,10 @@ static kpti_text_end: u8 = 0;
 static rodata_start: u8 = 0;
 #[cfg(not(target_os = "none"))]
 static rodata_end: u8 = 0;
+#[cfg(not(target_os = "none"))]
+static data_rel_ro_start: u8 = 0;
+#[cfg(not(target_os = "none"))]
+static data_rel_ro_end: u8 = 0;
 #[cfg(not(target_os = "none"))]
 static kpti_data_start: u8 = 0;
 #[cfg(not(target_os = "none"))]
@@ -272,7 +278,7 @@ pub fn cleanup_identity_map(
 /// This function walks the high-half kernel mappings and applies proper
 /// W^X permissions based on section type:
 /// - text: R-X (executable, read-only)
-/// - rodata: R-- (read-only, non-executable)
+/// - rodata and relocated data.rel.ro: R-- (read-only, non-executable)
 /// - data/bss: RW-NX (read-write, non-executable)
 ///
 /// # Arguments
@@ -312,6 +318,9 @@ pub fn enforce_nx_for_kernel(
     });
     let rodata = SectionRange::new(unsafe { &rodata_start as *const u8 as u64 }, unsafe {
         &rodata_end as *const u8 as u64
+    });
+    let relro = SectionRange::new(unsafe { &data_rel_ro_start as *const u8 as u64 }, unsafe {
+        &data_rel_ro_end as *const u8 as u64
     });
     let kpti_data = SectionRange::new(unsafe { &kpti_data_start as *const u8 as u64 }, unsafe {
         &kpti_data_end as *const u8 as u64
@@ -355,6 +364,8 @@ pub fn enforce_nx_for_kernel(
         }
         ensure_pte_range(VirtAddr::new(rodata.start), rodata.size(), frame_allocator)
             .map_err(map_error_to_hardening)?;
+        ensure_pte_range(VirtAddr::new(relro.start), relro.size(), frame_allocator)
+            .map_err(map_error_to_hardening)?;
         if kpti_data.size() > 0 {
             ensure_pte_range(
                 VirtAddr::new(kpti_data.start),
@@ -375,6 +386,13 @@ pub fn enforce_nx_for_kernel(
         }
         ensure_pte_range(VirtAddr::new(bss.start), bss.size(), frame_allocator)
             .map_err(map_error_to_hardening)?;
+    }
+
+    // The bootloader maps writable PT_LOAD pages RW+NX in the linear direct
+    // map too. Seal this alias before the image walk. Identity aliases were
+    // already restricted by cleanup_identity_map.
+    if relro.size() > 0 {
+        protect_relro_alias(&relro, phys_offset, frame_allocator)?;
     }
 
     unsafe {
@@ -420,6 +438,7 @@ pub fn enforce_nx_for_kernel(
                 &text,
                 &kpti_text,
                 &rodata,
+                &relro,
                 &kpti_data,
                 &data,
                 &kpti_bss,
@@ -432,6 +451,58 @@ pub fn enforce_nx_for_kernel(
             Ok(summary)
         })
     }
+}
+
+#[inline]
+fn relro_phys_start(relro: &SectionRange) -> Result<u64, HardeningError> {
+    const KERNEL_IMAGE_WINDOW_BYTES: u64 = 1u64 << 30;
+    let window_end = page_table::KERNEL_VIRT_BASE.saturating_add(KERNEL_IMAGE_WINDOW_BYTES);
+    if (relro.start & 0xFFF) != 0
+        || (relro.end & 0xFFF) != 0
+        || relro.end < relro.start
+        || relro.end > window_end
+    {
+        return Err(HardeningError::InvalidAddress);
+    }
+    relro
+        .start
+        .checked_sub(page_table::KERNEL_VIRT_BASE)
+        .ok_or(HardeningError::InvalidAddress)
+}
+
+/// The image window maps KERNEL_VIRT_BASE + physical address even under
+/// KASLR: the bootloader slides the physical and virtual bases together.
+fn protect_relro_alias(
+    relro: &SectionRange,
+    phys_offset: VirtAddr,
+    frame_allocator: &mut FrameAllocator,
+) -> Result<(), HardeningError> {
+    let phys_start = relro_phys_start(relro)?;
+    let alias = phys_offset + phys_start;
+    // SAFETY: pre-SMP, with the bootloader's active kernel mappings.
+    unsafe {
+        ensure_pte_range(alias, relro.size(), frame_allocator).map_err(map_error_to_hardening)?;
+        page_table::with_kernel_manager(phys_offset, |manager| {
+            for offset in (0..relro.size()).step_by(4096) {
+                let addr = alias + offset as u64;
+                let (phys, flags) = manager
+                    .translate_with_flags(addr)
+                    .ok_or(HardeningError::PageTableMissing("RELRO direct map"))?;
+                if phys.as_u64() != phys_start + offset as u64 {
+                    return Err(HardeningError::InconsistentTopology);
+                }
+                manager
+                    .update_flags(Page::containing_address(addr), read_only_nx(flags))
+                    .map_err(|_| HardeningError::InconsistentTopology)?;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[inline]
+fn read_only_nx(flags: PageTableFlags) -> PageTableFlags {
+    (flags | PageTableFlags::NO_EXECUTE) & !PageTableFlags::WRITABLE
 }
 
 /// Get child page table from a page table entry
@@ -484,7 +555,7 @@ impl SectionRange {
 /// FINAL permission based on the section it belongs to:
 ///
 /// - `.text`          -> R-X  (clear WRITABLE, clear NO_EXECUTE)
-/// - `.rodata`        -> R--  (clear WRITABLE, set NO_EXECUTE)
+/// - `.rodata` / `.data.rel.ro` -> R--  (clear WRITABLE, set NO_EXECUTE)
 /// - `.data` / `.bss` -> RW- + NX (set WRITABLE, set NO_EXECUTE)
 /// - everything else  -> NX, WRITABLE preserved (gaps, page-table frames, heap,
 ///                       stack — default deny-execute)
@@ -508,7 +579,7 @@ impl SectionRange {
 /// fault regardless of TLB state or slide. It is also strictly cheaper (one walk
 /// of the kernel PD, not five).
 ///
-/// `.text`/`.rodata`/`.data`/`.bss` were demoted to 4 KiB by `ensure_pte_range`
+/// All kernel sections were demoted to 4 KiB by `ensure_pte_range`
 /// before this runs, so any 2 MiB huge leaf still present here must be a
 /// non-section (gap/identity) region. A preflight pass verifies that and refuses
 /// (returns `Err` before mutating any PTE) if a section is somehow still mapped
@@ -525,6 +596,7 @@ fn apply_wxorx_single_pass(
     text: &SectionRange,
     kpti_text: &SectionRange,
     rodata: &SectionRange,
+    relro: &SectionRange,
     kpti_data: &SectionRange,
     data: &SectionRange,
     kpti_bss: &SectionRange,
@@ -544,6 +616,7 @@ fn apply_wxorx_single_pass(
             if section_overlaps(huge_start, huge_end, text)
                 || section_overlaps(huge_start, huge_end, kpti_text)
                 || section_overlaps(huge_start, huge_end, rodata)
+                || section_overlaps(huge_start, huge_end, relro)
                 || section_overlaps(huge_start, huge_end, kpti_data)
                 || section_overlaps(huge_start, huge_end, data)
                 || section_overlaps(huge_start, huge_end, kpti_bss)
@@ -596,10 +669,8 @@ fn apply_wxorx_single_pass(
                 new_flags.remove(PageTableFlags::WRITABLE);
                 new_flags.remove(PageTableFlags::NO_EXECUTE);
                 summary.text_rx_pages += 1;
-            } else if in_section(page_vaddr, rodata) {
-                // R--: read-only, non-executable.
-                new_flags.remove(PageTableFlags::WRITABLE);
-                new_flags.insert(PageTableFlags::NO_EXECUTE);
+            } else if in_section(page_vaddr, rodata) || in_section(page_vaddr, relro) {
+                new_flags = read_only_nx(old_flags);
                 summary.ro_pages += 1;
             } else if in_section(page_vaddr, kpti_data)
                 || in_section(page_vaddr, data)
@@ -892,7 +963,7 @@ fn is_mmio_page(vaddr: u64) -> bool {
             vaddr,
             vaddr.saturating_add(0x1000),
             fb_base,
-            fb_base + fb_size as u64,
+            fb_base.saturating_add(fb_size as u64),
         ) {
             return true;
         }
@@ -928,7 +999,12 @@ fn is_mmio_2mb_region(pd_base: u64) -> bool {
 
     // Check GOP framebuffer region (dynamically determined)
     if let Some((fb_base, fb_size)) = drivers::framebuffer::get_framebuffer_region() {
-        if overlaps(pd_base, pd_end, fb_base, fb_base + fb_size as u64) {
+        if overlaps(
+            pd_base,
+            pd_end,
+            fb_base,
+            fb_base.saturating_add(fb_size as u64),
+        ) {
             return true;
         }
     }
@@ -960,5 +1036,125 @@ fn map_error_to_hardening(err: MapError) -> HardeningError {
         MapError::InvalidRange => HardeningError::InvalidAddress,
         // Hardening never maps into the lower half through `map_page`.
         MapError::KernelOwned => HardeningError::InconsistentTopology,
+    }
+}
+
+#[cfg(all(test, not(target_os = "none")))]
+mod tests {
+    use super::*;
+
+    fn apply_test_layout(
+        pd: &mut PageTable,
+        phys_offset: VirtAddr,
+        relro: SectionRange,
+    ) -> Result<NxEnforcementSummary, HardeningError> {
+        let empty = SectionRange::new(0, 0);
+        let data = SectionRange::new(relro.end, relro.end + 4096);
+        let mut summary = NxEnforcementSummary {
+            text_rx_pages: 0,
+            ro_pages: 0,
+            data_nx_pages: 0,
+        };
+        apply_wxorx_single_pass(
+            pd,
+            phys_offset,
+            &empty,
+            &empty,
+            &empty,
+            &relro,
+            &empty,
+            &data,
+            &empty,
+            &empty,
+            &mut summary,
+        )?;
+        Ok(summary)
+    }
+
+    #[test]
+    fn relro_seals_only_its_pages_and_preserves_other_flags() {
+        let mut pd = PageTable::new();
+        let mut pt = PageTable::new();
+        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::GLOBAL;
+        // Model the direct map with the hosted PT at physical offset zero.
+        let offset = VirtAddr::from_ptr(&mut pt);
+        pd[7].set_addr(PhysAddr::new(0), PageTableFlags::PRESENT);
+        for i in 0..4 {
+            pt[i].set_addr(PhysAddr::new(i as u64 * 4096), flags);
+        }
+        let base = pd_base_vaddr(7);
+        let relro = SectionRange::new(base + 4096, base + 3 * 4096);
+        let summary = apply_test_layout(&mut pd, offset, relro).unwrap();
+        let rw_nx = flags | PageTableFlags::NO_EXECUTE;
+        assert_eq!(pt[0].flags(), rw_nx);
+        assert_eq!(pt[1].flags(), rw_nx - PageTableFlags::WRITABLE);
+        assert_eq!(pt[2].flags(), rw_nx - PageTableFlags::WRITABLE);
+        assert_eq!(pt[3].flags(), rw_nx);
+        assert_eq!(summary.ro_pages, 2);
+        assert_eq!(summary.data_nx_pages, 1);
+    }
+
+    #[test]
+    fn relro_rejects_an_unsplit_huge_page() {
+        let mut pd = PageTable::new();
+        let flags = PageTableFlags::PRESENT | PageTableFlags::HUGE_PAGE | PageTableFlags::WRITABLE;
+        pd[7].set_addr(PhysAddr::new(0), flags);
+        // Only RELRO overlaps this leaf. Mutable data starts in the next one.
+        let end = pd_base_vaddr(8);
+        let relro = SectionRange::new(end - 4096, end);
+        assert!(matches!(
+            apply_test_layout(&mut pd, VirtAddr::new(0), relro),
+            Err(HardeningError::UnsafeOperation(_))
+        ));
+        assert_eq!(pd[7].flags(), flags);
+    }
+
+    #[test]
+    fn relro_empty_section_leaves_neighbors_unchanged() {
+        let mut pd = PageTable::new();
+        let mut pt = PageTable::new();
+        let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+        let offset = VirtAddr::from_ptr(&mut pt);
+        pd[7].set_addr(PhysAddr::new(0), PageTableFlags::PRESENT);
+        pt[0].set_addr(PhysAddr::new(0), flags);
+        let base = pd_base_vaddr(7);
+        let empty_relro = SectionRange::new(base, base);
+        let summary = apply_test_layout(&mut pd, offset, empty_relro).unwrap();
+        assert_eq!(pt[0].flags(), flags | PageTableFlags::NO_EXECUTE);
+        assert_eq!(summary.ro_pages, 0);
+        assert_eq!(summary.data_nx_pages, 1);
+    }
+
+    #[test]
+    fn relro_phys_start_validates_alignment_and_kernel_window() {
+        let valid = SectionRange::new(
+            page_table::KERNEL_VIRT_BASE + 0x00d3_0000,
+            page_table::KERNEL_VIRT_BASE + 0x00d8_e000,
+        );
+        assert!(matches!(relro_phys_start(&valid), Ok(0x00d3_0000)));
+
+        let unaligned = SectionRange {
+            start: page_table::KERNEL_VIRT_BASE + 0x00d3_0010,
+            end: page_table::KERNEL_VIRT_BASE + 0x00d8_e000,
+        };
+        assert!(matches!(
+            relro_phys_start(&unaligned),
+            Err(HardeningError::InvalidAddress)
+        ));
+
+        let low = SectionRange::new(0x1000, 0x2000);
+        assert!(matches!(
+            relro_phys_start(&low),
+            Err(HardeningError::InvalidAddress)
+        ));
+
+        let past_window = SectionRange::new(
+            page_table::KERNEL_VIRT_BASE + (1u64 << 30) - 4096,
+            page_table::KERNEL_VIRT_BASE + (1u64 << 30) + 4096,
+        );
+        assert!(matches!(
+            relro_phys_start(&past_window),
+            Err(HardeningError::InvalidAddress)
+        ));
     }
 }

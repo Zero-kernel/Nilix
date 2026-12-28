@@ -7,7 +7,8 @@
 extern crate alloc;
 
 use crate::mount_namespace::namespace_accounting::{
-    NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError, NamespaceCreateStage,
+    NamespaceChargeSet, NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError,
+    NamespaceCreateStage, NamespaceKind,
 };
 use crate::{FileDescriptor, FileOps, SyscallError};
 use alloc::sync::Arc;
@@ -170,7 +171,33 @@ impl UtsNamespace {
     pub fn new_child(parent: Arc<UtsNamespace>) -> Result<Arc<Self>, UtsNsError> {
         Self::new_child_with_context(
             parent,
-            &NamespaceCreateContext::new(&UTS_NS_COUNT, &NEXT_UTS_NS_ID, MAX_UTS_NS_COUNT),
+            &NamespaceCreateContext::with_quota(
+                &UTS_NS_COUNT,
+                &NEXT_UTS_NS_ID,
+                MAX_UTS_NS_COUNT,
+                NamespaceKind::Uts,
+                NamespaceChargeSet::for_current_task(),
+            ),
+        )
+    }
+
+    /// Create a child UTS namespace charged against `creator_host_uid`,
+    /// `owner_user_ns`, and its ancestor user-namespace creators.
+    pub fn new_child_in_user_ns(
+        parent: Arc<UtsNamespace>,
+        owner_user_ns: &crate::user_namespace::UserNamespace,
+        creator_host_uid: u32,
+    ) -> Result<Arc<Self>, UtsNsError> {
+        let charge_set = NamespaceChargeSet::from_user_ns(owner_user_ns, creator_host_uid);
+        Self::new_child_with_context(
+            parent,
+            &NamespaceCreateContext::with_quota(
+                &UTS_NS_COUNT,
+                &NEXT_UTS_NS_ID,
+                MAX_UTS_NS_COUNT,
+                NamespaceKind::Uts,
+                charge_set,
+            ),
         )
     }
 
@@ -185,6 +212,7 @@ impl UtsNamespace {
         let (count_permit, id) = context.reserve_id().map_err(|error| match error {
             NamespaceCreateError::MaxCount => UtsNsError::MaxNamespaces,
             NamespaceCreateError::IdOverflow => UtsNsError::NamespaceIdOverflow,
+            NamespaceCreateError::OutOfMemory => UtsNsError::OutOfMemory,
         })?;
 
         context
@@ -330,6 +358,14 @@ pub fn init() -> Arc<UtsNamespace> {
 /// Create a new child UTS namespace (for CLONE_NEWUTS / unshare).
 pub fn clone_uts_namespace(parent: Arc<UtsNamespace>) -> Result<Arc<UtsNamespace>, UtsNsError> {
     UtsNamespace::new_child(parent)
+}
+
+pub fn clone_uts_namespace_in_user_ns(
+    parent: Arc<UtsNamespace>,
+    owner_user_ns: &crate::user_namespace::UserNamespace,
+    creator_host_uid: u32,
+) -> Result<Arc<UtsNamespace>, UtsNsError> {
+    UtsNamespace::new_child_in_user_ns(parent, owner_user_ns, creator_host_uid)
 }
 
 /// Get the root UTS namespace.
