@@ -456,6 +456,9 @@ impl PollWaitGuard {
 static TEST_DROP_PRE_DRAIN_ARMED: core::sync::atomic::AtomicBool =
     core::sync::atomic::AtomicBool::new(false);
 #[cfg(test)]
+static TEST_DROP_PRE_DRAIN_TARGET_SLOT: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(usize::MAX);
+#[cfg(test)]
 static TEST_DROP_PRE_DRAIN_SLOT: core::sync::atomic::AtomicUsize =
     core::sync::atomic::AtomicUsize::new(usize::MAX);
 #[cfg(test)]
@@ -468,7 +471,11 @@ impl Drop for PollWaitGuard {
         let prev = ACTIVE_POLL_WAITERS.fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0, "ACTIVE_POLL_WAITERS underflow");
         #[cfg(test)]
-        if TEST_DROP_PRE_DRAIN_ARMED.swap(false, Ordering::AcqRel) {
+        if TEST_DROP_PRE_DRAIN_TARGET_SLOT.load(Ordering::Acquire) == self.slot
+            && TEST_DROP_PRE_DRAIN_ARMED
+                .compare_exchange(true, false, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
             TEST_DROP_PRE_DRAIN_SLOT.store(self.slot, Ordering::Release);
             while !TEST_DROP_PRE_DRAIN_RELEASE.load(Ordering::Acquire) {
                 core::hint::spin_loop();
@@ -1903,12 +1910,14 @@ mod tests {
         notify_wait_key_direct(old_key);
 
         TEST_DROP_PRE_DRAIN_SLOT.store(usize::MAX, Ordering::Release);
+        TEST_DROP_PRE_DRAIN_TARGET_SLOT.store(reused_slot, Ordering::Release);
         TEST_DROP_PRE_DRAIN_RELEASE.store(false, Ordering::Release);
         TEST_DROP_PRE_DRAIN_ARMED.store(true, Ordering::Release);
         struct ResetHook;
         impl Drop for ResetHook {
             fn drop(&mut self) {
                 TEST_DROP_PRE_DRAIN_ARMED.store(false, Ordering::Release);
+                TEST_DROP_PRE_DRAIN_TARGET_SLOT.store(usize::MAX, Ordering::Release);
                 TEST_DROP_PRE_DRAIN_RELEASE.store(true, Ordering::Release);
             }
         }
@@ -1928,18 +1937,27 @@ mod tests {
             std::thread::yield_now();
         }
 
-        // While `t_drop` is paused strictly before `drain_wakeups()`, `reused_slot`
-        // must still be un-released in `FREE_POLL_SLOTS`, so a competing acquire
-        // gets a different slot and cannot collide with `reused_slot`.
-        let slot_still_reserved =
-            (FREE_POLL_SLOTS.lock()[reused_slot / 64] & (1u64 << (reused_slot % 64))) == 0;
-        let competing = PollWaitGuard::try_acquire(&[new_key]).expect("acquire competing slot");
-        let competing_slot = competing.slot;
-        drop(competing);
+        // Only probe competing acquisition if `t_drop` actually paused on
+        // `reused_slot`. On timeout, immediately disarm, release, join, and
+        // fail so the main thread can never deadlock inside a competing drop.
+        let (slot_still_reserved, competing_slot) = if paused_slot == reused_slot {
+            let reserved =
+                (FREE_POLL_SLOTS.lock()[reused_slot / 64] & (1u64 << (reused_slot % 64))) == 0;
+            let competing = PollWaitGuard::try_acquire(&[new_key]).expect("acquire competing slot");
+            let cslot = competing.slot;
+            drop(competing);
+            (reserved, Some(cslot))
+        } else {
+            TEST_DROP_PRE_DRAIN_ARMED.store(false, Ordering::Release);
+            (false, None)
+        };
 
-        // Always release `t_drop` and join before asserting.
+        // Always disarm, release `t_drop`, and join before asserting.
+        TEST_DROP_PRE_DRAIN_ARMED.store(false, Ordering::Release);
+        TEST_DROP_PRE_DRAIN_TARGET_SLOT.store(usize::MAX, Ordering::Release);
         TEST_DROP_PRE_DRAIN_RELEASE.store(true, Ordering::Release);
-        t_drop.join().unwrap();
+        let drop_res = t_drop.join();
+        drop_res.unwrap();
 
         assert_eq!(paused_slot, reused_slot, "drop must pause on reused slot");
         assert!(
@@ -1947,7 +1965,8 @@ mod tests {
             "FREE_POLL_SLOTS must keep slot reserved across drain_wakeups()"
         );
         assert_ne!(
-            competing_slot, reused_slot,
+            competing_slot,
+            Some(reused_slot),
             "competing waiter must not reuse slot before old guard drains wakeups"
         );
 

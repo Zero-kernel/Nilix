@@ -3932,30 +3932,146 @@ pub(crate) fn find_child_leaf_in_parent_unlocked(
     }
 }
 
-/// Recover a verified `(parent_dir, leaf)` for non-directory `child` inside
-/// `mount` when an empty-path destination FD (`O_RDONLY` with IMA disabled) did
-/// not retain `offset.parent_dir()`. Bounded BFS from `mount.root_inode()` over
-/// the same filesystem (`fs_id`), cycle-safe via visited directory inode numbers.
+/// Outcome of recovering the covered `(parent_dir, leaf)` identity for a
+/// non-directory empty-path mount destination.
+pub(crate) enum ParentLeafSearch {
+    Found(Arc<dyn Inode>, crate::traits::PinnedLeafName),
+    /// Destination inode is not linked anywhere in the searched scope (e.g., unlinked FD).
+    NotFound,
+    /// Destination inode has multiple hard links without a verified pinned `(parent, leaf)`.
+    Ambiguous,
+    /// Bounded directory search exhausted its directory budget before finding the destination.
+    LimitExceeded,
+}
+
+#[cfg(test)]
+pub(crate) static TEST_PARENT_SEARCH_MAX_DIRS: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+
+/// Scan `parent_dir` for a unique verified directory entry resolving to `child`.
+/// Distinguishes a single unambiguous match from `NotFound` and `Ambiguous`
+/// (multiple hard links to `child` inside `parent_dir`).
+pub(crate) fn find_unique_child_leaf_in_parent_unlocked(
+    mount: &Arc<Mount>,
+    parent_dir: &Arc<dyn Inode>,
+    child: &Arc<dyn Inode>,
+) -> Result<ParentLeafSearch, FsError> {
+    if !parent_dir.is_dir() {
+        return Ok(ParentLeafSearch::NotFound);
+    }
+    let child_fs_id = child.fs_id();
+    let child_ino = child.ino();
+    if parent_dir.fs_id() != child_fs_id {
+        return Ok(ParentLeafSearch::NotFound);
+    }
+    let blocking = mount.fs.is_userspace_blocking();
+    let scan_dir = match parent_dir.open_dir_scan(parent_dir) {
+        Ok(dir) => dir,
+        Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => return Err(err),
+        Err(_) => return Ok(ParentLeafSearch::NotFound),
+    };
+    let mut offset = 0usize;
+    let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
+    let mut found: Option<crate::traits::PinnedLeafName> = None;
+    loop {
+        match scan_dir.readdir(offset) {
+            Ok(Some((next_off, entry))) => {
+                if !cycle.step(offset, next_off) {
+                    return Ok(ParentLeafSearch::LimitExceeded);
+                }
+                offset = next_off;
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                if blocking || entry.ino == child_ino || entry.ino == 0 || entry.ino == u64::MAX {
+                    match mount.fs.lookup(parent_dir, &entry.name) {
+                        Ok(resolved) => {
+                            if resolved.fs_id() == child_fs_id && resolved.ino() == child_ino {
+                                let Some(leaf) =
+                                    crate::traits::PinnedLeafName::from_path(&entry.name)
+                                else {
+                                    return Ok(ParentLeafSearch::LimitExceeded);
+                                };
+                                if found.is_some() {
+                                    return Ok(ParentLeafSearch::Ambiguous);
+                                }
+                                found = Some(leaf);
+                            }
+                        }
+                        Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => {
+                            return Err(err);
+                        }
+                        Err(FsError::NotFound) => continue,
+                        Err(_) => continue,
+                    }
+                }
+            }
+            Ok(None) => {
+                return Ok(match found {
+                    Some(leaf) => ParentLeafSearch::Found(Arc::clone(parent_dir), leaf),
+                    None => ParentLeafSearch::NotFound,
+                });
+            }
+            Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => return Err(err),
+            Err(_) => return Ok(ParentLeafSearch::NotFound),
+        }
+    }
+}
+
+/// Recover a unique verified `(parent_dir, leaf)` for non-directory `child`
+/// inside `mount` when an empty-path destination FD (`O_RDONLY` with IMA
+/// disabled) did not retain a valid `(parent_dir, parent_leaf)`.
+///
+/// Rejects unlinked inodes (`NotFound`), multi-hard-link inodes without a
+/// pinned entry (`Ambiguous`), and search-budget exhaustion (`LimitExceeded`)
+/// so callers never silently publish an untracked or wrongly-aliased mount.
 pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
     mount: &Arc<Mount>,
     child: &Arc<dyn Inode>,
-) -> Result<Option<(Arc<dyn Inode>, crate::traits::PinnedLeafName)>, FsError> {
+) -> Result<ParentLeafSearch, FsError> {
     if child.is_dir() {
-        return Ok(None);
+        return Ok(ParentLeafSearch::NotFound);
     }
     let root = mount.root_inode();
     let child_fs_id = child.fs_id();
     let child_ino = child.ino();
     if !root.is_dir() || root.fs_id() != child_fs_id {
-        return Ok(None);
+        return Ok(ParentLeafSearch::NotFound);
     }
-    const MAX_SCAN_DIRS: usize = 512;
+    match child.stat() {
+        Ok(st) => {
+            if st.nlink == 0 {
+                return Ok(ParentLeafSearch::NotFound);
+            }
+            if st.nlink > 1 {
+                return Ok(ParentLeafSearch::Ambiguous);
+            }
+        }
+        Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => return Err(err),
+        Err(FsError::NotFound | FsError::Stale) => return Ok(ParentLeafSearch::NotFound),
+        Err(_) => {}
+    }
+    const DEFAULT_MAX_SCAN_DIRS: usize = 512;
+    #[cfg(test)]
+    let max_scan_dirs = {
+        let override_limit = TEST_PARENT_SEARCH_MAX_DIRS.load(Ordering::Acquire);
+        if override_limit > 0 {
+            override_limit
+        } else {
+            DEFAULT_MAX_SCAN_DIRS
+        }
+    };
+    #[cfg(not(test))]
+    let max_scan_dirs = DEFAULT_MAX_SCAN_DIRS;
+
     let blocking = mount.fs.is_userspace_blocking();
     let mut queue: mm::AdmittedVec<Arc<dyn Inode>> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
     let mut visited: mm::AdmittedSet<u64> = mm::AdmittedSet::new(mm::HeapClass::Vfs);
     visited.try_insert(root.ino()).map_err(|_| FsError::NoMem)?;
     queue.try_push(root).map_err(|_| FsError::NoMem)?;
     let mut cursor = 0usize;
+    let mut hit_limit = false;
+    let mut found: Option<(Arc<dyn Inode>, crate::traits::PinnedLeafName)> = None;
     while cursor < queue.len() {
         let dir = Arc::clone(&queue.as_slice()[cursor]);
         cursor += 1;
@@ -3970,6 +4086,7 @@ pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
             match scan_dir.readdir(offset) {
                 Ok(Some((next_off, entry))) => {
                     if !cycle.step(offset, next_off) {
+                        hit_limit = true;
                         break;
                     }
                     offset = next_off;
@@ -3980,30 +4097,42 @@ pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
                         || entry.ino == child_ino
                         || entry.ino == 0
                         || entry.ino == u64::MAX;
-                    let maybe_dir = queue.len() < MAX_SCAN_DIRS
-                        && (blocking
-                            || entry.file_type == crate::types::FileType::Directory
-                            || entry.ino == 0
-                            || entry.ino == u64::MAX);
+                    let maybe_dir = blocking
+                        || entry.file_type == crate::types::FileType::Directory
+                        || entry.ino == 0
+                        || entry.ino == u64::MAX;
                     if !maybe_child && !maybe_dir {
                         continue;
                     }
                     match mount.fs.lookup(&dir, &entry.name) {
                         Ok(resolved) => {
                             if resolved.fs_id() == child_fs_id && resolved.ino() == child_ino {
-                                if let Some(leaf) =
+                                let Some(leaf) =
                                     crate::traits::PinnedLeafName::from_path(&entry.name)
-                                {
-                                    return Ok(Some((dir, leaf)));
+                                else {
+                                    return Ok(ParentLeafSearch::LimitExceeded);
+                                };
+                                if found.is_some() {
+                                    return Ok(ParentLeafSearch::Ambiguous);
                                 }
-                            } else if resolved.is_dir()
-                                && resolved.fs_id() == child_fs_id
-                                && queue.len() < MAX_SCAN_DIRS
-                                && visited
-                                    .try_insert(resolved.ino())
-                                    .map_err(|_| FsError::NoMem)?
-                            {
-                                queue.try_push(resolved).map_err(|_| FsError::NoMem)?;
+                                found = Some((Arc::clone(&dir), leaf));
+                                // When `nlink == 1` was verified on a non-blocking FS,
+                                // a single match is unique and we can return early.
+                                if !blocking {
+                                    let (p, l) = found.take().unwrap();
+                                    return Ok(ParentLeafSearch::Found(p, l));
+                                }
+                            } else if resolved.is_dir() && resolved.fs_id() == child_fs_id {
+                                if !visited.contains(&resolved.ino()) {
+                                    if queue.len() < max_scan_dirs {
+                                        visited
+                                            .try_insert(resolved.ino())
+                                            .map_err(|_| FsError::NoMem)?;
+                                        queue.try_push(resolved).map_err(|_| FsError::NoMem)?;
+                                    } else {
+                                        hit_limit = true;
+                                    }
+                                }
                             }
                         }
                         Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => {
@@ -4019,7 +4148,13 @@ pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
             }
         }
     }
-    Ok(None)
+    if let Some((dir, leaf)) = found {
+        Ok(ParentLeafSearch::Found(dir, leaf))
+    } else if hit_limit {
+        Ok(ParentLeafSearch::LimitExceeded)
+    } else {
+        Ok(ParentLeafSearch::NotFound)
+    }
 }
 
 pub(crate) fn walk_landlock_ancestors(

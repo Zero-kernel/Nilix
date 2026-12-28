@@ -393,12 +393,15 @@ type SchedulerCleanupCallback = fn(ProcessId, u64);
 /// `(pid, generation)` (mirrors RF178-33 / P1-B scheduler cleanup).
 type IpcCleanupCallback = fn(ProcessId, ProcessId, cap::NamespaceId, u64); // (pid, tgid, ipc_ns_id, generation)
 
-/// Exit-time robust-futex callback. The process subsystem invokes this once
-/// after publishing `Zombie`, while the dying task's address space is still
-/// retained. The callback receives the generation-bound identity plus the TID
-/// as observed in the task's owning PID namespace (captured before teardown
-/// detaches that namespace chain), so the userspace owner word can be matched
-/// without leaking or guessing a global PID.
+/// Exit-time robust-futex callback. Normally invoked immediately after
+/// publishing `Zombie`; for PID 1, `terminate_process()` invokes it earlier—
+/// strictly after `claim_exit_locked()` publishes `teardown_claimed` and
+/// strictly before dirty `MAP_SHARED` harvest and `invoke_vfs_shutdown_sync()`—
+/// while the dying task's address space is still retained. The callback
+/// receives the generation-bound identity plus the TID as observed in the
+/// task's owning PID namespace (captured before teardown detaches that
+/// namespace chain), so the userspace owner word can be matched without leaking
+/// or guessing a global PID.
 pub type RobustFutexCleanupCallback = fn(ProcessId, ProcessId, u64, ProcessId); // (pid, tgid, generation, owner_tid)
 
 /// identity-bound token for a pre-staged scheduler admission.
@@ -25951,10 +25954,12 @@ fn notify_ipc_process_cleanup(
     }
 }
 
-/// Invoke the robust-futex walker after a task publishes `Zombie`. No PCB lock
-/// is held here; the callback may snapshot user-memory metadata and temporarily
-/// switch to the target address space. A missing callback is a safe no-op during
-/// early boot, before the IPC subsystem has registered its implementation.
+/// Invoke the robust-futex walker during exit teardown (immediately after
+/// publishing `Zombie` for normal tasks, or after `claim_exit_locked()` and
+/// before `invoke_vfs_shutdown_sync()` for PID 1). No PCB lock is held here;
+/// the callback may snapshot user-memory metadata and temporarily switch to the
+/// target address space. A missing callback is a safe no-op during early boot,
+/// before the IPC subsystem has registered its implementation.
 fn notify_robust_futex_cleanup(
     pid: ProcessId,
     tgid: ProcessId,
@@ -28618,27 +28623,15 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // still `Running` and schedulable (with `teardown_claimed == true`),
             // so neither user-mode nor kernel-exit writes to shared file
             // mappings can be stranded after `invoke_vfs_shutdown_sync()`.
-            let (p1_has_robust, p1_clear_child_tid, p1_gen, p1_owner_tid, p1_mm_space) = {
-                let proc = process.lock();
-                let owner_tid = crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
-                    .unwrap_or(pid);
-                (
-                    proc.robust_list_head != 0,
-                    proc.clear_child_tid,
-                    proc.generation,
-                    owner_tid,
-                    proc.memory_space,
-                )
-            };
-            if p1_has_robust {
-                notify_robust_futex_cleanup(pid, tgid, p1_gen, p1_owner_tid);
-                process.lock().robust_list_head = 0;
-            }
-            if p1_clear_child_tid != 0 && p1_mm_space != 0 {
-                perform_exit_clear_child_tid(&process, pid, tgid, p1_clear_child_tid, p1_mm_space);
-            }
-            harvest_and_stage_dirty_shared_mappings_for_exit(&process);
-            crate::syscall::invoke_vfs_shutdown_sync();
+            run_pid1_pre_zombie_flush_with(
+                &process,
+                pid,
+                tgid,
+                notify_robust_futex_cleanup,
+                perform_exit_clear_child_tid,
+                harvest_and_stage_dirty_shared_mappings_for_exit,
+                crate::syscall::invoke_vfs_shutdown_sync,
+            );
         }
         {
             let mut proc = process.lock();
@@ -33186,6 +33179,44 @@ impl DeferredProcessTeardown {
     }
 }
 
+/// Execute PID 1's pre-Zombie durability sequence in strict order:
+/// 1. `robust_list` cleanup (clearing `robust_list_head` afterward so the
+///    post-Zombie path skips a second walk),
+/// 2. `clear_child_tid` zeroing + futex wake,
+/// 3. dirty `MAP_SHARED` PTE harvest & page-cache staging,
+/// 4. VFS shutdown durability sweep (`invoke_vfs_shutdown_sync`).
+fn run_pid1_pre_zombie_flush_with(
+    process: &ProcessArc,
+    pid: ProcessId,
+    tgid: ProcessId,
+    mut on_robust: impl FnMut(ProcessId, ProcessId, u64, ProcessId),
+    mut on_clear_tid: impl FnMut(&ProcessArc, ProcessId, ProcessId, u64, usize),
+    mut on_harvest: impl FnMut(&ProcessArc),
+    mut on_sync: impl FnMut(),
+) {
+    let (p1_has_robust, p1_clear_child_tid, p1_gen, p1_owner_tid, p1_mm_space) = {
+        let proc = process.lock();
+        let owner_tid =
+            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(pid);
+        (
+            proc.robust_list_head != 0,
+            proc.clear_child_tid,
+            proc.generation,
+            owner_tid,
+            proc.memory_space,
+        )
+    };
+    if p1_has_robust {
+        on_robust(pid, tgid, p1_gen, p1_owner_tid);
+        process.lock().robust_list_head = 0;
+    }
+    if p1_clear_child_tid != 0 && p1_mm_space != 0 {
+        on_clear_tid(process, pid, tgid, p1_clear_child_tid, p1_mm_space);
+    }
+    on_harvest(process);
+    on_sync();
+}
+
 /// Clear `clear_child_tid` in `process`'s address space and wake one futex
 /// waiter on success. Used both on the normal post-Zombie exit path and on
 /// PID 1's pre-Zombie flush path (strictly before dirty `MAP_SHARED` harvest
@@ -33354,7 +33385,7 @@ pub(crate) fn current_task_is_runnable_for_sleepable_drain() -> bool {
     .unwrap_or(false)
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "host_harness", not(target_os = "none")))]
 fn test_pid_placeholder() -> &'static ProcessArc {
     // Never dropped, so that filling a slot does not free it under the table lock.
     static PLACEHOLDER: spin::Once<ProcessArc> = spin::Once::new();
@@ -33366,8 +33397,8 @@ fn test_pid_placeholder() -> &'static ProcessArc {
     })
 }
 
-#[cfg(test)]
-pub(crate) fn insert_process_for_test(pid: ProcessId, proc_arc: ProcessArc) {
+#[cfg(any(test, feature = "host_harness", not(target_os = "none")))]
+pub fn insert_process_for_test(pid: ProcessId, proc_arc: ProcessArc) {
     let placeholder = test_pid_placeholder();
     let displaced = {
         let mut table = PROCESS_TABLE.lock();
@@ -33387,8 +33418,8 @@ pub(crate) fn insert_process_for_test(pid: ProcessId, proc_arc: ProcessArc) {
     drop(displaced);
 }
 
-#[cfg(test)]
-pub(crate) fn remove_process_for_test(pid: ProcessId, expected: &ProcessArc) {
+#[cfg(any(test, feature = "host_harness", not(target_os = "none")))]
+pub fn remove_process_for_test(pid: ProcessId, expected: &ProcessArc) {
     let removed = {
         let mut table = PROCESS_TABLE.lock();
         if pid < table.len()
@@ -34933,8 +34964,8 @@ fn oom_resident_pages(state: &MmState) -> u64 {
 /// Each slot gets a placeholder that every scan skips. Empty slots would not be
 /// safe: when a process of another test goes away and all slots are empty,
 /// `reclaim_empty_process_table` frees the whole table.
-#[cfg(test)]
-pub(crate) fn reserve_test_pids<const N: usize>() -> [ProcessId; N] {
+#[cfg(any(test, feature = "host_harness", not(target_os = "none")))]
+pub fn reserve_test_pids<const N: usize>() -> [ProcessId; N] {
     let placeholder = test_pid_placeholder();
     let mut table = PROCESS_TABLE.write();
     while table.len() < 2 {
@@ -37677,6 +37708,64 @@ mod cap_clone_reconcile_tests {
         stop.store(true, Ordering::Release);
         mutator.join().expect("join mutator");
         drop(shared_cap_table);
+    }
+
+    #[test]
+    fn pid1_pre_zombie_flush_orders_exit_writes_before_shared_harvest_and_sync() {
+        mm::publish_heap_budgets();
+        let pcb = Process::try_new_pcb(
+            1,
+            0,
+            ProcessNameSnapshot::from_parts("init-order-test", ""),
+            120,
+        )
+        .expect("alloc init test pcb");
+        {
+            let mut p = pcb.lock();
+            p.state = ProcessState::Running;
+            p.teardown_claimed.store(true, Ordering::Release);
+            p.memory_space = 0x5000;
+            p.robust_list_head = 0x7000_0000;
+            p.clear_child_tid = 0x7000_1000;
+        }
+
+        let mut stages: alloc::vec::Vec<&'static str> = alloc::vec::Vec::new();
+        run_pid1_pre_zombie_flush_with(
+            &pcb,
+            1,
+            1,
+            |pid, tgid, _gen, owner_tid| {
+                assert_eq!((pid, tgid, owner_tid), (1, 1, 1));
+                assert!(pcb.lock().teardown_claimed.load(Ordering::Acquire));
+                assert_eq!(pcb.lock().state, ProcessState::Running);
+                stages.push("robust");
+            },
+            |proc_arc, pid, tgid, ctid, mm_space| {
+                assert_eq!((pid, tgid, ctid, mm_space), (1, 1, 0x7000_1000, 0x5000));
+                assert_eq!(
+                    proc_arc.lock().robust_list_head,
+                    0,
+                    "robust_list_head must be cleared immediately after robust cleanup"
+                );
+                proc_arc.lock().clear_child_tid = 0;
+                stages.push("clear_tid");
+            },
+            |proc_arc| {
+                assert_eq!(proc_arc.lock().robust_list_head, 0);
+                assert_eq!(proc_arc.lock().clear_child_tid, 0);
+                stages.push("harvest");
+            },
+            || {
+                stages.push("sync");
+            },
+        );
+        assert_eq!(
+            stages.as_slice(),
+            &["robust", "clear_tid", "harvest", "sync"],
+            "PID 1 exit-time writes must precede shared-mapping harvest and shutdown sync"
+        );
+        assert_eq!(pcb.lock().robust_list_head, 0);
+        assert_eq!(pcb.lock().clear_child_tid, 0);
     }
 }
 

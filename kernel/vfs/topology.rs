@@ -29,6 +29,18 @@ static DIR_META_GEN: AtomicU64 = AtomicU64::new(1);
 /// pivot_root, direct `setup()`, or unlocked-fs notification) is active so
 /// in-transaction `resolve_at` calls do not repopulate `dcache`/`icache`.
 static UNTARGETED_WRITE_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Count of in-flight userspace-blocking filesystem mutations (FUSE unlink /
+/// rename / create / etc.) executing outside `TOPOLOGY`. Maintained by
+/// [`unlocked_for_userspace_fs`] and [`WriteGuard::drop`] strictly across the
+/// blocking RPC and subsequent [`notify_unlocked_mutation`] so commit-time
+/// checks (such as single-file `move_mount`) can detect both completed
+/// mutations (`STRUCTURAL_SEQ`) and still-in-flight RPCs.
+static INFLIGHT_UNLOCKED_MUTATIONS: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+pub(crate) fn has_inflight_unlocked_mutations() -> bool {
+    INFLIGHT_UNLOCKED_MUTATIONS.load(Ordering::Acquire) != 0
+}
 
 #[inline]
 pub(crate) fn is_untargeted_write_active() -> bool {
@@ -108,6 +120,7 @@ pub(crate) struct WriteGuard {
     lock: Option<RwLockWriteGuard<'static, ()>>,
     structural: bool,
     untargeted_cache_flush: bool,
+    tracks_unlocked_mutation: bool,
     prev_structural_seq: u64,
     deferred: Mutex<[Option<(usize, Arc<dyn DeferredDrain>)>; 8]>,
 }
@@ -142,6 +155,7 @@ pub(crate) fn write() -> WriteGuard {
         lock: Some(lock),
         structural: true,
         untargeted_cache_flush: true,
+        tracks_unlocked_mutation: false,
         prev_structural_seq,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
@@ -162,6 +176,7 @@ pub(crate) fn write_targeted() -> WriteGuard {
         lock: Some(lock),
         structural: true,
         untargeted_cache_flush: false,
+        tracks_unlocked_mutation: false,
         prev_structural_seq,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
@@ -180,6 +195,7 @@ pub(crate) fn write_inode_metadata() -> WriteGuard {
         lock: Some(lock),
         structural: false,
         untargeted_cache_flush: false,
+        tracks_unlocked_mutation: false,
         prev_structural_seq,
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
@@ -190,10 +206,13 @@ pub(crate) fn write_inode_metadata() -> WriteGuard {
 /// Callers MUST invoke [`notify_unlocked_mutation`] after the FUSE RPC finishes
 /// to advance `TOPOLOGY_SEQ` / `STRUCTURAL_SEQ` and flush `OPEN_PATH_CACHE`.
 pub(crate) fn unlocked_for_userspace_fs() -> WriteGuard {
+    // Only live callers count, at most one per task. lint-fetch-add: allow
+    INFLIGHT_UNLOCKED_MUTATIONS.fetch_add(1, Ordering::AcqRel);
     WriteGuard {
         lock: None,
         structural: false,
         untargeted_cache_flush: false,
+        tracks_unlocked_mutation: true,
         prev_structural_seq: STRUCTURAL_SEQ.load(Ordering::Acquire),
         deferred: Mutex::new(core::array::from_fn(|_| None)),
     }
@@ -384,6 +403,10 @@ impl Drop for WriteGuard {
                 STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
             }
             drop(lock);
+        }
+        if self.tracks_unlocked_mutation {
+            let prev = INFLIGHT_UNLOCKED_MUTATIONS.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "INFLIGHT_UNLOCKED_MUTATIONS underflow");
         }
         for owner in self.deferred.get_mut().iter_mut() {
             if let Some((_, owner)) = owner.take() {

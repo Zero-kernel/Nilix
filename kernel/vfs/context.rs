@@ -962,18 +962,25 @@ impl OperationContext {
         Ok(())
     }
 
-    /// Return `true` if `proc_arc` / `slot_pid` is the live process that owns
-    /// this `OperationContext` snapshot.
-    #[inline]
-    pub(crate) fn matches_process_slot(
+    /// Resolve the owning process's shared `Arc<FsContextHandle>` while the
+    /// caller already holds `PROCESS_TABLE.read()` (canonical `PROCESS_TABLE ->
+    /// PCB` lock order). Tracking the `FsContextHandle` pointer rather than a
+    /// single PCB slot ensures `CLONE_FS` siblings sharing the same handle are
+    /// detected even when an earlier slot in `PROCESS_TABLE` rebounds the
+    /// handle first.
+    pub(crate) fn resolve_fs_handle_under_table(
         &self,
-        proc_arc: &ProcessArc,
-        slot_pid: kernel_core::ProcessId,
-    ) -> bool {
+        table: &[Option<ProcessArc>],
+    ) -> Option<Arc<kernel_core::fs_context::FsContextHandle>> {
         if let Some(p) = self.process.as_ref() {
-            Arc::ptr_eq(p, proc_arc)
+            Some(Arc::clone(&p.lock().fs))
+        } else if let Some(pid) = self.snapshot_pid {
+            table
+                .get(pid)
+                .and_then(|slot| slot.as_ref())
+                .map(|p| Arc::clone(&p.lock().fs))
         } else {
-            self.snapshot_pid == Some(slot_pid)
+            None
         }
     }
 
