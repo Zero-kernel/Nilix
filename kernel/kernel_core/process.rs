@@ -9097,6 +9097,13 @@ pub const MAX_UNRESOLVED_WEIGHT_SEGS: usize = 4;
 pub struct UnresolvedWeightSeg {
     pub start_ns: u64,
     pub end_ns: u64,
+    /// Excess pre-zero physical duration (`delta_ns.saturating_sub(end_ns)`)
+    /// captured when `delta_ns > end_ns` so buffered pre-sample segments
+    /// preserve atomic saved-lag replay, exact same-weight rounding, and single
+    /// saturation clamping identically to the scalar staged path
+    /// (`A19-2 / A19-4 / B19-04`). Stored out-of-line in `.bss` `ExecAcctExt`
+    /// with zero impact on `size_of::<Process>()`.
+    pub pre_zero_ns: u64,
     pub cgroup_id: u64,
     pub target_gen: u64,
     pub pub_seq: u64,
@@ -9115,6 +9122,7 @@ impl UnresolvedWeightSeg {
         Self {
             start_ns: 0,
             end_ns: 0,
+            pre_zero_ns: 0,
             cgroup_id: 0,
             target_gen: 0,
             pub_seq: 0,
