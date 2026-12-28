@@ -30027,6 +30027,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
     bump_fs_ctx_mutation_seq();
     let mut teardown_completed = false;
     let mut is_pid1_group_exit = false;
+    let mut pid1_group_exiting = false;
     let mut pid1_vfs_synced_pre_zombie = false;
     let mut pid1_group_exit_code = exit_code;
     if let Some(process) = get_process(pid) {
@@ -30282,6 +30283,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             }
             if tgid == 1 && last_live {
                 is_pid1_group_exit = true;
+                pid1_group_exiting =
+                    proc.thread_group.exiting.load(Ordering::Acquire) || proc.group_fatal;
                 let (grp_sig, _) = proc.thread_group.coredump_outcome();
                 pid1_group_exit_code = compute_pid1_group_exit_code(
                     exit_code,
@@ -30618,14 +30621,18 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // Keep PID 1 completion oracles and abnormal exits always
         // logged; downgrade routine non-init clean exits to Debug to eliminate
         // IRQ-masked global serial spinlock contention on thread-churn bursts.
-        // For thread group 1, reserve BOTH canonical completion lines
-        // (`Process 1 exited with code <N>` and `Process 1 terminated with
-        // exit code <N>`) strictly for the last-live group exit (matching
-        // `CI-EXIT pid=1 code=<N>`) so an early normal leader exit followed by
-        // a late-fatal sibling never emits conflicting CI evidence while every
-        // boot/SMP/mitigation gate observes the exact expected completion lines.
+        // For thread group 1, reserve canonical completion markers strictly for
+        // the last-live group exit (matching `CI-EXIT pid=1 code=<N>`):
+        // - `sys_exit` (non-group-exiting) init binaries (`QEMU / boot and SMP`,
+        //   `SMP 32-vCPU`) expect `Process 1 exited with code <N>` followed by
+        //   `Process 1 terminated with exit code <N>` (matching `origin/main`).
+        // - `sys_exit_group` / fatal-signal exits (musl/BusyBox/`perf_baseline`
+        //   /`musl_check`) must emit ONLY `Process 1 terminated with exit code <N>`
+        //   because `perf_baseline.py` and `qemu_run.py` require a single match.
         if is_pid1_group_exit {
-            klog_always!("Process 1 exited with code {}", pid1_group_exit_code);
+            if !pid1_group_exiting {
+                klog_always!("Process 1 exited with code {}", pid1_group_exit_code);
+            }
             klog_always!(
                 "Process 1 terminated with exit code {}",
                 pid1_group_exit_code
