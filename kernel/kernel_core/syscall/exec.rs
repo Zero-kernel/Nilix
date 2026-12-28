@@ -1834,7 +1834,7 @@ pub(super) fn exec_from_bytes(
             mm.fork_in_progress = false;
             mm.fork_inhibit = 0;
             mm.fork_waiters = 0;
-            mm.uffd_evict_inhibit = false;
+            mm.uffd_inhibit = 0;
             mm.brk_grow_resv_lo = 0;
             mm.brk_grow_resv_hi = 0;
             mm.stack_grow_pending_bytes = 0;

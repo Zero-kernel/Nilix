@@ -2694,7 +2694,7 @@ fn fork_prepare_child_state(
             fork_in_progress: false,
             fork_inhibit: 0,
             fork_waiters: 0,
-            uffd_evict_inhibit: false,
+            uffd_inhibit: 0,
             lazy_anon_cache_valid: false,
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,

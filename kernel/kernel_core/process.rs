@@ -4094,15 +4094,28 @@ impl SavedAuxv {
     }
 }
 
-/// RAII guard holding `MmState::uffd_evict_inhibit` across unlocked page-table
-/// teardown while preallocated live `userfaultfd` eviction capacity is active.
+/// Bit 7 of `MmState::uffd_inhibit`: an MM-scoped `UFFDIO_REGISTER`
+/// publication/copyout transaction is in flight. While set, no other
+/// descriptor may register/unregister or replace `mm.uffd_ranges`, no
+/// overlapping eviction may split the just-published entry, and closing a
+/// descriptor retains `uffd_ranges` capacity so copyout rollback is strictly
+/// allocation-free and single-entry.
+pub(crate) const UFFD_REG_IN_PROGRESS: u8 = 1 << 7;
+/// Bits 0..=6 of `MmState::uffd_inhibit`: count of active `UffdEvictGuard`s
+/// (either an exclusive overlapping live UFFD eviction or shared non-UFFD
+/// multi-step `munmap`/`MREMAP_FIXED` registration-inhibit guards).
+pub(crate) const UFFD_EVICT_INHIBIT_MASK: u8 = 0x7f;
+
+/// RAII guard holding an eviction slot in `MmState::uffd_inhibit` across
+/// unlocked page-table teardown or multi-step `munmap`/`MREMAP_FIXED`
+/// transactions.
 ///
-/// While `uffd_evict_inhibit > 0`, concurrent `UFFDIO_REGISTER`,
+/// While `uffd_inhibit != 0`, concurrent `UFFDIO_REGISTER`,
 /// `UFFDIO_UNREGISTER`, and competing UFFD-overlapping evictions fail closed
 /// with `EAGAIN`, and closing a `userfaultfd` descriptor detaches its ranges
-/// via `retain_capacity` without shrinking `mm.uffd_ranges`. This guarantees
-/// that pre-reserved split capacity and overlap/retirement bounds remain valid
-/// until [`MmState::commit_preallocated_uffd_range_removal`] completes.
+/// via `retain_capacity` without shrinking `mm.uffd_ranges`. On drop (outside
+/// `MmLock`), the guard decrements the eviction count and, when `uffd_inhibit`
+/// reaches `0`, detaches and releases any empty `mm.uffd_ranges` backing.
 #[must_use]
 pub struct UffdEvictGuard {
     mm_arc: Option<Arc<MmLock>>,
@@ -4113,6 +4126,11 @@ impl UffdEvictGuard {
     pub const fn empty() -> Self {
         Self { mm_arc: None }
     }
+
+    #[inline]
+    pub const fn is_armed(&self) -> bool {
+        self.mm_arc.is_some()
+    }
 }
 
 impl Drop for UffdEvictGuard {
@@ -4120,8 +4138,40 @@ impl Drop for UffdEvictGuard {
         if let Some(mm_arc) = self.mm_arc.take() {
             let retired_cap = {
                 let mut mm = mm_arc.lock();
-                mm.uffd_evict_inhibit = false;
-                mm.uffd_ranges.take_empty_capacity()
+                let count = mm.uffd_inhibit & UFFD_EVICT_INHIBIT_MASK;
+                mm.uffd_inhibit =
+                    (mm.uffd_inhibit & !UFFD_EVICT_INHIBIT_MASK) | count.saturating_sub(1);
+                if mm.uffd_inhibit == 0 {
+                    mm.uffd_ranges.take_empty_capacity()
+                } else {
+                    None
+                }
+            };
+            drop(retired_cap);
+        }
+    }
+}
+
+/// RAII guard holding `UFFD_REG_IN_PROGRESS` on `MmState::uffd_inhibit` across
+/// `UFFDIO_REGISTER` `copy_struct_out` and potential rollback so no other
+/// descriptor or eviction can consume rollback capacity or split the published
+/// entry before `copy_struct_out` settles.
+#[must_use]
+pub(crate) struct UffdRegisterMmGuard {
+    mm_arc: Option<Arc<MmLock>>,
+}
+
+impl Drop for UffdRegisterMmGuard {
+    fn drop(&mut self) {
+        if let Some(mm_arc) = self.mm_arc.take() {
+            let retired_cap = {
+                let mut mm = mm_arc.lock();
+                mm.uffd_inhibit &= !UFFD_REG_IN_PROGRESS;
+                if mm.uffd_inhibit == 0 {
+                    mm.uffd_ranges.take_empty_capacity()
+                } else {
+                    None
+                }
             };
             drop(retired_cap);
         }
@@ -4561,14 +4611,15 @@ pub struct MmState {
     /// cannot starve `fork()` into `EAGAIN`.
     pub fork_waiters: u16,
 
-    /// Active live `userfaultfd` eviction flag holding pre-reserved
-    /// split/wakeup/retirement capacity across an unlocked page-table teardown.
-    /// While `true`, concurrent `UFFDIO_REGISTER`, `UFFDIO_UNREGISTER`, and
-    /// competing UFFD-overlapping evictions fail closed with `EAGAIN`, and
-    /// closing a `userfaultfd` retains `uffd_ranges` backing capacity.
-    /// Stored as `bool` (fitting into existing `MmState` padding so `MmState`
-    /// remains within the 888-byte 1x boot `CoreProcess` budget).
-    pub(crate) uffd_evict_inhibit: bool,
+    /// Packed 1-byte `userfaultfd` transaction inhibit state (fits into
+    /// existing `MmState` padding so `MmState` stays within the 888-byte 1x
+    /// boot `CoreProcess` budget):
+    /// - Bit 7 (`UFFD_REG_IN_PROGRESS`): an MM-scoped `UFFDIO_REGISTER`
+    ///   publish/copyout/rollback transaction is active.
+    /// - Bits 0..=6 (`UFFD_EVICT_INHIBIT_MASK`): count of active
+    ///   `UffdEvictGuard`s protecting live eviction capacity or multi-step
+    ///   `munmap`/`MREMAP_FIXED` no-overlap invariants.
+    pub(crate) uffd_inhibit: u8,
 
     /// Cached count and upper-bound PT slot total of live non-PROT_NONE,
     /// non-shared lazy-anon VMAs in `mmap_regions` so `reserve_shared_fault_pt`
@@ -5015,15 +5066,63 @@ impl MmState {
             .any(|r| r.start < end && r.end > start && !r.uffd.is_closed())
     }
 
+    /// Returns `true` when any `UffdEvictGuard` or `UffdRegisterMmGuard` is
+    /// active on this address space.
+    #[inline]
+    pub fn has_uffd_inhibit(&self) -> bool {
+        self.uffd_inhibit != 0
+    }
+
+    /// Returns `true` when another non-UFFD multi-step `UffdEvictGuard` slot
+    /// is available in `uffd_inhibit` bits `0..=6`.
+    #[inline]
+    pub fn can_arm_uffd_evict_inhibit(&self) -> bool {
+        (self.uffd_inhibit & UFFD_EVICT_INHIBIT_MASK) < UFFD_EVICT_INHIBIT_MASK
+    }
+
+    /// Arm a shared registration-inhibit [`UffdEvictGuard`] for a multi-step
+    /// `munmap` or `MREMAP_FIXED` transaction whose preflight saw zero overlap
+    /// with `self.uffd_ranges`. Prevents concurrent `UFFDIO_REGISTER` from
+    /// introducing new registrations across unlocked sub-steps without blocking
+    /// concurrent disjoint non-UFFD evictions.
+    pub fn try_arm_uffd_register_inhibit(
+        &mut self,
+        mm_arc: &Arc<MmLock>,
+    ) -> Result<UffdEvictGuard, SyscallError> {
+        let count = self.uffd_inhibit & UFFD_EVICT_INHIBIT_MASK;
+        if count >= UFFD_EVICT_INHIBIT_MASK {
+            return Err(SyscallError::EAGAIN);
+        }
+        self.uffd_inhibit = (self.uffd_inhibit & !UFFD_EVICT_INHIBIT_MASK) | (count + 1);
+        Ok(UffdEvictGuard {
+            mm_arc: Some(Arc::clone(mm_arc)),
+        })
+    }
+
+    /// Arm the MM-scoped `UFFD_REG_IN_PROGRESS` bit as the final infallible
+    /// step of `UFFDIO_REGISTER` publication before releasing `MmLock`.
+    pub(crate) fn arm_uffd_register_mm_guard(
+        &mut self,
+        mm_arc: &Arc<MmLock>,
+    ) -> UffdRegisterMmGuard {
+        debug_assert_eq!(
+            self.uffd_inhibit, 0,
+            "UFFDIO_REGISTER publication requires uncontended uffd_inhibit == 0"
+        );
+        self.uffd_inhibit |= UFFD_REG_IN_PROGRESS;
+        UffdRegisterMmGuard {
+            mm_arc: Some(Arc::clone(mm_arc)),
+        }
+    }
+
     /// Prepare replacement `uffd_ranges` for `fast_ranges` AND preallocate
     /// in-place split/wakeup/retirement capacity for pairwise-disjoint
     /// `live_ranges` without mutating any existing registration on failure.
     ///
     /// - Returns `Ok(None)` without allocating when no range overlaps
     ///   `self.uffd_ranges`.
-    /// - Returns `Err(EAGAIN)` without mutating state when another live UFFD
-    ///   eviction holds `self.uffd_evict_inhibit > 0` and any requested range
-    ///   overlaps `self.uffd_ranges`.
+    /// - Returns `Err(EAGAIN)` without mutating state when `self.uffd_inhibit`
+    ///   is non-zero and any requested range overlaps `self.uffd_ranges`.
     /// - Returns `Err(ENOMEM)` on admission/allocation failure while leaving
     ///   `self.uffd_ranges` intact.
     pub fn try_prepare_remove_uffd_ranges(
@@ -5047,7 +5146,7 @@ impl MmState {
                 }
             }
         }
-        if self.uffd_evict_inhibit {
+        if self.has_uffd_inhibit() {
             let live_overlaps = live_ranges.iter().any(|&(start, end)| {
                 start < end
                     && self
@@ -5202,11 +5301,11 @@ impl MmState {
             None => mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
         };
         let guard = if prepared.arm_inhibit {
-            debug_assert!(
-                !self.uffd_evict_inhibit,
-                "overlapping live UFFD evictions must be serialized by uffd_evict_inhibit"
+            debug_assert_eq!(
+                self.uffd_inhibit, 0,
+                "overlapping live UFFD evictions must be serialized by uffd_inhibit"
             );
-            self.uffd_evict_inhibit = true;
+            self.uffd_inhibit = 1;
             UffdEvictGuard {
                 mm_arc: Some(Arc::clone(mm_arc)),
             }
@@ -5343,7 +5442,7 @@ impl MmState {
         if overlap_count == 0 {
             return Ok(UffdRemovalResult::empty());
         }
-        if self.uffd_evict_inhibit {
+        if self.has_uffd_inhibit() {
             return Err(SyscallError::EAGAIN);
         }
         let mut woken = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
@@ -5362,7 +5461,7 @@ impl MmState {
                 .map_err(|_| SyscallError::ENOMEM)?;
         }
         self.commit_preallocated_uffd_range_removal(start, end, uffd_id, &mut woken, &mut retired);
-        let retired_empty_cap = if reclaim_empty && !self.uffd_evict_inhibit {
+        let retired_empty_cap = if reclaim_empty && !self.has_uffd_inhibit() {
             self.uffd_ranges.take_empty_capacity()
         } else {
             None
@@ -5412,7 +5511,7 @@ impl MmState {
             return None;
         }
         self.uffd_ranges.retain_capacity(|r| r.uffd.id != uffd_id);
-        if !self.uffd_evict_inhibit {
+        if !self.has_uffd_inhibit() {
             self.uffd_ranges.take_empty_capacity()
         } else {
             None
@@ -6302,7 +6401,7 @@ impl MmState {
             fork_in_progress: false,
             fork_inhibit: 0,
             fork_waiters: 0,
-            uffd_evict_inhibit: false,
+            uffd_inhibit: 0,
             lazy_anon_cache_valid: true,
             lazy_anon_region_count: 0,
             lazy_pt_bound_slots: 0,
@@ -37712,7 +37811,7 @@ mod process_hotpath_tests {
                 mm.try_prepare_remove_uffd_ranges(&[], &oversized).err(),
                 Some(SyscallError::ENOMEM)
             );
-            assert!(!mm.uffd_evict_inhibit);
+            assert!(!mm.has_uffd_inhibit());
             assert_eq!(mm.uffd_ranges.len(), 3);
             assert_eq!(
                 (mm.uffd_ranges[0].start, mm.uffd_ranges[0].end),
@@ -37762,7 +37861,7 @@ mod process_hotpath_tests {
         };
         {
             let mm = mm_arc.lock();
-            assert!(mm.uffd_evict_inhibit);
+            assert!(mm.has_uffd_inhibit());
             assert_eq!(mm.uffd_ranges.len(), 3);
             assert_eq!(
                 (mm.uffd_ranges[0].start, mm.uffd_ranges[0].end),
@@ -37864,7 +37963,7 @@ mod process_hotpath_tests {
         drop(evict_guard);
         drop(live_retired);
         drop(live_woken);
-        assert!(!mm_arc.lock().uffd_evict_inhibit);
+        assert!(!mm_arc.lock().has_uffd_inhibit());
 
         // Standalone fallible `try_remove_uffd_range_collect` clears remaining
         // reg A pieces and returns empty backing capacity for out-of-lock drop.
@@ -37915,10 +38014,30 @@ mod process_hotpath_tests {
         drop(abort_guard);
         {
             let mm = mm_arc.lock();
-            assert!(!mm.uffd_evict_inhibit);
+            assert!(!mm.has_uffd_inhibit());
             assert!(mm.uffd_ranges.is_empty());
             assert_eq!(mm.uffd_ranges.capacity(), 0);
         }
+
+        // Initially-empty multi-step transactions can arm concurrent shared
+        // registration-inhibit guards without blocking each other while still
+        // rejecting concurrent UFFD registrations (`has_uffd_inhibit() == true`).
+        let g1 = mm_arc
+            .lock()
+            .try_arm_uffd_register_inhibit(&mm_arc)
+            .expect("arm first empty inhibit guard");
+        let g2 = mm_arc
+            .lock()
+            .try_arm_uffd_register_inhibit(&mm_arc)
+            .expect("arm second concurrent empty inhibit guard");
+        assert!(g1.is_armed());
+        assert!(g2.is_armed());
+        assert_eq!(mm_arc.lock().uffd_inhibit, 2);
+        drop(g1);
+        assert_eq!(mm_arc.lock().uffd_inhibit, 1);
+        assert!(mm_arc.lock().has_uffd_inhibit());
+        drop(g2);
+        assert!(!mm_arc.lock().has_uffd_inhibit());
     }
 
     #[test]

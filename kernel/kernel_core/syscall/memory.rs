@@ -7685,6 +7685,9 @@ fn sys_munmap_impl(
             let prepared_multi_uffd =
                 mm.try_prepare_remove_uffd_ranges(&[], clipped_uffd_ranges.as_slice())?;
             drop(clipped_uffd_ranges);
+            if prepared_multi_uffd.is_none() && !mm.can_arm_uffd_evict_inhibit() {
+                return Err(SyscallError::EAGAIN);
+            }
             let mut sub_vmas: mm::AdmittedVec<(usize, usize)> =
                 mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
             sub_vmas
@@ -7706,17 +7709,25 @@ fn sys_munmap_impl(
                         .map_err(|_| SyscallError::ENOMEM)?;
                 }
             }
+            // Always arm an `UffdEvictGuard` across the recursive sub-VMA loop
+            // (even when `uffd_ranges` was initially empty/disjoint) so no
+            // concurrent `UFFDIO_REGISTER` can introduce new registrations
+            // between sub-VMAs and force fallible preparation mid-unmap.
             let mut multi_uffd_tx = match prepared_multi_uffd {
                 Some(prepared) => {
                     let (_, _, woken, retired, evict_guard) =
                         mm.commit_prepared_uffd_removal(prepared, &mm_arc);
-                    Some(PreallocatedUffdTx {
+                    PreallocatedUffdTx {
                         woken,
                         retired,
                         _evict_guard: evict_guard,
-                    })
+                    }
                 }
-                None => None,
+                None => PreallocatedUffdTx {
+                    woken: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    retired: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    _evict_guard: mm.try_arm_uffd_register_inhibit(&mm_arc)?,
+                },
             };
             drop(mm);
             drop(proc);
@@ -7728,7 +7739,7 @@ fn sys_munmap_impl(
                     sub_len,
                     Some(&process),
                     false,
-                    multi_uffd_tx.as_mut(),
+                    Some(&mut multi_uffd_tx),
                 )?;
             }
             drop(multi_uffd_tx);
@@ -8007,7 +8018,11 @@ fn sys_munmap_impl(
                             &mut munmap_uffd_woken,
                             &mut munmap_uffd_retired,
                         );
-                        mm.uffd_ranges.take_empty_capacity()
+                        if !mm.has_uffd_inhibit() {
+                            mm.uffd_ranges.take_empty_capacity()
+                        } else {
+                            None
+                        }
                     }
                 } else {
                     None
@@ -8521,7 +8536,11 @@ fn sys_munmap_impl(
                     &mut munmap_uffd_woken,
                     &mut munmap_uffd_retired,
                 );
-                mm.uffd_ranges.take_empty_capacity()
+                if !mm.has_uffd_inhibit() {
+                    mm.uffd_ranges.take_empty_capacity()
+                } else {
+                    None
+                }
             }
         } else {
             None
@@ -8616,7 +8635,7 @@ fn sys_munmap_impl(
     drop(retired_empty_uffd);
     drop(munmap_uffd_retired);
     drop(_munmap_uffd_evict_guard);
-    if let Some(tx) = preallocated_uffd.as_deref_mut() {
+    if let Some(tx) = preallocated_uffd {
         tx.wake_and_clear_retaining_capacity();
     } else {
         for (uffd, ustart, uend) in munmap_uffd_woken.as_slice() {
@@ -13738,7 +13757,9 @@ pub(super) fn sys_mremap(
                     &mut mremap_uffd_woken,
                     &mut mremap_uffd_retired,
                 );
-                retired_empty_uffd = mm.uffd_ranges.take_empty_capacity();
+                if !mm.has_uffd_inhibit() {
+                    retired_empty_uffd = mm.uffd_ranges.take_empty_capacity();
+                }
             }
         } else {
             mm.mmap_regions
@@ -13771,7 +13792,9 @@ pub(super) fn sys_mremap(
                     &mut mremap_uffd_woken,
                     &mut mremap_uffd_retired,
                 );
-                retired_empty_uffd = mm.uffd_ranges.take_empty_capacity();
+                if !mm.has_uffd_inhibit() {
+                    retired_empty_uffd = mm.uffd_ranges.take_empty_capacity();
+                }
             } else if tx.new_len > tx.old_len {
                 if !mm.madv_flags.is_empty() {
                     let tail_mask = mm.query_madv_flags(tx.old_base.saturating_add(tx.old_len - 1));
@@ -15671,7 +15694,11 @@ fn evict_map_fixed_overlaps_with_uffd(
                         _evict_guard: evict_guard,
                     })
                 } else {
-                    None
+                    Some(PreallocatedUffdTx {
+                        woken: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                        retired: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                        _evict_guard: mm.try_arm_uffd_register_inhibit(&mm_arc)?,
+                    })
                 }
             } else {
                 None
@@ -15729,6 +15756,12 @@ fn evict_map_fixed_overlaps_with_uffd(
         )?;
         drop(fast_uffd_clip_ranges);
         drop(live_uffd_clip_ranges);
+        if prepared_uffd_removal.is_none()
+            && extra_live_uffd.is_some()
+            && !mm.can_arm_uffd_evict_inhibit()
+        {
+            return Err(SyscallError::EAGAIN);
+        }
         let mut fast_remove: mm::AdmittedVec<(usize, usize, usize)> =
             mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         fast_remove
@@ -15854,13 +15887,33 @@ fn evict_map_fixed_overlaps_with_uffd(
             live_uffd_evict_guard,
         ) = match prepared_uffd_removal {
             Some(prepared) => mm.commit_prepared_uffd_removal(prepared, &mm_arc),
-            None => (
-                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
-                crate::process::UffdEvictGuard::empty(),
-            ),
+            None => {
+                // When `extra_live_uffd` is present (`MREMAP_FIXED`), always
+                // arm an `UffdEvictGuard` even if no registrations overlapped
+                // at preflight so no concurrent `UFFDIO_REGISTER` can install
+                // a registration on the source before Phase 1 claims it.
+                let guard = if extra_live_uffd.is_some() {
+                    match mm.try_arm_uffd_register_inhibit(&mm_arc) {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            debug_assert!(
+                                false,
+                                "can_arm_uffd_evict_inhibit prechecked under the same MmLock"
+                            );
+                            crate::process::UffdEvictGuard::empty()
+                        }
+                    }
+                } else {
+                    crate::process::UffdEvictGuard::empty()
+                };
+                (
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                    guard,
+                )
+            }
         };
 
         drop(mm);
@@ -15948,7 +16001,7 @@ fn evict_map_fixed_overlaps_with_uffd(
                     &mut live_uffd_woken,
                     &mut live_uffd_retired,
                 );
-                if extra_live_uffd.is_none() {
+                if extra_live_uffd.is_none() && !mm.has_uffd_inhibit() {
                     mm.uffd_ranges.take_empty_capacity()
                 } else {
                     None
@@ -16045,6 +16098,10 @@ fn evict_map_fixed_overlaps_with_uffd(
         live_uffd_retired.clear_retaining_capacity();
     }
     if extra_live_uffd.is_some() {
+        debug_assert!(
+            _live_uffd_evict_guard.is_armed(),
+            "MREMAP_FIXED preallocated UFFD transaction must always hold an armed UffdEvictGuard"
+        );
         Ok(Some(PreallocatedUffdTx {
             woken: live_uffd_woken,
             retired: live_uffd_retired,
