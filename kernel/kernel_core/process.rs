@@ -618,9 +618,9 @@ fn console_owner_allows(
 
 /// Called outside PCB and keyboard locks by both standard-fd and VFS paths.
 pub fn console_input_allowed() -> bool {
-    let ring0_debug_shell_owns_console = compliance::policy().debug_interfaces_enabled
-        && !cfg!(feature = "busybox_gate")
-        && !ring3_init_active();
+    let ring0_debug_shell_owns_console = !cfg!(feature = "busybox_gate")
+        && !ring3_init_active()
+        && compliance::policy().debug_interfaces_enabled;
     if ring0_debug_shell_owns_console {
         return false;
     }
@@ -634,6 +634,38 @@ pub fn console_input_allowed() -> bool {
             job.pgid,
             p.thread_group.has_console_ctty() && job == fg,
         )
+    });
+    let tty_owner = ((fg.sid != 0).then_some(fg.sid), fg.pgid);
+    console_owner_allows(false, caller, tty_owner)
+}
+
+/// Evaluate controlling-terminal / foreground process-group console input
+/// ownership for an explicit generation-validated task `(pid, expected_gen)`
+/// (used by background `io_uring` async poll workers so rechecks validate the
+/// submitting task rather than the workqueue thread). Returns `false` if the
+/// task has exited or its PID has been recycled to a newer generation.
+pub fn console_input_allowed_for_pid_gen(pid: ProcessId, expected_gen: u64) -> bool {
+    let ring0_debug_shell_owns_console = !cfg!(feature = "busybox_gate")
+        && !ring3_init_active()
+        && compliance::policy().debug_interfaces_enabled;
+    if ring0_debug_shell_owns_console {
+        return false;
+    }
+    let fg = console_tty_owner();
+    let caller = get_process(pid).and_then(|proc| {
+        let p = proc.lock();
+        if p.generation != expected_gen
+            || matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
+        {
+            return None;
+        }
+        let job = p.thread_group.job();
+        Some((
+            p.tgid,
+            job.sid,
+            job.pgid,
+            p.thread_group.has_console_ctty() && job == fg,
+        ))
     });
     let tty_owner = ((fg.sid != 0).then_some(fg.sid), fg.pgid);
     console_owner_allows(false, caller, tty_owner)
@@ -8994,6 +9026,33 @@ static JOB_BANKS: [Mutex<JobBank>; JOB_BANK_COUNT] = [const {
     })
 }; JOB_BANK_COUNT];
 
+/// Per-`JobSlot` `.bss` storage for privileged/AT_SECURE `execve` perf
+/// revocation generations and their paired pre-exec task CPU cutoffs.
+/// Indexed by `ThreadGroup.job.0` (`0..PROCESS_ARC_CHARGE_SLOTS`) so
+/// `ThreadGroup` stays within the 168-byte 1x `CoreProcess` boot budget.
+struct PerfExecRevocationSlot {
+    gen: AtomicU64,
+    cpu_ns: AtomicU64,
+}
+
+impl PerfExecRevocationSlot {
+    const fn new() -> Self {
+        Self {
+            gen: AtomicU64::new(0),
+            cpu_ns: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn reset(&self) {
+        self.cpu_ns.store(0, Ordering::Release);
+        self.gen.store(0, Ordering::Release);
+    }
+}
+
+static TG_PERF_EXEC_REVOCATION: [PerfExecRevocationSlot; PROCESS_ARC_CHARGE_SLOTS] =
+    [const { PerfExecRevocationSlot::new() }; PROCESS_ARC_CHARGE_SLOTS];
+
 /// Per-thread-group BSD process accounting (`acct(2)`) accumulators stored
 /// out-of-line in `.bss` indexed by the group's unique `JobSlot(u16)` so
 /// `ThreadGroup` stays within the 168-byte 1x boot `CoreProcess` PCB budget
@@ -9067,7 +9126,9 @@ impl JobSlot {
                     return None;
                 }
                 state.occupied |= 1u64 << bit;
-                Some(Self((bank * 64 + bit) as u16))
+                let idx = bank * 64 + bit;
+                TG_PERF_EXEC_REVOCATION[idx].reset();
+                Some(Self(idx as u16))
             });
             if let Some(slot) = slot {
                 slot.acct().reset(time::current_timestamp_ms());
@@ -9114,6 +9175,7 @@ impl Drop for JobSlot {
         drop(old);
         with_irq_safe_lock(&JOB_BANKS[index / 64], |state| {
             let bit = index % 64;
+            TG_PERF_EXEC_REVOCATION[index].reset();
             state.jobs[bit] = JobGroup::NONE;
             state.occupied &= !(1u64 << bit);
         });
@@ -9333,6 +9395,8 @@ pub struct ThreadGroup {
     itimer_pending_sigs: core::sync::atomic::AtomicU8,
 }
 
+const _: () = assert!(core::mem::size_of::<ThreadGroup>() <= 168);
+
 impl Drop for ThreadGroup {
     fn drop(&mut self) {
         self.disarm_cpu_itimers();
@@ -9405,6 +9469,45 @@ impl ThreadGroup {
         self.id.load(Ordering::Acquire)
     }
 
+    #[inline]
+    fn perf_exec_revocation_slot(&self) -> &'static PerfExecRevocationSlot {
+        &TG_PERF_EXEC_REVOCATION[self.job.0 as usize]
+    }
+
+    #[inline]
+    fn reset_perf_exec_revocation(&self) {
+        self.perf_exec_revocation_slot().reset();
+    }
+
+    /// Monotonic counter bumped on each privileged/AT_SECURE `execve`.
+    #[inline]
+    pub fn perf_exec_revocation_gen(&self) -> u64 {
+        self.perf_exec_revocation_slot().gen.load(Ordering::Acquire)
+    }
+
+    /// Authoritative pre-exec task CPU time (in ns) paired with the most recent
+    /// `perf_exec_revocation_gen` bump.
+    #[inline]
+    pub fn perf_exec_revocation_cpu_ns(&self) -> u64 {
+        self.perf_exec_revocation_slot()
+            .cpu_ns
+            .load(Ordering::Acquire)
+    }
+
+    /// Publish the authoritative pre-exec task CPU cutoff (`Release`) before
+    /// advancing the privileged-exec perf revocation generation (`SeqCst`).
+    #[inline]
+    pub fn record_perf_exec_revocation(&self, cpu_ns: u64) -> u64 {
+        let slot = self.perf_exec_revocation_slot();
+        slot.cpu_ns.store(cpu_ns, Ordering::Release);
+        slot.gen
+            .fetch_update(Ordering::SeqCst, Ordering::Acquire, |g| {
+                Some(g.wrapping_add(1))
+            })
+            .unwrap_or(0)
+            .wrapping_add(1)
+    }
+
     /// Cache-line-isolated slow-event sequence bucket for this thread group.
     #[inline]
     pub fn slow_event_slot(&self) -> u16 {
@@ -9437,6 +9540,7 @@ impl ThreadGroup {
         self.child_waiters.store(0, Ordering::Release);
         self.job.with_job(|job| *job = JobGroup::NONE);
         self.has_execed.store(false, Ordering::Release);
+        self.reset_perf_exec_revocation();
         self.ctty.store(0, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
         self.core_dump_claimed.store(false, Ordering::Release);
@@ -9939,6 +10043,7 @@ impl ThreadGroup {
         self.ctty.store(parent.ctty_raw(), Ordering::Release);
         if !core::ptr::eq(self, parent) {
             self.has_execed.store(false, Ordering::Release);
+            self.reset_perf_exec_revocation();
             let acct = self.job.acct();
             acct.forked.store(true, Ordering::Release);
             acct.flags.store(0, Ordering::Release);
@@ -11835,6 +11940,12 @@ pub struct Process {
     /// / futex / FPU-owner / watchdog), which would strand those charges (BREAK #1).
     pub teardown_done: core::sync::atomic::AtomicBool,
 
+    /// Authoritative exit CPU-time cutoff (in ns) captured atomically under the
+    /// PCB lock when `teardown_claimed` (or terminal `Zombie`/`Terminated` state)
+    /// first makes the task ineligible for `perf_event`s, ensuring lazy and
+    /// eager exit retirement always freeze the exact same `task_clock` cutoff.
+    pub(crate) perf_exit_cpu_ns: Option<u64>,
+
     /// per-PCB socket-wait timeout marker (replaces the global heap
     /// `SocketWaiters.timed_out: BTreeMap` whose `insert` allocated a node in
     /// TIMER-IRQ context — the R151-5 deadlock class). Packed encoding:
@@ -11930,6 +12041,18 @@ const _: () = assert!(
 );
 
 impl Process {
+    /// Return `true` when this task is eligible to be targeted by or sampled for
+    /// a `perf_event` (excluding `Provisioning`, `teardown_claimed`, `Zombie`,
+    /// and `Terminated` tasks).
+    #[inline]
+    pub(crate) fn is_perf_target_eligible(&self) -> bool {
+        !self.teardown_claimed.load(Ordering::Acquire)
+            && !matches!(
+                self.state,
+                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+            )
+    }
+
     /// Test-profile support for borrowing an owned, unscheduled syscall stack.
     /// Queue nonpublication remains the caller's separately audited obligation.
     #[cfg(feature = "namespace_probe")]
@@ -12730,6 +12853,7 @@ impl Process {
                 watchdog_handle: _,
                 teardown_claimed: _,
                 teardown_done: _,
+                perf_exit_cpu_ns: _,
                 socket_timeout_marker: _,
                 wq_timeout_marker: _,
                 active_wait_seq: _,
@@ -12983,6 +13107,7 @@ impl Process {
         // Teardown bookkeeping starts unclaimed / not-done.
         addr_of_mut!((*dst).teardown_claimed).write(core::sync::atomic::AtomicBool::new(false));
         addr_of_mut!((*dst).teardown_done).write(core::sync::atomic::AtomicBool::new(false));
+        addr_of_mut!((*dst).perf_exit_cpu_ns).write(None);
         // KCOV: coverage not initialized at birth
         #[cfg(feature = "kcov")]
         addr_of_mut!((*dst).kcov).write(None);
@@ -16619,6 +16744,7 @@ fn try_pop_recycled_pcb_for_fork(
                 watchdog_handle: _,
                 teardown_claimed: _,
                 teardown_done: _,
+                perf_exit_cpu_ns: _,
                 socket_timeout_marker: _,
                 wq_timeout_marker: _,
                 active_wait_seq: _,
@@ -16793,6 +16919,7 @@ fn try_pop_recycled_pcb_for_fork(
         proc.watchdog_handle = None;
         proc.teardown_claimed.store(false, Ordering::Release);
         proc.teardown_done.store(false, Ordering::Release);
+        proc.perf_exit_cpu_ns = None;
         proc.socket_timeout_marker.store(0, Ordering::Release);
         proc.wq_timeout_marker.store(0, Ordering::Release);
         proc.active_wait_seq.store(0, Ordering::Release);
@@ -28855,6 +28982,40 @@ pub fn try_with_process_ref<R>(
     Some(table.get(pid).and_then(|slot| slot.as_ref()).map(f))
 }
 
+#[cfg(test)]
+pub(crate) fn insert_test_pcb_slot(process: ProcessArc) -> ProcessId {
+    let mut table = PROCESS_TABLE.lock();
+    // Skip PID 0 (idle) and PID 1 (init) so hosted unit tests calling
+    // `terminate_process` on a synthetic PID never trigger the init-exit
+    // bare-metal diagnostics path (`serial_hold_stats`).
+    let idx = table.len().max(2);
+    while table.len() <= idx {
+        table.try_push(None).expect("grow PROCESS_TABLE for test");
+    }
+    {
+        let mut p = process.lock();
+        p.pid = idx;
+        p.tid = idx;
+        p.tgid = idx;
+    }
+    table[idx] = Some(process);
+    idx
+}
+
+#[cfg(test)]
+pub(crate) fn replace_test_pcb_slot(pid: ProcessId, process: Option<ProcessArc>) {
+    let mut table = PROCESS_TABLE.lock();
+    if let Some(slot) = table.get_mut(pid) {
+        if let Some(ref arc) = process {
+            let mut p = arc.lock();
+            p.pid = pid;
+            p.tid = pid;
+            p.tgid = pid;
+        }
+        *slot = process;
+    }
+}
+
 /// Find any live (non-Zombie, non-Terminated) thread ID belonging to thread group `tgid`.
 /// Used by uprobe disarm / CoW-reclaim paths when the thread-group leader exited while
 /// sibling threads in the same address space are still alive (P0-3).
@@ -31446,6 +31607,8 @@ fn claim_exit_locked(proc: &mut Process) -> bool {
         return false;
     }
     proc.pending_kill.store(false, Ordering::Release);
+    proc.perf_exit_cpu_ns
+        .get_or_insert(proc.cpu_time.saturating_mul(1_000_000));
     register_emergency_alloc_pid(proc.pid);
     clear_stopped_locked(proc);
     proc.ptrace_stopped = false;
@@ -31454,6 +31617,8 @@ fn claim_exit_locked(proc: &mut Process) -> bool {
 
 fn publish_zombie_locked(proc: &mut Process, exit_code: i32) {
     debug_assert!(proc.teardown_claimed.load(Ordering::Acquire));
+    proc.perf_exit_cpu_ns
+        .get_or_insert(proc.cpu_time.saturating_mul(1_000_000));
     proc.state = ProcessState::Zombie;
     proc.dl.release_bandwidth();
     proc.exit_code = Some(exit_code);
@@ -31913,6 +32078,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let exit_fds: ExtractedExitFds;
         let exit_fs_handle: Option<Arc<crate::fs_context::FsContextHandle>>;
         let exit_fs_state: Option<crate::fs_context::FsContextState>;
+        let exit_perf_gen: u64;
+        let exit_perf_cpu_ns: u64;
         let exit_seccomp: SeccompState;
         let exit_rt_sigqueue: crate::signal::RtSigQueue;
         let mut exit_shared_rt_sigqueue: Option<crate::signal::RtSigQueue> = None;
@@ -31979,6 +32146,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // mounts) always execute in live, sleepable context.
             (exit_fs_handle, exit_fs_state) =
                 release_fs_on_exit_locked(&mut proc, detached_fs_sentinel);
+            // Capture per-task perf_event exit snapshot before publishing Zombie.
+            // Because `claim_exit_locked` already latched `teardown_claimed = true`,
+            // no concurrent `perf_event_open` can attach to this task after
+            // this critical section.
+            exit_perf_gen = proc.generation;
+            let fallback_perf_cpu_ns = proc.cpu_time.saturating_mul(1_000_000);
+            exit_perf_cpu_ns = *proc.perf_exit_cpu_ns.get_or_insert(fallback_perf_cpu_ns);
         }
         // A perf descriptor can wait for the current thread's own step.
         // Release it first, then run all potentially sleeping destructors
@@ -31995,6 +32169,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         drop(exit_fds);
         drop(exit_fs_handle);
         drop(exit_fs_state);
+        // Retire every perf_event targeting this exiting task (leader or
+        // non-leader thread) strictly outside PCB locks and before Zombie.
+        crate::syscall::uring_security::detach_perf_events_for_exit(
+            pid,
+            exit_perf_gen,
+            exit_perf_cpu_ns,
+        );
         {
             let mut proc = process.lock();
             // G7 (review D3): group signals this task claimed but never
@@ -33656,8 +33837,15 @@ pub(crate) fn commit_exec_memory_space_swap(
     new_user_memory_space: usize,
     at_secure: bool,
     detached_mm: Option<(Arc<MmLock>, HeapReservation)>,
-) -> (usize, usize, bool, Option<Arc<MmLock>>, u64) {
-    let (table, old_space, old_user_space, displaced_old_mm, old_exec_gen) = loop {
+) -> (
+    usize,
+    usize,
+    bool,
+    Option<Arc<MmLock>>,
+    u64,
+    crate::syscall::uring_security::ExecPerfDetach,
+) {
+    let (table, old_space, old_user_space, displaced_old_mm, old_exec_gen, perf_detach) = loop {
         let table = PROCESS_TABLE.lock();
         let mut proc = process.lock();
         let old_space = proc.memory_space;
@@ -33673,11 +33861,37 @@ pub(crate) fn commit_exec_memory_space_swap(
             };
             mm.apply_exec_access(at_secure, &proc.user_ns);
         }
+        // Only mutate perf revocation generation AFTER the fallible MM lock
+        // retry above has succeeded (zero partial retries). Captures task
+        // generation, old exec_gen, revocation generation, and CPU-time cutoff
+        // for deferred ledger draining in `syscall/exec.rs` outside PCB locks.
+        let exec_proc_gen = proc.generation;
+        let exec_cpu_ns = proc.cpu_time.saturating_mul(1_000_000);
+        let new_revocation_gen = if at_secure {
+            proc.thread_group.record_perf_exec_revocation(exec_cpu_ns)
+        } else {
+            proc.thread_group.perf_exec_revocation_gen()
+        };
+        let perf_detach = crate::syscall::uring_security::ExecPerfDetach {
+            pid,
+            generation: exec_proc_gen,
+            old_exec_gen,
+            new_revocation_gen,
+            exec_cpu_ns,
+            revoked_unpriv: at_secure,
+        };
         // The mm guard publishes the generation before either root is visible.
         let displaced = detached_mm.map(|(new_mm, res)| proc.commit_detached_mm(new_mm, res));
         proc.memory_space = new_memory_space;
         proc.user_memory_space = new_user_memory_space;
-        break (table, old_space, old_user_space, displaced, old_exec_gen);
+        break (
+            table,
+            old_space,
+            old_user_space,
+            displaced,
+            old_exec_gen,
+            perf_detach,
+        );
     };
     let still_shared = old_space != 0
         && table.iter().enumerate().any(|(idx, slot)| {
@@ -33708,6 +33922,7 @@ pub(crate) fn commit_exec_memory_space_swap(
         owns_old_space,
         returned_old_mm,
         old_exec_gen,
+        perf_detach,
     )
 }
 
@@ -33924,6 +34139,11 @@ pub(crate) fn console_tty_get_sid(
 
 pub(crate) fn console_tty_owner() -> JobGroup {
     with_irq_safe_lock(&CONSOLE_TTY, |tty| *tty)
+}
+
+#[cfg(test)]
+pub(crate) fn set_console_tty_owner_for_test(job: JobGroup) -> JobGroup {
+    with_irq_safe_lock(&CONSOLE_TTY, |tty| core::mem::replace(tty, job))
 }
 
 pub(crate) fn console_tty_take_signals() -> (JobGroup, u64, u64) {
@@ -36537,6 +36757,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                     AdmittedVec::new(HeapClass::CoreProcess),
                 );
                 let watchdog_handle = proc.watchdog_handle.take();
+                let unsched_gen = proc.generation;
                 let final_ppid = proc.ppid;
                 let joined_cpuset = final_ppid == 0;
                 let cpuset_id = proc.cpuset_id;
@@ -36579,6 +36800,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                     keep_address_space,
                     pid_ns_chain,
                     watchdog_handle,
+                    unsched_gen,
                     joined_cpuset,
                     cpuset_id,
                     nproc_release,
@@ -36605,6 +36827,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
         keep_address_space,
         pid_ns_chain,
         watchdog_handle,
+        unsched_gen,
         joined_cpuset,
         cpuset_id,
         nproc_release,
@@ -36614,6 +36837,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
     {
         drop(nproc_release);
         drop(retired_parent_children);
+        crate::syscall::uring_security::detach_perf_events_for_exit(pid, unsched_gen, 0);
         // Observability: Unregister watchdog before releasing other resources.
         if let Some(handle) = watchdog_handle {
             if unregister_watchdog(&handle).is_err() {
@@ -39708,14 +39932,17 @@ mod process_hotpath_tests {
             "preparation preserves parent policy"
         );
         let parent_gen = shared_mm.exec_gen();
-        let (old_s, old_u, owns_old, owned_mm, old_gen) = commit_exec_memory_space_swap(
-            child_slot,
-            &child,
-            NEW_AS,
-            NEW_USER_AS,
-            true,
-            Some((new_mm1, res1)),
-        );
+        let (old_s, old_u, owns_old, owned_mm, old_gen, perf_detach1) =
+            commit_exec_memory_space_swap(
+                child_slot,
+                &child,
+                NEW_AS,
+                NEW_USER_AS,
+                true,
+                Some((new_mm1, res1)),
+            );
+        assert!(perf_detach1.revoked_unpriv);
+        assert_eq!(child.lock().thread_group.perf_exec_revocation_gen(), 1);
         assert_eq!(old_gen, parent_gen);
         assert_eq!(shared_mm.exec_gen(), parent_gen);
         assert_ne!(child.lock().mm.exec_gen(), parent_gen);
@@ -39752,7 +39979,7 @@ mod process_hotpath_tests {
         shared_mm.lock().dumpable = false;
         new_mm2.lock().apply_exec_access(false, &exec_ns);
         assert!(!shared_mm.lock().dumpable);
-        let (old_s2, old_u2, owns_old2, owned_mm2, _) = commit_exec_memory_space_swap(
+        let (old_s2, old_u2, owns_old2, owned_mm2, _, perf_detach2) = commit_exec_memory_space_swap(
             child_slot,
             &child,
             NEW_AS,
@@ -39760,6 +39987,8 @@ mod process_hotpath_tests {
             false,
             Some((new_mm2, res2)),
         );
+        assert!(!perf_detach2.revoked_unpriv);
+        assert_eq!(child.lock().thread_group.perf_exec_revocation_gen(), 1);
         assert_eq!((old_s2, old_u2), (SHARED_AS, SHARED_USER_AS));
         assert!(
             owns_old2,
@@ -39782,7 +40011,7 @@ mod process_hotpath_tests {
         let old_gen = child.lock().mm.exec_gen();
         let next_ns = crate::user_namespace::root_user_namespace();
         child.lock().user_ns = Arc::clone(&next_ns);
-        let (_, _, _, _, retired_gen) = commit_exec_memory_space_swap(
+        let (_, _, _, _, retired_gen, perf_detach3) = commit_exec_memory_space_swap(
             child_slot,
             &child,
             SHARED_AS,
@@ -39790,6 +40019,8 @@ mod process_hotpath_tests {
             true,
             None,
         );
+        assert!(perf_detach3.revoked_unpriv);
+        assert_eq!(child.lock().thread_group.perf_exec_revocation_gen(), 2);
         assert_eq!(retired_gen, old_gen);
         let c = child.lock();
         assert_eq!(
@@ -40569,16 +40800,16 @@ mod process_hotpath_tests {
             "Process PCB size must stay within the 3776-byte 1x boot CoreProcess budget"
         );
         assert!(
+            core::mem::size_of::<ThreadGroup>() <= 168,
+            "ThreadGroup size must stay within the 168-byte 1x boot CoreProcess budget"
+        );
+        assert!(
             core::mem::size_of::<SharedCredentials>() <= 160,
             "SharedCredentials size must stay within the 160-byte 1x boot CoreProcess budget"
         );
         assert!(
             core::mem::size_of::<MmState>() <= 888,
             "MmState size must stay within the 888-byte 1x boot CoreProcess budget"
-        );
-        assert!(
-            core::mem::size_of::<ThreadGroup>() <= 168,
-            "ThreadGroup size must stay within the 168-byte 1x boot CoreProcess budget"
         );
     }
 

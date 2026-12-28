@@ -1810,12 +1810,13 @@ fn poke_tracee_word(
 
 /// Resolve an executable file byte offset (`uprobe` offset) for `binary_path`
 /// into a live user virtual address inside `target_pid` by validating
-/// `proc.exe_path` and inspecting both demand-loaded and eagerly-loaded ELF
-/// segments (P1-3).
-pub(crate) fn resolve_uprobe_user_va_for_pid(
+/// `proc.exe_path`, optional `(pid_gen, mm_exec_gen)` identity, and inspecting
+/// both demand-loaded and eagerly-loaded ELF segments (P1-3 / A16-M6).
+pub(crate) fn resolve_uprobe_user_va_for_pid_gen(
     target_pid: ProcessId,
     binary_path: &str,
     file_offset: u64,
+    expected_target_gen: Option<(u64, u64)>,
 ) -> Option<u64> {
     if binary_path.is_empty() || !binary_path.starts_with('/') {
         return None;
@@ -1825,6 +1826,14 @@ pub(crate) fn resolve_uprobe_user_va_for_pid(
     if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
         return None;
     }
+    if let Some((exp_pid_gen, exp_mm_exec_gen)) = expected_target_gen {
+        if !proc.is_perf_target_eligible()
+            || proc.generation != exp_pid_gen
+            || proc.mm.exec_gen() != exp_mm_exec_gen
+        {
+            return None;
+        }
+    }
     let exe_matches = proc
         .exe_path
         .as_deref()
@@ -1833,6 +1842,11 @@ pub(crate) fn resolve_uprobe_user_va_for_pid(
         return None;
     }
     let mm_guard = proc.mm.lock();
+    if let Some((_, exp_mm_exec_gen)) = expected_target_gen {
+        if mm_guard.mm_exec_gen != exp_mm_exec_gen {
+            return None;
+        }
+    }
     if let Some(segs) = mm_guard.elf_demand_segments.as_deref() {
         for seg in segs {
             if !seg.prot_exec {
@@ -1883,12 +1897,14 @@ pub(crate) fn resolve_uprobe_user_va_for_pid(
 /// update + `0xCC` patching inside a single leaf `(IF=0) slot.step_lock` critical
 /// section while `Process -> MmState -> AS_PT_LOCK` excludes concurrent `fork`,
 /// `munmap`, `mremap`, `execve`, and `exit`.
-pub(crate) fn patch_user_uprobe_byte_cow<F>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn patch_user_uprobe_byte_cow_for_gen<F>(
     target_pid: ProcessId,
     user_va: u64,
     new_byte: Option<u8>,
     expected_existing_byte: Option<u8>,
     force_cow_restore: bool,
+    expected_target_gen: Option<(u64, u64)>,
     mut on_atomic_commit: F,
 ) -> Result<(u8, u64), SyscallError>
 where
@@ -1925,6 +1941,11 @@ where
             let proc = target_arc.lock();
             if proc.teardown_claimed.load(Ordering::Acquire)
                 || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                || expected_target_gen.is_some_and(|(exp_pid_gen, exp_mm_exec_gen)| {
+                    !proc.is_perf_target_eligible()
+                        || proc.generation != exp_pid_gen
+                        || proc.mm.exec_gen() != exp_mm_exec_gen
+                })
             {
                 StepOutcome::Err(SyscallError::ESRCH)
             } else if !force_cow_restore
@@ -1942,7 +1963,11 @@ where
                     StepOutcome::Err(SyscallError::EIO)
                 } else {
                     let mm_guard = proc.mm.lock();
-                    if mm_guard.fork_in_progress {
+                    if expected_target_gen
+                        .is_some_and(|(_, exp_mm_exec_gen)| mm_guard.mm_exec_gen != exp_mm_exec_gen)
+                    {
+                        StepOutcome::Err(SyscallError::ESRCH)
+                    } else if mm_guard.fork_in_progress {
                         StepOutcome::RetryFork
                     } else if mm_guard.is_secret_page(page_base)
                         || (mm_guard.vvar_va != 0 && page_base == mm_guard.vvar_va)
@@ -9110,8 +9135,8 @@ mod ptrace_tests {
         use mm::heap_admission::{set_current_owner, HeapOwner};
         use mm::HeapClass;
 
-        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let _epoll_lock = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         struct OwnerGuard;

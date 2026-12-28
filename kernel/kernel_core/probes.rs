@@ -1418,6 +1418,13 @@ struct KprobeInt3Slot {
     hits: AtomicU64,
     nmissed: AtomicU64,
     perf_event_id: AtomicU64,
+    /// Lock-free fallback flag set when a non-sleepable perf retirement cannot
+    /// fit into `DEFERRED_PERF_PROBE_REMOVALS` or when kprobe disarm transiently
+    /// fails; reaped by `reap_deferred_perf_probes()`.
+    /// Identity-tagged deferred removal marker (`0` = none, otherwise the exact
+    /// monotonic `slot.id` requested for deferred removal when the perf probe
+    /// overflow queue is saturated). Prevents ABA/slot-reuse mismatches.
+    deferred_remove_id: AtomicU64,
     name_len: AtomicU8,
     symbol_len: AtomicU8,
     name: Mutex<[u8; 32]>,
@@ -1447,6 +1454,7 @@ impl KprobeInt3Slot {
             hits: AtomicU64::new(0),
             nmissed: AtomicU64::new(0),
             perf_event_id: AtomicU64::new(0),
+            deferred_remove_id: AtomicU64::new(0),
             name_len: AtomicU8::new(0),
             symbol_len: AtomicU8::new(0),
             name: Mutex::new([u8::MIN; 32]),
@@ -1608,6 +1616,13 @@ pub fn install_int3_kprobe(
         slot.hits.store(0, Ordering::Relaxed);
         slot.nmissed.store(0, Ordering::Relaxed);
         slot.perf_event_id.store(perf_event_id, Ordering::Relaxed);
+        // Clear any stale deferred-remove ID left from a previously retired slot
+        // before publishing the new `slot.id` and `SLOT_ARMED`.
+        let _ = slot
+            .deferred_remove_id
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                (cur != slot_id).then_some(0)
+            });
         slot.state.store(SLOT_ARMED, Ordering::Release);
         // lint-fetch-add: allow (bounded by MAX_INT3_KPROBES = 64)
         ACTIVE_INT3_KPROBES.fetch_add(1, Ordering::AcqRel);
@@ -1691,6 +1706,12 @@ fn disarm_kprobe_slot(
         slot.insn_len.store(0, Ordering::Relaxed);
         slot.id.store(0, Ordering::Relaxed);
         slot.perf_event_id.store(0, Ordering::Relaxed);
+        let _ = slot.deferred_remove_id.compare_exchange(
+            slot_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
         slot.state.store(SLOT_EMPTY, Ordering::Release);
         let _ = ACTIVE_INT3_KPROBES
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1));
@@ -2054,6 +2075,10 @@ struct UprobeInt3Slot {
     stepping_threads: AtomicU32,
     in_flight: AtomicU32,
     pending_disarm: AtomicBool,
+    /// Identity-tagged deferred removal marker (`0` = none, otherwise the exact
+    /// monotonic `slot.id` requested for deferred removal when the perf probe
+    /// overflow queue is saturated). Prevents ABA/slot-reuse mismatches.
+    deferred_remove_id: AtomicU64,
     hits: AtomicU64,
     perf_event_id: AtomicU64,
     name_len: AtomicU8,
@@ -2081,6 +2106,7 @@ impl UprobeInt3Slot {
             stepping_threads: AtomicU32::new(0),
             in_flight: AtomicU32::new(0),
             pending_disarm: AtomicBool::new(false),
+            deferred_remove_id: AtomicU64::new(0),
             hits: AtomicU64::new(0),
             perf_event_id: AtomicU64::new(0),
             name_len: AtomicU8::new(0),
@@ -2222,18 +2248,41 @@ pub fn has_active_int3_uprobes() -> bool {
     ACTIVE_INT3_UPROBES.load(Ordering::Acquire) != 0
 }
 
-fn resolve_target_tgid_and_root(target_pid: ProcessId) -> (u64, u64) {
+fn resolve_target_tgid_and_root_checked(
+    target_pid: ProcessId,
+    expected_target_gen: Option<(u64, u64)>,
+) -> Result<(u64, u64), SyscallError> {
+    if let Some((exp_pid_gen, exp_mm_exec_gen)) = expected_target_gen {
+        let Some(arc) = crate::process::get_process(target_pid) else {
+            return Err(SyscallError::ESRCH);
+        };
+        let p = arc.lock();
+        if !p.is_perf_target_eligible()
+            || p.generation != exp_pid_gen
+            || p.mm.exec_gen() != exp_mm_exec_gen
+        {
+            return Err(SyscallError::ESRCH);
+        }
+        #[cfg(target_os = "none")]
+        {
+            return Ok((p.tgid as u64, p.memory_space as u64));
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            return Ok((p.tgid as u64, 0));
+        }
+    }
     #[cfg(target_os = "none")]
     {
         if let Some(arc) = crate::process::get_process(target_pid) {
             let p = arc.lock();
-            return (p.tgid as u64, p.memory_space as u64);
+            return Ok((p.tgid as u64, p.memory_space as u64));
         }
-        (target_pid as u64, 0)
+        Ok((target_pid as u64, 0))
     }
     #[cfg(not(target_os = "none"))]
     {
-        (target_pid as u64, 0)
+        Ok((target_pid as u64, 0))
     }
 }
 
@@ -2250,21 +2299,40 @@ fn active_cr3_phys() -> u64 {
     }
 }
 
-/// Prepare/patch 1 byte in a target process's private executable user page via CoW,
-/// returning `(orig_byte, physical_byte_addr)`. Leaves user PTE strictly `R-X`.
-///
-/// - When `new_byte` is `None` and `force_cow_restore == false`: validates opcode
-///   and breaks CoW WITHOUT writing `0xCC` yet (P0-2).
-/// - When `new_byte` is `None` and `force_cow_restore == true`: reclaims unique
-///   ownership / clears `cow_readonly_flag()` on parent's PTE while preserving the
-///   existing byte (P0-1).
-/// - When `new_byte` is `Some(b)`: breaks CoW and writes `b` atomically.
 fn patch_user_code_byte_for_pid_with_hook<F>(
     target_pid: ProcessId,
     user_va: u64,
     new_byte: Option<u8>,
     expected_existing_byte: Option<u8>,
     force_cow_restore: bool,
+    on_atomic_commit: F,
+) -> Result<(u8, u64), SyscallError>
+where
+    F: FnMut(
+        u8,
+        u64,
+        u64,
+        &mut dyn FnMut() -> Result<(), SyscallError>,
+    ) -> Result<(), SyscallError>,
+{
+    patch_user_code_byte_for_pid_with_hook_for_gen(
+        target_pid,
+        user_va,
+        new_byte,
+        expected_existing_byte,
+        force_cow_restore,
+        None,
+        on_atomic_commit,
+    )
+}
+
+fn patch_user_code_byte_for_pid_with_hook_for_gen<F>(
+    target_pid: ProcessId,
+    user_va: u64,
+    new_byte: Option<u8>,
+    expected_existing_byte: Option<u8>,
+    force_cow_restore: bool,
+    expected_target_gen: Option<(u64, u64)>,
     mut on_atomic_commit: F,
 ) -> Result<(u8, u64), SyscallError>
 where
@@ -2277,18 +2345,30 @@ where
 {
     #[cfg(target_os = "none")]
     {
-        crate::syscall::ptrace::patch_user_uprobe_byte_cow(
+        crate::syscall::ptrace::patch_user_uprobe_byte_cow_for_gen(
             target_pid,
             user_va,
             new_byte,
             expected_existing_byte,
             force_cow_restore,
+            expected_target_gen,
             on_atomic_commit,
         )
     }
     #[cfg(not(target_os = "none"))]
     {
-        let _ = target_pid;
+        if let Some((exp_pid_gen, exp_mm_exec_gen)) = expected_target_gen {
+            let Some(arc) = crate::process::get_process(target_pid) else {
+                return Err(SyscallError::ESRCH);
+            };
+            let p = arc.lock();
+            if !p.is_perf_target_eligible()
+                || p.generation != exp_pid_gen
+                || p.mm.exec_gen() != exp_mm_exec_gen
+            {
+                return Err(SyscallError::ESRCH);
+            }
+        }
         let alias = resolve_hosted_alias(user_va).ok_or(SyscallError::EFAULT)?;
         let cur = unsafe { core::ptr::read_volatile(alias as *const u8) };
         if !force_cow_restore {
@@ -2509,10 +2589,20 @@ fn map_uprobe_xol(
     insn: &[u8],
     disp: Option<usize>,
     slot_idx: usize,
+    expected_target_gen: Option<(u64, u64)>,
 ) -> Result<(u64, u64), SyscallError> {
     #[cfg(not(target_os = "none"))]
     {
-        let _ = target;
+        if let Some((exp_pid_gen, exp_mm_exec_gen)) = expected_target_gen {
+            let task = crate::process::get_process(target).ok_or(SyscallError::ESRCH)?;
+            let proc = task.lock();
+            if !proc.is_perf_target_eligible()
+                || proc.generation != exp_pid_gen
+                || proc.mm.exec_gen() != exp_mm_exec_gen
+            {
+                return Err(SyscallError::ESRCH);
+            }
+        }
         let va = (user_va & !4095) + (slot_idx as u64 + 1) * 4096;
         *HOSTED_XOL[slot_idx].lock() = xol_code(insn, disp, user_va, va)?;
         let was_irq = save_and_disable_irq();
@@ -2541,10 +2631,19 @@ fn map_uprobe_xol(
         if proc.memory_space as u64 != root
             || proc.exec_in_progress
             || proc.teardown_claimed.load(Ordering::Acquire)
+            || expected_target_gen.is_some_and(|(exp_pid_gen, exp_mm_exec_gen)| {
+                proc.generation != exp_pid_gen
+                    || proc.mm.exec_gen() != exp_mm_exec_gen
+                    || !proc.is_perf_target_eligible()
+            })
         {
             return Err(SyscallError::ESRCH);
         }
         let mut mm = proc.mm.lock();
+        if expected_target_gen.is_some_and(|(_, exp_mm_exec_gen)| mm.mm_exec_gen != exp_mm_exec_gen)
+        {
+            return Err(SyscallError::ESRCH);
+        }
         if mm.fork_in_progress {
             return Err(SyscallError::EAGAIN);
         }
@@ -2777,14 +2876,38 @@ pub fn install_int3_uprobe(
     kind: ProbeKind,
     perf_event_id: u64,
 ) -> Result<u64, SyscallError> {
+    install_int3_uprobe_for_gen(
+        name,
+        target_pid,
+        user_va,
+        binary_path,
+        file_offset,
+        kind,
+        perf_event_id,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn install_int3_uprobe_for_gen(
+    name: &str,
+    target_pid: ProcessId,
+    user_va: u64,
+    binary_path: &str,
+    file_offset: u64,
+    kind: ProbeKind,
+    perf_event_id: u64,
+    expected_target_gen: Option<(u64, u64)>,
+) -> Result<u64, SyscallError> {
     if kind == ProbeKind::Return {
         return Err(SyscallError::EOPNOTSUPP);
     }
     if user_va < 0x1000 || user_va >= 0x0000_8000_0000_0000 {
         return Err(SyscallError::EINVAL);
     }
-    let (tgid, mm_root_phys) = resolve_target_tgid_and_root(target_pid);
     let _admin = UPROBE_ADMIN.acquire();
+    let (tgid, mm_root_phys) =
+        resolve_target_tgid_and_root_checked(target_pid, expected_target_gen)?;
     reap_retired_uprobes();
 
     for slot in UPROBE_SLOTS.iter() {
@@ -2823,12 +2946,13 @@ pub fn install_int3_uprobe(
     // Snapshot under the same user-leaf checks as installation. Revalidate
     // the full instruction below after dropping locks to build the RX page.
     let mut captured = None;
-    let result = patch_user_code_byte_for_pid_with_hook(
+    let result = patch_user_code_byte_for_pid_with_hook_for_gen(
         target_pid,
         user_va,
         None,
         None,
         false,
+        expected_target_gen,
         |_, phys, root, _commit| {
             if root != mm_root_phys {
                 return Err(SyscallError::ESRCH);
@@ -2872,6 +2996,7 @@ pub fn install_int3_uprobe(
         insn,
         layout.rip_disp,
         slot_idx,
+        expected_target_gen,
     )?;
 
     // P0-1 / P0-2 / Round-5 P0-1: Hold `Process -> MmState -> AS_PT_LOCK` across
@@ -2880,12 +3005,13 @@ pub fn install_int3_uprobe(
     // inside ONE leaf `(IF=0)` critical section locking all same-page slots in ascending
     // index order.
     let page_base = user_va & !0xfff;
-    let armed = patch_user_code_byte_for_pid_with_hook(
+    let armed = patch_user_code_byte_for_pid_with_hook_for_gen(
         target_pid,
         user_va,
         Some(INT3_OPCODE),
         None,
         false,
+        expected_target_gen,
         |orig_byte, pinned_phys, live_root_phys, commit_pte_and_byte| {
             // Reject if target switched address spaces (e.g. concurrent `execve`)
             // between resolving `user_va` and locking `Process -> MmState -> AS_PT_LOCK`.
@@ -2936,6 +3062,11 @@ pub fn install_int3_uprobe(
                 slot.stepping_threads.store(0, Ordering::Relaxed);
                 slot.in_flight.store(0, Ordering::Relaxed);
                 slot.pending_disarm.store(false, Ordering::Relaxed);
+                let _ = slot.deferred_remove_id.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                    |cur| (cur != slot_id).then_some(0),
+                );
                 slot.hits.store(0, Ordering::Relaxed);
                 slot.perf_event_id.store(perf_event_id, Ordering::Relaxed);
                 slot.state.store(SLOT_ARMED, Ordering::Release);
@@ -3004,7 +3135,7 @@ pub fn install_int3_uprobe(
 /// Clear all metadata on `slot`, transition to `SLOT_EMPTY`, and decrement
 /// `ACTIVE_INT3_UPROBES`. Caller MUST hold `UPROBE_ADMIN`, `IF=0`, and `slot.step_lock`.
 fn clear_uprobe_slot_locked(slot: &UprobeInt3Slot) {
-    slot.id.store(0, Ordering::Relaxed);
+    let old_id = slot.id.swap(0, Ordering::AcqRel);
     slot.tgid.store(0, Ordering::Relaxed);
     slot.mm_root_phys.store(0, Ordering::Relaxed);
     slot.user_va.store(0, Ordering::Relaxed);
@@ -3018,6 +3149,14 @@ fn clear_uprobe_slot_locked(slot: &UprobeInt3Slot) {
     slot.stepping_threads.store(0, Ordering::Relaxed);
     slot.in_flight.store(0, Ordering::Relaxed);
     slot.pending_disarm.store(false, Ordering::Relaxed);
+    if old_id != 0 {
+        let _ = slot.deferred_remove_id.compare_exchange(
+            old_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
     slot.hits.store(0, Ordering::Relaxed);
     slot.perf_event_id.store(0, Ordering::Relaxed);
     slot.state.store(SLOT_EMPTY, Ordering::Release);
@@ -3343,6 +3482,133 @@ pub fn remove_int3_uprobe_or_defer(slot_id: u64) {
             return;
         }
     }
+}
+
+#[cfg(test)]
+static TEST_PROBE_MARK_AFTER_VALIDATE_HOOK: spin::Mutex<Option<fn(u64)>> = spin::Mutex::new(None);
+
+#[cfg(test)]
+pub(crate) fn set_test_probe_mark_after_validate_hook(hook: Option<fn(u64)>) {
+    *TEST_PROBE_MARK_AFTER_VALIDATE_HOOK.lock() = hook;
+}
+
+/// Lock-free, IRQ/softirq-safe, infallible fallback that transfers deferred
+/// removal ownership onto the `.bss` probe slot tagged with the exact
+/// monotonic `slot_id` so queue saturation (including during final
+/// non-sleepable `PerfEventState::drop`) can NEVER lose cleanup ownership or
+/// disturb a reused slot with a newer ID.
+///
+/// Monotonicity invariant: `next_probe_slot_id()` assigns strictly increasing
+/// non-zero 64-bit IDs (never wrapping). Therefore, monotonic `fetch_max`
+/// guarantees:
+/// - A stale publisher for `old_id` can NEVER overwrite a newer occupant's
+///   `new_id > old_id` marker.
+/// - Publishing `slot_id` onto an armed matching slot succeeds in a single
+///   lock-free atomic operation with zero retry failure path.
+/// - Post-publish revalidation revokes ONLY `slot_id` (`CAS(slot_id -> 0)`)
+///   when `prev < slot_id` and the slot was concurrently disarmed/reused,
+///   leaving any strictly newer occupant's marker untouched.
+pub(crate) fn mark_int3_probe_deferred_remove(is_uprobe: bool, slot_id: u64) {
+    if slot_id == 0 {
+        return;
+    }
+    let mark_slot = |state: &AtomicU8, id: &AtomicU64, deferred: &AtomicU64| -> bool {
+        if state.load(Ordering::Acquire) != SLOT_ARMED || id.load(Ordering::Acquire) != slot_id {
+            return false;
+        }
+        #[cfg(test)]
+        {
+            let hook = *TEST_PROBE_MARK_AFTER_VALIDATE_HOOK.lock();
+            if let Some(f) = hook {
+                f(slot_id);
+            }
+        }
+        let prev = deferred.fetch_max(slot_id, Ordering::AcqRel);
+        if prev < slot_id
+            && (state.load(Ordering::Acquire) != SLOT_ARMED
+                || id.load(Ordering::Acquire) != slot_id)
+        {
+            let _ = deferred.compare_exchange(slot_id, 0, Ordering::AcqRel, Ordering::Acquire);
+        }
+        true
+    };
+    if is_uprobe {
+        for slot in UPROBE_SLOTS.iter() {
+            if mark_slot(&slot.state, &slot.id, &slot.deferred_remove_id) {
+                return;
+            }
+        }
+    } else {
+        for slot in KPROBE_SLOTS.iter() {
+            if mark_slot(&slot.state, &slot.id, &slot.deferred_remove_id) {
+                return;
+            }
+        }
+    }
+}
+
+/// Sleepable process-context reconciliation for any `.bss` kprobe/uprobe slots
+/// tagged with an identity-verified `deferred_remove_id`. Returns `true` when
+/// all tagged slots have been disarmed or handed off to uprobe deferred-disarm,
+/// or `false` if a kprobe text-poke restoration transiently failed and requires
+/// a retry.
+pub(crate) fn reap_deferred_perf_probes() -> bool {
+    let mut all_ok = true;
+    for slot in KPROBE_SLOTS.iter() {
+        let pending_id = slot.deferred_remove_id.load(Ordering::Acquire);
+        if pending_id == 0 {
+            continue;
+        }
+        if slot.state.load(Ordering::Acquire) != SLOT_ARMED
+            || slot.id.load(Ordering::Acquire) != pending_id
+        {
+            let _ = slot.deferred_remove_id.compare_exchange(
+                pending_id,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            continue;
+        }
+        match remove_int3_kprobe(pending_id) {
+            Ok(()) | Err(SyscallError::ENOENT) => {
+                let _ = slot.deferred_remove_id.compare_exchange(
+                    pending_id,
+                    0,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                );
+            }
+            Err(_) => {
+                all_ok = false;
+            }
+        }
+    }
+    for slot in UPROBE_SLOTS.iter() {
+        let pending_id = slot.deferred_remove_id.load(Ordering::Acquire);
+        if pending_id == 0 {
+            continue;
+        }
+        if slot.state.load(Ordering::Acquire) != SLOT_ARMED
+            || slot.id.load(Ordering::Acquire) != pending_id
+        {
+            let _ = slot.deferred_remove_id.compare_exchange(
+                pending_id,
+                0,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+            continue;
+        }
+        remove_int3_uprobe_or_defer(pending_id);
+        let _ = slot.deferred_remove_id.compare_exchange(
+            pending_id,
+            0,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+    }
+    all_ok
 }
 
 /// Remove and unpatch tracefs-owned (`perf_event_id == 0`) `int3` uprobes by name (P1-7).
