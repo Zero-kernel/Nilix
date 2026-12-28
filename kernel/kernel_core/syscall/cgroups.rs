@@ -983,7 +983,8 @@ mod cgroup_attach_exec_tests {
         crate::scheduler_hook::clear_mandatory_desched_retry();
         crate::scheduler_hook::restore_need_resched(false);
 
-        let parent = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("attach parent cg");
+        let parent = cgroup::create_cgroup(0, CgroupControllers::CPU | CgroupControllers::PIDS)
+            .expect("attach parent cg");
         fx.parent_id = Some(parent.id());
         let src =
             cgroup::create_cgroup(parent.id(), CgroupControllers::CPU).expect("attach src cg");
@@ -1101,5 +1102,60 @@ mod cgroup_attach_exec_tests {
         assert_eq!(dst.get_stats().cpu_time_ns, 0);
         // Only 150 us + 50 us = 200 us (< 300 us quota) hit quota; 400 us usage-only did not!
         assert_eq!(stats.cpu_nr_throttled, 0);
+
+        // C9-m2 / A8-MAJOR-05: Failed self-migration (`pids.max = 0`) after
+        // source debt flush trips source finite `cpu.max` quota MUST still set
+        // `mandatory_desched_retry`!
+        let blocked_dst = cgroup::create_cgroup(
+            parent.id(),
+            CgroupControllers::CPU | CgroupControllers::PIDS,
+        )
+        .expect("blocked dst");
+        let _cleanup_blocked = {
+            struct DropGuard(u64);
+            impl Drop for DropGuard {
+                fn drop(&mut self) {
+                    crate::scheduler_hook::clear_mandatory_desched_retry();
+                    let _ = cgroup::delete_cgroup(self.0);
+                }
+            }
+            DropGuard(blocked_dst.id())
+        };
+        blocked_dst
+            .set_limit(CgroupLimits {
+                pids_max: Some(0),
+                ..Default::default()
+            })
+            .expect("blocked pids.max = 0");
+        dst.set_limit(CgroupLimits {
+            cpu_max: Some((20, 100_000)),
+            ..Default::default()
+        })
+        .expect("dst 20us quota");
+        {
+            let mut proc = pcb.lock();
+            proc.cpu_quota_debt_cgid = dst.id();
+            proc.cpu_quota_debt_ns = 50_000;
+            proc.exec_ext_mut().cpu_quota_sys_debt_ns = 10_000;
+        }
+        crate::scheduler_hook::clear_mandatory_desched_retry();
+        let fail_res = sys_cgroup_attach_with_clock(
+            blocked_dst.id(),
+            Some(&pcb),
+            || (30_050_000, 30_000_000),
+            || 30_000_000,
+        );
+        assert_eq!(fail_res, Err(SyscallError::EAGAIN));
+        assert_eq!(dst.get_stats().cpu_nr_throttled, 1);
+        assert!(
+            crate::scheduler_hook::is_mandatory_desched_pending(),
+            "failed self-migration tripping source quota must set mandatory_desched_retry (A8-MAJOR-05 / C9-m2)"
+        );
+        crate::scheduler_hook::clear_mandatory_desched_retry();
+        dst.set_limit(CgroupLimits {
+            cpu_max: Some((u64::MAX, 100_000)),
+            ..Default::default()
+        })
+        .expect("restore dst unlimited");
     }
 }

@@ -9079,6 +9079,59 @@ static NPROC_GROUP_SLOTS: [Mutex<GroupNprocState>; PROCESS_ARC_CHARGE_SLOTS] =
 /// Accessed exclusively through `&Process` (`exec_ext()`) and `&mut Process`
 /// (`exec_ext_mut()`) while holding the PCB lock — zero extra mutexes, zero heap
 /// allocations, zero aliasing.
+/// Maximum buffered commit-stage Fair/Idle execution segments per task in
+/// out-of-line `.bss` `ExecAcctExt` (zero growth to `Process`).
+pub const MAX_UNRESOLVED_WEIGHT_SEGS: usize = 4;
+
+/// Self-contained Fair/Idle execution segment buffered during a
+/// `CGROUP_WEIGHT_COMMIT_STAGE` window before `pub_mono_ns` becomes visible
+/// (A8-MAJOR-01 / A9-MAJOR-02 / A9-MAJOR-03 / A9-MAJOR-04 / B9-04 / B9-05 /
+/// C9-M2 / C9-M3).
+///
+/// Captures the exact execution-time `cgroup_id`, `old_weight_gen`,
+/// `pre_weight`, `policy`, `nice`, and whether physical `slice_remaining_ns`
+/// was already deducted, so later migration, nice/policy changes (including
+/// Fair -> `SCHED_RR`), or noncontiguous parked gaps never lose or misprice
+/// historical Fair service.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct UnresolvedWeightSeg {
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub cgroup_id: u64,
+    pub target_gen: u64,
+    pub old_weight_gen: u64,
+    pub pre_weight: u64,
+    pub policy: u32,
+    pub nice: i8,
+    pub placed: bool,
+    pub slice_applied: bool,
+}
+
+impl UnresolvedWeightSeg {
+    pub const fn zeroed() -> Self {
+        Self {
+            start_ns: 0,
+            end_ns: 0,
+            cgroup_id: 0,
+            target_gen: 0,
+            old_weight_gen: 0,
+            pre_weight: 0,
+            policy: 0,
+            nice: 0,
+            placed: false,
+            slice_applied: false,
+        }
+    }
+}
+
+/// Out-of-line exact-execution accounting extension stored in a `.bss` table
+/// (`EXEC_ACCT_SLOTS`) indexed by a 2-byte `ExecAcctSlot(u16)` on `Process`.
+///
+/// Keeps `size_of::<Process>()` strictly within the 3776-byte `HeapClass::CoreProcess`
+/// budget (64 simultaneous PCBs in `run_idle_probe_cursor_self_test()`) while
+/// preserving full 64-bit accounting fields. Accessed exclusively through `&Process`
+/// (`exec_ext()`) and `&mut Process` (`exec_ext_mut()`) while holding the PCB lock —
+/// zero extra mutexes, zero heap allocations, zero aliasing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ExecAcctExt {
     /// Kernel-mode portion (`<= cpu_quota_debt_ns`) of `Process::cpu_quota_debt_ns`
@@ -9152,15 +9205,12 @@ pub struct ExecAcctExt {
     /// changes to recompute `eevdf.weight` without leaking uncommitted cgroup
     /// weights or overwriting unsettled weight transitions (A8-MAJOR-02 / A8-MAJOR-03 / B8-03).
     pub committed_cg_scale: u16,
-    /// Monotonic start timestamp of a buffered Fair/Idle execution interval
-    /// observed during a `CGROUP_WEIGHT_COMMIT_STAGE` window before `pub_mono_ns`
-    /// became visible (A8-MAJOR-01 / B8-01 / C8-M3).
-    pub unresolved_weight_start_ns: u64,
-    /// Monotonic end timestamp (`> unresolved_weight_start_ns` when active) of
-    /// the buffered commit-stage Fair/Idle execution interval.
-    pub unresolved_weight_end_ns: u64,
-    /// Commit-stage target generation associated with the buffered interval.
-    pub unresolved_weight_gen: u64,
+    /// Number of active self-contained commit-stage segments in `unresolved_segs`.
+    pub unresolved_weight_len: u8,
+    /// Self-contained Fair/Idle execution segments buffered during
+    /// `CGROUP_WEIGHT_COMMIT_STAGE` (preserving noncontiguous gaps, migration
+    /// source cgroup, and execution-time nice/policy — A9-MAJOR-02..05).
+    pub unresolved_segs: [UnresolvedWeightSeg; MAX_UNRESOLVED_WEIGHT_SEGS],
 }
 
 impl ExecAcctExt {
@@ -9184,9 +9234,8 @@ impl ExecAcctExt {
             mode_peeked_user_samples: 0,
             mode_peeked_sys_samples: 0,
             committed_cg_scale: 0,
-            unresolved_weight_start_ns: 0,
-            unresolved_weight_end_ns: 0,
-            unresolved_weight_gen: 0,
+            unresolved_weight_len: 0,
+            unresolved_segs: [UnresolvedWeightSeg::zeroed(); MAX_UNRESOLVED_WEIGHT_SEGS],
         }
     }
 
@@ -13430,13 +13479,13 @@ impl Process {
     /// A shared table is never re-pointed: cgroup migration is refused while
     /// the address space (and so any CLONE_FILES table) is shared.
     pub fn set_cgroup_id(&mut self, cgroup_id: crate::cgroup::CgroupId) {
+        // Attempt to flush any already-resolvable commit-stage segments, but
+        // NEVER discard still-pending source-cgroup segments: each segment
+        // carries its own `cgroup_id`, `old_weight_gen`, `policy`, `nice`, and
+        // `pre_weight` so it replays accurately after the source publication
+        // commits without overwriting the destination scale (A9-MAJOR-02 /
+        // B9-04 / C9-M2).
         let _ = crate::sched_policy::flush_unresolved_fair_weight_exec(self, 1_000_000);
-        {
-            let ext = self.exec_ext_mut();
-            ext.unresolved_weight_start_ns = 0;
-            ext.unresolved_weight_end_ns = 0;
-            ext.unresolved_weight_gen = 0;
-        }
         self.cgroup_id = cgroup_id;
         self.files.lock().charge_cgroup = cgroup_id;
         if current_pid() == Some(self.pid) {
@@ -14060,8 +14109,27 @@ impl Process {
     ///   change (A8-MAJOR-03 / B8-02).
     #[inline]
     pub fn refresh_eevdf_weight(&mut self) {
+        // Flush any resolvable buffered commit-stage execution FIRST (including
+        // for off-CPU/parked tasks — A9-MAJOR-05) so historical segments replay
+        // before `weight_gen` can advance.
+        let _ = crate::sched_policy::flush_unresolved_fair_weight_exec(self, 1_000_000);
         let saved_scale = self.exec_ext().committed_cg_scale_or_default();
         let old_weight_gen = self.exec_ext().weight_gen;
+        let has_unresolved_for_self = {
+            let ext = self.exec_ext();
+            let len = (ext.unresolved_weight_len as usize).min(MAX_UNRESOLVED_WEIGHT_SEGS);
+            ext.unresolved_segs[..len]
+                .iter()
+                .any(|s| s.cgroup_id == self.cgroup_id)
+        };
+        if has_unresolved_for_self {
+            // Unresolved commit-stage execution for `self.cgroup_id` is still
+            // awaiting `pub_mono_ns`: recompute `eevdf.weight` for any policy/
+            // nice change using `saved_scale`, but DO NOT advance `weight_gen`
+            // (A9-MAJOR-05).
+            self.apply_eevdf_weight_scale(saved_scale, 0);
+            return;
+        }
         let is_running_nonroot = self.on_cpu.load(Ordering::Acquire)
             && self.eevdf.is_exec_active()
             && self.cgroup_id != 0;

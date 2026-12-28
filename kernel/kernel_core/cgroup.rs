@@ -1560,6 +1560,26 @@ pub fn cpu_weight_commit_stage() -> u64 {
     CGROUP_WEIGHT_COMMIT_STAGE.load(Ordering::Acquire)
 }
 
+/// Atomically read a coherent `(committed_gen, commit_stage)` snapshot.
+///
+/// Revalidates `CGROUP_WEIGHT_COMMITTED_GEN` after loading
+/// `CGROUP_WEIGHT_COMMIT_STAGE` so a publication that commits AND clears
+/// `commit_stage` between the two loads can NEVER return `(old_gen, 0)`
+/// (A9-MAJOR-01 / B9-03 / C9-M1).
+#[inline]
+pub fn weight_pub_snapshot() -> (u64, u64) {
+    loop {
+        let com1 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+        let stage = CGROUP_WEIGHT_COMMIT_STAGE.load(Ordering::Acquire);
+        core::sync::atomic::fence(Ordering::Acquire);
+        let com2 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+        if com1 == com2 {
+            return (com1, stage);
+        }
+        core::hint::spin_loop();
+    }
+}
+
 /// Lock-free lookup of the publication monotonic timestamp for `gen`, if
 /// recorded in `WEIGHT_GEN_PUB_MONO` (A8-MAJOR-01 / B8-01 / C8-M3).
 #[inline]
@@ -2006,12 +2026,11 @@ pub fn cgroup_has_active_quota_or_frozen_lockfree(cgroup_id: CgroupId) -> Result
     Err(())
 }
 
-/// Blocking process-context walk checking whether `cgroup_id` or any ancestor
-/// has a finite `cpu.max` quota or `frozen == true` (B8-04).
+/// Blocking process-context walk checking whether `cgroup_id` or any non-root
+/// ancestor has a finite `cpu.max` quota or `frozen == true` (B8-04 / B9-M01 /
+/// C9-m1). Root quota enforcement is checked directly via `ROOT_CGROUP` so
+/// root quota removal never leaves stale `quota_active` bits on descendants.
 fn cgroup_ancestry_has_quota_or_frozen_blocking(cgroup_id: CgroupId) -> bool {
-    if ROOT_CGROUP.cpu_quota.has_finite_limit() || ROOT_QUOTA_ACTIVATING.load(Ordering::Acquire) {
-        return true;
-    }
     if cgroup_id == 0 {
         return false;
     }
@@ -2022,6 +2041,9 @@ fn cgroup_ancestry_has_quota_or_frozen_blocking(cgroup_id: CgroupId) -> bool {
     let mut depth: u32 = 0;
     let mut cur: Option<&CgroupNode> = Some(&**origin);
     while let Some(node) = cur {
+        if node.id == 0 {
+            break;
+        }
         if node.frozen.load(Ordering::Acquire)
             || (node.controllers.contains(CgroupControllers::CPU)
                 && node.cpu_quota.has_finite_limit())
@@ -2033,9 +2055,8 @@ fn cgroup_ancestry_has_quota_or_frozen_blocking(cgroup_id: CgroupId) -> bool {
         }
         depth = depth.saturating_add(1);
         cur = match node.parent_id {
-            Some(0) => Some(&ROOT_CGROUP),
+            Some(0) | None => None,
             Some(pid) => registry.get(&pid).map(|arc| &**arc),
-            None => None,
         };
     }
     false
@@ -2098,25 +2119,45 @@ fn refresh_subtree_quota_active_locked(root_cgroup_id: CgroupId, force_active: b
     }
 }
 
-/// Synchronize a newly published child cgroup's `quota_active` mirror from its
-/// parent/ancestry under `CPU_WEIGHT_PUBLISH_LOCK` (B8-04).
-fn sync_new_cgroup_quota_active(child_id: CgroupId, parent_id: CgroupId) {
+/// Synchronize a newly published child cgroup with any in-flight weight
+/// publication (B9-07) and inherit non-root `quota_active` from its
+/// parent/ancestry under `CPU_WEIGHT_PUBLISH_LOCK` (B8-04 / B9-M01 / C9-m1).
+fn sync_new_cgroup_post_publish(child_id: CgroupId, parent_id: CgroupId) {
     let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
-    let parent_active = cgroup_has_active_quota_or_frozen_lockfree(parent_id) != Ok(false);
-    let active = parent_active || cgroup_ancestry_has_quota_or_frozen_blocking(child_id);
+    // Acquiring `CPU_WEIGHT_PUBLISH_LOCK` guarantees any in-flight hierarchical
+    // weight publication on an ancestor has completely committed before this
+    // child cgroup is returned to callers (B9-07).
+    // Inherit ONLY non-root `quota_active` so root quota removal never leaves
+    // stale active mirrors on descendants (B9-M01 / C9-m1).
+    let parent_nonroot_active = if parent_id == 0 {
+        false
+    } else if let Ok(Some(slot_idx)) = lookup_weight_hist_slot_lockfree(parent_id) {
+        WEIGHT_HIST_SLOTS[slot_idx]
+            .quota_active
+            .load(Ordering::Acquire)
+            != 0
+    } else {
+        false
+    };
+    let active = parent_nonroot_active || cgroup_ancestry_has_quota_or_frozen_blocking(child_id);
     if active {
         set_cgroup_quota_active_locked(child_id, true);
     }
 }
 
-/// Lock-free lookup of the most recently committed hierarchical weight scale
-/// for `cgroup_id` in its dedicated `WEIGHT_HIST_SLOTS` entry (fallback when
-/// `CGROUP_REGISTRY` is transiently contended — A6-MAJOR-02 / B6-04 / C6-M1).
-fn latest_published_weight_scale(cgroup_id: CgroupId) -> Option<u64> {
-    let committed_gen = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+/// Lock-free lookup of the most recently committed `(scale, committed_gen)`
+/// pair for `cgroup_id` in its dedicated `WEIGHT_HIST_SLOTS` entry (fallback
+/// when `CGROUP_REGISTRY` is transiently contended — A6-MAJOR-02 / B6-04 /
+/// C6-M1 / A9-MAJOR-06 / B9-06 / C9-M5).
+///
+/// Validates `CGROUP_WEIGHT_COMMITTED_GEN` BEFORE and AFTER reading the slot
+/// so an intervening commit can NEVER tag an older scale with a newer
+/// committed generation.
+fn latest_published_weight_scale_and_gen(cgroup_id: CgroupId) -> Option<(u64, u64)> {
     let slot_idx = lookup_weight_hist_slot_lockfree(cgroup_id).ok()??;
     let slot = &WEIGHT_HIST_SLOTS[slot_idx];
     for _ in 0..4 {
+        let com1 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
         let s1 = slot.seq.load(Ordering::Acquire);
         if (s1 & 1) != 0 {
             core::hint::spin_loop();
@@ -2133,15 +2174,17 @@ fn latest_published_weight_scale(cgroup_id: CgroupId) -> Option<u64> {
         for offset in 0..stored {
             let pos = (oldest + offset) & (WEIGHT_HIST_PER_CG_CAP - 1);
             let g = slot.gens[pos].load(Ordering::Relaxed);
-            if g <= committed_gen && g > best_gen {
+            if g <= com1 && g > best_gen {
                 best_gen = g;
                 best_scale = slot.scales[pos].load(Ordering::Relaxed) as u64;
             }
         }
         core::sync::atomic::fence(Ordering::Acquire);
         let s2 = slot.seq.load(Ordering::Acquire);
-        if s1 == s2 {
-            return (cid == cgroup_id && best_gen != 0 && best_scale != 0).then_some(best_scale);
+        let com2 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+        if s1 == s2 && com1 == com2 {
+            return (cid == cgroup_id && best_gen != 0 && best_scale != 0)
+                .then_some((best_scale, com1));
         }
     }
     None
@@ -2188,6 +2231,10 @@ pub struct CgroupStats {
     pub cpu_user_ns: AtomicU64,
     /// Cumulative kernel-mode CPU time consumed in nanoseconds (`cpu.stat` `system_usec`).
     pub cpu_system_ns: AtomicU64,
+    /// Accepted unclassified remote CPU time (ns) awaiting mode-split
+    /// reconciliation (`user + sys + unclassified <= total` by conservation —
+    /// A9-MINOR-02 / B9-01; internal only, not part of `CgroupStatsBuf` ABI).
+    pub cpu_unclassified_ns: AtomicU64,
 
     /// Current memory usage in bytes (updated by memory controller).
     pub memory_current: AtomicU64,
@@ -2309,6 +2356,7 @@ impl CgroupStats {
             cpu_time_ns: AtomicU64::new(0),
             cpu_user_ns: AtomicU64::new(0),
             cpu_system_ns: AtomicU64::new(0),
+            cpu_unclassified_ns: AtomicU64::new(0),
             memory_current: AtomicU64::new(0),
             memory_events_low: AtomicU64::new(0),
             memory_events_high: AtomicU64::new(0),
@@ -2496,33 +2544,47 @@ impl CgroupStats {
     /// Records additional CPU time consumed by this cgroup without yet
     /// attributing user vs system mode (used by remote settlements before the
     /// owning CPU resolves deferred tick samples so `cpu_user_ns` never
-    /// provisionally overcounts or decreases — B4-04 / A4-MINOR-02 / C4-M4).
+    /// provisionally overcounts or decreases — B4-04 / A4-MINOR-02 / C4-M4 /
+    /// A9-MINOR-02 / B9-01).
     #[inline]
     pub fn add_cpu_time_unclassified(&self, delta_ns: u64) {
         if delta_ns == 0 {
             return;
         }
-        let _ = Self::saturating_add_accepted(&self.cpu_time_ns, delta_ns);
+        let accepted = Self::saturating_add_accepted(&self.cpu_time_ns, delta_ns);
+        if accepted > 0 {
+            let _ = Self::saturating_add_accepted(&self.cpu_unclassified_ns, accepted);
+        }
     }
 
     /// Reconciles previously unclassified remote execution into hierarchical
     /// `cpu_user_ns` / `cpu_system_ns` WITHOUT adding to `cpu_time_ns` or
-    /// charging quota a second time (B4-04 / A4-MINOR-02 / C4-M4), clamped to
-    /// remaining `cpu_time_ns` headroom in `u128` (B8-M03).
+    /// charging quota a second time (B4-04 / A4-MINOR-02 / C4-M4).
+    ///
+    /// Atomically reserves exact credit from `cpu_unclassified_ns` before
+    /// updating `cpu_user_ns`/`cpu_system_ns` so concurrent ordinary
+    /// `add_cpu_time_split` updates can never steal attribution headroom and
+    /// concurrent `add_cpu_mode_split_only` callers can never double-spend
+    /// headroom or cause `snapshot()` to decrease reported mode totals
+    /// (A9-MINOR-02 / B9-01).
     #[inline]
     pub fn add_cpu_mode_split_only(&self, user_ns: u64, sys_ns: u64) {
-        if user_ns == 0 && sys_ns == 0 {
+        let req = user_ns.saturating_add(sys_ns);
+        if req == 0 {
             return;
         }
-        let total = self.cpu_time_ns.load(Ordering::Acquire) as u128;
-        let cur_u = self.cpu_user_ns.load(Ordering::Acquire) as u128;
-        let cur_s = self.cpu_system_ns.load(Ordering::Acquire) as u128;
-        let rem = total.saturating_sub(cur_u.saturating_add(cur_s));
-        if rem == 0 {
+        let mut reserved = 0u64;
+        let _ = self
+            .cpu_unclassified_ns
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                reserved = cur.min(req);
+                Some(cur - reserved)
+            });
+        if reserved == 0 {
             return;
         }
-        let add_u = (user_ns as u128).min(rem) as u64;
-        let add_s = (sys_ns as u128).min(rem.saturating_sub(add_u as u128)) as u64;
+        let add_u = user_ns.min(reserved);
+        let add_s = sys_ns.min(reserved - add_u);
         if add_u > 0 {
             let _ = self
                 .cpu_user_ns
@@ -3314,11 +3376,13 @@ pub enum CpuQuotaStatus {
     /// genuine `Throttled` would double-count a delta that already landed.
     ContentionDeferred(u64),
     /// NOTHING was accumulated because `CGROUP_REGISTRY` was transiently
-    /// contended while NO cgroup on the host has an active finite `cpu.max`
-    /// or freeze (`ACTIVE_CPU_QUOTA_COUNT == 0 && ANY_CGROUP_FROZEN == 0`).
-    /// The caller still stashes `delta_ns` into `Process::cpu_quota_debt_ns`
-    /// for eventual exact `cpuacct` repayment, without imposing mandatory
-    /// quota preemption on an unlimited cgroup.
+    /// contended while this task's cgroup hierarchy has NO active finite
+    /// `cpu.max` or freeze (`(ACTIVE_CPU_QUOTA_COUNT == 0 && ANY_CGROUP_FROZEN == 0)`
+    /// or `cgroup_has_active_quota_or_frozen_lockfree(cgroup_id) == Ok(false)`).
+    /// The caller stashes `delta_ns` into `ExecAcctExt::cpu_usage_debt_ns`
+    /// for eventual exact `cpuacct`-only repayment, without imposing mandatory
+    /// quota preemption or retroactively billing any subsequently installed
+    /// `cpu.max` quota (B8-04 / B9-M03).
     UsageContentionDeferred,
 }
 
@@ -4483,11 +4547,14 @@ impl CgroupNode {
                             );
                         }
                     }
-                    if ACTIVE_CPU_QUOTA_COUNT.load(Ordering::Acquire) != 0
+                    core::sync::atomic::fence(Ordering::SeqCst);
+                    if CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire)
+                        != CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire)
+                        || ACTIVE_CPU_QUOTA_COUNT.load(Ordering::Acquire) != 0
                         || ANY_CGROUP_FROZEN.load(Ordering::Acquire) != 0
                         || cgroup_has_active_quota_or_frozen_lockfree(parent.id) != Ok(false)
                     {
-                        sync_new_cgroup_quota_active(node.id, parent.id);
+                        sync_new_cgroup_post_publish(node.id, parent.id);
                     }
                     return Ok(node);
                 }
@@ -4935,34 +5002,112 @@ impl CgroupNode {
             }
         }
 
-        // Live hierarchical `cpu.weight` boundary (A4-MAJOR-03 / A5-MAJOR-02 /
-        // A6-MAJOR-01 / A6-MAJOR-02 / B6-03 / B6-04 / C6-M1 / C6-M3):
-        // Serialize weight publications under `CPU_WEIGHT_PUBLISH_LOCK` so
-        // generations, per-cgroup lock-free transition log records, and subtree
-        // member reconciliation execute in strict monotonic publication order.
+        // Serialize weight publications AND `cpu.max` quota-applicability
+        // updates under `CPU_WEIGHT_PUBLISH_LOCK` so generations, per-cgroup
+        // transition history, subtree reconciliation, and `quota_active`
+        // mirrors always commit in strict total order without finite-vs-
+        // unlimited races (A4-MAJOR-03 / A5-MAJOR-02 / A6-MAJOR-01 /
+        // A9-MAJOR-08 / B9-02 / C9-M4).
+        //
+        // Unwind-safe RAII rollback guard ensures a panic inside hosted test
+        // hooks (`on_before_commit` / `on_after_sample_before_commit`) never
+        // leaves global publication markers dirty (C9-m3).
+        struct WeightPubRollbackGuard<'a> {
+            node: &'a CgroupNode,
+            prev_weight: u32,
+            prev_com_gen: u64,
+            aborted_gen: u64,
+            active: bool,
+        }
+        impl Drop for WeightPubRollbackGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    self.node
+                        .cpu_weight_atomic
+                        .store(self.prev_weight, Ordering::Release);
+                    if let Some(mut limits) = self.node.limits.try_lock() {
+                        limits.cpu_weight = Some(self.prev_weight);
+                    }
+                    // Scrub any uncommitted Phase-1 transition entries stamped
+                    // with `aborted_gen` while still holding `CPU_WEIGHT_PUBLISH_LOCK`
+                    // so a future publication reusing `aborted_gen` never sees
+                    // stale uncommitted entries (C9-m3).
+                    if self.aborted_gen != 0 {
+                        for slot in WEIGHT_HIST_SLOTS.iter() {
+                            if slot.cgroup_id.load(Ordering::Relaxed) == 0 {
+                                continue;
+                            }
+                            let mut has_aborted = false;
+                            for g in slot.gens.iter() {
+                                if g.load(Ordering::Relaxed) == self.aborted_gen {
+                                    has_aborted = true;
+                                    break;
+                                }
+                            }
+                            if has_aborted {
+                                let s = slot.seq.load(Ordering::Acquire);
+                                slot.seq.store(s.wrapping_add(1), Ordering::Release);
+                                core::sync::atomic::fence(Ordering::Release);
+                                for g in slot.gens.iter() {
+                                    if g.load(Ordering::Relaxed) == self.aborted_gen {
+                                        g.store(0, Ordering::Relaxed);
+                                    }
+                                }
+                                slot.seq.store(s.wrapping_add(2), Ordering::Release);
+                            }
+                        }
+                    }
+                    CGROUP_WEIGHT_COMMIT_STAGE.store(0, Ordering::Release);
+                    PUBLISHING_ROOT_CGROUP_ID.store(0, Ordering::Release);
+                    CGROUP_WEIGHT_PUBLISHING_GEN.store(self.prev_com_gen, Ordering::Release);
+                }
+            }
+        }
+        struct RootQuotaActivatingGuard(bool);
+        impl Drop for RootQuotaActivatingGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    ROOT_QUOTA_ACTIVATING.store(false, Ordering::Release);
+                }
+            }
+        }
+
         let mut wake_unthrottled = false;
         let mut weight_kick_mask = 0u64;
         let cpu_max_finite = updated.cpu_max.map(|(max_us, _)| max_us != u64::MAX);
-        if updated.cpu_weight.is_some() {
+        if updated.cpu_weight.is_some() || updated.cpu_max.is_some() {
             let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
-            if cpu_max_finite == Some(true) {
-                if self.id == 0 {
-                    ROOT_QUOTA_ACTIVATING.store(true, Ordering::Release);
-                } else {
+            let _root_quota_guard = if cpu_max_finite == Some(true) && self.id == 0 {
+                ROOT_QUOTA_ACTIVATING.store(true, Ordering::Release);
+                RootQuotaActivatingGuard(true)
+            } else {
+                if cpu_max_finite == Some(true) {
                     refresh_subtree_quota_active_locked(self.id, true);
                 }
-            }
+                RootQuotaActivatingGuard(false)
+            };
             let mut weight_change_gen: Option<u64> = None;
+            let mut pub_rollback = WeightPubRollbackGuard {
+                node: self,
+                prev_weight: 100,
+                prev_com_gen: 1,
+                aborted_gen: 0,
+                active: false,
+            };
             {
                 let mut limits = self.limits.lock();
                 if let Some(v) = updated.cpu_weight {
                     let prev = self.cpu_weight_atomic.load(Ordering::Acquire);
                     limits.cpu_weight = Some(v);
                     if v != prev {
-                        let next_gen = CGROUP_WEIGHT_COMMITTED_GEN
-                            .load(Ordering::Acquire)
-                            .wrapping_add(1)
-                            .max(2);
+                        let prev_com = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+                        let next_gen = prev_com.wrapping_add(1).max(2);
+                        // Arm unwind-safe rollback guard BEFORE publishing
+                        // `CGROUP_WEIGHT_PUBLISHING_GEN` / `cpu_weight_atomic`.
+                        pub_rollback.prev_weight = prev;
+                        pub_rollback.prev_com_gen = prev_com;
+                        pub_rollback.aborted_gen = next_gen;
+                        pub_rollback.active = true;
                         // Record the pre-mutation root weight and reserve
                         // `CGROUP_WEIGHT_PUBLISHING_GEN` BEFORE mutating
                         // `cpu_weight_atomic` so stale cache entries invalidate
@@ -5024,9 +5169,8 @@ impl CgroupNode {
                     limits.vfs_dir_max = Some(v);
                 }
             }
-            if cpu_max_finite == Some(true) && self.id == 0 {
-                ROOT_QUOTA_ACTIVATING.store(false, Ordering::Release);
-            } else if cpu_max_finite == Some(false) {
+            drop(_root_quota_guard);
+            if cpu_max_finite == Some(false) && self.id != 0 {
                 refresh_subtree_quota_active_locked(self.id, false);
             }
             if let Some(published_gen) = weight_change_gen {
@@ -5036,67 +5180,48 @@ impl CgroupNode {
                     published_gen,
                     &mut sample_clock,
                     on_after_sample_before_commit,
+                    &mut pub_rollback.active,
                 );
             }
         } else {
-            if cpu_max_finite == Some(true) {
-                if self.id == 0 {
-                    ROOT_QUOTA_ACTIVATING.store(true, Ordering::Release);
-                } else {
-                    let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
-                    refresh_subtree_quota_active_locked(self.id, true);
-                }
+            let mut limits = self.limits.lock();
+            if let Some(v) = updated.memory_max {
+                limits.memory_max = Some(v);
+                self.memory_max_atomic.store(v, Ordering::Release);
             }
-            {
-                let mut limits = self.limits.lock();
-                if let Some(v) = updated.cpu_max {
-                    limits.cpu_max = Some(v);
-                    wake_unthrottled = self.cpu_quota.apply_limit(v.0, v.1);
-                }
-                if let Some(v) = updated.memory_max {
-                    limits.memory_max = Some(v);
-                    self.memory_max_atomic.store(v, Ordering::Release);
-                }
-                if let Some(v) = updated.memory_high {
-                    limits.memory_high = Some(v);
-                    self.memory_high_atomic.store(v, Ordering::Release);
-                }
-                if let Some(v) = updated.memory_min {
-                    limits.memory_min = Some(v);
-                    self.memory_min_atomic.store(v, Ordering::Release);
-                }
-                if let Some(v) = updated.memory_low {
-                    limits.memory_low = Some(v);
-                    self.memory_low_atomic.store(v, Ordering::Release);
-                }
-                if let Some(v) = updated.memory_oom_group {
-                    limits.memory_oom_group = Some(v);
-                    self.memory_oom_group_atomic.store(v, Ordering::Release);
-                }
-                if let Some(v) = updated.pids_max {
-                    limits.pids_max = Some(v);
-                }
-                if let Some(v) = updated.io_max_bytes_per_sec {
-                    limits.io_max_bytes_per_sec = Some(v);
-                }
-                if let Some(v) = updated.io_max_iops_per_sec {
-                    limits.io_max_iops_per_sec = Some(v);
-                }
-                if let Some(v) = updated.fds_max {
-                    limits.fds_max = Some(v);
-                }
-                if let Some(v) = updated.ports_max {
-                    limits.ports_max = Some(v);
-                }
-                if let Some(v) = updated.vfs_dir_max {
-                    limits.vfs_dir_max = Some(v);
-                }
+            if let Some(v) = updated.memory_high {
+                limits.memory_high = Some(v);
+                self.memory_high_atomic.store(v, Ordering::Release);
             }
-            if cpu_max_finite == Some(true) && self.id == 0 {
-                ROOT_QUOTA_ACTIVATING.store(false, Ordering::Release);
-            } else if cpu_max_finite == Some(false) {
-                let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
-                refresh_subtree_quota_active_locked(self.id, false);
+            if let Some(v) = updated.memory_min {
+                limits.memory_min = Some(v);
+                self.memory_min_atomic.store(v, Ordering::Release);
+            }
+            if let Some(v) = updated.memory_low {
+                limits.memory_low = Some(v);
+                self.memory_low_atomic.store(v, Ordering::Release);
+            }
+            if let Some(v) = updated.memory_oom_group {
+                limits.memory_oom_group = Some(v);
+                self.memory_oom_group_atomic.store(v, Ordering::Release);
+            }
+            if let Some(v) = updated.pids_max {
+                limits.pids_max = Some(v);
+            }
+            if let Some(v) = updated.io_max_bytes_per_sec {
+                limits.io_max_bytes_per_sec = Some(v);
+            }
+            if let Some(v) = updated.io_max_iops_per_sec {
+                limits.io_max_iops_per_sec = Some(v);
+            }
+            if let Some(v) = updated.fds_max {
+                limits.fds_max = Some(v);
+            }
+            if let Some(v) = updated.ports_max {
+                limits.ports_max = Some(v);
+            }
+            if let Some(v) = updated.vfs_dir_max {
+                limits.vfs_dir_max = Some(v);
             }
         }
         if wake_unthrottled {
@@ -5182,49 +5307,56 @@ impl CgroupNode {
         if self.id == 0 {
             return Err(CgroupError::InvalidLimit);
         }
-        if freeze && !self.deleted.load(Ordering::Acquire) {
-            // Mark subtree `quota_active = 1` fail-closed BEFORE exposing
-            // `self.frozen = true` / `ANY_CGROUP_FROZEN` (B8-04).
-            let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
-            refresh_subtree_quota_active_locked(self.id, true);
-        }
+        // Serialize freeze/thaw mutation AND subtree `quota_active` mirror
+        // reconciliation under `CPU_WEIGHT_PUBLISH_LOCK` -> `self.freeze_lock`
+        // so concurrent freeze/thaw/cpu.max writers can never leave a stale
+        // `quota_active == false` mirror on a frozen hierarchy (A9-MAJOR-08 /
+        // B9-02 / C9-M4).
         let changed = {
-            // Serialize deleted check, self.frozen store, and ANY_CGROUP_FROZEN update
-            // against concurrent set_frozen() and delete_cgroup() calls.
-            let _freeze_guard = self.freeze_lock.lock();
-            if self.deleted.load(Ordering::Acquire) {
-                return Err(CgroupError::NotFound);
+            let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
+            if freeze && !self.deleted.load(Ordering::Acquire) {
+                refresh_subtree_quota_active_locked(self.id, true);
             }
-            let prev = self.frozen.load(Ordering::Acquire);
-            if prev != freeze {
-                if freeze {
-                    // Increment global counter BEFORE publishing self.frozen = true so
-                    // scheduler fast-path never skips a frozen node.
-                    let _ =
-                        ANY_CGROUP_FROZEN.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
-                            Some(v.saturating_add(1))
-                        });
-                    self.frozen.store(true, Ordering::Release);
-                } else {
-                    // Clear self.frozen BEFORE decrementing global counter so another
-                    // frozen node can never see ANY_CGROUP_FROZEN dip to 0 prematurely.
-                    self.frozen.store(false, Ordering::Release);
-                    let _ =
-                        ANY_CGROUP_FROZEN.fetch_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
-                            Some(v.saturating_sub(1))
-                        });
+            let changed = {
+                // Serialize deleted check, self.frozen store, and ANY_CGROUP_FROZEN update
+                // against concurrent set_frozen() and delete_cgroup() calls.
+                let _freeze_guard = self.freeze_lock.lock();
+                if self.deleted.load(Ordering::Acquire) {
+                    return Err(CgroupError::NotFound);
                 }
-                true
-            } else {
-                false
+                let prev = self.frozen.load(Ordering::Acquire);
+                if prev != freeze {
+                    if freeze {
+                        // Increment global counter BEFORE publishing self.frozen = true so
+                        // scheduler fast-path never skips a frozen node.
+                        let _ = ANY_CGROUP_FROZEN.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                            |v| Some(v.saturating_add(1)),
+                        );
+                        self.frozen.store(true, Ordering::Release);
+                    } else {
+                        // Clear self.frozen BEFORE decrementing global counter so another
+                        // frozen node can never see ANY_CGROUP_FROZEN dip to 0 prematurely.
+                        self.frozen.store(false, Ordering::Release);
+                        let _ = ANY_CGROUP_FROZEN.fetch_update(
+                            Ordering::AcqRel,
+                            Ordering::Relaxed,
+                            |v| Some(v.saturating_sub(1)),
+                        );
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
+            if changed && !freeze {
+                refresh_subtree_quota_active_locked(self.id, false);
             }
+            changed
         };
         if changed {
             if !freeze {
-                {
-                    let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
-                    refresh_subtree_quota_active_locked(self.id, false);
-                }
                 for cpu in 0..cpu_local::MAX_CPUS {
                     note_throttle_expiry_on_cpu(cpu, 1);
                 }
@@ -7596,12 +7728,11 @@ pub fn try_effective_committed_cpu_weight_scale(cgroup_id: CgroupId) -> Option<(
     #[cfg(test)]
     hotpath_test_counters::inc_registry_reads();
     let Some(registry) = CGROUP_REGISTRY.try_read() else {
-        let scale = latest_published_weight_scale(cgroup_id)?;
-        let com_now = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
-        if pub_before == com_before && com_now == com_before {
+        let (scale, com_snap) = latest_published_weight_scale_and_gen(cgroup_id)?;
+        if pub_before == com_before && com_snap == com_before {
             populate_weight_scale_cache(cgroup_id, com_before, scale);
         }
-        return Some((scale, com_now));
+        return Some((scale, com_snap));
     };
     for _ in 0..3 {
         let com1 = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
@@ -10028,6 +10159,7 @@ fn reconcile_subtree_after_weight_change_locked(
     published_gen: u64,
     sample_clock: &mut impl FnMut() -> (u64, u64),
     on_after_sample_before_commit: impl FnOnce(),
+    rollback_active: &mut bool,
 ) -> u64 {
     const CG_BATCH: usize = 32;
     const PID_BATCH: usize = 64;
@@ -10063,6 +10195,8 @@ fn reconcile_subtree_after_weight_change_locked(
     CGROUP_WEIGHT_COMMITTED_GEN.store(published_gen, Ordering::Release);
     PUBLISHING_ROOT_CGROUP_ID.store(0, Ordering::Release);
     CGROUP_WEIGHT_COMMIT_STAGE.store(0, Ordering::Release);
+    // Publication committed cleanly; disarm unwind rollback guard (C9-m3).
+    *rollback_active = false;
 
     // Phase 2: settle active pre-boundary members (and any buffered unresolved
     // commit-stage spans) and apply new scale monotonically.
@@ -15340,6 +15474,135 @@ mod cgroup_kill_race_tests {
         assert!(
             (sat_snap2.cpu_user_ns as u128) + (sat_snap2.cpu_system_ns as u128)
                 <= (sat_snap2.cpu_time_ns as u128)
+        );
+
+        // A9-MINOR-02 / B9-01: Dedicated `cpu_unclassified_ns` credit counter
+        // prevents ordinary `add_cpu_time_split` updates from stealing
+        // reconciliation headroom and prevents duplicate `add_cpu_mode_split_only`
+        // calls from exceeding `cpu_time_ns`!
+        let credit = CgroupStats::new();
+        credit.add_cpu_time_unclassified(1_000_000);
+        credit.add_cpu_time_split(1_000_000, 0); // 1 ms ordinary user
+        credit.add_cpu_mode_split_only(0, 1_000_000); // reconcile 1 ms sys
+        credit.add_cpu_mode_split_only(0, 1_000_000); // excess duplicate MUST be ignored
+        let cs = credit.snapshot();
+        assert_eq!(cs.cpu_time_ns, 2_000_000);
+        assert_eq!(cs.cpu_user_ns, 1_000_000);
+        assert_eq!(
+            cs.cpu_system_ns, 1_000_000,
+            "ordinary user charge must not steal unclassified mode credit (A9-MINOR-02 / B9-01)"
+        );
+        assert_eq!(credit.cpu_unclassified_ns.load(Ordering::Acquire), 0);
+    }
+
+    #[cfg(all(feature = "host_harness", not(target_os = "none")))]
+    #[test]
+    fn quota_active_mirror_stays_consistent_under_concurrent_finite_vs_unlimited_and_registry_contention(
+    ) {
+        extern crate std;
+        use std::sync::{Arc as StdArc, Barrier};
+
+        let _throttle_guard = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        init();
+
+        let cg_parent = create_cgroup(0, CgroupControllers::CPU).expect("race parent");
+        let cg_leaf = create_cgroup(cg_parent.id(), CgroupControllers::CPU).expect("race leaf");
+        struct Cleanup(u64, u64);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = delete_cgroup(self.1);
+                let _ = delete_cgroup(self.0);
+            }
+        }
+        let _cleanup = Cleanup(cg_parent.id(), cg_leaf.id());
+
+        // A9-MAJOR-08 / B9-02 / C9-M4: Overlapping finite vs unlimited `cpu.max`
+        // writers serialized by `CPU_WEIGHT_PUBLISH_LOCK` must NEVER leave
+        // `has_finite_limit == true` with `quota_active == false`!
+        let barrier = StdArc::new(Barrier::new(2));
+        let b1 = StdArc::clone(&barrier);
+        let p1 = cg_parent.clone();
+        let t_finite = std::thread::spawn(move || {
+            b1.wait();
+            for _ in 0..64 {
+                p1.set_limit(CgroupLimits {
+                    cpu_max: Some((500, 100_000)),
+                    ..Default::default()
+                })
+                .expect("finite limit");
+            }
+        });
+        let b2 = StdArc::clone(&barrier);
+        let p2 = cg_parent.clone();
+        let t_unlim = std::thread::spawn(move || {
+            b2.wait();
+            for _ in 0..64 {
+                p2.set_limit(CgroupLimits {
+                    cpu_max: Some((u64::MAX, 100_000)),
+                    ..Default::default()
+                })
+                .expect("unlimited limit");
+            }
+        });
+        t_finite.join().expect("join finite");
+        t_unlim.join().expect("join unlimited");
+
+        let final_finite = cg_parent.cpu_quota.has_finite_limit();
+        assert_eq!(
+            cgroup_has_active_quota_or_frozen_lockfree(cg_leaf.id()),
+            Ok(final_finite),
+            "quota_active mirror must match installed cpu.max after concurrent writers (A9-MAJOR-08 / B9-02 / C9-M4)"
+        );
+
+        // When finite wins, holding `CGROUP_REGISTRY.write()` MUST produce
+        // quota-bearing `ContentionDeferred` (NEVER `UsageContentionDeferred`)!
+        cg_parent
+            .set_limit(CgroupLimits {
+                cpu_max: Some((500, 100_000)),
+                ..Default::default()
+            })
+            .expect("ensure finite");
+        assert_eq!(
+            cgroup_has_active_quota_or_frozen_lockfree(cg_leaf.id()),
+            Ok(true)
+        );
+        {
+            let _reg_w = CGROUP_REGISTRY.write();
+            assert!(
+                matches!(
+                    charge_cgroup_exec_split(cg_leaf.id(), 400_000, 100_000, 10_000_000),
+                    CpuQuotaStatus::ContentionDeferred(_)
+                ),
+                "finite-quota cgroup under registry contention must return ContentionDeferred (C9-M4)"
+            );
+        }
+
+        // A9-MAJOR-06 / B9-06 / C9-M5: Contended `try_effective_committed_cpu_weight_scale`
+        // returns a coherent `(scale, com_gen)` pair from `latest_published_weight_scale_and_gen`
+        // that never pairs an older scale with a newer generation!
+        cg_leaf
+            .set_limit_with_clock(
+                CgroupLimits {
+                    cpu_weight: Some(250),
+                    ..Default::default()
+                },
+                || (20_000_000, 20_000_000),
+            )
+            .expect("leaf weight 250");
+        let com_before = cpu_weight_generation();
+        let (pair, com_after) = {
+            let _reg_w = CGROUP_REGISTRY.write();
+            let p = try_effective_committed_cpu_weight_scale(cg_leaf.id());
+            (p, cpu_weight_generation())
+        };
+        let (scale, com_gen) = pair.expect(
+            "contended committed-scale fallback must return coherent (scale, gen) pair (A9-MAJOR-06 / B9-06 / C9-M5)",
+        );
+        assert_eq!(scale, 250);
+        assert!(
+            com_gen >= com_before && com_gen <= com_after,
+            "contended committed-scale fallback gen {com_gen} must stay within [{com_before}, {com_after}] (A9-MAJOR-06 / B9-06 / C9-M5)"
         );
     }
 }

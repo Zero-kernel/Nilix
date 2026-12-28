@@ -2919,6 +2919,11 @@ impl Scheduler {
                 Ok(())
             };
 
+        // Sample `wake_seq` BEFORE scanning so a previously inspected blocked
+        // task waking mid-scan invalidates `PublishedFairLoadSnapshot` (B9-M02).
+        let wake_seq_before = queue_cpu
+            .map(|cpu| steal_hint::hint().wake_seq(cpu))
+            .unwrap_or(0);
         let (visited, complete_cycle) =
             Self::scan_queue_window(queue, cursor, queue_epoch, visit_budget, |key, pcb| {
                 if let Err(reason) = eval_candidate(key.1, pcb, false) {
@@ -3213,15 +3218,17 @@ impl Scheduler {
                 } else {
                     0
                 };
+                let wake_seq_after = steal_hint::hint().wake_seq(cpu);
                 // SAFETY: caller holds `READY_QUEUE[cpu]`.
                 unsafe {
                     *RQ_PUBLISHED_FAIR_LOAD[cpu].0.get() = PublishedFairLoadSnapshot {
                         valid: visited == queue.len()
                             && !scan_had_blind_skip
-                            && !had_placement_contention,
+                            && !had_placement_contention
+                            && wake_seq_before == wake_seq_after,
                         load: queued_published_load,
                         mutation_seq: queue.mutation_seq,
-                        wake_seq: steal_hint::hint().wake_seq(cpu),
+                        wake_seq: wake_seq_before,
                         tick: now_tick,
                         rt_throttled: sched_policy::rt_bandwidth_is_throttled(cpu, pub_rt_now_ns),
                     };

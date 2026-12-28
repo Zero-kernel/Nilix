@@ -3724,8 +3724,15 @@ mod tests {
         assert_eq!(src.get_stats().cpu_nr_throttled, 1);
 
         // Migration failure rollback: target `pids.max = 0` rejects moving worker
-        // into `blocked_dst`. Advance deterministic clock by +30 us (`10_080_000`)
-        // alongside 120 us usage-only debt -> `dst` receives EXACTLY 150,000 ns!
+        // into `blocked_dst`. Install a tight 20 us finite quota on `dst` so
+        // settling `+30 us` active execution (`10_080_000`) trips `dst`'s quota
+        // BEFORE `migrate_task` fails — verifying BOTH exact stats (`150,000 ns`)
+        // AND failure-path remote throttle-expiry notification on CPU 1 (C9-m2)!
+        dst.set_limit(CgroupLimits {
+            cpu_max: Some((20, 100_000)),
+            ..Default::default()
+        })
+        .expect("set 20us quota on dst for rollback throttle check");
         let blocked_dst = fx.create_cgroup(parent.id());
         blocked_dst
             .set_limit(CgroupLimits {
@@ -3761,7 +3768,22 @@ mod tests {
         assert_eq!(dst.get_stats().cpu_time_ns, 150_000);
         assert_eq!(dst.get_stats().cpu_system_ns, 50_000);
         assert_eq!(dst.get_stats().cpu_user_ns, 100_000);
+        assert_eq!(
+            dst.get_stats().cpu_nr_throttled,
+            1,
+            "failed migration must still commit source quota throttle (C9-m2)"
+        );
+        assert!(
+            cgroup::earliest_throttle_expiry_ns(1).is_some(),
+            "failed remote migration must propagate source throttle expiry to remote owner CPU 1 (A8-MAJOR-05 / C9-m2)"
+        );
         assert_eq!(blocked_dst.get_stats().cpu_time_ns, 0);
+        // Restore dst to unlimited so teardown leaves host clean.
+        dst.set_limit(CgroupLimits {
+            cpu_max: Some((u64::MAX, 100_000)),
+            ..Default::default()
+        })
+        .expect("restore dst unlimited");
 
         // M4-01: Sub-microsecond system growth MUST NEVER decrease exported `user_usec`!
         let mono_cg = fx.create_cgroup(parent.id());

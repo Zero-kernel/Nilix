@@ -2036,8 +2036,6 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
         let mut changed_len = 0usize;
         let mut kick_mask = 0u64;
         let mut hit_batch_limit = false;
-        let now_mono_ns = crate::time::monotonic_ns();
-        let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
         for (slot_idx, slot) in table.iter().enumerate().skip(next_slot) {
             let Some(proc_arc) = slot else {
                 continue;
@@ -2047,6 +2045,11 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
                 continue;
             }
             if p.nice != new_nice {
+                // Sample both clocks INSIDE each changed task's PCB guard
+                // immediately before settlement so earlier tasks in the batch
+                // never leave a stale settlement timestamp (A9-MAJOR-07).
+                let now_mono_ns = crate::time::monotonic_ns();
+                let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
                 if let Some(outcome) =
                     crate::process::settle_exec_for_sched_param_locked_at_with_outcome(
                         &mut p,
