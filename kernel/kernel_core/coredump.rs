@@ -588,6 +588,12 @@ pub fn maybe_write_coredump(pid: ProcessId, exit_code: i32) -> bool {
         raw_sid,
     ) = {
         let proc = proc_arc.lock();
+        // Require established signal death matching `sig` before writing a core
+        // dump so an ordinary numeric `exit_group(129..=192)` arriving through
+        // ptrace or pending-exit paths can never trigger a false signal dump.
+        if proc.term_sig == 0 || proc.term_sig != sig {
+            return false;
+        }
         if proc.memory_space == 0 {
             return false;
         }

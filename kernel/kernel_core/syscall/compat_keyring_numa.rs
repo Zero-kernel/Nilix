@@ -533,9 +533,17 @@ pub(super) fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> SyscallResult
                 if target_pid != caller_pid {
                     let owned_by_caller = {
                         let tc_arc = tp.shared_credentials();
-                        let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-                        tp.user_ns.id().raw() == caller_user_ns_id
-                            && (tc.uid == caller_euid || tc.euid == caller_euid)
+                        let same_owner = match tc_arc.try_read() {
+                            Some(tc) => {
+                                tp.user_ns.id().raw() == caller_user_ns_id
+                                    && (tc.uid == caller_euid || tc.euid == caller_euid)
+                            }
+                            // Preserve baseline privileged authorization under target
+                            // credential contention rather than introducing EAGAIN.
+                            None if is_nice_admin => false,
+                            None => return Err(SyscallError::EAGAIN),
+                        };
+                        same_owner
                     };
                     if !owned_by_caller {
                         if !is_nice_admin {
@@ -585,9 +593,15 @@ pub(super) fn sys_ioprio_set(which: i32, who: i32, ioprio: i32) -> SyscallResult
                     if p.pid != caller_pid {
                         let owned_by_caller = {
                             let tc_arc = p.shared_credentials();
-                            let tc = tc_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-                            p.user_ns.id().raw() == caller_user_ns_id
-                                && (tc.uid == caller_euid || tc.euid == caller_euid)
+                            let same_owner = match tc_arc.try_read() {
+                                Some(tc) => {
+                                    p.user_ns.id().raw() == caller_user_ns_id
+                                        && (tc.uid == caller_euid || tc.euid == caller_euid)
+                                }
+                                None if is_nice_admin => false,
+                                None => return Err(SyscallError::EAGAIN),
+                            };
+                            same_owner
                         };
                         if !owned_by_caller {
                             if !is_nice_admin {

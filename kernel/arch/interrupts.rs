@@ -1965,7 +1965,7 @@ pub fn get_stats() -> InterruptStatsSnapshot {
 /// | SIGFPE | 8 | 136 | #DE, #OF, #MF, #XM |
 /// | SIGSEGV | 11 | 139 | #BR, #GP |
 #[inline]
-fn handle_user_exception(stack_frame: &InterruptStackFrameValue, exit_code: i32) -> bool {
+fn handle_user_exception(stack_frame: &InterruptStackFrameValue, sig: u8) -> bool {
     // CS selector low 2 bits = RPL (Ring Privilege Level).
     // RPL == 3 indicates the exception occurred in user-mode (Ring 3).
     let is_user_mode = (stack_frame.code_segment.0 & 0x3) == 3;
@@ -1982,10 +1982,9 @@ fn handle_user_exception(stack_frame: &InterruptStackFrameValue, exit_code: i32)
         // but the process is now Zombie. On SMP, the parent can concurrently reap
         // via waitpid → cleanup_zombie → free_address_space, freeing the CR3 page
         // tables and kernel stack while this CPU is still executing the IRET path.
-        // Use centralized terminate_self_and_halt() which disables
-        // interrupts and switches to boot CR3 before halting.
-        // A fatal user exception ends the whole thread group.
-        kernel_core::process::terminate_group_self_and_halt(pid, exit_code);
+        // Pass the explicit hardware-exception signal number so `term_sig` and
+        // `ThreadGroup::group_term_sig` are published even with `RLIMIT_CORE == 0`.
+        kernel_core::process::terminate_group_with_signal_and_halt(pid, sig);
     }
 
     // No current PID despite CS.RPL==3: this is a kernel bug (orphaned user-mode
@@ -2083,7 +2082,7 @@ extern "C" fn divide_error_handler(
                 }
             }
         }
-        if handle_user_exception(stack_frame, 136) {
+        if handle_user_exception(stack_frame, 8) {
             return;
         }
     }
@@ -2564,8 +2563,8 @@ extern "C" fn breakpoint_handler(
                 kernel_core::syscall::ExceptionSignalOutcome::Redirected(redir) => {
                     apply_paranoid_sig_redirect(stack_frame, gprs, redir);
                 }
-                kernel_core::syscall::ExceptionSignalOutcome::Fatal(code) => {
-                    if handle_user_exception(stack_frame, code) {
+                kernel_core::syscall::ExceptionSignalOutcome::Fatal(_code) => {
+                    if handle_user_exception(stack_frame, 5) {
                         return;
                     }
                 }
@@ -2625,7 +2624,7 @@ extern "C" fn overflow_handler(stack_frame: &mut InterruptStackFrameValue) {
     clac_if_smap();
     INTERRUPT_STATS.overflow.fetch_add(1, Ordering::Relaxed);
     // User-mode #OF → terminate process with SIGFPE (128 + 8 = 136)
-    if handle_user_exception(stack_frame, 136) {
+    if handle_user_exception(stack_frame, 8) {
         return;
     }
     panic!("Arithmetic overflow");
@@ -2640,7 +2639,7 @@ extern "C" fn bound_range_exceeded_handler(stack_frame: &mut InterruptStackFrame
         .bound_range_exceeded
         .fetch_add(1, Ordering::Relaxed);
     // User-mode #BR → terminate process with SIGSEGV (128 + 11 = 139)
-    if handle_user_exception(stack_frame, 139) {
+    if handle_user_exception(stack_frame, 11) {
         return;
     }
     panic!("Bound range exceeded");
@@ -2714,7 +2713,7 @@ extern "C" fn invalid_opcode_handler(
                 }
             }
         }
-        if handle_user_exception(stack_frame, 132) {
+        if handle_user_exception(stack_frame, 4) {
             return;
         }
     }
@@ -2920,7 +2919,7 @@ extern "C" fn double_fault_handler(
 extern "C" fn invalid_tss_handler(stack_frame: &mut InterruptStackFrameValue, _error_code: u64) {
     clac_if_smap();
     INTERRUPT_STATS.invalid_tss.fetch_add(1, Ordering::Relaxed);
-    if handle_user_exception(stack_frame, 139) {
+    if handle_user_exception(stack_frame, 11) {
         return;
     }
     panic!("Invalid Task State Segment");
@@ -2938,7 +2937,7 @@ extern "C" fn segment_not_present_handler(
     INTERRUPT_STATS
         .segment_not_present
         .fetch_add(1, Ordering::Relaxed);
-    if handle_user_exception(stack_frame, 139) {
+    if handle_user_exception(stack_frame, 11) {
         return;
     }
     panic!("Segment not present");
@@ -2956,7 +2955,7 @@ extern "C" fn stack_segment_fault_handler(
     INTERRUPT_STATS
         .stack_segment_fault
         .fetch_add(1, Ordering::Relaxed);
-    if handle_user_exception(stack_frame, 139) {
+    if handle_user_exception(stack_frame, 11) {
         return;
     }
     panic!("Stack segment fault");
@@ -3034,7 +3033,7 @@ extern "C" fn general_protection_fault_handler(
                 }
             }
         }
-        if handle_user_exception(stack_frame, 139) {
+        if handle_user_exception(stack_frame, 11) {
             return;
         }
     }
@@ -4017,7 +4016,7 @@ extern "C" fn x87_floating_point_handler(
                 }
             }
         }
-        if handle_user_exception(stack_frame, 136) {
+        if handle_user_exception(stack_frame, 8) {
             return;
         }
     }
@@ -4091,7 +4090,7 @@ extern "C" fn alignment_check_handler(
                 }
             }
         }
-        if handle_user_exception(stack_frame, 135) {
+        if handle_user_exception(stack_frame, 7) {
             return;
         }
     }
@@ -4179,7 +4178,7 @@ extern "C" fn simd_floating_point_handler(
                 }
             }
         }
-        if handle_user_exception(stack_frame, 136) {
+        if handle_user_exception(stack_frame, 8) {
             return;
         }
     }

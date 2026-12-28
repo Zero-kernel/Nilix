@@ -29359,24 +29359,16 @@ fn publish_zombie_locked(proc: &mut Process, exit_code: i32) {
     proc.exit_code = Some(exit_code);
 }
 
-/// Centralized self-termination primitive.
+/// Update group-fatal termination metadata (`Process::group_fatal`,
+/// `Process::term_sig`, and `ThreadGroup::group_term_sig`) without diverging.
 ///
-/// Terminates the current process and enters a safe no-return halt loop.
-/// All teardown temporaries unwind before scheduling. CR3 changes to boot page
-/// tables, then the scheduler saves this task and selects another task or the
-/// CPU's parked bootstrap context. The on_cpu gate keeps this stack alive until
-/// the actual restore has completed on a different stack. Contended handoffs
-/// retry using STI/HLT on boot CR3 while the original stack remains protected.
-///
-/// # Panics
-///
-/// This function never returns (`-> !`).
-/// Terminate the current task for a fatal outcome (fatal
-/// default signal, user fault, seccomp kill, bad signal frame) and end its
-/// whole thread group. Same contract as `terminate_self_and_halt`; plain
-/// `exit` keeps using that one and leaves sibling threads running.
+/// When `explicit_sig` is `Some(sig)` (confirmed hardware exception, seccomp
+/// `KillProcess`, fatal exec error, or real fatal signal), populates
+/// `p.term_sig` if unset. When `explicit_sig` is `None`, never infers a signal
+/// from a numeric exit code. Returns `true` iff `p.term_sig != 0` (meaning an
+/// actual fatal signal is established and eligible for core dumping).
 #[inline]
-fn prepare_group_fatal_termination(p: &mut Process, explicit_sig: Option<u8>) {
+fn prepare_group_fatal_termination(p: &mut Process, explicit_sig: Option<u8>) -> bool {
     p.group_fatal = true;
     if let Some(sig) = explicit_sig {
         if sig != 0 && p.term_sig == 0 {
@@ -29385,40 +29377,82 @@ fn prepare_group_fatal_termination(p: &mut Process, explicit_sig: Option<u8>) {
     }
     if p.term_sig != 0 {
         p.thread_group.record_term_sig_if_unset(p.term_sig as u32);
+        true
+    } else {
+        false
     }
 }
 
+/// Update thread-only fatal-signal metadata (`Process::term_sig`) without
+/// marking `Process::group_fatal` so sibling threads remain alive (e.g.
+/// `SECCOMP_RET_KILL_THREAD` with `SIGSYS`).
+#[inline]
+fn prepare_thread_fatal_signal(p: &mut Process, sig: u8) {
+    if sig != 0 && p.term_sig == 0 {
+        p.term_sig = sig;
+    }
+}
+
+/// Centralized group-fatal self-termination primitive.
+///
+/// Terminates the current task and its whole thread group for a fatal outcome
+/// (fatal default signal, user fault, seccomp `KillProcess`, bad signal frame)
+/// and enters a safe no-return halt loop. Same teardown/CR3/scheduler handoff
+/// contract as `terminate_self_and_halt`; plain `exit` keeps using that one
+/// and leaves sibling threads running.
+///
+/// # Panics
+///
+/// This function never returns (`-> !`).
 pub fn terminate_group_self_and_halt(pid: ProcessId, exit_code: i32) -> ! {
     // Enable interrupts BEFORE acquiring blocking PROCESS_TABLE/Process locks
     // so exception callers arriving with IF=0 never AB-BA deadlock against SMP
     // TLB shootdown IPIs (matching `terminate_self_and_halt`).
     x86_64::instructions::interrupts::enable();
-    if let Some(process) = get_process(pid) {
+    let has_term_sig = if let Some(process) = get_process(pid) {
         let mut p = process.lock();
         // Publish `p.term_sig` to `ThreadGroup::group_term_sig` only when the
         // caller already established signal death (never infer a signal from
         // numeric `exit_code`, because ptrace fault-stop returns can carry a
         // plain `exit_group(137..=192)` status).
-        prepare_group_fatal_termination(&mut p, None);
-    }
-    // Write ELF core dump (if signal is core-dumping, RLIMIT_CORE > 0, and dumpable)
+        prepare_group_fatal_termination(&mut p, None)
+    } else {
+        false
+    };
+    // Write ELF core dump strictly when signal death was established (`term_sig != 0`)
     // with interrupts enabled and all L5 locks released before teardown destroys VMAs.
-    let _ = crate::coredump::maybe_write_coredump(pid, exit_code);
+    if has_term_sig {
+        let _ = crate::coredump::maybe_write_coredump(pid, exit_code);
+    }
     terminate_self_and_halt(pid, exit_code)
 }
 
 /// Terminate the current task and its whole thread group with an explicit fatal
-/// signal number (for `NotDeliverable` user exceptions, seccomp `KillProcess`,
-/// exec fatal failure, and `userfaultfd` signal kills whose callers have not
-/// already populated `Process::term_sig`).
+/// signal number (for `NotDeliverable` / direct hardware user exceptions,
+/// seccomp `KillProcess`, exec fatal failure, and real fatal signals in
+/// `userfaultfd` whose callers have not already populated `Process::term_sig`).
 pub fn terminate_group_with_signal_and_halt(pid: ProcessId, sig: u8) -> ! {
     x86_64::instructions::interrupts::enable();
     if let Some(process) = get_process(pid) {
         let mut p = process.lock();
-        prepare_group_fatal_termination(&mut p, Some(sig));
+        let _ = prepare_group_fatal_termination(&mut p, Some(sig));
     }
     let exit_code = 128 + i32::from(sig);
     let _ = crate::coredump::maybe_write_coredump(pid, exit_code);
+    terminate_self_and_halt(pid, exit_code)
+}
+
+/// Terminate ONLY the current thread with an explicit fatal signal number
+/// (`SECCOMP_RET_KILL_THREAD` / `SIGSYS`), preserving sibling threads while
+/// recording `term_sig` so single-threaded or last-live termination accurately
+/// reports signal death in accounting and wait status.
+pub fn terminate_thread_with_signal_and_halt(pid: ProcessId, sig: u8) -> ! {
+    x86_64::instructions::interrupts::enable();
+    if let Some(process) = get_process(pid) {
+        let mut p = process.lock();
+        prepare_thread_fatal_signal(&mut p, sig);
+    }
+    let exit_code = 128 + i32::from(sig);
     terminate_self_and_halt(pid, exit_code)
 }
 
@@ -29781,7 +29815,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 if proc.core_dumped {
                     acct_bits |= crate::acct::ACORE;
                 }
-                if proc.term_sig != 0 {
+                if proc.term_sig != 0 && proc.group_fatal {
                     acct_bits |= crate::acct::AXSIG;
                     proc.thread_group
                         .record_term_sig_if_unset(proc.term_sig as u32);
@@ -29824,6 +29858,16 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             } else {
                 true
             };
+            // For a thread-only fatal signal (`SECCOMP_RET_KILL_THREAD` where
+            // `group_fatal == false`), publish `AXSIG` and `group_term_sig`
+            // ONLY when this thread is atomically the group's last live member
+            // so surviving sibling threads are not poisoned on a thread kill,
+            // while single-threaded or last-live thread kills report SIGSYS.
+            if last_live && !proc.group_fatal && proc.term_sig != 0 {
+                proc.thread_group.record_acct_flags(crate::acct::AXSIG);
+                proc.thread_group
+                    .record_term_sig_if_unset(proc.term_sig as u32);
+            }
             retarget_group =
                 (!last_live && released != 0).then(|| (Arc::clone(&proc.thread_group), released));
             // Only the last member can drop its lock here. A following
@@ -39363,7 +39407,10 @@ mod cap_clone_reconcile_tests {
         // code AND accounting exit status MUST reflect SIGSEGV (139 / 11).
         let mut fatal_sibling = Process::new(103, 1, alloc::string::String::from("sigsegv"), 10);
         fatal_sibling.thread_group.record_acct_leader_exit(0, 0, 0);
-        prepare_group_fatal_termination(&mut fatal_sibling, Some(11));
+        assert!(prepare_group_fatal_termination(
+            &mut fatal_sibling,
+            Some(11)
+        ));
         assert_eq!(fatal_sibling.term_sig, 11);
         let (grp_sig, grp_dumped) = fatal_sibling.thread_group.coredump_outcome();
         assert_eq!(grp_sig, 11);
@@ -39389,13 +39436,16 @@ mod cap_clone_reconcile_tests {
 
         // 3c. Ordinary `exit_group(139)` delivered to a ptrace-stopped sibling
         // via `terminate_group_self_and_halt` (`explicit_sig = None`, `term_sig = 0`)
-        // MUST NOT be misclassified as SIGSEGV: `term_sig` and `group_term_sig`
-        // remain 0, preserving numeric wait status `0x8b00` and `AXSIG == 0`.
+        // MUST NOT be misclassified as SIGSEGV and MUST NOT trigger a core dump
+        // even when `RLIMIT_CORE > 0` and `mm.dumpable == true`.
         let mut ptrace_sibling = Process::new(104, 1, alloc::string::String::from("ptraced"), 10);
+        ptrace_sibling.memory_space = 0x1000;
+        ptrace_sibling.rlimits[crate::process::RLIMIT_CORE].rlim_cur = 64 * 1024 * 1024;
+        ptrace_sibling.mm.lock().dumpable = true;
         ptrace_sibling
             .thread_group
             .record_acct_leader_exit(0, (139 & 0xff) << 8, 139);
-        prepare_group_fatal_termination(&mut ptrace_sibling, None);
+        assert!(!prepare_group_fatal_termination(&mut ptrace_sibling, None));
         assert_eq!(ptrace_sibling.term_sig, 0);
         assert_eq!(ptrace_sibling.thread_group.coredump_outcome(), (0, false));
         assert_eq!(
@@ -39411,6 +39461,63 @@ mod cap_clone_reconcile_tests {
             ),
             139
         );
+        // Verify `coredump::maybe_write_coredump` itself refuses numeric
+        // exit_code 139 when `term_sig == 0` on a registered dumpable process.
+        {
+            let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+            mm::publish_heap_budgets();
+            struct SingleSlotCleanup(usize);
+            impl Drop for SingleSlotCleanup {
+                fn drop(&mut self) {
+                    let mut table = PROCESS_TABLE.lock();
+                    if let Some(slot) = table.get_mut(self.0) {
+                        *slot = None;
+                    }
+                }
+            }
+            let p_arc =
+                Process::try_new_pcb(104, 1, ProcessNameSnapshot::from_parts("ptraced", ""), 10)
+                    .expect("ptraced PCB");
+            {
+                let mut p = p_arc.lock();
+                p.memory_space = 0x1000;
+                p.rlimits[crate::process::RLIMIT_CORE].rlim_cur = 64 * 1024 * 1024;
+                p.mm.lock().dumpable = true;
+                p.thread_group
+                    .record_acct_leader_exit(0, (139 & 0xff) << 8, 139);
+                assert!(!prepare_group_fatal_termination(&mut p, None));
+                assert_eq!(p.term_sig, 0);
+            }
+            let reg_pid = {
+                let mut table = PROCESS_TABLE.lock();
+                let idx = table.len();
+                p_arc.lock().pid = idx;
+                table
+                    .try_push(Some(Arc::clone(&p_arc)))
+                    .expect("push test PROCESS_TABLE slot");
+                idx
+            };
+            let _cleanup = SingleSlotCleanup(reg_pid);
+            let dumped = crate::coredump::maybe_write_coredump(reg_pid, 139);
+            assert!(
+                !dumped,
+                "ordinary exit_group(139) with term_sig == 0 must never write a core dump"
+            );
+            assert_eq!(
+                p_arc.lock().thread_group.coredump_outcome(),
+                (0, false),
+                "coredump rejection must leave group_term_sig and group_core_dumped clear"
+            );
+        }
+
+        // 3d. Thread-only seccomp kill (`SECCOMP_RET_KILL_THREAD`, SIGSYS=31)
+        // sets `term_sig = 31` while keeping `group_fatal = false` and leaving
+        // `group_term_sig = 0` so surviving siblings are not poisoned.
+        let mut seccomp_thread = Process::new(105, 1, alloc::string::String::from("seccomp"), 10);
+        prepare_thread_fatal_signal(&mut seccomp_thread, 31);
+        assert_eq!(seccomp_thread.term_sig, 31);
+        assert!(!seccomp_thread.group_fatal);
+        assert_eq!(seccomp_thread.thread_group.coredump_outcome(), (0, false));
 
         // 4. `sample_acct_vsize_kb` sums pure virtual spans (ELF segments
         // including unfaulted BSS/demand pages, stack, vvar/vDSO, brk, and

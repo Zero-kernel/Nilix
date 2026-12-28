@@ -867,6 +867,16 @@ pub fn handle_userfault_block(
                 return Ok(());
             }
         }
+        // Handle pending ordinary `exit_group(code)` requests BEFORE checking
+        // `pending_fatal_signal()` (which synthesizes `SIGKILL` whenever
+        // `pending_kill` is set) so an ordinary group exit never turns into a
+        // false SIGKILL accounting/wait outcome.
+        if let Some(code) = crate::process::take_pending_process_exit(pid) {
+            drop(_cleanup);
+            drop(guard);
+            drop(uffd);
+            crate::process::terminate_self_and_halt(pid, code);
+        }
         // Only abort for unblocked fatal signals (e.g. SIGKILL/SIGTERM with SIG_DFL);
         // breaking out for catchable signals would re-trap the same `#PF` on `IRETQ`
         // and flood `inner.queue`.
@@ -876,6 +886,9 @@ pub fn handle_userfault_block(
             drop(_cleanup);
             drop(guard);
             drop(uffd);
+            if let Some(code) = crate::process::take_pending_process_exit(pid) {
+                crate::process::terminate_self_and_halt(pid, code);
+            }
             crate::process::terminate_group_with_signal_and_halt(pid, sig as u8);
         }
         if let Some(ref g) = guard {

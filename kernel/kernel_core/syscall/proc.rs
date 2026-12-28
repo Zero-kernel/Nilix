@@ -7688,13 +7688,15 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
     let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
-        let had_cap = creds.has_cap(crate::process::CAP_SETUID);
+        let unpriv_ok = (ruid == u32::MAX || ruid == old[0] || ruid == old[1])
+            && (euid == u32::MAX || euid == old[0] || euid == old[1] || euid == old[2]);
+        let needs_priv = !unpriv_ok && creds.has_cap(crate::process::CAP_SETUID);
         match apply_accounted_uid(creds, &user_ns, &owner, |c| {
             apply_setreuid_locked(c, &user_ns, ruid, euid)
         }) {
             Ok(true) => {
                 changed = true;
-                used_priv = had_cap;
+                used_priv = needs_priv;
                 let new = creds.local_uids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
@@ -7702,7 +7704,7 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
                 Ok(crate::process::CredentialMutation::Changed(()))
             }
             Ok(false) => {
-                used_priv = had_cap;
+                used_priv = needs_priv;
                 Ok(crate::process::CredentialMutation::Unchanged(()))
             }
             Err(e) => {
@@ -7739,11 +7741,13 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
     let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_gids(&user_ns);
-        let had_cap = creds.has_cap(crate::process::CAP_SETGID);
+        let unpriv_ok = (rgid == u32::MAX || rgid == old[0] || rgid == old[1])
+            && (egid == u32::MAX || egid == old[0] || egid == old[1] || egid == old[2]);
+        let needs_priv = !unpriv_ok && creds.has_cap(crate::process::CAP_SETGID);
         match apply_setregid_locked(creds, &user_ns, rgid, egid) {
             Ok(true) => {
                 changed = true;
-                used_priv = had_cap;
+                used_priv = needs_priv;
                 let new = creds.local_gids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
@@ -7751,7 +7755,7 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
                 Ok(crate::process::CredentialMutation::Changed(()))
             }
             Ok(false) => {
-                used_priv = had_cap;
+                used_priv = needs_priv;
                 Ok(crate::process::CredentialMutation::Unchanged(()))
             }
             Err(e) => {
@@ -7792,13 +7796,16 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
     let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
-        let had_cap = creds.has_cap(crate::process::CAP_SETUID);
+        let unpriv_ok = [ruid, euid, suid]
+            .iter()
+            .all(|&v| v == u32::MAX || v == old[0] || v == old[1] || v == old[2]);
+        let needs_priv = !unpriv_ok && creds.has_cap(crate::process::CAP_SETUID);
         match apply_accounted_uid(creds, &user_ns, &owner, |c| {
             apply_setresuid_locked(c, &user_ns, ruid, euid, suid)
         }) {
             Ok(true) => {
                 changed = true;
-                used_priv = had_cap;
+                used_priv = needs_priv;
                 let new = creds.local_uids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
@@ -7806,7 +7813,7 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
                 Ok(crate::process::CredentialMutation::Changed(()))
             }
             Ok(false) => {
-                used_priv = had_cap;
+                used_priv = needs_priv;
                 Ok(crate::process::CredentialMutation::Unchanged(()))
             }
             Err(e) => {
@@ -7870,11 +7877,14 @@ pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
     let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_gids(&user_ns);
-        let had_cap = creds.has_cap(crate::process::CAP_SETGID);
+        let unpriv_ok = [rgid, egid, sgid]
+            .iter()
+            .all(|&v| v == u32::MAX || v == old[0] || v == old[1] || v == old[2]);
+        let needs_priv = !unpriv_ok && creds.has_cap(crate::process::CAP_SETGID);
         match apply_setresgid_locked(creds, &user_ns, rgid, egid, sgid) {
             Ok(true) => {
                 changed = true;
-                used_priv = had_cap;
+                used_priv = needs_priv;
                 let new = creds.local_gids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
@@ -7882,7 +7892,7 @@ pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
                 Ok(crate::process::CredentialMutation::Changed(()))
             }
             Ok(false) => {
-                used_priv = had_cap;
+                used_priv = needs_priv;
                 Ok(crate::process::CredentialMutation::Unchanged(()))
             }
             Err(e) => {

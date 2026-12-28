@@ -3845,7 +3845,6 @@ pub(super) fn deliver_seccomp_trap_signal(
         if proc.exec_in_progress {
             drop(proc);
             drop(proc_arc);
-            let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
             crate::process::terminate_group_with_signal_and_halt(pid, 31);
         }
 
@@ -3857,7 +3856,6 @@ pub(super) fn deliver_seccomp_trap_signal(
         if !is_valid_frame_binding(proc.saved_frame_ptr, proc.saved_frame_owner, pid) {
             drop(proc);
             drop(proc_arc);
-            let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
             crate::process::terminate_group_with_signal_and_halt(pid, 31);
         }
         publish_syscall_frame_binding(proc.saved_frame_ptr, proc.saved_frame_owner);
@@ -3924,7 +3922,6 @@ pub(super) fn deliver_seccomp_trap_signal(
                     // terminates the process with SIGSYS (never bypassing seccomp).
                     drop(proc);
                     drop(proc_arc);
-                    let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
                     crate::process::terminate_group_with_signal_and_halt(pid, 31);
                 }
             }
@@ -3937,7 +3934,6 @@ pub(super) fn deliver_seccomp_trap_signal(
     let mut no_restart = None;
     let installed = finish_signal_tail_step(pid, &mut result, &mut no_restart, proc_arc, step);
     if !installed && !is_traced {
-        let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
         crate::process::terminate_group_with_signal_and_halt(pid, 31);
     }
 
