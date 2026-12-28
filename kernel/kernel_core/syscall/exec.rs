@@ -1197,7 +1197,7 @@ pub(super) fn exec_from_bytes(
         // This arm is also the mutual-exclusion edge against concurrent
         // sys_clone(CLONE_VM) attach (clone rechecks exec_in_progress).
         proc.exec_in_progress = true;
-        crate::process::bump_syscall_slow_event_seq();
+        proc.bump_task_slow_event_seq();
         if !detaching_vfork_vm {
             proc.mm.lock().exec_pending_bytes = 0; // Clear any stale value
         }
@@ -1993,6 +1993,7 @@ pub(super) fn exec_from_bytes(
         proc.ptrace_single_step = false;
         proc.ptrace_forced_tf = false;
         proc.ptrace_irq_rip_rflags.clear();
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
         if proc.tracer_pid.is_some() {
             let trace_exec = (proc.ptrace_options as u64 & super::ptrace::PTRACE_O_TRACEEXEC) != 0;
             // Queue PTRACE_EVENT_EXEC on the explicit request-stop path
@@ -2033,6 +2034,7 @@ pub(super) fn exec_from_bytes(
                     let _ = proc.rt_sigqueue.push(si);
                 }
                 proc.pending_signals.set(trap);
+                proc.bump_task_slow_event_seq();
             }
             // Otherwise (e.g. seized tracee without PTRACE_O_TRACEEXEC), leave
             // any outstanding PTRACE_INTERRUPT / request stop intact so the
@@ -2052,7 +2054,7 @@ pub(super) fn exec_from_bytes(
         }
         // POSIX/Linux execve(2) disables any established alternate signal stack.
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
-        crate::process::bump_syscall_slow_event_seq();
+        proc.bump_task_slow_event_seq();
         // Mark process as having executed a new image (POSIX setpgid EACCES rule).
         proc.thread_group.mark_execed();
         let exec_tgid = proc.tgid;
