@@ -1115,6 +1115,7 @@ fn peek_tracee_word(
                     }
                     Err(
                         crate::fork::ElfDemandFaultError::Bus
+                        | crate::fork::ElfDemandFaultError::OutOfMemory
                         | crate::fork::ElfDemandFaultError::Fatal,
                     ) => return Err(SyscallError::EIO),
                 }
@@ -1765,6 +1766,7 @@ fn poke_tracee_word(
                     }
                     Err(
                         crate::fork::ElfDemandFaultError::Bus
+                        | crate::fork::ElfDemandFaultError::OutOfMemory
                         | crate::fork::ElfDemandFaultError::Fatal,
                     ) => break Err(SyscallError::EIO),
                 }
@@ -6632,6 +6634,7 @@ fn read_remote_vm_chunk(
                     }
                     Err(
                         crate::fork::ElfDemandFaultError::Bus
+                        | crate::fork::ElfDemandFaultError::OutOfMemory
                         | crate::fork::ElfDemandFaultError::Fatal,
                     ) => {
                         return if copied > 0 {
@@ -7345,6 +7348,7 @@ fn write_remote_vm_chunk(
                     }
                     Err(
                         crate::fork::ElfDemandFaultError::Bus
+                        | crate::fork::ElfDemandFaultError::OutOfMemory
                         | crate::fork::ElfDemandFaultError::Fatal,
                     ) => {
                         loop_outcome = if written > 0 {

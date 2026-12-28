@@ -680,6 +680,16 @@ fn resolve_resched_dispatch(
     }
 }
 
+/// Pure decision helper for raising `SoftirqVec::NetTx` during deferred-work drain.
+#[inline]
+pub(crate) fn should_raise_net_tx_on_resched(
+    periodic: bool,
+    port_uncharges: bool,
+    fq_resched_pending: bool,
+) -> bool {
+    periodic || port_uncharges || fq_resched_pending
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct DeferredPeriodicPlan {
     run_orphan_dispatch: bool,
@@ -769,7 +779,11 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
         {
             softirq_mask |= SoftirqVec::Timer.bit();
         }
-        if periodic || net::has_pending_port_uncharges_fast() {
+        if should_raise_net_tx_on_resched(
+            periodic,
+            net::has_pending_port_uncharges_fast(),
+            net::fq_tx_resched_pending(),
+        ) {
             softirq_mask |= SoftirqVec::NetTx.bit();
         }
         if periodic {
@@ -889,6 +903,21 @@ pub fn force_reschedule_from_irq() {
 pub fn request_resched_from_irq() {
     irq_resched_pending_slot().store(true, Ordering::SeqCst);
     current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_IRQ_RESCHED);
+}
+
+#[cfg(test)]
+pub(crate) fn irq_resched_pending_for_test() -> bool {
+    irq_resched_pending_slot().load(Ordering::Acquire)
+}
+
+#[cfg(test)]
+pub(crate) fn set_irq_resched_pending_for_test(pending: bool) {
+    irq_resched_pending_slot().store(pending, Ordering::SeqCst);
+    if pending {
+        current_cpu().set_sched_pending_flag(cpu_local::SCHED_FLAG_IRQ_RESCHED);
+    } else {
+        current_cpu().clear_sched_pending_flag(cpu_local::SCHED_FLAG_IRQ_RESCHED);
+    }
 }
 
 /// Pure fail-closed decision predicate for [`cond_resched`].
@@ -1183,6 +1212,14 @@ mod tests {
         assert!(cpu.clear_need_resched_lazy());
         assert!(!cpu.need_resched_lazy());
         PROCESS_DEFERRED_WORK_READY.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn net_tx_resched_predicate_triggers_on_fq_resched_pending() {
+        assert!(!should_raise_net_tx_on_resched(false, false, false));
+        assert!(should_raise_net_tx_on_resched(false, false, true));
+        assert!(should_raise_net_tx_on_resched(false, true, false));
+        assert!(should_raise_net_tx_on_resched(true, false, false));
     }
 
     #[test]
