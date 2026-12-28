@@ -418,10 +418,24 @@ pub(crate) struct Mount {
     has_covered_entry: AtomicBool,
     /// True when this mount is stacked directly over another mount's root
     /// (`covered.inode == parent_mount.root`), so it matches stacked traversal
-    /// crossings (`entry == None`) without ever falsely matching unrelated named
-    /// hardlink mutations (`entry == Some(...)`).
+    /// crossings (`entry == None`) and, when stacked over a file bind mount
+    /// whose `root_source_entry` is known, matches ONLY that underlying source
+    /// dentry on named mutations (never unrelated hardlinks of that inode).
     covered_is_stacked: AtomicBool,
     covered_entry: RwLock<Option<CoveredEntry>>,
+    /// Source directory-entry identity of `self.root` when this mount is a
+    /// non-directory bind mount (e.g. bind `/x` -> `/a` records `(/, "x")`).
+    /// Propagated to mounts stacked on top of `self.root` so mutating `/x`
+    /// still enforces mountpoint busy/foreign-detach without affecting
+    /// unrelated hardlinks of `/x`.
+    has_root_source_entry: AtomicBool,
+    root_source_entry: RwLock<Option<CoveredEntry>>,
+    /// Optional placement `(parent_inode, leaf_name)` recorded for directory
+    /// mounts so recursive `open_tree(CLONE)` snapshots can revalidate that
+    /// pinned directory mountpoints still exist when later attached. Never
+    /// affects `matches_covered_entry` (directories have no hardlinks).
+    has_covered_dir_entry: AtomicBool,
+    covered_dir_entry: RwLock<Option<CoveredEntry>>,
     /// Live per-namespace mount policy and writer/busy refcount state.
     pub state: Arc<MountState>,
     /// Intrusive singly-linked list slot for zero-allocation deferred mount
@@ -441,7 +455,7 @@ pub(crate) struct Mount {
     /// outside `topology`).
     pub(crate) retire_inode_queued: AtomicBool,
     pub(crate) retire_inode_next: spin::Mutex<Option<Arc<Mount>>>,
-    pub(crate) retire_inode: spin::Mutex<Option<Arc<dyn Inode>>>,
+    pub(crate) retire_inode: spin::Mutex<[Option<Arc<dyn Inode>>; 3]>,
     _charge: HeapCharge,
 }
 
@@ -703,13 +717,17 @@ impl Mount {
             has_covered_entry: AtomicBool::new(false),
             covered_is_stacked: AtomicBool::new(false),
             covered_entry: RwLock::new(None),
+            has_root_source_entry: AtomicBool::new(false),
+            root_source_entry: RwLock::new(None),
+            has_covered_dir_entry: AtomicBool::new(false),
+            covered_dir_entry: RwLock::new(None),
             state,
             detach_next: spin::Mutex::new(None),
             detach_mark: AtomicU8::new(0),
             detach_depth: AtomicU32::new(0),
             retire_inode_queued: AtomicBool::new(false),
             retire_inode_next: spin::Mutex::new(None),
-            retire_inode: spin::Mutex::new(None),
+            retire_inode: spin::Mutex::new([None, None, None]),
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)
@@ -749,6 +767,34 @@ impl Mount {
         self.covered_entry.read().clone()
     }
 
+    #[inline]
+    pub(crate) fn set_root_source_entry(&self, entry: CoveredEntry) {
+        *self.root_source_entry.write() = Some(entry);
+        self.has_root_source_entry.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn root_source_entry(&self) -> Option<CoveredEntry> {
+        if !self.has_root_source_entry.load(Ordering::Acquire) {
+            return None;
+        }
+        self.root_source_entry.read().clone()
+    }
+
+    #[inline]
+    pub(crate) fn set_covered_dir_entry(&self, entry: CoveredEntry) {
+        *self.covered_dir_entry.write() = Some(entry);
+        self.has_covered_dir_entry.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    pub(crate) fn covered_dir_entry(&self) -> Option<CoveredEntry> {
+        if !self.has_covered_dir_entry.load(Ordering::Acquire) {
+            return None;
+        }
+        self.covered_dir_entry.read().clone()
+    }
+
     /// Check whether this mount covers `(fs_id, ino)` — and, when this mount
     /// records a specific non-directory [`CoveredEntry`], whether that entry
     /// matches `entry` (`Some((parent_ino, leaf_name))`).
@@ -763,12 +809,18 @@ impl Mount {
             return false;
         }
         if self.covered_is_stacked.load(Ordering::Acquire) {
-            // A mount stacked over another mount's root matches stacked
-            // traversal crossings (`entry.is_none()`), NEVER unrelated named
-            // hardlink mutations (`entry.is_some()`).
-            return entry.is_none();
-        }
-        if !self.has_covered_entry.load(Ordering::Acquire) {
+            if entry.is_none() {
+                // Stacked traversal crossing (`cross_down` from parent root) or
+                // stacked mountpoint duplicate detection.
+                return true;
+            }
+            // Named mutation (`unlink`/`rename`): match ONLY when this mount is
+            // stacked over a file bind mount whose actual source dentry is
+            // tracked in `covered_entry` (never unrelated hardlinks).
+            if !self.has_covered_entry.load(Ordering::Acquire) {
+                return false;
+            }
+        } else if !self.has_covered_entry.load(Ordering::Acquire) {
             return true;
         }
         let Some((parent_ino, name)) = entry else {
@@ -780,10 +832,10 @@ impl Mount {
             .is_some_and(|e| e.parent_ino == parent_ino && e.matches_name(name))
     }
 
-    /// Infallibly update this mount's covered entry when a moved source file is
-    /// renamed from `(old_parent_ino, old_name)` to `(new_parent, new_name)`.
-    /// Returns any displaced `parent_inode` whose `Arc` differs from
-    /// `old_parent_inode` so callers drop it strictly outside `topology`.
+    /// Infallibly update this mount's covered/source/dir entry tracking when an
+    /// inode is renamed from `(old_parent_ino, old_name)` to `(new_parent, new_name)`.
+    /// Returns any displaced `parent_inode` references whose `Arc` differs from
+    /// `old_parent_inode` so callers drop them strictly outside `topology`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn update_covered_entry_on_rename(
@@ -796,35 +848,47 @@ impl Mount {
         new_parent_inode: &Arc<dyn Inode>,
         new_parent_ino: u64,
         new_name: &ExecEntryName,
-    ) -> Option<Arc<dyn Inode>> {
-        if !self.has_covered_entry.load(Ordering::Acquire)
-            || self.covered.is_none()
-            || self.covered_fs_id != fs_id
-            || self.covered_ino != ino
-        {
-            return None;
-        }
-        let mut guard = self.covered_entry.write();
-        if let Some(e) = guard.as_mut() {
-            if e.parent_ino == old_parent_ino && e.matches_name(old_name) {
-                e.name = new_name.clone();
-                if e.parent_ino == new_parent_ino {
-                    return None;
-                }
-                e.parent_ino = new_parent_ino;
-                let displaced =
-                    core::mem::replace(&mut e.parent_inode, Arc::clone(new_parent_inode));
-                if !Arc::ptr_eq(&displaced, old_parent_inode) {
-                    return Some(displaced);
+    ) -> [Option<Arc<dyn Inode>>; 3] {
+        let mut displaced = [None, None, None];
+        let update_slot = |slot: &RwLock<Option<CoveredEntry>>| -> Option<Arc<dyn Inode>> {
+            let mut guard = slot.write();
+            if let Some(e) = guard.as_mut() {
+                if e.parent_ino == old_parent_ino && e.matches_name(old_name) {
+                    e.name = new_name.clone();
+                    if e.parent_ino == new_parent_ino {
+                        return None;
+                    }
+                    e.parent_ino = new_parent_ino;
+                    let prev =
+                        core::mem::replace(&mut e.parent_inode, Arc::clone(new_parent_inode));
+                    if !Arc::ptr_eq(&prev, old_parent_inode) {
+                        return Some(prev);
+                    }
                 }
             }
+            None
+        };
+        if self.covered.is_some() && self.covered_fs_id == fs_id && self.covered_ino == ino {
+            if self.has_covered_entry.load(Ordering::Acquire) {
+                displaced[0] = update_slot(&self.covered_entry);
+            }
+            if self.has_covered_dir_entry.load(Ordering::Acquire) {
+                displaced[1] = update_slot(&self.covered_dir_entry);
+            }
         }
-        None
+        if self.has_root_source_entry.load(Ordering::Acquire)
+            && self.root.fs_id() == fs_id
+            && self.root.ino() == ino
+        {
+            displaced[2] = update_slot(&self.root_source_entry);
+        }
+        displaced
     }
 
-    /// Infallibly update this mount's covered entry across a `RENAME_EXCHANGE`.
-    /// Returns any displaced `parent_inode` whose `Arc` differs from the
-    /// caller-pinned parent inodes so callers drop it strictly outside `topology`.
+    /// Infallibly update this mount's covered/source/dir entry tracking across a
+    /// `RENAME_EXCHANGE`. Returns any displaced `parent_inode` references whose
+    /// `Arc` differs from caller-pinned parent inodes so callers drop them
+    /// strictly outside `topology`.
     #[allow(clippy::too_many_arguments)]
     #[inline]
     pub(crate) fn update_covered_entry_on_exchange(
@@ -840,42 +904,58 @@ impl Mount {
         parent_b: u64,
         name_b: &str,
         exec_b: &ExecEntryName,
-    ) -> Option<Arc<dyn Inode>> {
-        if !self.has_covered_entry.load(Ordering::Acquire)
-            || self.covered.is_none()
-            || self.covered_fs_id != fs_id
-            || (self.covered_ino != ino_a && self.covered_ino != ino_b)
+    ) -> [Option<Arc<dyn Inode>>; 3] {
+        let mut displaced = [None, None, None];
+        let exchange_slot = |slot: &RwLock<Option<CoveredEntry>>,
+                             slot_ino: u64|
+         -> Option<Arc<dyn Inode>> {
+            let mut guard = slot.write();
+            if let Some(e) = guard.as_mut() {
+                if slot_ino == ino_a && e.parent_ino == parent_a && e.matches_name(name_a) {
+                    e.name = exec_b.clone();
+                    if e.parent_ino == parent_b {
+                        return None;
+                    }
+                    e.parent_ino = parent_b;
+                    let prev = core::mem::replace(&mut e.parent_inode, Arc::clone(parent_b_inode));
+                    if !Arc::ptr_eq(&prev, parent_a_inode) {
+                        return Some(prev);
+                    }
+                    return None;
+                }
+                if slot_ino == ino_b && e.parent_ino == parent_b && e.matches_name(name_b) {
+                    e.name = exec_a.clone();
+                    if e.parent_ino == parent_a {
+                        return None;
+                    }
+                    e.parent_ino = parent_a;
+                    let prev = core::mem::replace(&mut e.parent_inode, Arc::clone(parent_a_inode));
+                    if !Arc::ptr_eq(&prev, parent_b_inode) {
+                        return Some(prev);
+                    }
+                    return None;
+                }
+            }
+            None
+        };
+        if self.covered.is_some()
+            && self.covered_fs_id == fs_id
+            && (self.covered_ino == ino_a || self.covered_ino == ino_b)
         {
-            return None;
-        }
-        let mut guard = self.covered_entry.write();
-        if let Some(e) = guard.as_mut() {
-            if self.covered_ino == ino_a && e.parent_ino == parent_a && e.matches_name(name_a) {
-                e.name = exec_b.clone();
-                if e.parent_ino == parent_b {
-                    return None;
-                }
-                e.parent_ino = parent_b;
-                let displaced = core::mem::replace(&mut e.parent_inode, Arc::clone(parent_b_inode));
-                if !Arc::ptr_eq(&displaced, parent_a_inode) {
-                    return Some(displaced);
-                }
-                return None;
+            if self.has_covered_entry.load(Ordering::Acquire) {
+                displaced[0] = exchange_slot(&self.covered_entry, self.covered_ino);
             }
-            if self.covered_ino == ino_b && e.parent_ino == parent_b && e.matches_name(name_b) {
-                e.name = exec_a.clone();
-                if e.parent_ino == parent_a {
-                    return None;
-                }
-                e.parent_ino = parent_a;
-                let displaced = core::mem::replace(&mut e.parent_inode, Arc::clone(parent_a_inode));
-                if !Arc::ptr_eq(&displaced, parent_b_inode) {
-                    return Some(displaced);
-                }
-                return None;
+            if self.has_covered_dir_entry.load(Ordering::Acquire) {
+                displaced[1] = exchange_slot(&self.covered_dir_entry, self.covered_ino);
             }
         }
-        None
+        if self.has_root_source_entry.load(Ordering::Acquire)
+            && self.root.fs_id() == fs_id
+            && (self.root.ino() == ino_a || self.root.ino() == ino_b)
+        {
+            displaced[2] = exchange_slot(&self.root_source_entry, self.root.ino());
+        }
+        displaced
     }
 
     #[inline]
@@ -1353,6 +1433,9 @@ impl MountView {
             if mount.covered.is_some() {
                 bloom |= 1u64 << (mount.covered_ino & 63);
             }
+            if mount.has_root_source_entry.load(Ordering::Acquire) {
+                bloom |= 1u64 << (mount.root.ino() & 63);
+            }
         }
         self.covered_ino_bloom = bloom;
         self.covered_bloom_count = self.mounts.len();
@@ -1579,6 +1662,15 @@ impl MountView {
                     if let Some(entry) = source.covered_entry() {
                         replacement.set_covered_entry(entry);
                     }
+                    if source.is_covered_stacked() {
+                        replacement.mark_covered_stacked();
+                    }
+                    if let Some(dir_entry) = source.covered_dir_entry() {
+                        replacement.set_covered_dir_entry(dir_entry);
+                    }
+                }
+                if let Some(src_entry) = source.root_source_entry() {
+                    replacement.set_root_source_entry(src_entry);
                 }
                 next.mounts
                     .try_insert(child_id, replacement)
@@ -1734,6 +1826,15 @@ impl NamespaceMountTable {
                 }
                 if let Some(entry) = src_mount.covered_entry() {
                     cloned.set_covered_entry(entry);
+                }
+                if src_mount.is_covered_stacked() {
+                    cloned.mark_covered_stacked();
+                }
+                if let Some(dir_entry) = src_mount.covered_dir_entry() {
+                    cloned.set_covered_dir_entry(dir_entry);
+                }
+                if let Some(src_entry) = src_mount.root_source_entry() {
+                    cloned.set_root_source_entry(src_entry);
                 }
                 view.mounts
                     .try_insert(cur_id, cloned)

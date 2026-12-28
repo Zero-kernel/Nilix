@@ -347,7 +347,7 @@ fn late_callback_delivers_success_error_and_drops_on_pre_dispatch_cancel_and_abo
     )
     .unwrap();
     *req1.cancel_release.lock() = Some(CancelCleanup::LateCallback(alloc::boxed::Box::new(
-        move |err| {
+        move |err, _| {
             // Verify `ch.inner` is NOT held when callback runs.
             assert!(ch_probe.inner.try_lock().is_some());
             // lint-fetch-add: allow
@@ -386,7 +386,7 @@ fn late_callback_delivers_success_error_and_drops_on_pre_dispatch_cancel_and_abo
     )
     .unwrap();
     *req2.cancel_release.lock() = Some(CancelCleanup::LateCallback(alloc::boxed::Box::new(
-        move |err| {
+        move |err, _| {
             assert!(ch_probe2.inner.try_lock().is_some());
             // lint-fetch-add: allow
             c2.fetch_add(1, Ordering::AcqRel);
@@ -439,7 +439,7 @@ fn late_callback_delivers_success_error_and_drops_on_pre_dispatch_cancel_and_abo
     )
     .unwrap();
     *req3.cancel_release.lock() = Some(CancelCleanup::LateCallback(alloc::boxed::Box::new(
-        move |_| {
+        move |_, _| {
             let _keep = dg3;
             // lint-fetch-add: allow
             c3.fetch_add(1, Ordering::AcqRel);
@@ -472,7 +472,7 @@ fn late_callback_delivers_success_error_and_drops_on_pre_dispatch_cancel_and_abo
     )
     .unwrap();
     *req4.cancel_release.lock() = Some(CancelCleanup::LateCallback(alloc::boxed::Box::new(
-        move |_| {
+        move |_, _| {
             let _keep = dg4;
             // lint-fetch-add: allow
             c4.fetch_add(1, Ordering::AcqRel);
@@ -488,7 +488,10 @@ fn late_callback_delivers_success_error_and_drops_on_pre_dispatch_cancel_and_abo
 
 #[test]
 fn cancel_and_reap_race_delivers_ok_err_and_composable_entry_forget_unlocked() {
-    use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+
+    let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
 
     let ep = FuseDevEndpoint::open_new().expect("open fuse dev");
     let ch = ep.channel().clone();
@@ -524,7 +527,7 @@ fn cancel_and_reap_race_delivers_ok_err_and_composable_entry_forget_unlocked() {
     )
     .unwrap();
     *req1.cancel_release.lock() = Some(CancelCleanup::LateCallback(alloc::boxed::Box::new(
-        move |err| {
+        move |err, _| {
             assert!(ch1.inner.try_lock().is_some());
             // lint-fetch-add: allow
             c1.fetch_add(1, Ordering::AcqRel);
@@ -564,7 +567,7 @@ fn cancel_and_reap_race_delivers_ok_err_and_composable_entry_forget_unlocked() {
     )
     .unwrap();
     *req2.cancel_release.lock() = Some(CancelCleanup::LateCallback(alloc::boxed::Box::new(
-        move |err| {
+        move |err, _| {
             assert!(ch2.inner.try_lock().is_some());
             // lint-fetch-add: allow
             c2.fetch_add(1, Ordering::AcqRel);
@@ -584,16 +587,17 @@ fn cancel_and_reap_race_delivers_ok_err_and_composable_entry_forget_unlocked() {
     assert_eq!(calls2.load(Ordering::Acquire), 1);
     assert_eq!(err2.load(Ordering::Acquire), -5);
 
-    // 3. Composable EntryForget + late_cb runs compensating FORGET AND invokes cb(0) outside lock.
+    // 3. Composable EntryForget + late_cb runs compensating FORGET(42, 1) AND
+    //    delivers `(0, Some(42))` outside `ch.inner.lock()`.
     let calls3 = Arc::new(AtomicUsize::new(0));
     let err3 = Arc::new(AtomicI32::new(999));
+    let ino3 = Arc::new(AtomicU64::new(0));
     let c3 = Arc::clone(&calls3);
     let e3 = Arc::clone(&err3);
+    let i3 = Arc::clone(&ino3);
     let ch3 = Arc::clone(&ch);
-    {
-        let mut st = ch.inner.lock();
-        st.reserved_forgets += 1;
-    }
+    let mut forget_res = ch.reserve_forget_slot().expect("reserve forget slot");
+    forget_res.active = false;
     let req3 = FusePendingRequest::try_new(
         ch.alloc_unique().unwrap(),
         FUSE_MKDIR,
@@ -609,16 +613,18 @@ fn cancel_and_reap_race_delivers_ok_err_and_composable_entry_forget_unlocked() {
     .unwrap();
     *req3.cancel_release.lock() = Some(CancelCleanup::EntryForget {
         allow_root: false,
-        late_cb: Some(alloc::boxed::Box::new(move |err| {
+        late_cb: Some(alloc::boxed::Box::new(move |err, created_ino| {
             assert!(ch3.inner.try_lock().is_some());
             // lint-fetch-add: allow
             c3.fetch_add(1, Ordering::AcqRel);
             e3.store(err, Ordering::Release);
+            i3.store(created_ino.unwrap_or(0), Ordering::Release);
         })),
     });
     ch.inner.lock().queue_foreground(&req3).unwrap();
     assert!(ep.read(&mut buf, true).is_ok());
-    let mut entry_reply = [0u8; FUSE_OUT_HEADER_LEN + 8];
+    // Full 128-byte fuse_entry_out payload.
+    let mut entry_reply = [0u8; FUSE_OUT_HEADER_LEN + 128];
     let entry_len = entry_reply.len() as u32;
     entry_reply[0..4].copy_from_slice(&entry_len.to_le_bytes());
     entry_reply[8..16].copy_from_slice(&req3.unique.to_le_bytes());
@@ -627,12 +633,100 @@ fn cancel_and_reap_race_delivers_ok_err_and_composable_entry_forget_unlocked() {
     ch.cancel_and_reap_request(&req3);
     assert_eq!(calls3.load(Ordering::Acquire), 1);
     assert_eq!(err3.load(Ordering::Acquire), 0);
+    assert_eq!(ino3.load(Ordering::Acquire), 42);
     assert_eq!(ch.inner.lock().reserved_forgets, 0);
-    // Verify the compensating FUSE_FORGET(42, 1) was queued.
+    // Verify the compensating FUSE_FORGET(42, nlookup=1) was queued.
     let n = ep.read(&mut buf, true).unwrap();
-    assert!(n >= 40);
+    assert!(n >= 48);
     let op = u32::from_le_bytes(buf[4..8].try_into().unwrap());
     let nodeid = u64::from_le_bytes(buf[16..24].try_into().unwrap());
+    let nlookup = u64::from_le_bytes(buf[40..48].try_into().unwrap());
     assert_eq!(op, FUSE_FORGET);
     assert_eq!(nodeid, 42);
+    assert_eq!(nlookup, 1);
+
+    // 4. Composable FUSE_CREATE CancelCleanup::Release + forget_node + late_cb
+    //    queues FUSE_RELEASE before FUSE_FORGET (behind release barrier) AND
+    //    delivers `(0, Some(77))` outside `ch.inner.lock()`.
+    let calls4 = Arc::new(AtomicUsize::new(0));
+    let err4 = Arc::new(AtomicI32::new(999));
+    let ino4 = Arc::new(AtomicU64::new(0));
+    let c4 = Arc::clone(&calls4);
+    let e4 = Arc::clone(&err4);
+    let i4 = Arc::clone(&ino4);
+    let ch4 = Arc::clone(&ch);
+    let rel_res = ch.reserve_release_slot().expect("reserve release slot");
+    let fnode = ch.reserve_forget_node().expect("reserve forget node");
+    let req4 = FusePendingRequest::try_new(
+        ch.alloc_unique().unwrap(),
+        FUSE_CREATE,
+        FUSE_ROOT_ID,
+        0,
+        0,
+        1,
+        b"created\0",
+        None,
+        true,
+        false,
+    )
+    .unwrap();
+    *req4.cancel_release.lock() = Some(CancelCleanup::Release {
+        release_opcode: FUSE_RELEASE,
+        nodeid: None,
+        fh_offset: 128,
+        flags: 0,
+        uid: 0,
+        gid: 0,
+        pid: 1,
+        reservation: rel_res,
+        forget_node: Some(fnode),
+        late_cb: Some(alloc::boxed::Box::new(move |err, created_ino| {
+            assert!(ch4.inner.try_lock().is_some());
+            // lint-fetch-add: allow
+            c4.fetch_add(1, Ordering::AcqRel);
+            e4.store(err, Ordering::Release);
+            i4.store(created_ino.unwrap_or(0), Ordering::Release);
+        })),
+    });
+    ch.inner.lock().queue_foreground(&req4).unwrap();
+    assert!(ep.read(&mut buf, true).is_ok());
+    ch.cancel_request(req4.unique);
+    // Daemon writes FUSE_CREATE reply (128-byte entry_out + 16-byte open_out).
+    let mut create_reply = [0u8; FUSE_OUT_HEADER_LEN + 128 + 16];
+    let create_len = create_reply.len() as u32;
+    create_reply[0..4].copy_from_slice(&create_len.to_le_bytes());
+    create_reply[8..16].copy_from_slice(&req4.unique.to_le_bytes());
+    create_reply[16..24].copy_from_slice(&77u64.to_le_bytes());
+    create_reply[FUSE_OUT_HEADER_LEN + 128..FUSE_OUT_HEADER_LEN + 136]
+        .copy_from_slice(&0xBEEFu64.to_le_bytes());
+    assert_eq!(ep.write(&create_reply), Ok(create_reply.len()));
+    assert_eq!(calls4.load(Ordering::Acquire), 1);
+    assert_eq!(err4.load(Ordering::Acquire), 0);
+    assert_eq!(ino4.load(Ordering::Acquire), 77);
+    // First daemon reads FUSE_RELEASE(77, fh=0xBEEF); FUSE_FORGET stays gated until RELEASE reply.
+    let n_rel = ep.read(&mut buf, true).unwrap();
+    assert!(n_rel >= 48);
+    assert_eq!(
+        u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+        FUSE_RELEASE
+    );
+    assert_eq!(u64::from_le_bytes(buf[16..24].try_into().unwrap()), 77);
+    assert_eq!(u64::from_le_bytes(buf[40..48].try_into().unwrap()), 0xBEEF);
+    let rel_unique = u64::from_le_bytes(buf[8..16].try_into().unwrap());
+    // FORGET must not overtake in-flight RELEASE.
+    assert_eq!(ep.read(&mut buf, true), Err(SyscallError::EAGAIN));
+    let mut rel_reply = [0u8; FUSE_OUT_HEADER_LEN];
+    let rel_len = rel_reply.len() as u32;
+    rel_reply[0..4].copy_from_slice(&rel_len.to_le_bytes());
+    rel_reply[8..16].copy_from_slice(&rel_unique.to_le_bytes());
+    assert_eq!(ep.write(&rel_reply), Ok(rel_reply.len()));
+    // Now FUSE_FORGET(77, 1) becomes readable!
+    let n_fgt = ep.read(&mut buf, true).unwrap();
+    assert!(n_fgt >= 48);
+    assert_eq!(
+        u32::from_le_bytes(buf[4..8].try_into().unwrap()),
+        FUSE_FORGET
+    );
+    assert_eq!(u64::from_le_bytes(buf[16..24].try_into().unwrap()), 77);
+    assert_eq!(u64::from_le_bytes(buf[40..48].try_into().unwrap()), 1);
 }
