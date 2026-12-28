@@ -258,16 +258,18 @@ pub const DEFERRED_BIT_BALANCE_DUE: u32 = 1 << 10;
 pub const DEFERRED_BIT_SOFTIRQ: u32 = 1 << 11;
 pub(crate) const DEFERRED_BIT_IPC_RETIREMENT: u32 = 1 << 12;
 const DEFERRED_BIT_ORPHAN_DISPATCH: u32 = 1 << 13;
+const DEFERRED_BIT_LOOP_AUTOCLEAR: u32 = 1 << 14;
 /// Process-context sleepable deferred drain for non-sleeping workqueue worker
 /// wakes (`try_queue_work_nosleep`) and cold-start perf/io_uring workqueue
 /// handoffs.
-pub(crate) const DEFERRED_BIT_PERF_PROCESS_WORK: u32 = 1 << 14;
+pub(crate) const DEFERRED_BIT_PERF_PROCESS_WORK: u32 = 1 << 15;
 pub(crate) const DEFERRED_BIT_NOT_READY: u32 = 1 << 31;
 const DEFERRED_WORK_CLEAR_MASK: u32 = !DEFERRED_BIT_NOT_READY;
 
 // A first workqueue submission can start or wait for an executor. Dispatch
 // only from a full process-context boundary, never from IRQ/soft progress.
 static ORPHAN_DISPATCH: Once<fn()> = Once::new();
+static LOOP_AUTOCLEAR_DISPATCH: Once<fn()> = Once::new();
 
 pub fn register_orphan_dispatch(dispatch: fn()) {
     ORPHAN_DISPATCH.call_once(|| dispatch);
@@ -275,6 +277,18 @@ pub fn register_orphan_dispatch(dispatch: fn()) {
 
 pub fn request_orphan_dispatch() {
     notify_deferred_work(DEFERRED_BIT_ORPHAN_DISPATCH);
+}
+
+/// Register the process-context deferred loop autoclear recovery callback.
+/// Runs strictly from full process-context boundaries (never IRQ/softirq/soft-progress)
+/// so workqueue re-enqueue and backing-filesystem teardown obey kernel context rules.
+pub fn register_loop_autoclear_dispatch(dispatch: fn()) {
+    LOOP_AUTOCLEAR_DISPATCH.call_once(|| dispatch);
+}
+
+/// Request process-context deferred loop autoclear recovery (lock-free, IRQ-safe).
+pub fn request_loop_autoclear_dispatch() {
+    notify_deferred_work(DEFERRED_BIT_LOOP_AUTOCLEAR);
 }
 
 /// Mark one or more coalesced deferred-work bits pending (`SeqCst`).
@@ -712,6 +726,11 @@ fn reschedule_if_needed_inner(post_drain: Option<fn()>, forced_origin: Option<Re
             dispatch();
         }
     }
+    if claimed_bits & (DEFERRED_BIT_LOOP_AUTOCLEAR | DEFERRED_BIT_PERIODIC_TICK) != 0 {
+        if let Some(dispatch) = LOOP_AUTOCLEAR_DISPATCH.get() {
+            dispatch();
+        }
+    }
     let run_all = post_drain.is_some();
 
     if run_all {
@@ -964,6 +983,33 @@ pub fn cond_resched_softirq() -> bool {
         let _ = crate::softirq::do_softirq_inline();
     }
     cond_resched()
+}
+
+/// Fail-closed voluntary reschedule for wait loops (e.g. Device Mapper table
+/// drain and live-reload admission) when no spinlocks are held. Returns `true`
+/// if process-context deferred work was drained and the scheduler was invoked,
+/// or `false` if yielding is unsafe in the current execution context.
+#[inline]
+pub fn try_yield_if_preemptible() -> bool {
+    if !process_deferred_work_ready() {
+        return false;
+    }
+    let interrupts_enabled = {
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::are_enabled()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            true
+        }
+    };
+    let cpu = current_cpu();
+    if !interrupts_enabled || !cpu.preemptible() || cpu.in_irq() || crate::softirq::in_softirq() {
+        return false;
+    }
+    drain_and_force_reschedule();
+    true
 }
 
 /// Total count of voluntary [`cond_resched`] preemption points taken.

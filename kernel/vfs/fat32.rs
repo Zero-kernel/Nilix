@@ -454,7 +454,7 @@ fn map_block_error(err: BlockError) -> FsError {
         BlockError::Invalid | BlockError::TooLarge => FsError::Invalid,
         BlockError::NotSupported => FsError::NotSupported,
         BlockError::PermissionDenied => FsError::PermDenied,
-        BlockError::Busy => FsError::Busy,
+        BlockError::Busy | BlockError::Suspended => FsError::Busy,
         BlockError::NotFound => FsError::NotFound,
         BlockError::Io | BlockError::Offline | BlockError::MediaError => FsError::Io,
     }
@@ -3407,6 +3407,10 @@ impl FileSystem for Fat32Fs {
                     .dev
                     .parent_name()
                     .is_some_and(|p| p.starts_with("loop"))
+    }
+
+    fn visit_backing_block_devices(&self, visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {
+        visit(&self.dev);
     }
 
     fn root_inode(&self) -> Arc<dyn Inode> {

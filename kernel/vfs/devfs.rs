@@ -5092,6 +5092,8 @@ impl Drop for WritableBlockDevInode {
         release_raw_writer_slot(self.dev_key, self.parent_key);
         if self.holds_part_ref {
             if let Some(part) = self.inner.device.as_partition_device() {
+                // `dec_open_holders()` invokes the registered loop-autoclear
+                // hook outside `holder_gate` when the last holder releases.
                 part.dec_open_holders();
             }
         }
@@ -5124,6 +5126,7 @@ impl Inode for WritableBlockDevInode {
     }
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+        let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
         let _io_guard = self.io_lock.lock();
         self.inner.write_at(offset, data)
     }
@@ -5217,6 +5220,7 @@ impl Inode for ExclBlockDevInode {
 
     fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
         if self.whole_disk {
+            let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
             let _io_guard = self.io_lock.lock();
             self.inner
                 .write_at_inner(offset, data, Some(&self.dirty_since_rescan))
@@ -5243,6 +5247,8 @@ struct PartitionOpenBlockDevInode {
 impl Drop for PartitionOpenBlockDevInode {
     fn drop(&mut self) {
         if let Some(part) = self.inner.device.as_partition_device() {
+            // `dec_open_holders()` invokes the registered loop-autoclear hook
+            // outside `holder_gate` when the last holder releases.
             part.dec_open_holders();
         }
     }
@@ -5390,7 +5396,7 @@ impl BlockDevInode {
                 block::BlockError::ReadOnly => FsError::ReadOnly,
                 block::BlockError::NoMem => FsError::NoMem,
                 block::BlockError::Invalid => FsError::Invalid,
-                block::BlockError::Busy => FsError::Busy,
+                block::BlockError::Busy | block::BlockError::Suspended => FsError::Busy,
                 _ => FsError::Io,
             });
         }
@@ -5409,7 +5415,9 @@ impl BlockDevInode {
             return Ok(0);
         }
 
-        // Serialize RMW operations to prevent data corruption
+        // Serialize RMW operations with voluntary preemption disabled so
+        // stacked backing swap-in cannot schedule while `rw_lock` is held.
+        let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
         let _guard = self.rw_lock.lock();
         let mut file_offset = offset;
         let mut data_pos = 0usize;
@@ -5547,7 +5555,7 @@ impl Inode for BlockDevInode {
                     if !Arc::ptr_eq(&live, &self.device) {
                         return Err(FsError::NoDevice);
                     }
-                    let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
+                    let _rescan_guard = crate::loopdev::lock_block_rescan();
                     if block::dm::GLOBAL_DM_REGISTRY
                         .lock()
                         .is_device_referenced(disk_name)
@@ -5602,7 +5610,7 @@ impl Inode for BlockDevInode {
                     let inode: Arc<dyn Inode> = opened;
                     return Ok(prepared.finalize(inode, flags, true));
                 } else {
-                    let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
+                    let _rescan_guard = crate::loopdev::lock_block_rescan();
                     {
                         let dm_reg = block::dm::GLOBAL_DM_REGISTRY.lock();
                         if dm_reg.is_device_referenced(self.device.name())
@@ -5644,7 +5652,7 @@ impl Inode for BlockDevInode {
                 }
             }
             if flags.is_writable() {
-                let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
+                let _rescan_guard = crate::loopdev::lock_block_rescan();
                 let dev_key = Arc::as_ptr(&self.device) as *const () as usize;
                 let parent_key = self
                     .device
@@ -5721,7 +5729,7 @@ impl Inode for BlockDevInode {
             return res.map_err(|e| match e {
                 block::BlockError::NoMem => FsError::NoMem,
                 block::BlockError::Invalid => FsError::Invalid,
-                block::BlockError::Busy => FsError::Busy,
+                block::BlockError::Busy | block::BlockError::Suspended => FsError::Busy,
                 _ => FsError::Io,
             });
         }
@@ -5811,6 +5819,7 @@ pub(crate) fn fsync_block_dev_inode(inode: &dyn Inode) -> Option<Result<(), FsEr
             Err(block::BlockError::NoMem) => Err(FsError::NoMem),
             Err(block::BlockError::ReadOnly) => Err(FsError::ReadOnly),
             Err(block::BlockError::NotSupported) => Err(FsError::NotSupported),
+            Err(block::BlockError::Suspended) => Err(FsError::Busy),
             Err(_) => Err(FsError::Io),
         },
         block::DurabilityGuarantee::Unsupported => Err(FsError::NotSupported),
