@@ -300,42 +300,13 @@ pub fn parse_udp(
 ///
 /// Computed checksum value.
 pub fn compute_udp_checksum(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, udp_segment: &[u8]) -> u16 {
-    let mut sum: u32 = 0;
-
-    // Add pseudo-header: source IP
-    let src = src_ip.octets();
-    sum = sum.wrapping_add(u16::from_be_bytes([src[0], src[1]]) as u32);
-    sum = sum.wrapping_add(u16::from_be_bytes([src[2], src[3]]) as u32);
-
-    // Add pseudo-header: destination IP
-    let dst = dst_ip.octets();
-    sum = sum.wrapping_add(u16::from_be_bytes([dst[0], dst[1]]) as u32);
-    sum = sum.wrapping_add(u16::from_be_bytes([dst[2], dst[3]]) as u32);
-
-    // Add pseudo-header: zero + protocol
-    sum = sum.wrapping_add(UDP_PROTO as u32);
-
-    // Add pseudo-header: UDP length
-    sum = sum.wrapping_add(udp_segment.len() as u32);
-
-    // Add UDP segment (header + payload)
-    let mut chunks = udp_segment.chunks_exact(2);
-    for chunk in &mut chunks {
-        sum = sum.wrapping_add(u16::from_be_bytes([chunk[0], chunk[1]]) as u32);
-    }
-
-    // Handle odd byte
-    if let Some(&last) = chunks.remainder().first() {
-        sum = sum.wrapping_add(u16::from_be_bytes([last, 0]) as u32);
-    }
-
-    // Fold 32-bit sum to 16 bits
-    while (sum >> 16) != 0 {
-        sum = (sum & 0xFFFF) + (sum >> 16);
-    }
-
-    // One's complement
-    !(sum as u16)
+    // RFC 768 12-byte IPv4 pseudo-header (even length) + 8-byte-chunked checksum.
+    let mut pseudo = [0u8; 12];
+    pseudo[0..4].copy_from_slice(&src_ip.octets());
+    pseudo[4..8].copy_from_slice(&dst_ip.octets());
+    pseudo[9] = UDP_PROTO;
+    pseudo[10..12].copy_from_slice(&(udp_segment.len() as u16).to_be_bytes());
+    crate::ipv4::calculate_checksum_with_pseudo(&pseudo, udp_segment)
 }
 
 /// Verify UDP checksum.
@@ -572,5 +543,81 @@ mod tests {
             ),
             Err(UdpError::PayloadTooLarge)
         );
+    }
+
+    fn reference_udp_checksum_2byte(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, udp_segment: &[u8]) -> u16 {
+        let mut sum: u32 = 0;
+        let src = src_ip.octets();
+        let dst = dst_ip.octets();
+        sum = sum.wrapping_add(u16::from_be_bytes([src[0], src[1]]) as u32);
+        sum = sum.wrapping_add(u16::from_be_bytes([src[2], src[3]]) as u32);
+        sum = sum.wrapping_add(u16::from_be_bytes([dst[0], dst[1]]) as u32);
+        sum = sum.wrapping_add(u16::from_be_bytes([dst[2], dst[3]]) as u32);
+        sum = sum.wrapping_add(UDP_PROTO as u32);
+        sum = sum.wrapping_add((udp_segment.len() as u16) as u32);
+        let mut chunks = udp_segment.chunks_exact(2);
+        for chunk in &mut chunks {
+            sum = sum.wrapping_add(u16::from_be_bytes([chunk[0], chunk[1]]) as u32);
+        }
+        if let Some(&last) = chunks.remainder().first() {
+            sum = sum.wrapping_add(u16::from_be_bytes([last, 0]) as u32);
+        }
+        while (sum >> 16) != 0 {
+            sum = (sum & 0xFFFF) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    #[test]
+    fn udp_checksum_8byte_matches_2byte_reference_across_random_odd_and_ff_inputs() {
+        let src = Ipv4Addr::new(255, 255, 255, 255);
+        let dst = Ipv4Addr::new(255, 255, 255, 255);
+
+        // All-0xff payloads (maximizes carry chains), odd and even lengths.
+        let all_ff = alloc::vec![0xffu8; 4097];
+        for len in [
+            0usize, 1, 2, 7, 8, 9, 15, 16, 17, 63, 64, 65, 1471, 1472, 4095, 4096, 4097,
+        ] {
+            let slice = &all_ff[..len];
+            assert_eq!(
+                compute_udp_checksum(src, dst, slice),
+                reference_udp_checksum_2byte(src, dst, slice),
+                "all-0xff mismatch at len={len}"
+            );
+        }
+
+        // Deterministic PRNG payloads across unaligned offsets and odd/even lengths.
+        let mut rng = 0x9E37_79B9_7F4A_7C15u64;
+        let mut buf = alloc::vec![0u8; 4100];
+        for b in &mut buf {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *b = rng as u8;
+        }
+        let src2 = Ipv4Addr::new(10, 20, 30, 40);
+        let dst2 = Ipv4Addr::new(192, 168, 99, 254);
+        for len in 0..=130 {
+            let off = len % 7;
+            let slice = &buf[off..off + len];
+            assert_eq!(
+                compute_udp_checksum(src2, dst2, slice),
+                reference_udp_checksum_2byte(src2, dst2, slice),
+                "small random mismatch at len={len}"
+            );
+        }
+        for case in 0..128 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let len = (rng as usize) % 4096;
+            let off = (case % 3) + 1;
+            let slice = &buf[off..off + len];
+            assert_eq!(
+                compute_udp_checksum(src2, dst2, slice),
+                reference_udp_checksum_2byte(src2, dst2, slice),
+                "random mismatch case={case} len={len}"
+            );
+        }
     }
 }

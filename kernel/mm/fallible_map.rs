@@ -395,6 +395,12 @@ impl<K: Ord, V> FallibleOrderedMap<K, V> {
         removed
     }
 
+    /// Return the underlying sorted key-value slice in ascending key order.
+    #[inline]
+    pub fn as_slice(&self) -> &[(K, V)] {
+        &self.entries
+    }
+
     /// Iterate `(&K, &V)` in ascending key order.
     #[inline]
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = (&K, &V)> {

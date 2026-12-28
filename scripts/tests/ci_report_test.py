@@ -105,6 +105,30 @@ class ReportTests(unittest.TestCase):
                          ['alloc::works', 'failed::case'])
         self.assertEqual(len(tree.findall('.//failure')), 1)
 
+    def test_rust_json_test_events_reach_junit_and_auxiliary_logs_are_ignored(self):
+        suites = self.root / 'suites'
+        suites.mkdir()
+        (suites / 'hosted-summary.tsv').write_text('audit\t1\t0\n')
+        (suites / 'audit.build.log').write_text('test bogus::build ... ok\n')
+        (suites / 'audit.all.log').write_text('audit::ok_case: test\n')
+        (suites / 'audit.selected.log').write_text('audit::ok_case: test\n')
+        (suites / 'audit.log').write_text('\n'.join(map(json.dumps, [
+            {'type': 'suite', 'event': 'started', 'test_count': 3},
+            {'type': 'test', 'event': 'started', 'name': 'audit::ok_case'},
+            {'type': 'test', 'event': 'ok', 'name': 'audit::ok_case'},
+            {'type': 'test', 'event': 'started', 'name': 'audit::fail_case'},
+            {'type': 'test', 'event': 'failed', 'name': 'audit::fail_case'},
+            {'type': 'test', 'event': 'started', 'name': 'audit::skip_case'},
+            {'type': 'test', 'event': 'ignored', 'name': 'audit::skip_case'},
+            {'type': 'suite', 'event': 'failed', 'passed': 1, 'failed': 1, 'ignored': 1},
+        ])) + '\n')
+        report(self.root)
+        tree = ET.parse(suites / 'hosted.junit.xml')
+        self.assertEqual([item.get('name') for item in tree.findall('.//testcase')],
+                         ['audit::ok_case', 'audit::fail_case', 'audit::skip_case'])
+        self.assertEqual(len(tree.findall('.//failure')), 1)
+        self.assertEqual(len(tree.findall('.//skipped')), 1)
+
     def test_guest_retry_events_are_visible_in_report(self):
         self.receipt('boot', 0)
         (self.root / 'retry.log').write_text(
