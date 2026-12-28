@@ -994,9 +994,34 @@ pub fn bridge_learn_ipv4_mac(
     src_mac: EthAddr,
     now_ms: u64,
 ) -> bool {
+    bridge_learn_ipv4_mac_gen(
+        ns_id,
+        bridge_ifindex,
+        port_ifindex,
+        None,
+        src_ip,
+        src_mac,
+        now_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bridge_learn_ipv4_mac_gen(
+    ns_id: u64,
+    bridge_ifindex: u32,
+    port_ifindex: u32,
+    expected_port_gen: Option<u64>,
+    src_ip: Ipv4Addr,
+    src_mac: EthAddr,
+    now_ms: u64,
+) -> bool {
     let mut reg = BRIDGE_REGISTRY.write();
-    let Some(br) = reg
-        .bridges
+    let BridgeRegistry {
+        bridges,
+        port_master,
+        ..
+    } = &mut *reg;
+    let Some(br) = bridges
         .get_mut(&bridge_ifindex)
         .filter(|b| b.net_ns_id == ns_id)
     else {
@@ -1004,6 +1029,16 @@ pub fn bridge_learn_ipv4_mac(
     };
     if !br.ports.as_slice().contains(&port_ifindex) {
         return true;
+    }
+    if let Some(expected_gen) = expected_port_gen {
+        if !port_master
+            .get(&port_ifindex)
+            .is_some_and(|&(owner_ns, br_idx, g)| {
+                owner_ns == ns_id && br_idx == bridge_ifindex && g == expected_gen
+            })
+        {
+            return false;
+        }
     }
     let ip_key = u32::from_be_bytes(src_ip.0);
     // Enforce explicit per-port source IPv4 allowlist BEFORE skipping
@@ -1134,6 +1169,29 @@ pub fn bridge_forward_decision_gen(
     frame_bytes: usize,
     now_ms: u64,
 ) -> Option<BridgeForwardPlan> {
+    bridge_forward_decision_with_gens(
+        ns_id,
+        bridge_ifindex,
+        expected_gen,
+        ingress_port.map(|p| (p, None)),
+        src_mac,
+        dst_mac,
+        frame_bytes,
+        now_ms,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn bridge_forward_decision_with_gens(
+    ns_id: u64,
+    bridge_ifindex: u32,
+    expected_gen: Option<u64>,
+    ingress_port: Option<(u32, Option<u64>)>,
+    src_mac: EthAddr,
+    dst_mac: EthAddr,
+    frame_bytes: usize,
+    now_ms: u64,
+) -> Option<BridgeForwardPlan> {
     let mut reg = BRIDGE_REGISTRY.write();
     let BridgeRegistry {
         bridges,
@@ -1143,11 +1201,24 @@ pub fn bridge_forward_decision_gen(
     let br = bridges
         .get_mut(&bridge_ifindex)
         .filter(|b| b.net_ns_id == ns_id && expected_gen.map_or(true, |g| b.link_gen == g))?;
-    if let Some(port) = ingress_port {
+    let ingress_port = if let Some((port, port_gen)) = ingress_port {
         if !br.ports.as_slice().contains(&port) {
             return None;
         }
-    }
+        if let Some(expected_port_gen) = port_gen {
+            if !port_master
+                .get(&port)
+                .is_some_and(|&(owner_ns, br_idx, g)| {
+                    owner_ns == ns_id && br_idx == bridge_ifindex && g == expected_port_gen
+                })
+            {
+                return None;
+            }
+        }
+        Some(port)
+    } else {
+        None
+    };
 
     let bridge_up = (br.admin_flags & IFF_UP) != 0;
     if !bridge_up {
