@@ -1680,6 +1680,7 @@ pub(super) fn exec_from_bytes(
         vfork_parent_to_wake,
         old_mm_ptr_for_uring,
         old_mm_exec_gen_for_uring,
+        exec_pid_gen,
     ) = {
         let mut proc = process.lock();
         debug_assert_eq!(proc.memory_space, new_memory_space);
@@ -1690,6 +1691,7 @@ pub(super) fn exec_from_bytes(
         let old_uffd_ranges;
         let old_mm_ptr_for_uring;
         let old_mm_exec_gen_for_uring;
+        let exec_pid_gen = proc.generation;
 
         // M0 #1: store the actual entry stack pointer (matches the CLONE-with-stack
         // convention at sys_clone, and what procfs reports), not the loader's top.
@@ -2167,6 +2169,7 @@ pub(super) fn exec_from_bytes(
             vfork_parent_to_wake,
             old_mm_ptr_for_uring,
             old_mm_exec_gen_for_uring,
+            exec_pid_gen,
         )
     };
     drop(displaced_exe_path);
@@ -2180,6 +2183,7 @@ pub(super) fn exec_from_bytes(
     // process before applying post-exec credentials or returning to the new image.
     super::uring_security::cancel_io_uring_for_exec(
         process_pid,
+        exec_pid_gen,
         old_mm_ptr_for_uring,
         old_mm_exec_gen_for_uring,
     );
