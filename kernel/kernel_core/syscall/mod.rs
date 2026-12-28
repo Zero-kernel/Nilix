@@ -115,6 +115,7 @@ mod sys;
 mod time;
 mod unix_sock;
 pub(crate) mod uring_security;
+pub use uring_security::{perf_event_paranoid, set_perf_event_paranoid};
 pub mod vsock_sock;
 mod xattr;
 

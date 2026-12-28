@@ -10806,13 +10806,12 @@ pub fn drain_deferred_psi_notifications() {
         return;
     }
     let state_drained = drain_pending_psi_state_events(false);
-    let ring_drop_retry = crate::syscall::uring_security::retry_deferred_ring_drop_drain_softirq();
     if !had_deferred
         && !has_monitors
         && ANY_PSI_OVERFLOW_PENDING.load(Ordering::SeqCst) == 0
         && ANY_PSI_PENDING_LIFECYCLE.load(Ordering::SeqCst) == 0
     {
-        if !state_drained || ring_drop_retry {
+        if !state_drained {
             PSI_DEFERRED_NOTIFY_PENDING.store(true, Ordering::Release);
             crate::softirq::raise_softirq_irqoff(crate::softirq::SoftirqVec::IrqPoll);
         }
@@ -10853,8 +10852,7 @@ pub fn drain_deferred_psi_notifications() {
     }
     PSI_DRAIN_CURSOR_ID.store(if truncated { next_cursor } else { 0 }, Ordering::Release);
 
-    let mut any_retry = ring_drop_retry
-        || truncated
+    let mut any_retry = truncated
         || has_any_inflight_psi_producer()
         || PENDING_PSI_STATE_COUNT.load(Ordering::SeqCst) != 0;
     let mut need_task_reconcile = false;
@@ -23643,6 +23641,13 @@ mod cgroup_limit_tests {
     #[test]
     fn io_max_round1_audit_invariants_iops_fifo_softirq_psi_device_and_sizes() {
         let _hosted = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        struct ClearIrqPollGuard;
+        impl Drop for ClearIrqPollGuard {
+            fn drop(&mut self) {
+                crate::softirq::clear_pending_softirq_for_test(crate::softirq::SoftirqVec::IrqPoll);
+            }
+        }
+        let _clear_irq_poll = ClearIrqPollGuard;
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         root_cgroup().reset_io_psi_tracker_for_test();
@@ -24123,6 +24128,13 @@ mod cgroup_limit_tests {
     #[test]
     fn io_max_round2_audit_invariants_gen_fairness_psi_overflow_and_scopes() {
         let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        struct ClearIrqPollGuard;
+        impl Drop for ClearIrqPollGuard {
+            fn drop(&mut self) {
+                crate::softirq::clear_pending_softirq_for_test(crate::softirq::SoftirqVec::IrqPoll);
+            }
+        }
+        let _clear_irq_poll = ClearIrqPollGuard;
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         root_cgroup().reset_io_psi_tracker_for_test();
@@ -24498,6 +24510,13 @@ mod cgroup_limit_tests {
     #[test]
     fn io_max_round3_audit_invariants_symmetric_fifo_psi_buckets_dedup_and_checked_gen() {
         let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        struct ClearIrqPollGuard;
+        impl Drop for ClearIrqPollGuard {
+            fn drop(&mut self) {
+                crate::softirq::clear_pending_softirq_for_test(crate::softirq::SoftirqVec::IrqPoll);
+            }
+        }
+        let _clear_irq_poll = ClearIrqPollGuard;
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         root_cgroup().reset_io_psi_tracker_for_test();
@@ -24746,6 +24765,13 @@ mod cgroup_limit_tests {
     fn io_max_round4_audit_invariants_cycle_free_fifo_psi_full_window_and_delete_wake() {
         let _wk_serial = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _cpu_ctx = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        struct ClearIrqPollGuard;
+        impl Drop for ClearIrqPollGuard {
+            fn drop(&mut self) {
+                crate::softirq::clear_pending_softirq_for_test(crate::softirq::SoftirqVec::IrqPoll);
+            }
+        }
+        let _clear_irq_poll = ClearIrqPollGuard;
         let _cg_reg = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         root_cgroup().reset_io_psi_tracker_for_test();

@@ -95,6 +95,17 @@ pub struct OwnedPollProbe {
     write: unsafe fn(*const ()) -> PollStatus,
     clone_owner: unsafe fn(*const ()) -> *const (),
     drop_owner: unsafe fn(*const ()),
+    readiness_epoch: Option<unsafe fn(*const ()) -> u64>,
+    readiness_snapshot: Option<unsafe fn(*const ()) -> (PollStatus, u64)>,
+    readiness_snapshot_with_notif: Option<unsafe fn(*const ()) -> (PollStatus, u64, u64)>,
+    latest_notif_id: Option<unsafe fn(*const ()) -> u64>,
+    terminal_retire_gen: Option<unsafe fn(*const ()) -> Option<u64>>,
+    terminal_retire_snapshot: Option<unsafe fn(*const ()) -> Option<(u64, u64)>>,
+    arm_retire_poll_overflow_pass: Option<unsafe fn(*const (), u64) -> bool>,
+    retire_poll_overflow_matches_pass: Option<unsafe fn(*const (), u64) -> Option<u64>>,
+    clear_retire_poll_overflow_pass: Option<unsafe fn(*const (), u64)>,
+    retire_uring_overflow_cutoff: Option<unsafe fn(*const ()) -> u64>,
+    clear_retire_uring_overflow: Option<unsafe fn(*const (), u64)>,
     lockfree: bool,
 }
 
@@ -126,6 +137,17 @@ impl OwnedPollProbe {
             write,
             clone_owner,
             drop_owner,
+            readiness_epoch: None,
+            readiness_snapshot: None,
+            readiness_snapshot_with_notif: None,
+            latest_notif_id: None,
+            terminal_retire_gen: None,
+            terminal_retire_snapshot: None,
+            arm_retire_poll_overflow_pass: None,
+            retire_poll_overflow_matches_pass: None,
+            clear_retire_poll_overflow_pass: None,
+            retire_uring_overflow_cutoff: None,
+            clear_retire_uring_overflow: None,
             lockfree: false,
         }
     }
@@ -154,7 +176,205 @@ impl OwnedPollProbe {
             write,
             clone_owner,
             drop_owner,
+            readiness_epoch: None,
+            readiness_snapshot: None,
+            readiness_snapshot_with_notif: None,
+            latest_notif_id: None,
+            terminal_retire_gen: None,
+            terminal_retire_snapshot: None,
+            arm_retire_poll_overflow_pass: None,
+            retire_poll_overflow_matches_pass: None,
+            clear_retire_poll_overflow_pass: None,
+            retire_uring_overflow_cutoff: None,
+            clear_retire_uring_overflow: None,
             lockfree: true,
+        }
+    }
+
+    /// Attach an exact, collision-free per-instance readiness generation callback
+    /// used by `EPOLLET` edge detection instead of the shared 256-slot hashed
+    /// `WAIT_KEY_EPOCHS` array.
+    ///
+    /// # Safety
+    ///
+    /// `readiness_epoch` must operate solely on the same live allocation as `ptr`
+    /// and perform only lock-free atomic loads.
+    #[inline]
+    pub unsafe fn with_readiness_epoch(
+        mut self,
+        readiness_epoch: unsafe fn(*const ()) -> u64,
+    ) -> Self {
+        self.readiness_epoch = Some(readiness_epoch);
+        self
+    }
+
+    /// Attach a coherent single-load `(PollStatus, exact_monotonic_epoch)`
+    /// snapshot callback so `EPOLLET` edge detection and readiness bits always
+    /// come from one atomic state observation (eliminating publication skew
+    /// between ring head / terminal HUP and generation counters).
+    ///
+    /// # Safety
+    ///
+    /// `readiness_snapshot` must operate solely on the same live allocation as
+    /// `ptr` and perform only lock-free atomic loads.
+    #[inline]
+    pub unsafe fn with_readiness_snapshot(
+        mut self,
+        readiness_snapshot: unsafe fn(*const ()) -> (PollStatus, u64),
+    ) -> Self {
+        self.readiness_snapshot = Some(readiness_snapshot);
+        self
+    }
+
+    /// Attach a seqlock-coherent `(PollStatus, exact_monotonic_epoch, notif_id)`
+    /// snapshot callback so eager nested `EPOLLET` parent scans ALWAYS pair
+    /// readiness status, generation, and notification token from ONE publication.
+    ///
+    /// # Safety
+    ///
+    /// `readiness_snapshot_with_notif` must operate solely on the same live
+    /// allocation as `ptr` and perform only lock-free atomic loads.
+    #[inline]
+    pub unsafe fn with_readiness_snapshot_with_notif(
+        mut self,
+        readiness_snapshot_with_notif: unsafe fn(*const ()) -> (PollStatus, u64, u64),
+    ) -> Self {
+        self.readiness_snapshot_with_notif = Some(readiness_snapshot_with_notif);
+        self
+    }
+
+    /// Attach a lock-free monotonic notification-token callback returning the
+    /// latest published deferred notification token (`0` if none), used by
+    /// terminal retirement overflow recovery so each retired event recovers
+    /// using its own immutable notification token.
+    ///
+    /// # Safety
+    ///
+    /// `latest_notif_id` must operate solely on the same live allocation as `ptr`
+    /// and perform only lock-free atomic loads.
+    #[inline]
+    pub unsafe fn with_latest_notif_id(
+        mut self,
+        latest_notif_id: unsafe fn(*const ()) -> u64,
+    ) -> Self {
+        self.latest_notif_id = Some(latest_notif_id);
+        self
+    }
+
+    /// Attach callbacks for pass-versioned retirement poll overflow recovery
+    /// (`terminal_retire_gen`, `arm_retire_poll_overflow_pass`,
+    /// `retire_poll_overflow_matches_pass`, `clear_retire_poll_overflow_pass`)
+    /// and `io_uring` retirement overflow hooks so concurrent overflows
+    /// published between recovery phases are never cleared before delivery and
+    /// watches admitted after retirement never replay stale overflow markers.
+    ///
+    /// # Safety
+    ///
+    /// Callbacks must operate solely on the same live allocation as `ptr` and
+    /// perform only lock-free atomic operations.
+    #[inline]
+    pub unsafe fn with_retire_overflow_hooks(
+        mut self,
+        terminal_retire_gen: unsafe fn(*const ()) -> Option<u64>,
+        terminal_retire_snapshot: unsafe fn(*const ()) -> Option<(u64, u64)>,
+        arm_retire_poll_overflow_pass: unsafe fn(*const (), u64) -> bool,
+        retire_poll_overflow_matches_pass: unsafe fn(*const (), u64) -> Option<u64>,
+        clear_retire_poll_overflow_pass: unsafe fn(*const (), u64),
+        retire_uring_overflow_cutoff: unsafe fn(*const ()) -> u64,
+        clear_retire_uring_overflow: unsafe fn(*const (), u64),
+    ) -> Self {
+        self.terminal_retire_gen = Some(terminal_retire_gen);
+        self.terminal_retire_snapshot = Some(terminal_retire_snapshot);
+        self.arm_retire_poll_overflow_pass = Some(arm_retire_poll_overflow_pass);
+        self.retire_poll_overflow_matches_pass = Some(retire_poll_overflow_matches_pass);
+        self.clear_retire_poll_overflow_pass = Some(clear_retire_poll_overflow_pass);
+        self.retire_uring_overflow_cutoff = Some(retire_uring_overflow_cutoff);
+        self.clear_retire_uring_overflow = Some(clear_retire_uring_overflow);
+        self
+    }
+
+    #[inline]
+    pub fn readiness_epoch(&self) -> Option<u64> {
+        self.readiness_epoch.map(|f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn has_exact_monotonic_epoch(&self) -> bool {
+        self.readiness_snapshot_with_notif.is_some()
+            || self.readiness_snapshot.is_some()
+            || self.readiness_epoch.is_some()
+    }
+
+    #[inline]
+    pub fn poll_status_read_with_epoch(&self) -> Option<(PollStatus, u64)> {
+        if let Some(f) = self.readiness_snapshot_with_notif {
+            let (st, ep, _) = unsafe { f(self.ptr) };
+            return Some((st, ep));
+        }
+        self.readiness_snapshot.map(|f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn poll_status_read_with_epoch_and_notif(&self) -> Option<(PollStatus, u64, u64)> {
+        if let Some(f) = self.readiness_snapshot_with_notif {
+            return Some(unsafe { f(self.ptr) });
+        }
+        self.readiness_snapshot.map(|f| {
+            let (st, ep) = unsafe { f(self.ptr) };
+            (st, ep, 0)
+        })
+    }
+
+    #[inline]
+    pub fn latest_notif_id(&self) -> u64 {
+        self.latest_notif_id.map_or(0, |f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn terminal_retire_gen(&self) -> Option<u64> {
+        self.terminal_retire_gen
+            .and_then(|f| unsafe { f(self.ptr) })
+    }
+
+    /// Seqlock-consistent `(terminal_retire_gen, latest_notif_id)` snapshot
+    /// returning `Some((gen, notif_id))` iff the target has reached terminal
+    /// retirement, guaranteeing `gen` and `notif_id` come from ONE coherent
+    /// publication without inspecting ring buffers.
+    #[inline]
+    pub fn terminal_retire_snapshot(&self) -> Option<(u64, u64)> {
+        self.terminal_retire_snapshot
+            .and_then(|f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn arm_retire_poll_overflow_pass(&self, pass_id: u64) -> bool {
+        self.arm_retire_poll_overflow_pass
+            .is_some_and(|f| unsafe { f(self.ptr, pass_id) })
+    }
+
+    #[inline]
+    pub fn retire_poll_overflow_matches_pass(&self, pass_id: u64) -> Option<u64> {
+        self.retire_poll_overflow_matches_pass
+            .and_then(|f| unsafe { f(self.ptr, pass_id) })
+    }
+
+    #[inline]
+    pub fn clear_retire_poll_overflow_pass(&self, pass_id: u64) {
+        if let Some(f) = self.clear_retire_poll_overflow_pass {
+            unsafe { f(self.ptr, pass_id) };
+        }
+    }
+
+    #[inline]
+    pub fn retire_uring_overflow_cutoff(&self) -> u64 {
+        self.retire_uring_overflow_cutoff
+            .map_or(0, |f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn clear_retire_uring_overflow(&self, expected_cutoff: u64) {
+        if let Some(f) = self.clear_retire_uring_overflow {
+            unsafe { f(self.ptr, expected_cutoff) };
         }
     }
 
@@ -184,6 +404,17 @@ impl Clone for OwnedPollProbe {
             write: self.write,
             clone_owner: self.clone_owner,
             drop_owner: self.drop_owner,
+            readiness_epoch: self.readiness_epoch,
+            readiness_snapshot: self.readiness_snapshot,
+            readiness_snapshot_with_notif: self.readiness_snapshot_with_notif,
+            latest_notif_id: self.latest_notif_id,
+            terminal_retire_gen: self.terminal_retire_gen,
+            terminal_retire_snapshot: self.terminal_retire_snapshot,
+            arm_retire_poll_overflow_pass: self.arm_retire_poll_overflow_pass,
+            retire_poll_overflow_matches_pass: self.retire_poll_overflow_matches_pass,
+            clear_retire_poll_overflow_pass: self.clear_retire_poll_overflow_pass,
+            retire_uring_overflow_cutoff: self.retire_uring_overflow_cutoff,
+            clear_retire_uring_overflow: self.clear_retire_uring_overflow,
             lockfree: self.lockfree,
         }
     }
