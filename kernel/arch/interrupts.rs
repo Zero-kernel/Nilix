@@ -3247,6 +3247,17 @@ extern "C" fn page_fault_handler(
                         );
                         x86_64::instructions::interrupts::disable();
                         if res.is_ok() {
+                            if let Some(stub_va) = kernel_core::process::try_exec_handoff_stub(pid)
+                            {
+                                stack_frame.instruction_pointer = x86_64::VirtAddr::new(stub_va);
+                                let mut flags = stack_frame.cpu_flags;
+                                flags.remove(
+                                    x86_64::registers::rflags::RFlags::TRAP_FLAG
+                                        | x86_64::registers::rflags::RFlags::ALIGNMENT_CHECK
+                                        | x86_64::registers::rflags::RFlags::DIRECTION_FLAG,
+                                );
+                                stack_frame.cpu_flags = flags;
+                            }
                             return;
                         }
                     }
@@ -3443,6 +3454,17 @@ extern "C" fn page_fault_handler(
                         );
                         x86_64::instructions::interrupts::disable();
                         if res.is_ok() {
+                            if let Some(stub_va) = kernel_core::process::try_exec_handoff_stub(pid)
+                            {
+                                stack_frame.instruction_pointer = x86_64::VirtAddr::new(stub_va);
+                                let mut flags = stack_frame.cpu_flags;
+                                flags.remove(
+                                    x86_64::registers::rflags::RFlags::TRAP_FLAG
+                                        | x86_64::registers::rflags::RFlags::ALIGNMENT_CHECK
+                                        | x86_64::registers::rflags::RFlags::DIRECTION_FLAG,
+                                );
+                                stack_frame.cpu_flags = flags;
+                            }
                             return;
                         }
                     }
@@ -3472,7 +3494,10 @@ extern "C" fn page_fault_handler(
                             Err(kernel_core::fork::ElfDemandFaultError::Bus) => {
                                 demand_file_sigbus = true;
                             }
-                            Err(kernel_core::fork::ElfDemandFaultError::Fatal) => {
+                            Err(
+                                kernel_core::fork::ElfDemandFaultError::OutOfMemory
+                                | kernel_core::fork::ElfDemandFaultError::Fatal,
+                            ) => {
                                 log_user_fault!(
                                     stack_frame,
                                     "MM: demand ELF fault failed at {:#x} (pid {})",
