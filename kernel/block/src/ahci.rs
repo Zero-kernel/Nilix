@@ -686,6 +686,169 @@ fn execute_slot0_raw(
     }
 }
 
+/// SCSI Sense Key: UNIT ATTENTION (e.g. power-on reset or medium changed).
+const SCSI_SENSE_UNIT_ATTENTION: u8 = 0x06;
+/// SCSI ASC: POWER ON, RESET, OR BUS DEVICE RESET OCCURRED (safe to retry once).
+const SCSI_ASC_POWER_ON_OR_RESET: u8 = 0x29;
+/// SCSI ASC: NOT READY TO READY CHANGE, MEDIUM MAY HAVE CHANGED (never silently retry).
+#[cfg(test)]
+const SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED: u8 = 0x28;
+
+/// Decoded SCSI sense key and optional Additional Sense Code (ASC).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ScsiSenseInfo {
+    key: u8,
+    asc: Option<u8>,
+}
+
+/// Extract the 4-bit SCSI Sense Key and optional ASC from a `REQUEST SENSE`
+/// response buffer (supports both fixed format `0x70`/`0x71` honoring byte 7
+/// `Additional Sense Length`, and descriptor format `0x72`/`0x73`).
+fn parse_scsi_sense(sense: &[u8]) -> Option<ScsiSenseInfo> {
+    let response_code = *sense.first()? & 0x7F;
+    match response_code {
+        0x70 | 0x71 => {
+            let key = *sense.get(2)? & 0x0F;
+            let additional_len = sense.get(7).copied().unwrap_or(0) as usize;
+            let valid_end = 8usize.saturating_add(additional_len).min(sense.len());
+            let asc = (valid_end > 12).then(|| sense[12]);
+            Some(ScsiSenseInfo { key, asc })
+        }
+        0x72 | 0x73 => {
+            let key = *sense.get(1)? & 0x0F;
+            let asc = sense.get(2).copied();
+            Some(ScsiSenseInfo { key, asc })
+        }
+        _ => None,
+    }
+}
+
+/// Only retry a `UNIT ATTENTION` caused by power-on/reset (`ASC=0x29`), never
+/// media-change (`ASC=0x28`) or unknown ASC so a read never silently mixes
+/// sectors from a newly inserted disc with the previous disc.
+#[inline]
+fn is_retryable_atapi_unit_attention(sense: &[u8]) -> bool {
+    matches!(
+        parse_scsi_sense(sense),
+        Some(ScsiSenseInfo {
+            key: SCSI_SENSE_UNIT_ATTENTION,
+            asc: Some(SCSI_ASC_POWER_ON_OR_RESET),
+        })
+    )
+}
+
+/// True when `REQUEST SENSE` reports a non-reset `UNIT ATTENTION` (such as
+/// media change `ASC=0x28` or an ambiguous/truncated UA whose ASC is absent).
+/// Because `AhciAtapiDevice` publishes a fixed boot-time `BlockGeometry` and
+/// mounted filesystems (e.g. ISO9660) cache inode extents without media-change
+/// invalidation, leaving the handle online after a medium swap would silently
+/// serve sectors from replacement media.
+#[inline]
+fn is_media_invalidating_unit_attention(sense: &[u8]) -> bool {
+    matches!(
+        parse_scsi_sense(sense),
+        Some(ScsiSenseInfo {
+            key: SCSI_SENSE_UNIT_ATTENTION,
+            asc,
+        }) if asc != Some(SCSI_ASC_POWER_ON_OR_RESET)
+    )
+}
+
+/// Handle a runtime ATA slot-0 error: recover the port command engine on
+/// task-file errors (bad sector / media error) while keeping the port online,
+/// and quiesce/quarantine only on timeouts or failed TFES recovery.
+fn handle_ata_slot0_error<Ctx, FRecover, FScrub, FQuiesce>(
+    ctx: &mut Ctx,
+    err: Slot0Error,
+    recover: FRecover,
+    scrub: FScrub,
+    quiesce: FQuiesce,
+) -> BlockError
+where
+    FRecover: FnOnce(&mut Ctx) -> Result<(), BlockError>,
+    FScrub: FnOnce(&mut Ctx),
+    FQuiesce: FnOnce(&mut Ctx),
+{
+    if err.task_file_error && recover(ctx).is_ok() {
+        scrub(ctx);
+        return BlockError::Io;
+    }
+    quiesce(ctx);
+    err.err
+}
+
+/// Execute one ATAPI `READ(10)` chunk with AHCI TFES recovery, `REQUEST SENSE`
+/// inspection, and a single retry on reset `UNIT ATTENTION` (`ASC=0x29`).
+/// Media-change `UNIT ATTENTION` (`ASC=0x28`) keeps the port online but returns
+/// `BlockError::Io` so callers never silently mix media.
+/// Quiesces the port only on command timeout or failed TFES recovery.
+fn execute_atapi_chunk_with_retry<Ctx, FRead, FRecover, FScrub, FSense, FQuiesce>(
+    ctx: &mut Ctx,
+    mut issue_read: FRead,
+    mut recover: FRecover,
+    mut scrub: FScrub,
+    mut request_sense: FSense,
+    mut quiesce: FQuiesce,
+) -> Result<(), BlockError>
+where
+    FRead: FnMut(&mut Ctx) -> Result<usize, Slot0Error>,
+    FRecover: FnMut(&mut Ctx) -> Result<(), BlockError>,
+    FScrub: FnMut(&mut Ctx),
+    FSense: FnMut(&mut Ctx) -> Result<([u8; 18], usize), Slot0Error>,
+    FQuiesce: FnMut(&mut Ctx),
+{
+    for attempt in 0..2 {
+        match issue_read(ctx) {
+            Ok(_) => return Ok(()),
+            Err(err) if err.task_file_error => {
+                if recover(ctx).is_err() {
+                    quiesce(ctx);
+                    return Err(err.err);
+                }
+                scrub(ctx);
+                match request_sense(ctx) {
+                    Ok((sense, sense_len)) => {
+                        let valid_len = sense_len.min(sense.len());
+                        let valid_sense = &sense[..valid_len];
+                        if attempt == 0 && is_retryable_atapi_unit_attention(valid_sense) {
+                            continue;
+                        }
+                        // Retire the stale media handle on media-change/ambiguous
+                        // UNIT ATTENTION or any unrecognized sense response so a
+                        // lost media-change notification cannot serve replacement
+                        // media through cached ISO9660 extents.
+                        if parse_scsi_sense(valid_sense).is_none()
+                            || is_media_invalidating_unit_attention(valid_sense)
+                        {
+                            quiesce(ctx);
+                        }
+                        return Err(BlockError::Io);
+                    }
+                    Err(serr) => {
+                        // Even if REQUEST SENSE failed with a recoverable TFES,
+                        // the original CHECK CONDITION may have been a media
+                        // change whose notification was lost: fail closed.
+                        if serr.task_file_error && recover(ctx).is_ok() {
+                            scrub(ctx);
+                        }
+                        quiesce(ctx);
+                        return Err(if serr.task_file_error {
+                            BlockError::Io
+                        } else {
+                            serr.err
+                        });
+                    }
+                }
+            }
+            Err(err) => {
+                quiesce(ctx);
+                return Err(err.err);
+            }
+        }
+    }
+    Err(BlockError::Io)
+}
+
 /// Issue one synchronous ATA command on slot 0 of `port` and wait for completion.
 #[allow(clippy::too_many_arguments)]
 fn execute_slot0_command(
@@ -697,12 +860,11 @@ fn execute_slot0_command(
     data_iova: Option<u64>,
     byte_len: usize,
     is_write: bool,
-) -> Result<(), BlockError> {
+) -> Result<(), Slot0Error> {
     execute_slot0_raw(
         abar_virt, port, clb_dma, ctba_dma, fis, None, data_iova, byte_len, byte_len, is_write,
     )
     .map(|_| ())
-    .map_err(|e| e.err)
 }
 
 /// Issue one synchronous ATAPI `PACKET` command (12-byte SCSI CDB) on slot 0.
@@ -960,10 +1122,25 @@ impl AhciBlockDevice {
                 )
             };
             if let Err(err) = cmd_res {
-                // Fail closed: a timed-out or TFES-faulted slot 0 may still have
-                // live DMA in flight; offline and quiesce/quarantine immediately.
-                let _ = self.quiesce_or_quarantine_locked(&mut state);
-                return Err(err);
+                let abar_virt = self.hba.abar_virt;
+                let port = self.port;
+                let ret = handle_ata_slot0_error(
+                    &mut *state,
+                    err,
+                    |_| recover_ahci_port_after_tfes(abar_virt, port),
+                    |st| {
+                        if let Some(ref bounce) = st.io_bounce_dma {
+                            // SAFETY: `chunk_bytes <= bounce.size()`.
+                            unsafe {
+                                core::ptr::write_bytes(bounce.virt_ptr(), 0, chunk_bytes);
+                            }
+                        }
+                    },
+                    |st| {
+                        let _ = self.quiesce_or_quarantine_locked(st);
+                    },
+                );
+                return Err(ret);
             }
             let bounce = state.io_bounce_dma.as_ref().ok_or(BlockError::Offline)?;
             let byte_off = (done_sectors as usize) * (AHCI_SECTOR_SIZE as usize);
@@ -1035,8 +1212,25 @@ impl AhciBlockDevice {
                 res
             };
             if let Err(err) = cmd_res {
-                let _ = self.quiesce_or_quarantine_locked(&mut state);
-                return Err(err);
+                let abar_virt = self.hba.abar_virt;
+                let port = self.port;
+                let ret = handle_ata_slot0_error(
+                    &mut *state,
+                    err,
+                    |_| recover_ahci_port_after_tfes(abar_virt, port),
+                    |st| {
+                        if let Some(ref bounce) = st.io_bounce_dma {
+                            // SAFETY: `chunk_bytes <= bounce.size()`.
+                            unsafe {
+                                core::ptr::write_bytes(bounce.virt_ptr(), 0, chunk_bytes);
+                            }
+                        }
+                    },
+                    |st| {
+                        let _ = self.quiesce_or_quarantine_locked(st);
+                    },
+                );
+                return Err(ret);
             }
             done_sectors += chunk_sectors as u64;
         }
@@ -1067,8 +1261,18 @@ impl AhciBlockDevice {
             )
         };
         if let Err(err) = cmd_res {
-            let _ = self.quiesce_or_quarantine_locked(&mut state);
-            return Err(err);
+            let abar_virt = self.hba.abar_virt;
+            let port = self.port;
+            let ret = handle_ata_slot0_error(
+                &mut *state,
+                err,
+                |_| recover_ahci_port_after_tfes(abar_virt, port),
+                |_| {},
+                |st| {
+                    let _ = self.quiesce_or_quarantine_locked(st);
+                },
+            );
+            return Err(ret);
         }
         Ok(())
     }
@@ -1301,26 +1505,94 @@ impl AhciAtapiDevice {
             let chunk_bytes = (chunk_sectors as usize) * (ATAPI_SECTOR_SIZE as usize);
             let lba32 = u32::try_from(sector + done_sectors).map_err(|_| BlockError::Invalid)?;
             let cdb = build_atapi_read10_cdb(lba32, chunk_sectors);
-            let cmd_res = {
-                let clb = state.clb_dma.as_ref().ok_or(BlockError::Offline)?;
-                let ctba = state.ctba_dma.as_ref().ok_or(BlockError::Offline)?;
-                let bounce = state.io_bounce_dma.as_ref().ok_or(BlockError::Offline)?;
-                // Bounce buffer is zeroed at allocation and scrubbed after every
-                // completed read, avoiding redundant pre-read memset under lock.
-                execute_slot0_atapi_packet(
-                    self.hba.abar_virt,
-                    self.port,
-                    clb,
-                    ctba,
-                    &cdb,
-                    Some(bounce.iova()),
-                    chunk_bytes,
-                    chunk_bytes,
-                )
-            };
-            if let Err(err) = cmd_res {
-                let _ = self.quiesce_or_quarantine_locked(&mut state);
-                return Err(err.err);
+            let abar_virt = self.hba.abar_virt;
+            let port = self.port;
+            let chunk_res = execute_atapi_chunk_with_retry(
+                &mut *state,
+                |st| {
+                    let clb = st.clb_dma.as_ref().ok_or(Slot0Error {
+                        err: BlockError::Offline,
+                        task_file_error: false,
+                    })?;
+                    let ctba = st.ctba_dma.as_ref().ok_or(Slot0Error {
+                        err: BlockError::Offline,
+                        task_file_error: false,
+                    })?;
+                    let bounce = st.io_bounce_dma.as_ref().ok_or(Slot0Error {
+                        err: BlockError::Offline,
+                        task_file_error: false,
+                    })?;
+                    // Bounce buffer is zeroed at allocation and scrubbed after every
+                    // completed read, avoiding redundant pre-read memset under lock.
+                    execute_slot0_atapi_packet(
+                        abar_virt,
+                        port,
+                        clb,
+                        ctba,
+                        &cdb,
+                        Some(bounce.iova()),
+                        chunk_bytes,
+                        chunk_bytes,
+                    )
+                },
+                |_| recover_ahci_port_after_tfes(abar_virt, port),
+                |st| {
+                    if let Some(ref bounce) = st.io_bounce_dma {
+                        // SAFETY: `chunk_bytes <= bounce.size()`.
+                        unsafe {
+                            core::ptr::write_bytes(bounce.virt_ptr(), 0, chunk_bytes);
+                        }
+                    }
+                },
+                |st| {
+                    let clb = st.clb_dma.as_ref().ok_or(Slot0Error {
+                        err: BlockError::Offline,
+                        task_file_error: false,
+                    })?;
+                    let ctba = st.ctba_dma.as_ref().ok_or(Slot0Error {
+                        err: BlockError::Offline,
+                        task_file_error: false,
+                    })?;
+                    let bounce = st.io_bounce_dma.as_ref().ok_or(Slot0Error {
+                        err: BlockError::Offline,
+                        task_file_error: false,
+                    })?;
+                    let sense_cdb = build_atapi_request_sense_cdb(18);
+                    // SAFETY: `bounce.size() >= 18`.
+                    unsafe {
+                        core::ptr::write_bytes(bounce.virt_ptr(), 0, 18);
+                    }
+                    // Allow short valid fixed/descriptor sense responses (minimum 3 bytes
+                    // for response code + sense key / descriptor ASC) rather than forcing 18.
+                    let transferred = execute_slot0_atapi_packet(
+                        abar_virt,
+                        port,
+                        clb,
+                        ctba,
+                        &sense_cdb,
+                        Some(bounce.iova()),
+                        18,
+                        3,
+                    )?;
+                    let mut sense = [0u8; 18];
+                    let valid_len = transferred.min(sense.len());
+                    // SAFETY: `valid_len <= 18 <= bounce.size()`.
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(
+                            bounce.virt_ptr(),
+                            sense.as_mut_ptr(),
+                            valid_len,
+                        );
+                        core::ptr::write_bytes(bounce.virt_ptr(), 0, 18);
+                    }
+                    Ok((sense, valid_len))
+                },
+                |st| {
+                    let _ = self.quiesce_or_quarantine_locked(st);
+                },
+            );
+            if let Err(err) = chunk_res {
+                return Err(err);
             }
             let bounce = state.io_bounce_dma.as_ref().ok_or(BlockError::Offline)?;
             let byte_off = (done_sectors as usize) * (ATAPI_SECTOR_SIZE as usize);
@@ -1692,7 +1964,8 @@ fn probe_sata_port(
             Some(bounce.iova()),
             512,
             false,
-        )?;
+        )
+        .map_err(|e| e.err)?;
     }
 
     let mut identify_buf = [0u8; 512];
@@ -2391,5 +2664,278 @@ mod tests {
             core::str::from_utf8(&buf[..len]).unwrap(),
             "QEMU QEMU DVD-ROM"
         );
+    }
+
+    #[test]
+    fn block3_ata_tfes_recovers_port_and_timeout_quiesces() {
+        // 1) Task-file error (e.g. bad sector) recovers port, scrubs bounce,
+        //    and returns BlockError::Io while keeping the port online.
+        let mut recovered = 0usize;
+        let mut scrubbed = 0usize;
+        let mut quiesced = 0usize;
+        let mut ctx = ();
+        let err = handle_ata_slot0_error(
+            &mut ctx,
+            Slot0Error {
+                err: BlockError::Io,
+                task_file_error: true,
+            },
+            |_| {
+                recovered += 1;
+                Ok(())
+            },
+            |_| scrubbed += 1,
+            |_| quiesced += 1,
+        );
+        assert_eq!(err, BlockError::Io);
+        assert_eq!(recovered, 1);
+        assert_eq!(scrubbed, 1);
+        assert_eq!(quiesced, 0);
+
+        // 2) Failed TFES recovery quiesces the port.
+        let mut quiesced_failed_rec = 0usize;
+        let mut scrubbed_failed_rec = 0usize;
+        let err2 = handle_ata_slot0_error(
+            &mut ctx,
+            Slot0Error {
+                err: BlockError::Io,
+                task_file_error: true,
+            },
+            |_| Err(BlockError::Io),
+            |_| scrubbed_failed_rec += 1,
+            |_| quiesced_failed_rec += 1,
+        );
+        assert_eq!(err2, BlockError::Io);
+        assert_eq!(scrubbed_failed_rec, 0);
+        assert_eq!(quiesced_failed_rec, 1);
+
+        // 3) Command timeout (task_file_error = false) skips recovery and quiesces.
+        let mut recovered_timeout = 0usize;
+        let mut quiesced_timeout = 0usize;
+        let err3 = handle_ata_slot0_error(
+            &mut ctx,
+            Slot0Error {
+                err: BlockError::Io,
+                task_file_error: false,
+            },
+            |_| {
+                recovered_timeout += 1;
+                Ok(())
+            },
+            |_| {},
+            |_| quiesced_timeout += 1,
+        );
+        assert_eq!(err3, BlockError::Io);
+        assert_eq!(recovered_timeout, 0);
+        assert_eq!(quiesced_timeout, 1);
+    }
+
+    #[test]
+    fn block3_atapi_unit_attention_retries_once_and_medium_error_keeps_port_online() {
+        // Sense parser covers fixed (0x70/0x71) with byte-7 length check and
+        // short descriptor (0x72/0x73) formats.
+        let mut ua_reset_sense = [0u8; 18];
+        ua_reset_sense[0] = 0x70;
+        ua_reset_sense[2] = SCSI_SENSE_UNIT_ATTENTION;
+        ua_reset_sense[7] = 10; // Additional Sense Length -> bytes 8..18 valid
+        ua_reset_sense[12] = SCSI_ASC_POWER_ON_OR_RESET;
+        assert_eq!(
+            parse_scsi_sense(&ua_reset_sense),
+            Some(ScsiSenseInfo {
+                key: SCSI_SENSE_UNIT_ATTENTION,
+                asc: Some(SCSI_ASC_POWER_ON_OR_RESET),
+            })
+        );
+        assert!(is_retryable_atapi_unit_attention(&ua_reset_sense));
+
+        // Padded fixed-format response declaring Additional Sense Length < 5
+        // must NOT read stale byte 12 as ASC=0x29.
+        let mut short_fixed_sense = ua_reset_sense;
+        short_fixed_sense[7] = 4;
+        assert_eq!(
+            parse_scsi_sense(&short_fixed_sense),
+            Some(ScsiSenseInfo {
+                key: SCSI_SENSE_UNIT_ATTENTION,
+                asc: None,
+            })
+        );
+        assert!(!is_retryable_atapi_unit_attention(&short_fixed_sense));
+        assert!(is_media_invalidating_unit_attention(&short_fixed_sense));
+
+        // Short 4-byte descriptor-format reset UA is accepted and retryable.
+        assert!(is_retryable_atapi_unit_attention(&[
+            0x72,
+            SCSI_SENSE_UNIT_ATTENTION,
+            SCSI_ASC_POWER_ON_OR_RESET,
+            0x00,
+        ]));
+        // Media-change UA (ASC=0x28) must NOT be retried and must invalidate
+        // the stale media handle so mounted filesystems cannot read replacement media.
+        let mut ua_media_change = [0u8; 18];
+        ua_media_change[0] = 0x70;
+        ua_media_change[2] = SCSI_SENSE_UNIT_ATTENTION;
+        ua_media_change[7] = 10;
+        ua_media_change[12] = SCSI_ASC_MEDIUM_MAY_HAVE_CHANGED;
+        assert!(!is_retryable_atapi_unit_attention(&ua_media_change));
+        assert!(is_media_invalidating_unit_attention(&ua_media_change));
+        assert_eq!(
+            parse_scsi_sense(&[0x72, 0x03]),
+            Some(ScsiSenseInfo {
+                key: 0x03,
+                asc: None,
+            })
+        );
+        assert_eq!(parse_scsi_sense(&[0x00, 0x06, 0x06]), None);
+
+        // 1) CHECK CONDITION with reset UNIT ATTENTION (ASC=0x29) recovers,
+        //    issues REQUEST SENSE, retries READ(10) once, and succeeds without quiescing.
+        let mut read_calls = 0usize;
+        let mut recover_calls = 0usize;
+        let mut scrub_calls = 0usize;
+        let mut sense_calls = 0usize;
+        let mut quiesce_calls = 0usize;
+        let mut ctx = ();
+        let res = execute_atapi_chunk_with_retry(
+            &mut ctx,
+            |_| {
+                read_calls += 1;
+                if read_calls == 1 {
+                    Err(Slot0Error {
+                        err: BlockError::Io,
+                        task_file_error: true,
+                    })
+                } else {
+                    Ok(2048)
+                }
+            },
+            |_| {
+                recover_calls += 1;
+                Ok(())
+            },
+            |_| scrub_calls += 1,
+            |_| {
+                sense_calls += 1;
+                Ok((ua_reset_sense, 18))
+            },
+            |_| quiesce_calls += 1,
+        );
+        assert_eq!(res, Ok(()));
+        assert_eq!(read_calls, 2);
+        assert_eq!(recover_calls, 1);
+        assert_eq!(scrub_calls, 1);
+        assert_eq!(sense_calls, 1);
+        assert_eq!(quiesce_calls, 0);
+
+        // 1b) Media-change UNIT ATTENTION (ASC=0x28) retires the stale media
+        //     handle (quiesce) and returns Io so mounted filesystems never
+        //     silently read sectors from replacement media using old extents.
+        let mut mc_reads = 0usize;
+        let mut mc_quiesces = 0usize;
+        let res_mc = execute_atapi_chunk_with_retry(
+            &mut ctx,
+            |_| {
+                mc_reads += 1;
+                Err(Slot0Error {
+                    err: BlockError::Io,
+                    task_file_error: true,
+                })
+            },
+            |_| Ok(()),
+            |_| {},
+            |_| Ok((ua_media_change, 18)),
+            |_| mc_quiesces += 1,
+        );
+        assert_eq!(res_mc, Err(BlockError::Io));
+        assert_eq!(mc_reads, 1);
+        assert_eq!(mc_quiesces, 1);
+
+        // 1c) Unrecognized sense response or failed REQUEST SENSE (even TFES)
+        //     must also quiesce fail-closed so a lost media-change cannot slip past.
+        let mut bad_sense_quiesces = 0usize;
+        let res_bad_sense = execute_atapi_chunk_with_retry(
+            &mut ctx,
+            |_| {
+                Err(Slot0Error {
+                    err: BlockError::Io,
+                    task_file_error: true,
+                })
+            },
+            |_| Ok(()),
+            |_| {},
+            |_| Ok(([0u8; 18], 18)),
+            |_| bad_sense_quiesces += 1,
+        );
+        assert_eq!(res_bad_sense, Err(BlockError::Io));
+        assert_eq!(bad_sense_quiesces, 1);
+
+        let mut sense_err_quiesces = 0usize;
+        let res_sense_err = execute_atapi_chunk_with_retry(
+            &mut ctx,
+            |_| {
+                Err(Slot0Error {
+                    err: BlockError::Io,
+                    task_file_error: true,
+                })
+            },
+            |_| Ok(()),
+            |_| {},
+            |_| {
+                Err(Slot0Error {
+                    err: BlockError::Io,
+                    task_file_error: true,
+                })
+            },
+            |_| sense_err_quiesces += 1,
+        );
+        assert_eq!(res_sense_err, Err(BlockError::Io));
+        assert_eq!(sense_err_quiesces, 1);
+
+        // 2) CHECK CONDITION with MEDIUM ERROR (0x03) recovers and returns Io
+        //    without retrying and without quiescing the port.
+        let mut med_sense = [0u8; 18];
+        med_sense[0] = 0x70;
+        med_sense[2] = 0x03;
+        let mut med_reads = 0usize;
+        let mut med_quiesces = 0usize;
+        let res2 = execute_atapi_chunk_with_retry(
+            &mut ctx,
+            |_| {
+                med_reads += 1;
+                Err(Slot0Error {
+                    err: BlockError::Io,
+                    task_file_error: true,
+                })
+            },
+            |_| Ok(()),
+            |_| {},
+            |_| Ok((med_sense, 18)),
+            |_| med_quiesces += 1,
+        );
+        assert_eq!(res2, Err(BlockError::Io));
+        assert_eq!(med_reads, 1);
+        assert_eq!(med_quiesces, 0);
+
+        // 3) Timeout quiesces immediately without issuing REQUEST SENSE.
+        let mut timeout_sense = 0usize;
+        let mut timeout_quiesce = 0usize;
+        let res3 = execute_atapi_chunk_with_retry(
+            &mut ctx,
+            |_| {
+                Err(Slot0Error {
+                    err: BlockError::Io,
+                    task_file_error: false,
+                })
+            },
+            |_| Ok(()),
+            |_| {},
+            |_| {
+                timeout_sense += 1;
+                Ok((ua_reset_sense, 18))
+            },
+            |_| timeout_quiesce += 1,
+        );
+        assert_eq!(res3, Err(BlockError::Io));
+        assert_eq!(timeout_sense, 0);
+        assert_eq!(timeout_quiesce, 1);
     }
 }

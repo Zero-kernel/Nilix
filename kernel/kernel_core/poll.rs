@@ -250,6 +250,7 @@ enum OwnedDirectRwInner {
         sync_barrier: unsafe fn(*const u8, u32) -> Result<(), crate::syscall::SyscallError>,
         direct_io_align: unsafe fn(*const u8) -> Option<usize>,
         drop_in_place: unsafe fn(*mut u8),
+        is_console: bool,
     },
 }
 
@@ -374,6 +375,7 @@ impl OwnedDirectRw {
         unsafe fn drop_trampoline<T>(raw: *mut u8) {
             core::ptr::drop_in_place(raw as *mut T);
         }
+        let is_console = value.is_console_device();
         let mut buf = [core::mem::MaybeUninit::<u64>::uninit(); INLINE_DIRECT_RW_WORDS];
         unsafe {
             buf.as_mut_ptr().cast::<T>().write(value);
@@ -389,6 +391,7 @@ impl OwnedDirectRw {
                 sync_barrier: sync_barrier_trampoline::<T>,
                 direct_io_align: direct_io_align_trampoline::<T>,
                 drop_in_place: drop_trampoline::<T>,
+                is_console,
             },
         }
     }
@@ -398,6 +401,19 @@ impl OwnedDirectRw {
     #[inline]
     pub fn is_buffered_file(&self) -> bool {
         matches!(self.inner, OwnedDirectRwInner::Inline { .. })
+    }
+
+    /// Return `true` when this direct handle targets a VFS console character
+    /// device (`/dev/console`, console-backed `/dev/tty`, or ramfs `(5,0)/(5,1)`).
+    #[inline]
+    pub fn is_console_device(&self) -> bool {
+        matches!(
+            self.inner,
+            OwnedDirectRwInner::Inline {
+                is_console: true,
+                ..
+            }
+        )
     }
 
     #[inline]
@@ -621,6 +637,10 @@ pub trait DirectRwInline {
         None
     }
 
+    fn is_console_device(&self) -> bool {
+        false
+    }
+
     fn pwrite_flags(
         &self,
         offset: u64,
@@ -747,8 +767,8 @@ impl PollArm {
     }
 
     /// True if this `PollArm` represents the write-end of a split-end pipe/FIFO
-    /// (`PollArm::Dyn { write_end: true, .. }`), distinguishing read-end vs
-    /// write-end open file descriptions that share one `WaitKey`.
+    /// (`PollArm::Dyn { write_end: true, .. }`) or an `O_RDWR` console descriptor,
+    /// distinguishing descriptors that share one primary `WaitKey`.
     #[inline]
     pub const fn is_write_end(&self) -> bool {
         matches!(
@@ -756,6 +776,9 @@ impl PollArm {
             Self::Dyn {
                 write_end: true,
                 ..
+            } | Self::Console {
+                readable: true,
+                writable: true,
             }
         )
     }

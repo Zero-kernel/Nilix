@@ -65,6 +65,7 @@ pub const CLONE_NEWNET: u64 = 0x4000_0000;
 /// Maximum number of network namespaces allowed system-wide.
 /// Prevents DoS via namespace exhaustion.
 pub const MAX_NET_NS_COUNT: u32 = 4096;
+#[cfg(test)]
 const MAX_NET_NS_PER_UID: usize = MAX_NET_NS_COUNT as usize / 4;
 
 // Copying the UID never acquires a strong reference under a network lock.
@@ -74,6 +75,7 @@ struct NetNsRegistration {
     quota_uid: u32,
 }
 
+#[cfg(test)]
 fn namespace_share_full(registry: &mm::AdmittedMap<u64, NetNsRegistration>, uid: u32) -> bool {
     registry.len() >= MAX_NET_NS_PER_UID
         && registry.values().filter(|row| row.quota_uid == uid).count() >= MAX_NET_NS_PER_UID
@@ -426,11 +428,13 @@ fn is_configurable_host_ip(ip: net::Ipv4Addr) -> bool {
 /// guard.commit();                                 // Transfer count ownership to child
 /// let child = Arc::try_new(child)?;               // On OOM, child drops exactly once
 /// ```
+#[cfg(test)]
 struct NsCountGuard {
     counter: &'static AtomicU32,
     committed: bool,
 }
 
+#[cfg(test)]
 impl NsCountGuard {
     /// Create a new guard, incrementing the counter.
     ///
@@ -455,11 +459,13 @@ impl NsCountGuard {
     ///
     /// Call immediately after constructing the namespace value and before any
     /// operation that may drop it.
+    #[allow(dead_code)]
     fn commit(mut self) {
         self.committed = true;
     }
 }
 
+#[cfg(test)]
 impl Drop for NsCountGuard {
     fn drop(&mut self) {
         if !self.committed {
@@ -637,6 +643,11 @@ pub struct NetNamespace {
     /// LANs that share a MAC still invalidates link-specific ARP and gateway state.
     bound_primary_device: AtomicU32,
 
+    /// Global + per-host-UID namespace quota permit (None for root).
+    /// Dropped automatically after `NetNamespace::drop` completes all
+    /// synchronous network drains and removes this namespace from `NET_NS_BY_ID`.
+    _count_permit: Option<crate::namespace_accounting::NamespaceCountPermit>,
+
     /// exact-lifetime charge for this namespace's Arc allocation.
     /// Root is constructed before runtime admission is published and stores
     /// `None`; every user-reachable child stores `Some`.
@@ -699,6 +710,7 @@ impl NetNamespace {
             eth0_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             lo_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             bound_primary_device: AtomicU32::new(u32::MAX),
+            _count_permit: None,
             _arc_heap_charge: None,
         }
     }
@@ -722,19 +734,43 @@ impl NetNamespace {
         parent: Arc<NetNamespace>,
         owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
     ) -> Result<Arc<Self>, NetNsError> {
+        let creator_host_uid = crate::namespace_accounting::current_effective_host_uid();
+        Self::new_child_in_user_ns_with_creator(parent, owner_user_ns, creator_host_uid)
+    }
+
+    /// Create a new child network namespace owned by `owner_user_ns`, charging
+    /// a pre-snapshotted `creator_host_uid`.
+    pub fn new_child_in_user_ns_with_creator(
+        parent: Arc<NetNamespace>,
+        owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+        creator_host_uid: u32,
+    ) -> Result<Arc<Self>, NetNsError> {
         if parent.level >= MAX_NET_NS_LEVEL {
             return Err(NetNsError::MaxDepthExceeded);
         }
 
-        // Use guard pattern to ensure count rollback on allocation failure.
-        // The guard increments the count and will auto-decrement on drop unless committed.
+        // Enforce global cap (preserving ROOT_NS_RESERVE for host root) and
+        // per-host-UID quota across the owning user namespace ancestry. The
+        // RAII permit auto-rolls back on any allocation or publication failure
+        // and releases after `NetNamespace::drop` completes synchronous drains.
         let quota_uid = owner_user_ns.network_owner_uid();
-        // An early check avoids allocating the namespace when already full.
-        // Concurrent creators serialize the authoritative check at publication.
-        if namespace_share_full(&NET_NS_BY_ID.read(), quota_uid) {
-            return Err(NetNsError::MaxNamespaces);
-        }
-        let count_guard = NsCountGuard::new(&NET_NS_COUNT, MAX_NET_NS_COUNT)?;
+        let charge_set = crate::namespace_accounting::NamespaceChargeSet::from_user_ns(
+            &owner_user_ns,
+            creator_host_uid,
+        );
+        let count_permit =
+            crate::namespace_accounting::NamespaceCountPermit::try_acquire_with_quota(
+                &NET_NS_COUNT,
+                MAX_NET_NS_COUNT,
+                crate::namespace_accounting::NamespaceKind::Net,
+                charge_set,
+            )
+            .map_err(|e| match e {
+                crate::namespace_accounting::NamespaceCreateError::OutOfMemory => {
+                    NetNsError::OutOfMemory
+                }
+                _ => NetNsError::MaxNamespaces,
+            })?;
 
         // overflow-safe namespace ID allocation
         let id = NEXT_NET_NS_ID
@@ -809,15 +845,13 @@ impl NetNamespace {
             eth0_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             lo_txqlen: AtomicU32::new(DEFAULT_TX_QUEUE_LEN),
             bound_primary_device: AtomicU32::new(u32::MAX),
+            _count_permit: Some(count_permit),
             _arc_heap_charge: Some(namespace_charge),
         };
 
-        // Count ownership transfers to NetNamespace::drop before Arc allocation.
-        // Arc::try_new drops its input on OOM, so keeping the guard armed across
-        // that call would decrement once from NetNamespace::drop and once again
-        // from NsCountGuard::drop. From this point every failure drops `child`,
-        // which performs the one authoritative rollback.
-        count_guard.commit();
+        // `_count_permit` now lives inside `child`: if `Arc::try_new` or
+        // registry publication fails, dropping `child` releases both the
+        // global counter and per-UID charges exactly once.
         let child = Arc::try_new(child).map_err(|_| NetNsError::OutOfMemory)?;
 
         // Publish the id -> namespace row consumed
@@ -828,9 +862,6 @@ impl NetNamespace {
         // drops, rolling the namespace count back exactly once.
         {
             let mut registry = NET_NS_BY_ID.write();
-            if namespace_share_full(&registry, quota_uid) {
-                return Err(NetNsError::MaxNamespaces);
-            }
             let row = NetNsRegistration {
                 namespace: Arc::downgrade(&child),
                 quota_uid,
@@ -1802,33 +1833,55 @@ impl NetNamespace {
     /// Add an IPv4 route to this namespace's routing table.
     ///
     /// Routes targeting `IFINDEX_ETH0` or a VLAN sub-interface are serialized
-    /// under `eth0_config_lock` with a live interface presence recheck so a
-    /// concurrent `move_device` that removes the last NIC (and purges
-    /// `IFINDEX_ETH0` VLANs and their routes) cannot race a route insertion
-    /// into leaving an orphan route.
+    /// under `eth0_config_lock` (and `VIRTUAL_IFACE_ADMIN_LOCK` for virtual
+    /// links, preserving `eth0_config_lock -> VIRTUAL_IFACE_ADMIN_LOCK`) with a
+    /// live interface presence recheck so concurrent NIC moves or virtual link
+    /// deletions cannot race a route insertion into leaving an orphan route.
     pub fn add_v4_route(&self, entry: net::Ipv4RouteEntry) -> Result<(), net::RouteError> {
+        let insert_route = || {
+            if self.level == 0 {
+                return net::root_add_v4_route(entry);
+            }
+            let mut rt = self.route_table.lock();
+            let table = rt.get_or_insert_with(net::RouteTable::new_loopback_only);
+            table.add_v4(entry)
+        };
         if entry.ifindex == net::IFINDEX_ETH0 || net::vlan::is_vlan_ifindex(entry.ifindex) {
             let _cfg_guard = self.eth0_config_lock.lock();
             if entry.ifindex == net::IFINDEX_ETH0 {
                 if !self.has_physical_eth0() {
                     return Err(net::RouteError::NotFound);
                 }
-            } else if !net::vlan::vlan_exists_in_ns(self.id.0, entry.ifindex) {
-                return Err(net::RouteError::NotFound);
+                return insert_route();
             }
-            if self.level == 0 {
-                return net::root_add_v4_route(entry);
-            }
-            let mut rt = self.route_table.lock();
-            let table = rt.get_or_insert_with(net::RouteTable::new_loopback_only);
-            return table.add_v4(entry);
+            return net::with_virtual_iface_admin_lock(|| {
+                if !net::vlan::vlan_exists_in_ns(self.id.0, entry.ifindex) {
+                    return Err(net::RouteError::NotFound);
+                }
+                insert_route()
+            });
         }
-        if self.level == 0 {
-            return net::root_add_v4_route(entry);
+        if net::is_virtual_ifindex(entry.ifindex) {
+            return net::with_virtual_iface_admin_lock(|| {
+                if !net::virtual_ifindex_exists_in_ns(self.id.0, entry.ifindex) {
+                    return Err(net::RouteError::NotFound);
+                }
+                insert_route()
+            });
         }
-        let mut rt = self.route_table.lock();
-        let table = rt.get_or_insert_with(net::RouteTable::new_loopback_only);
-        table.add_v4(entry)
+        insert_route()
+    }
+
+    /// Purge all `kernel_core`-owned references for a removed or moved-out
+    /// `ifindex` in this namespace (routes and XDP attachment).
+    ///
+    /// Must be called outside `eth0_config_lock` and `VIRTUAL_IFACE_ADMIN_LOCK`
+    /// while the link's `IfindexRetireGuard` is alive so detached BPF program
+    /// teardown runs outside networking locks and the `ifindex` cannot be
+    /// recycled before cleanup completes.
+    pub fn cleanup_deleted_ifindex(&self, ifindex: u32) {
+        self.remove_routes_for_ifindex(ifindex);
+        drop(crate::syscall::detach_xdp_for_ifindex(self.id.0, ifindex));
     }
 
     /// Delete an IPv4 route from this namespace's routing table.
@@ -1989,6 +2042,16 @@ pub fn clone_net_namespace_in_user_ns(
     owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
 ) -> Result<Arc<NetNamespace>, NetNsError> {
     NetNamespace::new_child_in_user_ns(parent, owner_user_ns)
+}
+
+/// Create a new child network namespace owned by `owner_user_ns` using a
+/// pre-snapshotted `creator_host_uid`.
+pub fn clone_net_namespace_in_user_ns_with_creator(
+    parent: Arc<NetNamespace>,
+    owner_user_ns: Arc<crate::user_namespace::UserNamespace>,
+    creator_host_uid: u32,
+) -> Result<Arc<NetNamespace>, NetNsError> {
+    NetNamespace::new_child_in_user_ns_with_creator(parent, owner_user_ns, creator_host_uid)
 }
 
 /// Print namespace information for debugging.
@@ -2265,7 +2328,7 @@ fn move_device_core(
                     from.id.0,
                     net::IFINDEX_ETH0,
                 ));
-                let drained = net::vlan::delete_vlans_for_parent(from.id.0, net::IFINDEX_ETH0);
+                let drained = net::vlan::remove_vlans_for_parent(from.id.0, net::IFINDEX_ETH0);
                 for &vidx in drained.as_slice() {
                     from.remove_routes_for_ifindex(vidx);
                 }
@@ -2292,9 +2355,12 @@ fn move_device_core(
             }
             tx_gate_open_mask(closed_from_mask);
         }
-        // Drop any detached XDP program strictly outside `from.eth0_config_lock`.
+        // Drop any detached XDP program and run Phase 2 VLAN cached-ref/XDP
+        // cleanup strictly outside `from.eth0_config_lock` while `cascade_vlans`
+        // keeps every removed VLAN `ifindex` reserved against recycling.
         drop(detached_eth0_xdp);
         if let Some(ref drained) = cascade_vlans {
+            net::vlan::purge_drained_vlan_refs(from.id.0, drained);
             for &vidx in drained.as_slice() {
                 drop(crate::syscall::detach_xdp_for_ifindex(from.id.0, vidx));
             }
@@ -2419,10 +2485,11 @@ impl Drop for NetNamespace {
             // to prevent unbounded growth across container lifecycles.
             net::firewall::firewall_remove_ns(self.id.0);
             crate::netlink::netfilter_drain_ns(self.id.0);
-            // Clean up per-namespace NAT/forwarding state, bridges, TUN/TAP, packet sockets, IGMP groups, and veth pairs.
+            // Clean up per-namespace NAT/forwarding state, bridges, TUN/TAP, VLANs, XDP,
+            // packet sockets, and veth pairs BEFORE the final IGMP/MLD namespace sweeps so
+            // no in-flight query on a still-registered virtual link can recreate multicast
+            // state after cleanup.
             net::nat::nat_drain_ns(self.id.0);
-            net::igmp::cleanup_namespace(self.id.0);
-            net::mld::cleanup_namespace_v6(self.id.0);
             net::tcp::tfo_cache_cleanup_namespace(self.id.0);
             let _ = net::bridge::bridge_drain_ns(self.id.0);
             net::tuntap::tuntap_drain_ns(self.id.0);
@@ -2430,12 +2497,10 @@ impl Drop for NetNamespace {
             crate::syscall::drain_xdp_for_netns(self.id.0);
             net::packet_sock::packet_sock_drain_ns(self.id.0);
             net::veth::veth_drain_ns_each(self.id.0, |peer_ns_id, peer_ifindex| {
-                if peer_ns_id == 0 {
-                    net::root_remove_routes_for_ifindex(peer_ifindex);
-                } else if let Some(peer_ns) = lookup_net_ns(peer_ns_id) {
-                    peer_ns.remove_routes_for_ifindex(peer_ifindex);
-                }
+                cleanup_deleted_ifindex_by_ns_id(peer_ns_id, peer_ifindex);
             });
+            net::igmp::cleanup_namespace(self.id.0);
+            net::mld::cleanup_namespace_v6(self.id.0);
             // Backstop the per-cgroup ephemeral-port budget — once this
             // namespace is destroyed, nothing ever allocates an ephemeral port in
             // it again, so the alloc-time reaper would never run and any still
@@ -2459,11 +2524,25 @@ impl Drop for NetNamespace {
             // the row + flows leak until each flow individually times out).
             net::conntrack::ct_drain_ns(self.id.0);
             // The dead Weak already fails device lookup. Keep the UID and
-            // namespace charge until all synchronous network drains finish.
+            // namespace charge until all synchronous network drains finish;
+            // `_count_permit` drops immediately after `Drop::drop` returns.
             NET_NS_BY_ID.write().remove(&self.id.0);
-            NET_NS_COUNT.fetch_sub(1, Ordering::SeqCst);
         }
     }
+}
+
+/// Purge all `kernel_core`-owned references (routes and XDP attachment) for a
+/// removed or moved-out `ifindex` in `ns_id`.
+///
+/// Detaches XDP even when `lookup_net_ns(ns_id)` returns `None`, because the
+/// BPF attachment table is independently keyed by `ns_id`.
+pub fn cleanup_deleted_ifindex_by_ns_id(ns_id: u64, ifindex: u32) {
+    if ns_id == 0 {
+        net::root_remove_routes_for_ifindex(ifindex);
+    } else if let Some(ns) = lookup_net_ns(ns_id) {
+        ns.remove_routes_for_ifindex(ifindex);
+    }
+    drop(crate::syscall::detach_xdp_for_ifindex(ns_id, ifindex));
 }
 
 pub use net::FirewallControlError;

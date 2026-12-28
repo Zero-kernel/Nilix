@@ -621,6 +621,62 @@ fn unix_secs_to_rtc(secs: i64) -> Option<RtcDateTime> {
     })
 }
 
+type CmosSample = (u8, u8, u8, u8, u8, u8, u8, u8);
+
+const CMOS_UIP_MAX_POLLS: usize = 1024;
+const CMOS_CONSISTENCY_RETRIES: usize = 16;
+
+/// Read a consistent MC146818 CMOS sample while keeping each IRQ-off +
+/// `CMOS_LOCK` hold bounded to a single register poll or a single 10-register
+/// sample. Returns `None` if UIP remains asserted or consecutive verified
+/// samples never agree within [`CMOS_CONSISTENCY_RETRIES`].
+///
+/// - `read_uip_set`: checks register `0x0A` bit 7 inside a short IRQ-off +
+///   `CMOS_LOCK` hold and returns `true` if Update-In-Progress is asserted.
+/// - `sample_atomic`: checks `0x0A` UIP before and after reading the 8 RTC
+///   registers inside one short IRQ-off + `CMOS_LOCK` hold, returning
+///   `(sample, uip_was_clear)`.
+fn read_cmos_consistent<U, S>(mut read_uip_set: U, mut sample_atomic: S) -> Option<CmosSample>
+where
+    U: FnMut() -> bool,
+    S: FnMut() -> (CmosSample, bool),
+{
+    let wait_uip_clear = |read_uip: &mut U| {
+        for _ in 0..CMOS_UIP_MAX_POLLS {
+            if !read_uip() {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+    };
+
+    wait_uip_clear(&mut read_uip_set);
+    let (mut first, mut first_uip_clear) = sample_atomic();
+    for _ in 0..CMOS_CONSISTENCY_RETRIES {
+        wait_uip_clear(&mut read_uip_set);
+        let (second, uip_clear) = sample_atomic();
+        if first_uip_clear && uip_clear && first == second {
+            return Some(second);
+        }
+        first = second;
+        first_uip_clear = uip_clear;
+    }
+    None
+}
+
+#[cfg(target_os = "none")]
+#[inline]
+fn with_cmos_lock_irq_bounded<R>(mut f: impl FnMut() -> R) -> R {
+    loop {
+        if let Some(res) = x86_64::instructions::interrupts::without_interrupts(|| {
+            CMOS_LOCK.try_lock().map(|_cmos_guard| f())
+        }) {
+            return res;
+        }
+        core::hint::spin_loop();
+    }
+}
+
 fn read_raw_cmos_rtc() -> Option<RtcDateTime> {
     #[cfg(target_os = "none")]
     {
@@ -633,42 +689,30 @@ fn read_raw_cmos_rtc() -> Option<RtcDateTime> {
                 data.read()
             }
         };
-        let wait_uip_clear = || {
-            for _ in 0..1024 {
-                if (read_reg(0x0A) & 0x80) == 0 {
-                    break;
-                }
-                core::hint::spin_loop();
-            }
+        // Wait for UIP and contend on `CMOS_LOCK` with interrupts enabled;
+        // disable interrupts only once `try_lock` succeeds for one register
+        // poll or one single 10-register sample (<= 20 port I/Os per hold).
+        let read_uip_set = || with_cmos_lock_irq_bounded(|| (read_reg(0x0A) & 0x80) != 0);
+        let sample_atomic = || {
+            with_cmos_lock_irq_bounded(|| {
+                let uip_before_clear = (read_reg(0x0A) & 0x80) == 0;
+                let sec = read_reg(0x00);
+                let min = read_reg(0x02);
+                let hour = read_reg(0x04);
+                let day = read_reg(0x07);
+                let month = read_reg(0x08);
+                let year = read_reg(0x09);
+                let century = read_reg(0x32);
+                let status_b = read_reg(0x0B);
+                let uip_after_clear = (read_reg(0x0A) & 0x80) == 0;
+                (
+                    (sec, min, hour, day, month, year, century, status_b),
+                    uip_before_clear && uip_after_clear,
+                )
+            })
         };
-        let sample_once = || -> (u8, u8, u8, u8, u8, u8, u8, u8) {
-            wait_uip_clear();
-            let sec = read_reg(0x00);
-            let min = read_reg(0x02);
-            let hour = read_reg(0x04);
-            let day = read_reg(0x07);
-            let month = read_reg(0x08);
-            let year = read_reg(0x09);
-            let century = read_reg(0x32);
-            let status_b = read_reg(0x0B);
-            (sec, min, hour, day, month, year, century, status_b)
-        };
-        // Serialize CMOS index/data port access with IRQs masked and perform a
-        // double-read consistency check across the UIP window so rollover cannot
-        // produce a torn timestamp.
         let (sec, min, hour, day, month, year, century, status_b) =
-            x86_64::instructions::interrupts::without_interrupts(|| {
-                let _cmos_guard = CMOS_LOCK.lock();
-                let mut first = sample_once();
-                for _ in 0..16 {
-                    let second = sample_once();
-                    if first == second && (read_reg(0x0A) & 0x80) == 0 {
-                        return second;
-                    }
-                    first = second;
-                }
-                first
-            });
+            read_cmos_consistent(read_uip_set, sample_atomic)?;
         decode_cmos_rtc(sec, min, hour, day, month, year, century, status_b)
     }
     #[cfg(not(target_os = "none"))]
@@ -860,5 +904,86 @@ mod tests {
         assert!(!wdt.tick(3_000));
         assert!(wdt.tick(2_000));
         assert!(wdt.tripped);
+    }
+
+    #[test]
+    fn cmos_rtc_read_bounds_irq_off_holds_across_rollover_and_stuck_uip() {
+        use core::cell::Cell;
+
+        // 1) Simulate UIP asserted for 50 polls before clearing, followed by a
+        //    midnight rollover between sample 1 and sample 2, then a matching sample 3.
+        let mut uip_polls = 0usize;
+        let mut sample_calls = 0usize;
+        let max_regs_per_hold = Cell::new(0usize);
+
+        let before_midnight: CmosSample = (0x59, 0x59, 0x23, 0x07, 0x12, 0x26, 0x20, 0x02);
+        let after_midnight: CmosSample = (0x00, 0x00, 0x00, 0x08, 0x12, 0x26, 0x20, 0x02);
+
+        let result = read_cmos_consistent(
+            || {
+                max_regs_per_hold.set(max_regs_per_hold.get().max(1));
+                uip_polls += 1;
+                uip_polls <= 50
+            },
+            || {
+                // Single atomic sample performs 10 register reads (0x0A + 8 RTC + 0x0A).
+                max_regs_per_hold.set(max_regs_per_hold.get().max(10));
+                sample_calls += 1;
+                match sample_calls {
+                    1 => (before_midnight, true),
+                    2 => (after_midnight, true),
+                    _ => (after_midnight, true),
+                }
+            },
+        )
+        .expect("consistent CMOS sample after midnight rollover");
+        assert_eq!(result, after_midnight);
+        assert_eq!(sample_calls, 3);
+        let max_regs = max_regs_per_hold.get();
+        assert!(
+            max_regs <= 10,
+            "single IRQ-off hold must never exceed 10 CMOS register reads, got {max_regs}"
+        );
+        assert_eq!(
+            decode_cmos_rtc(
+                result.0, result.1, result.2, result.3, result.4, result.5, result.6, result.7
+            ),
+            Some(RtcDateTime {
+                year: 2026,
+                month: 12,
+                day: 8,
+                hour: 0,
+                minute: 0,
+                second: 0,
+            })
+        );
+
+        // 2) Stuck UIP (always asserted): must terminate boundedly without
+        //    combining polls into one IRQ-off hold and fail closed with None.
+        let mut stuck_polls = 0usize;
+        let mut stuck_samples = 0usize;
+        let stuck_max_regs_per_hold = Cell::new(0usize);
+        let stuck_result = read_cmos_consistent(
+            || {
+                stuck_max_regs_per_hold.set(stuck_max_regs_per_hold.get().max(1));
+                stuck_polls += 1;
+                true
+            },
+            || {
+                stuck_max_regs_per_hold.set(stuck_max_regs_per_hold.get().max(10));
+                stuck_samples += 1;
+                (after_midnight, false)
+            },
+        );
+        assert_eq!(stuck_result, None);
+        assert_eq!(stuck_samples, 1 + CMOS_CONSISTENCY_RETRIES);
+        assert_eq!(
+            stuck_polls,
+            (1 + CMOS_CONSISTENCY_RETRIES) * CMOS_UIP_MAX_POLLS
+        );
+        assert!(
+            stuck_max_regs_per_hold.get() <= 10,
+            "stuck UIP must still bound each IRQ-off hold to <= 10 register reads"
+        );
     }
 }

@@ -37,9 +37,9 @@ pub(super) const MEMBARRIER_SUPPORTED_CMDS: u32 = (MEMBARRIER_CMD_GLOBAL
     | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE)
     as u32;
 
-const MEMBARRIER_STATE_PRIVATE_EXPEDITED_READY: u32 = 1 << 0;
-const MEMBARRIER_STATE_PRIVATE_EXPEDITED_SYNC_CORE_READY: u32 = 1 << 1;
-const MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY: u32 = 1 << 2;
+const MEMBARRIER_STATE_PRIVATE_EXPEDITED_READY: u8 = 1 << 0;
+const MEMBARRIER_STATE_PRIVATE_EXPEDITED_SYNC_CORE_READY: u8 = 1 << 1;
+const MEMBARRIER_STATE_GLOBAL_EXPEDITED_READY: u8 = 1 << 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MembarrierAction {
@@ -53,7 +53,7 @@ enum MembarrierAction {
 fn validate_and_apply_membarrier(
     cmd: i32,
     flags: u32,
-    mm_state: &mut u32,
+    mm_state: &mut u8,
 ) -> Result<MembarrierAction, SyscallError> {
     // None of our supported commands accept non-zero flags (MEMBARRIER_CMD_FLAG_CPU
     // is only valid for the RSEQ command variants which we do not advertise).
@@ -632,7 +632,7 @@ mod modern_syscall_tests {
 
     #[test]
     fn membarrier_state_machine_and_registration_contract() {
-        let mut state = 0u32;
+        let mut state = 0u8;
         assert_eq!(
             validate_and_apply_membarrier(MEMBARRIER_CMD_QUERY, 0, &mut state),
             Ok(MembarrierAction::Query(MEMBARRIER_SUPPORTED_CMDS))
@@ -685,7 +685,8 @@ mod modern_syscall_tests {
             validate_and_apply_membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, &mut state),
             Ok(MembarrierAction::BarrierPrivate)
         );
-        // GLOBAL and GLOBAL_EXPEDITED work without prior registration.
+        // GLOBAL and GLOBAL_EXPEDITED work without prior registration; explicit
+        // registration sets bit 2 and all 3 registration bits coexist in `u8`.
         assert_eq!(
             validate_and_apply_membarrier(MEMBARRIER_CMD_GLOBAL, 0, &mut state),
             Ok(MembarrierAction::BarrierGlobal)
@@ -694,6 +695,23 @@ mod modern_syscall_tests {
             validate_and_apply_membarrier(MEMBARRIER_CMD_GLOBAL_EXPEDITED, 0, &mut state),
             Ok(MembarrierAction::BarrierGlobal)
         );
+        assert_eq!(
+            validate_and_apply_membarrier(MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED, 0, &mut state),
+            Ok(MembarrierAction::Registered)
+        );
+        assert_eq!(state, 0b111u8);
+        // Repeated registrations are idempotent and preserve the combined bitmask.
+        for cmd in [
+            MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+            MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+            MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED,
+        ] {
+            assert_eq!(
+                validate_and_apply_membarrier(cmd, 0, &mut state),
+                Ok(MembarrierAction::Registered)
+            );
+        }
+        assert_eq!(state, 0b111u8);
         // Unknown command fails EINVAL.
         assert_eq!(
             validate_and_apply_membarrier(1 << 20, 0, &mut state),
