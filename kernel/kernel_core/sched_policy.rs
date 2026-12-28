@@ -3743,10 +3743,12 @@ fn compute_staged_commit_and_abort_vdeltas(
                         cursor_a = tr.pub_mono_ns;
                     }
                     prior_committed = Some((tr.new_scale, tr.gen));
+                } else if tr.pub_mono_ns == end_ns {
+                    // Continue scanning all coincident transitions at `end_ns`
+                    // without charging extra physical service so the latest
+                    // reached generation is recorded (`A21-2 / B21-01`).
+                    prior_committed = Some((tr.new_scale, tr.gen));
                 } else {
-                    if tr.pub_mono_ns == end_ns {
-                        prior_committed = Some((tr.new_scale, tr.gen));
-                    }
                     break;
                 }
             }
@@ -3784,6 +3786,22 @@ fn compute_staged_commit_and_abort_vdeltas(
     })
 }
 
+/// Returns `true` iff `proc`'s scalar `pending_commit_*` accumulator is either
+/// empty or belongs to the exact same `(target_gen, pub_seq)` publication
+/// attempt (`B21-04`).
+#[inline]
+fn can_fold_into_pending_commit(
+    proc: &crate::process::Process,
+    target_gen: u64,
+    pub_seq: u64,
+) -> bool {
+    let ext = proc.exec_ext();
+    ext.pending_commit_gen == 0
+        || (ext.pending_commit_gen == target_gen
+            && ext.pending_commit_seq == pub_seq
+            && pub_seq != 0)
+}
+
 #[inline]
 #[allow(clippy::too_many_arguments)]
 fn fold_into_pending_commit_totals(
@@ -3801,6 +3819,13 @@ fn fold_into_pending_commit_totals(
     prior_committed: Option<(u64, u64)>,
 ) {
     let ext = proc.exec_ext_mut();
+    debug_assert!(
+        ext.pending_commit_gen == 0
+            || (ext.pending_commit_gen == target_gen
+                && ext.pending_commit_seq == pub_seq
+                && pub_seq != 0),
+        "scalar pending_commit_* must never mix distinct publication attempts (B21-04)"
+    );
     let was_pending = ext.has_unresolved_weight_work();
     let prev_max_end_ns = ext.pending_commit_max_end_ns;
     if ext.pending_commit_gen == 0 {
@@ -3871,6 +3896,120 @@ const fn effective_seg_pub_seq(seg_seq: u64, resolved_seq: u64) -> u64 {
     }
 }
 
+/// Outcome of attempting to buffer/fold execution during an active
+/// `CGROUP_WEIGHT_COMMIT_STAGE` (`A21-1 / B21-02`).
+enum BufferStageOutcome {
+    Handled(bool),
+    Unaffected,
+    Contended,
+}
+
+/// Preserve newly arriving Fair/Idle execution in `unresolved_segs`
+/// (`target_gen = 0`, `pub_seq = 0`) when either earlier unresolved work is
+/// retained under contention OR direct committed-history lookup suffered
+/// transient seqlock contention (`A21-1 / B21-02`).
+///
+/// Consumes physical Fair slice AT MOST ONCE (only when buffered) and returns
+/// `Ok(slice_expired)` when buffered, or `Err(())` without consuming physical
+/// slice if all `MAX_UNRESOLVED_WEIGHT_SEGS` slots are full and uncoalesceable.
+#[inline]
+fn buffer_contended_committed_fair_exec(
+    proc: &mut crate::process::Process,
+    delta_ns: u64,
+    now_mono_ns: u64,
+    placed: bool,
+    tick_ns: u64,
+) -> Result<bool, ()> {
+    let start_ns = now_mono_ns.saturating_sub(delta_ns);
+    let pre_zero_ns = delta_ns.saturating_sub(now_mono_ns);
+    let old_weight_gen = proc.exec_ext().weight_gen;
+    let pre_weight = proc.eevdf.weight.max(1);
+    let policy = proc.sched_policy;
+    let nice = proc.nice.clamp(-20, 19) as i8;
+    let cgid = proc.cgroup_id;
+    let new_seg = crate::process::UnresolvedWeightSeg {
+        start_ns,
+        end_ns: now_mono_ns,
+        pre_zero_ns,
+        cgroup_id: cgid,
+        target_gen: 0,
+        pub_seq: 0,
+        old_weight_gen,
+        pre_weight,
+        post_weight: pre_weight,
+        post_scale: 0,
+        policy,
+        nice,
+        placed,
+        slice_applied: placed,
+    };
+
+    // Check capacity / coalescing BEFORE consuming physical slice so a full
+    // buffer never double-charges physical slice on fallback.
+    let can_coalesce_or_fit = {
+        let ext = proc.exec_ext();
+        let len =
+            (ext.unresolved_weight_len as usize).min(crate::process::MAX_UNRESOLVED_WEIGHT_SEGS);
+        if len > 0 {
+            let last = &ext.unresolved_segs[len - 1];
+            let coalesces = new_seg.pre_zero_ns == 0
+                && last.end_ns == new_seg.start_ns
+                && last.cgroup_id == new_seg.cgroup_id
+                && last.target_gen == 0
+                && last.pub_seq == 0
+                && last.old_weight_gen == new_seg.old_weight_gen
+                && last.pre_weight == new_seg.pre_weight
+                && last.post_weight == new_seg.post_weight
+                && last.policy == new_seg.policy
+                && last.nice == new_seg.nice
+                && last.placed == new_seg.placed
+                && last.slice_applied == new_seg.slice_applied;
+            coalesces || len < crate::process::MAX_UNRESOLVED_WEIGHT_SEGS
+        } else {
+            true
+        }
+    };
+    if !can_coalesce_or_fit {
+        return Err(());
+    }
+
+    let mut slice_expired = false;
+    if placed {
+        slice_expired = consume_fair_physical_slice_with_overshoot(proc, delta_ns);
+        let ticks_div = tick_ns.max(1);
+        proc.time_slice = (proc.eevdf.slice_remaining_ns / ticks_div).max(1) as u32;
+    }
+
+    let ext = proc.exec_ext_mut();
+    let was_pending = ext.has_unresolved_weight_work();
+    let len = (ext.unresolved_weight_len as usize).min(crate::process::MAX_UNRESOLVED_WEIGHT_SEGS);
+    if len > 0 {
+        let last = &mut ext.unresolved_segs[len - 1];
+        if new_seg.pre_zero_ns == 0
+            && last.end_ns == new_seg.start_ns
+            && last.cgroup_id == new_seg.cgroup_id
+            && last.target_gen == 0
+            && last.pub_seq == 0
+            && last.old_weight_gen == new_seg.old_weight_gen
+            && last.pre_weight == new_seg.pre_weight
+            && last.post_weight == new_seg.post_weight
+            && last.policy == new_seg.policy
+            && last.nice == new_seg.nice
+            && last.placed == new_seg.placed
+            && last.slice_applied == new_seg.slice_applied
+        {
+            last.end_ns = new_seg.end_ns;
+            return Ok(slice_expired);
+        }
+    }
+    ext.unresolved_segs[len] = new_seg;
+    ext.unresolved_weight_len = (len + 1) as u8;
+    if !was_pending {
+        inc_unresolved_weight_pending();
+    }
+    Ok(slice_expired)
+}
+
 /// Buffer or fold a Fair/Idle execution segment `[start_ns, now_mono_ns]`
 /// encountered during `CGROUP_WEIGHT_COMMIT_STAGE == commit_stage`
 /// (A8-MAJOR-01 / A9-MAJOR-02..04 / A10-MAJOR-02..03 / B10-04..05 / C10-M2..M3).
@@ -3879,12 +4018,12 @@ const fn effective_seg_pub_seq(seg_seq: u64, resolved_seq: u64) -> u64 {
 ///   `WEIGHT_HIST_SLOTS`, so replay NEVER depends on surviving source history
 ///   after migration + `delete_cgroup(src)`.
 /// - When staged `pub_mono_ns` is already published (always true outside the
-///   5-instruction IRQ-disabled `sample_clock()` window), folds exact
-///   `(v_commit, v_abort)` directly into O(1) scalar accumulators — handling
-///   unbounded noncontiguous intervals, `nice`/policy changes, and migration
-///   with ZERO overflow and ZERO pre-weight mispricing.
-/// - Returns `Ok(slice_expired)` when handled, or `Err(())` if `proc.cgroup_id`
-///   is unaffected by `commit_stage` (caller accounts immediately).
+///   5-instruction IRQ-disabled `sample_clock()` window) AND `pending_commit_*`
+///   either is empty or matches the exact `(commit_stage, pub_seq)` with no
+///   older buffered segments ahead (`B21-04`), folds exact `(v_commit, v_abort)`
+///   directly into O(1) scalar accumulators — handling unbounded noncontiguous
+///   intervals, `nice`/policy changes, and migration with ZERO overflow and
+///   ZERO pre-weight mispricing.
 #[inline]
 fn buffer_unresolved_fair_weight_exec(
     proc: &mut crate::process::Process,
@@ -3895,10 +4034,11 @@ fn buffer_unresolved_fair_weight_exec(
     commit_seq: u64,
     placed: bool,
     tick_ns: u64,
-) -> Result<bool, ()> {
+) -> BufferStageOutcome {
     // Capture `post_scale` from Phase-1 history (already published before
-    // `CGROUP_WEIGHT_COMMIT_STAGE` became non-zero). If `proc.cgroup_id` is
-    // unaffected (`Ok(None)`), no buffering is needed at all.
+    // `CGROUP_WEIGHT_COMMIT_STAGE` became non-zero). Distinguish genuine
+    // unaffected (`Ok(None)`) from transient `WEIGHT_HIST` contention
+    // (`Err(())` — `A21-1 / B21-02`).
     let mut post_scale_opt: Option<u64> = None;
     for _ in 0..4 {
         match crate::cgroup::weight_transition_scale_at_gen(proc.cgroup_id, commit_stage) {
@@ -3906,12 +4046,12 @@ fn buffer_unresolved_fair_weight_exec(
                 post_scale_opt = Some(scale);
                 break;
             }
-            Ok(None) => return Err(()),
+            Ok(None) => return BufferStageOutcome::Unaffected,
             Err(()) => core::hint::spin_loop(),
         }
     }
     let Some(post_scale) = post_scale_opt else {
-        return Err(());
+        return BufferStageOutcome::Contended;
     };
 
     let mut slice_expired = false;
@@ -3931,55 +4071,60 @@ fn buffer_unresolved_fair_weight_exec(
     let cgid = proc.cgroup_id;
 
     // Fast & primary path: staged `pub_mono_ns` is already published!
-    // Fold exact `(v_commit, v_abort)` into O(1) scalar accumulators,
-    // merging any `delta_ns > now_mono_ns` prefix with the first contiguous
-    // same-weight segment before virtual-time conversion (A18-5 / B18-04 /
-    // A19-4 / A20-2 / B20-02). On transient `WEIGHT_HIST` seqlock contention,
-    // fall through to `UnresolvedWeightSeg` buffering so we never fold
-    // mispriced totals!
+    // Fold exact `(v_commit, v_abort)` into O(1) scalar accumulators ONLY when
+    // no older `unresolved_segs` are queued ahead AND `pending_commit_*` is
+    // empty or matches exact `(commit_stage, pub_seq)` (`B21-04`). On
+    // transient `WEIGHT_HIST` seqlock contention or attempt mismatch, fall
+    // through to `UnresolvedWeightSeg` buffering so we never mix attempts or
+    // fold mispriced totals (`A18-5 / B18-04 / A19-4 / A20-2 / B20-02 / B21-04`).
     let mut staged_pub_seq_hint = 0u64;
     if let Ok(Some((pub_mono_ns, pub_seq, _))) =
         crate::cgroup::try_weight_gen_staged_pub_info(commit_stage)
     {
         staged_pub_seq_hint = pub_seq;
-        if let Ok(calc) = compute_staged_commit_and_abort_vdeltas(
-            cgid,
-            old_weight_gen,
-            com_gen,
-            start_ns,
-            now_mono_ns,
-            pre_zero_ns,
-            pub_mono_ns,
-            pre_weight,
-            post_weight,
-            policy,
-            nice,
-        ) {
-            fold_into_pending_commit_totals(
-                proc,
-                commit_stage,
-                pub_seq,
+        if proc.exec_ext().unresolved_weight_len == 0
+            && can_fold_into_pending_commit(proc, commit_stage, pub_seq)
+        {
+            if let Ok(calc) = compute_staged_commit_and_abort_vdeltas(
                 cgid,
-                post_scale,
-                pub_mono_ns,
+                old_weight_gen,
+                com_gen,
+                start_ns,
                 now_mono_ns,
-                placed,
-                delta_ns,
-                calc.v_commit,
-                calc.v_abort,
-                calc.prior_committed,
-            );
-            return Ok(slice_expired);
+                pre_zero_ns,
+                pub_mono_ns,
+                pre_weight,
+                post_weight,
+                policy,
+                nice,
+            ) {
+                fold_into_pending_commit_totals(
+                    proc,
+                    commit_stage,
+                    pub_seq,
+                    cgid,
+                    post_scale,
+                    pub_mono_ns,
+                    now_mono_ns,
+                    placed,
+                    delta_ns,
+                    calc.v_commit,
+                    calc.v_abort,
+                    calc.prior_committed,
+                );
+                return BufferStageOutcome::Handled(slice_expired);
+            }
         }
     }
 
     // Rare 5-instruction IRQ-disabled `sample_clock()` window before staged
-    // `pub_mono_ns` is published (or transient `WEIGHT_HIST` contention):
-    // retain `pre_zero_ns` directly on the buffered `UnresolvedWeightSeg`
-    // (NEVER eagerly applying to `vruntime`/`vlag`) so atomic saved-lag replay,
-    // exact same-weight rounding, prior committed abort replay, and single
-    // saturation clamping match the scalar path bit-for-bit (A15-1 / B15-04 /
-    // A19-2 / A19-4 / B19-03 / B19-04 / A20-2 / B20-02).
+    // `pub_mono_ns` is published (or transient `WEIGHT_HIST` contention /
+    // older publication still pending): retain `pre_zero_ns` directly on the
+    // buffered `UnresolvedWeightSeg` (NEVER eagerly applying to `vruntime`/
+    // `vlag`) so atomic saved-lag replay, exact same-weight rounding, prior
+    // committed abort replay, attempt isolation, and single saturation clamping
+    // match the scalar path bit-for-bit (A15-1 / B15-04 / A19-2 / A19-4 /
+    // B19-03 / B19-04 / A20-2 / B20-02 / B21-04).
     let pub_seq = if staged_pub_seq_hint != 0 {
         staged_pub_seq_hint
     } else if commit_seq != 0 {
@@ -4025,7 +4170,7 @@ fn buffer_unresolved_fair_weight_exec(
                 && last.slice_applied == new_seg.slice_applied
             {
                 last.end_ns = new_seg.end_ns;
-                return Ok(slice_expired);
+                return BufferStageOutcome::Handled(slice_expired);
             }
         }
         if len < crate::process::MAX_UNRESOLVED_WEIGHT_SEGS {
@@ -4044,8 +4189,10 @@ fn buffer_unresolved_fair_weight_exec(
         // Publisher holds ZERO locks with IRQs disabled between
         // `CGROUP_WEIGHT_COMMIT_STAGE.store` and staged
         // `record_weight_gen_pub_mono_locked`: wait for staged `pub_mono_ns`
-        // (or stage exit) and fold all buffered segments + `new_seg` exactly
-        // without ever evicting at `pre_weight` (A10-MAJOR-03 / B10-05 / C10-M3).
+        // (or stage exit) and process all buffered segments + `new_seg` in
+        // strict FIFO `(target_gen, effective_pub_seq)` order without ever
+        // evicting at `pre_weight` or mixing distinct publication attempts
+        // (A10-MAJOR-03 / B10-05 / C10-M3 / B21-04).
         while matches!(
             crate::cgroup::try_weight_gen_staged_pub_info(commit_stage),
             Ok(None) | Err(())
@@ -4075,95 +4222,27 @@ fn buffer_unresolved_fair_weight_exec(
                 Err(()) => core::hint::spin_loop(),
             }
         };
-        if let Some((pub_mono_ns, staged_seq, false)) = resolved_stage {
-            for seg in drained
-                .iter()
-                .take(drained_len)
-                .chain(core::iter::once(&new_seg))
-            {
-                let phys = seg
-                    .end_ns
-                    .saturating_sub(seg.start_ns)
-                    .saturating_add(seg.pre_zero_ns);
-                let calc = loop {
-                    match compute_staged_commit_and_abort_vdeltas(
-                        seg.cgroup_id,
-                        seg.old_weight_gen,
-                        com_gen,
-                        seg.start_ns,
-                        seg.end_ns,
-                        seg.pre_zero_ns,
-                        pub_mono_ns,
-                        seg.pre_weight,
-                        seg.post_weight,
-                        seg.policy,
-                        seg.nice,
-                    ) {
-                        Ok(c) => break c,
+        let mut all_segs = [crate::process::UnresolvedWeightSeg::zeroed();
+            crate::process::MAX_UNRESOLVED_WEIGHT_SEGS + 1];
+        all_segs[..drained_len].copy_from_slice(&drained[..drained_len]);
+        all_segs[drained_len] = new_seg;
+        let total_len = drained_len + 1;
+        // If `pending_commit_*` holds an older publication that does not match
+        // `all_segs[0]`, finalize it first in strict FIFO order (`B21-04`).
+        let pending_gen = proc.exec_ext().pending_commit_gen;
+        if pending_gen != 0 {
+            let pending_seq = proc.exec_ext().pending_commit_seq;
+            let head_matches = all_segs[0].target_gen == pending_gen
+                && (all_segs[0].pub_seq == 0 || all_segs[0].pub_seq == pending_seq);
+            if !head_matches {
+                let p_info = loop {
+                    match crate::cgroup::try_weight_gen_staged_pub_info(pending_gen) {
+                        Ok(info) => break info,
                         Err(()) => core::hint::spin_loop(),
                     }
                 };
-                fold_into_pending_commit_totals(
-                    proc,
-                    seg.target_gen,
-                    staged_seq,
-                    seg.cgroup_id,
-                    seg.post_scale,
-                    pub_mono_ns,
-                    seg.end_ns,
-                    seg.placed,
-                    phys,
-                    calc.v_commit,
-                    calc.v_abort,
-                    calc.prior_committed,
-                );
-            }
-        } else {
-            // Stage exited (either committed or aborted): replay contiguous
-            // `(target_gen, pub_seq)` batches atomically so pre-boundary
-            // segments in a publication never prematurely clamp `vlag` at the
-            // old weight (A13-1 / C13-M2).
-            let mut all_segs = [crate::process::UnresolvedWeightSeg::zeroed();
-                crate::process::MAX_UNRESOLVED_WEIGHT_SEGS + 1];
-            all_segs[..drained_len].copy_from_slice(&drained[..drained_len]);
-            all_segs[drained_len] = new_seg;
-            let total_len = drained_len + 1;
-            let mut idx = 0usize;
-            while idx < total_len {
-                let first = all_segs[idx];
-                let seg_info = if first.target_gen == commit_stage {
-                    resolved_stage
-                } else {
-                    loop {
-                        match crate::cgroup::try_weight_gen_staged_pub_info(first.target_gen) {
-                            Ok(info) => break info,
-                            Err(()) => core::hint::spin_loop(),
-                        }
-                    }
-                };
-                let resolved_seq = seg_info.map(|(_, s, _)| s).unwrap_or(0);
-                let group_eff_seq = effective_seg_pub_seq(first.pub_seq, resolved_seq);
-                let mut batch_end = idx + 1;
-                while batch_end < total_len
-                    && all_segs[batch_end].target_gen == first.target_gen
-                    && effective_seg_pub_seq(all_segs[batch_end].pub_seq, resolved_seq)
-                        == group_eff_seq
-                {
-                    batch_end += 1;
-                }
                 loop {
-                    let merge_pending = {
-                        let ext = proc.exec_ext();
-                        ext.pending_commit_gen == first.target_gen
-                            && (group_eff_seq == 0 || ext.pending_commit_seq == group_eff_seq)
-                    };
-                    match replay_unresolved_weight_batch(
-                        proc,
-                        &all_segs[idx..batch_end],
-                        seg_info,
-                        merge_pending,
-                        tick_ns,
-                    ) {
+                    match replay_unresolved_weight_batch(proc, &[], p_info, true, tick_ns) {
                         Ok(exp) => {
                             slice_expired |= exp;
                             break;
@@ -4171,11 +4250,105 @@ fn buffer_unresolved_fair_weight_exec(
                         Err(()) => core::hint::spin_loop(),
                     }
                 }
-                idx = batch_end;
             }
         }
+        let mut idx = 0usize;
+        while idx < total_len {
+            let first = all_segs[idx];
+            let seg_info = if first.target_gen == 0 {
+                None
+            } else if first.target_gen == commit_stage {
+                resolved_stage
+            } else {
+                loop {
+                    match crate::cgroup::try_weight_gen_staged_pub_info(first.target_gen) {
+                        Ok(info) => break info,
+                        Err(()) => core::hint::spin_loop(),
+                    }
+                }
+            };
+            let resolved_seq = seg_info.map(|(_, s, _)| s).unwrap_or(0);
+            let group_eff_seq = effective_seg_pub_seq(first.pub_seq, resolved_seq);
+            let mut batch_end = idx + 1;
+            while batch_end < total_len
+                && all_segs[batch_end].target_gen == first.target_gen
+                && effective_seg_pub_seq(all_segs[batch_end].pub_seq, resolved_seq) == group_eff_seq
+            {
+                batch_end += 1;
+            }
+            if first.target_gen == commit_stage {
+                if let Some((pub_mono_ns, staged_seq, false)) = resolved_stage {
+                    if (group_eff_seq == 0 || group_eff_seq == staged_seq)
+                        && can_fold_into_pending_commit(proc, commit_stage, staged_seq)
+                    {
+                        for seg in &all_segs[idx..batch_end] {
+                            let phys = seg
+                                .end_ns
+                                .saturating_sub(seg.start_ns)
+                                .saturating_add(seg.pre_zero_ns);
+                            let calc = loop {
+                                match compute_staged_commit_and_abort_vdeltas(
+                                    seg.cgroup_id,
+                                    seg.old_weight_gen,
+                                    com_gen,
+                                    seg.start_ns,
+                                    seg.end_ns,
+                                    seg.pre_zero_ns,
+                                    pub_mono_ns,
+                                    seg.pre_weight,
+                                    seg.post_weight,
+                                    seg.policy,
+                                    seg.nice,
+                                ) {
+                                    Ok(c) => break c,
+                                    Err(()) => core::hint::spin_loop(),
+                                }
+                            };
+                            fold_into_pending_commit_totals(
+                                proc,
+                                seg.target_gen,
+                                staged_seq,
+                                seg.cgroup_id,
+                                seg.post_scale,
+                                pub_mono_ns,
+                                seg.end_ns,
+                                seg.placed,
+                                phys,
+                                calc.v_commit,
+                                calc.v_abort,
+                                calc.prior_committed,
+                            );
+                        }
+                        idx = batch_end;
+                        continue;
+                    }
+                }
+            }
+            loop {
+                let merge_pending = {
+                    let ext = proc.exec_ext();
+                    first.target_gen != 0
+                        && ext.pending_commit_gen == first.target_gen
+                        && (group_eff_seq == 0 || ext.pending_commit_seq == group_eff_seq)
+                };
+                match replay_unresolved_weight_batch(
+                    proc,
+                    &all_segs[idx..batch_end],
+                    seg_info,
+                    merge_pending,
+                    tick_ns,
+                ) {
+                    Ok(exp) => {
+                        slice_expired |= exp;
+                        break;
+                    }
+                    Err(()) => core::hint::spin_loop(),
+                }
+            }
+            idx = batch_end;
+        }
     }
-    Ok(slice_expired)
+    BufferStageOutcome::Handled(slice_expired)
 }
 
 #[inline]
@@ -4278,10 +4451,15 @@ fn replay_unresolved_weight_batch(
         } else {
             seg.end_ns
         };
+        let up_to_com_gen = if seg.target_gen == 0 {
+            com_gen_snap
+        } else {
+            com_gen_snap.min(seg.target_gen.saturating_sub(1))
+        };
         let calc = compute_staged_commit_and_abort_vdeltas(
             seg.cgroup_id,
             seg.old_weight_gen,
-            com_gen_snap.min(seg.target_gen.saturating_sub(1)),
+            up_to_com_gen,
             seg.start_ns,
             seg.end_ns,
             seg.pre_zero_ns,
@@ -4416,6 +4594,42 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
     let (com_gen, commit_stage, active_seq) = crate::cgroup::weight_pub_snapshot_with_seq();
     let mut slice_expired = false;
 
+    // 0. Strict FIFO ordering between older scalar `pending_commit_*` and any
+    //    newer distinct publication (or contended `target_gen == 0` segment)
+    //    queued in `unresolved_segs` (`B21-04 / A21-1 / B21-02`): if
+    //    `pending_commit_*` does NOT belong to `unresolved_segs[0]`, finalize
+    //    `pending_commit_*` FIRST (holding newer `unresolved_segs` intact if
+    //    still in flight or contended).
+    let pending_gen_0 = proc.exec_ext().pending_commit_gen;
+    if pending_gen_0 != 0 {
+        let pending_seq_0 = proc.exec_ext().pending_commit_seq;
+        let head_matches_pending = {
+            let ext = proc.exec_ext();
+            ext.unresolved_weight_len > 0 && {
+                let first = ext.unresolved_segs[0];
+                first.target_gen == pending_gen_0
+                    && (first.pub_seq == 0 || first.pub_seq == pending_seq_0)
+            }
+        };
+        if !head_matches_pending {
+            let still_in_flight = commit_stage == pending_gen_0 && active_seq == pending_seq_0;
+            if still_in_flight {
+                return slice_expired;
+            }
+            match crate::cgroup::try_weight_gen_staged_pub_info(pending_gen_0) {
+                Ok(resolved_info) => {
+                    match replay_unresolved_weight_batch(proc, &[], resolved_info, true, tick_ns) {
+                        Ok(exp) => {
+                            slice_expired |= exp;
+                        }
+                        Err(()) => return slice_expired,
+                    }
+                }
+                Err(()) => return slice_expired,
+            }
+        }
+    }
+
     // 1. Scan `unresolved_segs` in contiguous `(target_gen, effective_pub_seq)`
     //    publication groups with ONE metadata lookup per group so neither
     //    transient contention (B14-01) nor a wildcard `pub_seq == 0` segment
@@ -4446,7 +4660,11 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
                     i += 1;
                     continue;
                 }
-                let info_res = crate::cgroup::try_weight_gen_staged_pub_info(first.target_gen);
+                let info_res = if first.target_gen == 0 {
+                    Ok(None)
+                } else {
+                    crate::cgroup::try_weight_gen_staged_pub_info(first.target_gen)
+                };
                 let resolved_seq = match info_res {
                     Ok(Some((_, rseq, _))) => rseq,
                     _ if first.target_gen != 0 && commit_stage == first.target_gen => active_seq,
@@ -4461,11 +4679,12 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
                 {
                     g_end += 1;
                 }
-                let still_in_sample_window = first.target_gen != 0
-                    && (info_res.is_err()
-                        || (commit_stage == first.target_gen
-                            && (group_eff_seq == 0 || active_seq == group_eff_seq)
-                            && matches!(info_res, Ok(None))));
+                let still_in_sample_window = (first.target_gen == 0 && commit_stage != 0)
+                    || (first.target_gen != 0
+                        && (info_res.is_err()
+                            || (commit_stage == first.target_gen
+                                && (group_eff_seq == 0 || active_seq == group_eff_seq)
+                                && matches!(info_res, Ok(None)))));
                 if still_in_sample_window {
                     blocked = true;
                     for s in &ext.unresolved_segs[i..g_end] {
@@ -4504,6 +4723,12 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
                     && (group_eff_seq == 0 || active_seq == group_eff_seq);
                 if staged_active {
                     if let Some((pub_mono_ns, staged_seq, false)) = resolved_info {
+                        // Never fold into an existing scalar accumulator for a
+                        // different publication attempt (`B21-04`).
+                        if !can_fold_into_pending_commit(proc, first.target_gen, staged_seq) {
+                            requeue_unresolved_segs_front(proc, &to_process[g_start..proc_len]);
+                            return slice_expired;
+                        }
                         // Precompute every segment in this group before folding
                         // so transient `WEIGHT_HIST` contention leaves `pending_commit_*`
                         // untouched and requeues the entire group atomically (`A20-2 / B20-02`).
@@ -4566,7 +4791,8 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
                 // A15-1 / B15-04).
                 let merge_pending = {
                     let ext = proc.exec_ext();
-                    ext.pending_commit_gen == first.target_gen
+                    first.target_gen != 0
+                        && ext.pending_commit_gen == first.target_gen
                         && (group_eff_seq == 0 || ext.pending_commit_seq == group_eff_seq)
                 };
                 match replay_unresolved_weight_batch(
@@ -4666,16 +4892,41 @@ fn account_fair_slice_update_inner(
     {
         if crate::cgroup::weight_gen_pub_mono_ns(commit_stage).is_some() {
             cg_gen = cg_gen.max(commit_stage);
-        } else if let Ok(exp) = buffer_unresolved_fair_weight_exec(
-            proc,
-            delta_ns,
-            now_mono_ns,
-            cg_gen,
-            commit_stage,
-            commit_seq,
-            true,
-            tick_ns,
-        ) {
+        } else {
+            match buffer_unresolved_fair_weight_exec(
+                proc,
+                delta_ns,
+                now_mono_ns,
+                cg_gen,
+                commit_stage,
+                commit_seq,
+                true,
+                tick_ns,
+            ) {
+                BufferStageOutcome::Handled(exp) => return exp,
+                BufferStageOutcome::Contended => {
+                    if let Ok(exp) = buffer_contended_committed_fair_exec(
+                        proc,
+                        delta_ns,
+                        now_mono_ns,
+                        true,
+                        tick_ns,
+                    ) {
+                        return exp;
+                    }
+                }
+                BufferStageOutcome::Unaffected => {}
+            }
+        }
+    }
+
+    // If earlier unresolved work is still queued (e.g. retained under transient
+    // `WEIGHT_HIST` contention), preserve newly arriving execution in FIFO
+    // order rather than charging at the stale cached weight (`A21-1 / B21-02`).
+    if now_mono_ns > 0 && proc.cgroup_id != 0 && proc.exec_ext().has_unresolved_weight_work() {
+        if let Ok(exp) =
+            buffer_contended_committed_fair_exec(proc, delta_ns, now_mono_ns, true, tick_ns)
+        {
             return exp;
         }
     }
@@ -4684,12 +4935,22 @@ fn account_fair_slice_update_inner(
 
     if now_mono_ns > 0 && old_weight_gen != 0 && old_weight_gen < cg_gen && proc.cgroup_id != 0 {
         let mut transitions = [crate::cgroup::WeightTransition::default(); 16];
-        let (n, complete) = crate::cgroup::collect_weight_transitions_after(
+        let (n, complete) = match crate::cgroup::try_collect_weight_transitions_after(
             proc.cgroup_id,
             old_weight_gen,
             cg_gen,
             &mut transitions,
-        );
+        ) {
+            Ok(res) => res,
+            Err(()) => {
+                if let Ok(exp) =
+                    buffer_contended_committed_fair_exec(proc, delta_ns, now_mono_ns, true, tick_ns)
+                {
+                    return exp;
+                }
+                (0, false)
+            }
+        };
         if n > 0 {
             let start_ns = now_mono_ns.saturating_sub(delta_ns);
             let mut extra_pre_zero = delta_ns.saturating_sub(now_mono_ns);
@@ -4720,6 +4981,20 @@ fn account_fair_slice_update_inner(
                         cursor_ns = tr.pub_mono_ns;
                     }
                     proc.apply_eevdf_weight_scale_if_newer(tr.new_scale, tr.gen);
+                } else if tr.pub_mono_ns == now_mono_ns {
+                    // Charge up to `now_mono_ns`, install this transition, and
+                    // CONTINUE scanning remaining entries so coincident
+                    // `now_mono_ns` transitions are installed and future
+                    // transitions still set `saw_future_transition` (`A21-3 /
+                    // B21-01`).
+                    let seg = now_mono_ns
+                        .saturating_sub(cursor_ns)
+                        .saturating_add(core::mem::take(&mut extra_pre_zero));
+                    if seg > 0 {
+                        slice_expired |= account_fair_exec_with_graduation(proc, seg);
+                    }
+                    cursor_ns = now_mono_ns;
+                    proc.apply_eevdf_weight_scale_if_newer(tr.new_scale, tr.gen);
                 } else {
                     let seg = now_mono_ns
                         .saturating_sub(cursor_ns)
@@ -4727,14 +5002,10 @@ fn account_fair_slice_update_inner(
                     if seg > 0 {
                         slice_expired |= account_fair_exec_with_graduation(proc, seg);
                     }
-                    if tr.pub_mono_ns == now_mono_ns {
-                        proc.apply_eevdf_weight_scale_if_newer(tr.new_scale, tr.gen);
-                    } else {
-                        // Future transition strictly after `now_mono_ns`: keep
-                        // `weight_gen < tr.gen` so the subsequent post-boundary
-                        // interval still observes and splits on `tr`!
-                        saw_future_transition = true;
-                    }
+                    // Future transition strictly after `now_mono_ns`: keep
+                    // `weight_gen < tr.gen` so the subsequent post-boundary
+                    // interval still observes and splits on `tr`!
+                    saw_future_transition = true;
                     cursor_ns = now_mono_ns;
                     break;
                 }
@@ -4838,29 +5109,66 @@ fn record_unplaced_fair_exec_inner(
     {
         if crate::cgroup::weight_gen_pub_mono_ns(commit_stage).is_some() {
             cg_gen = cg_gen.max(commit_stage);
-        } else if buffer_unresolved_fair_weight_exec(
-            proc,
-            fair_delta_ns,
-            now_mono_ns,
-            cg_gen,
-            commit_stage,
-            commit_seq,
-            false,
-            1_000_000,
-        )
-        .is_ok()
+        } else {
+            match buffer_unresolved_fair_weight_exec(
+                proc,
+                fair_delta_ns,
+                now_mono_ns,
+                cg_gen,
+                commit_stage,
+                commit_seq,
+                false,
+                1_000_000,
+            ) {
+                BufferStageOutcome::Handled(_) => return,
+                BufferStageOutcome::Contended => {
+                    if buffer_contended_committed_fair_exec(
+                        proc,
+                        fair_delta_ns,
+                        now_mono_ns,
+                        false,
+                        1_000_000,
+                    )
+                    .is_ok()
+                    {
+                        return;
+                    }
+                }
+                BufferStageOutcome::Unaffected => {}
+            }
+        }
+    }
+    if now_mono_ns > 0 && proc.cgroup_id != 0 && proc.exec_ext().has_unresolved_weight_work() {
+        if buffer_contended_committed_fair_exec(proc, fair_delta_ns, now_mono_ns, false, 1_000_000)
+            .is_ok()
         {
             return;
         }
     }
     if now_mono_ns > 0 && old_weight_gen != 0 && old_weight_gen < cg_gen && proc.cgroup_id != 0 {
         let mut transitions = [crate::cgroup::WeightTransition::default(); 16];
-        let (n, complete) = crate::cgroup::collect_weight_transitions_after(
+        let (n, complete) = match crate::cgroup::try_collect_weight_transitions_after(
             proc.cgroup_id,
             old_weight_gen,
             cg_gen,
             &mut transitions,
-        );
+        ) {
+            Ok(res) => res,
+            Err(()) => {
+                if buffer_contended_committed_fair_exec(
+                    proc,
+                    fair_delta_ns,
+                    now_mono_ns,
+                    false,
+                    1_000_000,
+                )
+                .is_ok()
+                {
+                    return;
+                }
+                (0, false)
+            }
+        };
         if n > 0 {
             let start_ns = now_mono_ns.saturating_sub(fair_delta_ns);
             let mut extra_pre_zero = fair_delta_ns.saturating_sub(now_mono_ns);
@@ -4892,6 +5200,15 @@ fn record_unplaced_fair_exec_inner(
                         cursor_ns = tr.pub_mono_ns;
                     }
                     proc.apply_eevdf_weight_scale_if_newer(tr.new_scale, tr.gen);
+                } else if tr.pub_mono_ns == now_mono_ns {
+                    let seg = now_mono_ns
+                        .saturating_sub(cursor_ns)
+                        .saturating_add(core::mem::take(&mut extra_pre_zero));
+                    if seg > 0 {
+                        vdelta_total = vdelta_total.saturating_add(calc_delta_fair(seg, cur_w));
+                    }
+                    cursor_ns = now_mono_ns;
+                    proc.apply_eevdf_weight_scale_if_newer(tr.new_scale, tr.gen);
                 } else {
                     let seg = now_mono_ns
                         .saturating_sub(cursor_ns)
@@ -4899,11 +5216,7 @@ fn record_unplaced_fair_exec_inner(
                     if seg > 0 {
                         vdelta_total = vdelta_total.saturating_add(calc_delta_fair(seg, cur_w));
                     }
-                    if tr.pub_mono_ns == now_mono_ns {
-                        proc.apply_eevdf_weight_scale_if_newer(tr.new_scale, tr.gen);
-                    } else {
-                        saw_future_transition = true;
-                    }
+                    saw_future_transition = true;
                     cursor_ns = now_mono_ns;
                     break;
                 }
@@ -17073,16 +17386,22 @@ mod tests {
             let cg_a20_2 = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("A20-2 cg");
             cleanup.cgs.push(cg_a20_2.id());
             let g0_a20_2 = cgroup::cpu_weight_generation();
+            let mut g50_a20_2 = 0u64;
             cg_a20_2
                 .set_limit_with_clock(
                     CgroupLimits {
                         cpu_weight: Some(50),
                         ..Default::default()
                     },
-                    || (1_000_000, 1_000_000),
+                    || {
+                        // Capture exact committed generation under `CPU_WEIGHT_PUBLISH_LOCK`
+                        // so unrelated concurrent `delete_cgroup` calls cannot race (C21-m1).
+                        g50_a20_2 = cgroup::cpu_weight_commit_stage();
+                        (1_000_000, 1_000_000)
+                    },
                 )
                 .expect("weight 50 at 1ms");
-            let g50_a20_2 = cgroup::cpu_weight_generation();
+            assert_ne!(g50_a20_2, 0);
 
             let pcb_cont = Process::try_new_pcb(
                 910_671,
@@ -17554,6 +17873,652 @@ mod tests {
                     3_333_333,
                     "direct unplaced 1536->512@1ms across t=0 must charge exact 3_333_333 vns (C20-m2)"
                 );
+            }
+        }
+
+        // (23) Round 22 regressions (`A21-1 / B21-02`, `A21-2 / A21-3 / B21-01`,
+        //      `B21-03`, `B21-04`):
+        {
+            // (23a) A21-1 / B21-02: Newly arriving placed & unplaced execution
+            //       while unresolved replay OR direct history collection is
+            //       contended (`with_weight_hist_index_odd_seq`) MUST be
+            //       retained for exact replay rather than charged at stale
+            //       cached weight (6 ms total vs 5 ms mispriced; 2 ms vs 1 ms
+            //       for direct placed/unplaced)!
+            let cg_a21_1 = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("A21-1 cg");
+            cleanup.cgs.push(cg_a21_1.id());
+            let g0_a21_1 = cgroup::cpu_weight_generation();
+            let mut g50_a21_1 = 0u64;
+            cg_a21_1
+                .set_limit_with_clock(
+                    CgroupLimits {
+                        cpu_weight: Some(50),
+                        ..Default::default()
+                    },
+                    || {
+                        g50_a21_1 = cgroup::cpu_weight_commit_stage();
+                        (1_000_000, 1_000_000)
+                    },
+                )
+                .expect("a21_1 weight 50 @ 1ms");
+            let pcb_fresh_after_buf = Process::try_new_pcb(
+                910_681,
+                0,
+                ProcessNameSnapshot::from_parts("a21_1_b", ""),
+                120,
+            )
+            .expect("a21_1_b pcb");
+            let pcb_direct_p = Process::try_new_pcb(
+                910_682,
+                0,
+                ProcessNameSnapshot::from_parts("a21_1_p", ""),
+                120,
+            )
+            .expect("a21_1_p pcb");
+            let pcb_direct_u = Process::try_new_pcb(
+                910_683,
+                0,
+                ProcessNameSnapshot::from_parts("a21_1_u", ""),
+                120,
+            )
+            .expect("a21_1_u pcb");
+            for (pcb, unplaced) in [
+                (&pcb_fresh_after_buf, false),
+                (&pcb_direct_p, false),
+                (&pcb_direct_u, true),
+            ] {
+                let mut p = pcb.lock();
+                p.cgroup_id = cg_a21_1.id();
+                p.sched_policy = SCHED_OTHER;
+                p.eevdf.short_burst = false;
+                p.apply_eevdf_weight_scale(100, g0_a21_1);
+                if unplaced {
+                    p.eevdf.needs_vruntime_place = true;
+                } else {
+                    p.eevdf.place(10_000_000, false);
+                }
+            }
+            let vr_fb0 = pcb_fresh_after_buf.lock().eevdf.vruntime;
+            let a21_abort = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = cg_a21_1.set_limit_with_clock(
+                    CgroupLimits {
+                        cpu_weight: Some(200),
+                        ..Default::default()
+                    },
+                    || {
+                        let mut p = pcb_fresh_after_buf.lock();
+                        let exp0 =
+                            account_fair_slice_update_at(&mut p, 3_000_000, 2_000_000, TICK_NS);
+                        assert!(!exp0);
+                        assert_eq!(p.eevdf.slice_remaining_ns, DEFAULT_SLICE_NS - 3_000_000);
+                        panic!("abort a21_1 test");
+                    },
+                );
+            }));
+            match a21_abort {
+                Err(payload) => {
+                    let msg = payload.downcast_ref::<&str>().copied().or_else(|| {
+                        payload
+                            .downcast_ref::<alloc::string::String>()
+                            .map(|s| s.as_str())
+                    });
+                    if msg != Some("abort a21_1 test") {
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+                Ok(()) => panic!("expected simulated a21_1 abort panic"),
+            }
+            {
+                let mut p = pcb_fresh_after_buf.lock();
+                let exp1 = cgroup::with_weight_hist_index_odd_seq(|| {
+                    account_fair_slice_update_at(&mut p, 1_000_000, 3_000_000, TICK_NS)
+                });
+                assert!(exp1, "3ms + 1ms must expire 4ms DEFAULT_SLICE_NS once");
+                assert_eq!(p.exec_ext().unresolved_weight_len, 2);
+                assert_eq!(p.eevdf.vruntime, vr_fb0);
+                assert_eq!(p.eevdf.slice_remaining_ns, DEFAULT_SLICE_NS);
+                let exp_flush = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                assert!(!exp_flush);
+                assert!(!p.exec_ext().has_unresolved_weight_work());
+                assert_eq!(
+                    p.eevdf.slice_remaining_ns, DEFAULT_SLICE_NS,
+                    "replaying placed segments must not double-charge physical slice (A21-1 / B21-02)"
+                );
+                assert_eq!(
+                    p.eevdf.vruntime - vr_fb0,
+                    6_000_000,
+                    "fresh 1ms arriving while earlier replay is contended must replay as 2ms -> 6ms total (A21-1 / B21-02)"
+                );
+                assert_eq!(p.eevdf.weight, 512);
+                assert_eq!(p.exec_ext().weight_gen, g50_a21_1);
+            }
+            // Direct placed & unplaced contention (no prior unresolved work):
+            {
+                let mut p = pcb_direct_p.lock();
+                let vr0 = p.eevdf.vruntime;
+                let rem0 = p.eevdf.slice_remaining_ns;
+                cgroup::with_weight_hist_index_odd_seq(|| {
+                    let _ = account_fair_slice_update_at(&mut p, 1_000_000, 3_000_000, TICK_NS);
+                });
+                assert_eq!(p.exec_ext().unresolved_weight_len, 1);
+                assert_eq!(p.eevdf.vruntime, vr0);
+                assert_eq!(rem0 - p.eevdf.slice_remaining_ns, 1_000_000);
+                let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                assert!(!p.exec_ext().has_unresolved_weight_work());
+                assert_eq!(rem0 - p.eevdf.slice_remaining_ns, 1_000_000);
+                assert_eq!(
+                    p.eevdf.vruntime - vr0,
+                    2_000_000,
+                    "direct placed execution under WEIGHT_HIST contention must replay at 512 -> 2ms (A21-1 / B21-02)"
+                );
+            }
+            {
+                let mut p = pcb_direct_u.lock();
+                cgroup::with_weight_hist_index_odd_seq(|| {
+                    record_unplaced_fair_exec_at(&mut p, 1_000_000, 3_000_000);
+                });
+                assert_eq!(p.exec_ext().unresolved_weight_len, 1);
+                assert_eq!(p.exec_ext().unplaced_fair_exec_ns, 0);
+                let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                assert!(!p.exec_ext().has_unresolved_weight_work());
+                assert_eq!(p.exec_ext().unplaced_fair_exec_ns, 1_000_000);
+                assert_eq!(
+                    p.exec_ext().unplaced_fair_vruntime_ns,
+                    2_000_000,
+                    "direct unplaced execution under WEIGHT_HIST contention must replay at 512 -> 2ms (A21-1 / B21-02)"
+                );
+            }
+
+            // (23b) A21-2 / A21-3 / B21-01:
+            //       (i) Coincident-timestamp prior publications `2048 @ 1 ms`
+            //           then `512 @ 1 ms` on aborted staged replay ending at
+            //           `1 ms` MUST select `512` (latest) and preserve
+            //           `vlag == -4_500_000` (NOT `-2_000_000` at 2048)!
+            //       (ii) Exact-boundary + future publications `512 @ 1 ms` then
+            //            `2048 @ 2 ms` on direct placed & unplaced settlement
+            //            ending at `1 ms` MUST NOT acknowledge `2048 @ 2 ms`!
+            let cg_coin = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("A21-2 cg");
+            cleanup.cgs.push(cg_coin.id());
+            let g0_coin = cgroup::cpu_weight_generation();
+            let mut g_coin_2 = 0u64;
+            cg_coin
+                .set_limit_with_clock(
+                    CgroupLimits {
+                        cpu_weight: Some(200),
+                        ..Default::default()
+                    },
+                    || (1_000_000, 1_000_000),
+                )
+                .expect("coin 200 @ 1ms");
+            cg_coin
+                .set_limit_with_clock(
+                    CgroupLimits {
+                        cpu_weight: Some(50),
+                        ..Default::default()
+                    },
+                    || {
+                        g_coin_2 = cgroup::cpu_weight_commit_stage();
+                        (1_000_000, 1_000_000)
+                    },
+                )
+                .expect("coin 50 @ 1ms");
+            let pcb_coin_b = Process::try_new_pcb(
+                910_684,
+                0,
+                ProcessNameSnapshot::from_parts("a21_2_b", ""),
+                120,
+            )
+            .expect("a21_2_b pcb");
+            let pcb_coin_s = Process::try_new_pcb(
+                910_685,
+                0,
+                ProcessNameSnapshot::from_parts("a21_2_s", ""),
+                120,
+            )
+            .expect("a21_2_s pcb");
+            for pcb in [&pcb_coin_b, &pcb_coin_s] {
+                let mut p = pcb.lock();
+                p.cgroup_id = cg_coin.id();
+                p.sched_policy = SCHED_OTHER;
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.apply_eevdf_weight_scale(100, g0_coin);
+                p.eevdf.place(10_000_000, false);
+            }
+            let coin_abort = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = cg_coin.set_limit_with_clock_and_hooks(
+                    CgroupLimits {
+                        cpu_weight: Some(300),
+                        ..Default::default()
+                    },
+                    || {
+                        let mut p = pcb_coin_b.lock();
+                        let _ = account_fair_slice_update_at(&mut p, 1_000_000, 1_000_000, TICK_NS);
+                        p.eevdf
+                            .save_lag_for_reason(6_500_000, DequeueReason::Throttle);
+                        (2_000_000, 2_000_000)
+                    },
+                    || {},
+                    || {
+                        let mut p = pcb_coin_s.lock();
+                        let _ = account_fair_slice_update_at(&mut p, 1_000_000, 1_000_000, TICK_NS);
+                        p.eevdf
+                            .save_lag_for_reason(6_500_000, DequeueReason::Throttle);
+                        panic!("abort a21_2 coin test");
+                    },
+                );
+            }));
+            match coin_abort {
+                Err(payload) => {
+                    let msg = payload.downcast_ref::<&str>().copied().or_else(|| {
+                        payload
+                            .downcast_ref::<alloc::string::String>()
+                            .map(|s| s.as_str())
+                    });
+                    if msg != Some("abort a21_2 coin test") {
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+                Ok(()) => panic!("expected simulated a21_2 abort panic"),
+            }
+            for (label, pcb) in [("buffered", &pcb_coin_b), ("scalar", &pcb_coin_s)] {
+                let mut p = pcb.lock();
+                let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                assert!(!p.exec_ext().has_unresolved_weight_work());
+                assert_eq!(
+                    p.eevdf.weight, 512,
+                    "{label} coincident-timestamp abort must select latest weight 512 (A21-2 / B21-01)"
+                );
+                assert_eq!(p.exec_ext().weight_gen, g_coin_2);
+                assert_eq!(
+                    p.eevdf.vlag, -4_500_000,
+                    "{label} coincident-timestamp abort must preserve -4.5ms lag at 512 (A21-2 / B21-01)"
+                );
+            }
+
+            // (ii) Exact-boundary + future transition (`512 @ 1ms`, `2048 @ 2ms`):
+            let cg_fut = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("A21-3 cg");
+            cleanup.cgs.push(cg_fut.id());
+            let g0_fut = cgroup::cpu_weight_generation();
+            let mut g1_fut = 0u64;
+            let mut g2_fut = 0u64;
+            cg_fut
+                .set_limit_with_clock(
+                    CgroupLimits {
+                        cpu_weight: Some(50),
+                        ..Default::default()
+                    },
+                    || {
+                        g1_fut = cgroup::cpu_weight_commit_stage();
+                        (1_000_000, 1_000_000)
+                    },
+                )
+                .expect("fut 50 @ 1ms");
+            cg_fut
+                .set_limit_with_clock(
+                    CgroupLimits {
+                        cpu_weight: Some(200),
+                        ..Default::default()
+                    },
+                    || {
+                        g2_fut = cgroup::cpu_weight_commit_stage();
+                        (2_000_000, 2_000_000)
+                    },
+                )
+                .expect("fut 200 @ 2ms");
+            let pcb_fut_p = Process::try_new_pcb(
+                910_686,
+                0,
+                ProcessNameSnapshot::from_parts("a21_3_p", ""),
+                120,
+            )
+            .expect("a21_3_p pcb");
+            {
+                let mut p = pcb_fut_p.lock();
+                p.cgroup_id = cg_fut.id();
+                p.sched_policy = SCHED_OTHER;
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.apply_eevdf_weight_scale(100, g0_fut);
+                p.eevdf.place(10_000_000, false);
+                let vr0 = p.eevdf.vruntime;
+                let _ = account_fair_slice_update_at(&mut p, 1_000_000, 1_000_000, TICK_NS);
+                assert_eq!(p.eevdf.weight, 512);
+                assert_eq!(
+                    p.exec_ext().weight_gen,
+                    g1_fut,
+                    "direct placed settlement ending at 1ms must NOT acknowledge future G2 @ 2ms (A21-3 / B21-01)"
+                );
+                assert_eq!(p.eevdf.vruntime - vr0, 1_000_000);
+                // Subsequent [1ms, 3ms] MUST split at 2ms (1ms@512 + 1ms@2048 = 2.5ms) and install 2048!
+                let _ = account_fair_slice_update_at(&mut p, 2_000_000, 3_000_000, TICK_NS);
+                assert_eq!(p.eevdf.weight, 2048);
+                assert!(p.exec_ext().weight_gen >= g2_fut);
+                assert_eq!(p.eevdf.vruntime - vr0, 3_500_000);
+            }
+            let pcb_fut_u = Process::try_new_pcb(
+                910_687,
+                0,
+                ProcessNameSnapshot::from_parts("a21_3_u", ""),
+                120,
+            )
+            .expect("a21_3_u pcb");
+            {
+                let mut p = pcb_fut_u.lock();
+                p.cgroup_id = cg_fut.id();
+                p.sched_policy = SCHED_OTHER;
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.apply_eevdf_weight_scale(100, g0_fut);
+                p.eevdf.needs_vruntime_place = true;
+                record_unplaced_fair_exec_at(&mut p, 1_000_000, 1_000_000);
+                assert_eq!(p.eevdf.weight, 512);
+                assert_eq!(
+                    p.exec_ext().weight_gen,
+                    g1_fut,
+                    "direct unplaced settlement ending at 1ms must NOT acknowledge future G2 @ 2ms (A21-3 / B21-01)"
+                );
+                record_unplaced_fair_exec_at(&mut p, 2_000_000, 3_000_000);
+                assert_eq!(p.eevdf.weight, 2048);
+                assert_eq!(p.exec_ext().unplaced_fair_vruntime_ns, 3_500_000);
+            }
+
+            // (23c) B21-03: Reversible staged eviction (BOTH 9th-entry
+            //       `WEIGHT_HIST_SLOTS` eviction AND `G + 256`
+            //       `WEIGHT_GEN_PUB_MONO` wrap) MUST remain lock-free visible
+            //       so scalar staged folding never computes a stale 3 ms abort
+            //       charge when the 1024->512@1ms transition is temporarily
+            //       evicted and rolled back!
+            let cg_ev9 = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("B21-03 ev9 cg");
+            cleanup.cgs.push(cg_ev9.id());
+            let g0_ev9 = cgroup::cpu_weight_generation();
+            cg_ev9
+                .set_limit_with_clock(
+                    CgroupLimits {
+                        cpu_weight: Some(50),
+                        ..Default::default()
+                    },
+                    || (1_000_000, 1_000_000),
+                )
+                .expect("ev9 #1 weight 50 @ 1ms");
+            for k in 0..7u64 {
+                let w = (60 + k * 10) as u32;
+                let ts = 10_000_000 + k * 1_000_000;
+                cg_ev9
+                    .set_limit_with_clock(
+                        CgroupLimits {
+                            cpu_weight: Some(w),
+                            ..Default::default()
+                        },
+                        || (ts, ts),
+                    )
+                    .expect("ev9 fill");
+            }
+            let pcb_ev9 = Process::try_new_pcb(
+                910_688,
+                0,
+                ProcessNameSnapshot::from_parts("b21_3_9", ""),
+                120,
+            )
+            .expect("b21_3_9 pcb");
+            {
+                let mut p = pcb_ev9.lock();
+                p.cgroup_id = cg_ev9.id();
+                p.sched_policy = SCHED_OTHER;
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.apply_eevdf_weight_scale(100, g0_ev9);
+                p.eevdf.place(10_000_000, false);
+            }
+            let vr_ev9_0 = pcb_ev9.lock().eevdf.vruntime;
+            let ev9_abort = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = cg_ev9.set_limit_with_clock_and_hooks(
+                    CgroupLimits {
+                        cpu_weight: Some(250),
+                        ..Default::default()
+                    },
+                    || (20_000_000, 20_000_000),
+                    || {},
+                    || {
+                        // 9th transition temporarily evicted transition #1 (`50 @ 1ms`)!
+                        let mut p = pcb_ev9.lock();
+                        let _ = account_fair_slice_update_at(&mut p, 3_000_000, 2_000_000, TICK_NS);
+                        assert_ne!(p.exec_ext().pending_commit_gen, 0);
+                        panic!("abort b21_03 ev9 test");
+                    },
+                );
+            }));
+            match ev9_abort {
+                Err(payload) => {
+                    let msg = payload.downcast_ref::<&str>().copied().or_else(|| {
+                        payload
+                            .downcast_ref::<alloc::string::String>()
+                            .map(|s| s.as_str())
+                    });
+                    if msg != Some("abort b21_03 ev9 test") {
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+                Ok(()) => panic!("expected simulated ev9 abort panic"),
+            }
+            {
+                let mut p = pcb_ev9.lock();
+                let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                assert!(!p.exec_ext().has_unresolved_weight_work());
+                assert_eq!(
+                    p.eevdf.vruntime - vr_ev9_0,
+                    4_000_000,
+                    "9th-transition reversible eviction must keep #1 (50@1ms) visible -> 4ms abort vruntime (B21-03)"
+                );
+                assert_eq!(p.eevdf.weight, 512);
+            }
+
+            // `G + 256` reversible timestamp eviction in `WEIGHT_GEN_PUB_MONO`:
+            let cg_w256 = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("B21-03 256 cg");
+            let cg_w256_pad =
+                cgroup::create_cgroup(0, CgroupControllers::CPU).expect("B21-03 256 pad cg");
+            cleanup.cgs.push(cg_w256.id());
+            cleanup.cgs.push(cg_w256_pad.id());
+            let g0_w256 = cgroup::cpu_weight_generation();
+            let mut g_first_256 = 0u64;
+            cg_w256
+                .set_limit_with_clock(
+                    CgroupLimits {
+                        cpu_weight: Some(50),
+                        ..Default::default()
+                    },
+                    || {
+                        g_first_256 = cgroup::cpu_weight_commit_stage();
+                        (1_000_000, 1_000_000)
+                    },
+                )
+                .expect("w256 weight 50 @ 1ms");
+            // Advance global generation until next publication lands on `g_first_256 + 256`
+            // (exact same `WEIGHT_GEN_PUB_MONO` slot!).
+            let target_wrap_gen = g_first_256 + 256;
+            let mut pad_iter = 0u64;
+            while cgroup::cpu_weight_generation() + 1 < target_wrap_gen {
+                pad_iter += 1;
+                let w = if (pad_iter & 1) == 0 { 110 } else { 120 };
+                let ts = 5_000_000 + pad_iter * 1_000;
+                cg_w256_pad
+                    .set_limit_with_clock(
+                        CgroupLimits {
+                            cpu_weight: Some(w),
+                            ..Default::default()
+                        },
+                        || (ts, ts),
+                    )
+                    .expect("w256 pad");
+            }
+            let pcb_w256 = Process::try_new_pcb(
+                910_689,
+                0,
+                ProcessNameSnapshot::from_parts("b21_3_256", ""),
+                120,
+            )
+            .expect("b21_3_256 pcb");
+            {
+                let mut p = pcb_w256.lock();
+                p.cgroup_id = cg_w256.id();
+                p.sched_policy = SCHED_OTHER;
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.apply_eevdf_weight_scale(100, g0_w256);
+                p.eevdf.place(10_000_000, false);
+            }
+            let vr_w256_0 = pcb_w256.lock().eevdf.vruntime;
+            let w256_abort = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = cg_w256.set_limit_with_clock_and_hooks(
+                    CgroupLimits {
+                        cpu_weight: Some(250),
+                        ..Default::default()
+                    },
+                    || (50_000_000, 50_000_000),
+                    || {},
+                    || {
+                        let mut p = pcb_w256.lock();
+                        let _ = account_fair_slice_update_at(&mut p, 3_000_000, 2_000_000, TICK_NS);
+                        assert_ne!(p.exec_ext().pending_commit_gen, 0);
+                        panic!("abort b21_03 w256 test");
+                    },
+                );
+            }));
+            match w256_abort {
+                Err(payload) => {
+                    let msg = payload.downcast_ref::<&str>().copied().or_else(|| {
+                        payload
+                            .downcast_ref::<alloc::string::String>()
+                            .map(|s| s.as_str())
+                    });
+                    if msg != Some("abort b21_03 w256 test") {
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+                Ok(()) => panic!("expected simulated w256 abort panic"),
+            }
+            {
+                let mut p = pcb_w256.lock();
+                let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                assert!(!p.exec_ext().has_unresolved_weight_work());
+                assert_eq!(
+                    p.eevdf.vruntime - vr_w256_0,
+                    4_000_000,
+                    "G+256 reversible pub_mono wrap must keep G's committed timestamp visible -> 4ms abort vruntime (B21-03)"
+                );
+                assert_eq!(p.eevdf.weight, 512);
+            }
+
+            // (23d) B21-04: Mismatched publication attempts `(G, S1)` aborted
+            //       (retained in scalar `pending_commit_*`) vs retry `(G, S2)`
+            //       committed MUST NEVER combine into S1's scalar accumulator!
+            let cg_b21_4 = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("B21-04 cg");
+            cleanup.cgs.push(cg_b21_4.id());
+            let g0_b21_4 = cgroup::cpu_weight_generation();
+            let pcb_b21_4 = Process::try_new_pcb(
+                910_690,
+                0,
+                ProcessNameSnapshot::from_parts("b21_4", ""),
+                120,
+            )
+            .expect("b21_4 pcb");
+            {
+                let mut p = pcb_b21_4.lock();
+                p.cgroup_id = cg_b21_4.id();
+                p.sched_policy = SCHED_OTHER;
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.apply_eevdf_weight_scale(100, g0_b21_4);
+                p.eevdf.place(10_000_000, false);
+            }
+            let vr_b21_4_0 = pcb_b21_4.lock().eevdf.vruntime;
+            let gen_s1 = AtomicU64::new(0);
+            let seq_s1 = AtomicU64::new(0);
+            let s1_abort = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = cg_b21_4.set_limit_with_clock_and_hooks(
+                    CgroupLimits {
+                        cpu_weight: Some(200),
+                        ..Default::default()
+                    },
+                    || {
+                        gen_s1.store(cgroup::cpu_weight_commit_stage(), AtomicOrdering::Relaxed);
+                        (1_000_000, 1_000_000)
+                    },
+                    || {},
+                    || {
+                        let mut p = pcb_b21_4.lock();
+                        let _ = account_fair_slice_update_at(&mut p, 2_000_000, 2_000_000, TICK_NS);
+                        let s1 = p.exec_ext().pending_commit_seq;
+                        seq_s1.store(s1, AtomicOrdering::Relaxed);
+                        assert_eq!(
+                            p.exec_ext().pending_commit_gen,
+                            gen_s1.load(AtomicOrdering::Relaxed)
+                        );
+                        assert_ne!(s1, 0);
+                        panic!("abort b21_04 s1");
+                    },
+                );
+            }));
+            let gen_s1 = gen_s1.load(AtomicOrdering::Relaxed);
+            let seq_s1 = seq_s1.load(AtomicOrdering::Relaxed);
+            match s1_abort {
+                Err(payload) => {
+                    let msg = payload.downcast_ref::<&str>().copied().or_else(|| {
+                        payload
+                            .downcast_ref::<alloc::string::String>()
+                            .map(|s| s.as_str())
+                    });
+                    if msg != Some("abort b21_04 s1") {
+                        std::panic::resume_unwind(payload);
+                    }
+                }
+                Ok(()) => panic!("expected simulated s1 abort panic"),
+            }
+            // Retry with `(G, S2)` (`100 -> 50 @ 1 ms`) while `(G, S1)` is
+            // still retained in `pending_commit_*` (simulating a contended
+            // flush on entry, then accounting lookup succeeding for S2):
+            let mut gen_s2 = 0u64;
+            cg_b21_4
+                .set_limit_with_clock_and_hooks(
+                    CgroupLimits {
+                        cpu_weight: Some(50),
+                        ..Default::default()
+                    },
+                    || {
+                        gen_s2 = cgroup::cpu_weight_commit_stage();
+                        (1_000_000, 1_000_000)
+                    },
+                    || {},
+                    || {
+                        let mut p = pcb_b21_4.lock();
+                        // Call inner directly to model the exact interleaving
+                        // where initial flush hit contention and retained S1,
+                        // then lookup succeeded for S2:
+                        let _ =
+                            account_fair_slice_update_inner(&mut p, 2_000_000, 2_000_000, TICK_NS, 0);
+                        // S1 MUST remain isolated in `pending_commit_*`, while
+                        // S2 is buffered separately in `unresolved_segs[0]`!
+                        assert_eq!(p.exec_ext().pending_commit_seq, seq_s1);
+                        assert_eq!(
+                            p.exec_ext().unresolved_weight_len,
+                            1,
+                            "mismatched (G, S2) execution must NOT fold into retained (G, S1) scalar accumulator (B21-04)"
+                        );
+                        assert_ne!(p.exec_ext().unresolved_segs[0].pub_seq, seq_s1);
+                    },
+                )
+                .expect("s2 commit weight 50 @ 1ms");
+            assert!(gen_s2 >= gen_s1);
+            {
+                let mut p = pcb_b21_4.lock();
+                let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                assert!(!p.exec_ext().has_unresolved_weight_work());
+                assert_eq!(
+                    p.eevdf.vruntime - vr_b21_4_0,
+                    5_000_000,
+                    "S1 abort (2ms@1024 = 2ms) + S2 commit (1ms@1024 + 1ms@512 = 3ms) must total exact 5ms (B21-04)"
+                );
+                assert_eq!(p.eevdf.weight, 512);
             }
         }
     }

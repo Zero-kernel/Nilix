@@ -1420,6 +1420,14 @@ struct WeightGenPubMonoSlot {
     pub_mono_ns: AtomicU64,
     pub_seq: AtomicU64,
     committed: AtomicU8,
+    /// Shadow of the immediately preceding committed entry overwritten while
+    /// a newer `gen + 256` publication is staged (`committed == 0`), so
+    /// lock-free readers never lose the prior committed timestamp before the
+    /// staged publication commits or rolls back (`B21-03`).
+    prev_gen: AtomicU64,
+    prev_pub_mono_ns: AtomicU64,
+    prev_pub_seq: AtomicU64,
+    prev_committed: AtomicU8,
 }
 
 impl WeightGenPubMonoSlot {
@@ -1430,6 +1438,10 @@ impl WeightGenPubMonoSlot {
             pub_mono_ns: AtomicU64::new(0),
             pub_seq: AtomicU64::new(0),
             committed: AtomicU8::new(0),
+            prev_gen: AtomicU64::new(0),
+            prev_pub_mono_ns: AtomicU64::new(0),
+            prev_pub_seq: AtomicU64::new(0),
+            prev_committed: AtomicU8::new(0),
         }
     }
 }
@@ -1519,6 +1531,14 @@ struct CgroupWeightHistorySlot {
     quota_active: AtomicU8,
     gens: [AtomicU64; WEIGHT_HIST_PER_CG_CAP],
     scales: [AtomicU32; WEIGHT_HIST_PER_CG_CAP],
+    /// Shadow of a committed ring entry temporarily evicted by an in-flight
+    /// Phase-1 staged publication (`staged_for_gen`), kept lock-free under
+    /// `slot.seq` until commit or rollback so staged accounting never treats a
+    /// reversible 9th-transition eviction as permanent history loss (`B21-03`).
+    staged_for_gen: AtomicU64,
+    staged_evicted_gen: AtomicU64,
+    staged_prev_evicted_max: AtomicU64,
+    staged_evicted_scale: AtomicU32,
 }
 
 impl CgroupWeightHistorySlot {
@@ -1534,6 +1554,10 @@ impl CgroupWeightHistorySlot {
             quota_active: AtomicU8::new(0),
             gens: [const { AtomicU64::new(0) }; WEIGHT_HIST_PER_CG_CAP],
             scales: [const { AtomicU32::new(0) }; WEIGHT_HIST_PER_CG_CAP],
+            staged_for_gen: AtomicU64::new(0),
+            staged_evicted_gen: AtomicU64::new(0),
+            staged_prev_evicted_max: AtomicU64::new(0),
+            staged_evicted_scale: AtomicU32::new(0),
         }
     }
 }
@@ -1848,6 +1872,18 @@ fn record_weight_gen_pub_mono_locked(
         let s = slot.seq.load(Ordering::Acquire);
         slot.seq.store(s.wrapping_add(1), Ordering::Release);
         core::sync::atomic::fence(Ordering::Release);
+        if !committed && prev.gen != 0 && prev.committed != 0 && prev.gen != gen {
+            slot.prev_gen.store(prev.gen, Ordering::Relaxed);
+            slot.prev_pub_mono_ns
+                .store(prev.pub_mono_ns, Ordering::Relaxed);
+            slot.prev_pub_seq.store(prev.pub_seq, Ordering::Relaxed);
+            slot.prev_committed.store(1, Ordering::Relaxed);
+        } else {
+            slot.prev_gen.store(0, Ordering::Relaxed);
+            slot.prev_pub_mono_ns.store(0, Ordering::Relaxed);
+            slot.prev_pub_seq.store(0, Ordering::Relaxed);
+            slot.prev_committed.store(0, Ordering::Relaxed);
+        }
         slot.gen.store(gen, Ordering::Relaxed);
         slot.pub_mono_ns.store(pub_mono_ns, Ordering::Relaxed);
         slot.pub_seq.store(pub_seq, Ordering::Relaxed);
@@ -1871,6 +1907,10 @@ fn restore_weight_gen_pub_mono_locked(gen: u64, pub_seq: u64, prev: PrevWeightGe
             slot.pub_mono_ns.store(prev.pub_mono_ns, Ordering::Relaxed);
             slot.pub_seq.store(prev.pub_seq, Ordering::Relaxed);
             slot.committed.store(prev.committed, Ordering::Relaxed);
+            slot.prev_gen.store(0, Ordering::Relaxed);
+            slot.prev_pub_mono_ns.store(0, Ordering::Relaxed);
+            slot.prev_pub_seq.store(0, Ordering::Relaxed);
+            slot.prev_committed.store(0, Ordering::Relaxed);
             slot.seq.store(s.wrapping_add(2), Ordering::Release);
         }
     });
@@ -1892,10 +1932,20 @@ fn read_weight_gen_pub_info_checked(gen: u64) -> Result<Option<(u64, u64, bool)>
         let mono = slot.pub_mono_ns.load(Ordering::Relaxed);
         let pub_seq = slot.pub_seq.load(Ordering::Relaxed);
         let committed = slot.committed.load(Ordering::Relaxed);
+        let pg = slot.prev_gen.load(Ordering::Relaxed);
+        let pmono = slot.prev_pub_mono_ns.load(Ordering::Relaxed);
+        let pseq = slot.prev_pub_seq.load(Ordering::Relaxed);
+        let pcom = slot.prev_committed.load(Ordering::Relaxed);
         core::sync::atomic::fence(Ordering::Acquire);
         let s2 = slot.seq.load(Ordering::Acquire);
         if s1 == s2 {
-            return Ok((g == gen).then_some((mono, pub_seq, committed != 0)));
+            if g == gen {
+                return Ok(Some((mono, pub_seq, committed != 0)));
+            }
+            if committed == 0 && pg == gen && pcom != 0 {
+                return Ok(Some((pmono, pseq, true)));
+            }
+            return Ok(None);
         }
         core::hint::spin_loop();
     }
@@ -2164,8 +2214,21 @@ fn record_weight_transition_locked(cgroup_id: CgroupId, gen: u64, new_scale: u64
             undo.len = idx + 1;
         }
     }
-    if cur_len >= WEIGHT_HIST_PER_CG_CAP && prev_gen > prev_evicted {
-        slot.evicted_max_gen.store(prev_gen, Ordering::Relaxed);
+    if cur_len >= WEIGHT_HIST_PER_CG_CAP {
+        slot.staged_for_gen.store(gen, Ordering::Relaxed);
+        slot.staged_evicted_gen.store(prev_gen, Ordering::Relaxed);
+        slot.staged_prev_evicted_max
+            .store(prev_evicted, Ordering::Relaxed);
+        slot.staged_evicted_scale
+            .store(prev_scale, Ordering::Relaxed);
+        if prev_gen > prev_evicted {
+            slot.evicted_max_gen.store(prev_gen, Ordering::Relaxed);
+        }
+    } else {
+        slot.staged_for_gen.store(0, Ordering::Relaxed);
+        slot.staged_evicted_gen.store(0, Ordering::Relaxed);
+        slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
+        slot.staged_evicted_scale.store(0, Ordering::Relaxed);
     }
     slot.gens[pos].store(gen, Ordering::Relaxed);
     slot.scales[pos].store(new_scale.min(u32::MAX as u64) as u32, Ordering::Relaxed);
@@ -2181,7 +2244,22 @@ fn record_weight_transition_locked(cgroup_id: CgroupId, gen: u64, new_scale: u64
 }
 
 fn clear_weight_hist_undo_locked() {
-    WEIGHT_HIST_UNDO.lock().len = 0;
+    let mut undo = WEIGHT_HIST_UNDO.lock();
+    for i in 0..undo.len {
+        let entry = undo.entries[i];
+        if (entry.prev_len as usize) >= WEIGHT_HIST_PER_CG_CAP {
+            let slot = &WEIGHT_HIST_SLOTS[entry.slot_idx as usize];
+            let s = slot.seq.load(Ordering::Acquire);
+            slot.seq.store(s.wrapping_add(1), Ordering::Release);
+            core::sync::atomic::fence(Ordering::Release);
+            slot.staged_for_gen.store(0, Ordering::Relaxed);
+            slot.staged_evicted_gen.store(0, Ordering::Relaxed);
+            slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
+            slot.staged_evicted_scale.store(0, Ordering::Relaxed);
+            slot.seq.store(s.wrapping_add(2), Ordering::Release);
+        }
+    }
+    undo.len = 0;
 }
 
 /// Restore every `WEIGHT_HIST_SLOTS` ring entry mutated during an aborted Phase-1
@@ -2202,6 +2280,10 @@ fn rollback_weight_hist_undo_locked() {
             .store(entry.prev_write_idx, Ordering::Relaxed);
         slot.evicted_max_gen
             .store(entry.prev_evicted_max_gen, Ordering::Relaxed);
+        slot.staged_for_gen.store(0, Ordering::Relaxed);
+        slot.staged_evicted_gen.store(0, Ordering::Relaxed);
+        slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
+        slot.staged_evicted_scale.store(0, Ordering::Relaxed);
         slot.seq.store(s.wrapping_add(2), Ordering::Release);
     }
 }
@@ -2234,6 +2316,10 @@ fn retire_cgroup_weight_history_locked(cgroup_id: CgroupId) {
                 slot.len.store(0, Ordering::Relaxed);
                 slot.write_idx.store(0, Ordering::Relaxed);
                 slot.quota_active.store(0, Ordering::Relaxed);
+                slot.staged_for_gen.store(0, Ordering::Relaxed);
+                slot.staged_evicted_gen.store(0, Ordering::Relaxed);
+                slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
+                slot.staged_evicted_scale.store(0, Ordering::Relaxed);
                 slot.seq.store(s.wrapping_add(2), Ordering::Release);
             }
             let tombs = WEIGHT_HIST_TOMBSTONES
@@ -2305,6 +2391,10 @@ pub fn try_collect_weight_transitions_after(
         }
         let cid = slot.cgroup_id.load(Ordering::Relaxed);
         let evicted_max = slot.evicted_max_gen.load(Ordering::Relaxed);
+        let staged_for_gen = slot.staged_for_gen.load(Ordering::Relaxed);
+        let staged_evicted_gen = slot.staged_evicted_gen.load(Ordering::Relaxed);
+        let staged_prev_evicted_max = slot.staged_prev_evicted_max.load(Ordering::Relaxed);
+        let staged_evicted_scale = slot.staged_evicted_scale.load(Ordering::Relaxed);
         let len = slot.len.load(Ordering::Relaxed);
         let write_idx = slot.write_idx.load(Ordering::Relaxed);
         let mut gens = [0u64; WEIGHT_HIST_PER_CG_CAP];
@@ -2321,11 +2411,38 @@ pub fn try_collect_weight_transitions_after(
         if cid != cgroup_id {
             return Err(());
         }
-        let mut complete = evicted_max <= after_gen;
+        let has_shadow =
+            staged_for_gen != 0 && staged_for_gen > up_to_gen && staged_evicted_gen != 0;
+        let effective_evicted_max = if has_shadow {
+            staged_prev_evicted_max
+        } else {
+            evicted_max
+        };
+        let mut complete = effective_evicted_max <= after_gen;
         let stored = (len as usize).min(WEIGHT_HIST_PER_CG_CAP);
         let oldest =
             ((write_idx as usize) + WEIGHT_HIST_PER_CG_CAP - stored) & (WEIGHT_HIST_PER_CG_CAP - 1);
         let mut count = 0usize;
+        if has_shadow && staged_evicted_gen > after_gen && staged_evicted_gen <= up_to_gen {
+            match read_weight_gen_pub_info_checked(staged_evicted_gen) {
+                Ok(Some((mono, _, true))) => {
+                    if count < out.len() {
+                        out[count] = WeightTransition {
+                            gen: staged_evicted_gen,
+                            pub_mono_ns: mono,
+                            new_scale: staged_evicted_scale as u64,
+                        };
+                        count += 1;
+                    } else {
+                        complete = false;
+                    }
+                }
+                Ok(_) => {
+                    complete = false;
+                }
+                Err(()) => return Err(()),
+            }
+        }
         for offset in 0..stored {
             let pos = (oldest + offset) & (WEIGHT_HIST_PER_CG_CAP - 1);
             let gen = gens[pos];
@@ -2391,6 +2508,9 @@ pub fn weight_transition_scale_at_gen(
             continue;
         }
         let cid = slot.cgroup_id.load(Ordering::Relaxed);
+        let staged_for_gen = slot.staged_for_gen.load(Ordering::Relaxed);
+        let staged_evicted_gen = slot.staged_evicted_gen.load(Ordering::Relaxed);
+        let staged_evicted_scale = slot.staged_evicted_scale.load(Ordering::Relaxed);
         let len = slot.len.load(Ordering::Relaxed);
         let write_idx = slot.write_idx.load(Ordering::Relaxed);
         let mut gens = [0u64; WEIGHT_HIST_PER_CG_CAP];
@@ -2406,6 +2526,9 @@ pub fn weight_transition_scale_at_gen(
         }
         if cid != cgroup_id {
             return Err(());
+        }
+        if staged_for_gen != 0 && staged_evicted_gen == target_gen {
+            return Ok(Some(staged_evicted_scale as u64));
         }
         let stored = (len as usize).min(WEIGHT_HIST_PER_CG_CAP);
         let oldest =
@@ -16882,8 +17005,8 @@ mod cgroup_kill_race_tests {
                     );
                     assert_eq!(
                         *in_hook_old.lock().unwrap(),
-                        None,
-                        "colliding staged gen g0+256 must temporarily overwrite g0 in the 256-entry ring"
+                        Some((mono0, seq0, true)),
+                        "colliding staged gen g0+256 must keep g0's committed timestamp visible via shadow fields until commit/rollback (B21-03)"
                     );
                     let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
                     if cpu_weight_generation() == sg - 1 {
