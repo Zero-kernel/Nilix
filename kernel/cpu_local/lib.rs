@@ -992,7 +992,7 @@ impl PerCpuData {
     /// Enter an IRQ handler context.
     #[inline]
     pub fn irq_enter(&self) {
-        self.irq_count.fetch_add(1, Ordering::Relaxed);
+        self.irq_count.fetch_add(1, Ordering::Release);
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
     }
 
@@ -1000,7 +1000,7 @@ impl PerCpuData {
     #[inline]
     pub fn irq_exit(&self) {
         core::sync::atomic::compiler_fence(Ordering::SeqCst);
-        let old = self.irq_count.fetch_sub(1, Ordering::Relaxed);
+        let old = self.irq_count.fetch_sub(1, Ordering::AcqRel);
         assert!(old > 0, "irq_exit called with count already 0");
     }
 
@@ -2054,6 +2054,17 @@ pub fn online_cpu_mask() -> u64 {
 #[inline]
 pub fn is_cpu_online(cpu_id: usize) -> bool {
     cpu_id < MAX_CPUS && (online_cpu_mask() & (1u64 << cpu_id)) != 0
+}
+
+/// Return whether `cpu_id` is currently executing inside a hard-IRQ handler
+/// (`irq_enter()` without a matching `irq_exit()`). Used by neighbour CPU
+/// lockup detection to distinguish genuine tickless `hlt` idle from a CPU
+/// woken by a non-timer IRQ that then wedged with `IF=0`.
+#[inline]
+pub fn is_cpu_in_irq(cpu_id: usize) -> bool {
+    PER_CPU_DATA
+        .get_cpu(cpu_id)
+        .is_some_and(|cpu| cpu.irq_count.load(Ordering::Acquire) > 0)
 }
 
 /// Compute the online mask after admitting one logical CPU.

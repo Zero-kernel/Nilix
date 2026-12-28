@@ -873,6 +873,71 @@ pub unsafe fn lapic_eoi() {
     }
 }
 
+/// Pure helper: compute `(register_offset, bit_mask)` in the LAPIC 256-bit
+/// In-Service Register (`ISR_BASE..=ISR_BASE+0x70`) for `vector`.
+#[inline]
+pub const fn lapic_isr_offset_and_mask(vector: u8) -> (u32, u32) {
+    let reg = lapic::ISR_BASE + (((vector as u32) >> 5) * 0x10);
+    let mask = 1u32 << (vector & 31);
+    (reg, mask)
+}
+
+/// Pure helper: given the 8 LAPIC ISR words (`ISR[0]` = vectors 0..31 through
+/// `ISR[7]` = vectors 224..255), return the highest vector `>= 32` currently
+/// marked in-service, or `None` if no external vector is in-service.
+#[inline]
+pub const fn highest_in_service_vector_from_isr(isr_words: &[u32; 8]) -> Option<u8> {
+    let mut idx = 7usize;
+    while idx >= 1 {
+        let word = isr_words[idx];
+        if word != 0 {
+            let bit = 31 - word.leading_zeros();
+            return Some(((idx as u32) * 32 + bit) as u8);
+        }
+        idx -= 1;
+    }
+    None
+}
+
+/// Return `true` iff the Local APIC is initialized and its In-Service Register
+/// bit for `vector` is currently set.
+///
+/// # Safety
+///
+/// Reads LAPIC MMIO or x2APIC ISR MSR; must run at CPL0.
+#[inline]
+pub unsafe fn lapic_is_vector_in_service(vector: u8) -> bool {
+    if !lapic_initialized() {
+        return false;
+    }
+    let (reg, mask) = lapic_isr_offset_and_mask(vector);
+    (lapic_read(reg) & mask) != 0
+}
+
+/// Return the highest external interrupt vector (`32..=255`) currently marked
+/// in-service in the Local APIC ISR, or `None` if LAPIC is uninitialized or
+/// has no external vector in-service (e.g. spurious or software `INT n`).
+///
+/// # Safety
+///
+/// Reads LAPIC MMIO or x2APIC ISR MSRs; must run at CPL0.
+#[inline]
+pub unsafe fn lapic_highest_in_service_vector() -> Option<u8> {
+    if !lapic_initialized() {
+        return None;
+    }
+    let mut words = [0u32; 8];
+    let mut idx = 7usize;
+    while idx >= 1 {
+        words[idx] = lapic_read(lapic::ISR_BASE + (idx as u32) * 0x10);
+        if words[idx] != 0 {
+            return highest_in_service_vector_from_isr(&words);
+        }
+        idx -= 1;
+    }
+    None
+}
+
 // ============================================================================
 // LAPIC Timer Functions
 // ============================================================================
@@ -2077,5 +2142,36 @@ mod tests {
         assert!(far_cycles <= MAX_TSC_DEADLINE_DELTA_CYCLES);
         let far_target = now_tsc.wrapping_add(far_cycles);
         assert!(!tsc_target_earlier(far_target, tick_target));
+    }
+
+    #[test]
+    fn lapic_isr_offset_and_highest_vector_decoding() {
+        assert_eq!(lapic_isr_offset_and_mask(32), (lapic::ISR_BASE + 0x10, 1));
+        assert_eq!(
+            lapic_isr_offset_and_mask(39),
+            (lapic::ISR_BASE + 0x10, 1u32 << 7)
+        );
+        assert_eq!(
+            lapic_isr_offset_and_mask(47),
+            (lapic::ISR_BASE + 0x10, 1u32 << 15)
+        );
+        assert_eq!(
+            lapic_isr_offset_and_mask(0xFF),
+            (lapic::ISR_BASE + 0x70, 1u32 << 31)
+        );
+        // x2APIC ISR MSRs cover 0x810..=0x817.
+        assert_eq!(x2apic_msr_for_offset(lapic::ISR_BASE), 0x810);
+        assert_eq!(x2apic_msr_for_offset(lapic::ISR_BASE + 0x70), 0x817);
+
+        let empty = [0u32; 8];
+        assert_eq!(highest_in_service_vector_from_isr(&empty), None);
+        // Low exception word (0..31) is ignored; external vectors 32..=255 are decoded highest-first.
+        let low_only = [0xFFFF_FFFF, 0, 0, 0, 0, 0, 0, 0];
+        assert_eq!(highest_in_service_vector_from_isr(&low_only), None);
+        let mut with_vecs = [0u32; 8];
+        with_vecs[1] = 1u32 << 7; // vector 39
+        assert_eq!(highest_in_service_vector_from_isr(&with_vecs), Some(39));
+        with_vecs[6] = 1u32 << 2; // vector 194 (0xC2)
+        assert_eq!(highest_in_service_vector_from_isr(&with_vecs), Some(194));
     }
 }

@@ -22,7 +22,7 @@ use spin::Mutex;
 use x86_64::structures::paging::{
     FrameAllocator as _, FrameDeallocator as _, Page, PageTableFlags, PhysFrame, Size4KiB,
 };
-use x86_64::VirtAddr;
+use x86_64::{PhysAddr, VirtAddr};
 
 use crate::owner_lock::OwnerCpuMutex;
 use crate::process::{
@@ -1556,6 +1556,7 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
         let pass_start = cur;
         let mut changed = false;
         let mut last_is_current_as = false;
+        let mut last_root_phys: u64 = 0;
         let pass = 'pass: {
             let Some(expected_mm) = st.owner_mm.upgrade() else {
                 break 'pass WpPassOutcome::Err(SyscallError::ESRCH);
@@ -1572,6 +1573,7 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                 let is_current_as =
                     is_current_address_space(proc.memory_space, proc.user_memory_space);
                 last_is_current_as = is_current_as;
+                last_root_phys = root_phys;
                 let mm = proc.mm.lock();
                 if mm.mm_exec_gen != st.owner_mm_gen {
                     WpPassOutcome::Err(SyscallError::ESRCH)
@@ -1759,7 +1761,11 @@ fn handle_uffd_writeprotect(st: &Arc<UserfaultfdState>, arg: u64) -> SyscallResu
                     cur - pass_start,
                 );
             } else {
-                mm::tlb_shootdown::flush_all_address_spaces();
+                mm::tlb_shootdown::flush_address_space_range(
+                    PhysAddr::new(last_root_phys),
+                    VirtAddr::new(pass_start as u64),
+                    cur - pass_start,
+                );
             }
         }
         if cur > pass_start && cur < end {
@@ -1855,7 +1861,7 @@ fn unregister_owned_ranges(
     let expected_mm = st.owner_mm.upgrade().ok_or(SyscallError::ESRCH)?;
     let mut cursor = start;
     loop {
-        let (base, next, changed, current) = {
+        let (base, next, changed, current, root_phys) = {
             let proc = process.lock();
             if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
                 || proc.memory_space == 0
@@ -1886,13 +1892,18 @@ fn unregister_owned_ranges(
                 next,
                 changed,
                 is_current_address_space(proc.memory_space, proc.user_memory_space),
+                proc.memory_space as u64,
             )
         };
         if changed {
             if current {
                 mm::tlb_shootdown::flush_current_as_range(VirtAddr::new(base as u64), next - base);
             } else {
-                mm::tlb_shootdown::flush_all_address_spaces();
+                mm::tlb_shootdown::flush_address_space_range(
+                    PhysAddr::new(root_phys),
+                    VirtAddr::new(base as u64),
+                    next - base,
+                );
             }
         }
         cursor = next;
