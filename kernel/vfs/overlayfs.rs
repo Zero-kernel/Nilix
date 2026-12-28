@@ -3490,6 +3490,15 @@ impl FileSystem for OverlayFs {
             || self.lowers.as_slice().iter().any(|l| l.fs.is_loop_backed())
     }
 
+    fn visit_backing_block_devices(&self, visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {
+        if let Some(ref u) = self.upper {
+            u.fs.visit_backing_block_devices(visit);
+        }
+        for l in self.lowers.as_slice() {
+            l.fs.visit_backing_block_devices(visit);
+        }
+    }
+
     fn overlay_stack_depth(&self) -> u8 {
         self.stack_depth
     }
@@ -5745,6 +5754,21 @@ impl Inode for OverlayInode {
             .upper
             .as_ref()
             .is_some_and(|u| u.has_writable_shared_mappings())
+    }
+
+    fn resolve_loop_backing_inode(
+        &self,
+        writable: bool,
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        if self.file_type != FileType::Regular {
+            return Err(FsError::Invalid);
+        }
+        if writable {
+            let fs = self.upgrade_fs()?;
+            Ok(Some(fs.copy_up_data_standalone(self, false)?))
+        } else {
+            Ok(Some(self.data_backing()?))
+        }
     }
 
     fn as_any(&self) -> &dyn Any {

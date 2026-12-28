@@ -2901,6 +2901,12 @@ pub struct RamFsInode {
     /// updated under `self.meta.write()` in `setattr()` for zero-lock directory
     /// traversal DAC checks (`dac_meta()`).
     dac_perm: core::sync::atomic::AtomicU16,
+    /// Active loop-device residency pins (`u16` fits in existing sub-word
+    /// alignment padding so `size_of::<RamFsInode>()` stays unchanged).
+    /// While non-zero, `swap_out_cold_pages` skips this inode so stacked
+    /// filesystem -> DM -> loop I/O beneath spinlocks can never recurse into
+    /// `swap_in_kernel_page`.
+    loop_backing_pins: core::sync::atomic::AtomicU16,
     dac_uid_gid: AtomicU64,
     /// Cached millisecond timestamp of the last `write_at` metadata update
     /// (`u64::MAX` = invalidated) so same-ms in-place overwrites skip `meta.write()`.
@@ -3465,6 +3471,7 @@ impl RamFsInode {
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -3532,6 +3539,7 @@ impl RamFsInode {
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -3586,6 +3594,7 @@ impl RamFsInode {
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(meta),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -3733,6 +3742,7 @@ impl RamFsInode {
         if target == 0
             || self.has_cached_pages.load(Ordering::Acquire)
             || self.writable_shared_maps.load(Ordering::Acquire) > 0
+            || self.loop_backing_pins.load(Ordering::Acquire) > 0
             || kernel_core::swap::is_active_swap_inode(self.fs_id, self.ino)
         {
             return (0, 0);
@@ -3750,6 +3760,7 @@ impl RamFsInode {
         while swapped < target {
             if self.has_cached_pages.load(Ordering::Acquire)
                 || self.writable_shared_maps.load(Ordering::Acquire) > 0
+                || self.loop_backing_pins.load(Ordering::Acquire) > 0
             {
                 break;
             }
@@ -3810,6 +3821,7 @@ impl RamFsInode {
                 let still_eligible = self.swap_write_seq.load(Ordering::Acquire) == seq
                     && !self.has_cached_pages.load(Ordering::Acquire)
                     && self.writable_shared_maps.load(Ordering::Acquire) == 0
+                    && self.loop_backing_pins.load(Ordering::Acquire) == 0
                     && state
                         .pages
                         .get(&idx)
@@ -3888,6 +3900,61 @@ impl RamFsInode {
         Ok(recalled)
     }
 
+    #[cfg(not(any(test, feature = "host_harness")))]
+    fn recall_all_swapped_pages(&self) -> Result<(), FsError> {
+        let NodeKind::File { state: state_lock } = &self.kind else {
+            return Ok(());
+        };
+        let mut again_retries = 0u32;
+        let mut next_cursor: Option<u64> = Some(0);
+        while let Some(lo) = next_cursor {
+            if self.swapped_pages.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            Self::check_fatal_signal()?;
+            let next_idx = {
+                let state = state_lock.read();
+                let mut found = None;
+                let mut last_seen = None;
+                for (&idx, page) in state.pages.range(lo..) {
+                    last_seen = Some(idx);
+                    if page.swapped_info().is_some() {
+                        found = Some(idx);
+                        break;
+                    }
+                }
+                next_cursor = last_seen.and_then(|k| k.checked_add(1));
+                found
+            };
+            let Some(idx) = next_idx else {
+                break;
+            };
+            match self.swap_in_single_page(idx) {
+                Ok(()) => {
+                    again_retries = 0;
+                    kernel_core::scheduler_hook::cond_resched();
+                }
+                Err(FsError::Again) => {
+                    again_retries = again_retries.saturating_add(1);
+                    if again_retries > 64 {
+                        return Err(FsError::Again);
+                    }
+                    // Retry the same page index after yielding and checking signals.
+                    next_cursor = Some(idx);
+                    kernel_core::scheduler_hook::cond_resched();
+                    Self::check_fatal_signal()?;
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn loop_backing_pin_count(&self) -> u32 {
+        u32::from(self.loop_backing_pins.load(Ordering::Acquire))
+    }
+
     /// Create an anonymous `memfd_create(2)` regular-file inode with sealing state.
     pub fn new_memfd(
         fs_id: u64,
@@ -3925,6 +3992,7 @@ impl RamFsInode {
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -3979,6 +4047,7 @@ impl RamFsInode {
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -4030,6 +4099,7 @@ impl RamFsInode {
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -4092,6 +4162,7 @@ impl RamFsInode {
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -4161,6 +4232,7 @@ impl RamFsInode {
             write_count: core::sync::atomic::AtomicI32::new(0),
             meta: RwLock::new(Meta::new(mode, uid, gid)),
             dac_perm: core::sync::atomic::AtomicU16::new(mode.perm),
+            loop_backing_pins: core::sync::atomic::AtomicU16::new(0),
             dac_uid_gid: AtomicU64::new(((uid as u64) << 32) | (gid as u64)),
             cached_write_ms: AtomicU64::new(u64::MAX),
             swapped_pages: AtomicU32::new(0),
@@ -6506,6 +6578,37 @@ impl Inode for RamFsInode {
 
     fn is_write_denied(&self) -> bool {
         self.write_count.load(Ordering::SeqCst) < 0
+    }
+
+    fn pin_resident_for_loop(&self) -> Result<bool, FsError> {
+        let NodeKind::File { state: state_lock } = &self.kind else {
+            return Ok(false);
+        };
+        self.loop_backing_pins
+            .fetch_update(Ordering::SeqCst, Ordering::Acquire, |c| c.checked_add(1))
+            .map_err(|_| FsError::Busy)?;
+        // Synchronize with any concurrent `swap_out_cold_pages` commit section
+        // (which checks `loop_backing_pins == 0` under `state_lock.write()`
+        // before installing `RamFsPage::Swapped`).
+        {
+            let _barrier = state_lock.write();
+        }
+        #[cfg(not(any(test, feature = "host_harness")))]
+        {
+            if let Err(err) = self.recall_all_swapped_pages() {
+                self.unpin_resident_for_loop();
+                return Err(err);
+            }
+        }
+        Ok(true)
+    }
+
+    fn unpin_resident_for_loop(&self) {
+        let _ = self
+            .loop_backing_pins
+            .fetch_update(Ordering::SeqCst, Ordering::Acquire, |c| {
+                Some(c.saturating_sub(1))
+            });
     }
 
     fn try_mmap_shared_attach(&self, writable: bool) -> Result<(), FsError> {
