@@ -119,6 +119,38 @@ fn meta_has_overflow_2m(slot: &AtomicU64) -> bool {
 }
 
 #[inline]
+fn meta_word_has_lru_state(word: u64) -> bool {
+    (word & META_FLAG_ACCOUNTED_4K) != 0 || ((word >> META_ANON_2M_SHIFT) & META_ANON_2M_MASK) != 0
+}
+
+#[derive(Clone, Copy)]
+enum RemoveOutcome {
+    RemovedMain(u8),
+    RemovedOverflow(u8),
+    Missing,
+}
+
+impl RemoveOutcome {
+    #[inline]
+    fn is_removed(self) -> bool {
+        !matches!(self, Self::Missing)
+    }
+
+    #[inline]
+    fn is_main(self) -> bool {
+        matches!(self, Self::RemovedMain(_))
+    }
+
+    #[inline]
+    fn flags(self) -> Option<u8> {
+        match self {
+            Self::RemovedMain(f) | Self::RemovedOverflow(f) => Some(f),
+            Self::Missing => None,
+        }
+    }
+}
+
+#[inline]
 fn meta_has_untracked_overflow(slot: &AtomicU64) -> bool {
     (slot.load(Ordering::Acquire) & META_FLAG_UNTRACKED_OVERFLOW) != 0
 }
@@ -1027,6 +1059,17 @@ fn sync_lru_after_insert_locked(
     None
 }
 
+/// Record a reverse-mapping insertion into `phys_shard` and update per-frame
+/// `ANON_MAPCOUNT` metadata.
+///
+/// Contract: production callers install one hardware PTE and call `rmap_add`
+/// once (never retrying on `false`). For resilience against explicit retries,
+/// `overflow_cache` deduplicates retries idempotently up to
+/// `RMAP_OVERFLOW_CACHE_PER_SHARD` entries per shard. Once `overflow_cache`
+/// itself saturates (`META_FLAG_UNTRACKED_OVERFLOW`), retrying an uncached
+/// tuple conservatively increments the anonymous count until authoritative
+/// `rmap_remove_all_for_frame` or physical frame release (`rmap_reconcile_frame_on_free`)
+/// clears any residual accounting.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn record_insert_into_shard_and_meta(
@@ -1102,7 +1145,7 @@ fn remove_one_locked(
     meta_phys: Option<&AtomicU64>,
     meta_head: Option<&AtomicU64>,
     phys_shard: &mut RmapShard,
-) -> (Option<u8>, Option<bool>) {
+) -> (RemoveOutcome, Option<bool>) {
     let had_huge_before = if phys_aligned == huge_head {
         match meta_head {
             Some(m) => meta_has_anon_2m(m),
@@ -1116,14 +1159,14 @@ fn remove_one_locked(
         None => phys_shard.has_accounted_4k(phys_aligned),
     };
     let mut overflow_anon_debited = false;
-    let removed_flags = match phys_shard.remove(phys_aligned, as_id, va_aligned) {
+    let outcome = match phys_shard.remove(phys_aligned, as_id, va_aligned) {
         RemoveResult::Removed { flags } => {
             if let Some(m) = meta_phys {
                 let (d4, d2) =
                     flag_anon_class(phys_aligned, huge_head, flags & RMAP_PUBLIC_FLAG_MASK);
                 meta_adjust_counts(m, -d4, -d2);
             }
-            Some(flags)
+            RemoveOutcome::RemovedMain(flags)
         }
         RemoveResult::Missing {
             tracked_anon_4k,
@@ -1142,28 +1185,33 @@ fn remove_one_locked(
                         meta_adjust_counts(m, -d4, -d2);
                         overflow_anon_debited = true;
                     }
-                } else if verified_anon_fallback && meta_has_untracked_overflow(m) {
-                    // Only debit when the caller authoritatively certifies this
-                    // removal corresponds to an anonymous mapping AND this frame
-                    // previously saturated even the overflow-identity cache.
-                    // Unverified misses (unrelated tuples, duplicate removals,
-                    // or file-backed misses) NEVER debit live anon residency.
-                    if is_huge_hint && phys_aligned == huge_head {
-                        if meta_anon_2m_count(m) > tracked_anon_2m {
-                            meta_adjust_counts(m, 0, -1);
+                    RemoveOutcome::RemovedOverflow(ovf_flags)
+                } else {
+                    if verified_anon_fallback && meta_has_untracked_overflow(m) {
+                        // Only debit when the caller authoritatively certifies this
+                        // removal corresponds to an observed live PTE teardown AND
+                        // this frame previously saturated even `overflow_cache`.
+                        // Unverified misses (unrelated tuples, duplicate removals,
+                        // or file-backed misses) NEVER debit live anon residency.
+                        if is_huge_hint && phys_aligned == huge_head {
+                            if meta_anon_2m_count(m) > tracked_anon_2m {
+                                meta_adjust_counts(m, 0, -1);
+                                overflow_anon_debited = true;
+                            }
+                        } else if meta_anon_4k_count(m) > tracked_anon_4k {
+                            meta_adjust_counts(m, -1, 0);
                             overflow_anon_debited = true;
                         }
-                    } else if meta_anon_4k_count(m) > tracked_anon_4k {
-                        meta_adjust_counts(m, -1, 0);
-                        overflow_anon_debited = true;
                     }
+                    RemoveOutcome::Missing
                 }
+            } else {
+                RemoveOutcome::Missing
             }
-            None
         }
     };
     let mut reconcile_after: Option<bool> = None;
-    if sync_global_lru && (removed_flags.is_some() || overflow_anon_debited) {
+    if sync_global_lru && (outcome.is_removed() || overflow_anon_debited) {
         if phys_aligned == huge_head {
             let has_huge_after = match meta_head {
                 Some(m) => meta_has_anon_2m(m),
@@ -1201,7 +1249,7 @@ fn remove_one_locked(
             }
         }
     }
-    (removed_flags, reconcile_after)
+    (outcome, reconcile_after)
 }
 
 /// Packed `split_state` layout: lower 16 bits hold the count of active
@@ -1685,13 +1733,25 @@ impl RmapTable {
         vas: &[usize],
         sync_global_lru: bool,
     ) -> usize {
+        self.remove_batch_4k_with_policy_internal(as_id, phys_addrs, vas, false, sync_global_lru)
+    }
+
+    fn remove_batch_4k_with_policy_internal(
+        &self,
+        as_id: u64,
+        phys_addrs: &[u64],
+        vas: &[usize],
+        verified_anon_fallback: bool,
+        sync_global_lru: bool,
+    ) -> usize {
         const CHUNK: usize = 16;
         let len = phys_addrs.len().min(vas.len());
         let mut total_removed = 0usize;
         let mut offset = 0usize;
         while offset < len {
             let end = (offset + CHUNK).min(len);
-            let mut chunk_removed = 0usize;
+            let mut chunk_removed_main = 0usize;
+            let mut chunk_removed_total = 0usize;
             let mut reconcile_pending = [(0u64, false); CHUNK];
             let mut reconcile_len = 0usize;
 
@@ -1716,7 +1776,7 @@ impl RmapTable {
                                 as_id,
                                 va_aligned,
                                 false,
-                                false,
+                                verified_anon_fallback,
                                 sync_global_lru,
                                 meta_phys,
                                 meta_head,
@@ -1728,8 +1788,11 @@ impl RmapTable {
                         reconcile_pending[reconcile_len] = (huge_head, active_hint);
                         reconcile_len += 1;
                     }
-                    if rem.is_some() {
-                        chunk_removed += 1;
+                    if rem.is_removed() {
+                        chunk_removed_total += 1;
+                        if rem.is_main() {
+                            chunk_removed_main += 1;
+                        }
                     }
                 }
             });
@@ -1737,12 +1800,14 @@ impl RmapTable {
             for &(huge_head, active_hint) in &reconcile_pending[..reconcile_len] {
                 self.reconcile_block_subpages_lru(huge_head, active_hint);
             }
-            if chunk_removed > 0 {
+            if chunk_removed_main > 0 {
                 self.active_entries
-                    .fetch_sub(chunk_removed, Ordering::Relaxed);
+                    .fetch_sub(chunk_removed_main, Ordering::Relaxed);
+            }
+            if chunk_removed_total > 0 {
                 self.removals
-                    .fetch_add(chunk_removed as u64, Ordering::Relaxed);
-                total_removed += chunk_removed;
+                    .fetch_add(chunk_removed_total as u64, Ordering::Relaxed);
+                total_removed += chunk_removed_total;
             }
             offset = end;
         }
@@ -1777,7 +1842,7 @@ impl RmapTable {
         let meta_phys = self.meta_slot_for(phys_aligned, sync_global_lru);
         let meta_head = self.meta_slot_for(huge_head, sync_global_lru);
 
-        let (removed, reconcile_after) =
+        let (outcome, reconcile_after) =
             with_two_shard_locks(&self.shards, idx_phys, idx_head, |phys_shard, _head_opt| {
                 remove_one_locked(
                     phys_aligned,
@@ -1795,11 +1860,13 @@ impl RmapTable {
         if let Some(active_hint) = reconcile_after {
             self.reconcile_block_subpages_lru(huge_head, active_hint);
         }
-        if removed.is_some() {
+        if outcome.is_main() {
             self.active_entries.fetch_sub(1, Ordering::Relaxed);
+        }
+        if outcome.is_removed() {
             self.removals.fetch_add(1, Ordering::Relaxed);
         }
-        removed
+        outcome.flags()
     }
 
     fn remove_all_internal(&self, phys_addr: u64, sync_global_lru: bool) -> (usize, bool) {
@@ -2313,6 +2380,13 @@ impl RmapTable {
 /// Global kernel physical reverse-mapping table (`.bss`, zero heap).
 static KERNEL_RMAP: RmapTable = RmapTable::new_kernel();
 
+/// Register a reverse mapping `(phys_addr, as_id, va, flags)` in `KERNEL_RMAP`.
+///
+/// Contract: callers install one hardware PTE and register it once (never
+/// retrying `rmap_add` when it returns `false` on shard saturation; anonymous
+/// residency is still accounted in per-frame `ANON_MAPCOUNT` + `GLOBAL_LRU`,
+/// and `overflow_cache` deduplicates up to `RMAP_OVERFLOW_CACHE_PER_SHARD`
+/// overflowed identities per shard).
 #[inline]
 pub fn rmap_add(phys_addr: u64, as_id: u64, va: usize, flags: u8) -> bool {
     KERNEL_RMAP
@@ -2320,10 +2394,29 @@ pub fn rmap_add(phys_addr: u64, as_id: u64, va: usize, flags: u8) -> bool {
         .is_ok()
 }
 
+/// Conservative reverse-mapping removal for `(phys_addr, as_id, va)`.
+/// Removes exact hits in the main shard or `overflow_cache` and returns `true`;
+/// never debits live anonymous residency on an uncached miss.
 #[inline]
 pub fn rmap_remove(phys_addr: u64, as_id: u64, va: usize) -> bool {
     KERNEL_RMAP
         .remove_internal(phys_addr, as_id, va, false, true)
+        .is_some()
+}
+
+/// Authoritative PTE-teardown reverse-mapping removal for a 4 KiB mapping
+/// `(phys_addr, as_id, va)`.
+///
+/// Precondition: MUST ONLY be called immediately after atomically clearing or
+/// replacing a verified live user PTE referencing `phys_addr` at `(as_id, va)`
+/// (never speculatively or twice for the same PTE). When a frame previously
+/// saturated both the main shard and `overflow_cache` (`META_FLAG_UNTRACKED_OVERFLOW`),
+/// this allows exact anonymous mapcount and `GLOBAL_LRU` debiting during live
+/// PTE teardown even before the physical frame is freed.
+#[inline]
+pub fn rmap_remove_pte(phys_addr: u64, as_id: u64, va: usize) -> bool {
+    KERNEL_RMAP
+        .remove_with_policy_internal(phys_addr, as_id, va, false, true, true)
         .is_some()
 }
 
@@ -2333,19 +2426,33 @@ pub fn rmap_clone_from_parent_batch(parent_as_id: u64, child_as_id: u64, items: 
     KERNEL_RMAP.clone_from_parent_batch_internal(parent_as_id, child_as_id, items, true);
 }
 
-/// Batched 4 KiB reverse-mapping removal for address-space teardown against `KERNEL_RMAP`.
+/// Conservative batched 4 KiB reverse-mapping removal against `KERNEL_RMAP`.
 #[inline]
 pub fn rmap_remove_batch_4k(as_id: u64, phys_addrs: &[u64], vas: &[usize]) -> usize {
     KERNEL_RMAP.remove_batch_4k_internal(as_id, phys_addrs, vas, true)
 }
 
-/// Remove a 2 MiB huge-page reverse mapping `(base_phys, as_id, va_2m)`.
-/// Passing the huge-page hint lets per-frame anonymous mapcount accounting
-/// debit the 2 MiB refcount cleanly even if the rmap shard previously overflowed.
+/// Authoritative batched 4 KiB reverse-mapping removal for verified live-PTE
+/// address-space teardown against `KERNEL_RMAP` (see [`rmap_remove_pte`]).
+#[inline]
+pub fn rmap_remove_pte_batch_4k(as_id: u64, phys_addrs: &[u64], vas: &[usize]) -> usize {
+    KERNEL_RMAP.remove_batch_4k_with_policy_internal(as_id, phys_addrs, vas, true, true)
+}
+
+/// Conservative 2 MiB huge-page reverse-mapping removal `(base_phys, as_id, va_2m)`.
 #[inline]
 pub fn rmap_remove_huge_2m(base_phys: u64, as_id: u64, va_2m: usize) -> bool {
     KERNEL_RMAP
         .remove_internal(base_phys, as_id, va_2m, true, true)
+        .is_some()
+}
+
+/// Authoritative PTE-teardown removal for a verified live 2 MiB huge PDE
+/// `(base_phys, as_id, va_2m)` (see [`rmap_remove_pte`]).
+#[inline]
+pub fn rmap_remove_pte_huge_2m(base_phys: u64, as_id: u64, va_2m: usize) -> bool {
+    KERNEL_RMAP
+        .remove_with_policy_internal(base_phys, as_id, va_2m, true, true, true)
         .is_some()
 }
 
@@ -2416,15 +2523,150 @@ pub fn rmap_mapping_count_checked(phys_addr: u64) -> RmapCountResult {
     KERNEL_RMAP.mapping_count_checked(phys_addr)
 }
 
+/// Return `true` if any page in `[base_phys, base_phys + pages * 4096)` has
+/// non-zero per-frame `ANON_MAPCOUNT` metadata requiring shard/LRU
+/// reconciliation before re-exposure. Lock-free and safe under `GLOBAL_BUDDY`.
+#[inline]
+pub(crate) fn rmap_frame_range_needs_reconcile(base_phys: u64, pages: usize) -> bool {
+    if (base_phys & 0xfff) != 0 || pages == 0 {
+        return false;
+    }
+    for i in 0..pages {
+        let Some(offset) = (i as u64).checked_mul(4096) else {
+            break;
+        };
+        let Some(phys) = base_phys.checked_add(offset) else {
+            break;
+        };
+        if let Some(slot) = crate::memory::anon_mapcount_slot_for_phys(phys) {
+            if slot.load(Ordering::Acquire) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Return `true` if any page in `[base_phys, base_phys + pages * 4096)` carries
+/// active `GLOBAL_LRU` accounting state (`META_FLAG_ACCOUNTED_4K` or `anon_2m > 0`)
+/// that cannot be drained in a strictly nonblocking context.
+#[inline]
+pub(crate) fn rmap_frame_range_has_lru_state(base_phys: u64, pages: usize) -> bool {
+    if (base_phys & 0xfff) != 0 || pages == 0 {
+        return false;
+    }
+    for i in 0..pages {
+        let Some(offset) = (i as u64).checked_mul(4096) else {
+            break;
+        };
+        let Some(phys) = base_phys.checked_add(offset) else {
+            break;
+        };
+        if let Some(slot) = crate::memory::anon_mapcount_slot_for_phys(phys) {
+            if meta_word_has_lru_state(slot.load(Ordering::Acquire)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Strictly nonblocking, all-or-nothing reconciliation for exclusive-ownership
+/// direct buddy frees outside `GLOBAL_BUDDY`.
+///
+/// Acquires all affected `KERNEL_RMAP` shards in ascending order via `try_lock`
+/// before mutating any state. Returns `false` with zero mutations if any shard
+/// is contended or any frame carries active `GLOBAL_LRU` state (`ACCOUNTED_4K`
+/// or `anon_2m > 0`), allowing the caller to roll back and fail closed with
+/// `FreeError::Busy`.
+pub(crate) fn rmap_try_reconcile_frame_on_free_nonblocking(base_phys: u64, pages: usize) -> bool {
+    if (base_phys & 0xfff) != 0 || pages == 0 {
+        return true;
+    }
+    with_irqs_disabled(|| {
+        let mut shard_mask = 0u32;
+        for i in 0..pages {
+            let Some(offset) = (i as u64).checked_mul(4096) else {
+                break;
+            };
+            let Some(phys) = base_phys.checked_add(offset) else {
+                break;
+            };
+            if let Some(slot) = crate::memory::anon_mapcount_slot_for_phys(phys) {
+                let word = slot.load(Ordering::Acquire);
+                if word == 0 {
+                    continue;
+                }
+                if meta_word_has_lru_state(word) {
+                    return false;
+                }
+                shard_mask |= 1u32 << RmapTable::shard_idx(phys);
+            }
+        }
+        if shard_mask == 0 {
+            return true;
+        }
+        let mut guards: [Option<spin::MutexGuard<'_, RmapShard>>; RMAP_SHARDS] =
+            [const { None }; RMAP_SHARDS];
+        let mut rem = shard_mask;
+        while rem != 0 {
+            let s = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            let Some(guard) = KERNEL_RMAP.shards[s].0.try_lock() else {
+                return false;
+            };
+            guards[s] = Some(guard);
+        }
+        for i in 0..pages {
+            let Some(offset) = (i as u64).checked_mul(4096) else {
+                break;
+            };
+            let Some(phys) = base_phys.checked_add(offset) else {
+                break;
+            };
+            if let Some(slot) = crate::memory::anon_mapcount_slot_for_phys(phys) {
+                if meta_word_has_lru_state(slot.load(Ordering::Acquire)) {
+                    return false;
+                }
+            }
+        }
+        let mut removed_main = 0usize;
+        for i in 0..pages {
+            let Some(offset) = (i as u64).checked_mul(4096) else {
+                break;
+            };
+            let Some(phys) = base_phys.checked_add(offset) else {
+                break;
+            };
+            if let Some(slot) = crate::memory::anon_mapcount_slot_for_phys(phys) {
+                if slot.load(Ordering::Acquire) == 0 {
+                    continue;
+                }
+                let s = RmapTable::shard_idx(phys);
+                if let Some(shard) = guards[s].as_deref_mut() {
+                    let (rem_main, _) = shard.remove_all_for_frame(phys);
+                    removed_main += rem_main;
+                }
+                slot.store(0, Ordering::Release);
+            }
+        }
+        drop(guards);
+        if removed_main > 0 {
+            KERNEL_RMAP
+                .active_entries
+                .fetch_sub(removed_main, Ordering::Relaxed);
+            KERNEL_RMAP
+                .removals
+                .fetch_add(removed_main as u64, Ordering::Relaxed);
+        }
+        true
+    })
+}
+
 /// Lock-free cleanup of sticky per-frame rmap overflow bits
 /// (`META_FLAG_OVERFLOW_4K`, `META_FLAG_OVERFLOW_2M`, and
-/// `META_FLAG_UNTRACKED_OVERFLOW`) for buddy-locked or nonblocking free paths
-/// while physical frames are exclusively owned before re-exposure.
-///
-/// Rejects misaligned `base_phys` and `pages == 0` without mutating any frame.
-/// Also clears any stale non-LRU-accounted 4 KiB count if neither
-/// `META_FLAG_ACCOUNTED_4K` nor `anon_2m` is active, without taking any rmap
-/// or LRU locks.
+/// `META_FLAG_UNTRACKED_OVERFLOW`) for standalone direct `BuddyAllocator` free
+/// paths where `GLOBAL_BUDDY` is already held and no LRU state is present.
 #[inline]
 pub(crate) fn rmap_clear_frame_overflow_on_free(base_phys: u64, pages: usize) {
     if (base_phys & 0xfff) != 0 || pages == 0 {
@@ -2444,9 +2686,11 @@ pub(crate) fn rmap_clear_frame_overflow_on_free(base_phys: u64, pages: usize) {
             }
             let _ = slot.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
                 let cleared_flags = cur & !META_CLEAR_ON_FREE_FLAGS;
-                let has_lru_state = (cleared_flags & META_FLAG_ACCOUNTED_4K) != 0
-                    || ((cleared_flags >> META_ANON_2M_SHIFT) & META_ANON_2M_MASK) != 0;
-                let next = if has_lru_state { cleared_flags } else { 0 };
+                let next = if meta_word_has_lru_state(cleared_flags) {
+                    cleared_flags
+                } else {
+                    0
+                };
                 (next != cur).then_some(next)
             });
         }
@@ -2497,9 +2741,11 @@ mod tests {
     use super::*;
 
     // Thread-local test mapcount zones still publish anonymous residency into
-    // `GLOBAL_LRU`. Centralize every synthetic zone base/size and assert
-    // pairwise interval disjointness at compile time so parallel tests never
-    // count or evict each other's entries.
+    // `GLOBAL_LRU`. Centralize every `rmap.rs` synthetic zone base/size and
+    // assert pairwise interval disjointness at compile time so parallel tests
+    // never count or evict each other's entries. (Buddy allocator tests use
+    // private pools/allocators, and the HugeTLB hosted test dynamically
+    // allocates synthetic 2 MiB spans serialized under `GLOBAL_LRU_TEST_LOCK`.)
     const OVERFLOW_ZONE_BASE: u64 = 0x1000_0000;
     const OVERFLOW_ZONE_PAGES: usize = 40_000;
     const BATCH_ZONE_BASE: u64 = 0x1A00_0000;
@@ -2512,12 +2758,14 @@ mod tests {
     const HUGE_SPLIT_ZONE_PAGES: usize = 40_000;
     const STANDALONE_ZONE_BASE: u64 = 0x6000_0000;
     const STANDALONE_ZONE_PAGES: usize = 40_000;
-    const SATURATION_ZONE_BASE: u64 = 0x9000_0000;
-    const SATURATION_ZONE_PAGES: usize = 1024;
+    const SATURATION_ZONE_BASE: u64 = 0x90E0_0000;
+    const SATURATION_ZONE_PAGES: usize = 1536;
     const RETRY_ZONE_BASE: u64 = 0xA000_0000;
     const RETRY_ZONE_PAGES: usize = 40_000;
     const MIXED_BOUNDARY_ZONE_BASE: u64 = 0xB000_0000;
     const MIXED_BOUNDARY_ZONE_PAGES: usize = 1024;
+    const GUARD_ZONE_BASE: u64 = 0xB100_0000;
+    const GUARD_ZONE_PAGES: usize = 4;
     const _: () = {
         assert!(OVERFLOW_ZONE_BASE + OVERFLOW_ZONE_PAGES as u64 * 4096 <= BATCH_ZONE_BASE);
         assert!(BATCH_ZONE_BASE + BATCH_ZONE_PAGES as u64 * 4096 <= RECOVERY_ZONE_BASE);
@@ -2527,6 +2775,9 @@ mod tests {
         assert!(STANDALONE_ZONE_BASE + STANDALONE_ZONE_PAGES as u64 * 4096 <= SATURATION_ZONE_BASE);
         assert!(SATURATION_ZONE_BASE + SATURATION_ZONE_PAGES as u64 * 4096 <= RETRY_ZONE_BASE);
         assert!(RETRY_ZONE_BASE + RETRY_ZONE_PAGES as u64 * 4096 <= MIXED_BOUNDARY_ZONE_BASE);
+        assert!(
+            MIXED_BOUNDARY_ZONE_BASE + MIXED_BOUNDARY_ZONE_PAGES as u64 * 4096 <= GUARD_ZONE_BASE
+        );
     };
 
     #[test]
@@ -2813,14 +3064,25 @@ mod tests {
                     .incomplete
             );
 
-            // 2. Remove every mapping in shard 0. Sticky OVERFLOW_4K stays set on
-            // the overflowed frames until physical release clears it.
+            // 2. Remove every mapping in shard 0 (including the overflowed file
+            //    mapping cached in `overflow_cache`). Sticky OVERFLOW_4K stays set
+            //    on the overflowed frames until physical release clears it.
             for (i, &phys) in shard0_frames[..RMAP_SLOTS_PER_SHARD + 16]
                 .iter()
                 .enumerate()
             {
-                let _ = table.remove_internal(phys, 88, 0x4000_0000 + i * 4096, false, true);
+                assert!(table
+                    .remove_internal(phys, 88, 0x4000_0000 + i * 4096, false, true)
+                    .is_some());
             }
+            assert_eq!(
+                table.lookup_flags(file_phys, 88, 0x6000_0000),
+                Some(RMAP_FLAG_FILE)
+            );
+            assert!(table
+                .remove_internal(file_phys, 88, 0x6000_0000, false, true)
+                .is_some());
+            assert_eq!(table.lookup_flags(file_phys, 88, 0x6000_0000), None);
             assert!(
                 table
                     .collect_for_frame_checked(ovf_phys, &mut out)
@@ -2840,6 +3102,7 @@ mod tests {
                     .collect_for_frame_checked(file_phys, &mut out)
                     .incomplete
             );
+            assert_eq!(table.lookup_flags(file_phys, 88, 0x6000_0000), None);
 
             // 3. Lifetime overflow_drops stat remains > 0, yet a brand-new mapping
             // in shard 0 reports incomplete=false so reclaim & compaction recover.
@@ -2958,11 +3221,13 @@ mod tests {
                 .is_some());
             assert_eq!(meta_anon_4k_count(target_slot), 1);
 
-            // Now remove the real overflowed alias B (hits overflow_cache -> count 1 -> 0),
-            // and repeat removal of B (duplicate miss -> no underflow, count stays 0).
-            assert!(table
-                .remove_internal(target, 11, 0x2000_0000, false, true)
-                .is_none());
+            // Now remove the real overflowed alias B (hits overflow_cache -> returns
+            // `Some`, count 1 -> 0), and repeat removal of B (duplicate miss ->
+            // returns `None`, no underflow, count stays 0).
+            assert_eq!(
+                table.remove_internal(target, 11, 0x2000_0000, false, true),
+                Some(RMAP_FLAG_ANON)
+            );
             assert_eq!(meta_anon_4k_count(target_slot), 0);
             assert!(!meta_has_accounted_4k(target_slot));
             assert!(table
@@ -3058,7 +3323,8 @@ mod tests {
             table.split_huge_2m_internal(head, 33, 0x6000_0000, RMAP_FLAG_ANON, true);
             assert!(table.mapping_count_checked(interior).incomplete);
 
-            // Clean up all mappings and verify LRU drains cleanly.
+            // Clean up all mappings (including the cached 4 KiB file mapping on `head`)
+            // and verify LRU and lookup state drain cleanly.
             for i in 0..512usize {
                 let _ = table.remove_internal(
                     head + (i as u64) * 4096,
@@ -3068,6 +3334,11 @@ mod tests {
                     true,
                 );
             }
+            assert_eq!(
+                table.remove_internal(head, 32, 0x5000_0000, false, true),
+                Some(RMAP_FLAG_FILE)
+            );
+            assert_eq!(table.lookup_flags(head, 32, 0x5000_0000), None);
             let _ = table.remove_internal(interior, 30, 0x3000_0000, false, true);
             for (i, &phys) in fillers[1..].iter().enumerate() {
                 let _ = table.remove_internal(phys, 31, 0x4000_0000 + (i + 1) * 4096, false, true);
@@ -3075,6 +3346,7 @@ mod tests {
             rmap_clear_frame_overflow_on_free(head, 512);
             assert!(!table.mapping_count_checked(head).incomplete);
             assert!(!table.mapping_count_checked(interior).incomplete);
+            assert_eq!(table.lookup_flags(head, 32, 0x5000_0000), None);
             assert_eq!(
                 crate::reclaim::lru_anon_pages_in_range(TEST_BASE, BACKING_PAGES),
                 (0, 0)
@@ -3380,11 +3652,19 @@ mod tests {
         const PAGES: usize = SATURATION_ZONE_PAGES;
         const FRAMES: usize = 9; // verifies arbitrary numbers of >32,767-alias frames in one shard
         const TOTAL_ALIASES: usize = 32_769; // past old 15-bit 32,767 limit
+
+        // Use shard 28 (`shard_idx(0x90E0_0000) == 28`), disjoint from low
+        // shard-0..7 frames used by `page_table` / `rmap_add_dedup` tests.
+        const TARGET_SHARD: usize = 28;
+
+        // Keep `shard_frames` in pages `512..PAGES` (disjoint from the 2 MiB
+        // block `[TEST_BASE, TEST_BASE + 512 * 4096)` used for the untracked
+        // 2 MiB huge-alias demotion subtest).
         let mut shard0_frames = [0u64; FRAMES];
         let mut found = 0usize;
-        for p in 1..PAGES {
+        for p in 512..PAGES {
             let phys = TEST_BASE + (p as u64) * 4096;
-            if RmapTable::shard_idx(phys) == 0 {
+            if RmapTable::shard_idx(phys) == TARGET_SHARD {
                 shard0_frames[found] = phys;
                 found += 1;
                 if found == FRAMES {
@@ -3394,13 +3674,15 @@ mod tests {
         }
         assert_eq!(found, FRAMES);
 
-        let table = RmapTable::new_boxed_with_global_meta();
+        // Exercise the exact production `KERNEL_RMAP` public entry points
+        // (`rmap_add`, conservative `rmap_remove`, and authoritative live-PTE
+        // teardown `rmap_remove_pte` / `rmap_remove_pte_batch_4k` /
+        // `rmap_remove_pte_huge_2m`).
         crate::memory::with_test_anon_mapcount_zone(TEST_BASE, PAGES, |_| {
-            // Register 32,769 distinct 4 KiB anon aliases on EACH of 9 frames in shard 0.
+            // 1. Register 32,769 distinct 4 KiB anon aliases on EACH of 9 frames in shard 0.
             for &phys in &shard0_frames {
                 for i in 0..TOTAL_ALIASES {
-                    let _ =
-                        table.add_internal(phys, (i as u64) + 1, 0x1000_0000, RMAP_FLAG_ANON, true);
+                    let _ = rmap_add(phys, (i as u64) + 1, 0x1000_0000, RMAP_FLAG_ANON);
                 }
             }
             assert_eq!(
@@ -3408,31 +3690,56 @@ mod tests {
                 (FRAMES, 0)
             );
             for &phys in &shard0_frames {
-                assert!(table.mapping_count_checked(phys).incomplete);
+                assert!(rmap_mapping_count_checked(phys).incomplete);
                 let slot = crate::memory::anon_mapcount_slot_for_phys(phys).unwrap();
                 assert_eq!(meta_anon_4k_count(slot), TOTAL_ALIASES);
                 assert!(meta_has_untracked_overflow(slot));
-                // Unverified removal miss on an UNTRACKED_OVERFLOW frame MUST NOT debit!
-                assert!(table
-                    .remove_internal(phys, 999_999, 0x9000_0000, false, true)
-                    .is_none());
+                // Conservative unverified `rmap_remove` miss on an UNTRACKED_OVERFLOW
+                // frame MUST NOT debit live anonymous residency.
+                assert!(!rmap_remove(phys, 999_999, 0x9000_0000));
                 assert_eq!(meta_anon_4k_count(slot), TOTAL_ALIASES);
             }
 
-            // Authoritatively remove the first 32,768 aliases (including all tracked
-            // slots) from every frame: every single frame MUST retain count == 1
-            // and LRU residency == FRAMES.
+            // 2. Also register an untracked 2 MiB huge anon alias on TEST_BASE (head)
+            //    while shard 0 is completely saturated (both main slots and overflow_cache),
+            //    plus a surviving 4 KiB mapping on head + 4096, and verify production
+            //    `rmap_remove_pte_huge_2m` demotes the untracked 2 MiB coverage cleanly
+            //    back to the surviving 4 KiB subpages without waiting for frame free!
+            let huge_head = TEST_BASE;
+            assert_eq!(RmapTable::shard_idx(huge_head), TARGET_SHARD);
+            let huge_sub = huge_head + 4096;
+            assert!(!rmap_add(
+                huge_head,
+                800_001,
+                0x4000_0000,
+                RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M
+            ));
+            let head_slot = crate::memory::anon_mapcount_slot_for_phys(huge_head).unwrap();
+            assert_eq!(meta_anon_2m_count(head_slot), 1);
+            assert!(meta_has_untracked_overflow(head_slot));
+            assert!(rmap_add(huge_sub, 800_002, 0x5000_1000, RMAP_FLAG_ANON));
+            // Conservative unverified `rmap_remove_huge_2m` miss MUST NOT demote.
+            assert!(!rmap_remove_huge_2m(huge_head, 999_998, 0x8000_0000));
+            assert_eq!(meta_anon_2m_count(head_slot), 1);
+            // Authoritative live-PDE teardown `rmap_remove_pte_huge_2m` debits 2M -> 0
+            // and demotes GLOBAL_LRU to the surviving 4 KiB subpage (`huge_sub`) + `FRAMES`.
+            let _ = rmap_remove_pte_huge_2m(huge_head, 800_001, 0x4000_0000);
+            assert_eq!(meta_anon_2m_count(head_slot), 0);
+            let (act_after_demote, inact_after_demote) =
+                crate::reclaim::lru_anon_pages_in_range(TEST_BASE, PAGES);
+            assert_eq!(act_after_demote + inact_after_demote, FRAMES + 1);
+            assert!(rmap_remove_pte(huge_sub, 800_002, 0x5000_1000));
+            rmap_reconcile_frame_on_free(huge_head, 512);
+
+            // 3. Authoritatively remove the first 32,768 4 KiB aliases via production
+            //    `rmap_remove_pte` and `rmap_remove_pte_batch_4k`: every frame MUST
+            //    retain count == 1 and LRU residency == FRAMES.
             for &phys in &shard0_frames {
-                for i in 0..(TOTAL_ALIASES - 1) {
-                    let _ = table.remove_with_policy_internal(
-                        phys,
-                        (i as u64) + 1,
-                        0x1000_0000,
-                        false,
-                        true,
-                        true,
-                    );
+                for i in 0..(TOTAL_ALIASES - 2) {
+                    let _ = rmap_remove_pte(phys, (i as u64) + 1, 0x1000_0000);
                 }
+                let _ =
+                    rmap_remove_pte_batch_4k((TOTAL_ALIASES - 1) as u64, &[phys], &[0x1000_0000]);
                 let slot = crate::memory::anon_mapcount_slot_for_phys(phys).unwrap();
                 assert_eq!(meta_anon_4k_count(slot), 1);
                 assert!(meta_has_accounted_4k(slot));
@@ -3442,24 +3749,17 @@ mod tests {
                 (FRAMES, 0)
             );
 
-            // Authoritatively remove the final alias from each frame -> drains all
-            // 9 counts and LRU to 0, while sticky OVERFLOW_4K remains until free.
+            // 4. Remove the final alias via `rmap_remove_pte` -> drains all 9 counts
+            //    and LRU to 0, while sticky OVERFLOW_4K remains until physical free.
             for &phys in &shard0_frames {
-                let _ = table.remove_with_policy_internal(
-                    phys,
-                    TOTAL_ALIASES as u64,
-                    0x1000_0000,
-                    false,
-                    true,
-                    true,
-                );
+                let _ = rmap_remove_pte(phys, TOTAL_ALIASES as u64, 0x1000_0000);
                 let slot = crate::memory::anon_mapcount_slot_for_phys(phys).unwrap();
                 assert_eq!(meta_anon_4k_count(slot), 0);
                 assert!(!meta_has_accounted_4k(slot));
                 assert!(meta_has_overflow_4k(slot));
-                rmap_clear_frame_overflow_on_free(phys, 1);
+                rmap_reconcile_frame_on_free(phys, 1);
                 assert_eq!(slot.load(Ordering::Acquire), 0);
-                assert!(!table.mapping_count_checked(phys).incomplete);
+                assert!(!rmap_mapping_count_checked(phys).incomplete);
             }
             assert_eq!(
                 crate::reclaim::lru_anon_pages_in_range(TEST_BASE, PAGES),
@@ -3473,17 +3773,19 @@ mod tests {
         let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         const TEST_BASE: u64 = RETRY_ZONE_BASE;
         const BACKING_PAGES: usize = RETRY_ZONE_PAGES;
+        const TARGET_SHARD: usize = 28;
+        let needed = RMAP_SLOTS_PER_SHARD + RMAP_OVERFLOW_CACHE_PER_SHARD + 4;
         let mut shard0_frames = alloc::vec::Vec::new();
         for p in 0..BACKING_PAGES {
             let phys = TEST_BASE + (p as u64) * 4096;
-            if RmapTable::shard_idx(phys) == 0 {
+            if RmapTable::shard_idx(phys) == TARGET_SHARD {
                 shard0_frames.push(phys);
-                if shard0_frames.len() == RMAP_SLOTS_PER_SHARD + 2 {
+                if shard0_frames.len() == needed {
                     break;
                 }
             }
         }
-        assert_eq!(shard0_frames.len(), RMAP_SLOTS_PER_SHARD + 2);
+        assert_eq!(shard0_frames.len(), needed);
 
         let table = RmapTable::new_boxed_with_global_meta();
         crate::memory::with_test_anon_mapcount_zone(TEST_BASE, BACKING_PAGES, |_| {
@@ -3537,23 +3839,106 @@ mod tests {
                 .remove_internal(frame_a, 202, 0x3000_0000, false, true)
                 .is_some());
 
-            // 5. Authoritative physical release (`rmap_reconcile_frame_on_free`) MUST
-            //    reconcile stale residual anon residency + GLOBAL_LRU on `KERNEL_RMAP`
-            //    so stale accounting can NEVER survive frame reuse.
-            let frame_b = shard0_frames[RMAP_SLOTS_PER_SHARD + 1];
-            assert!(rmap_add(frame_b, 300, 0x4000_0000, RMAP_FLAG_ANON));
-            let slot_b = crate::memory::anon_mapcount_slot_for_phys(frame_b).unwrap();
-            assert_eq!(meta_anon_4k_count(slot_b), 1);
-            assert!(meta_has_accounted_4k(slot_b));
-            assert_eq!(crate::reclaim::lru_anon_pages_in_range(frame_b, 1), (0, 1));
-            rmap_reconcile_frame_on_free(frame_b, 1);
-            assert_eq!(slot_b.load(Ordering::Acquire), 0);
-            assert_eq!(crate::reclaim::lru_anon_pages_in_range(frame_b, 1), (0, 0));
-            assert!(!rmap_mapping_count_checked(frame_b).incomplete);
-
-            // Clean up filler entries.
+            // Clean up local table fillers before exercising `KERNEL_RMAP` authoritative free.
             for (i, &phys) in shard0_frames[1..RMAP_SLOTS_PER_SHARD].iter().enumerate() {
                 let _ = table.remove_internal(phys, 200, 0x1000_0000 + (i + 1) * 4096, false, true);
+            }
+
+            // 5. Saturate `KERNEL_RMAP` shard 0 main slots AND `overflow_cache`, verify:
+            //    (a) a cached overflowed FILE tuple is purged by `rmap_reconcile_frame_on_free`
+            //        (clearing both `lookup_flags` and `incomplete`, and reclaiming the
+            //        overflow-cache slot for reuse), and
+            //    (b) an uncached retry past `overflow_cache` exhaustion conservatively
+            //        increments `meta_anon_4k` and is reconciled cleanly to 0 on
+            //        `rmap_reconcile_frame_on_free` before same-frame reuse.
+            // Fill until shard 0 is full (tolerating any pre-existing entries left in
+            // global `KERNEL_RMAP` by unrelated `page_table` tests).
+            let mut main_fillers = alloc::vec::Vec::new();
+            for (i, &phys) in shard0_frames[..RMAP_SLOTS_PER_SHARD].iter().enumerate() {
+                let va = 0x1000_0000 + i * 4096;
+                if rmap_add(phys, 300, va, RMAP_FLAG_ANON) {
+                    main_fillers.push((phys, va));
+                } else {
+                    assert!(rmap_remove(phys, 300, va));
+                    rmap_reconcile_frame_on_free(phys, 1);
+                    break;
+                }
+            }
+            // Fill `overflow_cache` until full (first slot is our FILE mapping).
+            let cached_file = shard0_frames[RMAP_SLOTS_PER_SHARD];
+            assert!(!rmap_add(cached_file, 301, 0x6000_0000, RMAP_FLAG_FILE));
+            let cached_file_slot = crate::memory::anon_mapcount_slot_for_phys(cached_file).unwrap();
+            assert!(!meta_has_untracked_overflow(cached_file_slot));
+            assert_eq!(
+                rmap_lookup_flags(cached_file, 301, 0x6000_0000),
+                Some(RMAP_FLAG_FILE)
+            );
+            let mut ovf_fillers = alloc::vec::Vec::new();
+            for j in 1..RMAP_OVERFLOW_CACHE_PER_SHARD {
+                let p = shard0_frames[RMAP_SLOTS_PER_SHARD + j];
+                let va = 0x6000_0000 + j * 4096;
+                assert!(!rmap_add(p, 301, va, RMAP_FLAG_ANON));
+                let s = crate::memory::anon_mapcount_slot_for_phys(p).unwrap();
+                if meta_has_untracked_overflow(s) {
+                    rmap_reconcile_frame_on_free(p, 1);
+                    break;
+                }
+                ovf_fillers.push((p, va));
+            }
+            // Next insert saturates even `overflow_cache` -> sets UNTRACKED_OVERFLOW.
+            let uncached_frame =
+                shard0_frames[RMAP_SLOTS_PER_SHARD + RMAP_OVERFLOW_CACHE_PER_SHARD];
+            assert!(!rmap_add(uncached_frame, 302, 0x7000_0000, RMAP_FLAG_ANON));
+            let uncached_slot = crate::memory::anon_mapcount_slot_for_phys(uncached_frame).unwrap();
+            assert!(meta_has_untracked_overflow(uncached_slot));
+            assert_eq!(meta_anon_4k_count(uncached_slot), 1);
+            // Retry of uncached tuple conservatively increments to 2.
+            assert!(!rmap_add(uncached_frame, 302, 0x7000_0000, RMAP_FLAG_ANON));
+            assert_eq!(meta_anon_4k_count(uncached_slot), 2);
+            // Authoritative free reconciles `uncached_frame` metadata + GLOBAL_LRU to 0.
+            rmap_reconcile_frame_on_free(uncached_frame, 1);
+            assert_eq!(uncached_slot.load(Ordering::Acquire), 0);
+            assert_eq!(
+                crate::reclaim::lru_anon_pages_in_range(uncached_frame, 1),
+                (0, 0)
+            );
+            assert!(!rmap_mapping_count_checked(uncached_frame).incomplete);
+
+            // Authoritative free of `cached_file` purges its `overflow_cache` entry,
+            // clears `incomplete`, and frees its `overflow_cache` slot for reuse!
+            rmap_reconcile_frame_on_free(cached_file, 1);
+            assert_eq!(rmap_lookup_flags(cached_file, 301, 0x6000_0000), None);
+            assert!(!rmap_mapping_count_checked(cached_file).incomplete);
+            // Prove the overflow-cache slot was reclaimed: inserting a new overflowed
+            // frame now succeeds in caching WITHOUT setting `UNTRACKED_OVERFLOW`.
+            let reused_cache_frame =
+                shard0_frames[RMAP_SLOTS_PER_SHARD + RMAP_OVERFLOW_CACHE_PER_SHARD + 1];
+            assert!(!rmap_add(
+                reused_cache_frame,
+                303,
+                0x8000_0000,
+                RMAP_FLAG_FILE
+            ));
+            let reused_slot =
+                crate::memory::anon_mapcount_slot_for_phys(reused_cache_frame).unwrap();
+            assert!(!meta_has_untracked_overflow(reused_slot));
+            assert_eq!(
+                rmap_lookup_flags(reused_cache_frame, 303, 0x8000_0000),
+                Some(RMAP_FLAG_FILE)
+            );
+            rmap_reconcile_frame_on_free(reused_cache_frame, 1);
+            assert_eq!(
+                rmap_lookup_flags(reused_cache_frame, 303, 0x8000_0000),
+                None
+            );
+
+            // Clean up all `KERNEL_RMAP` entries used by this test.
+            for (p, va) in ovf_fillers {
+                assert!(rmap_remove(p, 301, va));
+                rmap_reconcile_frame_on_free(p, 1);
+            }
+            for (phys, va) in main_fillers {
+                assert!(rmap_remove(phys, 300, va));
             }
             assert_eq!(
                 crate::reclaim::lru_anon_pages_in_range(TEST_BASE, BACKING_PAGES),
@@ -3686,8 +4071,8 @@ mod tests {
         assert!(meta_has_overflow_2m(&underflow_2m));
 
         // 4. Cleanup alignment, zero-pages, and arithmetic-overflow guards.
-        const GUARD_BASE: u64 = 0xE000_0000;
-        crate::memory::with_test_anon_mapcount_zone(GUARD_BASE, 4, |_| {
+        const GUARD_BASE: u64 = GUARD_ZONE_BASE;
+        crate::memory::with_test_anon_mapcount_zone(GUARD_BASE, GUARD_ZONE_PAGES, |_| {
             let s0 = crate::memory::anon_mapcount_slot_for_phys(GUARD_BASE).unwrap();
             s0.store(META_OVERFLOW_FLAGS, Ordering::Release);
 
