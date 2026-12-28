@@ -168,15 +168,17 @@ pub const DEFAULT_RT_RUNTIME_US: i64 = 950_000;
 /// Maximum configurable RT period (10 seconds).
 pub const MAX_RT_PERIOD_US: u64 = 10_000_000;
 
-/// Seqlock-protected RT bandwidth configuration `(period_us, runtime_us, cfg_epoch)`
-/// so `rt_bandwidth_account` and `rt_bandwidth_poll_replenish` ALWAYS observe a
-/// coherent `(runtime_us, period_us, cfg_epoch)` snapshot — never a torn pair
-/// across concurrent period/runtime updates (A11-4 / A11-5 / B11-03).
+/// Seqlock-protected RT bandwidth configuration `(period_us, runtime_us,
+/// cfg_epoch, cfg_epoch_since_ns)` so `rt_bandwidth_account`,
+/// `rt_bandwidth_poll_replenish`, and PI-fallback accounting ALWAYS observe a
+/// coherent configuration and epoch-boundary snapshot (A11-4 / A11-5 / B11-03 /
+/// A13-2 / A13-3).
 struct RtBandwidthConfig {
     seq: AtomicU64,
     period_us: AtomicU64,
     runtime_us: AtomicI64,
     cfg_epoch: AtomicU64,
+    cfg_epoch_since_ns: AtomicU64,
 }
 
 impl RtBandwidthConfig {
@@ -186,6 +188,7 @@ impl RtBandwidthConfig {
             period_us: AtomicU64::new(DEFAULT_RT_PERIOD_US),
             runtime_us: AtomicI64::new(DEFAULT_RT_RUNTIME_US),
             cfg_epoch: AtomicU64::new(0),
+            cfg_epoch_since_ns: AtomicU64::new(0),
         }
     }
 }
@@ -193,7 +196,7 @@ impl RtBandwidthConfig {
 static RT_BW_CFG: RtBandwidthConfig = RtBandwidthConfig::new();
 
 #[inline]
-fn read_rt_cfg_snapshot() -> (u64, i64, u64) {
+fn read_rt_cfg_snapshot() -> (u64, i64, u64, u64) {
     loop {
         let s1 = RT_BW_CFG.seq.load(AtomicOrdering::Acquire);
         if (s1 & 1) != 0 {
@@ -203,10 +206,11 @@ fn read_rt_cfg_snapshot() -> (u64, i64, u64) {
         let period_us = RT_BW_CFG.period_us.load(AtomicOrdering::Relaxed);
         let runtime_us = RT_BW_CFG.runtime_us.load(AtomicOrdering::Relaxed);
         let cfg_epoch = RT_BW_CFG.cfg_epoch.load(AtomicOrdering::Relaxed);
+        let cfg_epoch_since_ns = RT_BW_CFG.cfg_epoch_since_ns.load(AtomicOrdering::Relaxed);
         core::sync::atomic::fence(AtomicOrdering::Acquire);
         let s2 = RT_BW_CFG.seq.load(AtomicOrdering::Acquire);
         if s1 == s2 {
-            return (period_us, runtime_us, cfg_epoch);
+            return (period_us, runtime_us, cfg_epoch, cfg_epoch_since_ns);
         }
         core::hint::spin_loop();
     }
@@ -218,7 +222,7 @@ const fn rt_cfg_epoch_is_older(window_epoch: u64, target_epoch: u64) -> bool {
 }
 
 #[inline]
-fn write_rt_cfg_locked(period_us: u64, runtime_us: i64, cfg_epoch: u64) {
+fn write_rt_cfg_locked(period_us: u64, runtime_us: i64, cfg_epoch: u64, cfg_epoch_since_ns: u64) {
     // Mask local IRQs across the entire odd-to-even seqlock publication so a
     // same-CPU timer IRQ calling `rt_bandwidth_replenish_due()` ->
     // `read_rt_cfg_snapshot()` can never deadlock waiting on the interrupted
@@ -238,6 +242,9 @@ fn write_rt_cfg_locked(period_us: u64, runtime_us: i64, cfg_epoch: u64) {
         RT_BW_CFG
             .cfg_epoch
             .store(cfg_epoch, AtomicOrdering::Relaxed);
+        RT_BW_CFG
+            .cfg_epoch_since_ns
+            .store(cfg_epoch_since_ns, AtomicOrdering::Relaxed);
         RT_BW_CFG
             .seq
             .store(s.wrapping_add(2), AtomicOrdering::Release);
@@ -364,16 +371,24 @@ pub fn set_rt_period_us(period_us: u64) -> Result<(), ()> {
         return Err(());
     }
     let _cfg_guard = SYSCTL_RT_CFG_LOCK.lock();
-    let (_, runtime, cfg_epoch) = read_rt_cfg_snapshot();
+    let (_, runtime, cfg_epoch, cfg_epoch_since_ns) = read_rt_cfg_snapshot();
     if runtime >= 0 && (runtime as u64) > period_us {
         return Err(());
     }
-    write_rt_cfg_locked(period_us, runtime, cfg_epoch);
+    write_rt_cfg_locked(period_us, runtime, cfg_epoch, cfg_epoch_since_ns);
     Ok(())
 }
 
+#[inline]
+fn sample_rt_cfg_now_ns() -> u64 {
+    rt_clock_now_ns(
+        crate::time::monotonic_ns(),
+        crate::time::get_ticks().saturating_mul(1_000_000),
+    )
+}
+
 pub fn set_rt_runtime_us(runtime_us: i64) -> Result<(), ()> {
-    set_rt_runtime_us_inner(runtime_us, || {})
+    set_rt_runtime_us_inner(runtime_us, sample_rt_cfg_now_ns, || {})
 }
 
 #[cfg(test)]
@@ -381,16 +396,34 @@ pub fn set_rt_runtime_us_with_hook(
     runtime_us: i64,
     on_after_cfg_publish_before_windows: impl FnOnce(),
 ) -> Result<(), ()> {
-    set_rt_runtime_us_inner(runtime_us, on_after_cfg_publish_before_windows)
+    set_rt_runtime_us_inner(
+        runtime_us,
+        sample_rt_cfg_now_ns,
+        on_after_cfg_publish_before_windows,
+    )
+}
+
+#[cfg(test)]
+pub fn set_rt_runtime_us_at_with_hook(
+    runtime_us: i64,
+    cfg_now_ns: u64,
+    on_after_cfg_publish_before_windows: impl FnOnce(),
+) -> Result<(), ()> {
+    set_rt_runtime_us_inner(
+        runtime_us,
+        || cfg_now_ns,
+        on_after_cfg_publish_before_windows,
+    )
 }
 
 fn set_rt_runtime_us_inner(
     runtime_us: i64,
+    sample_cfg_now_ns: impl FnOnce() -> u64,
     on_after_cfg_publish_before_windows: impl FnOnce(),
 ) -> Result<(), ()> {
     let kick_mask = {
         let _cfg_guard = SYSCTL_RT_CFG_LOCK.lock();
-        let (period_us, old_runtime_us, old_epoch) = read_rt_cfg_snapshot();
+        let (period_us, old_runtime_us, old_epoch, old_epoch_since_ns) = read_rt_cfg_snapshot();
         if runtime_us < -1 || (runtime_us >= 0 && (runtime_us as u64) > period_us) {
             return Err(());
         }
@@ -400,7 +433,14 @@ fn set_rt_runtime_us_inner(
         } else {
             old_epoch
         };
-        write_rt_cfg_locked(period_us, runtime_us, new_epoch);
+        if resets_windows {
+            without_irqs(|| {
+                let since_ns = sample_cfg_now_ns();
+                write_rt_cfg_locked(period_us, runtime_us, new_epoch, since_ns);
+            });
+        } else {
+            write_rt_cfg_locked(period_us, runtime_us, new_epoch, old_epoch_since_ns);
+        }
         on_after_cfg_publish_before_windows();
         let restores_eligibility = runtime_us < 0
             || (old_runtime_us == 0 && runtime_us > 0)
@@ -513,9 +553,9 @@ fn without_irqs<R>(f: impl FnOnce() -> R) -> R {
 #[cfg(any(test, feature = "host_harness"))]
 pub fn reset_rt_bandwidth_for_test() {
     let _cfg_guard = SYSCTL_RT_CFG_LOCK.lock();
-    let (_, _, old_epoch) = read_rt_cfg_snapshot();
+    let (_, _, old_epoch, _) = read_rt_cfg_snapshot();
     let new_epoch = old_epoch.wrapping_add(1);
-    write_rt_cfg_locked(DEFAULT_RT_PERIOD_US, DEFAULT_RT_RUNTIME_US, new_epoch);
+    write_rt_cfg_locked(DEFAULT_RT_PERIOD_US, DEFAULT_RT_RUNTIME_US, new_epoch, 0);
     for window in &RT_BW_WINDOWS {
         without_irqs(|| {
             let mut inner = window.inner.lock();
@@ -668,16 +708,19 @@ fn rt_bandwidth_account_inner(
     if class != SchedClass::RealTime || cpu >= cpu_local::MAX_CPUS {
         return false;
     }
-    // Fast-path exit when RT throttling is disabled; zero-runtime and finite
-    // paths always revalidate configuration INSIDE `window.inner.lock()`.
-    if get_rt_runtime_us() < 0 {
+    // Fast-path exit when RT throttling is disabled; capture `entry_epoch` so
+    // an accounter that already completed its execution interval before an RT
+    // reconfiguration epoch transition never charges stale pre-epoch execution
+    // into the newly enabled epoch's budget (A13-2).
+    let (_, fast_runtime_us, entry_epoch, _) = read_rt_cfg_snapshot();
+    if fast_runtime_us < 0 {
         return false;
     }
     on_before_lock();
     let window = &RT_BW_WINDOWS[cpu];
     without_irqs(|| {
         let mut inner = window.inner.lock();
-        let (period_us, runtime_us, cfg_epoch) = read_rt_cfg_snapshot();
+        let (period_us, runtime_us, cfg_epoch, cfg_epoch_since_ns) = read_rt_cfg_snapshot();
         // Return BEFORE clearing the epoch when RT throttling is disabled so a
         // finite->unlimited transition never loses its prior `throttled_until_ns`
         // witness before the setter records `unthrottle_notify_pending` and
@@ -699,29 +742,49 @@ fn rt_bandwidth_account_inner(
                 .store(0, AtomicOrdering::Release);
             return true;
         }
+        // Exclude historical execution that ended before the active RT
+        // configuration epoch existed (`entry_epoch < cfg_epoch` or
+        // `now_ns <= cfg_epoch_since_ns`), and clip intervals that straddle
+        // `cfg_epoch_since_ns` to `[cfg_epoch_since_ns, now_ns]` (A13-2).
+        if rt_cfg_epoch_is_older(entry_epoch, cfg_epoch) {
+            return inner.throttled_until_ns != 0 && now_ns < inner.throttled_until_ns;
+        }
+        let effective_delta_ns = if cfg_epoch_since_ns != 0 {
+            if now_ns <= cfg_epoch_since_ns {
+                return inner.throttled_until_ns != 0 && now_ns < inner.throttled_until_ns;
+            }
+            delta_ns.min(now_ns.saturating_sub(cfg_epoch_since_ns))
+        } else {
+            delta_ns
+        };
+        if effective_delta_ns == 0 {
+            return inner.throttled_until_ns != 0 && now_ns < inner.throttled_until_ns;
+        }
         let period_ns = period_us.saturating_mul(1_000).max(1_000);
         let runtime_ns = (runtime_us as u64).saturating_mul(1_000);
         let reset = window.reset_pending.swap(false, AtomicOrdering::AcqRel);
         let charge_ns = if reset || inner.period_end_ns == 0 {
-            let start = now_ns.saturating_sub(delta_ns);
+            let start = now_ns.saturating_sub(effective_delta_ns);
             inner.start_period(start, start.saturating_add(period_ns));
             if now_ns >= inner.period_end_ns {
                 let new_start = inner.advance_aligned_period(now_ns, period_ns);
-                now_ns.saturating_sub(new_start).min(delta_ns)
+                now_ns.saturating_sub(new_start).min(effective_delta_ns)
             } else {
-                delta_ns.min(period_ns)
+                effective_delta_ns.min(period_ns)
             }
         } else if now_ns >= inner.period_end_ns {
             let new_start = inner.advance_aligned_period(now_ns, period_ns);
-            now_ns.saturating_sub(new_start).min(delta_ns)
+            now_ns.saturating_sub(new_start).min(effective_delta_ns)
         } else {
             // Window is already active (including after an earlier
             // `rt_bandwidth_poll_replenish` advanced the boundary while a
             // crossing interval was deferred by PCB contention): clip
-            // `[now_ns - delta_ns, now_ns]` to `[period_start_ns, now_ns]` so
-            // pre-boundary execution from the previous period is never charged
+            // `[now_ns - effective_delta_ns, now_ns]` to `[period_start_ns, now_ns]`
+            // so pre-boundary execution from the previous period is never charged
             // into the new period (C-M3).
-            now_ns.saturating_sub(inner.period_start_ns).min(delta_ns)
+            now_ns
+                .saturating_sub(inner.period_start_ns)
+                .min(effective_delta_ns)
         };
         inner.consumed_ns = inner.consumed_ns.saturating_add(charge_ns);
         let throttled = if inner.consumed_ns >= runtime_ns {
@@ -740,6 +803,24 @@ fn rt_bandwidth_account_inner(
 /// The owning CPU's tick consumes the transition and rearms local selection.
 #[inline]
 pub fn rt_bandwidth_poll_replenish(cpu: usize, now_ns: u64) -> bool {
+    rt_bandwidth_poll_replenish_inner(cpu, now_ns, || {})
+}
+
+#[cfg(test)]
+pub fn rt_bandwidth_poll_replenish_with_hook(
+    cpu: usize,
+    now_ns: u64,
+    on_before_lock: impl FnOnce(),
+) -> bool {
+    rt_bandwidth_poll_replenish_inner(cpu, now_ns, on_before_lock)
+}
+
+#[inline]
+fn rt_bandwidth_poll_replenish_inner(
+    cpu: usize,
+    now_ns: u64,
+    on_before_lock: impl FnOnce(),
+) -> bool {
     if cpu >= cpu_local::MAX_CPUS || get_rt_runtime_us() == 0 {
         return false;
     }
@@ -755,9 +836,10 @@ pub fn rt_bandwidth_poll_replenish(cpu: usize, now_ns: u64) -> bool {
     {
         return false;
     }
+    on_before_lock();
     without_irqs(|| {
         let mut inner = window.inner.lock();
-        let (period_us, runtime_us, cfg_epoch) = read_rt_cfg_snapshot();
+        let (period_us, runtime_us, cfg_epoch, _) = read_rt_cfg_snapshot();
         if runtime_us == 0 {
             return false;
         }
@@ -789,10 +871,14 @@ pub fn rt_bandwidth_poll_replenish(cpu: usize, now_ns: u64) -> bool {
             window
                 .published_throttled_until_ns
                 .store(0, AtomicOrdering::Release);
-            return was_throttled || notify_unthrottle;
+            return until != 0 || notify_unthrottle;
         }
         if until == 0 || now_ns < until {
-            return was_throttled || notify_unthrottle;
+            // Finite, non-expired window: only return `notify_unthrottle` so a
+            // racing remote charge that already established a new future
+            // throttle never causes a spurious replenishment notification
+            // (A13-4 / B13-01).
+            return notify_unthrottle;
         }
         if inner.period_end_ns != 0 && now_ns >= inner.period_end_ns {
             let _ = inner.advance_aligned_period(now_ns, period_ns);
@@ -2622,24 +2708,50 @@ fn buffer_unresolved_fair_weight_exec(
                 );
             }
         } else {
-            // Stage exited (either committed or aborted): replay every segment
-            // using its exact captured `post_weight` / `pre_weight`.
-            for seg in drained
-                .iter()
-                .take(drained_len)
-                .chain(core::iter::once(&new_seg))
-            {
-                let seg_info = if seg.target_gen == commit_stage {
+            // Stage exited (either committed or aborted): replay contiguous
+            // `(target_gen, pub_seq)` batches atomically so pre-boundary
+            // segments in a publication never prematurely clamp `vlag` at the
+            // old weight (A13-1 / C13-M2).
+            let mut all_segs = [crate::process::UnresolvedWeightSeg::zeroed();
+                crate::process::MAX_UNRESOLVED_WEIGHT_SEGS + 1];
+            all_segs[..drained_len].copy_from_slice(&drained[..drained_len]);
+            all_segs[drained_len] = new_seg;
+            let total_len = drained_len + 1;
+            let mut idx = 0usize;
+            while idx < total_len {
+                let first = all_segs[idx];
+                let mut batch_end = idx + 1;
+                while batch_end < total_len
+                    && all_segs[batch_end].target_gen == first.target_gen
+                    && all_segs[batch_end].pub_seq == first.pub_seq
+                {
+                    batch_end += 1;
+                }
+                let seg_info = if first.target_gen == commit_stage {
                     resolved_stage
                 } else {
                     loop {
-                        match crate::cgroup::try_weight_gen_staged_pub_info(seg.target_gen) {
+                        match crate::cgroup::try_weight_gen_staged_pub_info(first.target_gen) {
                             Ok(info) => break info,
                             Err(()) => core::hint::spin_loop(),
                         }
                     }
                 };
-                slice_expired |= replay_unresolved_weight_seg(proc, *seg, seg_info, tick_ns);
+                loop {
+                    match replay_unresolved_weight_batch(
+                        proc,
+                        &all_segs[idx..batch_end],
+                        seg_info,
+                        tick_ns,
+                    ) {
+                        Ok(exp) => {
+                            slice_expired |= exp;
+                            break;
+                        }
+                        Err(()) => core::hint::spin_loop(),
+                    }
+                }
+                idx = batch_end;
             }
         }
     }
@@ -2647,68 +2759,143 @@ fn buffer_unresolved_fair_weight_exec(
 }
 
 #[inline]
-fn lookup_weight_transition_scale_retry(cgroup_id: u64, target_gen: u64) -> Option<u64> {
+fn lookup_weight_transition_scale_retry(
+    cgroup_id: u64,
+    target_gen: u64,
+) -> Result<Option<u64>, ()> {
     for _ in 0..8 {
         match crate::cgroup::weight_transition_scale_at_gen(cgroup_id, target_gen) {
-            Ok(scale) => return scale,
+            Ok(scale) => return Ok(scale),
             Err(()) => core::hint::spin_loop(),
         }
     }
-    None
+    Err(())
 }
 
 #[inline]
-fn replay_unresolved_weight_seg(
+fn requeue_unresolved_segs_front(
     proc: &mut crate::process::Process,
-    seg: crate::process::UnresolvedWeightSeg,
+    prefix: &[crate::process::UnresolvedWeightSeg],
+) {
+    if prefix.is_empty() {
+        return;
+    }
+    let ext = proc.exec_ext_mut();
+    let was_pending = ext.has_unresolved_weight_work();
+    let existing_len =
+        (ext.unresolved_weight_len as usize).min(crate::process::MAX_UNRESOLVED_WEIGHT_SEGS);
+    let mut restored =
+        [crate::process::UnresolvedWeightSeg::zeroed(); crate::process::MAX_UNRESOLVED_WEIGHT_SEGS];
+    let mut out_len = 0usize;
+    for &s in prefix {
+        if out_len < crate::process::MAX_UNRESOLVED_WEIGHT_SEGS {
+            restored[out_len] = s;
+            out_len += 1;
+        }
+    }
+    for &s in &ext.unresolved_segs[..existing_len] {
+        if out_len < crate::process::MAX_UNRESOLVED_WEIGHT_SEGS {
+            restored[out_len] = s;
+            out_len += 1;
+        }
+    }
+    ext.unresolved_segs = restored;
+    ext.unresolved_weight_len = out_len as u8;
+    if !was_pending && ext.has_unresolved_weight_work() {
+        inc_unresolved_weight_pending();
+    }
+}
+
+/// Replay a contiguous batch of buffered `UnresolvedWeightSeg`s belonging to the
+/// same `(target_gen, pub_seq)` publication atomically:
+/// - Aggregates placed & unplaced virtual service across the entire publication
+///   and installs the destination cgroup's committed weight BEFORE performing
+///   the saved-lag clamp so earlier pre-boundary segments never truncate `vlag`
+///   at the old weight (A11-3 / A12-2 / A13-1).
+/// - Returns `Err(())` without mutating EEVDF state if destination-history
+///   lookup suffers persistent seqlock contention so the caller retains the
+///   batch intact until contention clears (C13-M2).
+#[inline]
+fn replay_unresolved_weight_batch(
+    proc: &mut crate::process::Process,
+    batch: &[crate::process::UnresolvedWeightSeg],
     staged_info: Option<(u64, u64, bool)>,
     tick_ns: u64,
-) -> bool {
-    let phys_ns = seg.end_ns.saturating_sub(seg.start_ns);
-    if phys_ns == 0 {
-        return false;
+) -> Result<bool, ()> {
+    if batch.is_empty() {
+        return Ok(false);
     }
-    let committed_match = matches!(
-        staged_info,
-        Some((_, seq, true)) if seg.pub_seq == 0 || seq == seg.pub_seq
-    );
-    let (vdelta, reached_boundary) = if committed_match {
-        let (pub_mono_ns, _, _) = staged_info.unwrap();
-        let (com_gen, _) = crate::cgroup::weight_pub_snapshot();
-        let (v_commit, _) = compute_staged_commit_and_abort_vdeltas(
-            seg.cgroup_id,
-            seg.old_weight_gen,
-            com_gen.min(seg.target_gen.saturating_sub(1)),
-            seg.start_ns,
-            seg.end_ns,
-            pub_mono_ns,
-            seg.pre_weight,
-            seg.post_weight,
-            seg.policy,
-            seg.nice,
-        );
-        (v_commit, seg.end_ns >= pub_mono_ns)
-    } else {
-        (calc_delta_fair(phys_ns, seg.pre_weight.max(1)), false)
-    };
+    let target_gen = batch[0].target_gen;
+    let com_gen_snap = crate::cgroup::weight_pub_snapshot().0;
+    let mut placed_v: u64 = 0;
+    let mut unplaced_phys: u64 = 0;
+    let mut unplaced_v: u64 = 0;
+    let mut any_reached_boundary = false;
+    let mut direct_post_scale: Option<u64> = None;
 
-    // Install committed weight BEFORE adjusting `vlag` (A11-3 / A12-2) and ONLY
-    // when replayed execution has reached `pub_mono_ns` (A11-1 / B11-02). When
-    // the task migrated across sibling cgroups affected by the same ancestor
-    // publication, resolve the destination cgroup's committed post-scale so
-    // `clamp_wakeup_lag` still uses the destination's new weight (A12-2).
-    if committed_match && reached_boundary {
-        let target_scale = if seg.cgroup_id == proc.cgroup_id && seg.post_scale != 0 {
-            Some(seg.post_scale)
+    for &seg in batch {
+        let phys_ns = seg.end_ns.saturating_sub(seg.start_ns);
+        if phys_ns == 0 {
+            continue;
+        }
+        let committed_match = matches!(
+            staged_info,
+            Some((_, seq, true)) if seg.pub_seq == 0 || seq == seg.pub_seq
+        );
+        let (vdelta, reached_boundary) = if committed_match {
+            let (pub_mono_ns, _, _) = staged_info.unwrap();
+            let (v_commit, _) = compute_staged_commit_and_abort_vdeltas(
+                seg.cgroup_id,
+                seg.old_weight_gen,
+                com_gen_snap.min(seg.target_gen.saturating_sub(1)),
+                seg.start_ns,
+                seg.end_ns,
+                pub_mono_ns,
+                seg.pre_weight,
+                seg.post_weight,
+                seg.policy,
+                seg.nice,
+            );
+            (v_commit, seg.end_ns >= pub_mono_ns)
         } else {
-            lookup_weight_transition_scale_retry(proc.cgroup_id, seg.target_gen)
+            (calc_delta_fair(phys_ns, seg.pre_weight.max(1)), false)
         };
-        if let Some(scale) = target_scale {
-            proc.apply_eevdf_weight_scale_if_newer(scale, seg.target_gen);
+        if reached_boundary {
+            any_reached_boundary = true;
+            if seg.cgroup_id == proc.cgroup_id && seg.post_scale != 0 {
+                direct_post_scale = Some(seg.post_scale);
+            }
+        }
+        if seg.slice_applied {
+            placed_v = placed_v.saturating_add(vdelta);
+        } else {
+            unplaced_phys = unplaced_phys.saturating_add(phys_ns);
+            unplaced_v = unplaced_v.saturating_add(vdelta);
         }
     }
 
-    apply_replayed_fair_vdelta(proc, seg.slice_applied, phys_ns, vdelta, tick_ns)
+    let target_scale = if any_reached_boundary {
+        if let Some(scale) = direct_post_scale {
+            Some(scale)
+        } else {
+            lookup_weight_transition_scale_retry(proc.cgroup_id, target_gen)?
+        }
+    } else {
+        None
+    };
+
+    if let Some(scale) = target_scale {
+        proc.apply_eevdf_weight_scale_if_newer(scale, target_gen);
+    }
+
+    let mut expired = false;
+    if placed_v > 0 {
+        let _ = apply_replayed_fair_vdelta(proc, true, 0, placed_v, tick_ns);
+    }
+    if unplaced_phys > 0 || unplaced_v > 0 {
+        expired |= apply_replayed_fair_vdelta(proc, false, unplaced_phys, unplaced_v, tick_ns);
+    }
+    Ok(expired)
 }
 
 /// Replay any Fair/Idle execution buffered or accumulated during a
@@ -2771,7 +2958,8 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
                     dec_unresolved_weight_pending();
                 }
             }
-            for idx in 0..proc_len {
+            let mut idx = 0usize;
+            while idx < proc_len {
                 let seg = to_process[idx];
                 let staged_active = seg.target_gen != 0
                     && commit_stage == seg.target_gen
@@ -2784,30 +2972,7 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
                             // NEVER mistake contention for an abort; push remaining
                             // segments back ahead of `remain` in strict FIFO order
                             // (A12-5).
-                            let ext = proc.exec_ext_mut();
-                            let was_pending = ext.has_unresolved_weight_work();
-                            let existing_len = (ext.unresolved_weight_len as usize)
-                                .min(crate::process::MAX_UNRESOLVED_WEIGHT_SEGS);
-                            let mut restored = [crate::process::UnresolvedWeightSeg::zeroed();
-                                crate::process::MAX_UNRESOLVED_WEIGHT_SEGS];
-                            let mut out_len = 0usize;
-                            for &s in &to_process[idx..proc_len] {
-                                if out_len < crate::process::MAX_UNRESOLVED_WEIGHT_SEGS {
-                                    restored[out_len] = s;
-                                    out_len += 1;
-                                }
-                            }
-                            for &s in &ext.unresolved_segs[..existing_len] {
-                                if out_len < crate::process::MAX_UNRESOLVED_WEIGHT_SEGS {
-                                    restored[out_len] = s;
-                                    out_len += 1;
-                                }
-                            }
-                            ext.unresolved_segs = restored;
-                            ext.unresolved_weight_len = out_len as u8;
-                            if !was_pending && ext.has_unresolved_weight_work() {
-                                inc_unresolved_weight_pending();
-                            }
+                            requeue_unresolved_segs_front(proc, &to_process[idx..proc_len]);
                             break;
                         }
                     };
@@ -2839,10 +3004,35 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
                             v_c,
                             v_a,
                         );
+                        idx += 1;
                         continue;
                     }
                 }
-                slice_expired |= replay_unresolved_weight_seg(proc, seg, resolved_info, tick_ns);
+                let mut batch_end = idx + 1;
+                while batch_end < proc_len
+                    && to_process[batch_end].target_gen == seg.target_gen
+                    && to_process[batch_end].pub_seq == seg.pub_seq
+                {
+                    batch_end += 1;
+                }
+                match replay_unresolved_weight_batch(
+                    proc,
+                    &to_process[idx..batch_end],
+                    resolved_info,
+                    tick_ns,
+                ) {
+                    Ok(exp) => {
+                        slice_expired |= exp;
+                        idx = batch_end;
+                    }
+                    Err(()) => {
+                        // Transient destination-history contention (`WEIGHT_HIST_INDEX_SEQ`
+                        // or slot seqlock): retain the entire remaining prefix in strict
+                        // FIFO order until destination weight can be resolved (C13-M2).
+                        requeue_unresolved_segs_front(proc, &to_process[idx..proc_len]);
+                        break;
+                    }
+                }
             }
         }
     }
@@ -2850,7 +3040,8 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
     // 2. Finalize any scalar staged commit-stage totals once the publication
     //    has either committed or aborted (never while `commit_stage == target_gen
     //    && active_seq == target_seq`, and never during transient seqlock
-    //    contention on `WEIGHT_GEN_PUB_MONO` — A12-5).
+    //    contention on `WEIGHT_GEN_PUB_MONO` or `WEIGHT_HIST_INDEX_SEQ` —
+    //    A12-5 / C13-M2).
     let pending_gen = proc.exec_ext().pending_commit_gen;
     if pending_gen != 0 {
         let pending_seq = proc.exec_ext().pending_commit_seq;
@@ -2859,78 +3050,73 @@ pub fn flush_unresolved_fair_weight_exec(proc: &mut crate::process::Process, tic
             if let Ok(committed_seq_opt) = crate::cgroup::try_weight_gen_committed_seq(pending_gen)
             {
                 let committed = committed_seq_opt == Some(pending_seq);
-                let (
-                    cgid,
-                    post_scale,
-                    pub_mono_ns,
-                    max_end_ns,
-                    placed_v,
-                    unplaced_phys,
-                    unplaced_v,
-                ) = {
-                    let ext = proc.exec_ext_mut();
-                    let was_pending = ext.has_unresolved_weight_work();
-                    let cgid = ext.pending_commit_cgid;
-                    let post_scale = ext.pending_commit_post_scale;
-                    let pub_mono_ns = ext.pending_commit_pub_mono_ns;
-                    let max_end_ns = ext.pending_commit_max_end_ns;
-                    let placed_v = if committed {
-                        ext.pending_placed_commit_vdelta_ns
-                    } else {
-                        ext.pending_placed_abort_vdelta_ns
-                    };
-                    let unplaced_phys = ext.pending_unplaced_phys_ns;
-                    let unplaced_v = if committed {
-                        ext.pending_unplaced_commit_vdelta_ns
-                    } else {
-                        ext.pending_unplaced_abort_vdelta_ns
-                    };
-                    ext.pending_commit_gen = 0;
-                    ext.pending_commit_seq = 0;
-                    ext.pending_commit_cgid = 0;
-                    ext.pending_commit_post_scale = 0;
-                    ext.pending_commit_pub_mono_ns = 0;
-                    ext.pending_commit_max_end_ns = 0;
-                    ext.pending_placed_commit_vdelta_ns = 0;
-                    ext.pending_placed_abort_vdelta_ns = 0;
-                    ext.pending_unplaced_phys_ns = 0;
-                    ext.pending_unplaced_commit_vdelta_ns = 0;
-                    ext.pending_unplaced_abort_vdelta_ns = 0;
-                    if was_pending && !ext.has_unresolved_weight_work() {
-                        dec_unresolved_weight_pending();
-                    }
+                // Resolve destination weight BEFORE clearing `pending_commit_*` so
+                // transient `WEIGHT_HIST_INDEX_SEQ` / slot contention retains all
+                // pending state intact (C13-M2).
+                let (cgid, post_scale, pub_mono_ns, max_end_ns) = {
+                    let ext = proc.exec_ext();
                     (
-                        cgid,
-                        post_scale,
-                        pub_mono_ns,
-                        max_end_ns,
-                        placed_v,
-                        unplaced_phys,
-                        unplaced_v,
+                        ext.pending_commit_cgid,
+                        ext.pending_commit_post_scale,
+                        ext.pending_commit_pub_mono_ns,
+                        ext.pending_commit_max_end_ns,
                     )
                 };
-                // Advance live `eevdf.weight` / `weight_gen` BEFORE `apply_replayed_fair_vdelta`
-                // (so `clamp_wakeup_lag` uses the post-reweight bound — A11-3 / A12-2) AND ONLY
-                // when replayed execution has reached `pub_mono_ns` (so residual pre-boundary
-                // execution is never prematurely upgraded — A11-1 / B11-02). Resolve destination
-                // `proc.cgroup_id`'s committed scale if the task migrated across sibling cgroups
-                // affected by the same ancestor publication (A12-2).
-                if committed && max_end_ns >= pub_mono_ns {
-                    let target_scale = if cgid == proc.cgroup_id && post_scale != 0 {
-                        Some(post_scale)
+                let target_scale_res = if committed && max_end_ns >= pub_mono_ns {
+                    if cgid == proc.cgroup_id && post_scale != 0 {
+                        Ok(Some(post_scale))
                     } else {
                         lookup_weight_transition_scale_retry(proc.cgroup_id, pending_gen)
+                    }
+                } else {
+                    Ok(None)
+                };
+                if let Ok(target_scale) = target_scale_res {
+                    let (placed_v, unplaced_phys, unplaced_v) = {
+                        let ext = proc.exec_ext_mut();
+                        let was_pending = ext.has_unresolved_weight_work();
+                        let placed_v = if committed {
+                            ext.pending_placed_commit_vdelta_ns
+                        } else {
+                            ext.pending_placed_abort_vdelta_ns
+                        };
+                        let unplaced_phys = ext.pending_unplaced_phys_ns;
+                        let unplaced_v = if committed {
+                            ext.pending_unplaced_commit_vdelta_ns
+                        } else {
+                            ext.pending_unplaced_abort_vdelta_ns
+                        };
+                        ext.pending_commit_gen = 0;
+                        ext.pending_commit_seq = 0;
+                        ext.pending_commit_cgid = 0;
+                        ext.pending_commit_post_scale = 0;
+                        ext.pending_commit_pub_mono_ns = 0;
+                        ext.pending_commit_max_end_ns = 0;
+                        ext.pending_placed_commit_vdelta_ns = 0;
+                        ext.pending_placed_abort_vdelta_ns = 0;
+                        ext.pending_unplaced_phys_ns = 0;
+                        ext.pending_unplaced_commit_vdelta_ns = 0;
+                        ext.pending_unplaced_abort_vdelta_ns = 0;
+                        if was_pending && !ext.has_unresolved_weight_work() {
+                            dec_unresolved_weight_pending();
+                        }
+                        (placed_v, unplaced_phys, unplaced_v)
                     };
                     if let Some(scale) = target_scale {
                         proc.apply_eevdf_weight_scale_if_newer(scale, pending_gen);
                     }
-                }
-                if placed_v > 0 {
-                    let _ = apply_replayed_fair_vdelta(proc, true, 0, placed_v, tick_ns);
-                }
-                if unplaced_phys > 0 || unplaced_v > 0 {
-                    slice_expired |=
-                        apply_replayed_fair_vdelta(proc, false, unplaced_phys, unplaced_v, tick_ns);
+                    if placed_v > 0 {
+                        let _ = apply_replayed_fair_vdelta(proc, true, 0, placed_v, tick_ns);
+                    }
+                    if unplaced_phys > 0 || unplaced_v > 0 {
+                        slice_expired |= apply_replayed_fair_vdelta(
+                            proc,
+                            false,
+                            unplaced_phys,
+                            unplaced_v,
+                            tick_ns,
+                        );
+                    }
                 }
             }
         }
@@ -3242,15 +3428,20 @@ pub fn refresh_pi_fallback_exec_state(
     let effective = proc.sched_class();
     let base = classify_task(proc.sched_policy, false);
     if effective == SchedClass::RealTime && base != SchedClass::RealTime {
+        let (_, rt_runtime_us, cur_epoch, _) = read_rt_cfg_snapshot();
         let prev_until = proc.exec_ext().exec_pi_fallback_until_ns;
-        let until = if get_rt_runtime_us() == 0 {
+        let prev_epoch = proc.exec_ext().exec_pi_fallback_rt_epoch;
+        let same_epoch = prev_until != 0 && prev_epoch == cur_epoch;
+        let until = if rt_runtime_us == 0 {
             u64::MAX
+        } else if rt_runtime_us < 0 {
+            0
         } else {
             // Preserve an active finite fallback deadline (`prev_until > rt_now_ns`)
-            // across `Fair <-> Idle` transitions or transient live throttle-mirror
-            // clears so pre-replenishment execution stays accurately split
-            // (A8-MAJOR-04).
-            let preserved = if prev_until != u64::MAX && prev_until > rt_now_ns {
+            // ONLY within the same RT configuration epoch so disabling/re-enabling
+            // RT throttling invalidates obsolete fallback deadlines (A8-MAJOR-04 /
+            // A13-3).
+            let preserved = if same_epoch && prev_until != u64::MAX && prev_until > rt_now_ns {
                 prev_until
             } else {
                 0
@@ -3262,7 +3453,11 @@ pub fn refresh_pi_fallback_exec_state(
         };
         if until > rt_now_ns {
             let was_zero = prev_until == 0;
-            proc.exec_ext_mut().exec_pi_fallback_until_ns = until;
+            {
+                let ext = proc.exec_ext_mut();
+                ext.exec_pi_fallback_until_ns = until;
+                ext.exec_pi_fallback_rt_epoch = cur_epoch;
+            }
             if was_zero
                 && matches!(base, SchedClass::Fair | SchedClass::Idle)
                 && !proc.eevdf.needs_vruntime_place
@@ -3275,7 +3470,9 @@ pub fn refresh_pi_fallback_exec_state(
             return;
         }
     }
-    proc.exec_ext_mut().exec_pi_fallback_until_ns = 0;
+    let ext = proc.exec_ext_mut();
+    ext.exec_pi_fallback_until_ns = 0;
+    ext.exec_pi_fallback_rt_epoch = 0;
 }
 
 /// Finalize any remaining remotely credited unclassified ticks and remote
@@ -3311,6 +3508,7 @@ pub fn disarm_task_exec_on_switch_out(proc: &mut crate::process::Process, cpu_id
     {
         let ext = proc.exec_ext_mut();
         ext.exec_pi_fallback_until_ns = 0;
+        ext.exec_pi_fallback_rt_epoch = 0;
         // Finalize any remaining unclassified quota/usage debt from this
         // completed dispatch so later retries repay exact total/sys split
         // without re-creating `remote_unclassified_ns` for a future dispatch
@@ -3354,17 +3552,39 @@ fn split_exec_class_for_pi_fallback(
     if effective == SchedClass::RealTime && base != SchedClass::RealTime {
         let fallback_until = proc.exec_ext().exec_pi_fallback_until_ns;
         if fallback_until != 0 {
-            if now_rt_ns <= fallback_until {
+            let (_, rt_runtime_us, cur_epoch, cfg_epoch_since_ns) = read_rt_cfg_snapshot();
+            if rt_runtime_us == 0 {
                 return (base, delta_ns, 0);
             }
-            let rt_delta = now_rt_ns.saturating_sub(fallback_until).min(delta_ns);
-            let fair_delta = delta_ns.saturating_sub(rt_delta);
-            let primary = if rt_delta > 0 {
-                SchedClass::RealTime
+            // If an RT configuration epoch transition occurred since this
+            // fallback deadline was latched, preserve historical fallback
+            // execution only up to the epoch boundary (`cfg_epoch_since_ns`)
+            // and charge post-boundary execution to the active RT epoch (A13-3).
+            let effective_fallback_until = if proc.exec_ext().exec_pi_fallback_rt_epoch != cur_epoch
+            {
+                if cfg_epoch_since_ns != 0 {
+                    fallback_until.min(cfg_epoch_since_ns)
+                } else {
+                    0
+                }
             } else {
-                base
+                fallback_until
             };
-            return (primary, fair_delta, rt_delta);
+            if effective_fallback_until != 0 {
+                if now_rt_ns <= effective_fallback_until {
+                    return (base, delta_ns, 0);
+                }
+                let rt_delta = now_rt_ns
+                    .saturating_sub(effective_fallback_until)
+                    .min(delta_ns);
+                let fair_delta = delta_ns.saturating_sub(rt_delta);
+                let primary = if rt_delta > 0 {
+                    SchedClass::RealTime
+                } else {
+                    base
+                };
+                return (primary, fair_delta, rt_delta);
+            }
         }
     }
     let charged_class = dispatch_class(proc.sched_policy, effective, cpu_id, now_rt_ns)
@@ -10713,10 +10933,15 @@ mod tests {
                 .expect("pi boost");
             p.on_cpu.store(true, AtomicOrdering::Release);
             p.eevdf.arm_exec(40_000_000);
-            p.exec_ext_mut().exec_pi_fallback_until_ns = 50_000_000;
-            // Live CPU throttle mirror is cleared (`None`):
+            // Live CPU throttle mirror is cleared (`None`) within the SAME RT
+            // configuration epoch (e.g. replenishment clear):
             reset_rt_bandwidth_for_test();
             assert_eq!(rt_bandwidth_throttled_until_ns(0), None);
+            {
+                let ext = p.exec_ext_mut();
+                ext.exec_pi_fallback_until_ns = 50_000_000;
+                ext.exec_pi_fallback_rt_epoch = read_rt_cfg_snapshot().2;
+            }
             // `refresh_pi_fallback_exec_state` at 40 ms MUST preserve 50 ms!
             refresh_pi_fallback_exec_state(&mut p, 0, 40_000_000);
             assert_eq!(
@@ -11831,11 +12056,8 @@ mod tests {
                             ba_pub.wait();
                         },
                     );
-                    assert!(
-                        !throttled,
-                        "accounter observing runtime_us == -1 inside lock must return false"
-                    );
                     ba_done.wait();
+                    throttled
                 });
                 // Wait until accounter passed the finite fast path and paused before locking.
                 b_acct_in.wait();
@@ -11845,7 +12067,11 @@ mod tests {
                     b_acct_done.wait();
                 })
                 .expect("hooked finite->unlimited");
-                t_acct.join().expect("join accounter");
+                let acct_throttled = t_acct.join().expect("join accounter");
+                assert!(
+                    !acct_throttled,
+                    "accounter observing runtime_us == -1 inside lock must return false (B13-03 / C13-m1)"
+                );
                 assert!(
                     rt_bandwidth_replenish_due(0, 5_056_000_000),
                     "concurrent accounter must NOT swallow finite->unlimited wakeup (A12-3 / B12-02 / C12-M1)"
@@ -11886,44 +12112,203 @@ mod tests {
                 assert!(!rt_bandwidth_poll_replenish(0, until));
             }
 
-            // (g) A12-4 & B12-03: Unlimited->finite re-enablement after period shrink
-            // MUST NOT retain an obsolete 1-second period deadline from unlimited polling,
-            // and `rt_cfg_epoch_is_older` MUST remain wrap-safe across `u64::MAX -> 0`!
+            // (g) A12-4, B12-03, A13-2, A13-3, A13-4 / B13-01:
+            // Unlimited->finite re-enablement after period shrink MUST NOT retain an
+            // obsolete 1-second period deadline, `rt_cfg_epoch_is_older` MUST be
+            // wrap-safe, finite non-expired poll MUST NOT spuriously return true after
+            // a remote charge, stale pre-epoch accounters MUST NOT consume the new
+            // epoch's budget, and active PI-fallback tasks MUST drop obsolete deadlines
+            // across RT reconfiguration!
             {
                 reset_rt_bandwidth_for_test(); // 1s period
                 set_rt_runtime_us(-1).expect("disable RT throttling");
-                let _ = rt_bandwidth_poll_replenish(0, 100_000_000);
+                let _ = rt_bandwidth_poll_replenish(0, 10_100_000_000);
                 set_rt_period_us(10_000).expect("shrink period to 10ms while unlimited");
-                set_rt_runtime_us(5_000).expect("re-enable 5ms finite runtime");
-                assert!(rt_bandwidth_account(
+                set_rt_runtime_us_at_with_hook(5_000, 10_100_000_000, || {})
+                    .expect("re-enable 5ms finite runtime");
+                // A13-4 / B13-01: Poller passes fast path on `reset_pending == true`,
+                // then a remote charge consumes `reset_pending` and establishes future
+                // throttle `10_110_000_000` BEFORE poller acquires `window.inner.lock()`!
+                // Poller MUST return `false` (no spurious replenishment) AND deadline
+                // MUST be `10_110_000_000` (A12-4, never obsolete 1s period)!
+                let spurious_replenish = rt_bandwidth_poll_replenish_with_hook(
                     0,
-                    105_000_000,
-                    SchedClass::RealTime,
-                    5_000_000
-                ));
-                assert_eq!(
-                    rt_bandwidth_throttled_until_ns(0),
-                    Some(110_000_000),
-                    "unlimited->finite transition must use the new 10ms period, never a stale 1s period (A12-4)"
+                    10_106_000_000,
+                    || {
+                        assert!(rt_bandwidth_account(
+                            0,
+                            10_105_000_000,
+                            SchedClass::RealTime,
+                            5_000_000
+                        ));
+                        assert_eq!(
+                            rt_bandwidth_throttled_until_ns(0),
+                            Some(10_110_000_000),
+                            "unlimited->finite transition must use the new 10ms period, never a stale 1s period (A12-4)"
+                        );
+                    },
                 );
+                assert!(
+                    !spurious_replenish,
+                    "racing remote charge establishing future finite throttle before poller lock must not report spurious replenishment (A13-4 / B13-01)"
+                );
+                assert_eq!(rt_bandwidth_throttled_until_ns(0), Some(10_110_000_000));
                 assert!(rt_cfg_epoch_is_older(u64::MAX, 0));
                 assert!(rt_cfg_epoch_is_older(u64::MAX, 1));
                 assert!(!rt_cfg_epoch_is_older(0, u64::MAX));
                 assert!(!rt_cfg_epoch_is_older(5, 5));
+
+                // A13-2: Stale accounter that captured 6 ms under an old finite epoch
+                // and pauses before locking across `finite -> -1 -> finite (5ms/10ms)`
+                // MUST NOT consume the newly enabled epoch's budget!
+                reset_rt_bandwidth_for_test();
+                set_rt_runtime_us(50_000).expect("initial 50ms runtime");
+                set_rt_period_us(100_000).expect("initial 100ms period");
+                let b_old_in = std::sync::Arc::new(std::sync::Barrier::new(2));
+                let b_old_rel = std::sync::Arc::new(std::sync::Barrier::new(2));
+                let boi = std::sync::Arc::clone(&b_old_in);
+                let bor = std::sync::Arc::clone(&b_old_rel);
+                let t_old_acct = std::thread::spawn(move || {
+                    rt_bandwidth_account_with_hook(
+                        0,
+                        11_006_000_000,
+                        SchedClass::RealTime,
+                        6_000_000,
+                        || {
+                            boi.wait();
+                            bor.wait();
+                        },
+                    )
+                });
+                b_old_in.wait();
+                set_rt_runtime_us_at_with_hook(-1, 11_006_500_000, || {})
+                    .expect("disable RT while old accounter paused");
+                set_rt_period_us(10_000).expect("10ms period");
+                set_rt_runtime_us_at_with_hook(5_000, 11_007_000_000, || {})
+                    .expect("re-enable 5ms/10ms at 11_007_000_000");
+                b_old_rel.wait();
+                let old_throttled = t_old_acct.join().expect("join stale pre-epoch accounter");
+                assert!(
+                    !old_throttled,
+                    "pre-epoch accounter must NOT throttle newly enabled epoch (A13-2)"
+                );
+                assert_eq!(rt_bandwidth_throttled_until_ns(0), None);
+                assert_eq!(RT_BW_WINDOWS[0].inner.lock().consumed_ns, 0);
+                // Crossing interval `[11_005_000_000, 11_009_000_000]` straddling
+                // `cfg_epoch_since_ns = 11_007_000_000` charges ONLY the 2 ms post-boundary!
+                assert!(!rt_bandwidth_account(
+                    0,
+                    11_009_000_000,
+                    SchedClass::RealTime,
+                    4_000_000
+                ));
+                assert_eq!(
+                    RT_BW_WINDOWS[0].inner.lock().consumed_ns,
+                    2_000_000,
+                    "straddling RT charge must exclude pre-epoch prefix (A13-2)"
+                );
+                assert!(rt_bandwidth_account(
+                    0,
+                    11_012_000_000,
+                    SchedClass::RealTime,
+                    3_000_000
+                ));
+                assert_eq!(rt_bandwidth_throttled_until_ns(0), Some(11_017_000_000));
+
+                // A13-3: Active PI-boosted Fair task with latched finite
+                // `exec_pi_fallback_until_ns` MUST NOT keep bypassing RT accounting
+                // after `finite -> -1 -> finite (5ms/10ms)` reconfiguration!
+                reset_rt_bandwidth_for_test();
+                set_rt_runtime_us(50_000).expect("50ms");
+                set_rt_period_us(100_000).expect("100ms");
+                assert!(rt_bandwidth_account(
+                    0,
+                    12_050_000_000,
+                    SchedClass::RealTime,
+                    50_000_000
+                ));
+                assert_eq!(rt_bandwidth_throttled_until_ns(0), Some(12_100_000_000));
+                let pcb_pi = Process::try_new_pcb(
+                    910_618,
+                    0,
+                    ProcessNameSnapshot::from_parts("r14_pi", ""),
+                    120,
+                )
+                .expect("A13-3 pi pcb");
+                {
+                    let mut p = pcb_pi.lock();
+                    p.pi_boosts.clear();
+                    p.sched_policy = SCHED_OTHER;
+                    p.last_cpu = 0;
+                    p.on_cpu.store(true, AtomicOrdering::Release);
+                    p.eevdf.place(0, false);
+                    arm_task_exec(&mut p, 0, 12_050_000_000, 12_050_000_000);
+                    assert!(p
+                        .try_update_pi_boost_at(
+                            (9, 0x9000),
+                            Some(PiPriority::new(SchedClass::RealTime, 20)),
+                            12_050_000_000,
+                            12_050_000_000,
+                        )
+                        .expect("install A13-3 PI boost"));
+                    assert_eq!(p.exec_ext().exec_pi_fallback_until_ns, 12_100_000_000);
+                }
+                // Reconfigure: disable RT, shrink to 10ms, re-enable 5ms at 12_060_000_000.
+                set_rt_runtime_us_at_with_hook(-1, 12_058_000_000, || {}).expect("disable");
+                set_rt_period_us(10_000).expect("10ms");
+                set_rt_runtime_us_at_with_hook(5_000, 12_060_000_000, || {})
+                    .expect("re-enable 5ms at 12_060_000_000");
+                {
+                    let mut p = pcb_pi.lock();
+                    // Interval `[12_050_000_000, 12_063_000_000]` (13 ms): 10 ms pre-epoch
+                    // stays Fair fallback, 3 ms post-epoch charges the new RT budget!
+                    let (cls, fair_ns, rt_ns) =
+                        split_exec_class_for_pi_fallback(&p, 0, 12_063_000_000, 13_000_000);
+                    assert_eq!(cls, SchedClass::RealTime);
+                    assert_eq!(fair_ns, 10_000_000);
+                    assert_eq!(rt_ns, 3_000_000);
+                    // Refreshing after settlement MUST clear the obsolete 12_100_000_000 deadline!
+                    refresh_pi_fallback_exec_state(&mut p, 0, 12_063_000_000);
+                    assert_eq!(
+                        p.exec_ext().exec_pi_fallback_until_ns,
+                        0,
+                        "refresh_pi_fallback_exec_state must clear obsolete fallback deadline after epoch change (A13-3)"
+                    );
+                    // Subsequent 5 ms execution MUST charge RT (not Fair fallback) and throttle!
+                    let (cls2, fair2, rt2) =
+                        split_exec_class_for_pi_fallback(&p, 0, 12_068_000_000, 5_000_000);
+                    assert_eq!((cls2, fair2, rt2), (SchedClass::RealTime, 0, 5_000_000));
+                    assert!(rt_bandwidth_account(
+                        0,
+                        12_068_000_000,
+                        SchedClass::RealTime,
+                        rt2
+                    ));
+                }
             }
 
-            // (h) A12-2: Cross-cgroup staged replay between sibling cgroups affected by
-            // a common ancestor weight reduction (100 -> 50) MUST install the destination
-            // sibling's new weight BEFORE clamping `vlag` (preserving all 6 ms vruntime)!
+            // (h) A12-2, A13-1, B13-02 / C13-M1, C13-M2: Cross-cgroup staged replay
+            // between sibling cgroups affected by a common ancestor weight reduction
+            // (100 -> 50) MUST install the destination sibling's new weight BEFORE
+            // clamping `vlag`, MUST retain unresolved work under `WEIGHT_HIST_INDEX_SEQ`
+            // contention for BOTH scalar and buffered representations (C13-M2), MUST
+            // batch multi-segment buffered replays across a publication so earlier
+            // pre-boundary segments never prematurely clamp `vlag` (A13-1), and MUST
+            // cleanly delete children before parent with zero fixture leak (B13-02 / C13-M1)!
             {
                 let cg_anc = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("A12-2 anc");
                 let cg_sib_a =
                     cgroup::create_cgroup(cg_anc.id(), CgroupControllers::CPU).expect("A12-2 sibA");
                 let cg_sib_b =
                     cgroup::create_cgroup(cg_anc.id(), CgroupControllers::CPU).expect("A12-2 sibB");
-                cleanup.cgs.push(cg_sib_b.id());
-                cleanup.cgs.push(cg_sib_a.id());
-                cleanup.cgs.push(cg_anc.id());
+                let anc_id = cg_anc.id();
+                let sib_a_id = cg_sib_a.id();
+                let sib_b_id = cg_sib_b.id();
+                // Push parent FIRST, then children, so reverse drop deletes children
+                // before parent (B13-02 / C13-M1).
+                cleanup.cgs.push(anc_id);
+                cleanup.cgs.push(sib_a_id);
+                cleanup.cgs.push(sib_b_id);
                 let g_sib0 = cgroup::cpu_weight_generation();
 
                 let pcb_sib = Process::try_new_pcb(
@@ -11940,15 +12325,36 @@ mod tests {
                     120,
                 )
                 .expect("sib2 pcb");
-                for pcb in [&pcb_sib, &pcb_sib_nomove_exec] {
+                let pcb_sib_seg_contend = Process::try_new_pcb(
+                    910_619,
+                    0,
+                    ProcessNameSnapshot::from_parts("r14_sgc", ""),
+                    120,
+                )
+                .expect("sib seg contention pcb");
+                let pcb_multi_seg = Process::try_new_pcb(
+                    910_620,
+                    0,
+                    ProcessNameSnapshot::from_parts("r14_mul", ""),
+                    120,
+                )
+                .expect("multi-seg batch pcb");
+                for pcb in [
+                    &pcb_sib,
+                    &pcb_sib_nomove_exec,
+                    &pcb_sib_seg_contend,
+                    &pcb_multi_seg,
+                ] {
                     let mut p = pcb.lock();
-                    p.cgroup_id = cg_sib_a.id();
+                    p.cgroup_id = sib_a_id;
                     p.eevdf.short_burst = false;
                     p.eevdf.slice_ns = DEFAULT_SLICE_NS;
                     p.apply_eevdf_weight_scale(100, g_sib0);
                     p.eevdf.place(10_000_000, false);
                 }
 
+                let mut sib_target_gen = 0u64;
+                let mut sib_target_seq = 0u64;
                 cg_anc
                     .set_limit_with_clock_and_hooks(
                         CgroupLimits {
@@ -11958,13 +12364,15 @@ mod tests {
                         || (10_000_000, 10_000_000),
                         || {},
                         || {
+                            sib_target_gen = cgroup::cpu_weight_commit_stage();
+                            sib_target_seq = cgroup::weight_active_pub_seq();
                             // Task 1: 1 ms in A -> migrate to B -> 2 ms in B -> save lag.
                             {
                                 let mut p = pcb_sib.lock();
                                 assert!(!account_fair_slice_update_at(
                                     &mut p, 1_000_000, 11_000_000, TICK_NS
                                 ));
-                                p.cgroup_id = cg_sib_b.id();
+                                p.cgroup_id = sib_b_id;
                                 assert!(!account_fair_slice_update_at(
                                     &mut p, 2_000_000, 13_000_000, TICK_NS
                                 ));
@@ -11977,7 +12385,7 @@ mod tests {
                                 assert!(!account_fair_slice_update_at(
                                     &mut p, 3_000_000, 13_000_000, TICK_NS
                                 ));
-                                p.cgroup_id = cg_sib_b.id();
+                                p.cgroup_id = sib_b_id;
                                 p.eevdf
                                     .save_lag_for_reason(10_000_000, DequeueReason::Migration);
                             }
@@ -11985,22 +12393,130 @@ mod tests {
                     )
                     .expect("publish ancestor weight 50");
 
+                // C13-M2 buffered-segment sibling-migration fixture (3 ms post-boundary in A,
+                // migrated to B, saved lag = 0).
+                {
+                    let mut p = pcb_sib_seg_contend.lock();
+                    p.cgroup_id = sib_b_id;
+                    p.eevdf
+                        .save_lag_for_reason(10_000_000, DequeueReason::Migration);
+                    let ext = p.exec_ext_mut();
+                    ext.unresolved_segs[0] = crate::process::UnresolvedWeightSeg {
+                        start_ns: 10_000_000,
+                        end_ns: 13_000_000,
+                        cgroup_id: sib_a_id,
+                        target_gen: sib_target_gen,
+                        pub_seq: sib_target_seq,
+                        old_weight_gen: g_sib0,
+                        pre_weight: 1024,
+                        post_weight: 512,
+                        post_scale: 50,
+                        policy: 0,
+                        nice: 0,
+                        placed: true,
+                        slice_applied: true,
+                    };
+                    ext.unresolved_weight_len = 1;
+                    inc_unresolved_weight_pending();
+                }
+
+                // C13-M2: Force `WEIGHT_HIST_INDEX_SEQ` odd while flushing BOTH
+                // scalar (`pcb_sib_nomove_exec`) AND buffered (`pcb_sib_seg_contend`):
+                // both MUST retain their unresolved work untouched (never clamp at 1024)!
+                cgroup::with_weight_hist_index_odd_seq(|| {
+                    for pcb in [&pcb_sib_nomove_exec, &pcb_sib_seg_contend] {
+                        let mut p = pcb.lock();
+                        let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                        assert!(
+                            p.exec_ext().has_unresolved_weight_work(),
+                            "destination-history contention must retain unresolved work (C13-M2)"
+                        );
+                        assert_eq!(p.eevdf.weight, 1024);
+                        assert_eq!(p.eevdf.vlag, 0);
+                    }
+                });
+
                 for (label, pcb) in [
                     ("exec-in-A-and-B", &pcb_sib),
-                    ("exec-in-A-migrate-to-B", &pcb_sib_nomove_exec),
+                    ("exec-in-A-migrate-to-B-scalar", &pcb_sib_nomove_exec),
+                    ("exec-in-A-migrate-to-B-buffered", &pcb_sib_seg_contend),
                 ] {
                     let mut p = pcb.lock();
                     let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
-                    assert_eq!(p.eevdf.weight, 512, "A12-2 {label}: weight must be 512");
+                    assert!(!p.exec_ext().has_unresolved_weight_work());
+                    assert_eq!(
+                        p.eevdf.weight, 512,
+                        "A12-2/C13-M2 {label}: weight must be 512"
+                    );
                     assert_eq!(
                         p.eevdf.vlag, -6_000_000,
-                        "A12-2 {label}: cross-cgroup staged replay must preserve full -6_000_000 vlag"
+                        "A12-2/C13-M2 {label}: cross-cgroup staged replay must preserve full -6_000_000 vlag"
                     );
                     assert!(!place_eevdf_and_apply_unplaced(
                         &mut p, 20_000_000, false, TICK_NS
                     ));
                     assert_eq!(p.eevdf.vruntime, 26_000_000);
                 }
+
+                // A13-1: Two buffered `unresolved_segs` for the SAME committed publication
+                // (`sib_target_gen`): Seg 0 = 1 ms pre-boundary `[8.9ms, 9.9ms]`,
+                // Seg 1 = 0.1 ms pre + 0.9 ms post `[9.9ms, 10.9ms]` (1.9 ms virtual service),
+                // initial saved lag = -3.5 ms (4 ms slice, weight 1024 -> 512):
+                // combined batch MUST install weight 512 BEFORE clamping -> exact -6_400_000
+                // (NEVER -5_900_000 from clamping Seg 0 at old weight 1024)!
+                {
+                    let mut p = pcb_multi_seg.lock();
+                    p.eevdf
+                        .save_lag_for_reason(6_500_000, DequeueReason::Migration);
+                    assert_eq!(p.eevdf.vlag, -3_500_000);
+                    let ext = p.exec_ext_mut();
+                    ext.unresolved_segs[0] = crate::process::UnresolvedWeightSeg {
+                        start_ns: 8_900_000,
+                        end_ns: 9_900_000,
+                        cgroup_id: sib_a_id,
+                        target_gen: sib_target_gen,
+                        pub_seq: sib_target_seq,
+                        old_weight_gen: g_sib0,
+                        pre_weight: 1024,
+                        post_weight: 512,
+                        post_scale: 50,
+                        policy: 0,
+                        nice: 0,
+                        placed: true,
+                        slice_applied: true,
+                    };
+                    ext.unresolved_segs[1] = crate::process::UnresolvedWeightSeg {
+                        start_ns: 9_900_000,
+                        end_ns: 10_900_000,
+                        cgroup_id: sib_a_id,
+                        target_gen: sib_target_gen,
+                        pub_seq: sib_target_seq,
+                        old_weight_gen: g_sib0,
+                        pre_weight: 1024,
+                        post_weight: 512,
+                        post_scale: 50,
+                        policy: 0,
+                        nice: 0,
+                        placed: true,
+                        slice_applied: true,
+                    };
+                    ext.unresolved_weight_len = 2;
+                    inc_unresolved_weight_pending();
+                    let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                    assert!(!p.exec_ext().has_unresolved_weight_work());
+                    assert_eq!(p.eevdf.weight, 512);
+                    assert_eq!(
+                        p.eevdf.vlag, -6_400_000,
+                        "batched buffered-segment replay must aggregate publication service and install weight 512 before clamping vlag (A13-1)"
+                    );
+                }
+
+                // B13-02 / C13-M1: Verify explicit child-before-parent teardown succeeds
+                // with zero leaked parent cgroup!
+                assert_eq!(cgroup::delete_cgroup(sib_b_id), Ok(()));
+                assert_eq!(cgroup::delete_cgroup(sib_a_id), Ok(()));
+                assert_eq!(cgroup::delete_cgroup(anc_id), Ok(()));
+                assert!(cgroup::lookup_cgroup(anc_id).is_none());
             }
 
             // (i) A12-5: Transient `WEIGHT_GEN_PUB_MONO` seqlock contention (odd seq)

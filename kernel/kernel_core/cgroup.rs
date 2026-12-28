@@ -1767,6 +1767,22 @@ pub fn with_weight_gen_pub_mono_odd_seq<R>(gen: u64, f: impl FnOnce() -> R) -> R
     f()
 }
 
+#[cfg(test)]
+pub fn with_weight_hist_index_odd_seq<R>(f: impl FnOnce() -> R) -> R {
+    let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
+    struct HistSeqGuard(u64);
+    impl Drop for HistSeqGuard {
+        fn drop(&mut self) {
+            WEIGHT_HIST_INDEX_SEQ.store(self.0.wrapping_add(2), Ordering::Release);
+        }
+    }
+    let s = WEIGHT_HIST_INDEX_SEQ.load(Ordering::Acquire);
+    WEIGHT_HIST_INDEX_SEQ.store(s.wrapping_add(1), Ordering::Release);
+    core::sync::atomic::fence(Ordering::Release);
+    let _guard = HistSeqGuard(s);
+    f()
+}
+
 #[inline]
 fn weight_hist_hash(cgroup_id: CgroupId) -> usize {
     ((cgroup_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 51) as usize & WEIGHT_HIST_INDEX_MASK
@@ -16203,8 +16219,7 @@ mod cgroup_kill_race_tests {
                     .expect("hooked finite");
             });
             b_enter.wait();
-            let t2_contended = StdArc::new(AtomicBool::new(false));
-            let t2_contended_w = StdArc::clone(&t2_contended);
+            let (tx_unl, rx_unl) = std::sync::mpsc::channel::<()>();
             let p_unl = cg_parent.clone();
             let t_unl = std::thread::spawn(move || {
                 p_unl
@@ -16214,21 +16229,21 @@ mod cgroup_kill_race_tests {
                             ..Default::default()
                         },
                         || {
-                            t2_contended_w.store(true, Ordering::Release);
+                            let _ = tx_unl.send(());
                         },
                     )
                     .expect("contending unlimited");
             });
-            while !t2_contended.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            assert!(
-                t2_contended.load(Ordering::Acquire),
-                "writer 2 must observe failed CPU_WEIGHT_PUBLISH_LOCK.try_lock() before writer 1 releases (C12-M2)"
-            );
+            let t2_contended = rx_unl
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok();
             b_release.wait();
             t_fin.join().expect("join fin");
             t_unl.join().expect("join unl");
+            assert!(
+                t2_contended,
+                "writer 2 must observe failed CPU_WEIGHT_PUBLISH_LOCK.try_lock() before writer 1 releases (C12-M2 / C13-m1)"
+            );
             assert!(!cg_parent.cpu_quota.has_finite_limit());
             assert_eq!(
                 cgroup_has_active_quota_or_frozen_lockfree(cg_leaf.id()),
@@ -16265,8 +16280,7 @@ mod cgroup_kill_race_tests {
                     .expect("hooked unlim");
             });
             b_enter2.wait();
-            let t2_contended2 = StdArc::new(AtomicBool::new(false));
-            let t2_contended2_w = StdArc::clone(&t2_contended2);
+            let (tx_fin2, rx_fin2) = std::sync::mpsc::channel::<()>();
             let p_fin2 = cg_parent.clone();
             let t_fin2 = std::thread::spawn(move || {
                 p_fin2
@@ -16276,21 +16290,21 @@ mod cgroup_kill_race_tests {
                             ..Default::default()
                         },
                         || {
-                            t2_contended2_w.store(true, Ordering::Release);
+                            let _ = tx_fin2.send(());
                         },
                     )
                     .expect("contending finite");
             });
-            while !t2_contended2.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            assert!(
-                t2_contended2.load(Ordering::Acquire),
-                "finite writer must observe failed CPU_WEIGHT_PUBLISH_LOCK.try_lock() before unlimited releases (C12-M2)"
-            );
+            let t2_contended2 = rx_fin2
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok();
             b_release2.wait();
             t_unl2.join().expect("join unl2");
             t_fin2.join().expect("join fin2");
+            assert!(
+                t2_contended2,
+                "finite writer must observe failed CPU_WEIGHT_PUBLISH_LOCK.try_lock() before unlimited releases (C12-M2 / C13-m1)"
+            );
             assert!(cg_parent.cpu_quota.has_finite_limit());
             assert_eq!(
                 cgroup_has_active_quota_or_frozen_lockfree(cg_leaf.id()),
@@ -16328,26 +16342,25 @@ mod cgroup_kill_race_tests {
                     .expect("hooked freeze");
             });
             b_frz_in.wait();
-            let thw_contended = StdArc::new(AtomicBool::new(false));
-            let thw_contended_w = StdArc::clone(&thw_contended);
+            let (tx_thw, rx_thw) = std::sync::mpsc::channel::<()>();
             let p_thw = cg_parent.clone();
             let t_thw = std::thread::spawn(move || {
                 p_thw
                     .set_frozen_with_lock_contention_hook(false, || {
-                        thw_contended_w.store(true, Ordering::Release);
+                        let _ = tx_thw.send(());
                     })
                     .expect("contending thaw");
             });
-            while !thw_contended.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            assert!(
-                thw_contended.load(Ordering::Acquire),
-                "thaw writer must observe failed CPU_WEIGHT_PUBLISH_LOCK.try_lock() before freeze releases (C12-M2)"
-            );
+            let thw_contended = rx_thw
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok();
             b_frz_rel.wait();
             t_frz.join().expect("join frz");
             t_thw.join().expect("join thw");
+            assert!(
+                thw_contended,
+                "thaw writer must observe failed CPU_WEIGHT_PUBLISH_LOCK.try_lock() before freeze releases (C12-M2 / C13-m1)"
+            );
             assert!(!cg_parent.is_self_frozen());
             assert_eq!(
                 cgroup_has_active_quota_or_frozen_lockfree(cg_leaf.id()),
@@ -16371,26 +16384,25 @@ mod cgroup_kill_race_tests {
                     .expect("hooked thaw");
             });
             b_thw_in.wait();
-            let frz_contended = StdArc::new(AtomicBool::new(false));
-            let frz_contended_w = StdArc::clone(&frz_contended);
+            let (tx_frz2, rx_frz2) = std::sync::mpsc::channel::<()>();
             let p_frz2 = cg_parent.clone();
             let t_frz2 = std::thread::spawn(move || {
                 p_frz2
                     .set_frozen_with_lock_contention_hook(true, || {
-                        frz_contended_w.store(true, Ordering::Release);
+                        let _ = tx_frz2.send(());
                     })
                     .expect("contending freeze");
             });
-            while !frz_contended.load(Ordering::Acquire) {
-                std::thread::yield_now();
-            }
-            assert!(
-                frz_contended.load(Ordering::Acquire),
-                "freeze writer must observe failed CPU_WEIGHT_PUBLISH_LOCK.try_lock() before thaw releases (C12-M2)"
-            );
+            let frz_contended = rx_frz2
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .is_ok();
             b_thw_rel.wait();
             t_thw2.join().expect("join thw2");
             t_frz2.join().expect("join frz2");
+            assert!(
+                frz_contended,
+                "freeze writer must observe failed CPU_WEIGHT_PUBLISH_LOCK.try_lock() before thaw releases (C12-M2 / C13-m1)"
+            );
             assert!(cg_parent.is_self_frozen());
             assert_eq!(
                 cgroup_has_active_quota_or_frozen_lockfree(cg_leaf.id()),

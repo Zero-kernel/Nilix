@@ -9165,7 +9165,14 @@ pub struct ExecAcctExt {
     /// task was armed to run in its Fair/Idle fallback class while RT bandwidth
     /// was throttled. Enables exact split settlement before, at, and after the RT
     /// replenishment instant (A3-MAJOR-03).
+    /// Active RT-throttle deadline (ns) under which a PI-boosted Fair/Idle task
+    /// is running in Fair fallback (`u64::MAX` for zero-runtime RT, `0` when
+    /// not in fallback). Paired with `exec_pi_fallback_rt_epoch` so RT
+    /// reconfiguration invalidates obsolete deadlines (A3-MAJOR-03 / A13-3).
     pub exec_pi_fallback_until_ns: u64,
+    /// `RT_BW_CFG.cfg_epoch` active when `exec_pi_fallback_until_ns` was
+    /// latched (A13-3).
+    pub exec_pi_fallback_rt_epoch: u64,
     /// Originating cgroup ID for remotely settled execution (`remote_unclassified_ns`)
     /// whose total `cpu_time_ns` & `cpu.max` quota have already been charged once
     /// but whose hierarchical `cpu_user_ns` / `cpu_system_ns` mode attribution awaits
@@ -9264,6 +9271,7 @@ impl ExecAcctExt {
             unplaced_fair_exec_ns: 0,
             unplaced_fair_vruntime_ns: 0,
             exec_pi_fallback_until_ns: 0,
+            exec_pi_fallback_rt_epoch: 0,
             remote_unclassified_cgid: 0,
             remote_unclassified_ns: 0,
             mode_debt_cgid: 0,
