@@ -271,7 +271,7 @@ run_suite security-hardening \
     --manifest-path kernel/security/Cargo.toml \
     --target x86_64-unknown-linux-gnu \
     --features mm/host_harness,cpu_local/host_harness \
-    --lib --locked -- kptr::tests rng::tests
+    --lib --locked -- kptr::tests rng::tests memory_hardening::tests
 
 run_suite mitigation-mappings \
     --manifest-path kernel/kernel_core/Cargo.toml \
