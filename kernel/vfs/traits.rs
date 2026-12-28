@@ -3122,13 +3122,18 @@ impl Clone for FileHandle {
 
 /// Opaque VFS target object captured by FD-reporting `fanotify(7)` events so
 /// `read(fanotify_fd)` can materialize a real read-only `FileDescriptor`.
+///
+/// `_charge` is declared last so the inner `Mount` and `Inode` references drop
+/// before releasing the `HeapClass::Vfs` charge back to the heap admission ledger.
 pub(crate) struct FanotifyObjectRef {
     pub(crate) mount: Arc<crate::path::Mount>,
     pub(crate) inode: Arc<dyn Inode>,
+    _charge: mm::HeapCharge,
 }
 
-/// Fallibly box a `(Mount, Inode)` pair for fanotify FD delivery.
-/// Returns `None` when no watches are active or on allocation failure.
+/// Fallibly box a `(Mount, Inode)` pair for fanotify FD delivery with an
+/// explicit lifetime-matched `HeapClass::Vfs` charge.
+/// Returns `None` when no watches are active or on admission/allocation failure.
 #[inline]
 pub(crate) fn make_fanotify_object(
     mount: &Arc<crate::path::Mount>,
@@ -3137,11 +3142,17 @@ pub(crate) fn make_fanotify_object(
     if !kernel_core::fs_notify::has_active_watches() {
         return None;
     }
+    let bytes = mm::arc_charge_bytes::<FanotifyObjectRef>().ok()?;
+    let charge = mm::try_reserve_heap(mm::HeapClass::Vfs, bytes)
+        .ok()?
+        .commit()
+        .ok()?;
     let obj = Arc::try_new(FanotifyObjectRef {
         mount: Arc::clone(mount),
         inode: inode
             .persistent_inode()
             .unwrap_or_else(|| Arc::clone(inode)),
+        _charge: charge,
     })
     .ok()?;
     Some(obj as Arc<dyn Any + Send + Sync>)

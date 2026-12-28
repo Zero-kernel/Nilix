@@ -5606,20 +5606,28 @@ impl Inode for OverlayInode {
             return Err(FsError::PermDenied);
         }
         // Inspect the active upper inode (if already copied up) without
-        // mutating or triggering copy-up for a lower-only file; for lower-only
-        // files, verify that `size + record_len` fits within the upper
-        // filesystem's representable file-size ceiling.
-        let upper = self.inner.read().upper.clone();
+        // mutating or triggering copy-up for a lower-only or metacopy file;
+        // verify that the logical `size + record_len` fits within the upper
+        // filesystem's representable file-size ceiling BEFORE writable open
+        // can trigger persistent data copy-up.
+        let (upper, is_metacopy) = {
+            let guard = self.inner.read();
+            (guard.upper.clone(), guard.metacopy)
+        };
+        let needs_logical_size_check = upper.is_none() || is_metacopy;
         if let Some(up) = upper {
             if crate::traits::inode_is_write_blocked(up.as_ref()) {
                 return Err(FsError::Busy);
             }
             up.check_acct_appendable(record_len)?;
-        } else if let Some(ref upper_layer) = fs.upper {
-            let cur_size = self.stat()?.size;
-            let end = cur_size.checked_add(record_len).ok_or(FsError::Invalid)?;
-            if end > upper_layer.fs.max_acct_file_size() {
-                return Err(FsError::Invalid);
+        }
+        if needs_logical_size_check {
+            if let Some(ref upper_layer) = fs.upper {
+                let cur_size = self.stat()?.size;
+                let end = cur_size.checked_add(record_len).ok_or(FsError::Invalid)?;
+                if end > upper_layer.fs.max_acct_file_size() {
+                    return Err(FsError::Invalid);
+                }
             }
         }
         Ok(())

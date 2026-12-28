@@ -193,6 +193,9 @@ pub(super) fn sys_prlimit64(
             false
         };
         let stored = validate_rlimit_change(old, nv, can_raise_max)?;
+        if can_raise_max {
+            proc.thread_group.mark_acct_su();
+        }
         if stored.rlim_cur != old.rlim_cur || stored.rlim_max != old.rlim_max {
             proc.rlimits[idx] = stored;
             crate::process::bump_syscall_slow_event_seq();

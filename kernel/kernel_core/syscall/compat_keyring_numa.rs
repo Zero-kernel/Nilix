@@ -372,22 +372,29 @@ pub(super) fn sys_clock_adjtime(clk_id: i32, txc_ptr: *mut u8) -> SyscallResult 
 /// (`EINVAL` on non-UTF-8 byte sequences).
 pub(super) fn sys_acct(filename: *const u8) -> SyscallResult {
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let allowed = crate::process::with_process_ref(pid, |process| -> Result<bool, SyscallError> {
+    let (in_root_ns, creds_arc, thread_group) = crate::process::with_process_ref(pid, |process| {
         let proc = process.lock();
         let in_root_pid_ns = crate::pid_namespace::owning_namespace(&proc.pid_ns_chain)
             .is_none_or(|ns| ns.is_root());
-        let creds_arc = proc.shared_credentials();
-        let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-        let ok = proc.user_ns.is_root() && in_root_pid_ns && creds.has_cap(CAP_SYS_PACCT);
-        if ok {
-            proc.thread_group.mark_acct_su();
-        }
-        Ok(ok)
+        let in_root = proc.user_ns.is_root() && in_root_pid_ns;
+        (
+            in_root,
+            proc.shared_credentials(),
+            Arc::clone(&proc.thread_group),
+        )
     })
-    .ok_or(SyscallError::ESRCH)??;
+    .ok_or(SyscallError::ESRCH)?;
+    if !in_root_ns {
+        return Err(SyscallError::EPERM);
+    }
+    let allowed = creds_arc
+        .begin_authorization()
+        .read()
+        .has_cap(CAP_SYS_PACCT);
     if !allowed {
         return Err(SyscallError::EPERM);
     }
+    thread_group.mark_acct_su();
     if filename.is_null() {
         crate::acct::disable_acct();
         return Ok(0);

@@ -248,6 +248,14 @@ impl FatSectorCache {
         }
     }
 
+    #[cfg(test)]
+    fn invalidate_all(&mut self) {
+        self.bump_write_epoch();
+        for slot in self.slots.iter_mut() {
+            *slot = None;
+        }
+    }
+
     fn cache_sector_if_epoch(&mut self, fat_sector: u64, sector_data: &[u8], expected_epoch: u64) {
         if self.write_epoch != expected_epoch {
             return;
@@ -397,6 +405,18 @@ impl Fat32State {
     }
 }
 
+/// Pre-admitted mount-time scratch buffers guarded by `Fat32Fs::rmw_lock`.
+///
+/// Retaining both a physical-sector scratch buffer (`dev_sec`) and a logical
+/// FAT-sector scratch buffer (`fat_sec`) guarantees that FAT entry updates and
+/// detached-chain rollback (`free_chain_slice`) perform zero fresh
+/// `HeapClass::FilesystemIo` heap admission even on a cold FAT cache miss or
+/// when `bytes_per_sector < dev_sector_size`.
+struct Fat32RmwScratch {
+    dev_sec: mm::AdmittedVec<u8>,
+    fat_sec: mm::AdmittedVec<u8>,
+}
+
 /// Mounted FAT32 (`vfat`) filesystem instance.
 pub struct Fat32Fs {
     fs_id: u64,
@@ -404,15 +424,11 @@ pub struct Fat32Fs {
     geom: Fat32Geometry,
     opts: Fat32MountOptions,
     state: Mutex<Fat32State>,
-    /// Serializes leading/trailing sub-sector read-modify-write operations
-    /// across concurrent inodes (e.g. 512 B clusters on a 4096 B sector device)
-    /// without serializing full sector-aligned writes. Ordered strictly inside
-    /// `io_lock` and `state`, and strictly outside `fat_cache`.
-    /// Serializes partial-sector read-modify-write sequences and retains a
-    /// pre-admitted 1-sector scratch buffer so FAT entry updates and cluster
-    /// rollback (`free_chain_slice`) never depend on fresh `FilesystemIo` heap
-    /// admission.
-    rmw_lock: Mutex<mm::AdmittedVec<u8>>,
+    /// Serializes leading/trailing sub-sector read-modify-write operations and
+    /// allocation-free FAT entry updates/rollbacks across concurrent inodes.
+    /// Ordered strictly inside `io_lock` and `state`, and strictly outside
+    /// `fat_cache`.
+    rmw_lock: Mutex<Fat32RmwScratch>,
     fat_cache: Mutex<FatSectorCache>,
     #[cfg(test)]
     fat_entry_lookups: core::sync::atomic::AtomicUsize,
@@ -508,6 +524,17 @@ fn read_raw_bytes(
     byte_off: u64,
     out: &mut [u8],
 ) -> Result<(), FsError> {
+    read_raw_bytes_with_scratch(dev, dev_sector_size, volume_bytes, byte_off, out, None)
+}
+
+fn read_raw_bytes_with_scratch(
+    dev: &dyn BlockDevice,
+    dev_sector_size: u64,
+    volume_bytes: u64,
+    byte_off: u64,
+    out: &mut [u8],
+    mut dev_scratch: Option<&mut [u8]>,
+) -> Result<(), FsError> {
     if out.is_empty() {
         return Ok(());
     }
@@ -523,14 +550,20 @@ fn read_raw_bytes(
     let mut cur_off = byte_off;
     let mut written = 0usize;
 
-    let mut scratch: Option<mm::AdmittedVec<u8>> = None;
+    let mut owned_scratch: Option<mm::AdmittedVec<u8>> = None;
 
     // 1. Unaligned leading partial sector (at most one sector read).
     let lead_in_sec = (cur_off % dev_sector_size) as usize;
     if lead_in_sec != 0 {
         let sector = cur_off / dev_sector_size;
         let take = (out.len() - written).min(sec_sz - lead_in_sec);
-        let buf = scratch.get_or_insert(alloc_zero_vec(sec_sz)?);
+        let buf: &mut [u8] = if let Some(ref mut s) = dev_scratch {
+            &mut s[..sec_sz]
+        } else {
+            owned_scratch
+                .get_or_insert(alloc_zero_vec(sec_sz)?)
+                .as_mut_slice()
+        };
         let n = dev.read_sync(sector, buf).map_err(map_block_error)?;
         if n < sec_sz {
             return Err(FsError::Io);
@@ -561,10 +594,17 @@ fn read_raw_bytes(
     if written < out.len() {
         let sector = cur_off / dev_sector_size;
         let take = out.len() - written;
-        if scratch.is_none() {
-            scratch = Some(alloc_zero_vec(sec_sz)?);
-        }
-        let buf = scratch.as_mut().expect("scratch allocated");
+        let buf: &mut [u8] = if let Some(ref mut s) = dev_scratch {
+            &mut s[..sec_sz]
+        } else {
+            if owned_scratch.is_none() {
+                owned_scratch = Some(alloc_zero_vec(sec_sz)?);
+            }
+            owned_scratch
+                .as_mut()
+                .expect("scratch allocated")
+                .as_mut_slice()
+        };
         let n = dev.read_sync(sector, buf).map_err(map_block_error)?;
         if n < sec_sz {
             return Err(FsError::Io);
@@ -580,7 +620,46 @@ fn write_raw_bytes(
     volume_bytes: u64,
     byte_off: u64,
     data: &[u8],
-    rmw_lock: Option<&Mutex<mm::AdmittedVec<u8>>>,
+    rmw_lock: Option<&Mutex<Fat32RmwScratch>>,
+) -> Result<(), FsError> {
+    write_raw_bytes_inner(
+        dev,
+        dev_sector_size,
+        volume_bytes,
+        byte_off,
+        data,
+        rmw_lock,
+        None,
+    )
+}
+
+fn write_raw_bytes_with_scratch(
+    dev: &dyn BlockDevice,
+    dev_sector_size: u64,
+    volume_bytes: u64,
+    byte_off: u64,
+    data: &[u8],
+    dev_scratch: &mut [u8],
+) -> Result<(), FsError> {
+    write_raw_bytes_inner(
+        dev,
+        dev_sector_size,
+        volume_bytes,
+        byte_off,
+        data,
+        None,
+        Some(dev_scratch),
+    )
+}
+
+fn write_raw_bytes_inner(
+    dev: &dyn BlockDevice,
+    dev_sector_size: u64,
+    volume_bytes: u64,
+    byte_off: u64,
+    data: &[u8],
+    rmw_lock: Option<&Mutex<Fat32RmwScratch>>,
+    mut dev_scratch: Option<&mut [u8]>,
 ) -> Result<(), FsError> {
     if data.is_empty() {
         return Ok(());
@@ -600,11 +679,12 @@ fn write_raw_bytes(
     let mut cur_off = byte_off;
     let mut consumed = 0usize;
     let needs_scratch = (byte_off % dev_sector_size) != 0 || (end % dev_sector_size) != 0;
-    let mut fallback_scratch: Option<mm::AdmittedVec<u8>> = if needs_scratch && rmw_lock.is_none() {
-        Some(alloc_zero_vec(sec_sz)?)
-    } else {
-        None
-    };
+    let mut fallback_scratch: Option<mm::AdmittedVec<u8>> =
+        if needs_scratch && rmw_lock.is_none() && dev_scratch.is_none() {
+            Some(alloc_zero_vec(sec_sz)?)
+        } else {
+            None
+        };
 
     // 1. Unaligned leading partial sector (at most one sector RMW, serialized
     //    via `rmw_lock` using its pre-admitted scratch buffer so rollback never
@@ -615,7 +695,9 @@ fn write_raw_bytes(
         let take = (data.len() - consumed).min(sec_sz - lead_in_sec);
         let mut rmw_guard = rmw_lock.map(Mutex::lock);
         let buf: &mut [u8] = if let Some(ref mut g) = rmw_guard {
-            &mut g[..sec_sz]
+            &mut g.dev_sec[..sec_sz]
+        } else if let Some(ref mut s) = dev_scratch {
+            &mut s[..sec_sz]
         } else {
             fallback_scratch
                 .as_mut()
@@ -658,7 +740,9 @@ fn write_raw_bytes(
         let take = data.len() - consumed;
         let mut rmw_guard = rmw_lock.map(Mutex::lock);
         let buf: &mut [u8] = if let Some(ref mut g) = rmw_guard {
-            &mut g[..sec_sz]
+            &mut g.dev_sec[..sec_sz]
+        } else if let Some(ref mut s) = dev_scratch {
+            &mut s[..sec_sz]
         } else {
             fallback_scratch
                 .as_mut()
@@ -1356,7 +1440,10 @@ impl Fat32Fs {
             )
             .map_err(|_| FsError::NoMem)?;
 
-        let rmw_scratch = alloc_zero_vec(geom.dev_sector_size as usize)?;
+        let rmw_scratch = Fat32RmwScratch {
+            dev_sec: alloc_zero_vec(geom.dev_sector_size as usize)?,
+            fat_sec: alloc_zero_vec(geom.bytes_per_sector as usize)?,
+        };
         let fs = Arc::try_new(Self {
             fs_id,
             dev,
@@ -1453,6 +1540,42 @@ impl Fat32Fs {
         Ok(())
     }
 
+    /// Read a raw 32-bit FAT0 entry using pre-admitted scratch buffers so
+    /// FAT updates and detached-chain rollback (`free_chain_slice`) never
+    /// depend on fresh `HeapClass::FilesystemIo` admission on a cache miss or
+    /// sub-device-sector read.
+    fn read_fat_entry_raw_with_scratch(
+        &self,
+        cluster: u32,
+        scratch: &mut Fat32RmwScratch,
+    ) -> Result<u32, FsError> {
+        #[cfg(test)]
+        {
+            // lint-fetch-add: allow (test-only FAT lookup counter)
+            self.fat_entry_lookups.fetch_add(1, Ordering::Relaxed);
+        }
+        let (fat_sec, off_in_sec) = self.fat0_sector_and_offset(cluster)?;
+        let epoch = match self.fat_cache.lock().lookup_entry(fat_sec, off_in_sec) {
+            Ok(raw) => return Ok(raw),
+            Err(ep) => ep,
+        };
+        let bps = self.geom.bytes_per_sector as usize;
+        let fat_base =
+            u64::from(self.geom.reserved_sectors) * u64::from(self.geom.bytes_per_sector);
+        read_raw_bytes_with_scratch(
+            self.dev.as_ref(),
+            self.geom.dev_sector_size,
+            self.geom.volume_bytes,
+            fat_base + fat_sec * (bps as u64),
+            &mut scratch.fat_sec[..bps],
+            Some(scratch.dev_sec.as_mut_slice()),
+        )?;
+        self.fat_cache
+            .lock()
+            .cache_sector_if_epoch(fat_sec, &scratch.fat_sec[..bps], epoch);
+        Ok(read_u32_le(&scratch.fat_sec[..bps], off_in_sec))
+    }
+
     fn read_fat_entry_raw(&self, cluster: u32) -> Result<u32, FsError> {
         #[cfg(test)]
         {
@@ -1479,6 +1602,11 @@ impl Fat32Fs {
         Ok(self.read_fat_entry_raw(cluster)? & FAT32_MASK)
     }
 
+    fn read_fat_entry_noalloc(&self, cluster: u32) -> Result<u32, FsError> {
+        let mut scratch = self.rmw_lock.lock();
+        Ok(self.read_fat_entry_raw_with_scratch(cluster, &mut scratch)? & FAT32_MASK)
+    }
+
     fn write_fat_entry_report_fat0(&self, cluster: u32, val28: u32) -> (bool, Result<(), FsError>) {
         if self.opts.readonly {
             return (false, Err(FsError::ReadOnly));
@@ -1487,7 +1615,8 @@ impl Fat32Fs {
             Ok(v) => v,
             Err(e) => return (false, Err(e)),
         };
-        let existing = match self.read_fat_entry_raw(cluster) {
+        let mut scratch = self.rmw_lock.lock();
+        let existing = match self.read_fat_entry_raw_with_scratch(cluster, &mut scratch) {
             Ok(v) => v,
             Err(e) => return (false, Err(e)),
         };
@@ -1503,7 +1632,14 @@ impl Fat32Fs {
                 Ok(v) => v,
                 Err(e) => return (false, Err(e)),
             };
-            if let Err(e) = self.write_bytes(fat0_off, &encoded) {
+            if let Err(e) = write_raw_bytes_with_scratch(
+                self.dev.as_ref(),
+                self.geom.dev_sector_size,
+                self.geom.volume_bytes,
+                fat0_off,
+                &encoded,
+                scratch.dev_sec.as_mut_slice(),
+            ) {
                 // A short or partial FAT0 write may have modified the on-disk
                 // sector before returning an error; evict it from `fat_cache`
                 // so future reads re-fetch ground truth from disk.
@@ -1523,7 +1659,14 @@ impl Fat32Fs {
                 Ok(v) => v,
                 Err(e) => return (fat0_written, Err(e)),
             };
-            if let Err(e) = self.write_bytes(off, &encoded) {
+            if let Err(e) = write_raw_bytes_with_scratch(
+                self.dev.as_ref(),
+                self.geom.dev_sector_size,
+                self.geom.volume_bytes,
+                off,
+                &encoded,
+                scratch.dev_sec.as_mut_slice(),
+            ) {
                 return (fat0_written, Err(e));
             }
         }
@@ -1973,9 +2116,13 @@ impl Fat32Fs {
                 }
                 if !fat0_ok {
                     // A short FAT0 write may still have persisted `FREE` on disk
-                    // before failing; re-read uncached FAT0 to keep free-cluster
-                    // accounting accurate, and continue freeing remaining clusters.
-                    if self.read_fat_entry(c).is_ok_and(|v| v == FAT32_FREE) {
+                    // before failing; re-read uncached FAT0 using pre-admitted
+                    // scratch to keep free-cluster accounting accurate even under
+                    // exhausted `FilesystemIo` budget, and continue freeing.
+                    if self
+                        .read_fat_entry_noalloc(c)
+                        .is_ok_and(|v| v == FAT32_FREE)
+                    {
                         if let Some(ref mut free) = st.free_clusters {
                             *free = (*free).saturating_add(1).min(self.geom.data_clusters);
                         }
@@ -5136,7 +5283,9 @@ mod tests {
 
     struct ExhaustAndFailDataWriteDevice {
         inner: Arc<MemBlockDevice>,
+        probe_fs: Mutex<Option<Weak<Fat32Fs>>>,
         data_start_sector: AtomicU64,
+        failed_sector: AtomicU64,
         armed: AtomicBool,
         triggered: AtomicBool,
         held: Mutex<alloc::vec::Vec<mm::HeapReservation>>,
@@ -5189,6 +5338,13 @@ mod tests {
                 && sector >= self.data_start_sector.load(Ordering::SeqCst)
                 && !self.triggered.swap(true, Ordering::SeqCst)
             {
+                self.failed_sector.store(sector, Ordering::SeqCst);
+                if let Some(fs) = self.probe_fs.lock().as_ref().and_then(Weak::upgrade) {
+                    // Evict every cached FAT sector before exhausting the
+                    // FilesystemIo budget so `free_chain_slice` rollback MUST
+                    // survive a cold FAT cache miss with 0 free FilesystemIo bytes.
+                    fs.fat_cache.lock().invalidate_all();
+                }
                 *self.held.lock() = drain_filesystem_io_budget();
                 return Err(BlockError::Io);
             }
@@ -5209,12 +5365,15 @@ mod tests {
         let mem = MemBlockDevice::test_new("fat32rb", img);
         let dev = Arc::new(ExhaustAndFailDataWriteDevice {
             inner: mem,
+            probe_fs: Mutex::new(None),
             data_start_sector: AtomicU64::new(0),
+            failed_sector: AtomicU64::new(0),
             armed: AtomicBool::new(false),
             triggered: AtomicBool::new(false),
             held: Mutex::new(alloc::vec::Vec::new()),
         });
         let fs = Fat32Fs::mount(dev.clone()).expect("mount fat32");
+        *dev.probe_fs.lock() = Some(Arc::downgrade(&fs));
         dev.data_start_sector
             .store(fs.geom.first_data_sector, Ordering::SeqCst);
 
@@ -5250,9 +5409,10 @@ mod tests {
         assert_eq!(file.stat().expect("stat after NoMem").size, pre_size);
         assert_eq!(fs.statfs().expect("statfs after NoMem").f_bfree, pre_bfree);
 
-        // Case 2: Let Phase 1 allocate a detached cluster, then exhaust 100% of
-        // FilesystemIo budget AND fail the Phase 2 data-cluster write so
-        // `free_chain_slice` rollback executes with 0 remaining FilesystemIo bytes.
+        // Case 2: Let Phase 1 allocate a detached cluster, then evict the FAT
+        // cache, exhaust 100% of FilesystemIo budget, AND fail the Phase 2
+        // data-cluster write so `free_chain_slice` rollback executes across a
+        // cold FAT cache miss with 0 remaining FilesystemIo bytes.
         dev.armed.store(true, Ordering::SeqCst);
         let err = file
             .append_write_aligned(&[0xCCu8; 512], 64)
@@ -5262,13 +5422,27 @@ mod tests {
             dev.triggered.load(Ordering::SeqCst),
             "hook must have fired on Phase 2 data-cluster write"
         );
+        let failed_sector = dev.failed_sector.load(Ordering::SeqCst);
+        assert!(failed_sector >= fs.geom.first_data_sector);
+        let detached_cluster = ((failed_sector - fs.geom.first_data_sector)
+            / u64::from(fs.geom.sectors_per_cluster)) as u32
+            + 2;
         dev.held.lock().clear();
 
         assert_eq!(file.stat().expect("stat after rollback").size, pre_size);
         assert_eq!(
             fs.statfs().expect("statfs after rollback").f_bfree,
             pre_bfree,
-            "detached cluster rollback must restore exact free cluster count even with 0 FilesystemIo budget"
+            "detached cluster rollback must restore exact free cluster count even on a cold FAT cache miss with 0 FilesystemIo budget"
+        );
+        // Evict FAT cache once more and read directly from the backing image
+        // to verify the on-disk FAT0 entry was cleared to FAT32_FREE.
+        fs.fat_cache.lock().invalidate_all();
+        assert_eq!(
+            fs.read_fat_entry(detached_cluster)
+                .expect("read rolled-back FAT0 entry from disk"),
+            FAT32_FREE,
+            "rolled-back detached cluster must be FAT32_FREE on disk"
         );
     }
 }

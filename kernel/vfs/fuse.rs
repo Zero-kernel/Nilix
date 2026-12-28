@@ -3202,7 +3202,17 @@ mod tests {
         let mut guard = acct_test_support::AcctMutatorGuard {
             stop: StdArc::clone(&stop),
             handle: Some(std::thread::spawn(move || {
+                // Coordinated handshake phase: deterministically expose both
+                // aligned (64) and misaligned (33) EOF states from the live
+                // mutator thread without relying on scheduler timing luck.
+                inode_t.truncate(64).expect("handshake aligned truncate");
                 barrier_t.wait();
+                barrier_t.wait();
+                inode_t.truncate(33).expect("handshake misaligned truncate");
+                barrier_t.wait();
+                barrier_t.wait();
+
+                // Unconstrained concurrent stress phase.
                 let mut i = 0u32;
                 while !stop_t.load(Ordering::Acquire) {
                     let target = if (i & 1) == 0 { 33 } else { 64 };
@@ -3216,12 +3226,28 @@ mod tests {
                 }
             })),
         };
+
+        // Handshake 1: observe aligned EOF set by mutator thread.
+        barrier.wait();
+        assert_eq!(
+            race_inode.append_write_aligned(&[0x99; 64], 64),
+            Ok((64, 128))
+        );
         barrier.wait();
 
-        let mut ok_count = 0usize;
-        let mut eio_count = 0usize;
+        // Handshake 2: observe misaligned EOF set by mutator thread.
+        barrier.wait();
+        assert_eq!(
+            race_inode.append_write_aligned(&[0x99; 64], 64),
+            Err(FsError::Io)
+        );
+        barrier.wait();
+
+        // Unconstrained concurrent stress phase: verify every append either
+        // lands on a 64-byte boundary or cleanly fails with `FsError::Io`,
+        // regardless of scheduler interleaving.
+        let mut stress_iters = 0usize;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        let mut iter = 0usize;
         while std::time::Instant::now() < deadline {
             match race_inode.append_write_aligned(&[0x99; 64], 64) {
                 Ok((n, end_off)) => {
@@ -3232,22 +3258,15 @@ mod tests {
                         "atomic aligned append landed at misaligned end_off={}",
                         end_off
                     );
-                    ok_count += 1;
                 }
-                Err(FsError::Io) => {
-                    eio_count += 1;
-                }
+                Err(FsError::Io) => {}
                 Err(other) => panic!("unexpected aligned append error: {:?}", other),
             }
-            iter += 1;
-            if iter >= 200
-                && ok_count > 0
-                && eio_count > 0
-                && mutator_ops.load(Ordering::Acquire) >= 20
-            {
+            stress_iters += 1;
+            if stress_iters >= 200 && mutator_ops.load(Ordering::Acquire) >= 20 {
                 break;
             }
-            if (iter & 31) == 0 {
+            if (stress_iters & 31) == 0 {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             } else {
                 std::thread::yield_now();
@@ -3265,12 +3284,8 @@ mod tests {
             "mutator must complete meaningful concurrent truncations"
         );
         assert!(
-            ok_count > 0,
-            "expected at least one concurrent aligned append"
-        );
-        assert!(
-            eio_count > 0,
-            "expected at least one concurrent EIO rejection"
+            stress_iters >= 200,
+            "appender must complete meaningful concurrent appends"
         );
     }
 

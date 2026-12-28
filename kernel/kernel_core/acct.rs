@@ -150,19 +150,28 @@ struct IdleShutdownRequest {
 ///
 /// Ensures `ACCT_STATE.retiring_targets` remains non-zero until after
 /// `drop(target)` completes (releasing its `MountWriterGuard`), then wakes
-/// `ACCT_FLUSH_WAITQ` so synchronous `disable_acct()` / `shutdown_acct()` and
-/// `kacctd` shutdown sync cannot race descriptor destruction.
+/// `ACCT_FLUSH_WAITQ` (and `ACCT_WORKER_WAITQ` when the final retirement
+/// completes during terminal shutdown) so synchronous `disable_acct()` /
+/// `shutdown_acct()` and `kacctd` shutdown sync cannot race descriptor
+/// destruction.
 struct RetiringTarget(Option<Arc<AcctTarget>>);
 
 impl Drop for RetiringTarget {
     fn drop(&mut self) {
         if let Some(target) = self.0.take() {
             drop(target);
-            {
+            let wake_worker = {
                 let mut state = ACCT_STATE.lock();
                 state.retiring_targets = state.retiring_targets.saturating_sub(1);
-            }
+                state.retiring_targets == 0
+                    && (state.shutdown
+                        || state.pid1_shutdown.is_some()
+                        || state.idle_shutdown.is_some())
+            };
             ACCT_FLUSH_WAITQ.wake_all();
+            if wake_worker {
+                ACCT_WORKER_WAITQ.wake_one();
+            }
         }
     }
 }
@@ -830,16 +839,20 @@ where
     flush_to_seq_with(target_seq, append_fn);
 }
 
-/// Atomically latch permanent accounting shutdown when no worker, target, or
-/// queued/in-flight/retiring work exists.
+/// Atomically latch permanent accounting shutdown when no running worker,
+/// target, or queued/in-flight/retiring work exists.
 ///
 /// Called by thread group 1's last live member BEFORE `publish_zombie_locked()`
-/// so a system that never activated accounting can perform VFS shutdown sync
-/// while PID 1 is still a live, sleepable process (zero VFS I/O or heap
-/// allocation after Zombie publication).
+/// so a system that has not yet activated a running `kacctd` worker (including
+/// an in-flight first `WorkerState::Starting` transition whose `kthread_run()`
+/// may fail before PID 1 finishes teardown) performs VFS shutdown sync while
+/// PID 1 is still a live, sleepable process (zero VFS I/O or heap allocation
+/// after Zombie publication). Any concurrent `enable_acct()` that finishes
+/// `kthread_run()` afterwards observes `state.shutdown == true` and rejects
+/// target publication cleanly.
 pub fn try_latch_shutdown_without_worker() -> bool {
     let mut state = ACCT_STATE.lock();
-    if matches!(state.worker, WorkerState::Stopped)
+    if !matches!(state.worker, WorkerState::Running { .. })
         && state.target.is_none()
         && state.len == 0
         && state.in_flight_seq.is_none()
@@ -1074,9 +1087,8 @@ where
         let epoch = ACCT_FLUSH_WAITQ.wake_epoch();
         let (done, claim_inline) = {
             let mut state = ACCT_STATE.lock();
-            if state.completed_seq >= target_seq
-                && state.in_flight_seq.is_none()
-                && state.retiring_targets == 0
+            let target_in_flight = state.in_flight_seq.is_some_and(|seq| seq <= target_seq);
+            if state.completed_seq >= target_seq && !target_in_flight && state.retiring_targets == 0
             {
                 (true, false)
             } else if state.completed_seq < target_seq
@@ -1118,8 +1130,9 @@ pub struct AcctExitInfo {
     pub flags: u8,
     /// Linux `old_encode_dev` controlling-terminal number (`0` if none).
     pub tty: u16,
-    /// Peak resident memory in KiB for the thread group.
-    pub mem_kb: u64,
+    /// Final virtual address-space size in KiB for the thread group
+    /// (encoded into `acct_v3.ac_mem`, matching Linux `acct_collect`).
+    pub vsize_kb: u64,
     /// Monotonic creation timestamp in nanoseconds (`created_at_ms * 1_000_000`).
     pub start_time_ns: u64,
     pub user_time_ns: u64,
@@ -1167,7 +1180,7 @@ pub fn build_acct_v3_record(
         ac_etime: f32::from_bits(encode_float(etime_ticks)),
         ac_utime: encode_comp_t(utime_ticks),
         ac_stime: encode_comp_t(stime_ticks),
-        ac_mem: encode_comp_t(info.mem_kb),
+        ac_mem: encode_comp_t(info.vsize_kb),
         ac_io: 0,
         ac_rw: 0,
         ac_minflt: 0,
@@ -1353,7 +1366,7 @@ mod tests {
             exit_code: 0x0100,
             flags: AFORK | ASU | AXSIG,
             tty: (136u16 << 8) | 3u16,
-            mem_kb: 4096,
+            vsize_kb: 4096,
             // Process started 120s after boot, exited at 125.5s after boot.
             start_time_ns: 120 * 1_000_000_000,
             user_time_ns: 50_000_000, // 5 ticks
@@ -1643,14 +1656,38 @@ mod tests {
         assert!(ACCT_STATE.lock().shutdown);
         reset_test_state();
 
-        // 2. Starting -> PID 1 handoff -> worker startup failure MUST consume
-        // and complete the pending PID 1 shutdown request rather than stranding it.
+        // 2. Starting (no target/work yet) -> pre-Zombie latch MUST succeed so
+        // PID 1 performs VFS sync while live and a subsequent worker startup
+        // failure cannot force Zombie-context VFS sync.
+        {
+            let mut st = ACCT_STATE.lock();
+            st.worker = WorkerState::Starting { generation: 6 };
+            st.worker_gen = 6;
+        }
+        assert!(try_latch_shutdown_without_worker());
+        assert!(ACCT_STATE.lock().shutdown);
+        handle_worker_startup_failure_with(
+            6,
+            |_, _| Ok(64),
+            |_| panic!("pre-Zombie latched shutdown must not duplicate PID 1 completion"),
+        );
+        assert_eq!(ACCT_STATE.lock().worker, WorkerState::Stopped);
+        // Concurrent target installation after shutdown latch must be rejected.
+        let late_target = make_dummy_target(66, None);
+        assert_eq!(
+            install_target_and_flush_previous(late_target, |_, _| Ok(64)),
+            Err(SyscallError::EACCES)
+        );
+        reset_test_state();
+
+        // 3. Starting -> direct PID 1 handoff -> worker startup failure MUST
+        // consume and complete the pending PID 1 shutdown request rather than
+        // stranding it.
         {
             let mut st = ACCT_STATE.lock();
             st.worker = WorkerState::Starting { generation: 7 };
             st.worker_gen = 7;
         }
-        assert!(!try_latch_shutdown_without_worker());
         assert!(request_pid1_shutdown_handoff(42, true));
 
         static COMPLETED_CODE: core::sync::atomic::AtomicI32 =
@@ -1672,20 +1709,128 @@ mod tests {
             assert_eq!(st.retiring_targets, 0);
         }
 
-        // 3. Target retirement accounting tracks out-of-lock destruction.
+        // 4. Target retirement accounting tracks out-of-lock destruction and
+        // wakes `ACCT_WORKER_WAITQ` when the last retirement finishes during
+        // terminal shutdown so `kacctd` never stalls on its poll timeout.
         reset_test_state();
         let drops = Arc::new(AtomicUsize::new(0));
         let target = make_dummy_target(77, Some(Arc::clone(&drops)));
         install_target_and_flush_previous(target, |_, _| Ok(64)).expect("enable");
         let retired = {
             let mut st = ACCT_STATE.lock();
+            st.shutdown = true;
+            st.pid1_shutdown = Some(Pid1ShutdownRequest {
+                exit_code: 0,
+                teardown_completed: true,
+            });
             let old = st.target.take();
             st.retire_target(old)
         };
+        let worker_epoch_before = ACCT_WORKER_WAITQ.wake_epoch();
         assert_eq!(ACCT_STATE.lock().retiring_targets, 1);
         assert_eq!(drops.load(Ordering::Acquire), 0);
         drop(retired);
         assert_eq!(ACCT_STATE.lock().retiring_targets, 0);
         assert_eq!(drops.load(Ordering::Acquire), 1);
+        assert!(
+            ACCT_WORKER_WAITQ.wake_epoch() > worker_epoch_before,
+            "final target retirement during shutdown must wake ACCT_WORKER_WAITQ"
+        );
+    }
+
+    #[test]
+    fn acct_rotation_does_not_wait_for_stalled_replacement_target_append() {
+        extern crate std;
+        let _guard = AcctTestGuard::new();
+
+        struct WorkerJoinGuard {
+            release: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for WorkerJoinGuard {
+            fn drop(&mut self) {
+                self.release.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
+        // Install A and enqueue seq 1 against A.
+        let target_a = make_dummy_target(100, None);
+        install_target_and_flush_previous(target_a, |_, _| Ok(64)).expect("enable A");
+        assert!(admit_test_record(1001).is_some());
+        assert_eq!(ACCT_STATE.lock().enqueued_seq, 1);
+
+        // Simulate a live background worker draining A (seq 1) and immediately
+        // starting a deliberately stalled append to replacement target B (seq 2).
+        {
+            let mut st = ACCT_STATE.lock();
+            st.worker = WorkerState::Running {
+                generation: 1,
+                pid: 99,
+            };
+            st.worker_gen = 1;
+        }
+        let target_b = make_dummy_target(200, None);
+        let b_started = Arc::new(AtomicBool::new(false));
+        let release_b = Arc::new(AtomicBool::new(false));
+        let b_started_w = Arc::clone(&b_started);
+        let release_b_w = Arc::clone(&release_b);
+
+        // Install B (seq 1 belongs to A) and immediately enqueue seq 2 for B
+        // before flushing A, then verify `flush_to_seq_with(1)` returns while
+        // seq 2 against B is still blocked in-flight.
+        let retired_a = {
+            let mut st = ACCT_STATE.lock();
+            st.session_id += 1;
+            let old = st.target.replace(target_b);
+            st.retire_target(old)
+        };
+        drop(retired_a);
+
+        assert!(admit_test_record(2002).is_some());
+        assert_eq!(ACCT_STATE.lock().enqueued_seq, 2);
+
+        let mut worker_guard = WorkerJoinGuard {
+            release: Arc::clone(&release_b),
+            handle: Some(std::thread::spawn(move || {
+                ACCT_STATE.lock().drainer_active = true;
+                let _ = drain_batch_as_owner_with(ACCT_RING_CAP, |fd, _| {
+                    if fd_tag(fd) == 200 {
+                        b_started_w.store(true, Ordering::Release);
+                        while !release_b_w.load(Ordering::Acquire) {
+                            std::thread::yield_now();
+                        }
+                    }
+                    Ok(64)
+                });
+            })),
+        };
+
+        // Wait until A (seq 1) has completed and B (seq 2) is actively stalled in-flight.
+        while !b_started.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        assert_eq!(ACCT_STATE.lock().completed_seq, 1);
+        assert_eq!(ACCT_STATE.lock().in_flight_seq, Some(2));
+
+        // Rotation flush for A (`target_seq == 1`) MUST return immediately
+        // without blocking on B's stalled append (`in_flight_seq == Some(2)`).
+        flush_to_seq_with(1, |_, _| Ok(64));
+        assert!(
+            !release_b.load(Ordering::Acquire),
+            "flush for retired target A must complete while target B is still blocked"
+        );
+
+        release_b.store(true, Ordering::Release);
+        worker_guard
+            .handle
+            .take()
+            .expect("worker handle")
+            .join()
+            .expect("worker join");
+        assert_eq!(ACCT_STATE.lock().completed_seq, 2);
+        assert_eq!(ACCT_STATE.lock().in_flight_seq, None);
     }
 }

@@ -6520,7 +6520,7 @@ impl MmState {
         let brk_start_aligned = (self.brk_start + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let heap_bytes = brk_aligned.saturating_sub(brk_start_aligned) as u64;
         total_bytes = total_bytes.saturating_add(heap_bytes);
-        total_bytes = total_bytes.saturating_add(self.elf_charged_bytes);
+        total_bytes = total_bytes.saturating_add(self.elf_as_bytes());
         total_bytes / 1024
     }
 
@@ -9218,6 +9218,11 @@ pub struct ThreadGroup {
     acct_leader_ppid: core::sync::atomic::AtomicU32,
     /// Bit 31 marks valid leader wait status; low 16 bits store wait status.
     acct_leader_wait_status: core::sync::atomic::AtomicU32,
+    /// Raw signed `i32` exit code supplied by the thread-group leader (separate
+    /// from Linux's 8-bit wait-status byte so PID 1's `CI-EXIT` completion code
+    /// matches `Process 1 exited/terminated with code <N>` for all `i32` values).
+    acct_leader_raw_exit_code: core::sync::atomic::AtomicI32,
+    acct_leader_raw_exit_valid: AtomicBool,
     acct_flags: core::sync::atomic::AtomicU8,
     acct_forked: AtomicBool,
     /// Owner-bound deferred CPU-itimer tick debt (milliseconds) accumulated when
@@ -9296,6 +9301,8 @@ impl ThreadGroup {
             acct_stime_ticks: AtomicU64::new(0),
             acct_leader_ppid: core::sync::atomic::AtomicU32::new(0),
             acct_leader_wait_status: core::sync::atomic::AtomicU32::new(0),
+            acct_leader_raw_exit_code: core::sync::atomic::AtomicI32::new(0),
+            acct_leader_raw_exit_valid: AtomicBool::new(false),
             acct_flags: core::sync::atomic::AtomicU8::new(0),
             acct_forked: AtomicBool::new(false),
             itimer_debt_ms: core::sync::atomic::AtomicU32::new(0),
@@ -9346,6 +9353,9 @@ impl ThreadGroup {
         self.acct_stime_ticks.store(0, Ordering::Release);
         self.acct_leader_ppid.store(0, Ordering::Release);
         self.acct_leader_wait_status.store(0, Ordering::Release);
+        self.acct_leader_raw_exit_code.store(0, Ordering::Release);
+        self.acct_leader_raw_exit_valid
+            .store(false, Ordering::Release);
         self.acct_flags.store(0, Ordering::Release);
         self.acct_forked.store(false, Ordering::Release);
         self.disarm_cpu_itimers();
@@ -9915,12 +9925,16 @@ impl ThreadGroup {
     }
 
     #[inline]
-    pub fn record_acct_leader_exit(&self, ppid: ProcessId, wait_status: i32) {
+    pub fn record_acct_leader_exit(&self, ppid: ProcessId, wait_status: i32, raw_exit_code: i32) {
         self.acct_leader_ppid
             .store(ppid.min(u32::MAX as usize) as u32, Ordering::Release);
         let encoded = (1u32 << 31) | ((wait_status as u32) & 0xffff);
         self.acct_leader_wait_status
             .store(encoded, Ordering::Release);
+        self.acct_leader_raw_exit_code
+            .store(raw_exit_code, Ordering::Release);
+        self.acct_leader_raw_exit_valid
+            .store(true, Ordering::Release);
     }
 
     #[inline]
@@ -9933,6 +9947,15 @@ impl ThreadGroup {
         let raw = self.acct_leader_wait_status.load(Ordering::Acquire);
         if (raw & (1u32 << 31)) != 0 {
             Some((raw & 0xffff) as i32)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn acct_leader_raw_exit_code(&self) -> Option<i32> {
+        if self.acct_leader_raw_exit_valid.load(Ordering::Acquire) {
+            Some(self.acct_leader_raw_exit_code.load(Ordering::Acquire))
         } else {
             None
         }
@@ -25305,6 +25328,17 @@ pub fn process_group_id(pid: ProcessId) -> Option<u64> {
     Some(id)
 }
 
+/// Record sticky BSD accounting `ASU` ("used super-user privileges") on the
+/// current thread group after a privileged capability check succeeds.
+#[inline]
+pub fn mark_current_acct_su() {
+    if let Some(pid) = current_pid() {
+        if let Some(proc_arc) = get_process(pid) {
+            proc_arc.lock().thread_group.mark_acct_su();
+        }
+    }
+}
+
 /// Returns `true` iff the current process lives in the root user namespace and
 /// holds POSIX effective capability bit `cap_bit`.
 pub fn current_has_root_cap(cap_bit: u32) -> bool {
@@ -25318,8 +25352,13 @@ pub fn current_has_root_cap(cap_bit: u32) -> bool {
     if !proc.user_ns.is_root() {
         return false;
     }
-    proc.try_credentials_read()
-        .is_some_and(|creds| creds.has_cap(cap_bit))
+    let ok = proc
+        .try_credentials_read()
+        .is_some_and(|creds| creds.has_cap(cap_bit));
+    if ok {
+        proc.thread_group.mark_acct_su();
+    }
+    ok
 }
 
 /// Returns `true` iff the current process lives in the root user namespace and
@@ -25335,11 +25374,14 @@ pub fn current_has_root_cap_or_admin(cap_bit: u32) -> bool {
     if !proc.user_ns.is_root() {
         return false;
     }
-    if proc.has_cap_rights(cap::CapRights::ADMIN) {
-        return true;
+    let ok = proc.has_cap_rights(cap::CapRights::ADMIN)
+        || proc
+            .try_credentials_read()
+            .is_some_and(|creds| creds.has_cap(cap_bit));
+    if ok {
+        proc.thread_group.mark_acct_su();
     }
-    proc.try_credentials_read()
-        .is_some_and(|creds| creds.has_cap(cap_bit))
+    ok
 }
 
 /// Operations whose authority is scoped to the initial user namespace.
@@ -29686,8 +29728,11 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     } else {
                         (exit_code & 0xff) << 8
                     };
-                    proc.thread_group
-                        .record_acct_leader_exit(proc.ppid, leader_wait_status);
+                    proc.thread_group.record_acct_leader_exit(
+                        proc.ppid,
+                        leader_wait_status,
+                        exit_code,
+                    );
                 }
                 if acct_bits != 0 {
                     proc.thread_group.record_acct_flags(acct_bits);
@@ -29724,11 +29769,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             }
             if tgid == 1 && last_live {
                 is_pid1_group_exit = true;
-                if let Some(leader_ws) = proc.thread_group.acct_leader_wait_status() {
-                    if (leader_ws & 0x7f) == 0 {
-                        pid1_group_exit_code = (leader_ws >> 8) & 0xff;
-                    }
-                }
+                let (grp_sig, _) = proc.thread_group.coredump_outcome();
+                pid1_group_exit_code = compute_pid1_group_exit_code(
+                    exit_code,
+                    proc.term_sig,
+                    grp_sig,
+                    proc.thread_group.acct_leader_raw_exit_code(),
+                );
             }
             publish_zombie_locked(&mut proc, exit_code);
             parent_pid = proc.ppid;
@@ -29856,10 +29903,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // Capture resident memory high-water mark before address-space teardown
             // for wait4/waitid rusage and RUSAGE_CHILDREN, plus virtual memory
             // size in KiB for `acct_v3.ac_mem` (matching Linux `acct_collect`).
+            // Capture a single accounting-activity decision so concurrent enable
+            // cannot produce a record with an unsampled zero `vsize_kb`.
+            let capture_acct_snapshot = last_live && crate::acct::is_active();
             let (maxrss_kb, acct_vsize_kb) = {
                 let mut mm_guard = proc.mm.lock();
                 let maxrss = mm_guard.sample_hiwater_rss();
-                let vsize = if last_live && crate::acct::is_active() {
+                let vsize = if capture_acct_snapshot {
                     mm_guard.sample_acct_vsize_kb()
                 } else {
                     0
@@ -29867,7 +29917,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 (maxrss, vsize)
             };
             proc.thread_group.record_exit_maxrss_kb(maxrss_kb);
-            acct_snapshot = if last_live && crate::acct::is_active() {
+            acct_snapshot = if capture_acct_snapshot {
                 let mut comm = [0u8; 16];
                 let name_bytes = proc.name.as_bytes();
                 let copy_len = name_bytes.len().min(15);
@@ -30202,7 +30252,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                     exit_code: acct_exit_code,
                     flags: ac_flag,
                     tty: ac_tty,
-                    mem_kb: acct_vsize_kb,
+                    vsize_kb: acct_vsize_kb,
                     start_time_ns: own_group.acct_start_time_ms().saturating_mul(1_000_000),
                     user_time_ns: grp_u_ticks.saturating_mul(1_000_000),
                     sys_time_ns: grp_s_ticks.saturating_mul(1_000_000),
@@ -30696,9 +30746,10 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             pid1_group_exit_code,
             teardown_completed,
         ) {
-            // Fallback when no `kacctd` worker is active (e.g. host_harness or
-            // concurrent worker stop after pre-Zombie check).
-            crate::syscall::invoke_vfs_shutdown_sync();
+            // Unreachable on bare metal because `try_latch_shutdown_without_worker()`
+            // latches pre-Zombie shutdown whenever `kacctd` is not already `Running`,
+            // and a running `kacctd` stays live across PID 1 teardown. Never run
+            // allocating/blocking VFS sync in Zombie context; only emit the marker.
             if teardown_completed {
                 klog_always!(
                     "CI-EXIT pid=1 code={} stage=teardown-complete",
@@ -30707,6 +30758,34 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             }
             drivers::vga_buffer::flush_serial_sync();
         }
+    }
+}
+
+/// Compute the consistent PID 1 group-completion code for `CI-EXIT` from the
+/// exiting task's raw `i32` exit code, any fatal signal, and the leader's
+/// recorded raw exit code (if the leader exited before the last live member).
+///
+/// A group-fatal signal (`group_fatal_sig` or `current_term_sig`) always takes
+/// precedence over an earlier normal leader exit using the kernel's `128 + sig`
+/// convention. Normal exits preserve the exact signed `i32` code (separate from
+/// Linux's 8-bit wait-status byte) so `CI-EXIT` matches `Process 1 exited /
+/// terminated with code <N>` parsed by `scripts/ci/qemu_run.py`.
+#[inline]
+pub(crate) fn compute_pid1_group_exit_code(
+    current_raw_exit_code: i32,
+    current_term_sig: u8,
+    group_fatal_sig: u32,
+    leader_raw_exit_code: Option<i32>,
+) -> i32 {
+    let fatal_sig = if group_fatal_sig != 0 {
+        group_fatal_sig as i32
+    } else {
+        current_term_sig as i32
+    };
+    if fatal_sig != 0 {
+        128 + fatal_sig
+    } else {
+        leader_raw_exit_code.unwrap_or(current_raw_exit_code)
     }
 }
 
@@ -39110,6 +39189,37 @@ mod cap_clone_reconcile_tests {
         assert_eq!(child_tg.acct_flags(), 0);
         child_tg.mark_execed();
         assert!(!child_tg.is_acct_forked());
+    }
+
+    #[test]
+    fn pid1_group_exit_code_and_acct_vsize_invariants() {
+        // 1. Full signed i32 exit codes (0, -1, 256) are preserved for CI-EXIT
+        // consistency instead of being truncated to 8-bit wait-status bytes.
+        assert_eq!(compute_pid1_group_exit_code(0, 0, 0, Some(0)), 0);
+        assert_eq!(compute_pid1_group_exit_code(-1, 0, 0, Some(-1)), -1);
+        assert_eq!(compute_pid1_group_exit_code(256, 0, 0, Some(256)), 256);
+
+        // 2. Normal leader exit followed by normal last-sibling exit retains
+        // the leader's exact raw code.
+        assert_eq!(compute_pid1_group_exit_code(0, 0, 0, Some(256)), 256);
+
+        // 3. Normal leader exit (0) followed by fatal termination of the last
+        // sibling reports `128 + sig`, never a false clean `0`.
+        assert_eq!(compute_pid1_group_exit_code(139, 11, 0, Some(0)), 139);
+        assert_eq!(compute_pid1_group_exit_code(0, 0, 11, Some(0)), 139);
+
+        // 4. `sample_acct_vsize_kb` includes unfaulted ELF/BSS pages via
+        // `elf_as_bytes()` and remains invariant when a reserved ELF demand
+        // page faults in.
+        let proc = Process::new(102, 1, alloc::string::String::from("vsize"), 10);
+        let mut mm = proc.mm.lock();
+        let base_kb = mm.sample_acct_vsize_kb();
+        mm.elf_charged_bytes = 4 * 4096;
+        mm.elf_unfaulted_pages = 12;
+        let before_fault = mm.sample_acct_vsize_kb();
+        assert_eq!(before_fault, base_kb + 16 * 4);
+        mm.commit_elf_demand_page_charge(true);
+        assert_eq!(mm.sample_acct_vsize_kb(), before_fault);
     }
 }
 
