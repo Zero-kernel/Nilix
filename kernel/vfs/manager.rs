@@ -3561,19 +3561,10 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
         .filter(|&e| e <= i64::MAX as u64)
         .ok_or(SyscallError::EFBIG)?;
 
-    if let Some(slot) = kernel_core::process::try_current_fast_leaf_slot() {
-        let files_ptr = slot.files_table_ptr();
-        if files_ptr != 0 && slot.verify_seqlock() {
-            if let Some(res) = unsafe {
-                kernel_core::process::try_fallocate_fd_from_files_ptr(
-                    files_ptr, fd, mode, offset, len,
-                )
-            } {
-                return res;
-            }
-        }
-    }
-
+    // Always clone the FileHandle and release `Process`/`FilesTable` locks
+    // before invoking `inode.fallocate`: RamFS/tmpfs chunking calls
+    // `cond_resched()` and inspects process signal/cgroup state, which must
+    // never execute under a held descriptor-table spinlock.
     let context = crate::context::OperationContext::current().map_err(fs_error_to_syscall)?;
     let file = context
         .with_process(|process| {
@@ -3617,14 +3608,41 @@ fn vfs_fallocate_callback(fd: i32, mode: i32, offset: u64, len: u64) -> Result<(
 
     // Delegate atomically to inode-level fallocate so read-only FS checks,
     // memfd seals, and grow-only semantics are enforced under inode locking.
-    file.inode
+    let res = file
+        .inode
         .fallocate(mode, offset, len)
-        .map_err(fs_error_to_syscall)?;
-    crate::traits::maybe_clear_setid_on_modify_with_cap(&file.inode, context.has_root_cap(4));
-    if punch_hole || zero_range {
-        operations::invalidate_exec_image_cache_ino(stat.ino);
+        .map_err(fs_error_to_syscall);
+    finish_fallocate_post_op(
+        &file.inode,
+        stat.ino,
+        punch_hole,
+        zero_range,
+        context.has_root_cap(4),
+        res,
+    )
+}
+
+/// Complete post-`fallocate` set-ID clearing and executable-image cache
+/// invalidation. Runs even when a chunked `ZERO_RANGE` returns an error after
+/// Phase 2 may have committed a zeroed prefix (including `EINTR`, `EAGAIN`,
+/// `EPERM`, swap I/O errors, or late `ENOSPC` on ownership re-adoption).
+pub(crate) fn finish_fallocate_post_op(
+    inode: &Arc<dyn Inode>,
+    ino: u64,
+    punch_hole: bool,
+    zero_range: bool,
+    has_cap_fsetid: bool,
+    res: Result<(), SyscallError>,
+) -> Result<(), SyscallError> {
+    let may_have_zeroed =
+        zero_range && !matches!(res, Err(SyscallError::EOPNOTSUPP | SyscallError::EINVAL));
+    if res.is_ok() || may_have_zeroed {
+        crate::traits::maybe_clear_setid_on_modify_with_cap(inode, has_cap_fsetid);
     }
-    Ok(())
+    if punch_hole || zero_range {
+        operations::invalidate_exec_image_cache_ino(ino);
+    }
+    res
 }
 
 /// clone the descriptor's file handle so its filesystem owner stays

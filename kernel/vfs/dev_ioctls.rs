@@ -878,29 +878,40 @@ fn dispatch_drm_ioctl_inner(
             .ok_or(SyscallError::ENOENT)?;
             let cloexec = (flags & DRM_CLOEXEC) != 0;
             let rdwr = (flags & DRM_RDWR) != 0;
-            let desc = crate::devfs::create_dmabuf_file_descriptor(prime, rdwr, cloexec)
-                .map_err(|_| SyscallError::ENOMEM)?;
+            let mut desc = Some(
+                crate::devfs::create_dmabuf_file_descriptor(prime, rdwr, cloexec)
+                    .map_err(|_| SyscallError::ENOMEM)?,
+            );
             let pid = kernel_core::current_pid().ok_or(SyscallError::ESRCH)?;
-            let alloc_res = kernel_core::process::with_process_ref(pid, |p| {
+            let new_fd = kernel_core::process::with_process_ref(pid, |p| {
                 let mut proc = p.lock();
-                proc.allocate_fd_with_cloexec(desc, cloexec)
+                proc.reserve_fd_with_cloexec(cloexec)
+                    .ok_or(SyscallError::EMFILE)
             })
-            .ok_or(SyscallError::ESRCH)?;
-            let new_fd = match alloc_res {
-                Ok(fd) => fd,
-                Err(rejected_desc) => {
-                    drop(rejected_desc);
-                    return Err(SyscallError::EMFILE);
-                }
-            };
+            .ok_or(SyscallError::ESRCH)??;
             put_u32(&mut raw, 8, new_fd as u32);
             if copy_to_user_safe(arg as *mut u8, &raw).is_err() {
-                let removed = kernel_core::process::with_process_ref(pid, |p| {
+                let _ = kernel_core::process::with_process_ref(pid, |p| {
                     let mut proc = p.lock();
-                    proc.remove_fd(new_fd)
+                    let _ = proc.cancel_fd_reservation(new_fd);
                 });
-                drop(removed);
+                drop(desc);
                 return Err(SyscallError::EFAULT);
+            }
+            let installed = kernel_core::process::with_process_ref(pid, |p| {
+                let mut proc = p.lock();
+                let d = desc.take().expect("dmabuf descriptor present");
+                if let Err(returned) = proc.install_reserved_fd(new_fd, d) {
+                    desc = Some(returned);
+                    false
+                } else {
+                    true
+                }
+            })
+            .unwrap_or(false);
+            if !installed {
+                drop(desc);
+                return Err(SyscallError::ESRCH);
             }
             Ok(0)
         }
@@ -2817,6 +2828,7 @@ pub const DM_DEV_REMOVE: u32 = 0xC138_FD04;
 pub const DM_DEV_SUSPEND: u32 = 0xC138_FD06;
 pub const DM_DEV_STATUS: u32 = 0xC138_FD07;
 pub const DM_TABLE_LOAD: u32 = 0xC138_FD09;
+pub const DM_TABLE_CLEAR: u32 = 0xC138_FD0A;
 pub const DM_TABLE_STATUS: u32 = 0xC138_FD0C;
 
 const DM_IOCTL_HDR_SIZE: usize = 312;
@@ -2857,7 +2869,38 @@ fn dm_cstr(slice: &[u8]) -> &str {
     core::str::from_utf8(&slice[..end]).unwrap_or("")
 }
 
-fn decode_hex_key_32(hex: &str) -> Result<[u8; 32], SyscallError> {
+#[inline]
+fn dm_zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned, exclusively borrowed byte in `buf`.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ZeroizingDmBuf<const N: usize>([u8; N]);
+
+impl<const N: usize> ZeroizingDmBuf<N> {
+    const fn zeroed() -> Self {
+        Self([0u8; N])
+    }
+}
+
+impl<const N: usize> core::ops::Deref for ZeroizingDmBuf<N> {
+    type Target = [u8; N];
+    fn deref(&self) -> &[u8; N] {
+        &self.0
+    }
+}
+
+impl<const N: usize> Drop for ZeroizingDmBuf<N> {
+    fn drop(&mut self) {
+        dm_zeroize_bytes(&mut self.0);
+    }
+}
+
+fn decode_hex_key_32(hex: &str) -> Result<ZeroizingDmBuf<32>, SyscallError> {
     let bytes = hex.as_bytes();
     if bytes.len() != 64 {
         return Err(SyscallError::EINVAL);
@@ -2870,8 +2913,8 @@ fn decode_hex_key_32(hex: &str) -> Result<[u8; 32], SyscallError> {
             _ => Err(SyscallError::EINVAL),
         }
     };
-    let mut key = [0u8; 32];
-    for (i, slot) in key.iter_mut().enumerate() {
+    let mut key = ZeroizingDmBuf::<32>::zeroed();
+    for (i, slot) in key.0.iter_mut().enumerate() {
         let hi = hex_nibble(bytes[i * 2])?;
         let lo = hex_nibble(bytes[i * 2 + 1])?;
         *slot = (hi << 4) | lo;
@@ -2892,7 +2935,8 @@ fn resolve_dm_backing_device(
     if let Some(dm_name) = dev_tok.strip_prefix("/dev/mapper/") {
         let dev_name = block::dm::GLOBAL_DM_REGISTRY
             .lock()
-            .dev_name_for(dm_name)
+            .try_dev_name_for(dm_name)
+            .map_err(|_| SyscallError::ENOMEM)?
             .ok_or(SyscallError::ENOENT)?;
         return block::get_device(&dev_name).ok_or(SyscallError::ENOENT);
     }
@@ -2962,25 +3006,37 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             require_dev_admin()?;
             let _lifecycle = DM_LIFECYCLE_LOCK.lock();
             let name = dm_cstr(&hdr[48..176]);
-            let (info, dm_dev) =
-                block::dm::GLOBAL_DM_REGISTRY
-                    .lock()
-                    .create(name)
-                    .map_err(|e| match e {
-                        block::BlockError::Busy => SyscallError::EBUSY,
-                        block::BlockError::NoMem => SyscallError::ENOMEM,
-                        _ => SyscallError::EINVAL,
-                    })?;
-            let blk_arc: alloc::sync::Arc<dyn block::BlockDevice> = dm_dev;
+            // Insert slot in unpublished `creating` state so concurrent lookup,
+            // status, table-load, and removal operations cannot observe a
+            // half-registered device before both block and devfs registrations succeed.
+            let (info, dm_dev) = block::dm::GLOBAL_DM_REGISTRY
+                .lock()
+                .create_pending(name)
+                .map_err(|e| match e {
+                    block::BlockError::Busy => SyscallError::EBUSY,
+                    block::BlockError::NoMem => SyscallError::ENOMEM,
+                    _ => SyscallError::EINVAL,
+                })?;
+            let blk_arc: alloc::sync::Arc<dyn block::BlockDevice> =
+                alloc::sync::Arc::clone(&dm_dev) as alloc::sync::Arc<dyn block::BlockDevice>;
             if block::register_device(alloc::sync::Arc::clone(&blk_arc)).is_err() {
-                let _ = block::dm::GLOBAL_DM_REGISTRY.lock().rollback_created(name);
+                let rolled = block::dm::GLOBAL_DM_REGISTRY
+                    .lock()
+                    .rollback_created(name, &dm_dev);
+                drop(rolled);
                 return Err(SyscallError::ENOMEM);
             }
             if crate::register_block_device(&info.dev_name, blk_arc).is_err() {
                 let _ = block::unregister_device(&info.dev_name);
-                let _ = block::dm::GLOBAL_DM_REGISTRY.lock().rollback_created(name);
+                let rolled = block::dm::GLOBAL_DM_REGISTRY
+                    .lock()
+                    .rollback_created(name, &dm_dev);
+                drop(rolled);
                 return Err(SyscallError::ENOMEM);
             }
+            let _ = block::dm::GLOBAL_DM_REGISTRY
+                .lock()
+                .publish_created(name, &dm_dev);
             fill_dm_hdr_status(&mut hdr, &info, false);
             drop(_lifecycle);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
@@ -2988,31 +3044,64 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
         }
         DM_DEV_REMOVE => {
             require_dev_admin()?;
-            let _lifecycle = DM_LIFECYCLE_LOCK.lock();
             let name = dm_cstr(&hdr[48..176]);
-            let dev_name =
-                block::dm::GLOBAL_DM_REGISTRY
-                    .lock()
-                    .remove(name)
-                    .map_err(|e| match e {
-                        block::BlockError::Busy => SyscallError::EBUSY,
-                        _ => SyscallError::ENOENT,
-                    })?;
-            let _ = crate::unregister_block_device(&dev_name);
-            let _ = block::unregister_device(&dev_name);
-            drop(_lifecycle);
+            // Two-phase removal: serialize reservation with `DM_DEV_CREATE` under
+            // `DM_LIFECYCLE_LOCK`, release ALL locks (including `DM_LIFECYCLE_LOCK`)
+            // across `drain()`, then reacquire `DM_LIFECYCLE_LOCK` to finalize and
+            // unregister ONLY if the identity-matched slot was removed.
+            let reservation = {
+                let _lifecycle = DM_LIFECYCLE_LOCK.lock();
+                block::dm::registry_reserve_removal(name).map_err(|e| match e {
+                    block::BlockError::Busy => SyscallError::EBUSY,
+                    block::BlockError::NoMem => SyscallError::ENOMEM,
+                    _ => SyscallError::ENOENT,
+                })?
+            };
+            let drained = reservation.drain();
+            let retired = {
+                let _lifecycle = DM_LIFECYCLE_LOCK.lock();
+                let (removed_dev_name, retired) = block::dm::registry_finalize_removal(drained);
+                if let Some(dev_name) = removed_dev_name {
+                    let _ = crate::unregister_block_device(&dev_name);
+                    let _ = block::unregister_device(&dev_name);
+                }
+                retired
+            };
+            drop(retired);
+            crate::loopdev::retry_pending_autoclears();
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
         DM_REMOVE_ALL => {
             require_dev_admin()?;
-            let _lifecycle = DM_LIFECYCLE_LOCK.lock();
-            let removed = block::dm::GLOBAL_DM_REGISTRY.lock().remove_all();
-            for dev_name in removed {
-                let _ = crate::unregister_block_device(&dev_name);
-                let _ = block::unregister_device(&dev_name);
+            // Repeatedly reserve eligible leaf devices under `DM_LIFECYCLE_LOCK`,
+            // drain outside all locks, finalize + unregister if identity-matched,
+            // and drop retired tables so lower DM devices become eligible on
+            // subsequent passes without stalling unrelated traffic.
+            loop {
+                let reservation = {
+                    let _lifecycle = DM_LIFECYCLE_LOCK.lock();
+                    block::dm::registry_reserve_next_removable().map_err(|e| match e {
+                        block::BlockError::NoMem => SyscallError::ENOMEM,
+                        _ => SyscallError::EIO,
+                    })?
+                };
+                let Some(reservation) = reservation else {
+                    break;
+                };
+                let drained = reservation.drain();
+                let retired = {
+                    let _lifecycle = DM_LIFECYCLE_LOCK.lock();
+                    let (removed_dev_name, retired) = block::dm::registry_finalize_removal(drained);
+                    if let Some(dev_name) = removed_dev_name {
+                        let _ = crate::unregister_block_device(&dev_name);
+                        let _ = block::unregister_device(&dev_name);
+                    }
+                    retired
+                };
+                drop(retired);
+                crate::loopdev::retry_pending_autoclears();
             }
-            drop(_lifecycle);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }
@@ -3020,14 +3109,36 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             require_dev_admin()?;
             let name = dm_cstr(&hdr[48..176]);
             let suspend = (get_u32(&hdr, DM_OFF_FLAGS) & DM_SUSPEND_FLAG) != 0;
-            let info = block::dm::GLOBAL_DM_REGISTRY
-                .lock()
-                .set_suspended(name, suspend)
+            let (info, retired_any) = block::dm::registry_set_suspended_with_retired(name, suspend)
                 .map_err(|e| match e {
                     block::BlockError::NotFound => SyscallError::ENOENT,
-                    block::BlockError::Busy => SyscallError::EBUSY,
+                    block::BlockError::Busy | block::BlockError::Suspended => SyscallError::EBUSY,
+                    block::BlockError::NoMem => SyscallError::ENOMEM,
+                    block::BlockError::ReadOnly => SyscallError::EROFS,
+                    block::BlockError::NotSupported => SyscallError::EOPNOTSUPP,
+                    block::BlockError::Io => SyscallError::EIO,
                     _ => SyscallError::EINVAL,
                 })?;
+            if retired_any {
+                crate::loopdev::retry_pending_autoclears();
+            }
+            fill_dm_hdr_status(&mut hdr, &info, false);
+            copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
+            Ok(0)
+        }
+        DM_TABLE_CLEAR => {
+            require_dev_admin()?;
+            let name = dm_cstr(&hdr[48..176]);
+            let (info, retired_any) =
+                block::dm::registry_clear_table_with_retired(name).map_err(|e| match e {
+                    block::BlockError::NotFound => SyscallError::ENOENT,
+                    block::BlockError::Busy => SyscallError::EBUSY,
+                    block::BlockError::NoMem => SyscallError::ENOMEM,
+                    _ => SyscallError::EINVAL,
+                })?;
+            if retired_any {
+                crate::loopdev::retry_pending_autoclears();
+            }
             fill_dm_hdr_status(&mut hdr, &info, false);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
@@ -3037,8 +3148,11 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             let query_inactive = (get_u32(&hdr, DM_OFF_FLAGS) & DM_QUERY_INACTIVE_TABLE_FLAG) != 0;
             let info = block::dm::GLOBAL_DM_REGISTRY
                 .lock()
-                .status(name)
-                .map_err(|_| SyscallError::ENOENT)?;
+                .status_for(name, query_inactive)
+                .map_err(|e| match e {
+                    block::BlockError::NoMem => SyscallError::ENOMEM,
+                    _ => SyscallError::ENOENT,
+                })?;
             fill_dm_hdr_status(&mut hdr, &info, query_inactive);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
@@ -3048,10 +3162,11 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             let hdr_flags = get_u32(&hdr, DM_OFF_FLAGS);
             let query_inactive = (hdr_flags & DM_QUERY_INACTIVE_TABLE_FLAG) != 0;
             let want_table = (hdr_flags & DM_STATUS_TABLE_FLAG) != 0;
-            let (info, specs) = block::dm::GLOBAL_DM_REGISTRY
-                .lock()
-                .table_status(name, query_inactive, want_table)
-                .map_err(|_| SyscallError::ENOENT)?;
+            let (info, specs) = block::dm::registry_table_status(name, query_inactive, want_table)
+                .map_err(|e| match e {
+                    block::BlockError::NoMem => SyscallError::ENOMEM,
+                    _ => SyscallError::ENOENT,
+                })?;
             let data_size = get_u32(&hdr, DM_OFF_DATA_SIZE) as usize;
             let data_start = (get_u32(&hdr, DM_OFF_DATA_START) as usize).max(DM_IOCTL_HDR_SIZE);
             fill_dm_hdr_status(&mut hdr, &info, query_inactive);
@@ -3101,7 +3216,10 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         DM_LIST_DEVICES => {
-            let list = block::dm::GLOBAL_DM_REGISTRY.lock().list();
+            let list = block::dm::GLOBAL_DM_REGISTRY
+                .lock()
+                .try_list()
+                .map_err(|_| SyscallError::ENOMEM)?;
             let data_size = get_u32(&hdr, DM_OFF_DATA_SIZE) as usize;
             let data_start = (get_u32(&hdr, DM_OFF_DATA_START) as usize).max(DM_IOCTL_HDR_SIZE);
             let mut buffer_full = false;
@@ -3148,6 +3266,11 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
         DM_TABLE_LOAD => {
             require_dev_admin()?;
             let name = dm_cstr(&hdr[48..176]);
+            // Resolve and pin the exact destination `Arc<DmDevice>` BEFORE private
+            // preparation so concurrent remove+recreate of the same logical name
+            // cannot silently publish this table onto a brand-new device instance.
+            let dest_device =
+                block::dm::registry_lookup_device(name).map_err(|_| SyscallError::ENOENT)?;
             let raw_data_size = get_u32(&hdr, DM_OFF_DATA_SIZE) as usize;
             let data_start = get_u32(&hdr, DM_OFF_DATA_START) as usize;
             let target_count = get_u32(&hdr, DM_OFF_TARGET_COUNT) as usize;
@@ -3170,7 +3293,8 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 backing_start_512: u64,
                 kind_tag: u8,
                 target: Option<alloc::sync::Arc<dyn block::BlockDevice>>,
-                key: [u8; 32],
+                loop_gen: Option<u64>,
+                key: ZeroizingDmBuf<32>,
                 iv_offset: u64,
             }
             let mut parsed = alloc::vec::Vec::new();
@@ -3213,20 +3337,20 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 };
                 let params_avail = next_abs - spec_end;
                 let copy_len = params_avail.min(256);
-                let mut params_buf = [0u8; 256];
+                let mut params_buf = ZeroizingDmBuf::<256>::zeroed();
                 if copy_len > 0 {
                     let params_addr = (arg as usize)
                         .checked_add(spec_end)
                         .ok_or(SyscallError::EFAULT)?;
-                    copy_from_user_safe(&mut params_buf[..copy_len], params_addr as *const u8)
+                    copy_from_user_safe(&mut params_buf.0[..copy_len], params_addr as *const u8)
                         .map_err(|_| SyscallError::EFAULT)?;
                 }
                 // Allow trailing unused buffer space/padding as long as the parameter
                 // string itself is NUL-terminated within the 256-byte limit.
-                if params_avail > 256 && !params_buf[..copy_len].contains(&0) {
+                if params_avail > 256 && !params_buf.0[..copy_len].contains(&0) {
                     return Err(SyscallError::EINVAL);
                 }
-                let params = dm_cstr(&params_buf[..copy_len]);
+                let params = dm_cstr(&params_buf.0[..copy_len]);
 
                 let item = match ttype {
                     "zero" => ParsedTarget {
@@ -3235,7 +3359,8 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                         backing_start_512: 0,
                         kind_tag: 0,
                         target: None,
-                        key: [0u8; 32],
+                        loop_gen: None,
+                        key: ZeroizingDmBuf::zeroed(),
                         iv_offset: 0,
                     },
                     "error" => ParsedTarget {
@@ -3244,7 +3369,8 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                         backing_start_512: 0,
                         kind_tag: 1,
                         target: None,
-                        key: [0u8; 32],
+                        loop_gen: None,
+                        key: ZeroizingDmBuf::zeroed(),
                         iv_offset: 0,
                     },
                     "linear" => {
@@ -3259,6 +3385,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                             return Err(SyscallError::EINVAL);
                         }
                         let target = resolve_dm_backing_device(dev_tok)?;
+                        let loop_gen = crate::loopdev::loop_binding_generation(&target);
                         let tssz = target.sector_size();
                         if tssz < block::DEFAULT_SECTOR_SIZE || !tssz.is_power_of_two() {
                             return Err(SyscallError::EINVAL);
@@ -3276,7 +3403,8 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                             backing_start_512: start_sec_512,
                             kind_tag: 2,
                             target: Some(target),
-                            key: [0u8; 32],
+                            loop_gen,
+                            key: ZeroizingDmBuf::zeroed(),
                             iv_offset: 0,
                         }
                     }
@@ -3304,6 +3432,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                             return Err(SyscallError::EINVAL);
                         }
                         let target = resolve_dm_backing_device(dev_tok)?;
+                        let loop_gen = crate::loopdev::loop_binding_generation(&target);
                         let tssz = target.sector_size();
                         if tssz < block::DEFAULT_SECTOR_SIZE || !tssz.is_power_of_two() {
                             return Err(SyscallError::EINVAL);
@@ -3321,6 +3450,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                             backing_start_512: start_sec_512,
                             kind_tag: 3,
                             target: Some(target),
+                            loop_gen,
                             key,
                             iv_offset,
                         }
@@ -3340,7 +3470,11 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             entries
                 .try_reserve_exact(parsed.len())
                 .map_err(|_| SyscallError::ENOMEM)?;
-            for item in parsed {
+            let mut loop_gens: alloc::vec::Vec<(usize, u64)> = alloc::vec::Vec::new();
+            loop_gens
+                .try_reserve_exact(parsed.len())
+                .map_err(|_| SyscallError::ENOMEM)?;
+            for item in &mut parsed {
                 if (item.logical_start_512 % factor) != 0
                     || (item.sector_count_512 % factor) != 0
                     || (item.backing_start_512 % factor) != 0
@@ -3350,16 +3484,32 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                 let kind = match item.kind_tag {
                     0 => block::dm::DmTargetKind::Zero,
                     1 => block::dm::DmTargetKind::Error,
-                    2 => block::dm::DmTargetKind::Linear {
-                        target: item.target.ok_or(SyscallError::EINVAL)?,
-                        start_sector: item.backing_start_512 / factor,
-                    },
-                    _ => block::dm::DmTargetKind::Crypt {
-                        target: item.target.ok_or(SyscallError::EINVAL)?,
-                        start_sector: item.backing_start_512 / factor,
-                        key: item.key,
-                        iv_offset: item.iv_offset,
-                    },
+                    2 => {
+                        let target = item.target.take().ok_or(SyscallError::EINVAL)?;
+                        if let Some(gen) = item.loop_gen {
+                            let ptr = alloc::sync::Arc::as_ptr(&target) as *const () as usize;
+                            // lint-fallible: PREALLOCATED(try_reserve_exact(parsed.len()) above)
+                            loop_gens.push((ptr, gen));
+                        }
+                        block::dm::DmTargetKind::Linear {
+                            target,
+                            start_sector: item.backing_start_512 / factor,
+                        }
+                    }
+                    _ => {
+                        let target = item.target.take().ok_or(SyscallError::EINVAL)?;
+                        if let Some(gen) = item.loop_gen {
+                            let ptr = alloc::sync::Arc::as_ptr(&target) as *const () as usize;
+                            // lint-fallible: PREALLOCATED(try_reserve_exact(parsed.len()) above)
+                            loop_gens.push((ptr, gen));
+                        }
+                        block::dm::DmTargetKind::Crypt {
+                            target,
+                            start_sector: item.backing_start_512 / factor,
+                            key: item.key.0,
+                            iv_offset: item.iv_offset,
+                        }
+                    }
                 };
                 entries.push(block::dm::DmTableEntry {
                     logical_start: item.logical_start_512 / factor,
@@ -3367,17 +3517,54 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                     kind,
                 });
             }
+            // Drop `parsed` in-place so `ZeroizingDmBuf::drop` wipes every original
+            // heap slot before preparing the table.
+            drop(parsed);
 
-            // Serialize with `O_EXCL` / `BLKRRPART` and reject binding a target
-            // whose device tree is currently mounted or exclusively claimed.
-            let _rescan_guard = crate::loopdev::BLOCK_RESCAN_LOCK.lock();
-            for entry in &entries {
-                if let block::dm::DmTargetKind::Linear { target, .. }
-                | block::dm::DmTargetKind::Crypt { target, .. } = &entry.kind
-                {
+            // Prepare validated table and expand any AES-128-XTS key schedules
+            // privately BEFORE acquiring `BLOCK_RESCAN_LOCK` or DM graph locks.
+            let prepared = block::dm::DmPreparedTable::try_prepare(sector_size, read_only, entries)
+                .map_err(|e| match e {
+                    block::BlockError::NoMem => SyscallError::ENOMEM,
+                    block::BlockError::Busy => SyscallError::EBUSY,
+                    _ => SyscallError::EINVAL,
+                })?;
+
+            // Serialize with `O_EXCL` / `BLKRRPART`, reject mounted/exclusive targets
+            // AND indirect loop->filesystem->DM cycles, then commit atomically.
+            // Both displaced and rejected tables are dropped strictly OUTSIDE
+            // `BLOCK_RESCAN_LOCK` and all DM locks.
+            let commit_res = {
+                let _rescan_guard = crate::loopdev::lock_block_rescan();
+                let mut precheck_err = None;
+                for target in prepared.backing_devices() {
+                    // Revalidate live block-registry identity under `BLOCK_RESCAN_LOCK`
+                    // so concurrently unregistered or replaced partition/loop objects
+                    // cannot be published from a privately prepared table.
+                    if target.as_dm_device().is_none() {
+                        let live_match = block::get_device(target.name()).is_some_and(|live| {
+                            core::ptr::eq(
+                                alloc::sync::Arc::as_ptr(&live) as *const (),
+                                alloc::sync::Arc::as_ptr(target) as *const (),
+                            )
+                        });
+                        if !live_match {
+                            precheck_err = Some(SyscallError::ENOENT);
+                            break;
+                        }
+                    }
                     let target_key = alloc::sync::Arc::as_ptr(target) as *const () as usize;
+                    if let Some(&(_, expected_gen)) =
+                        loop_gens.iter().find(|&&(ptr, _)| ptr == target_key)
+                    {
+                        if crate::loopdev::loop_binding_generation(target) != Some(expected_gen) {
+                            precheck_err = Some(SyscallError::EBUSY);
+                            break;
+                        }
+                    }
                     if crate::ext2::BlockMountLease::is_tree_mounted(target_key) {
-                        return Err(SyscallError::EBUSY);
+                        precheck_err = Some(SyscallError::EBUSY);
+                        break;
                     }
                     if let Some(parent) = target.parent_name().and_then(block::get_device) {
                         let parent_key = alloc::sync::Arc::as_ptr(&parent) as *const () as usize;
@@ -3385,26 +3572,57 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
                         // partition on the same disk is mounted, while still blocking
                         // when the whole disk itself is mounted or exclusively claimed.
                         if crate::ext2::BlockMountLease::is_device_mounted(parent_key) {
-                            return Err(SyscallError::EBUSY);
+                            precheck_err = Some(SyscallError::EBUSY);
+                            break;
+                        }
+                    }
+                    match crate::loopdev::target_depends_on_dm_via_loop(target, &dest_device) {
+                        Ok(true) => {
+                            precheck_err = Some(SyscallError::ELOOP);
+                            break;
+                        }
+                        Ok(false) => {}
+                        Err(_) => {
+                            precheck_err = Some(SyscallError::ENOMEM);
+                            break;
                         }
                     }
                 }
-            }
-
-            // Stage inactive table on the existing persistent DmDevice; DM_DEV_SUSPEND
-            // (resume) atomically promotes inactive -> active for all open handles.
-            let info = block::dm::GLOBAL_DM_REGISTRY
-                .lock()
-                .load_table(name, sector_size, read_only, entries)
-                .map_err(|e| match e {
-                    block::BlockError::NotFound => SyscallError::ENOENT,
-                    block::BlockError::Busy => SyscallError::EBUSY,
-                    block::BlockError::NoMem => SyscallError::ENOMEM,
-                    _ => SyscallError::EINVAL,
-                })?;
+                if let Some(err) = precheck_err {
+                    Err((err, Some(prepared)))
+                } else {
+                    match block::dm::registry_commit_prepared_table(name, &dest_device, prepared) {
+                        Ok((info, retired)) => Ok((info, retired)),
+                        Err((e, rejected)) => {
+                            let syserr = match e {
+                                block::BlockError::NotFound => SyscallError::ENOENT,
+                                block::BlockError::Busy => SyscallError::EBUSY,
+                                block::BlockError::NoMem => SyscallError::ENOMEM,
+                                block::BlockError::ReadOnly => SyscallError::EROFS,
+                                _ => SyscallError::EINVAL,
+                            };
+                            Err((syserr, Some(rejected)))
+                        }
+                    }
+                }
+            };
+            let info = match commit_res {
+                Ok((info, retired)) => {
+                    let retired_any = retired.has_tables();
+                    drop(retired);
+                    if retired_any {
+                        crate::loopdev::retry_pending_autoclears();
+                    }
+                    info
+                }
+                Err((err, rejected)) => {
+                    drop(rejected);
+                    crate::loopdev::retry_pending_autoclears();
+                    return Err(err);
+                }
+            };
 
             fill_dm_hdr_status(&mut hdr, &info, false);
-            drop(_rescan_guard);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
         }

@@ -262,6 +262,11 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Invoke `visit` for every backing block device owned by this filesystem
+    /// (used by DM/loop cycle detection to prevent recursive filesystem->loop->DM
+    /// reload deadlocks).
+    fn visit_backing_block_devices(&self, _visit: &mut dyn FnMut(&Arc<dyn block::BlockDevice>)) {}
+
     /// Nesting depth if this filesystem is an OverlayFS mount (`0` for non-overlay
     /// filesystems, `1..=MAX_OVERLAY_STACK_DEPTH` for stacked overlays).
     fn overlay_stack_depth(&self) -> u8 {
@@ -1305,6 +1310,29 @@ pub trait Inode: Send + Sync {
     fn is_write_denied(&self) -> bool {
         false
     }
+
+    /// Resolve a stacked/wrapper inode (such as OverlayFS) to its concrete
+    /// underlying regular-file backing inode when binding a loop device
+    /// (performing copy-up up front when `writable` is true so loop I/O never
+    /// triggers copy-up beneath a stacked filesystem spinlock).
+    fn resolve_loop_backing_inode(
+        &self,
+        _writable: bool,
+    ) -> Result<Option<Arc<dyn Inode>>, FsError> {
+        Ok(None)
+    }
+
+    /// Pin any swap-capable backing storage of this inode resident in RAM while
+    /// bound to a loop device (recalling any already-swapped pages in safe
+    /// process context) so stacked filesystem I/O beneath spinlocks can never
+    /// recurse into `swap_in_kernel_page`. Returns `Ok(true)` iff a pin was
+    /// acquired and must be released via [`Self::unpin_resident_for_loop`].
+    fn pin_resident_for_loop(&self) -> Result<bool, FsError> {
+        Ok(false)
+    }
+
+    /// Release a residency pin previously acquired via [`Self::pin_resident_for_loop`].
+    fn unpin_resident_for_loop(&self) {}
 
     /// Get as Any for downcasting
     fn as_any(&self) -> &dyn Any;
@@ -5184,44 +5212,17 @@ impl FileOps for FileHandle {
 
     fn try_fallocate_fast(
         &self,
-        mode: i32,
-        offset: u64,
-        len: u64,
+        _mode: i32,
+        _offset: u64,
+        _len: u64,
     ) -> Option<Result<(), SyscallError>> {
-        if !self.is_leaf_safe_cached() || !lsm::is_permissive_noop() {
-            return None;
-        }
-        if self.flags.is_path() || !self.flags.is_writable() {
-            return Some(Err(SyscallError::EBADF));
-        }
-        if self.pinned_mount().is_some_and(|m| m.is_readonly()) {
-            return Some(Err(SyscallError::EROFS));
-        }
-        if self.is_dir_cached() {
-            return Some(Err(SyscallError::EISDIR));
-        }
-        if self.offset.fifo_end().is_some()
-            || self.offset.pty_end().is_some()
-            || self.offset.tuntap_end().is_some()
-            || self.offset.fuse_end().is_some()
-            || self.offset.evdev_end().is_some()
-        {
-            return Some(Err(SyscallError::ESPIPE));
-        }
-        if self.is_active_swap_inode() {
-            return Some(Err(SyscallError::EBUSY));
-        }
-        if inode_has_setid_bits(self.inode.as_ref()) {
-            return None;
-        }
-        let res = self
-            .inode
-            .fallocate(mode, offset, len)
-            .map_err(|e| e.into());
-        if res.is_ok() && (mode & (0x02 | 0x10)) != 0 {
-            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
-        }
-        Some(res)
+        // `fallocate(2)` is never leaf-safe under `FilesTable::lock()`:
+        // RamFS/tmpfs chunking calls `cond_resched()` (requires zero held
+        // spinlocks), checks fatal signals and cgroup IDs (acquires
+        // `Process::lock()`, inverting `Process -> FilesTable`), swaps in
+        // pages, and invalidates shared mmap mappings. Always fall back to
+        // the cloned-handle slow path which drops `FilesTable` first.
+        None
     }
 
     fn try_read_fast_uninit(
@@ -5935,6 +5936,24 @@ pub(crate) struct VfsMmapBacking {
 }
 
 impl VfsMmapBacking {
+    #[cfg(all(test, feature = "host_harness"))]
+    pub(crate) fn new_for_test(
+        inode: Arc<dyn Inode>,
+        fs: Arc<dyn FileSystem>,
+        writable: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            ima_path_hash: None,
+            inode,
+            _owner: FileLifetime::Filesystem(fs),
+            writable,
+            allow_exec: false,
+            cached_size: core::sync::atomic::AtomicU64::new(0),
+            mount_writer_refs: core::sync::atomic::AtomicUsize::new(0),
+            exec_write_denied: false,
+        })
+    }
+
     /// Construct a read-only executable backing anchor for demand-paged ELF
     /// loading (`execve` / `execveat`), pinning both the inode (via Linux
     /// `deny_write_access` / `i_writecount < 0`) and its mount.
@@ -6069,6 +6088,24 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
 
     fn mmio_phys_range(&self) -> Option<(u64, u64)> {
         self.inode.mmap_mmio_phys_range()
+    }
+
+    fn allows_ro_demand_paging(&self) -> bool {
+        !crate::devfs::is_drm_shared_backing(self.inode.as_ref())
+    }
+
+    fn try_new_shared_pin_set(
+        &self,
+    ) -> Result<Option<Arc<dyn kernel_core::process::SharedFilePinSet>>, SyscallError> {
+        crate::devfs::DrmClientMmapPinSet::try_new_for_inode(self.inode.as_ref())
+    }
+
+    #[cfg(feature = "host_harness")]
+    fn zero_hosted_page_frame(&self, page: &mm::PageCacheEntry) -> Result<(), SyscallError> {
+        if crate::devfs::is_drm_shared_backing(self.inode.as_ref()) {
+            return crate::devfs::zero_drm_hosted_page_frame(page);
+        }
+        Ok(())
     }
 
     fn shared_fault_lock(&self) -> Option<&spin::Mutex<()>> {
@@ -6939,6 +6976,9 @@ mod durability_tests {
             0o0777,
             "write must clear S_ISUID and executable S_ISGID"
         );
+        // `try_fallocate_fast` must still return None even after setid bits are
+        // cleared so `fallocate` never runs under `FilesTable::lock()`.
+        assert!(fh.try_fallocate_fast(0, 0, 16).is_none());
 
         // Non-executable S_ISGID (0o2666, no 0o0010) is preserved on write (Linux parity).
         {
