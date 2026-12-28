@@ -20750,7 +20750,13 @@ pub fn syscall_entry_prepare(
             // Retire any signal frames abandoned by `siglongjmp()` once user
             // RSP has unwound past them, restoring FastLeafSlot eligibility.
             let user_rsp = unsafe { (*(frame_ptr as *const crate::syscall::SyscallFrame)).rsp };
-            proc.signal_frames.retire_unwound(user_rsp);
+            if proc.signal_frames.retire_unwound(user_rsp) > 0 {
+                crate::probes::sync_uprobe_steps_sig_depth(
+                    proc.pid,
+                    proc.signal_frames.depth(),
+                    None,
+                );
+            }
         }
     } else if want_snapshot
         || matches!(syscall_num, 15 | 59 | 322 | 517)
