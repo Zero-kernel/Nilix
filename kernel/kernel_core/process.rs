@@ -8988,7 +8988,7 @@ impl JobSlot {
     }
 
     #[inline]
-    fn nproc(&self) -> &'static Mutex<GroupNprocState> {
+    fn nproc(&self) -> &Mutex<GroupNprocState> {
         &NPROC_GROUP_SLOTS[self.0 as usize]
     }
 
@@ -23601,7 +23601,8 @@ pub(crate) struct UidNprocTransition {
 }
 
 /// Thread-group-wide `RLIMIT_NPROC` accounting state and shared `RLIMIT_NPROC`
-/// limit pair stored in `ThreadGroup` (matching Linux `signal_struct.rlim[RLIMIT_NPROC]`).
+/// limit pair stored in `NPROC_GROUP_SLOTS` (matching Linux `signal_struct.rlim[RLIMIT_NPROC]`).
+/// All-zero `const_empty()` representation ensures `.bss` placement (zero ELF bloat).
 #[derive(Debug)]
 pub(crate) struct GroupNprocState {
     pub(crate) identity: Option<NprocIdentity>,
@@ -23609,12 +23610,18 @@ pub(crate) struct GroupNprocState {
     pub(crate) pending_tasks: u32,
     pub(crate) uid_epoch: u32,
     pub(crate) limit_epoch: u64,
-    pub(crate) last_uid_transition: Option<UidNprocTransition>,
+    /// Encoded `Option<UidNprocTransition>` (`0 = None`, `1 = Some(exceeded=false)`,
+    /// `2 = Some(exceeded=true)`) so `const_empty()` is all-zero and resides in `.bss`.
+    last_uid_transition_state: u8,
     pub(crate) rlimit_nproc: RLimit,
     pub(crate) exec_frozen: bool,
 }
 
 impl GroupNprocState {
+    const LAST_UID_NONE: u8 = 0;
+    const LAST_UID_CLEAR: u8 = 1;
+    const LAST_UID_EXCEEDED: u8 = 2;
+
     const fn const_empty() -> Self {
         Self {
             identity: None,
@@ -23622,7 +23629,7 @@ impl GroupNprocState {
             pending_tasks: 0,
             uid_epoch: 0,
             limit_epoch: 0,
-            last_uid_transition: None,
+            last_uid_transition_state: Self::LAST_UID_NONE,
             rlimit_nproc: RLimit {
                 rlim_cur: 0,
                 rlim_max: 0,
@@ -23639,13 +23646,31 @@ impl GroupNprocState {
             pending_tasks: 0,
             uid_epoch: 0,
             limit_epoch: 0,
-            last_uid_transition: None,
+            last_uid_transition_state: Self::LAST_UID_NONE,
             rlimit_nproc: RLimit {
                 rlim_cur: default_nproc,
                 rlim_max: default_nproc,
             },
             exec_frozen: false,
         }
+    }
+
+    #[inline]
+    pub(crate) fn last_uid_transition(&self) -> Option<UidNprocTransition> {
+        match self.last_uid_transition_state {
+            Self::LAST_UID_CLEAR => Some(UidNprocTransition { exceeded: false }),
+            Self::LAST_UID_EXCEEDED => Some(UidNprocTransition { exceeded: true }),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_last_uid_transition(&mut self, transition: Option<UidNprocTransition>) {
+        self.last_uid_transition_state = match transition {
+            None => Self::LAST_UID_NONE,
+            Some(UidNprocTransition { exceeded: false }) => Self::LAST_UID_CLEAR,
+            Some(UidNprocTransition { exceeded: true }) => Self::LAST_UID_EXCEEDED,
+        };
     }
 }
 
@@ -23733,7 +23758,9 @@ impl Process {
         if self.nproc_kind() != NPROC_KIND_LIVE_GROUP || self.nproc_data == group_state.uid_epoch {
             return;
         }
-        let exceeded = group_state.last_uid_transition.is_some_and(|t| t.exceeded);
+        let exceeded = group_state
+            .last_uid_transition()
+            .is_some_and(|t| t.exceeded);
         self.set_nproc_exceeded_bit(exceeded);
         self.nproc_data = group_state.uid_epoch;
     }
@@ -23908,7 +23935,7 @@ impl NprocReservation {
                     state.live_tasks = 0;
                     state.pending_tasks = 1;
                     state.uid_epoch = 0;
-                    state.last_uid_transition = None;
+                    state.set_last_uid_transition(None);
                     state.exec_frozen = false;
                     old
                 });
@@ -24027,7 +24054,7 @@ impl NprocAdmission {
                     state.live_tasks = 1;
                     state.pending_tasks = 0;
                     state.uid_epoch = 0;
-                    state.last_uid_transition = None;
+                    state.set_last_uid_transition(None);
                     state.exec_frozen = false;
                     Ok(())
                 });
@@ -24271,7 +24298,7 @@ impl NprocRebindPlan {
                 .uid_epoch
                 .checked_add(1)
                 .expect("uid_epoch overflow prevented by prepare_inner");
-            state.last_uid_transition = Some(trans);
+            state.set_last_uid_transition(Some(trans));
         }
         old_identity
     }
@@ -24458,7 +24485,7 @@ pub(crate) fn enforced_nproc_rlimit(
 
 impl ThreadGroup {
     #[inline]
-    pub(crate) fn nproc(&self) -> &'static Mutex<GroupNprocState> {
+    pub(crate) fn nproc(&self) -> &Mutex<GroupNprocState> {
         self.job.nproc()
     }
 
@@ -24535,7 +24562,7 @@ impl ThreadGroup {
             state.pending_tasks = 0;
             state.uid_epoch = 0;
             state.limit_epoch = 0;
-            state.last_uid_transition = None;
+            state.set_last_uid_transition(None);
             state.rlimit_nproc = RLimit {
                 rlim_cur: default_nproc,
                 rlim_max: default_nproc,
@@ -24790,7 +24817,7 @@ impl Process {
             if (*nproc_flags & NPROC_KIND_MASK) == NPROC_KIND_LIVE_GROUP
                 && *nproc_data != state.uid_epoch
             {
-                let exceeded = state.last_uid_transition.is_some_and(|t| t.exceeded);
+                let exceeded = state.last_uid_transition().is_some_and(|t| t.exceeded);
                 if exceeded {
                     *nproc_flags |= NPROC_FLAG_EXCEEDED;
                 } else {
@@ -42792,7 +42819,7 @@ mod cap_clone_reconcile_tests {
             assert!(state.identity.is_none());
             assert_eq!(state.live_tasks, 0);
             assert_eq!(state.pending_tasks, 0);
-            assert!(state.last_uid_transition.is_none());
+            assert!(state.last_uid_transition().is_none());
         }
         let r_fresh = NprocReservation::try_acquire_standalone(
             NprocIdentity::new(Arc::clone(&iso_ns), 454_003),
