@@ -1511,6 +1511,9 @@ mod tests {
 
     #[test]
     fn veth_move_retire_guard_and_alloc_boundaries() {
+        // Serialize with hosted loopback/softnet tests: this test exercises
+        // real IPv6 multicast TX through the shared hosted CPU-0 softnet queue.
+        let _ct_serial = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
         // A3 + R10: Boundary conditions for `VethRegistry::alloc_ifindex_with`

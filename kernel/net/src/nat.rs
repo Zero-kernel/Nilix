@@ -2599,12 +2599,17 @@ pub fn format_nat_status(ns_id: u64, max_bytes: usize) -> Result<String, NatErro
 }
 
 #[cfg(test)]
+pub(crate) fn lock_nat_test_serial() -> spin::MutexGuard<'static, ()> {
+    tests::NAT_TEST_SERIAL.lock()
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::ipv4::{build_ipv4_header, parse_ipv4};
     use crate::udp::{build_udp_datagram, parse_udp};
 
-    static NAT_TEST_SERIAL: spin::Mutex<()> = spin::Mutex::new(());
+    pub(super) static NAT_TEST_SERIAL: spin::Mutex<()> = spin::Mutex::new(());
 
     fn make_udp_ipv4_packet(
         src: Ipv4Addr,
