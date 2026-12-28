@@ -1793,6 +1793,11 @@ pub fn with_weight_gen_pub_mono_odd_seq<R>(gen: u64, f: impl FnOnce() -> R) -> R
 #[cfg(test)]
 pub fn with_weight_hist_index_odd_seq<R>(f: impl FnOnce() -> R) -> R {
     let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
+    with_weight_hist_index_odd_seq_already_locked(f)
+}
+
+#[cfg(test)]
+pub fn with_weight_hist_index_odd_seq_already_locked<R>(f: impl FnOnce() -> R) -> R {
     struct HistSeqGuard(u64);
     impl Drop for HistSeqGuard {
         fn drop(&mut self) {
@@ -2255,22 +2260,41 @@ fn retire_cgroup_weight_history_locked(cgroup_id: CgroupId) {
 /// mathematically proves `cgroup_id` had no committed transition in
 /// `(after_gen..=up_to_gen]` (A7-MAJOR-01 / A7-MAJOR-02 / B7-01 / B7-02 /
 /// C7-M1 / C7-M2).
-pub fn collect_weight_transitions_after(
+/// Lock-free collection of up to `out.len()` committed hierarchical weight
+/// transitions for `cgroup_id` with `after_gen < tr.gen <= up_to_gen` in
+/// ascending publication order, distinguishing **transient seqlock contention**
+/// (`Err(())` on `WEIGHT_HIST_INDEX_SEQ`, slot seqlock, slot retirement race,
+/// or `WEIGHT_GEN_PUB_MONO` seqlock) from definitive snapshots
+/// (`Ok((count, complete))`, including permanent ring overflow/eviction —
+/// `A20-2 / B20-02`).
+pub fn try_collect_weight_transitions_after(
     cgroup_id: CgroupId,
     after_gen: u64,
     up_to_gen: u64,
     out: &mut [WeightTransition],
-) -> (usize, bool) {
+) -> Result<(usize, bool), ()> {
     if cgroup_id == 0 || after_gen >= up_to_gen {
-        return (0, true);
+        return Ok((0, true));
+    }
+    if cgroup_id >= CGROUP_WEIGHT_ID48_LIMIT {
+        return Ok((0, false));
     }
     if WEIGHT_HIST_OVERFLOW_GEN.load(Ordering::Acquire) > after_gen {
-        return (0, false);
+        return Ok((0, false));
     }
-    let slot_idx = match lookup_weight_hist_slot_lockfree(cgroup_id) {
-        Ok(Some(idx)) => idx,
-        Ok(None) => return (0, true),
-        Err(()) => return (0, false),
+    let mut slot_idx_opt = None;
+    for _ in 0..4 {
+        match lookup_weight_hist_slot_lockfree(cgroup_id) {
+            Ok(Some(idx)) => {
+                slot_idx_opt = Some(idx);
+                break;
+            }
+            Ok(None) => return Ok((0, true)),
+            Err(()) => core::hint::spin_loop(),
+        }
+    }
+    let Some(slot_idx) = slot_idx_opt else {
+        return Err(());
     };
     let slot = &WEIGHT_HIST_SLOTS[slot_idx];
     for _ in 0..4 {
@@ -2295,7 +2319,7 @@ pub fn collect_weight_transitions_after(
             continue;
         }
         if cid != cgroup_id {
-            return (0, false);
+            return Err(());
         }
         let mut complete = evicted_max <= after_gen;
         let stored = (len as usize).min(WEIGHT_HIST_PER_CG_CAP);
@@ -2308,9 +2332,13 @@ pub fn collect_weight_transitions_after(
             if gen <= after_gen || gen > up_to_gen {
                 continue;
             }
-            let Some(pub_mono_ns) = read_weight_gen_pub_mono(gen) else {
-                complete = false;
-                continue;
+            let pub_mono_ns = match read_weight_gen_pub_info_checked(gen) {
+                Ok(Some((mono, _, true))) => mono,
+                Ok(_) => {
+                    complete = false;
+                    continue;
+                }
+                Err(()) => return Err(()),
             };
             if count < out.len() {
                 out[count] = WeightTransition {
@@ -2324,9 +2352,18 @@ pub fn collect_weight_transitions_after(
                 break;
             }
         }
-        return (count, complete);
+        return Ok((count, complete));
     }
-    (0, false)
+    Err(())
+}
+
+pub fn collect_weight_transitions_after(
+    cgroup_id: CgroupId,
+    after_gen: u64,
+    up_to_gen: u64,
+    out: &mut [WeightTransition],
+) -> (usize, bool) {
+    try_collect_weight_transitions_after(cgroup_id, after_gen, up_to_gen, out).unwrap_or((0, false))
 }
 
 /// Lock-free lookup of `cgroup_id`'s Phase-1 transition scale at `target_gen`

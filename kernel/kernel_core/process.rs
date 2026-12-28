@@ -9271,6 +9271,14 @@ pub struct ExecAcctExt {
     pub pending_unplaced_commit_vdelta_ns: u64,
     /// Exact unplaced Fair/Idle virtual-runtime total if `pending_commit_gen` aborts.
     pub pending_unplaced_abort_vdelta_ns: u64,
+    /// Latest earlier committed transition `(gen, scale)` on `pending_prior_cgid`
+    /// (`gen < pending_commit_gen`, `pub_mono_ns <= end_ns`) reached while folding
+    /// staged execution, so an aborted or pre-boundary replay installs the
+    /// reached committed weight BEFORE saved-lag clamping without ever
+    /// acknowledging the aborted `pending_commit_gen` (`A20-3 / B20-03`).
+    pub pending_prior_cgid: u64,
+    pub pending_prior_gen: u64,
+    pub pending_prior_scale: u64,
 }
 
 impl ExecAcctExt {
@@ -9308,6 +9316,9 @@ impl ExecAcctExt {
             pending_unplaced_phys_ns: 0,
             pending_unplaced_commit_vdelta_ns: 0,
             pending_unplaced_abort_vdelta_ns: 0,
+            pending_prior_cgid: 0,
+            pending_prior_gen: 0,
+            pending_prior_scale: 0,
         }
     }
 
