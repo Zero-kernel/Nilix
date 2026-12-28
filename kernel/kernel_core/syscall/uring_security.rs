@@ -56733,9 +56733,28 @@ mod uring_wave4_tests {
             let _reset_owner = ResetHeapOwnerGuard;
             mm::heap_admission::set_current_owner(Some(Arc::clone(&j_heap_owner)));
 
-            // Measure exact whole-heap charge of `Box::try_new_in` alone and of
-            // `build_deferred_chain` (all snapshots pre-populated, queue already
-            // has capacity >= 1 from J2(b)).
+            // Compute the exact expected admission charges independently via
+            // `Layout::extend` + `allocation_charge_bytes` and `vec_charge_bytes`
+            // so neither the box-charge assertion nor the refusal threshold can
+            // pass spuriously via an earlier allocation failure.
+            let (box_ext_layout, _) = core::alloc::Layout::new::<DeferredLinkChainInner>()
+                .extend(core::alloc::Layout::new::<mm::heap_admission::HeapCharge>())
+                .expect("box layout");
+            let box_ext_layout = box_ext_layout.pad_to_align();
+            let expected_box_charge = mm::heap_admission::allocation_charge_bytes(
+                box_ext_layout.size(),
+                box_ext_layout.align(),
+            )
+            .expect("expected box charge");
+            let expected_vecs_charge = mm::heap_admission::vec_charge_bytes::<IoUringSqe>(2)
+                .expect("sqes charge")
+                + mm::heap_admission::vec_charge_bytes::<Option<mm::AdmittedVec<(usize, usize)>>>(
+                    2,
+                )
+                .expect("iovs charge")
+                + mm::heap_admission::vec_charge_bytes::<Option<DeferredSubmitMeta>>(2)
+                    .expect("meta charge");
+
             let base_used = j_heap_owner.snapshot().used_bytes;
             let probe_box = DeferredLinkChain::new_for_test(DeferredLinkChainInner {
                 sqes: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
@@ -56747,10 +56766,9 @@ mod uring_wave4_tests {
                 slot_counter: None,
             });
             let box_only_charge = j_heap_owner.snapshot().used_bytes.saturating_sub(base_used);
-            assert!(
-                box_only_charge >= core::mem::size_of::<DeferredLinkChainInner>(),
-                "boxed DeferredLinkChainInner must reserve its CoreProcess slab charge (got {})",
-                box_only_charge
+            assert_eq!(
+                box_only_charge, expected_box_charge,
+                "boxed DeferredLinkChainInner must reserve its exact CoreProcess admission charge"
             );
             drop(probe_box);
             assert_eq!(
@@ -56789,19 +56807,19 @@ mod uring_wave4_tests {
                 .snapshot()
                 .used_bytes
                 .saturating_sub(used_before_build);
-            assert!(
-                total_build_charge > box_only_charge,
-                "build_deferred_chain charge ({}) must exceed box-only charge ({})",
+            assert_eq!(
                 total_build_charge,
-                box_only_charge
+                expected_vecs_charge + expected_box_charge,
+                "build_deferred_chain charge must equal exact vector reserves + boxed DeferredLinkChainInner charge"
             );
             drop(built_m);
             assert_eq!(r_j.deferred_chain_slots.load(Ordering::Acquire), 0);
 
             // Prepare fresh pre-imported snapshots outside the exhaustion window,
-            // then fill `j_heap_owner` leaving strictly less than `total_build_charge`
-            // (specifically `total_build_charge - box_only_charge + 32` bytes so the
-            // 3 `AdmittedVec` reserves succeed and `Box::try_new_in` is refused!).
+            // then fill `j_heap_owner` leaving strictly `expected_vecs_charge + 32`
+            // bytes (strictly >= all 3 `AdmittedVec` reserves and strictly <
+            // `expected_vecs_charge + expected_box_charge` so `Box::try_new_in`
+            // is guaranteed to be the refused allocation).
             let mut j3_iov = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
             j3_iov.try_push((0x7000_1000usize, 16usize)).expect("iov");
             let mut j3_pre_iovs: [Option<mm::AdmittedVec<(usize, usize)>>; 3] =
@@ -56814,9 +56832,8 @@ mod uring_wave4_tests {
                 )))),
                 None,
             ];
-            let headroom = total_build_charge
-                .saturating_sub(box_only_charge)
-                .saturating_add(32);
+            let headroom = expected_vecs_charge + 32;
+            assert!(headroom < expected_vecs_charge + expected_box_charge);
             let remaining = mm::heap_admission::runtime_owner_non_exec_bytes()
                 .saturating_sub(j_heap_owner.snapshot().used_bytes);
             let fill_total = remaining.saturating_sub(headroom);
