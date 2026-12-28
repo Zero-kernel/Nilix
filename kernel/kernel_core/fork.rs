@@ -1705,6 +1705,43 @@ mod credential_preparation_tests {
             ForkError::InvalidChildTid
         ));
     }
+
+    #[test]
+    fn reclaim_streak_guard_clears_first_attempt_reclaim_failure() {
+        // Use a dedicated PID + page VA so parallel tests never collide.
+        let pid: ProcessId = 98_450;
+        let page_va: usize = 0x7123_4000;
+        clear_pf_reclaim_streak(pid, page_va);
+
+        // Simulate `PreparedUserWordWrites` tracking `page_va` BEFORE calling
+        // `resolve_unresolved_page_sw`, then immediately failing on the first
+        // reclaim attempt (`pf_reclaim_streak_allow` incremented streak -> 1,
+        // reclaim returned false -> `Err(ENOMEM)`).
+        let failed_attempt = || -> Result<(), crate::syscall::SyscallError> {
+            let mut guard = ReclaimStreakGuard::new(pid);
+            guard.track(page_va);
+            assert!(
+                pf_reclaim_streak_allow(pid, page_va),
+                "first reclaim attempt must be permitted"
+            );
+            Err(crate::syscall::SyscallError::ENOMEM)
+        };
+        assert_eq!(failed_attempt(), Err(crate::syscall::SyscallError::ENOMEM));
+
+        // Guard drop MUST have cleared the streak so a subsequent independent
+        // operation gets the full `MAX_CONSECUTIVE_PF_RECLAIM_RETRIES` budget.
+        for attempt in 0..MAX_CONSECUTIVE_PF_RECLAIM_RETRIES {
+            assert!(
+                pf_reclaim_streak_allow(pid, page_va),
+                "subsequent independent reclaim attempt {attempt} must not lose budget"
+            );
+        }
+        assert!(
+            !pf_reclaim_streak_allow(pid, page_va),
+            "budget ceiling must still engage after full retry allowance"
+        );
+        clear_pf_reclaim_streak(pid, page_va);
+    }
 }
 
 /// F2: the no-current-user-frame fork discriminator. The reap/publication
@@ -2189,6 +2226,52 @@ pub(crate) struct PreparedUserWordWrites {
     _mm_pin: Option<ForkMmReservation>,
 }
 
+/// RAII guard clearing bounded page-fault reclaim streaks for tracked output
+/// pages on every exit path (including first-attempt reclaim failure, early
+/// validation errors, and fast-path success).
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+struct ReclaimStreakGuard {
+    pid: ProcessId,
+    pages: [usize; 6],
+    len: usize,
+}
+
+#[cfg_attr(not(target_os = "none"), allow(dead_code))]
+impl ReclaimStreakGuard {
+    fn new(pid: ProcessId) -> Self {
+        Self {
+            pid,
+            pages: [0usize; 6],
+            len: 0,
+        }
+    }
+
+    fn track(&mut self, page_va: usize) {
+        let page_base = page_va & !0xfff;
+        if self.len < self.pages.len() && !self.pages[..self.len].contains(&page_base) {
+            self.pages[self.len] = page_base;
+            self.len += 1;
+        }
+    }
+
+    fn clear_page(&mut self, page_va: usize) {
+        let page_base = page_va & !0xfff;
+        if let Some(pos) = self.pages[..self.len].iter().position(|&p| p == page_base) {
+            clear_pf_reclaim_streak(self.pid, page_base);
+            self.len -= 1;
+            self.pages[pos] = self.pages[self.len];
+        }
+    }
+}
+
+impl Drop for ReclaimStreakGuard {
+    fn drop(&mut self) {
+        for &page_base in &self.pages[..self.len] {
+            clear_pf_reclaim_streak(self.pid, page_base);
+        }
+    }
+}
+
 impl PreparedUserWordWrites {
     /// Stage up to 3 `(user_va, value)` 32-bit writes (`user_va == 0` entries
     /// are skipped). Performs all faultable demand/COW page-in and MM pinning
@@ -2478,51 +2561,12 @@ impl PreparedUserWordWrites {
 
         const MAX_PIN_RETRIES: usize = 32;
         #[cfg(target_os = "none")]
-        struct ReclaimStreakGuard {
-            pid: ProcessId,
-            pages: [usize; 6],
-            len: usize,
-        }
-        #[cfg(target_os = "none")]
-        impl ReclaimStreakGuard {
-            fn track(&mut self, page_va: usize) {
-                let page_base = page_va & !0xfff;
-                if self.len < self.pages.len() && !self.pages[..self.len].contains(&page_base) {
-                    self.pages[self.len] = page_base;
-                    self.len += 1;
-                }
-            }
-            fn clear_page(&mut self, page_va: usize) {
-                let page_base = page_va & !0xfff;
-                if let Some(pos) = self.pages[..self.len].iter().position(|&p| p == page_base) {
-                    clear_pf_reclaim_streak(self.pid, page_base);
-                    self.len -= 1;
-                    self.pages[pos] = self.pages[self.len];
-                }
-            }
-        }
-        #[cfg(target_os = "none")]
-        impl Drop for ReclaimStreakGuard {
-            fn drop(&mut self) {
-                // Always clear tracked reclaim streaks on every exit path
-                // (fast-path success, early validation error, or retry
-                // exhaustion) so prior retries never leak into future faults.
-                for &page_base in &self.pages[..self.len] {
-                    clear_pf_reclaim_streak(self.pid, page_base);
-                }
-            }
-        }
-        #[cfg(target_os = "none")]
         let mut saw_transient = false;
         #[cfg(target_os = "none")]
         let current_pid =
             crate::process::current_pid().ok_or(crate::syscall::SyscallError::EFAULT)?;
         #[cfg(target_os = "none")]
-        let mut reclaim_guard = ReclaimStreakGuard {
-            pid: current_pid,
-            pages: [0usize; 6],
-            len: 0,
-        };
+        let mut reclaim_guard = ReclaimStreakGuard::new(current_pid);
         for _ in 0..MAX_PIN_RETRIES {
             // Phase 1: Acquire `ForkMmReservation` to check exclusions and
             // inspect leaf PTEs against a stable VMA layout.
@@ -2656,6 +2700,10 @@ impl PreparedUserWordWrites {
                 // wait) is observed live rather than acting on a stale snapshot.
                 drop(mm_pin);
                 let (page_va, kind) = unresolved[0];
+                // Track BEFORE invoking `resolve_unresolved_page_sw` so even a
+                // first-attempt reclaim failure (`SwPageResolve::Failed(ENOMEM)`)
+                // clears the streak incremented by `pf_reclaim_streak_allow`.
+                reclaim_guard.track(page_va);
                 match resolve_unresolved_page_sw(mm, root_phys, current_pid, page_va, kind) {
                     SwPageResolve::Progressed => {
                         clear_pf_reclaim_streak(current_pid, page_va);
@@ -2663,7 +2711,6 @@ impl PreparedUserWordWrites {
                         saw_transient = true;
                     }
                     SwPageResolve::Retry => {
-                        reclaim_guard.track(page_va);
                         saw_transient = true;
                     }
                     SwPageResolve::Failed(err) => {

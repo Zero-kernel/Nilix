@@ -17280,11 +17280,9 @@ fn madvise_populate_range(
                             )
                         };
                         if let Some(uffd) = uffd_opt {
-                            if crate::userfaultfd::handle_userfault_block(pid, uffd, va, true, true)
-                                .is_err()
-                            {
-                                return Err(SyscallError::EFAULT);
-                            }
+                            crate::userfaultfd::handle_userfault_block_for_syscall(
+                                pid, uffd, va, true, true,
+                            )?;
                             continue;
                         }
                         return Err(SyscallError::EFAULT);
@@ -17359,11 +17357,9 @@ fn madvise_populate_range(
                         is_write: uw,
                         is_wp,
                     } => {
-                        if crate::userfaultfd::handle_userfault_block(pid, uffd, page_va, uw, is_wp)
-                            .is_err()
-                        {
-                            return Err(SyscallError::EFAULT);
-                        }
+                        crate::userfaultfd::handle_userfault_block_for_syscall(
+                            pid, uffd, page_va, uw, is_wp,
+                        )?;
                         continue;
                     }
                     SharedFaultResult::NeedsReclaim => {
