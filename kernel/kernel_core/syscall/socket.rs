@@ -11095,175 +11095,223 @@ pub(super) fn sys_shutdown(fd: i32, how: i32) -> SyscallResult {
     execute_shutdown_target(target, caller_ns_id, how, &ctx)
 }
 
-/// Resolve a pinned `FileDescriptor` into a `ResolvedSocketFd` if it is an
-/// `AF_INET` or `AF_UNIX` socket, verifying capability rights, net_ns, LSM ctx,
-/// and UNIX credentials directly against the pinned descriptor (eliminating any
-/// FD-number TOCTOU under concurrent `CLONE_FILES` replacement).
-pub(super) fn resolve_pinned_socket_from_desc(
+/// Gather a vectored `writev(2)` on a connected UDP socket (`AF_INET` / `AF_INET6`)
+/// into a single atomic datagram so multi-iovec writes never split one UDP packet
+/// into multiple datagrams or bypass `UDP_MAX_PAYLOAD`.
+pub(super) fn send_connected_udp_writev(
+    cap_id: cap::CapId,
+    entry: &cap::CapEntry,
+    socket: &net::SocketArc,
+    ctx: &lsm::ProcessCtx,
+    iovs: &[super::fs::Iovec],
+) -> SyscallResult {
+    if !entry.rights.allows(cap::CapRights::WRITE) {
+        return Err(SyscallError::EACCES);
+    }
+    let total_req = iovec_total_len(iovs)?;
+    if total_req > UDP_MAX_PAYLOAD {
+        return Err(SyscallError::EMSGSIZE);
+    }
+    for iov in iovs.iter().filter(|v| v.iov_len != 0) {
+        validate_user_ptr(iov.iov_base, iov.iov_len)?;
+    }
+    let mut data = try_admitted_zeroed_buffer(mm::HeapClass::SocketPayload, total_req)?;
+    let mut off = 0usize;
+    for iov in iovs.iter().filter(|v| v.iov_len != 0) {
+        copy_from_user(&mut data[off..off + iov.iov_len], iov.iov_base)?;
+        off += iov.iov_len;
+    }
+    match socket.domain {
+        net::SocketDomain::Inet6 => {
+            let (Some(rip6), Some(rport)) = (socket.remote_ip6(), socket.remote_port()) else {
+                return Err(SyscallError::EDESTADDRREQ);
+            };
+            let dst_ip6 = net::Ipv6Addr(rip6);
+            if let Some(v4) = dst_ip6.to_ipv4_mapped() {
+                if socket.ipv6_v6only() {
+                    return Err(SyscallError::ENETUNREACH);
+                }
+                return send_udp_payload(socket, ctx, cap_id, v4, rport, &data);
+            }
+            net::socket_table()
+                .send_udp_v6_loopback(socket, ctx, cap_id, dst_ip6, rport, &data)
+                .map_err(socket_error_to_syscall)
+        }
+        net::SocketDomain::Inet4 => {
+            let (Some(rip), Some(rport)) = (socket.remote_ip(), socket.remote_port()) else {
+                return Err(SyscallError::EDESTADDRREQ);
+            };
+            let dst_ip = normalize_v4_dst_ip(net::Ipv4Addr(rip));
+            send_udp_payload(socket, ctx, cap_id, dst_ip, rport, &data)
+        }
+        _ => Err(SyscallError::EDESTADDRREQ),
+    }
+}
+
+/// Raw capability/context snapshot captured under the process/FD-table lock for
+/// a pinned socket descriptor, finalized into [`ResolvedSocketFd`] outside the lock.
+pub(super) enum RawPinnedSocket {
+    Inet {
+        cap_id: cap::CapId,
+        socket_id: u64,
+        entry: cap::CapEntry,
+        caller_ns_id: cap::NamespaceId,
+        ctx: lsm::ProcessCtx,
+    },
+    Unix {
+        cap_id: cap::CapId,
+        unix_id: u64,
+        cached_sock: Option<Arc<crate::unix_socket::UnixSocketState>>,
+        entry: cap::CapEntry,
+        caller_ns_id: cap::NamespaceId,
+        ctx: lsm::ProcessCtx,
+        cred: crate::unix_socket::UnixPeerCred,
+        eff_ids: crate::process::EffectiveHostIdSnapshot,
+        non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
+    },
+    Netlink {
+        cap_id: cap::CapId,
+        netlink_id: u64,
+        cached_sock: Option<Arc<crate::netlink::NetlinkSocketState>>,
+        entry: cap::CapEntry,
+        ctx: lsm::ProcessCtx,
+    },
+    Packet {
+        cap_id: cap::CapId,
+        packet_id: u64,
+        cached_sock: Option<Arc<crate::packet_sock::PacketSocketState>>,
+        entry: cap::CapEntry,
+        caller_ns_id: cap::NamespaceId,
+        ctx: lsm::ProcessCtx,
+    },
+}
+
+/// Capture the socket capability entry and LSM/credential snapshot while holding
+/// `proc`'s lock alongside the FD lookup, closing any race with concurrent final
+/// `close(fd)` capability revocation.
+pub(super) fn capture_pinned_socket_from_locked_proc(
+    proc: &crate::process::Process,
     desc: &crate::process::FileDescriptor,
     need_unix_cred: bool,
-) -> Result<Option<ResolvedSocketFd>, SyscallError> {
-    enum RawPinnedSocket {
-        Inet {
-            cap_id: cap::CapId,
-            socket_id: u64,
-            entry: cap::CapEntry,
-            caller_ns_id: cap::NamespaceId,
-            ctx: lsm::ProcessCtx,
-        },
-        Unix {
-            cap_id: cap::CapId,
-            unix_id: u64,
-            cached_sock: Option<Arc<crate::unix_socket::UnixSocketState>>,
-            entry: cap::CapEntry,
-            caller_ns_id: cap::NamespaceId,
-            ctx: lsm::ProcessCtx,
-            cred: crate::unix_socket::UnixPeerCred,
-            eff_ids: crate::process::EffectiveHostIdSnapshot,
-            non_root_user_ns: Option<Arc<crate::user_namespace::UserNamespace>>,
-        },
-        Netlink {
-            cap_id: cap::CapId,
-            netlink_id: u64,
-            cached_sock: Option<Arc<crate::netlink::NetlinkSocketState>>,
-            entry: cap::CapEntry,
-            ctx: lsm::ProcessCtx,
-        },
-        Packet {
-            cap_id: cap::CapId,
-            packet_id: u64,
-            cached_sock: Option<Arc<crate::packet_sock::PacketSocketState>>,
-            entry: cap::CapEntry,
-            caller_ns_id: cap::NamespaceId,
-            ctx: lsm::ProcessCtx,
-        },
-    }
-
+) -> Result<Option<RawPinnedSocket>, SyscallError> {
     let any = desc.as_any();
-    let is_inet = any.downcast_ref::<SocketFile>();
-    let is_unix = any.downcast_ref::<UnixSocketFile>();
-    let is_netlink = any.downcast_ref::<NetlinkSocketFile>();
-    let is_packet = any.downcast_ref::<PacketSocketFile>();
-    if is_inet.is_none() && is_unix.is_none() && is_netlink.is_none() && is_packet.is_none() {
-        return Ok(None);
+    if let Some(sock_file) = any.downcast_ref::<SocketFile>() {
+        let cap_id = sock_file.cap_id_val();
+        let socket_id = sock_file.socket_id;
+        let entry = proc
+            .capability_lookup(cap_id)
+            .map_err(cap_error_to_syscall)?;
+        match &entry.object {
+            cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {}
+            _ => return Err(SyscallError::ENOTSOCK),
+        }
+        let caller_ns_id = proc.net_ns.id();
+        let ctx = lsm_process_ctx_from(proc)?;
+        Ok(Some(RawPinnedSocket::Inet {
+            cap_id,
+            socket_id,
+            entry,
+            caller_ns_id,
+            ctx,
+        }))
+    } else if let Some(nl_file) = any.downcast_ref::<NetlinkSocketFile>() {
+        let cap_id = nl_file.cap_id_val();
+        let netlink_id = nl_file.netlink_id;
+        let entry = proc
+            .capability_lookup(cap_id)
+            .map_err(cap_error_to_syscall)?;
+        match &entry.object {
+            cap::CapObject::NetlinkSocket(ref h) if h.socket_id == netlink_id => {}
+            _ => return Err(SyscallError::ENOTSOCK),
+        }
+        let ctx = lsm_process_ctx_from(proc)?;
+        let cached_sock = nl_file.cached_sock_upgrade();
+        Ok(Some(RawPinnedSocket::Netlink {
+            cap_id,
+            netlink_id,
+            cached_sock,
+            entry,
+            ctx,
+        }))
+    } else if let Some(pkt_file) = any.downcast_ref::<PacketSocketFile>() {
+        let cap_id = pkt_file.cap_id_val();
+        let packet_id = pkt_file.packet_id;
+        let entry = proc
+            .capability_lookup(cap_id)
+            .map_err(cap_error_to_syscall)?;
+        match &entry.object {
+            cap::CapObject::PacketSocket(ref h) if h.socket_id == packet_id => {}
+            _ => return Err(SyscallError::ENOTSOCK),
+        }
+        let caller_ns_id = proc.net_ns.id();
+        let ctx = lsm_process_ctx_from(proc)?;
+        let cached_sock = pkt_file.cached_sock_upgrade();
+        Ok(Some(RawPinnedSocket::Packet {
+            cap_id,
+            packet_id,
+            cached_sock,
+            entry,
+            caller_ns_id,
+            ctx,
+        }))
+    } else if let Some(unix_file) = any.downcast_ref::<UnixSocketFile>() {
+        let cap_id = unix_file.cap_id_val();
+        let unix_id = unix_file.unix_id;
+        let entry = proc
+            .capability_lookup(cap_id)
+            .map_err(cap_error_to_syscall)?;
+        match &entry.object {
+            cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {}
+            _ => return Err(SyscallError::ENOTSOCK),
+        }
+        let caller_ns_id = proc.net_ns.id();
+        let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
+        let ctx = lsm_process_ctx_from_credentials(proc, &creds);
+        let eff_ids = creds.effective_host_id_snapshot();
+        drop(creds);
+        let cached_sock = unix_file.cached_sock_upgrade();
+        let (cred, non_root_user_ns) = if !need_unix_cred {
+            (crate::unix_socket::UnixPeerCred::default(), None)
+        } else if proc.user_ns.is_root() {
+            (
+                crate::unix_socket::UnixPeerCred {
+                    host_tgid: proc.tgid,
+                    host_uid: Some(eff_ids.euid),
+                    host_gid: Some(eff_ids.egid),
+                },
+                None,
+            )
+        } else {
+            (
+                crate::unix_socket::UnixPeerCred {
+                    host_tgid: proc.tgid,
+                    host_uid: None,
+                    host_gid: None,
+                },
+                Some(proc.user_ns.clone()),
+            )
+        };
+        Ok(Some(RawPinnedSocket::Unix {
+            cap_id,
+            unix_id,
+            cached_sock,
+            entry,
+            caller_ns_id,
+            ctx,
+            cred,
+            eff_ids,
+            non_root_user_ns,
+        }))
+    } else {
+        Ok(None)
     }
+}
 
-    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
-    let raw =
-        crate::process::with_process_ref(pid, |process| -> Result<RawPinnedSocket, SyscallError> {
-            let proc = process.lock();
-            if let Some(sock_file) = is_inet {
-                let cap_id = sock_file.cap_id_val();
-                let socket_id = sock_file.socket_id;
-                let entry = proc
-                    .capability_lookup(cap_id)
-                    .map_err(cap_error_to_syscall)?;
-                match &entry.object {
-                    cap::CapObject::Socket(ref h) if h.socket_id == socket_id => {}
-                    _ => return Err(SyscallError::ENOTSOCK),
-                }
-                let caller_ns_id = proc.net_ns.id();
-                let ctx = lsm_process_ctx_from(&proc)?;
-                Ok(RawPinnedSocket::Inet {
-                    cap_id,
-                    socket_id,
-                    entry,
-                    caller_ns_id,
-                    ctx,
-                })
-            } else if let Some(nl_file) = is_netlink {
-                let cap_id = nl_file.cap_id_val();
-                let netlink_id = nl_file.netlink_id;
-                let entry = proc
-                    .capability_lookup(cap_id)
-                    .map_err(cap_error_to_syscall)?;
-                match &entry.object {
-                    cap::CapObject::NetlinkSocket(ref h) if h.socket_id == netlink_id => {}
-                    _ => return Err(SyscallError::ENOTSOCK),
-                }
-                let ctx = lsm_process_ctx_from(&proc)?;
-                let cached_sock = nl_file.cached_sock_upgrade();
-                Ok(RawPinnedSocket::Netlink {
-                    cap_id,
-                    netlink_id,
-                    cached_sock,
-                    entry,
-                    ctx,
-                })
-            } else if let Some(pkt_file) = is_packet {
-                let cap_id = pkt_file.cap_id_val();
-                let packet_id = pkt_file.packet_id;
-                let entry = proc
-                    .capability_lookup(cap_id)
-                    .map_err(cap_error_to_syscall)?;
-                match &entry.object {
-                    cap::CapObject::PacketSocket(ref h) if h.socket_id == packet_id => {}
-                    _ => return Err(SyscallError::ENOTSOCK),
-                }
-                let caller_ns_id = proc.net_ns.id();
-                let ctx = lsm_process_ctx_from(&proc)?;
-                let cached_sock = pkt_file.cached_sock_upgrade();
-                Ok(RawPinnedSocket::Packet {
-                    cap_id,
-                    packet_id,
-                    cached_sock,
-                    entry,
-                    caller_ns_id,
-                    ctx,
-                })
-            } else {
-                let unix_file = is_unix.expect("checked above");
-                let cap_id = unix_file.cap_id_val();
-                let unix_id = unix_file.unix_id;
-                let entry = proc
-                    .capability_lookup(cap_id)
-                    .map_err(cap_error_to_syscall)?;
-                match &entry.object {
-                    cap::CapObject::UnixSocket(ref h) if h.socket_id == unix_id => {}
-                    _ => return Err(SyscallError::ENOTSOCK),
-                }
-                let caller_ns_id = proc.net_ns.id();
-                let creds = proc.try_credentials_read().ok_or(SyscallError::EAGAIN)?;
-                let ctx = lsm_process_ctx_from_credentials(&proc, &creds);
-                let eff_ids = creds.effective_host_id_snapshot();
-                drop(creds);
-                let cached_sock = unix_file.cached_sock_upgrade();
-                let (cred, non_root_user_ns) = if !need_unix_cred {
-                    (crate::unix_socket::UnixPeerCred::default(), None)
-                } else if proc.user_ns.is_root() {
-                    (
-                        crate::unix_socket::UnixPeerCred {
-                            host_tgid: proc.tgid,
-                            host_uid: Some(eff_ids.euid),
-                            host_gid: Some(eff_ids.egid),
-                        },
-                        None,
-                    )
-                } else {
-                    (
-                        crate::unix_socket::UnixPeerCred {
-                            host_tgid: proc.tgid,
-                            host_uid: None,
-                            host_gid: None,
-                        },
-                        Some(proc.user_ns.clone()),
-                    )
-                };
-                Ok(RawPinnedSocket::Unix {
-                    cap_id,
-                    unix_id,
-                    cached_sock,
-                    entry,
-                    caller_ns_id,
-                    ctx,
-                    cred,
-                    eff_ids,
-                    non_root_user_ns,
-                })
-            }
-        })
-        .ok_or(SyscallError::ESRCH)??;
-
+/// Complete socket table resolution and user-namespace credential translation
+/// strictly outside the process/FD-table lock.
+pub(super) fn finalize_pinned_socket(
+    raw: RawPinnedSocket,
+) -> Result<ResolvedSocketFd, SyscallError> {
     match raw {
         RawPinnedSocket::Inet {
             cap_id,
@@ -11279,13 +11327,13 @@ pub(super) fn resolve_pinned_socket_from_desc(
                 return Err(SyscallError::EACCES);
             }
             let nonblock = (socket.file_status_flags() & crate::process::FILE_STATUS_NONBLOCK) != 0;
-            Ok(Some(ResolvedSocketFd::Inet {
+            Ok(ResolvedSocketFd::Inet {
                 cap_id,
                 entry,
                 socket,
                 nonblock,
                 ctx,
-            }))
+            })
         }
         RawPinnedSocket::Unix {
             cap_id,
@@ -11311,14 +11359,14 @@ pub(super) fn resolve_pinned_socket_from_desc(
                 cred.host_uid = host_uid;
                 cred.host_gid = host_gid;
             }
-            Ok(Some(ResolvedSocketFd::Unix {
+            Ok(ResolvedSocketFd::Unix {
                 cap_id,
                 entry,
                 sock,
                 nonblock,
                 ctx,
                 cred,
-            }))
+            })
         }
         RawPinnedSocket::Netlink {
             cap_id,
@@ -11334,13 +11382,13 @@ pub(super) fn resolve_pinned_socket_from_desc(
                 }
             };
             let nonblock = sock.is_nonblocking();
-            Ok(Some(ResolvedSocketFd::Netlink {
+            Ok(ResolvedSocketFd::Netlink {
                 cap_id,
                 entry,
                 sock,
                 nonblock,
                 ctx,
-            }))
+            })
         }
         RawPinnedSocket::Packet {
             cap_id,
@@ -11360,14 +11408,43 @@ pub(super) fn resolve_pinned_socket_from_desc(
                 return Err(SyscallError::EACCES);
             }
             let nonblock = sock.is_nonblocking();
-            Ok(Some(ResolvedSocketFd::Packet {
+            Ok(ResolvedSocketFd::Packet {
                 cap_id,
                 entry,
                 sock,
                 nonblock,
                 ctx,
-            }))
+            })
         }
+    }
+}
+
+/// Resolve a pinned `FileDescriptor` into a `ResolvedSocketFd` if it is an
+/// `AF_INET` or `AF_UNIX` socket, verifying capability rights, net_ns, LSM ctx,
+/// and UNIX credentials directly against the pinned descriptor (eliminating any
+/// FD-number TOCTOU under concurrent `CLONE_FILES` replacement).
+pub(super) fn resolve_pinned_socket_from_desc(
+    desc: &crate::process::FileDescriptor,
+    need_unix_cred: bool,
+) -> Result<Option<ResolvedSocketFd>, SyscallError> {
+    let any = desc.as_any();
+    if !any.is::<SocketFile>()
+        && !any.is::<UnixSocketFile>()
+        && !any.is::<NetlinkSocketFile>()
+        && !any.is::<PacketSocketFile>()
+    {
+        return Ok(None);
+    }
+
+    let pid = current_pid().ok_or(SyscallError::ESRCH)?;
+    let raw = crate::process::with_process_ref(pid, |process| {
+        let proc = process.lock();
+        capture_pinned_socket_from_locked_proc(&proc, desc, need_unix_cred)
+    })
+    .ok_or(SyscallError::ESRCH)??;
+    match raw {
+        Some(raw) => finalize_pinned_socket(raw).map(Some),
+        None => Ok(None),
     }
 }
 
@@ -12814,6 +12891,7 @@ mod tests {
 
     #[test]
     fn blocking_tcp_connect_sleeps_on_wait_queue_and_handles_wake_rst_timeout_eintr() {
+        let _cpu_ctx_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let table = net::SocketTable::new();
         let ctx = lsm::ProcessCtx::new(1, 1, 0, 0, 0, 0);
