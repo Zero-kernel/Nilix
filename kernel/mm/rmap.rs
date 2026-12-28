@@ -30,6 +30,16 @@ pub const RMAP_SLOTS_PER_SHARD: usize = 1024;
 /// Hash bucket count per shard (power of two).
 const RMAP_BUCKETS_PER_SHARD: usize = 1024;
 
+/// Compact per-shard overflow-identity cache capacity (power of two).
+/// Records `(phys_addr, as_id, va, flags)` for mappings dropped due to main
+/// shard saturation on managed tables so:
+/// 1. Retrying an overflowed `rmap_add` (while still full or after a slot opens)
+///    deduplicates idempotently instead of double-counting anonymous residency.
+/// 2. `rmap_remove` authoritatively verifies overflowed removals without letting
+///    unrelated, duplicate, or file-backed misses debit live anonymous mappings.
+const RMAP_OVERFLOW_CACHE_PER_SHARD: usize = 128;
+const RMAP_OVERFLOW_BUCKETS_PER_SHARD: usize = 128;
+
 const NONE_SLOT: u16 = u16::MAX;
 
 /// Reverse-mapping entry classification flags.
@@ -50,16 +60,19 @@ const RMAP_PUBLIC_FLAG_MASK: u8 = !RMAP_FLAG_LRU_ACCOUNTED;
 /// exclusive-free overflow resets never drop updates):
 /// - bits `0..30`: exact count of live 4 KiB anonymous mappings of this frame
 ///   (`0..=1,073,741,823`, eliminating 15-bit counter saturation across arbitrary
-///   numbers of heavily shared frames)
+///   numbers of heavily shared frames; sticky once saturated at `META_ANON_4K_MASK`)
 /// - bits `30..60`: on 2 MiB-aligned head frames, exact count of live 2 MiB huge
-///   anonymous mappings (`0..=1,073,741,823`)
-/// - bit `60`: reserved
+///   anonymous mappings (`0..=1,073,741,823`; sticky once saturated at `META_ANON_2M_MASK`)
+/// - bit `60`: `META_FLAG_UNTRACKED_OVERFLOW` — sticky whenever an overflowed
+///   insertion for this frame also saturated the shard's bounded overflow-identity
+///   cache; cleared only when the frame is exclusively freed or all mappings for
+///   the frame are authoritatively removed
 /// - bit `61`: `META_FLAG_OVERFLOW_2M` — sticky on a 2 MiB-aligned head frame
 ///   whenever any 2 MiB huge rmap insertion fails (anon or non-anon) or `anon_2m`
-///   saturates; cleared only when the head frame is exclusively freed or all
-///   mappings for the frame are authoritatively removed
+///   saturates/underflows; cleared only when the head frame is exclusively freed
+///   or all mappings for the frame are authoritatively removed
 /// - bit `62`: `META_FLAG_OVERFLOW_4K` — sticky on this 4 KiB frame whenever any
-///   4 KiB rmap insertion fails (anon or non-anon) or `anon_4k` saturates;
+///   4 KiB rmap insertion fails (anon or non-anon) or `anon_4k` saturates/underflows;
 ///   cleared only when the frame is exclusively freed or all mappings for the
 ///   frame are authoritatively removed
 /// - bit `63`: set iff this 4 KiB frame is currently individually accounted (+1)
@@ -67,11 +80,13 @@ const RMAP_PUBLIC_FLAG_MASK: u8 = !RMAP_FLAG_LRU_ACCOUNTED;
 const META_ANON_4K_MASK: u64 = 0x3FFF_FFFF;
 const META_ANON_2M_SHIFT: u32 = 30;
 const META_ANON_2M_MASK: u64 = 0x3FFF_FFFF;
+const META_FLAG_UNTRACKED_OVERFLOW: u64 = 1u64 << 60;
 const META_FLAG_OVERFLOW_2M: u64 = 1u64 << 61;
 const META_FLAG_OVERFLOW_4K: u64 = 1u64 << 62;
 const META_FLAG_ACCOUNTED_4K: u64 = 1u64 << 63;
 const META_OVERFLOW_FLAGS: u64 = META_FLAG_OVERFLOW_4K | META_FLAG_OVERFLOW_2M;
-const META_FLAGS_MASK: u64 = META_FLAG_ACCOUNTED_4K | META_OVERFLOW_FLAGS;
+const META_CLEAR_ON_FREE_FLAGS: u64 = META_OVERFLOW_FLAGS | META_FLAG_UNTRACKED_OVERFLOW;
+const META_FLAGS_MASK: u64 = META_FLAG_ACCOUNTED_4K | META_CLEAR_ON_FREE_FLAGS;
 
 #[inline]
 fn meta_anon_4k_count(slot: &AtomicU64) -> usize {
@@ -104,6 +119,11 @@ fn meta_has_overflow_2m(slot: &AtomicU64) -> bool {
 }
 
 #[inline]
+fn meta_has_untracked_overflow(slot: &AtomicU64) -> bool {
+    (slot.load(Ordering::Acquire) & META_FLAG_UNTRACKED_OVERFLOW) != 0
+}
+
+#[inline]
 fn record_insert_overflow(phys_aligned: u64, huge_head: u64, pub_flags: u8, slot: &AtomicU64) {
     let flag = if phys_aligned == huge_head && (pub_flags & RMAP_FLAG_HUGE_2M) != 0 {
         META_FLAG_OVERFLOW_2M
@@ -111,6 +131,11 @@ fn record_insert_overflow(phys_aligned: u64, huge_head: u64, pub_flags: u8, slot
         META_FLAG_OVERFLOW_4K
     };
     slot.fetch_or(flag, Ordering::AcqRel);
+}
+
+#[inline]
+fn record_untracked_overflow(slot: &AtomicU64) {
+    slot.fetch_or(META_FLAG_UNTRACKED_OVERFLOW, Ordering::AcqRel);
 }
 
 #[inline]
@@ -135,17 +160,52 @@ fn meta_adjust_counts(slot: &AtomicU64, delta_4k: i32, delta_2m: i32) {
     let _ = slot.fetch_update(Ordering::AcqRel, Ordering::Acquire, |word| {
         let w4 = (word & META_ANON_4K_MASK) as i64;
         let w2 = ((word >> META_ANON_2M_SHIFT) & META_ANON_2M_MASK) as i64;
-        let raw_n4 = w4 + delta_4k as i64;
-        let raw_n2 = w2 + delta_2m as i64;
-        let n4 = raw_n4.clamp(0, META_ANON_4K_MASK as i64) as u64;
-        let n2 = raw_n2.clamp(0, META_ANON_2M_MASK as i64) as u64;
+        let max4 = META_ANON_4K_MASK as i64;
+        let max2 = META_ANON_2M_MASK as i64;
         let mut flags = word & META_FLAGS_MASK;
-        if raw_n4 > META_ANON_4K_MASK as i64 {
+
+        let n4 = if delta_4k == 0 {
+            w4 as u64
+        } else if w4 >= max4 {
+            // Sticky saturation: once a 30-bit mapcount saturates, excess
+            // increments were dropped so normal decrements cannot prove live
+            // residency reached zero; remain pinned at `max4` with sticky
+            // `OVERFLOW_4K` until authoritative `remove_all` or physical free.
             flags |= META_FLAG_OVERFLOW_4K;
-        }
-        if raw_n2 > META_ANON_2M_MASK as i64 {
+            max4 as u64
+        } else {
+            let raw_n4 = w4 + delta_4k as i64;
+            if raw_n4 >= max4 {
+                flags |= META_FLAG_OVERFLOW_4K;
+                max4 as u64
+            } else if raw_n4 < 0 {
+                // Unexpected underflow: clamp to zero while preserving sticky
+                // overflow uncertainty rather than silently discarding evidence.
+                flags |= META_FLAG_OVERFLOW_4K;
+                0
+            } else {
+                raw_n4 as u64
+            }
+        };
+
+        let n2 = if delta_2m == 0 {
+            w2 as u64
+        } else if w2 >= max2 {
             flags |= META_FLAG_OVERFLOW_2M;
-        }
+            max2 as u64
+        } else {
+            let raw_n2 = w2 + delta_2m as i64;
+            if raw_n2 >= max2 {
+                flags |= META_FLAG_OVERFLOW_2M;
+                max2 as u64
+            } else if raw_n2 < 0 {
+                flags |= META_FLAG_OVERFLOW_2M;
+                0
+            } else {
+                raw_n2 as u64
+            }
+        };
+
         Some(flags | (n2 << META_ANON_2M_SHIFT) | n4)
     });
 }
@@ -273,6 +333,10 @@ struct RmapShard {
     free_head: u16,
     buckets: [u16; RMAP_BUCKETS_PER_SHARD],
     slots: [RmapSlot; RMAP_SLOTS_PER_SHARD],
+    overflow_count: usize,
+    overflow_free_head: u16,
+    overflow_buckets: [u16; RMAP_OVERFLOW_BUCKETS_PER_SHARD],
+    overflow_slots: [RmapSlot; RMAP_OVERFLOW_CACHE_PER_SHARD],
 }
 
 impl RmapShard {
@@ -284,6 +348,10 @@ impl RmapShard {
             free_head: 0,
             buckets: [0; RMAP_BUCKETS_PER_SHARD],
             slots: [RmapSlot::empty(); RMAP_SLOTS_PER_SHARD],
+            overflow_count: 0,
+            overflow_free_head: 0,
+            overflow_buckets: [0; RMAP_OVERFLOW_BUCKETS_PER_SHARD],
+            overflow_slots: [RmapSlot::empty(); RMAP_OVERFLOW_CACHE_PER_SHARD],
         }
     }
 
@@ -302,6 +370,16 @@ impl RmapShard {
             };
         }
         self.free_head = 0;
+        self.overflow_buckets.fill(NONE_SLOT);
+        for i in 0..RMAP_OVERFLOW_CACHE_PER_SHARD {
+            self.overflow_slots[i].hash_next = NONE_SLOT;
+            self.overflow_slots[i].free_next = if i + 1 < RMAP_OVERFLOW_CACHE_PER_SHARD {
+                (i + 1) as u16
+            } else {
+                NONE_SLOT
+            };
+        }
+        self.overflow_free_head = 0;
         self.initialized = true;
     }
 
@@ -311,6 +389,136 @@ impl RmapShard {
         // SplitMix64 finalizer step for uniform bucket distribution across PFNs.
         let h = pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         ((h ^ (h >> 27)) as usize) & (RMAP_BUCKETS_PER_SHARD - 1)
+    }
+
+    #[inline]
+    fn overflow_bucket_idx(phys_addr: u64) -> usize {
+        let pfn = phys_addr >> 12;
+        let h = pfn.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        ((h ^ (h >> 27)) as usize) & (RMAP_OVERFLOW_BUCKETS_PER_SHARD - 1)
+    }
+
+    /// Record or idempotently update an overflowed `(phys_addr, as_id, va)`
+    /// tuple in this shard's bounded overflow-identity cache.
+    /// Returns:
+    /// - `Ok(None)` when newly recorded
+    /// - `Ok(Some(prev_pub_flags))` when an identical retry updated an existing entry
+    /// - `Err(())` when the overflow-identity cache itself is saturated
+    fn insert_overflow_entry(
+        &mut self,
+        phys_addr: u64,
+        as_id: u64,
+        va: usize,
+        pub_flags: u8,
+    ) -> Result<Option<u8>, ()> {
+        self.ensure_init();
+        let b = Self::overflow_bucket_idx(phys_addr);
+        let mut cur = self.overflow_buckets[b];
+        while cur != NONE_SLOT {
+            let slot = &mut self.overflow_slots[cur as usize];
+            if slot.phys_addr == phys_addr && slot.as_id == as_id && slot.va == va {
+                let prev = slot.flags & RMAP_PUBLIC_FLAG_MASK;
+                slot.flags = pub_flags;
+                return Ok(Some(prev));
+            }
+            cur = slot.hash_next;
+        }
+        let idx = self.overflow_free_head;
+        if idx == NONE_SLOT {
+            return Err(());
+        }
+        let slot = &mut self.overflow_slots[idx as usize];
+        self.overflow_free_head = slot.free_next;
+        slot.phys_addr = phys_addr;
+        slot.as_id = as_id;
+        slot.va = va;
+        slot.flags = pub_flags;
+        slot.in_use = true;
+        slot.free_next = NONE_SLOT;
+        slot.hash_next = self.overflow_buckets[b];
+        self.overflow_buckets[b] = idx;
+        self.overflow_count += 1;
+        Ok(None)
+    }
+
+    /// Remove and return the exact public flags of an overflowed `(phys_addr,
+    /// as_id, va)` tuple if present in this shard's overflow-identity cache.
+    fn remove_overflow_entry(&mut self, phys_addr: u64, as_id: u64, va: usize) -> Option<u8> {
+        if !self.initialized || self.overflow_count == 0 {
+            return None;
+        }
+        let b = Self::overflow_bucket_idx(phys_addr);
+        let mut prev = NONE_SLOT;
+        let mut cur = self.overflow_buckets[b];
+        while cur != NONE_SLOT {
+            let next = self.overflow_slots[cur as usize].hash_next;
+            let slot = &self.overflow_slots[cur as usize];
+            if slot.phys_addr == phys_addr && slot.as_id == as_id && slot.va == va {
+                let removed_flags = slot.flags & RMAP_PUBLIC_FLAG_MASK;
+                if prev == NONE_SLOT {
+                    self.overflow_buckets[b] = next;
+                } else {
+                    self.overflow_slots[prev as usize].hash_next = next;
+                }
+                let slot_mut = &mut self.overflow_slots[cur as usize];
+                slot_mut.in_use = false;
+                slot_mut.hash_next = NONE_SLOT;
+                slot_mut.free_next = self.overflow_free_head;
+                self.overflow_free_head = cur;
+                self.overflow_count -= 1;
+                return Some(removed_flags);
+            }
+            prev = cur;
+            cur = next;
+        }
+        None
+    }
+
+    fn lookup_overflow_flags(&self, phys_addr: u64, as_id: u64, va: usize) -> Option<u8> {
+        if !self.initialized || self.overflow_count == 0 {
+            return None;
+        }
+        let b = Self::overflow_bucket_idx(phys_addr);
+        let mut cur = self.overflow_buckets[b];
+        while cur != NONE_SLOT {
+            let slot = &self.overflow_slots[cur as usize];
+            if slot.phys_addr == phys_addr && slot.as_id == as_id && slot.va == va {
+                return Some(slot.flags & RMAP_PUBLIC_FLAG_MASK);
+            }
+            cur = slot.hash_next;
+        }
+        None
+    }
+
+    fn remove_all_overflow_for_frame(&mut self, phys_addr: u64) -> bool {
+        if !self.initialized || self.overflow_count == 0 {
+            return false;
+        }
+        let b = Self::overflow_bucket_idx(phys_addr);
+        let mut had_anon = false;
+        let mut prev = NONE_SLOT;
+        let mut cur = self.overflow_buckets[b];
+        while cur != NONE_SLOT {
+            let next = self.overflow_slots[cur as usize].hash_next;
+            if self.overflow_slots[cur as usize].phys_addr == phys_addr {
+                had_anon |= (self.overflow_slots[cur as usize].flags & RMAP_FLAG_ANON) != 0;
+                if prev == NONE_SLOT {
+                    self.overflow_buckets[b] = next;
+                } else {
+                    self.overflow_slots[prev as usize].hash_next = next;
+                }
+                let slot_mut = &mut self.overflow_slots[cur as usize];
+                slot_mut.in_use = false;
+                slot_mut.hash_next = NONE_SLOT;
+                slot_mut.free_next = self.overflow_free_head;
+                self.overflow_free_head = cur;
+                self.overflow_count -= 1;
+            } else {
+                prev = cur;
+            }
+            cur = next;
+        }
+        had_anon
     }
 
     /// Insert `(phys_addr, as_id, va)` or update its flags in place.
@@ -415,52 +623,57 @@ impl RmapShard {
     }
 
     fn remove_all_for_frame(&mut self, phys_addr: u64) -> (usize, bool) {
-        if !self.initialized || self.count == 0 {
+        if !self.initialized || (self.count == 0 && self.overflow_count == 0) {
             return (0, false);
         }
-        let b = Self::bucket_idx(phys_addr);
         let mut removed = 0usize;
         let mut had_anon = false;
-        let mut prev = NONE_SLOT;
-        let mut cur = self.buckets[b];
-        while cur != NONE_SLOT {
-            let next = self.slots[cur as usize].hash_next;
-            if self.slots[cur as usize].phys_addr == phys_addr {
-                had_anon |= (self.slots[cur as usize].flags & RMAP_FLAG_ANON) != 0;
-                if prev == NONE_SLOT {
-                    self.buckets[b] = next;
+        if self.count > 0 {
+            let b = Self::bucket_idx(phys_addr);
+            let mut prev = NONE_SLOT;
+            let mut cur = self.buckets[b];
+            while cur != NONE_SLOT {
+                let next = self.slots[cur as usize].hash_next;
+                if self.slots[cur as usize].phys_addr == phys_addr {
+                    had_anon |= (self.slots[cur as usize].flags & RMAP_FLAG_ANON) != 0;
+                    if prev == NONE_SLOT {
+                        self.buckets[b] = next;
+                    } else {
+                        self.slots[prev as usize].hash_next = next;
+                    }
+                    let slot_mut = &mut self.slots[cur as usize];
+                    slot_mut.in_use = false;
+                    slot_mut.hash_next = NONE_SLOT;
+                    slot_mut.free_next = self.free_head;
+                    self.free_head = cur;
+                    self.count -= 1;
+                    removed += 1;
                 } else {
-                    self.slots[prev as usize].hash_next = next;
+                    prev = cur;
                 }
-                let slot_mut = &mut self.slots[cur as usize];
-                slot_mut.in_use = false;
-                slot_mut.hash_next = NONE_SLOT;
-                slot_mut.free_next = self.free_head;
-                self.free_head = cur;
-                self.count -= 1;
-                removed += 1;
-            } else {
-                prev = cur;
+                cur = next;
             }
-            cur = next;
         }
+        had_anon |= self.remove_all_overflow_for_frame(phys_addr);
         (removed, had_anon)
     }
 
     fn lookup_flags(&self, phys_addr: u64, as_id: u64, va: usize) -> Option<u8> {
-        if !self.initialized || self.count == 0 {
+        if !self.initialized || (self.count == 0 && self.overflow_count == 0) {
             return None;
         }
-        let b = Self::bucket_idx(phys_addr);
-        let mut cur = self.buckets[b];
-        while cur != NONE_SLOT {
-            let slot = &self.slots[cur as usize];
-            if slot.phys_addr == phys_addr && slot.as_id == as_id && slot.va == va {
-                return Some(slot.flags & RMAP_PUBLIC_FLAG_MASK);
+        if self.count > 0 {
+            let b = Self::bucket_idx(phys_addr);
+            let mut cur = self.buckets[b];
+            while cur != NONE_SLOT {
+                let slot = &self.slots[cur as usize];
+                if slot.phys_addr == phys_addr && slot.as_id == as_id && slot.va == va {
+                    return Some(slot.flags & RMAP_PUBLIC_FLAG_MASK);
+                }
+                cur = slot.hash_next;
             }
-            cur = slot.hash_next;
         }
-        None
+        self.lookup_overflow_flags(phys_addr, as_id, va)
     }
 
     fn has_anon_huge_2m(&self, huge_head: u64) -> bool {
@@ -816,12 +1029,75 @@ fn sync_lru_after_insert_locked(
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
+fn record_insert_into_shard_and_meta(
+    phys_shard: &mut RmapShard,
+    phys_aligned: u64,
+    huge_head: u64,
+    as_id: u64,
+    va_aligned: usize,
+    pub_flags: u8,
+    is_split_head: bool,
+    meta_phys: Option<&AtomicU64>,
+) -> Result<Option<u8>, ()> {
+    let insert_res = phys_shard.insert_with_prev(phys_aligned, as_id, va_aligned, pub_flags);
+    if let Some(m) = meta_phys {
+        let (new_4k, new_2m) = flag_anon_class(phys_aligned, huge_head, pub_flags);
+        let (old_4k, old_2m) = match insert_res {
+            Ok(Some(prev_flags)) => flag_anon_class(phys_aligned, huge_head, prev_flags),
+            Ok(None) => {
+                // If this tuple previously overflowed into `overflow_cache`,
+                // promote it into the newly allocated main slot without
+                // double-counting anonymous residency.
+                if let Some(prev_ovf_flags) =
+                    phys_shard.remove_overflow_entry(phys_aligned, as_id, va_aligned)
+                {
+                    flag_anon_class(phys_aligned, huge_head, prev_ovf_flags)
+                } else if is_split_head && (pub_flags & RMAP_FLAG_ANON) != 0 {
+                    // Splitting an untracked overflowed 2 MiB head entry
+                    // transitions one 2 MiB mapping into one 4 KiB mapping.
+                    (0, 1)
+                } else {
+                    (0, 0)
+                }
+            }
+            Err(()) => {
+                record_insert_overflow(phys_aligned, huge_head, pub_flags, m);
+                match phys_shard.insert_overflow_entry(phys_aligned, as_id, va_aligned, pub_flags) {
+                    Ok(Some(prev_ovf_flags)) => {
+                        flag_anon_class(phys_aligned, huge_head, prev_ovf_flags)
+                    }
+                    Ok(None) => {
+                        if is_split_head && (pub_flags & RMAP_FLAG_ANON) != 0 {
+                            (0, 1)
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                    Err(()) => {
+                        record_untracked_overflow(m);
+                        if is_split_head && (pub_flags & RMAP_FLAG_ANON) != 0 {
+                            (0, 1)
+                        } else {
+                            (0, 0)
+                        }
+                    }
+                }
+            }
+        };
+        meta_adjust_counts(m, new_4k - old_4k, new_2m - old_2m);
+    }
+    insert_res
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
 fn remove_one_locked(
     phys_aligned: u64,
     huge_head: u64,
     as_id: u64,
     va_aligned: usize,
     is_huge_hint: bool,
+    verified_anon_fallback: bool,
     sync_global_lru: bool,
     meta_phys: Option<&AtomicU64>,
     meta_head: Option<&AtomicU64>,
@@ -854,15 +1130,24 @@ fn remove_one_locked(
             tracked_anon_2m,
         } => {
             if let Some(m) = meta_phys {
-                if phys_shard.overflow_drops > 0 {
-                    // Only debit per-frame anonymous mapcount on a removal miss
-                    // when this frame actually has an overflowed (untracked)
-                    // anonymous mapping (`meta_count > tracked_count`), so
-                    // unmapped `rmap_flags == 0` or non-anonymous misses never
-                    // under-count live tracked anon entries. Because sticky
-                    // `META_FLAG_OVERFLOW_{4K,2M}` remains set on any overflowed
-                    // frame until frame free, an unrelated miss can never flip
-                    // checked queries back to `incomplete = false`.
+                if let Some(ovf_flags) =
+                    phys_shard.remove_overflow_entry(phys_aligned, as_id, va_aligned)
+                {
+                    // Exact match in the shard's overflow-identity cache: debit
+                    // strictly according to the recorded mapping class (anon vs
+                    // file, 4 KiB vs 2 MiB) while keeping sticky overflow bits
+                    // set until exclusive physical frame release.
+                    let (d4, d2) = flag_anon_class(phys_aligned, huge_head, ovf_flags);
+                    if d4 != 0 || d2 != 0 {
+                        meta_adjust_counts(m, -d4, -d2);
+                        overflow_anon_debited = true;
+                    }
+                } else if verified_anon_fallback && meta_has_untracked_overflow(m) {
+                    // Only debit when the caller authoritatively certifies this
+                    // removal corresponds to an anonymous mapping AND this frame
+                    // previously saturated even the overflow-identity cache.
+                    // Unverified misses (unrelated tuples, duplicate removals,
+                    // or file-backed misses) NEVER debit live anon residency.
                     if is_huge_hint && phys_aligned == huge_head {
                         if meta_anon_2m_count(m) > tracked_anon_2m {
                             meta_adjust_counts(m, 0, -1);
@@ -1059,15 +1344,15 @@ impl RmapTable {
     }
 
     /// Reconcile interior 4 KiB subpages inside 2 MiB block `huge_head` against
-    /// `GLOBAL_LRU` batched per `RmapShard` (16 shard locks instead of 511
-    /// individual double-shard + `GLOBAL_LRU` lock acquisitions).
+    /// `GLOBAL_LRU` batched per `RmapShard` (`RMAP_SHARDS` shard locks instead of
+    /// 511 individual double-shard + `GLOBAL_LRU` lock acquisitions).
     fn reconcile_block_subpages_lru(&self, huge_head: u64, active_hint: bool) {
         let base_aligned = huge_head & !0x1f_ffff;
         let idx_head = Self::shard_idx(base_aligned);
         let meta_head = self.meta_slot_for(base_aligned, true);
 
-        // Batch reconciliation per `RmapShard` (16 shards total instead of 511
-        // separate double-shard + `GLOBAL_LRU` lock acquisitions), calling
+        // Batch reconciliation per `RmapShard` (`RMAP_SHARDS` shards total instead
+        // of 511 separate double-shard + `GLOBAL_LRU` lock acquisitions), calling
         // `lru_anon_account_batch_sync` ONCE per shard while holding the shard
         // lock so `RmapShard -> GLOBAL_LRU` order and linearizability hold.
         for target_shard in 0..RMAP_SHARDS {
@@ -1194,27 +1479,16 @@ impl RmapTable {
                 Some(m) => meta_has_accounted_4k(m),
                 None => phys_shard.has_accounted_4k(phys_aligned),
             };
-            let insert_res =
-                phys_shard.insert_with_prev(phys_aligned, as_id, va_aligned, pub_flags);
-            if let Some(m) = meta_phys {
-                if insert_res.is_err() {
-                    record_insert_overflow(phys_aligned, huge_head, pub_flags, m);
-                }
-                let (new_4k, new_2m) = flag_anon_class(phys_aligned, huge_head, pub_flags);
-                let (old_4k, old_2m) = match insert_res {
-                    Ok(Some(prev_flags)) => flag_anon_class(phys_aligned, huge_head, prev_flags),
-                    Ok(None) | Err(()) => {
-                        if is_split_head && (pub_flags & RMAP_FLAG_ANON) != 0 {
-                            // Splitting an overflowed 2 MiB head entry transitions
-                            // one 2 MiB mapping into one 4 KiB mapping on page 0.
-                            (0, 1)
-                        } else {
-                            (0, 0)
-                        }
-                    }
-                };
-                meta_adjust_counts(m, new_4k - old_4k, new_2m - old_2m);
-            }
+            let insert_res = record_insert_into_shard_and_meta(
+                phys_shard,
+                phys_aligned,
+                huge_head,
+                as_id,
+                va_aligned,
+                pub_flags,
+                is_split_head,
+                meta_phys,
+            );
             if sync_global_lru && (insert_res.is_ok() || meta_phys.is_some()) {
                 reconcile_after = sync_lru_after_insert_locked(
                     phys_aligned,
@@ -1278,16 +1552,8 @@ impl RmapTable {
                     let huge_head = phys_aligned & !0x1f_ffff;
                     let idx_phys = Self::shard_idx(phys_aligned);
                     let idx_head = Self::shard_idx(huge_head);
-                    let meta_phys = if sync_global_lru {
-                        crate::memory::anon_mapcount_slot_for_phys(phys_aligned)
-                    } else {
-                        None
-                    };
-                    let meta_head = if sync_global_lru {
-                        crate::memory::anon_mapcount_slot_for_phys(huge_head)
-                    } else {
-                        None
-                    };
+                    let meta_phys = self.meta_slot_for(phys_aligned, sync_global_lru);
+                    let meta_head = self.meta_slot_for(huge_head, sync_global_lru);
 
                     let (res, rec) = with_two_shard_locks_irqs_disabled(
                         &self.shards,
@@ -1324,25 +1590,18 @@ impl RmapTable {
                                 .filter(|&b| b != 0)
                                 .unwrap_or_else(|| {
                                     if item.check_anon_fallback {
-                                        let has_anon = match (meta_phys, meta_head) {
-                                            (Some(mp), Some(mh)) => {
-                                                meta_has_anon_4k(mp) || meta_has_anon_2m(mh)
-                                            }
-                                            (Some(mp), None) => {
-                                                meta_has_anon_4k(mp) || meta_has_anon_2m(mp)
-                                            }
-                                            (None, Some(mh)) => meta_has_anon_2m(mh),
-                                            (None, None) => {
-                                                phys_shard.has_anon_4k(phys_aligned)
-                                                    || match head_opt.as_deref() {
-                                                        Some(hs) => hs.has_anon_huge_2m(huge_head),
-                                                        None => {
-                                                            phys_shard.has_anon_huge_2m(huge_head)
-                                                        }
-                                                    }
-                                            }
+                                        let has_anon_4k = match meta_phys {
+                                            Some(mp) => meta_has_anon_4k(mp),
+                                            None => phys_shard.has_anon_4k(phys_aligned),
                                         };
-                                        if has_anon {
+                                        let has_anon_2m = match meta_head {
+                                            Some(mh) => meta_has_anon_2m(mh),
+                                            None => match head_opt.as_deref() {
+                                                Some(hs) => hs.has_anon_huge_2m(huge_head),
+                                                None => phys_shard.has_anon_huge_2m(huge_head),
+                                            },
+                                        };
+                                        if has_anon_4k || has_anon_2m {
                                             return RMAP_FLAG_ANON;
                                         }
                                     }
@@ -1362,26 +1621,16 @@ impl RmapTable {
                                 Some(m) => meta_has_accounted_4k(m),
                                 None => phys_shard.has_accounted_4k(phys_aligned),
                             };
-                            let insert_res = phys_shard.insert_with_prev(
+                            let insert_res = record_insert_into_shard_and_meta(
+                                phys_shard,
                                 phys_aligned,
+                                huge_head,
                                 child_as_id,
                                 va_aligned,
                                 pub_flags,
+                                false,
+                                meta_phys,
                             );
-                            if let Some(m) = meta_phys {
-                                if insert_res.is_err() {
-                                    record_insert_overflow(phys_aligned, huge_head, pub_flags, m);
-                                }
-                                let (new_4k, new_2m) =
-                                    flag_anon_class(phys_aligned, huge_head, pub_flags);
-                                let (old_4k, old_2m) = match insert_res {
-                                    Ok(Some(prev_flags)) => {
-                                        flag_anon_class(phys_aligned, huge_head, prev_flags)
-                                    }
-                                    Ok(None) | Err(()) => (0, 0),
-                                };
-                                meta_adjust_counts(m, new_4k - old_4k, new_2m - old_2m);
-                            }
                             let rec =
                                 if sync_global_lru && (insert_res.is_ok() || meta_phys.is_some()) {
                                     sync_lru_after_insert_locked(
@@ -1453,16 +1702,8 @@ impl RmapTable {
                     let huge_head = phys_aligned & !0x1f_ffff;
                     let idx_phys = Self::shard_idx(phys_aligned);
                     let idx_head = Self::shard_idx(huge_head);
-                    let meta_phys = if sync_global_lru {
-                        crate::memory::anon_mapcount_slot_for_phys(phys_aligned)
-                    } else {
-                        None
-                    };
-                    let meta_head = if sync_global_lru {
-                        crate::memory::anon_mapcount_slot_for_phys(huge_head)
-                    } else {
-                        None
-                    };
+                    let meta_phys = self.meta_slot_for(phys_aligned, sync_global_lru);
+                    let meta_head = self.meta_slot_for(huge_head, sync_global_lru);
 
                     let (rem, rec) = with_two_shard_locks_irqs_disabled(
                         &self.shards,
@@ -1474,6 +1715,7 @@ impl RmapTable {
                                 huge_head,
                                 as_id,
                                 va_aligned,
+                                false,
                                 false,
                                 sync_global_lru,
                                 meta_phys,
@@ -1515,6 +1757,18 @@ impl RmapTable {
         is_huge_hint: bool,
         sync_global_lru: bool,
     ) -> Option<u8> {
+        self.remove_with_policy_internal(phys_addr, as_id, va, is_huge_hint, false, sync_global_lru)
+    }
+
+    fn remove_with_policy_internal(
+        &self,
+        phys_addr: u64,
+        as_id: u64,
+        va: usize,
+        is_huge_hint: bool,
+        verified_anon_fallback: bool,
+        sync_global_lru: bool,
+    ) -> Option<u8> {
         let phys_aligned = phys_addr & !0xfff;
         let va_aligned = va & !0xfff;
         let huge_head = phys_aligned & !0x1f_ffff;
@@ -1531,6 +1785,7 @@ impl RmapTable {
                     as_id,
                     va_aligned,
                     is_huge_hint,
+                    verified_anon_fallback,
                     sync_global_lru,
                     meta_phys,
                     meta_head,
@@ -1671,10 +1926,10 @@ impl RmapTable {
         let meta_head = self.meta_slot_for(base_aligned, sync_global_lru);
 
         let _guard = SplitWriterGuard::enter(&self.split_state);
-        // Install subpages 1..512 FIRST grouped per `RmapShard` (16 shard locks
-        // instead of 511 individual shard-lock round-trips) while `base_aligned`
-        // still holds the covering 2 MiB entry, then atomically update the head
-        // entry (page 0) in place from `HUGE_2M` to `leaf_flags`.
+        // Install subpages 1..512 FIRST grouped per `RmapShard` (`RMAP_SHARDS`
+        // shard locks instead of 511 individual shard-lock round-trips) while
+        // `base_aligned` still holds the covering 2 MiB entry, then atomically
+        // update the head entry (page 0) in place from `HUGE_2M` to `leaf_flags`.
         let mut total_inserted = 0usize;
         let mut total_overflow = 0u64;
         for target_shard in 0..RMAP_SHARDS {
@@ -1694,22 +1949,16 @@ impl RmapTable {
                             Some(m) => meta_has_accounted_4k(m),
                             None => phys_shard.has_accounted_4k(sub_phys),
                         };
-                        let insert_res =
-                            phys_shard.insert_with_prev(sub_phys, as_id, sub_va, pub_flags);
-                        if let Some(m) = meta_phys {
-                            if insert_res.is_err() {
-                                record_insert_overflow(sub_phys, base_aligned, pub_flags, m);
-                            }
-                            let (new_4k, new_2m) =
-                                flag_anon_class(sub_phys, base_aligned, pub_flags);
-                            let (old_4k, old_2m) = match insert_res {
-                                Ok(Some(prev_flags)) => {
-                                    flag_anon_class(sub_phys, base_aligned, prev_flags)
-                                }
-                                Ok(None) | Err(()) => (0, 0),
-                            };
-                            meta_adjust_counts(m, new_4k - old_4k, new_2m - old_2m);
-                        }
+                        let insert_res = record_insert_into_shard_and_meta(
+                            phys_shard,
+                            sub_phys,
+                            base_aligned,
+                            as_id,
+                            sub_va,
+                            pub_flags,
+                            false,
+                            meta_phys,
+                        );
                         if sync_global_lru && (insert_res.is_ok() || meta_phys.is_some()) {
                             let _ = sync_lru_after_insert_locked(
                                 sub_phys,
@@ -2167,24 +2416,73 @@ pub fn rmap_mapping_count_checked(phys_addr: u64) -> RmapCountResult {
     KERNEL_RMAP.mapping_count_checked(phys_addr)
 }
 
-/// Clear sticky per-frame rmap overflow bits (`META_FLAG_OVERFLOW_4K` and
-/// `META_FLAG_OVERFLOW_2M`) while physical frames are exclusively owned during
-/// validated allocator free/recycling transitions, BEFORE exposing the frames
-/// back to PCP, buddy free lists, or the HugeTLB pool.
+/// Lock-free cleanup of sticky per-frame rmap overflow bits
+/// (`META_FLAG_OVERFLOW_4K`, `META_FLAG_OVERFLOW_2M`, and
+/// `META_FLAG_UNTRACKED_OVERFLOW`) for buddy-locked or nonblocking free paths
+/// while physical frames are exclusively owned before re-exposure.
+///
+/// Rejects misaligned `base_phys` and `pages == 0` without mutating any frame.
+/// Also clears any stale non-LRU-accounted 4 KiB count if neither
+/// `META_FLAG_ACCOUNTED_4K` nor `anon_2m` is active, without taking any rmap
+/// or LRU locks.
 #[inline]
 pub(crate) fn rmap_clear_frame_overflow_on_free(base_phys: u64, pages: usize) {
-    let base_aligned = base_phys & !0xfff;
+    if (base_phys & 0xfff) != 0 || pages == 0 {
+        return;
+    }
     for i in 0..pages {
         let Some(offset) = (i as u64).checked_mul(4096) else {
             break;
         };
-        let Some(phys) = base_aligned.checked_add(offset) else {
+        let Some(phys) = base_phys.checked_add(offset) else {
             break;
         };
         if let Some(slot) = crate::memory::anon_mapcount_slot_for_phys(phys) {
-            if (slot.load(Ordering::Acquire) & META_OVERFLOW_FLAGS) != 0 {
-                slot.fetch_and(!META_OVERFLOW_FLAGS, Ordering::AcqRel);
+            let word = slot.load(Ordering::Acquire);
+            if word == 0 {
+                continue;
             }
+            let _ = slot.fetch_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                let cleared_flags = cur & !META_CLEAR_ON_FREE_FLAGS;
+                let has_lru_state = (cleared_flags & META_FLAG_ACCOUNTED_4K) != 0
+                    || ((cleared_flags >> META_ANON_2M_SHIFT) & META_ANON_2M_MASK) != 0;
+                let next = if has_lru_state { cleared_flags } else { 0 };
+                (next != cur).then_some(next)
+            });
+        }
+    }
+}
+
+/// Authoritative physical-frame rmap metadata cleanup for exclusive-ownership
+/// free/recycling paths that do NOT hold `GLOBAL_BUDDY` (order-0 PCP frees,
+/// batch order-0 PCP frees, and HugeTLB 2 MiB recycling).
+///
+/// Rejects misaligned `base_phys` and `pages == 0`. On the common clean-frame
+/// path (`slot == 0`), performs a single lock-free Acquire load. Whenever a
+/// freed frame still carries overflow flags, overflow-cache entries, or
+/// conservatively retained anonymous residency, reconciles `KERNEL_RMAP`,
+/// `GLOBAL_LRU`, and `ANON_MAPCOUNT` cleanly back to zero before the frame is
+/// scrubbed and re-exposed for reallocation.
+#[inline]
+pub(crate) fn rmap_reconcile_frame_on_free(base_phys: u64, pages: usize) {
+    if (base_phys & 0xfff) != 0 || pages == 0 {
+        return;
+    }
+    for i in 0..pages {
+        let Some(offset) = (i as u64).checked_mul(4096) else {
+            break;
+        };
+        let Some(phys) = base_phys.checked_add(offset) else {
+            break;
+        };
+        if let Some(slot) = crate::memory::anon_mapcount_slot_for_phys(phys) {
+            if slot.load(Ordering::Acquire) == 0 {
+                continue;
+            }
+            // `remove_all_internal(phys, true)` purges tracked & overflow-cache
+            // entries, zeroes `slot`, and only touches `GLOBAL_LRU` when
+            // `had_huge_before || had_accounted_4k_before` is true.
+            let _ = KERNEL_RMAP.remove_all_internal(phys, true);
         }
     }
 }
@@ -2198,16 +2496,38 @@ pub fn rmap_stats() -> RmapStats {
 mod tests {
     use super::*;
 
-    // Thread-local test mapcount zones still publish anonymous residency
-    // into GLOBAL_LRU. Keep the entire scanned physical frame ranges disjoint,
-    // not merely the first frame, so parallel tests cannot count or remove
-    // each other's entries.
+    // Thread-local test mapcount zones still publish anonymous residency into
+    // `GLOBAL_LRU`. Centralize every synthetic zone base/size and assert
+    // pairwise interval disjointness at compile time so parallel tests never
+    // count or evict each other's entries.
     const OVERFLOW_ZONE_BASE: u64 = 0x1000_0000;
     const OVERFLOW_ZONE_PAGES: usize = 40_000;
     const BATCH_ZONE_BASE: u64 = 0x1A00_0000;
     const BATCH_ZONE_PAGES: usize = 32;
-    const _: () =
+    const RECOVERY_ZONE_BASE: u64 = 0x2000_0000;
+    const RECOVERY_ZONE_PAGES: usize = 40_000;
+    const STICKY_ZONE_BASE: u64 = 0x4000_0000;
+    const STICKY_ZONE_PAGES: usize = 40_000;
+    const HUGE_SPLIT_ZONE_BASE: u64 = 0x5000_0000;
+    const HUGE_SPLIT_ZONE_PAGES: usize = 40_000;
+    const STANDALONE_ZONE_BASE: u64 = 0x6000_0000;
+    const STANDALONE_ZONE_PAGES: usize = 40_000;
+    const SATURATION_ZONE_BASE: u64 = 0x9000_0000;
+    const SATURATION_ZONE_PAGES: usize = 1024;
+    const RETRY_ZONE_BASE: u64 = 0xA000_0000;
+    const RETRY_ZONE_PAGES: usize = 40_000;
+    const MIXED_BOUNDARY_ZONE_BASE: u64 = 0xB000_0000;
+    const MIXED_BOUNDARY_ZONE_PAGES: usize = 1024;
+    const _: () = {
         assert!(OVERFLOW_ZONE_BASE + OVERFLOW_ZONE_PAGES as u64 * 4096 <= BATCH_ZONE_BASE);
+        assert!(BATCH_ZONE_BASE + BATCH_ZONE_PAGES as u64 * 4096 <= RECOVERY_ZONE_BASE);
+        assert!(RECOVERY_ZONE_BASE + RECOVERY_ZONE_PAGES as u64 * 4096 <= STICKY_ZONE_BASE);
+        assert!(STICKY_ZONE_BASE + STICKY_ZONE_PAGES as u64 * 4096 <= HUGE_SPLIT_ZONE_BASE);
+        assert!(HUGE_SPLIT_ZONE_BASE + HUGE_SPLIT_ZONE_PAGES as u64 * 4096 <= STANDALONE_ZONE_BASE);
+        assert!(STANDALONE_ZONE_BASE + STANDALONE_ZONE_PAGES as u64 * 4096 <= SATURATION_ZONE_BASE);
+        assert!(SATURATION_ZONE_BASE + SATURATION_ZONE_PAGES as u64 * 4096 <= RETRY_ZONE_BASE);
+        assert!(RETRY_ZONE_BASE + RETRY_ZONE_PAGES as u64 * 4096 <= MIXED_BOUNDARY_ZONE_BASE);
+    };
 
     #[test]
     fn rmap_add_dedup_collect_and_remove_multi_as_mappings() {
@@ -2383,8 +2703,6 @@ mod tests {
         // residency even when a shard saturates and drops rmap entries.
         const TEST_BASE: u64 = OVERFLOW_ZONE_BASE;
         const BACKING_PAGES: usize = OVERFLOW_ZONE_PAGES;
-        let backing: alloc::vec::Vec<AtomicU64> =
-            (0..BACKING_PAGES).map(|_| AtomicU64::new(0)).collect();
         let mut shard0_frames = alloc::vec::Vec::new();
         for p in 0..BACKING_PAGES {
             let phys = TEST_BASE + (p as u64) * 4096;
@@ -2398,7 +2716,7 @@ mod tests {
         assert_eq!(shard0_frames.len(), RMAP_SLOTS_PER_SHARD + 16);
 
         let sat_table = RmapTable::new_boxed_with_global_meta();
-        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, &backing, || {
+        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, BACKING_PAGES, |backing| {
             for (i, &phys) in shard0_frames.iter().enumerate() {
                 let ok = sat_table
                     .add_internal(phys, 77, 0x3000_0000 + i * 4096, RMAP_FLAG_ANON, true)
@@ -2439,10 +2757,8 @@ mod tests {
     #[test]
     fn rmap_per_frame_completeness_recovers_after_shard_overflow() {
         let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
-        const TEST_BASE: u64 = 0x2000_0000;
-        const BACKING_PAGES: usize = 40_000;
-        let backing: alloc::vec::Vec<AtomicU64> =
-            (0..BACKING_PAGES).map(|_| AtomicU64::new(0)).collect();
+        const TEST_BASE: u64 = RECOVERY_ZONE_BASE;
+        const BACKING_PAGES: usize = RECOVERY_ZONE_PAGES;
         let mut shard0_frames = alloc::vec::Vec::new();
         for p in 0..BACKING_PAGES {
             let phys = TEST_BASE + (p as u64) * 4096;
@@ -2456,7 +2772,7 @@ mod tests {
         assert_eq!(shard0_frames.len(), RMAP_SLOTS_PER_SHARD + 18);
 
         let table = RmapTable::new_boxed_with_global_meta();
-        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, &backing, || {
+        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, BACKING_PAGES, |_| {
             // 1. Saturate shard 0 past RMAP_SLOTS_PER_SHARD with 1040 anon frames.
             for (i, &phys) in shard0_frames[..RMAP_SLOTS_PER_SHARD + 16]
                 .iter()
@@ -2549,10 +2865,8 @@ mod tests {
     #[test]
     fn rmap_sticky_overflow_survives_unrelated_and_duplicate_removal_misses() {
         let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
-        const TEST_BASE: u64 = 0x4000_0000;
-        const BACKING_PAGES: usize = 40_000;
-        let backing: alloc::vec::Vec<AtomicU64> =
-            (0..BACKING_PAGES).map(|_| AtomicU64::new(0)).collect();
+        const TEST_BASE: u64 = STICKY_ZONE_BASE;
+        const BACKING_PAGES: usize = STICKY_ZONE_PAGES;
         let mut shard0_frames = alloc::vec::Vec::new();
         for p in 0..BACKING_PAGES {
             let phys = TEST_BASE + (p as u64) * 4096;
@@ -2566,7 +2880,7 @@ mod tests {
         assert_eq!(shard0_frames.len(), RMAP_SLOTS_PER_SHARD);
 
         let table = RmapTable::new_boxed_with_global_meta();
-        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, &backing, || {
+        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, BACKING_PAGES, |_| {
             // Fill shard 0 completely; target frame is slot 0 (tracked anon A).
             for (i, &phys) in shard0_frames.iter().enumerate() {
                 assert!(table
@@ -2574,26 +2888,93 @@ mod tests {
                     .is_ok());
             }
             let target = shard0_frames[0];
-            // Add second anon alias B on `target` -> overflows shard 0.
+            // Add second anon alias B on `target` -> overflows shard 0 into overflow_cache.
             assert!(table
                 .add_internal(target, 11, 0x2000_0000, RMAP_FLAG_ANON, true)
                 .is_err());
 
+            let target_slot = crate::memory::anon_mapcount_slot_for_phys(target).unwrap();
+            assert_eq!(meta_anon_4k_count(target_slot), 2);
             let mut out = [RmapEntry::default(); 4];
             assert!(table.collect_for_frame_checked(target, &mut out).incomplete);
 
-            // An unrelated removal miss (nonexistent mapping C) debits the
-            // overflowed anon count to match tracked=1, yet sticky OVERFLOW_4K
-            // MUST keep `incomplete = true` so live alias B is never concealed.
+            // Repeated unrelated removal misses (nonexistent mapping C) MUST NOT
+            // debit `target`'s live anonymous count or residency.
             assert!(table
                 .remove_internal(target, 99, 0x9000_0000, false, true)
                 .is_none());
+            assert!(table
+                .remove_internal(target, 99, 0x9000_0000, false, true)
+                .is_none());
+            assert_eq!(
+                table.remove_batch_4k_internal(
+                    99,
+                    &[target, target],
+                    &[0x9000_0000, 0x9000_1000],
+                    true
+                ),
+                0
+            );
+            assert_eq!(meta_anon_4k_count(target_slot), 2);
             assert!(table.collect_for_frame_checked(target, &mut out).incomplete);
             assert!(table.mapping_count_checked(target).incomplete);
 
-            // Clean up tracked entries and clear sticky bit on simulated free.
-            for (i, &phys) in shard0_frames.iter().enumerate() {
-                let _ = table.remove_internal(phys, 10, 0x1000_0000 + i * 4096, false, true);
+            // Remove tracked alias A once (count 2 -> 1), then repeat removal of A
+            // (duplicate miss): B is still live, so count MUST stay 1, LRU residency
+            // MUST remain intact, `rmap_frame_has_anon_mapping` MUST stay true, and
+            // `check_anon_fallback` during fork MUST still classify `target` as ANON!
+            assert!(table
+                .remove_internal(target, 10, 0x1000_0000, false, true)
+                .is_some());
+            assert!(table
+                .remove_internal(target, 10, 0x1000_0000, false, true)
+                .is_none());
+            assert_eq!(meta_anon_4k_count(target_slot), 1);
+            assert!(meta_has_accounted_4k(target_slot));
+            assert!(rmap_frame_has_anon_mapping(target));
+            let (act_mid, inact_mid) =
+                crate::reclaim::lru_anon_pages_in_range(TEST_BASE, BACKING_PAGES);
+            assert_eq!(act_mid + inact_mid, RMAP_SLOTS_PER_SHARD);
+            assert!(table.collect_for_frame_checked(target, &mut out).incomplete);
+            assert!(table.mapping_count_checked(target).incomplete);
+
+            // Fork clone from an untracked parent onto `target` with `check_anon_fallback`
+            // must resolve RMAP_FLAG_ANON while overflowed alias B is live.
+            let clone_item = [RmapCloneItem {
+                phys_addr: target,
+                va: 0x7700_0000,
+                extra_flags: 0,
+                fallback_backing: RMAP_FLAG_FILE,
+                check_anon_fallback: true,
+            }];
+            table.clone_from_parent_batch_internal(777, 12, &clone_item, true);
+            assert_eq!(
+                table.lookup_flags(target, 12, 0x7700_0000),
+                Some(RMAP_FLAG_ANON)
+            );
+            assert_eq!(meta_anon_4k_count(target_slot), 2);
+            assert!(table
+                .remove_internal(target, 12, 0x7700_0000, false, true)
+                .is_some());
+            assert_eq!(meta_anon_4k_count(target_slot), 1);
+
+            // Now remove the real overflowed alias B (hits overflow_cache -> count 1 -> 0),
+            // and repeat removal of B (duplicate miss -> no underflow, count stays 0).
+            assert!(table
+                .remove_internal(target, 11, 0x2000_0000, false, true)
+                .is_none());
+            assert_eq!(meta_anon_4k_count(target_slot), 0);
+            assert!(!meta_has_accounted_4k(target_slot));
+            assert!(table
+                .remove_internal(target, 11, 0x2000_0000, false, true)
+                .is_none());
+            assert_eq!(meta_anon_4k_count(target_slot), 0);
+            // Sticky OVERFLOW_4K must remain until physical free.
+            assert!(table.collect_for_frame_checked(target, &mut out).incomplete);
+
+            // Clean up remaining tracked entries and clear sticky bit on simulated free.
+            for (i, &phys) in shard0_frames[1..].iter().enumerate() {
+                let _ = table.remove_internal(phys, 10, 0x1000_0000 + (i + 1) * 4096, false, true);
             }
             rmap_clear_frame_overflow_on_free(target, 1);
             assert!(!table.collect_for_frame_checked(target, &mut out).incomplete);
@@ -2607,10 +2988,8 @@ mod tests {
     #[test]
     fn rmap_head_4k_overflow_isolated_from_interior_and_2m_overflow_persists_across_split() {
         let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
-        const TEST_BASE: u64 = 0x5000_0000; // 2 MiB aligned
-        const BACKING_PAGES: usize = 40_000;
-        let backing: alloc::vec::Vec<AtomicU64> =
-            (0..BACKING_PAGES).map(|_| AtomicU64::new(0)).collect();
+        const TEST_BASE: u64 = HUGE_SPLIT_ZONE_BASE; // 2 MiB aligned
+        const BACKING_PAGES: usize = HUGE_SPLIT_ZONE_PAGES;
         let head = TEST_BASE;
         let interior = head + 4096;
         let head_shard = RmapTable::shard_idx(head);
@@ -2628,7 +3007,7 @@ mod tests {
         assert_eq!(fillers.len(), RMAP_SLOTS_PER_SHARD);
 
         let table = RmapTable::new_boxed_with_global_meta();
-        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, &backing, || {
+        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, BACKING_PAGES, |_| {
             // Map interior page cleanly first (different shard from head).
             assert!(table
                 .add_internal(interior, 30, 0x3000_0000, RMAP_FLAG_ANON, true)
@@ -2705,10 +3084,8 @@ mod tests {
 
     #[test]
     fn rmap_standalone_table_ignores_global_metadata_zone() {
-        const TEST_BASE: u64 = 0x6000_0000;
-        const BACKING_PAGES: usize = 40_000;
-        let backing: alloc::vec::Vec<AtomicU64> =
-            (0..BACKING_PAGES).map(|_| AtomicU64::new(0)).collect();
+        const TEST_BASE: u64 = STANDALONE_ZONE_BASE;
+        const BACKING_PAGES: usize = STANDALONE_ZONE_PAGES;
         let mut shard0_frames = alloc::vec::Vec::new();
         for p in 0..BACKING_PAGES {
             let phys = TEST_BASE + (p as u64) * 4096;
@@ -2722,7 +3099,7 @@ mod tests {
         assert_eq!(shard0_frames.len(), RMAP_SLOTS_PER_SHARD + 1);
 
         let standalone = RmapTable::new_boxed();
-        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, &backing, || {
+        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, BACKING_PAGES, |backing| {
             for (i, &phys) in shard0_frames.iter().enumerate() {
                 let ok = standalone.add(phys, 1, 0x1000_0000 + i * 4096, RMAP_FLAG_ANON);
                 assert_eq!(ok, i < RMAP_SLOTS_PER_SHARD);
@@ -2921,9 +3298,8 @@ mod tests {
         //    plus `check_anon_fallback` for a CoW-privatized MAP_PRIVATE file page.
         const BASE: u64 = BATCH_ZONE_BASE;
         const PAGES: usize = BATCH_ZONE_PAGES;
-        let backing: alloc::vec::Vec<AtomicU64> = (0..PAGES).map(|_| AtomicU64::new(0)).collect();
         let gtable = RmapTable::new_boxed_with_global_meta();
-        crate::memory::with_test_anon_mapcount_zone(BASE, &backing, || {
+        crate::memory::with_test_anon_mapcount_zone(BASE, PAGES, |backing| {
             let mut phys_list = [0u64; 20];
             let mut va_list = [0usize; 20];
             let mut clone_items = [RmapCloneItem::default(); 20];
@@ -2999,11 +3375,11 @@ mod tests {
     #[test]
     fn rmap_counter_saturation_past_15bit_preserves_exact_lru_residency() {
         let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
-        const TEST_BASE: u64 = 0x9000_0000; // 2 MiB aligned, disjoint from all other tests
-        const PAGES: usize = 1024;
+        // 2 MiB aligned, compile-time disjoint from all other rmap GLOBAL_LRU zones.
+        const TEST_BASE: u64 = SATURATION_ZONE_BASE;
+        const PAGES: usize = SATURATION_ZONE_PAGES;
         const FRAMES: usize = 9; // verifies arbitrary numbers of >32,767-alias frames in one shard
         const TOTAL_ALIASES: usize = 32_769; // past old 15-bit 32,767 limit
-        let backing: alloc::vec::Vec<AtomicU64> = (0..PAGES).map(|_| AtomicU64::new(0)).collect();
         let mut shard0_frames = [0u64; FRAMES];
         let mut found = 0usize;
         for p in 1..PAGES {
@@ -3019,7 +3395,7 @@ mod tests {
         assert_eq!(found, FRAMES);
 
         let table = RmapTable::new_boxed_with_global_meta();
-        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, &backing, || {
+        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, PAGES, |_| {
             // Register 32,769 distinct 4 KiB anon aliases on EACH of 9 frames in shard 0.
             for &phys in &shard0_frames {
                 for i in 0..TOTAL_ALIASES {
@@ -3035,13 +3411,27 @@ mod tests {
                 assert!(table.mapping_count_checked(phys).incomplete);
                 let slot = crate::memory::anon_mapcount_slot_for_phys(phys).unwrap();
                 assert_eq!(meta_anon_4k_count(slot), TOTAL_ALIASES);
+                assert!(meta_has_untracked_overflow(slot));
+                // Unverified removal miss on an UNTRACKED_OVERFLOW frame MUST NOT debit!
+                assert!(table
+                    .remove_internal(phys, 999_999, 0x9000_0000, false, true)
+                    .is_none());
+                assert_eq!(meta_anon_4k_count(slot), TOTAL_ALIASES);
             }
 
-            // Remove the first 32,768 aliases (including all tracked slots) from every frame:
-            // every single frame MUST retain count == 1 and LRU residency == FRAMES.
+            // Authoritatively remove the first 32,768 aliases (including all tracked
+            // slots) from every frame: every single frame MUST retain count == 1
+            // and LRU residency == FRAMES.
             for &phys in &shard0_frames {
                 for i in 0..(TOTAL_ALIASES - 1) {
-                    let _ = table.remove_internal(phys, (i as u64) + 1, 0x1000_0000, false, true);
+                    let _ = table.remove_with_policy_internal(
+                        phys,
+                        (i as u64) + 1,
+                        0x1000_0000,
+                        false,
+                        true,
+                        true,
+                    );
                 }
                 let slot = crate::memory::anon_mapcount_slot_for_phys(phys).unwrap();
                 assert_eq!(meta_anon_4k_count(slot), 1);
@@ -3052,10 +3442,17 @@ mod tests {
                 (FRAMES, 0)
             );
 
-            // Remove the final alias from each frame -> drains all 9 counts and LRU to 0,
-            // while sticky OVERFLOW_4K remains until physical free.
+            // Authoritatively remove the final alias from each frame -> drains all
+            // 9 counts and LRU to 0, while sticky OVERFLOW_4K remains until free.
             for &phys in &shard0_frames {
-                let _ = table.remove_internal(phys, TOTAL_ALIASES as u64, 0x1000_0000, false, true);
+                let _ = table.remove_with_policy_internal(
+                    phys,
+                    TOTAL_ALIASES as u64,
+                    0x1000_0000,
+                    false,
+                    true,
+                    true,
+                );
                 let slot = crate::memory::anon_mapcount_slot_for_phys(phys).unwrap();
                 assert_eq!(meta_anon_4k_count(slot), 0);
                 assert!(!meta_has_accounted_4k(slot));
@@ -3068,6 +3465,251 @@ mod tests {
                 crate::reclaim::lru_anon_pages_in_range(TEST_BASE, PAGES),
                 (0, 0)
             );
+        });
+    }
+
+    #[test]
+    fn rmap_overflow_retry_dedup_and_authoritative_free_reconcile_prevent_reuse_leak() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
+        const TEST_BASE: u64 = RETRY_ZONE_BASE;
+        const BACKING_PAGES: usize = RETRY_ZONE_PAGES;
+        let mut shard0_frames = alloc::vec::Vec::new();
+        for p in 0..BACKING_PAGES {
+            let phys = TEST_BASE + (p as u64) * 4096;
+            if RmapTable::shard_idx(phys) == 0 {
+                shard0_frames.push(phys);
+                if shard0_frames.len() == RMAP_SLOTS_PER_SHARD + 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(shard0_frames.len(), RMAP_SLOTS_PER_SHARD + 2);
+
+        let table = RmapTable::new_boxed_with_global_meta();
+        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, BACKING_PAGES, |_| {
+            for (i, &phys) in shard0_frames[..RMAP_SLOTS_PER_SHARD].iter().enumerate() {
+                assert!(table
+                    .add_internal(phys, 200, 0x1000_0000 + i * 4096, RMAP_FLAG_ANON, true)
+                    .is_ok());
+            }
+
+            // 1. Add anon mapping A to a full shard -> overflows into overflow_cache (meta == 1).
+            let frame_a = shard0_frames[RMAP_SLOTS_PER_SHARD];
+            assert!(table
+                .add_internal(frame_a, 201, 0x2000_0000, RMAP_FLAG_ANON, true)
+                .is_err());
+            let slot_a = crate::memory::anon_mapcount_slot_for_phys(frame_a).unwrap();
+            assert_eq!(meta_anon_4k_count(slot_a), 1);
+            assert!(meta_has_overflow_4k(slot_a));
+
+            // 2. Retry A while shard is STILL full -> deduplicated in overflow_cache (meta stays 1).
+            assert!(table
+                .add_internal(frame_a, 201, 0x2000_0000, RMAP_FLAG_ANON, true)
+                .is_err());
+            assert_eq!(meta_anon_4k_count(slot_a), 1);
+
+            // 3. Free an unrelated slot and retry A -> promoted into main shard WITHOUT double-count.
+            assert!(table
+                .remove_internal(shard0_frames[0], 200, 0x1000_0000, false, true)
+                .is_some());
+            assert!(table
+                .add_internal(frame_a, 201, 0x2000_0000, RMAP_FLAG_ANON, true)
+                .is_ok());
+            assert_eq!(meta_anon_4k_count(slot_a), 1);
+
+            // 4. Remove A -> drains count and LRU cleanly to 0; free clears sticky overflow,
+            //    and reallocating frame_a reports `incomplete == false`.
+            assert!(table
+                .remove_internal(frame_a, 201, 0x2000_0000, false, true)
+                .is_some());
+            assert_eq!(meta_anon_4k_count(slot_a), 0);
+            assert!(!meta_has_accounted_4k(slot_a));
+            rmap_clear_frame_overflow_on_free(frame_a, 1);
+            assert_eq!(slot_a.load(Ordering::Acquire), 0);
+            assert!(table
+                .add_internal(frame_a, 202, 0x3000_0000, RMAP_FLAG_ANON, true)
+                .is_ok());
+            let mut out = [RmapEntry::default(); 2];
+            let reused = table.collect_for_frame_checked(frame_a, &mut out);
+            assert!(!reused.incomplete);
+            assert_eq!(reused.total_matching, 1);
+            assert!(table
+                .remove_internal(frame_a, 202, 0x3000_0000, false, true)
+                .is_some());
+
+            // 5. Authoritative physical release (`rmap_reconcile_frame_on_free`) MUST
+            //    reconcile stale residual anon residency + GLOBAL_LRU on `KERNEL_RMAP`
+            //    so stale accounting can NEVER survive frame reuse.
+            let frame_b = shard0_frames[RMAP_SLOTS_PER_SHARD + 1];
+            assert!(rmap_add(frame_b, 300, 0x4000_0000, RMAP_FLAG_ANON));
+            let slot_b = crate::memory::anon_mapcount_slot_for_phys(frame_b).unwrap();
+            assert_eq!(meta_anon_4k_count(slot_b), 1);
+            assert!(meta_has_accounted_4k(slot_b));
+            assert_eq!(crate::reclaim::lru_anon_pages_in_range(frame_b, 1), (0, 1));
+            rmap_reconcile_frame_on_free(frame_b, 1);
+            assert_eq!(slot_b.load(Ordering::Acquire), 0);
+            assert_eq!(crate::reclaim::lru_anon_pages_in_range(frame_b, 1), (0, 0));
+            assert!(!rmap_mapping_count_checked(frame_b).incomplete);
+
+            // Clean up filler entries.
+            for (i, &phys) in shard0_frames[1..RMAP_SLOTS_PER_SHARD].iter().enumerate() {
+                let _ = table.remove_internal(phys, 200, 0x1000_0000 + (i + 1) * 4096, false, true);
+            }
+            assert_eq!(
+                crate::reclaim::lru_anon_pages_in_range(TEST_BASE, BACKING_PAGES),
+                (0, 0)
+            );
+        });
+    }
+
+    #[test]
+    fn rmap_clone_fallback_handles_mixed_managed_unmanaged_boundaries() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
+        // Register a test zone covering ONLY `[head + 4096, head + 512 * 4096)` so
+        // `head` is unmanaged (`meta_head == None`) while interior `sub` is managed
+        // (`meta_phys == Some`), and also test a second 2 MiB block where `head2`
+        // is managed (`meta_head == Some`) while `sub2` is unmanaged (`meta_phys == None`).
+        const BLOCK1_HEAD: u64 = MIXED_BOUNDARY_ZONE_BASE; // 2 MiB aligned
+        const BLOCK1_SUB: u64 = BLOCK1_HEAD + 4096;
+        const ZONE_START: u64 = BLOCK1_SUB;
+        const BLOCK2_HEAD: u64 = BLOCK1_HEAD + 0x0020_0000;
+        const BLOCK2_SUB: u64 = BLOCK2_HEAD + 4096;
+        // Zone ends immediately after BLOCK2_HEAD (covers BLOCK1_SUB..=BLOCK2_HEAD,
+        // excluding BLOCK1_HEAD before it and BLOCK2_SUB after it).
+        const ZONE_PAGES: usize = ((BLOCK2_HEAD + 4096 - ZONE_START) / 4096) as usize;
+        const _: () = assert!(ZONE_PAGES <= MIXED_BOUNDARY_ZONE_PAGES);
+
+        let table = RmapTable::new_boxed_with_global_meta();
+        crate::memory::with_test_anon_mapcount_zone(ZONE_START, ZONE_PAGES, |_| {
+            assert!(crate::memory::anon_mapcount_slot_for_phys(BLOCK1_HEAD).is_none());
+            assert!(crate::memory::anon_mapcount_slot_for_phys(BLOCK1_SUB).is_some());
+            assert!(crate::memory::anon_mapcount_slot_for_phys(BLOCK2_HEAD).is_some());
+            assert!(crate::memory::anon_mapcount_slot_for_phys(BLOCK2_SUB).is_none());
+
+            // Case 1: `(Some(meta_phys), None)` — unmanaged 2 MiB huge anon mapping at
+            // BLOCK1_HEAD must still be seen via shard fallback when cloning BLOCK1_SUB.
+            assert!(table
+                .add_internal(
+                    BLOCK1_HEAD,
+                    401,
+                    0x2000_0000,
+                    RMAP_FLAG_ANON | RMAP_FLAG_HUGE_2M,
+                    true,
+                )
+                .is_ok());
+            let item1 = [RmapCloneItem {
+                phys_addr: BLOCK1_SUB,
+                va: 0x3000_1000,
+                extra_flags: 0,
+                fallback_backing: RMAP_FLAG_FILE,
+                check_anon_fallback: true,
+            }];
+            table.clone_from_parent_batch_internal(999, 402, &item1, true);
+            assert_eq!(
+                table.lookup_flags(BLOCK1_SUB, 402, 0x3000_1000),
+                Some(RMAP_FLAG_ANON)
+            );
+            assert!(table
+                .remove_internal(BLOCK1_SUB, 402, 0x3000_1000, false, true)
+                .is_some());
+            assert!(table
+                .remove_internal(BLOCK1_HEAD, 401, 0x2000_0000, true, true)
+                .is_some());
+
+            // Case 2: `(None, Some(meta_head))` — unmanaged exact 4 KiB anon mapping at
+            // BLOCK2_SUB must still be seen via shard fallback when cloning BLOCK2_SUB.
+            assert!(table
+                .add_internal(BLOCK2_SUB, 403, 0x4000_1000, RMAP_FLAG_ANON, true)
+                .is_ok());
+            let item2 = [RmapCloneItem {
+                phys_addr: BLOCK2_SUB,
+                va: 0x5000_1000,
+                extra_flags: 0,
+                fallback_backing: RMAP_FLAG_FILE,
+                check_anon_fallback: true,
+            }];
+            table.clone_from_parent_batch_internal(999, 404, &item2, true);
+            assert_eq!(
+                table.lookup_flags(BLOCK2_SUB, 404, 0x5000_1000),
+                Some(RMAP_FLAG_ANON)
+            );
+            assert!(table
+                .remove_internal(BLOCK2_SUB, 404, 0x5000_1000, false, true)
+                .is_some());
+            assert!(table
+                .remove_internal(BLOCK2_SUB, 403, 0x4000_1000, false, true)
+                .is_some());
+
+            assert_eq!(
+                crate::reclaim::lru_anon_pages_in_range(BLOCK1_HEAD, 1024),
+                (0, 0)
+            );
+        });
+    }
+
+    #[test]
+    fn rmap_meta_counter_sticky_saturation_underflow_and_cleanup_alignment_guards() {
+        // 1. 4 KiB counter boundary: MAX - 1 -> MAX sets sticky OVERFLOW_4K and pins
+        //    at MAX across both subsequent increments and decrements so live aliases
+        //    can never discharge residency prematurely.
+        let slot = AtomicU64::new(META_ANON_4K_MASK - 1);
+        meta_adjust_counts(&slot, 1, 0);
+        assert_eq!(meta_anon_4k_count(&slot), META_ANON_4K_MASK as usize);
+        assert!(meta_has_overflow_4k(&slot));
+        meta_adjust_counts(&slot, 1, 0);
+        assert_eq!(meta_anon_4k_count(&slot), META_ANON_4K_MASK as usize);
+        meta_adjust_counts(&slot, -1, 0);
+        assert_eq!(
+            meta_anon_4k_count(&slot),
+            META_ANON_4K_MASK as usize,
+            "saturated 4 KiB mapcount must stay pinned until authoritative reset"
+        );
+        assert!(meta_has_overflow_4k(&slot));
+
+        // 2. 2 MiB counter boundary: same sticky saturation guarantee.
+        let slot2m = AtomicU64::new((META_ANON_2M_MASK - 1) << META_ANON_2M_SHIFT);
+        meta_adjust_counts(&slot2m, 0, 1);
+        assert_eq!(meta_anon_2m_count(&slot2m), META_ANON_2M_MASK as usize);
+        assert!(meta_has_overflow_2m(&slot2m));
+        meta_adjust_counts(&slot2m, 0, -1);
+        assert_eq!(meta_anon_2m_count(&slot2m), META_ANON_2M_MASK as usize);
+        assert!(meta_has_overflow_2m(&slot2m));
+
+        // 3. Explicit underflow detection (0 + -1) clamps to 0 AND sets sticky overflow.
+        let underflow_4k = AtomicU64::new(0);
+        meta_adjust_counts(&underflow_4k, -1, 0);
+        assert_eq!(meta_anon_4k_count(&underflow_4k), 0);
+        assert!(meta_has_overflow_4k(&underflow_4k));
+        let underflow_2m = AtomicU64::new(0);
+        meta_adjust_counts(&underflow_2m, 0, -1);
+        assert_eq!(meta_anon_2m_count(&underflow_2m), 0);
+        assert!(meta_has_overflow_2m(&underflow_2m));
+
+        // 4. Cleanup alignment, zero-pages, and arithmetic-overflow guards.
+        const GUARD_BASE: u64 = 0xE000_0000;
+        crate::memory::with_test_anon_mapcount_zone(GUARD_BASE, 4, |_| {
+            let s0 = crate::memory::anon_mapcount_slot_for_phys(GUARD_BASE).unwrap();
+            s0.store(META_OVERFLOW_FLAGS, Ordering::Release);
+
+            // Misaligned address inside frame 0 MUST be rejected without clearing frame 0.
+            rmap_clear_frame_overflow_on_free(GUARD_BASE + 123, 1);
+            assert_eq!(s0.load(Ordering::Acquire), META_OVERFLOW_FLAGS);
+            rmap_reconcile_frame_on_free(GUARD_BASE + 4095, 1);
+            assert_eq!(s0.load(Ordering::Acquire), META_OVERFLOW_FLAGS);
+
+            // `pages == 0` MUST be a no-op.
+            rmap_clear_frame_overflow_on_free(GUARD_BASE, 0);
+            rmap_reconcile_frame_on_free(GUARD_BASE, 0);
+            assert_eq!(s0.load(Ordering::Acquire), META_OVERFLOW_FLAGS);
+
+            // Arithmetic overflow near `u64::MAX` MUST stop cleanly without wraparound.
+            rmap_clear_frame_overflow_on_free(u64::MAX & !0xfff, 16);
+            rmap_reconcile_frame_on_free(u64::MAX & !0xfff, 16);
+            assert_eq!(s0.load(Ordering::Acquire), META_OVERFLOW_FLAGS);
+
+            // Exact aligned release clears frame 0 cleanly.
+            rmap_clear_frame_overflow_on_free(GUARD_BASE, 1);
+            assert_eq!(s0.load(Ordering::Acquire), 0);
         });
     }
 }

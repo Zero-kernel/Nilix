@@ -2195,8 +2195,10 @@ pub fn cow_zone0_snapshot() -> Option<CowZone0Snapshot> {
 
 #[cfg(all(test, feature = "host_harness"))]
 std::thread_local! {
-    static TEST_ANON_MAPCOUNT_ZONE: core::cell::Cell<Option<(u64, usize, usize)>> =
+    static TEST_ANON_MAPCOUNT_ZONE: core::cell::Cell<Option<(u64, &'static [core::sync::atomic::AtomicU64])>> =
         const { core::cell::Cell::new(None) };
+    static TEST_ANON_MAPCOUNT_BACKING: core::cell::RefCell<Option<&'static [core::sync::atomic::AtomicU64]>> =
+        const { core::cell::RefCell::new(None) };
 }
 
 /// O(zones) lock-free lookup of the per-frame anonymous mapcount metadata slot
@@ -2209,14 +2211,10 @@ pub fn anon_mapcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::ato
         return None;
     }
     #[cfg(all(test, feature = "host_harness"))]
-    if let Some((zone_base, len, virt)) = TEST_ANON_MAPCOUNT_ZONE.with(|z| z.get()) {
+    if let Some((zone_base, slice)) = TEST_ANON_MAPCOUNT_ZONE.with(|z| z.get()) {
         if phys >= zone_base {
             let idx = ((phys - zone_base) / PAGE_SIZE) as usize;
-            if idx < len && virt != 0 {
-                // SAFETY: `with_test_anon_mapcount_zone` clears this thread-local
-                // fixture via `Drop` before `backing` leaves scope on this thread.
-                return Some(unsafe { &*(virt as *const core::sync::atomic::AtomicU64).add(idx) });
-            }
+            return slice.get(idx);
         }
         return None;
     }
@@ -2240,16 +2238,18 @@ pub fn anon_mapcount_slot_for_phys(phys: u64) -> Option<&'static core::sync::ato
 }
 
 /// Register a test-only per-frame anonymous mapcount backing slice covering
-/// `[zone_base, zone_base + backing.len() * PAGE_SIZE)` for hosted unit tests.
+/// `[zone_base, zone_base + pages * PAGE_SIZE)` for hosted unit tests.
 ///
-/// Under `host_harness`, the fixture is stored in a thread-local slot so
-/// parallel tests never observe torn global zone fields or interfere with each
-/// other's `anon_mapcount_slot_for_phys` lookups.
+/// Under `host_harness`, the fixture is stored in a thread-local slot backed by
+/// a genuinely `'static` leaked slice reused across calls on the same worker
+/// thread, so parallel tests never interfere with each other and `&'static
+/// AtomicU64` references returned by [`anon_mapcount_slot_for_phys`] can never
+/// dangle even if escaped from `f`.
 #[cfg(all(test, feature = "host_harness"))]
 pub(crate) fn with_test_anon_mapcount_zone<R>(
     zone_base: u64,
-    backing: &[core::sync::atomic::AtomicU64],
-    f: impl FnOnce() -> R,
+    pages: usize,
+    f: impl FnOnce(&'static [core::sync::atomic::AtomicU64]) -> R,
 ) -> R {
     struct LocalZoneResetGuard;
     impl Drop for LocalZoneResetGuard {
@@ -2262,25 +2262,45 @@ pub(crate) fn with_test_anon_mapcount_zone<R>(
         TEST_ANON_MAPCOUNT_ZONE.with(|z| z.get().is_none()),
         "nested with_test_anon_mapcount_zone on the same thread"
     );
+    let backing: &'static [core::sync::atomic::AtomicU64] =
+        TEST_ANON_MAPCOUNT_BACKING.with(|cache| {
+            let mut slot = cache.borrow_mut();
+            if let Some(existing) = *slot {
+                if existing.len() >= pages {
+                    return &existing[..pages];
+                }
+            }
+            let mut vec = alloc::vec::Vec::with_capacity(pages);
+            for _ in 0..pages {
+                vec.push(core::sync::atomic::AtomicU64::new(0));
+            }
+            let leaked: &'static [core::sync::atomic::AtomicU64] =
+                alloc::boxed::Box::leak(vec.into_boxed_slice());
+            *slot = Some(leaked);
+            leaked
+        });
     for slot in backing {
         slot.store(0, Ordering::Relaxed);
     }
     TEST_ANON_MAPCOUNT_ZONE.with(|z| {
-        z.set(Some((zone_base, backing.len(), backing.as_ptr() as usize)));
+        z.set(Some((zone_base, backing)));
     });
     let _reset = LocalZoneResetGuard;
-    f()
+    f(backing)
 }
 
 /// Register a test-only per-frame anonymous mapcount backing slice covering
-/// `[zone_base, zone_base + backing.len() * PAGE_SIZE)` for no-std unit tests.
+/// `[zone_base, zone_base + pages * PAGE_SIZE)` for no-std unit tests.
+/// Uses a genuinely `'static` reusable allocation so returned `&'static AtomicU64`
+/// references remain sound even if escaped from `f`.
 #[cfg(all(test, not(feature = "host_harness")))]
 pub(crate) fn with_test_anon_mapcount_zone<R>(
     zone_base: u64,
-    backing: &[core::sync::atomic::AtomicU64],
-    f: impl FnOnce() -> R,
+    pages: usize,
+    f: impl FnOnce(&'static [core::sync::atomic::AtomicU64]) -> R,
 ) -> R {
-    static TEST_ANON_MAPCOUNT_LOCK: spin::Mutex<()> = spin::Mutex::new(());
+    static TEST_ANON_MAPCOUNT_LOCK: spin::Mutex<Option<&'static [core::sync::atomic::AtomicU64]>> =
+        spin::Mutex::new(None);
 
     struct ZoneResetGuard;
     impl Drop for ZoneResetGuard {
@@ -2292,9 +2312,22 @@ pub(crate) fn with_test_anon_mapcount_zone<R>(
         }
     }
 
-    let _lock = TEST_ANON_MAPCOUNT_LOCK.lock();
+    let mut cache = TEST_ANON_MAPCOUNT_LOCK.lock();
     // Only safe in tests when no real boot zone is published yet.
     assert_eq!(ANON_MAPCOUNT_ZONE_COUNT.load(Ordering::Acquire), 0);
+    let backing: &'static [core::sync::atomic::AtomicU64] = match *cache {
+        Some(existing) if existing.len() >= pages => &existing[..pages],
+        _ => {
+            let mut vec = alloc::vec::Vec::with_capacity(pages);
+            for _ in 0..pages {
+                vec.push(core::sync::atomic::AtomicU64::new(0));
+            }
+            let leaked: &'static [core::sync::atomic::AtomicU64] =
+                alloc::boxed::Box::leak(vec.into_boxed_slice());
+            *cache = Some(leaked);
+            leaked
+        }
+    };
     for slot in backing {
         slot.store(0, Ordering::Relaxed);
     }
@@ -2309,7 +2342,7 @@ pub(crate) fn with_test_anon_mapcount_zone<R>(
         .store(backing.as_ptr() as usize, Ordering::Relaxed);
     ANON_MAPCOUNT_ZONE_COUNT.store(1, Ordering::Release);
     let _reset = ZoneResetGuard;
-    f()
+    f(backing)
 }
 
 /// O(zones) lock-free lookup of the COW refcount slot for any

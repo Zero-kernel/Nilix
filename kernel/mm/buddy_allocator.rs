@@ -95,6 +95,7 @@ pub enum BuddyInitError {
     MetadataSizeOverflow,
     MetadataAllocationFailed,
     MetadataCorrupt,
+    AlreadyInitialized,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1906,7 +1907,25 @@ impl BuddyAllocator {
         }
 
         // Commit only after the entire merge chain and final destination are
-        // proven. No operation below allocates or can return an error.
+        // proven. For direct non-PCP order-0 frees, claim exclusive ownership
+        // atomically (`PAGE_ALLOC_ORDER0 -> PAGE_PCP_CACHED`) to serialize
+        // against concurrent lock-free PCP frees that do not hold `self.buddy`.
+        // Because no buddy or rmap metadata has been mutated yet, a lost CAS
+        // aborts cleanly with zero rollback needed.
+        if !from_pcp && order == 0 {
+            if let Err(observed) = self.page_state[block_idx].compare_exchange(
+                start_state,
+                PAGE_PCP_CACHED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                return Err(if observed == PAGE_RESERVED {
+                    FreeError::ReservedPage
+                } else {
+                    FreeError::NotAllocationStart
+                });
+            }
+        }
         // Clear sticky per-frame rmap overflow state ONLY for the validated
         // `[addr, addr + pages * 4096)` allocation being released (never for
         // PCP-drain transfers already cleaned before entering PCP, and never
@@ -2949,32 +2968,49 @@ impl PcpBuddyPool {
         self.buddy_free_pages.load(Ordering::Acquire) >= reserve
     }
 
+    #[cfg(test)]
     fn publish(&self, allocator: BuddyAllocator) {
         let mut one = [Some(allocator)];
         self.publish_zones(&mut one);
     }
 
+    #[cfg(test)]
     fn publish_zones(&self, allocators: &mut [Option<BuddyAllocator>]) {
-        assert!(
-            !allocators.is_empty() && allocators.len() <= MAX_BUDDY_ZONES,
-            "N3.1a: buddy zone count must be in 1..=MAX_BUDDY_ZONES"
-        );
+        self.try_publish_zones(allocators, false)
+            .expect("N3.1a: buddy zones must be published exactly once");
+    }
+
+    fn try_publish_zones(
+        &self,
+        allocators: &mut [Option<BuddyAllocator>],
+        enable_clear_rmap: bool,
+    ) -> Result<(), BuddyInitError> {
+        if allocators.is_empty() || allocators.len() > MAX_BUDDY_ZONES {
+            return Err(BuddyInitError::EmptyRegion);
+        }
+        let zone_count = allocators.iter().filter(|slot| slot.is_some()).count();
+        if zone_count == 0 || zone_count > MAX_BUDDY_ZONES {
+            return Err(BuddyInitError::EmptyRegion);
+        }
         self.with_buddy_locked(|guard| {
             // Single-publication invariant (matching `COW_REFCOUNT_TABLES`):
             // `zone_views` and `zone_count` transition `0 -> count` at most
             // once, so lock-free PCP / COW readers never observe torn
             // zone-view updates, skipped refcount checks, or stale drains.
-            assert!(
-                guard.len == 0 && self.zone_count.load(Ordering::Acquire) == 0,
-                "N3.1a: buddy zones must be published exactly once"
-            );
+            // Reject BEFORE mutating any incoming allocator's `clear_rmap_on_free`.
+            if guard.len != 0 || self.zone_count.load(Ordering::Acquire) != 0 {
+                return Err(BuddyInitError::AlreadyInitialized);
+            }
             *guard = BuddyZoneSet::empty();
             let mut any_poisoned = false;
             let mut count = 0usize;
             for slot in allocators.iter_mut() {
-                let Some(allocator) = slot.take() else {
+                let Some(mut allocator) = slot.take() else {
                     continue;
                 };
+                if enable_clear_rmap {
+                    allocator.clear_rmap_on_free = true;
+                }
                 any_poisoned |= allocator.poisoned;
                 let base = allocator.base_addr.as_u64();
                 let total_pages = allocator.total_pages;
@@ -2990,13 +3026,17 @@ impl PcpBuddyPool {
                 count += 1;
             }
             guard.len = count;
+            if enable_clear_rmap {
+                self.clear_rmap_on_free.store(true, Ordering::Release);
+            }
             self.sync_buddy_free_pages(guard);
             let total_pages = guard.free_and_total_pages().map(|(_, t)| t).unwrap_or(0);
             self.min_watermark_pages
                 .store(compute_min_watermark_pages(total_pages), Ordering::Release);
             self.poisoned.store(any_poisoned, Ordering::Release);
             self.zone_count.store(count, Ordering::Release);
-        });
+            Ok(())
+        })
     }
 
     #[inline]
@@ -3908,10 +3948,11 @@ impl PcpBuddyPool {
                     continue;
                 }
                 // Frame is now exclusively owned (`PAGE_PCP_CACHED`) and not
-                // yet visible to PCP or buddy allocators: clear sticky rmap
-                // overflow state before scrubbing and publishing.
+                // yet visible to PCP or buddy allocators, with no buddy lock
+                // held: reconcile sticky rmap overflow and any residual anon
+                // metadata before scrubbing and publishing.
                 if self.clear_rmap_on_free.load(Ordering::Acquire) {
-                    crate::rmap::rmap_clear_frame_overflow_on_free(addr, 1);
+                    crate::rmap::rmap_reconcile_frame_on_free(addr, 1);
                 }
                 // Invariant S2: zero before exposing to PCP or buddy.
                 scrub(frame);
@@ -4747,10 +4788,11 @@ impl PcpBuddyPool {
         }
 
         // Frame is now exclusively owned (`PAGE_PCP_CACHED`) and not yet
-        // visible to PCP or buddy allocators: clear sticky rmap overflow state
+        // visible to PCP or buddy allocators, with no buddy lock held:
+        // reconcile sticky rmap overflow and any residual anon metadata
         // before scrubbing and publishing.
         if self.clear_rmap_on_free.load(Ordering::Acquire) {
-            crate::rmap::rmap_clear_frame_overflow_on_free(addr, 1);
+            crate::rmap::rmap_reconcile_frame_on_free(addr, 1);
         }
 
         // Invariant S2: zero all 4096 bytes after claiming exclusive ownership
@@ -6070,15 +6112,7 @@ pub fn init_buddy_allocator_zones(
         return Err(BuddyInitError::EmptyRegion);
     }
 
-    for slot in allocators.iter_mut() {
-        if let Some(a) = slot.as_mut() {
-            a.clear_rmap_on_free = true;
-        }
-    }
-    GLOBAL_BUDDY
-        .clear_rmap_on_free
-        .store(true, Ordering::Release);
-    GLOBAL_BUDDY.publish_zones(allocators);
+    GLOBAL_BUDDY.try_publish_zones(allocators, true)?;
     let _ = configure_low_watermark(total_pages);
 
     let size = total_pages * PAGE_SIZE;
@@ -6126,7 +6160,7 @@ pub fn alloc_physical_pages_below(count: usize, max_phys_exclusive: u64) -> Opti
     }
 }
 
-fn publish_buddy_allocator(mut allocator: BuddyAllocator) -> Result<(), BuddyInitError> {
+fn publish_buddy_allocator(allocator: BuddyAllocator) -> Result<(), BuddyInitError> {
     // Snapshot stats before the allocator is moved under the lock.
     #[cfg(debug_assertions)]
     let base_addr = allocator.base_addr;
@@ -6134,11 +6168,8 @@ fn publish_buddy_allocator(mut allocator: BuddyAllocator) -> Result<(), BuddyIni
     let total_pages = allocator.total_pages;
     let reserved_pages = allocator.reserved_pages;
     let free_pages = allocator.free_pages;
-    allocator.clear_rmap_on_free = true;
-    GLOBAL_BUDDY
-        .clear_rmap_on_free
-        .store(true, Ordering::Release);
-    GLOBAL_BUDDY.publish(allocator);
+    let mut one = [Some(allocator)];
+    GLOBAL_BUDDY.try_publish_zones(&mut one, true)?;
     let _ = configure_low_watermark(total_pages);
 
     klog_always!("Buddy allocator initialized:");
@@ -8172,20 +8203,19 @@ mod tests {
 
     #[test]
     fn buddy_free_paths_clear_rmap_overflow_under_exclusive_ownership_only() {
-        const TEST_BASE: u64 = 0x8000_0000; // 2 MiB aligned, disjoint from rmap tests
+        // 2 MiB aligned, disjoint from all rmap GLOBAL_LRU/ANON_MAPCOUNT test zones.
+        const TEST_BASE: u64 = 0x8000_0000;
+        const REJECTED_INIT_BASE: u64 = 0xC000_0000;
         const TOTAL_PAGES: usize = 1024; // 4 MiB = two 2 MiB blocks
-        const OVERFLOW_BITS: u64 = (1u64 << 61) | (1u64 << 62);
-        let backing: Vec<core::sync::atomic::AtomicU64> = (0..TOTAL_PAGES)
-            .map(|_| core::sync::atomic::AtomicU64::new(0))
-            .collect();
+        const OVERFLOW_BITS: u64 = (1u64 << 60) | (1u64 << 61) | (1u64 << 62);
 
-        // 0. Rejected `init_buddy_allocator_zones` (> MAX_BUDDY_ZONES) must NOT
-        //    enable `clear_rmap_on_free` on any retained standalone allocator.
+        // 0a. Dense oversized `init_buddy_allocator_zones` (> MAX_BUDDY_ZONES)
+        //     must NOT enable `clear_rmap_on_free` on any retained allocator.
         let mut too_many: [Option<BuddyAllocator>; MAX_BUDDY_ZONES + 1] =
             core::array::from_fn(|i| {
                 Some(
                     BuddyAllocator::new(
-                        PhysAddr::new(0x9000_0000 + (i as u64) * 0x0020_0000),
+                        PhysAddr::new(REJECTED_INIT_BASE + (i as u64) * 0x0020_0000),
                         64 * PAGE_SIZE,
                     )
                     .expect("zone alloc"),
@@ -8199,7 +8229,33 @@ mod tests {
             assert!(!slot.as_ref().unwrap().clear_rmap_on_free);
         }
 
-        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, &backing, || {
+        // 0b. Sparse oversized slice (1 `None` + `MAX_BUDDY_ZONES` `Some` entries)
+        //     specifically exercises the slice-length guard without mutating flags.
+        let mut sparse_too_many: [Option<BuddyAllocator>; MAX_BUDDY_ZONES + 1] =
+            core::array::from_fn(|i| {
+                if i == 0 {
+                    None
+                } else {
+                    Some(
+                        BuddyAllocator::new(
+                            PhysAddr::new(
+                                REJECTED_INIT_BASE + 0x1000_0000 + (i as u64) * 0x0020_0000,
+                            ),
+                            64 * PAGE_SIZE,
+                        )
+                        .expect("sparse zone alloc"),
+                    )
+                }
+            });
+        assert_eq!(
+            init_buddy_allocator_zones(&mut sparse_too_many),
+            Err(BuddyInitError::EmptyRegion)
+        );
+        for slot in sparse_too_many.iter().flatten() {
+            assert!(!slot.clear_rmap_on_free);
+        }
+
+        crate::memory::with_test_anon_mapcount_zone(TEST_BASE, TOTAL_PAGES, |_| {
             let slot_for = |phys: u64| {
                 crate::memory::anon_mapcount_slot_for_phys(phys).expect("managed test slot")
             };
@@ -8222,20 +8278,33 @@ mod tests {
             );
             slot_for(s_phys).store(0, Ordering::Release);
 
-            // 2. Kernel-enabled PcpBuddyPool clears sticky overflow bits strictly
-            //    BEFORE scrubbing/exposing frames to PCP or buddy across order-0,
-            //    batch, multi-order, and nonblocking frees, while leaving rejected
-            //    or Busy frees untouched.
-            let mut kernel_alloc =
+            // 2. Kernel-enabled PcpBuddyPool reconciles sticky overflow bits and
+            //    stale residual anon counts strictly BEFORE scrubbing/exposing
+            //    frames to PCP or buddy across order-0, batch, multi-order, and
+            //    nonblocking frees, while leaving rejected or Busy frees untouched.
+            let kernel_alloc =
                 BuddyAllocator::new(PhysAddr::new(TEST_BASE), TOTAL_PAGES * PAGE_SIZE)
                     .expect("kernel buddy");
-            kernel_alloc.clear_rmap_on_free = true;
             let pool = PcpBuddyPool::new();
-            pool.clear_rmap_on_free.store(true, Ordering::Release);
-            pool.publish(kernel_alloc);
+            let mut initial_zones = [Some(kernel_alloc)];
+            pool.try_publish_zones(&mut initial_zones, true)
+                .expect("initial publish");
 
-            // 2a. Order-0 PCP free: metadata must ALREADY be cleared when scrub runs
-            //     (proving cleanup happens under exclusive ownership before PCP push).
+            // 0c. Double publication onto an already-published pool must return
+            //     `AlreadyInitialized` and leave incoming allocators untouched.
+            let mut duplicate_zones = [Some(
+                BuddyAllocator::new(PhysAddr::new(REJECTED_INIT_BASE), 64 * PAGE_SIZE)
+                    .expect("dup buddy"),
+            )];
+            assert_eq!(
+                pool.try_publish_zones(&mut duplicate_zones, true),
+                Err(BuddyInitError::AlreadyInitialized)
+            );
+            assert!(!duplicate_zones[0].as_ref().unwrap().clear_rmap_on_free);
+
+            // 2a. Order-0 PCP free: both overflow bits and stale residual anon count
+            //     must ALREADY be reconciled to 0 when scrub runs (proving cleanup
+            //     happens under exclusive ownership before PCP push).
             let f0 = pool
                 .try_alloc_order0_with(0, 1, |_| {}, false)
                 .expect("alloc order-0");
@@ -8247,7 +8316,7 @@ mod tests {
                 Err(FreeError::PageStillReferenced)
             );
             assert_eq!(slot_for(p0).load(Ordering::Acquire), OVERFLOW_BITS | 5);
-            // Successful free clears ONLY overflow bits before scrub runs.
+            // Successful free clears overflow bits and stale residual count before scrub runs.
             let cleared_before_scrub = AtomicBool::new(false);
             pool.try_free_order0_with_phys(
                 f0,
@@ -8256,18 +8325,14 @@ mod tests {
                 |scrubbed| {
                     assert_eq!(scrubbed, f0);
                     let word = slot_for(p0).load(Ordering::Acquire);
-                    cleared_before_scrub.store(
-                        (word & OVERFLOW_BITS) == 0 && (word & 0x3FFF_FFFF) == 5,
-                        Ordering::Release,
-                    );
+                    cleared_before_scrub.store(word == 0, Ordering::Release);
                 },
             )
             .expect("order-0 free");
             assert!(
                 cleared_before_scrub.load(Ordering::Acquire),
-                "overflow bits must be cleared before scrub/PCP publication"
+                "overflow bits and stale residual counts must be cleared before scrub/PCP publication"
             );
-            slot_for(p0).store(0, Ordering::Release);
 
             // 2b. Batch order-0 free: clears every claimed frame before scrub, skips rejected.
             let fb0 = pool
@@ -8345,6 +8410,57 @@ mod tests {
                 assert_eq!(slot_for(p_ord9 + i * 4096).load(Ordering::Acquire), 0);
             }
         });
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn concurrent_pcp_and_nonblocking_order0_free_serialize_exclusively() {
+        extern crate std;
+        use std::sync::{Arc, Barrier};
+
+        const POOL_BASE: u64 = 0xD000_0000;
+        const POOL_PAGES: usize = 256;
+        const ROUNDS: usize = 128;
+
+        let alloc = BuddyAllocator::new(PhysAddr::new(POOL_BASE), POOL_PAGES * PAGE_SIZE)
+            .expect("race pool buddy");
+        let pool = Arc::new(PcpBuddyPool::new());
+        let mut zones = [Some(alloc)];
+        pool.try_publish_zones(&mut zones, true)
+            .expect("publish race pool");
+
+        for _ in 0..ROUNDS {
+            let frame = pool
+                .try_alloc_order0_with(0, 2, |_| {}, false)
+                .expect("alloc race frame");
+            let barrier = Arc::new(Barrier::new(2));
+            let p1 = Arc::clone(&pool);
+            let b1 = Arc::clone(&barrier);
+            let t1 = std::thread::spawn(move || {
+                b1.wait();
+                p1.try_free_order0_with_phys(frame, 0, |_, _| 0, |_| {})
+            });
+            let p2 = Arc::clone(&pool);
+            let b2 = Arc::clone(&barrier);
+            let t2 = std::thread::spawn(move || {
+                b2.wait();
+                p2.try_free_multi_nonblocking_with_phys(frame, 0, |_, _| 0)
+            });
+
+            let r1 = t1.join().expect("pcp thread");
+            let r2 = t2.join().expect("nonblocking thread");
+            let successes = usize::from(r1.is_ok()) + usize::from(r2.is_ok());
+            assert_eq!(
+                successes, 1,
+                "concurrent PCP and nonblocking order-0 free must serialize exclusively (r1={r1:?}, r2={r2:?})"
+            );
+            pool.drain_all_pcp(2);
+            assert_eq!(pool.stats().unwrap().free_pages, POOL_PAGES);
+            assert_eq!(
+                pool.buddy.lock().as_ref().unwrap().validate_metadata(),
+                Ok(())
+            );
+        }
     }
 
     #[test]
