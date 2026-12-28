@@ -30751,14 +30751,27 @@ mod tests {
         .expect("mount devpts /sf_hl_box/pts");
         vfs.create_trusted("/sf_hl_alias/alias_ptmx", FileMode::regular(0o666))
             .expect("create /sf_hl_alias/alias_ptmx");
-        vfs.link_using(
-            "/sf_hl_alias/alias_ptmx",
-            "/sf_hl_box/ptmx",
-            ResolveFlags::empty(),
-            FinalLink::Return,
-            root_ctx(),
-        )
-        .expect("hard-link /sf_hl_alias/alias_ptmx -> /sf_hl_box/ptmx");
+        {
+            let ctx = root_ctx();
+            let src = vfs
+                .lookup_using(
+                    "/sf_hl_alias/alias_ptmx",
+                    ResolveFlags::empty(),
+                    FinalLink::Return,
+                    &ctx,
+                )
+                .expect("lookup alias_ptmx");
+            let dst_dir = vfs
+                .lookup_using("/sf_hl_box", ResolveFlags::empty(), FinalLink::Follow, &ctx)
+                .expect("lookup /sf_hl_box");
+            let topo = topology::write();
+            let setup = topo.setup(0, 0);
+            dst_dir
+                .mount
+                .fs
+                .link(&dst_dir.inode, "ptmx", &src.inode, &setup)
+                .expect("hard-link /sf_hl_alias/alias_ptmx -> /sf_hl_box/ptmx");
+        }
         let hl_opath_fd = vfs
             .open_with_resolve_using(
                 "/sf_hl_box/ptmx",
@@ -30819,14 +30832,27 @@ mod tests {
 
         vfs.create_trusted("/sf_hl_alias/alias2", FileMode::regular(0o666))
             .expect("create /sf_hl_alias/alias2");
-        vfs.link_using(
-            "/sf_hl_alias/alias2",
-            "/sf_hl_box/ptmx2",
-            ResolveFlags::empty(),
-            FinalLink::Return,
-            root_ctx(),
-        )
-        .expect("hard-link alias2 -> ptmx2");
+        {
+            let ctx = root_ctx();
+            let src = vfs
+                .lookup_using(
+                    "/sf_hl_alias/alias2",
+                    ResolveFlags::empty(),
+                    FinalLink::Return,
+                    &ctx,
+                )
+                .expect("lookup alias2");
+            let dst_dir = vfs
+                .lookup_using("/sf_hl_box", ResolveFlags::empty(), FinalLink::Follow, &ctx)
+                .expect("lookup /sf_hl_box");
+            let topo = topology::write();
+            let setup = topo.setup(0, 0);
+            dst_dir
+                .mount
+                .fs
+                .link(&dst_dir.inode, "ptmx2", &src.inode, &setup)
+                .expect("hard-link alias2 -> ptmx2");
+        }
         let hl_rdonly_fd = vfs
             .open_with_resolve_using(
                 "/sf_hl_box/ptmx2",

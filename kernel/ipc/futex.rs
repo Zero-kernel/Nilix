@@ -11086,7 +11086,7 @@ mod tests {
     fn futex_pi_owner_teardown_claimed_classifies_exiting_before_zombie_and_dead_after_teardown_done(
     ) {
         mm::publish_heap_budgets();
-        let _serial = FUTEX_TEST_LOCK.lock();
+        let _serial = crate::HEAP_TEST_LOCK.lock();
 
         let [pid] = process::reserve_test_pids();
         let pcb = process::Process::try_new_pcb(

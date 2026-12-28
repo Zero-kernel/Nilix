@@ -37764,7 +37764,8 @@ mod cap_clone_reconcile_tests {
             p.clear_child_tid = 0x7000_1000;
         }
 
-        let mut stages: alloc::vec::Vec<&'static str> = alloc::vec::Vec::new();
+        let stages: spin::Mutex<alloc::vec::Vec<&'static str>> =
+            spin::Mutex::new(alloc::vec::Vec::new());
         run_pid1_pre_zombie_flush_with(
             &pcb,
             1,
@@ -37773,7 +37774,7 @@ mod cap_clone_reconcile_tests {
                 assert_eq!((pid, tgid, owner_tid), (1, 1, 1));
                 assert!(pcb.lock().teardown_claimed.load(Ordering::Acquire));
                 assert_eq!(pcb.lock().state, ProcessState::Running);
-                stages.push("robust");
+                stages.lock().push("robust");
             },
             |proc_arc, pid, tgid, ctid, mm_space| {
                 assert_eq!((pid, tgid, ctid, mm_space), (1, 1, 0x7000_1000, 0x5000));
@@ -37783,19 +37784,19 @@ mod cap_clone_reconcile_tests {
                     "robust_list_head must be cleared immediately after robust cleanup"
                 );
                 proc_arc.lock().clear_child_tid = 0;
-                stages.push("clear_tid");
+                stages.lock().push("clear_tid");
             },
             |proc_arc| {
                 assert_eq!(proc_arc.lock().robust_list_head, 0);
                 assert_eq!(proc_arc.lock().clear_child_tid, 0);
-                stages.push("harvest");
+                stages.lock().push("harvest");
             },
             || {
-                stages.push("sync");
+                stages.lock().push("sync");
             },
         );
         assert_eq!(
-            stages.as_slice(),
+            stages.lock().as_slice(),
             &["robust", "clear_tid", "harvest", "sync"],
             "PID 1 exit-time writes must precede shared-mapping harvest and shutdown sync"
         );

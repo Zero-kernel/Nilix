@@ -4048,7 +4048,7 @@ pub(crate) fn find_parent_and_leaf_in_mount_unlocked(
             }
         }
         Err(err @ (FsError::NoMem | FsError::Io | FsError::PermDenied)) => return Err(err),
-        Err(FsError::NotFound | FsError::Stale) => return Ok(ParentLeafSearch::NotFound),
+        Err(FsError::NotFound) => return Ok(ParentLeafSearch::NotFound),
         Err(_) => {}
     }
     const DEFAULT_MAX_SCAN_DIRS: usize = 512;
