@@ -295,7 +295,7 @@ static FILE_FORK_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 const FAULT_SHARED_SHARDS: usize = 64;
 struct FaultSharedShard {
     compact_gen: u64,
-    entries: alloc::vec::Vec<(u64, alloc::sync::Weak<crate::process::SharedFilePages>)>,
+    entries: alloc::vec::Vec<(u64, crate::process::SharedFilePagesWeak)>,
 }
 
 impl FaultSharedShard {
@@ -319,7 +319,7 @@ static FAULT_SHARED_MAPPINGS: [spin::Mutex<FaultSharedShard>; FAULT_SHARED_SHARD
     [const { spin::Mutex::new(FaultSharedShard::new()) }; FAULT_SHARED_SHARDS];
 
 pub(crate) fn register_fault_shared_pages(
-    pages: &Arc<crate::process::SharedFilePages>,
+    pages: &crate::process::SharedFilePagesArc,
     cache_id: u64,
 ) -> Result<(), ()> {
     if cache_id == 0 {
@@ -358,7 +358,7 @@ pub(crate) fn unregister_fault_shared_pages(cache_id: u64) {
 /// without skipping shifted entries.
 fn for_each_fault_shared_pages(
     cache_id: u64,
-    mut f: impl FnMut(&Arc<crate::process::SharedFilePages>),
+    mut f: impl FnMut(&crate::process::SharedFilePagesArc),
 ) -> bool {
     if cache_id == 0 {
         return true;
@@ -367,7 +367,7 @@ fn for_each_fault_shared_pages(
     let mut cursor = 0usize;
     let mut walk_gen = 0u64;
     loop {
-        let mut batch: [Option<Arc<crate::process::SharedFilePages>>; 8] =
+        let mut batch: [Option<crate::process::SharedFilePagesArc>; 8] =
             core::array::from_fn(|_| None);
         let mut batch_len = 0usize;
         {
@@ -2695,8 +2695,8 @@ fn fork_prepare_child_state(
             fork_in_progress: false,
             fork_inhibit: 0,
             fork_waiters: 0,
-            lazy_anon_cache_valid: false,
-            lazy_anon_region_count: 0,
+            uffd_inhibit: 0,
+            lazy_anon_region_count: crate::process::LAZY_ANON_CACHE_INVALID,
             lazy_pt_bound_slots: 0,
             mdwe_flags: crate::process::inherit_mdwe_flags(u64::from(parent_mm.mdwe_flags)) as u8,
         };
@@ -4958,7 +4958,7 @@ pub(crate) fn populate_locked_shared_file(
 /// never a process or MM guard. Loading the page can enter reclaim or swap I/O.
 fn fault_shared_file_page(
     process: &ProcessArc,
-    pages: &Arc<crate::process::SharedFilePages>,
+    pages: &crate::process::SharedFilePagesArc,
     va: usize,
     index: u64,
     exec_gen: u64,
@@ -4978,7 +4978,7 @@ fn fault_shared_file_page(
             if index >= backing.file_size().map_err(|_| Bus)?.div_ceil(4096) {
                 return Err(Bus);
             }
-            backing.get_or_load_page(index).map_err(|_| Bus)?
+            pages.get_or_load_page(index).map_err(|_| Bus)?
         }
     };
     let _guard = backing

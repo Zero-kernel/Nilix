@@ -2401,6 +2401,8 @@ pub fn init_hosted_cow_refcount_zone_once(zone_base: u64, pages: usize) {
         COW_ZONE_COUNT.store(1, Ordering::Release);
     });
 }
+
+/// Bounded accumulator for the buddy allocator's physical reservation
 /// set. Ranges that do not intersect the managed window `[pmm_base, pmm_end)`
 /// are dropped early (they would be clamped away by the buddy anyway), keeping
 /// the bounded array focused on relevant reservations. On overflow it logs once
