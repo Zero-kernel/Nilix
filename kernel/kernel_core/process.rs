@@ -9297,27 +9297,6 @@ pub struct ExecAcctExt {
     pub pending_prior_cgid: u64,
     pub pending_prior_gen: u64,
     pub pending_prior_scale: u64,
-    /// Dedicated exact pre-sample tail-overflow accumulator used ONLY when all
-    /// 4 inline slots + 512 general overflow + 256 pre-sample emergency reserve
-    /// nodes are simultaneously exhausted during the pre-sample `sample_clock()`
-    /// window (`A26-2 / B26-03 / C26-M3`). Uses explicit `presample_ovf_gen != 0`
-    /// (zero `u64::MAX` timestamp sentinel) and preserves `prior_committed`
-    /// independently of `pending_prior_*`.
-    pub presample_ovf_gen: u64,
-    pub presample_ovf_seq: u64,
-    pub presample_ovf_cgid: u64,
-    pub presample_ovf_post_scale: u64,
-    pub presample_ovf_min_start_ns: u64,
-    pub presample_ovf_max_end_ns: u64,
-    pub presample_ovf_placed_post_vdelta_ns: u64,
-    pub presample_ovf_placed_pre_vdelta_ns: u64,
-    pub presample_ovf_unplaced_phys_ns: u64,
-    pub presample_ovf_unplaced_post_vdelta_ns: u64,
-    pub presample_ovf_unplaced_pre_vdelta_ns: u64,
-    pub presample_ovf_prior_cgid: u64,
-    pub presample_ovf_prior_gen: u64,
-    pub presample_ovf_prior_scale: u64,
-    pub presample_ovf_has_pre_zero: bool,
 }
 
 impl ExecAcctExt {
@@ -9360,21 +9339,6 @@ impl ExecAcctExt {
             pending_prior_cgid: 0,
             pending_prior_gen: 0,
             pending_prior_scale: 0,
-            presample_ovf_gen: 0,
-            presample_ovf_seq: 0,
-            presample_ovf_cgid: 0,
-            presample_ovf_post_scale: 0,
-            presample_ovf_min_start_ns: 0,
-            presample_ovf_max_end_ns: 0,
-            presample_ovf_placed_post_vdelta_ns: 0,
-            presample_ovf_placed_pre_vdelta_ns: 0,
-            presample_ovf_unplaced_phys_ns: 0,
-            presample_ovf_unplaced_post_vdelta_ns: 0,
-            presample_ovf_unplaced_pre_vdelta_ns: 0,
-            presample_ovf_prior_cgid: 0,
-            presample_ovf_prior_gen: 0,
-            presample_ovf_prior_scale: 0,
-            presample_ovf_has_pre_zero: false,
         }
     }
 
@@ -9383,7 +9347,6 @@ impl ExecAcctExt {
         self.unresolved_weight_len > 0
             || self.unresolved_overflow_head != 0
             || self.pending_commit_gen != 0
-            || self.presample_ovf_gen != 0
     }
 
     #[inline]
@@ -14285,7 +14248,6 @@ impl Process {
                     self.cgroup_id,
                 )
                 || (ext.pending_commit_gen != 0 && ext.pending_commit_cgid == self.cgroup_id)
-                || (ext.presample_ovf_gen != 0 && ext.presample_ovf_cgid == self.cgroup_id)
         };
         if has_unresolved_for_self {
             // Unresolved commit-stage execution for `self.cgroup_id` is still

@@ -1419,43 +1419,43 @@ const WEIGHT_GEN_PUB_MONO_CAP: usize = 256;
 
 struct WeightGenPubMonoSlot {
     seq: AtomicU64,
+    /// Dedicated staging fields written ONLY while `committed == false` and
+    /// cleared on abort or commit — NEVER overwriting committed `gen`,
+    /// `prev_gen`, or `prev2_gen` before commit (`A27-3 / B27-05`).
+    staged_gen: AtomicU64,
+    staged_pub_mono_ns: AtomicU64,
+    staged_pub_seq: AtomicU64,
+    /// Primary committed publication timestamp at `gen & 255`.
     gen: AtomicU64,
     pub_mono_ns: AtomicU64,
     pub_seq: AtomicU64,
-    committed: AtomicU8,
-    /// Shadow of the immediately preceding committed entry overwritten while
-    /// a newer `gen + 256` publication is staged (`committed == 0`) or committed,
-    /// so lock-free readers never lose the prior committed timestamp (`B21-03 / A22-2`).
+    /// First committed shadow (`G + 256` displaced by `G + 512`).
     prev_gen: AtomicU64,
     prev_pub_mono_ns: AtomicU64,
     prev_pub_seq: AtomicU64,
-    prev_committed: AtomicU8,
-    /// Secondary tentative shadow holding the prior committed shadow (`G`) while
-    /// a subsequent wrap (`G + 512`) is staged over committed `G + 256`, so
-    /// staged accounting never loses `G` before `G + 512` commits or aborts
-    /// (`A24-4 / B24-06`).
+    /// Second committed shadow (`G` displaced by `G + 512`, retained across
+    /// commit until `G + 768` commits — `A25-6`).
     prev2_gen: AtomicU64,
     prev2_pub_mono_ns: AtomicU64,
     prev2_pub_seq: AtomicU64,
-    prev2_committed: AtomicU8,
 }
 
 impl WeightGenPubMonoSlot {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
+            staged_gen: AtomicU64::new(0),
+            staged_pub_mono_ns: AtomicU64::new(0),
+            staged_pub_seq: AtomicU64::new(0),
             gen: AtomicU64::new(0),
             pub_mono_ns: AtomicU64::new(0),
             pub_seq: AtomicU64::new(0),
-            committed: AtomicU8::new(0),
             prev_gen: AtomicU64::new(0),
             prev_pub_mono_ns: AtomicU64::new(0),
             prev_pub_seq: AtomicU64::new(0),
-            prev_committed: AtomicU8::new(0),
             prev2_gen: AtomicU64::new(0),
             prev2_pub_mono_ns: AtomicU64::new(0),
             prev2_pub_seq: AtomicU64::new(0),
-            prev2_committed: AtomicU8::new(0),
         }
     }
 }
@@ -1463,79 +1463,60 @@ impl WeightGenPubMonoSlot {
 static WEIGHT_GEN_PUB_MONO: [WeightGenPubMonoSlot; WEIGHT_GEN_PUB_MONO_CAP] =
     [const { WeightGenPubMonoSlot::new() }; WEIGHT_GEN_PUB_MONO_CAP];
 
-/// Undo record for Phase-1 `WEIGHT_HIST_SLOTS` mutations so an aborted/panicking
-/// publication restores overwritten ring entries, cursor, length,
-/// `evicted_max_gen`, AND prior committed shadow metadata bit-for-bit
-/// (`B10-M02 / C10-m2 / B23-06`). Protected exclusively by
-/// `CPU_WEIGHT_PUBLISH_LOCK`.
-#[derive(Clone, Copy)]
-struct WeightHistUndoEntry {
-    slot_idx: u16,
-    pos: u8,
-    prev_len: u8,
-    prev_write_idx: u8,
-    was_new_slot: bool,
-    prev_scale: u32,
-    prev_gen: u64,
-    prev_pub_mono_ns: u64,
-    prev_pub_mono_valid: u8,
-    prev_evicted_max_gen: u64,
-    prev_staged_for_gen: u64,
-    prev_staged_evicted_gen: u64,
-    prev_staged_prev_evicted_max: u64,
-    prev_staged_evicted_scale: u32,
-    prev_staged_evicted_pub_mono_ns: u64,
-    prev_staged_evicted_pub_mono_valid: u8,
-    prev_prior_evicted_gen: u64,
-    prev_prior_prev_evicted_max: u64,
-    prev_prior_evicted_scale: u32,
-    prev_prior_evicted_pub_mono_ns: u64,
-    prev_prior_evicted_pub_mono_valid: u8,
-}
+/// Active publisher execution-context token (`0` when no `sample_clock()`
+/// critical section is running) so remote CPUs/threads can safely spin-wait on
+/// `staged_pub_info` when all 256 pre-sample reserve nodes are exhausted without
+/// ever deadlocking same-thread hosted test hooks (`A27-1 / B27-01 / C27-M1`).
+static CGROUP_WEIGHT_SAMPLE_OWNER: AtomicU64 = AtomicU64::new(0);
 
-impl WeightHistUndoEntry {
-    const fn zeroed() -> Self {
-        Self {
-            slot_idx: 0,
-            pos: 0,
-            prev_len: 0,
-            prev_write_idx: 0,
-            was_new_slot: false,
-            prev_scale: 0,
-            prev_gen: 0,
-            prev_pub_mono_ns: 0,
-            prev_pub_mono_valid: 0,
-            prev_evicted_max_gen: 0,
-            prev_staged_for_gen: 0,
-            prev_staged_evicted_gen: 0,
-            prev_staged_prev_evicted_max: 0,
-            prev_staged_evicted_scale: 0,
-            prev_staged_evicted_pub_mono_ns: 0,
-            prev_staged_evicted_pub_mono_valid: 0,
-            prev_prior_evicted_gen: 0,
-            prev_prior_prev_evicted_max: 0,
-            prev_prior_evicted_scale: 0,
-            prev_prior_evicted_pub_mono_ns: 0,
-            prev_prior_evicted_pub_mono_valid: 0,
+#[inline]
+fn current_weight_sample_owner_token() -> u64 {
+    #[cfg(any(test, all(feature = "host_harness", not(target_os = "none"))))]
+    {
+        extern crate std;
+        static NEXT_TID: AtomicU64 = AtomicU64::new(1);
+        std::thread_local! {
+            static MY_TID: u64 = NEXT_TID
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1))
+                .expect("hosted thread id counter overflow");
         }
+        MY_TID.with(|&id| id)
+    }
+    #[cfg(not(any(test, all(feature = "host_harness", not(target_os = "none")))))]
+    {
+        (crate::current_cpu_id() as u64).saturating_add(1)
     }
 }
 
-struct WeightHistUndoLog {
-    len: usize,
-    entries: [WeightHistUndoEntry; MAX_CGROUPS],
+/// Returns `true` iff the current CPU (or hosted test thread) is itself inside
+/// the publisher's IRQ-disabled `sample_clock()` critical section. Always
+/// `false` for all production bare-metal SMP callers (`A27-1 / B27-01 / C27-M1`).
+#[inline]
+pub fn is_weight_sample_owner_on_current_exec() -> bool {
+    let owner = CGROUP_WEIGHT_SAMPLE_OWNER.load(Ordering::Acquire);
+    owner != 0 && owner == current_weight_sample_owner_token()
 }
 
-impl WeightHistUndoLog {
+/// Undo/staged-slot list for Phase-1 `WEIGHT_HIST_SLOTS` double-buffered
+/// staging (`A27-3 / B27-05 / C27-M2`): Phase 1 writes ONLY each slot's
+/// dedicated `(staged_gen, staged_scale)` without mutating the 8 committed ring
+/// entries or committed shadows. Abort clears `staged_gen = 0`; commit promotes
+/// `(staged_gen, staged_scale, pub_mono_ns)` atomically into the committed ring.
+struct WeightHistStagedLog {
+    len: usize,
+    slot_indices: [u16; MAX_CGROUPS],
+}
+
+impl WeightHistStagedLog {
     const fn new() -> Self {
         Self {
             len: 0,
-            entries: [WeightHistUndoEntry::zeroed(); MAX_CGROUPS],
+            slot_indices: [0u16; MAX_CGROUPS],
         }
     }
 }
 
-static WEIGHT_HIST_UNDO: Mutex<WeightHistUndoLog> = Mutex::new(WeightHistUndoLog::new());
+static WEIGHT_HIST_STAGED: Mutex<WeightHistStagedLog> = Mutex::new(WeightHistStagedLog::new());
 
 /// Per-cgroup dedicated weight transition history slot capacity (`MAX_CGROUPS`
 /// live slots — ZERO cross-cgroup eviction even when a single hierarchical
@@ -1578,24 +1559,28 @@ struct CgroupWeightHistorySlot {
     /// `B25-04 / B25-07`).
     pub_mono_ns: [AtomicU64; WEIGHT_HIST_PER_CG_CAP],
     pub_mono_valid: [AtomicU8; WEIGHT_HIST_PER_CG_CAP],
-    /// Shadow of a committed ring entry temporarily evicted by an in-flight
-    /// Phase-1 staged publication (`staged_for_gen`), kept lock-free under
-    /// `slot.seq` until a subsequent wrap replaces it (`B21-03 / A22-2`).
-    staged_for_gen: AtomicU64,
-    staged_evicted_gen: AtomicU64,
-    staged_prev_evicted_max: AtomicU64,
-    staged_evicted_scale: AtomicU32,
-    staged_evicted_pub_mono_ns: AtomicU64,
-    staged_evicted_pub_mono_valid: AtomicU8,
-    /// Secondary shadow preserving the previously committed shadow (`T1`) both
-    /// while a subsequent wrap (`T10`) is staged AND after `T10` commits (until
-    /// a further wrap replaces it, restored on rollback — `A24-4 / B24-06 /
-    /// A25-6 / A25-8 / B25-05`).
-    prior_evicted_gen: AtomicU64,
-    prior_prev_evicted_max: AtomicU64,
-    prior_evicted_scale: AtomicU32,
-    prior_evicted_pub_mono_ns: AtomicU64,
-    prior_evicted_pub_mono_valid: AtomicU8,
+    /// Double-buffered Phase-1 staging fields (`staged_gen == 0` when idle):
+    /// written during Phase 1 and promoted into the committed ring ONLY on
+    /// commit (cleared on abort), so tentative publications `T9, T10, T11, ...`
+    /// NEVER hide or evict ANY committed history before commit (`A27-3 /
+    /// B27-05 / B27-02 / C27-M2`).
+    staged_gen: AtomicU64,
+    staged_scale: AtomicU32,
+    /// First committed-evicted shadow (most recent ring entry displaced on
+    /// commit, kept lock-free across commit so pre-commit buffered readers
+    /// flushing right after commit still observe it — `B21-03 / A22-2`).
+    prev_evicted_gen: AtomicU64,
+    prev_evicted_prev_max: AtomicU64,
+    prev_evicted_scale: AtomicU32,
+    prev_evicted_pub_mono_ns: AtomicU64,
+    prev_evicted_pub_mono_valid: AtomicU8,
+    /// Second committed-evicted shadow preserving `T1` across `T10` commit
+    /// (`A24-4 / B24-06 / A25-6 / A25-8 / B25-05`).
+    prev2_evicted_gen: AtomicU64,
+    prev2_evicted_prev_max: AtomicU64,
+    prev2_evicted_scale: AtomicU32,
+    prev2_evicted_pub_mono_ns: AtomicU64,
+    prev2_evicted_pub_mono_valid: AtomicU8,
 }
 
 impl CgroupWeightHistorySlot {
@@ -1613,17 +1598,18 @@ impl CgroupWeightHistorySlot {
             scales: [const { AtomicU32::new(0) }; WEIGHT_HIST_PER_CG_CAP],
             pub_mono_ns: [const { AtomicU64::new(0) }; WEIGHT_HIST_PER_CG_CAP],
             pub_mono_valid: [const { AtomicU8::new(0) }; WEIGHT_HIST_PER_CG_CAP],
-            staged_for_gen: AtomicU64::new(0),
-            staged_evicted_gen: AtomicU64::new(0),
-            staged_prev_evicted_max: AtomicU64::new(0),
-            staged_evicted_scale: AtomicU32::new(0),
-            staged_evicted_pub_mono_ns: AtomicU64::new(0),
-            staged_evicted_pub_mono_valid: AtomicU8::new(0),
-            prior_evicted_gen: AtomicU64::new(0),
-            prior_prev_evicted_max: AtomicU64::new(0),
-            prior_evicted_scale: AtomicU32::new(0),
-            prior_evicted_pub_mono_ns: AtomicU64::new(0),
-            prior_evicted_pub_mono_valid: AtomicU8::new(0),
+            staged_gen: AtomicU64::new(0),
+            staged_scale: AtomicU32::new(0),
+            prev_evicted_gen: AtomicU64::new(0),
+            prev_evicted_prev_max: AtomicU64::new(0),
+            prev_evicted_scale: AtomicU32::new(0),
+            prev_evicted_pub_mono_ns: AtomicU64::new(0),
+            prev_evicted_pub_mono_valid: AtomicU8::new(0),
+            prev2_evicted_gen: AtomicU64::new(0),
+            prev2_evicted_prev_max: AtomicU64::new(0),
+            prev2_evicted_scale: AtomicU32::new(0),
+            prev2_evicted_pub_mono_ns: AtomicU64::new(0),
+            prev2_evicted_pub_mono_valid: AtomicU8::new(0),
         }
     }
 }
@@ -1831,6 +1817,22 @@ pub fn weight_pub_seq_for_test() -> u64 {
     CGROUP_WEIGHT_PUB_SEQ.load(Ordering::Acquire)
 }
 
+#[cfg(test)]
+static ROLLBACK_BEFORE_RESTORE_PUB_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static ROLLBACK_BEFORE_RESTORE_PUB_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Returns `(pub_seq, publishing_gen)` captured inside `WeightPubRollbackGuard::drop`
+/// immediately BEFORE `CGROUP_WEIGHT_PUBLISHING_GEN` is restored to quiescent
+/// `prev_com_gen` (`A27-8 / B27-07 / C27-m2`).
+#[cfg(test)]
+pub fn rollback_before_restore_pub_gen_snapshot_for_test() -> (u64, u64) {
+    (
+        ROLLBACK_BEFORE_RESTORE_PUB_SEQ.load(Ordering::Acquire),
+        ROLLBACK_BEFORE_RESTORE_PUB_GEN.load(Ordering::Acquire),
+    )
+}
+
 /// Hold `CGROUP_REGISTRY.write()` across `f` so exhausted-pool fallback tests
 /// can deterministically exercise simultaneous `WEIGHT_HIST_INDEX_SEQ` +
 /// `CGROUP_REGISTRY` write contention (`C26-M4`).
@@ -1931,127 +1933,73 @@ fn weight_hist_hash(cgroup_id: CgroupId) -> usize {
     ((cgroup_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 51) as usize & WEIGHT_HIST_INDEX_MASK
 }
 
-/// Previous contents of a `WEIGHT_GEN_PUB_MONO` ring slot overwritten during
-/// staging (including any previously committed shadow entry), so aborting a
-/// publication `g + 256` or `g + 512` restores both primary and shadow entries
-/// bit-for-bit (`B11-05 / B23-06`).
-#[derive(Clone, Copy)]
-struct PrevWeightGenPubMono {
-    slot_idx: usize,
-    gen: u64,
-    pub_mono_ns: u64,
-    pub_seq: u64,
-    committed: u8,
-    shadow_gen: u64,
-    shadow_pub_mono_ns: u64,
-    shadow_pub_seq: u64,
-    shadow_committed: u8,
-    shadow2_gen: u64,
-    shadow2_pub_mono_ns: u64,
-    shadow2_pub_seq: u64,
-    shadow2_committed: u8,
-}
-
+/// Record a staged (`committed == false`) or committed (`committed == true`)
+/// publication timestamp in `WEIGHT_GEN_PUB_MONO[gen & 255]`.
+///
+/// Double-buffered staging (`A27-3 / B27-05`): staging writes ONLY `staged_*`
+/// without mutating committed `gen`, `prev_gen`, or `prev2_gen`; abort simply
+/// clears `staged_gen = 0`; commit shifts `prev -> prev2`, `gen -> prev`,
+/// writes `(gen, pub_mono_ns, pub_seq)` into `gen`, and clears `staged_gen = 0`.
 #[inline]
-fn record_weight_gen_pub_mono_locked(
-    gen: u64,
-    pub_mono_ns: u64,
-    pub_seq: u64,
-    committed: bool,
-) -> PrevWeightGenPubMono {
+fn record_weight_gen_pub_mono_locked(gen: u64, pub_mono_ns: u64, pub_seq: u64, committed: bool) {
     let slot_idx = (gen as usize) & (WEIGHT_GEN_PUB_MONO_CAP - 1);
     let slot = &WEIGHT_GEN_PUB_MONO[slot_idx];
     without_irqs_cgroup(|| {
-        let prev = PrevWeightGenPubMono {
-            slot_idx,
-            gen: slot.gen.load(Ordering::Relaxed),
-            pub_mono_ns: slot.pub_mono_ns.load(Ordering::Relaxed),
-            pub_seq: slot.pub_seq.load(Ordering::Relaxed),
-            committed: slot.committed.load(Ordering::Relaxed),
-            shadow_gen: slot.prev_gen.load(Ordering::Relaxed),
-            shadow_pub_mono_ns: slot.prev_pub_mono_ns.load(Ordering::Relaxed),
-            shadow_pub_seq: slot.prev_pub_seq.load(Ordering::Relaxed),
-            shadow_committed: slot.prev_committed.load(Ordering::Relaxed),
-            shadow2_gen: slot.prev2_gen.load(Ordering::Relaxed),
-            shadow2_pub_mono_ns: slot.prev2_pub_mono_ns.load(Ordering::Relaxed),
-            shadow2_pub_seq: slot.prev2_pub_seq.load(Ordering::Relaxed),
-            shadow2_committed: slot.prev2_committed.load(Ordering::Relaxed),
-        };
         let s = slot.seq.load(Ordering::Acquire);
         slot.seq.store(s.wrapping_add(1), Ordering::Release);
         core::sync::atomic::fence(Ordering::Release);
-        if !committed && prev.gen != 0 && prev.committed != 0 && prev.gen != gen {
-            // Preserve any prior committed shadow (`G`) in `prev2_*` while
-            // staging `G + 512` over committed `G + 256` (`A24-4 / B24-06`).
-            if prev.shadow_gen != 0 && prev.shadow_committed != 0 {
-                slot.prev2_gen.store(prev.shadow_gen, Ordering::Relaxed);
-                slot.prev2_pub_mono_ns
-                    .store(prev.shadow_pub_mono_ns, Ordering::Relaxed);
-                slot.prev2_pub_seq
-                    .store(prev.shadow_pub_seq, Ordering::Relaxed);
-                slot.prev2_committed.store(1, Ordering::Relaxed);
-            } else {
-                slot.prev2_gen.store(0, Ordering::Relaxed);
-                slot.prev2_pub_mono_ns.store(0, Ordering::Relaxed);
-                slot.prev2_pub_seq.store(0, Ordering::Relaxed);
-                slot.prev2_committed.store(0, Ordering::Relaxed);
-            }
-            slot.prev_gen.store(prev.gen, Ordering::Relaxed);
-            slot.prev_pub_mono_ns
-                .store(prev.pub_mono_ns, Ordering::Relaxed);
-            slot.prev_pub_seq.store(prev.pub_seq, Ordering::Relaxed);
-            slot.prev_committed.store(1, Ordering::Relaxed);
-        } else if committed && prev.gen == gen {
-            // Keep BOTH `prev_*` (`G + 256`) and `prev2_*` (`G`) intact across
-            // commit so pre-sample buffered segments that flush after commit
-            // still observe `G`'s timestamp (`A22-2 / A25-6`).
+        if !committed {
+            slot.staged_gen.store(gen, Ordering::Relaxed);
+            slot.staged_pub_mono_ns
+                .store(pub_mono_ns, Ordering::Relaxed);
+            slot.staged_pub_seq.store(pub_seq, Ordering::Relaxed);
         } else {
-            slot.prev_gen.store(0, Ordering::Relaxed);
-            slot.prev_pub_mono_ns.store(0, Ordering::Relaxed);
-            slot.prev_pub_seq.store(0, Ordering::Relaxed);
-            slot.prev_committed.store(0, Ordering::Relaxed);
-            slot.prev2_gen.store(0, Ordering::Relaxed);
-            slot.prev2_pub_mono_ns.store(0, Ordering::Relaxed);
-            slot.prev2_pub_seq.store(0, Ordering::Relaxed);
-            slot.prev2_committed.store(0, Ordering::Relaxed);
+            let old_gen = slot.gen.load(Ordering::Relaxed);
+            if old_gen != 0 && old_gen != gen {
+                let old_prev_gen = slot.prev_gen.load(Ordering::Relaxed);
+                if old_prev_gen != 0 {
+                    slot.prev2_gen.store(old_prev_gen, Ordering::Relaxed);
+                    slot.prev2_pub_mono_ns.store(
+                        slot.prev_pub_mono_ns.load(Ordering::Relaxed),
+                        Ordering::Relaxed,
+                    );
+                    slot.prev2_pub_seq
+                        .store(slot.prev_pub_seq.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+                slot.prev_gen.store(old_gen, Ordering::Relaxed);
+                slot.prev_pub_mono_ns
+                    .store(slot.pub_mono_ns.load(Ordering::Relaxed), Ordering::Relaxed);
+                slot.prev_pub_seq
+                    .store(slot.pub_seq.load(Ordering::Relaxed), Ordering::Relaxed);
+            }
+            slot.gen.store(gen, Ordering::Relaxed);
+            slot.pub_mono_ns.store(pub_mono_ns, Ordering::Relaxed);
+            slot.pub_seq.store(pub_seq, Ordering::Relaxed);
+            slot.staged_gen.store(0, Ordering::Relaxed);
+            slot.staged_pub_mono_ns.store(0, Ordering::Relaxed);
+            slot.staged_pub_seq.store(0, Ordering::Relaxed);
         }
-        slot.gen.store(gen, Ordering::Relaxed);
-        slot.pub_mono_ns.store(pub_mono_ns, Ordering::Relaxed);
-        slot.pub_seq.store(pub_seq, Ordering::Relaxed);
-        slot.committed.store(u8::from(committed), Ordering::Relaxed);
         slot.seq.store(s.wrapping_add(2), Ordering::Release);
-        prev
-    })
+    });
 }
 
 #[inline]
-fn restore_weight_gen_pub_mono_locked(gen: u64, pub_seq: u64, prev: PrevWeightGenPubMono) {
-    let slot = &WEIGHT_GEN_PUB_MONO[prev.slot_idx];
+fn clear_staged_weight_gen_pub_mono_locked(gen: u64, pub_seq: u64) {
+    if gen == 0 {
+        return;
+    }
+    let slot_idx = (gen as usize) & (WEIGHT_GEN_PUB_MONO_CAP - 1);
+    let slot = &WEIGHT_GEN_PUB_MONO[slot_idx];
     without_irqs_cgroup(|| {
-        if slot.gen.load(Ordering::Relaxed) == gen
-            && slot.pub_seq.load(Ordering::Relaxed) == pub_seq
+        if slot.staged_gen.load(Ordering::Relaxed) == gen
+            && slot.staged_pub_seq.load(Ordering::Relaxed) == pub_seq
         {
             let s = slot.seq.load(Ordering::Acquire);
             slot.seq.store(s.wrapping_add(1), Ordering::Release);
             core::sync::atomic::fence(Ordering::Release);
-            slot.gen.store(prev.gen, Ordering::Relaxed);
-            slot.pub_mono_ns.store(prev.pub_mono_ns, Ordering::Relaxed);
-            slot.pub_seq.store(prev.pub_seq, Ordering::Relaxed);
-            slot.committed.store(prev.committed, Ordering::Relaxed);
-            slot.prev_gen.store(prev.shadow_gen, Ordering::Relaxed);
-            slot.prev_pub_mono_ns
-                .store(prev.shadow_pub_mono_ns, Ordering::Relaxed);
-            slot.prev_pub_seq
-                .store(prev.shadow_pub_seq, Ordering::Relaxed);
-            slot.prev_committed
-                .store(prev.shadow_committed, Ordering::Relaxed);
-            slot.prev2_gen.store(prev.shadow2_gen, Ordering::Relaxed);
-            slot.prev2_pub_mono_ns
-                .store(prev.shadow2_pub_mono_ns, Ordering::Relaxed);
-            slot.prev2_pub_seq
-                .store(prev.shadow2_pub_seq, Ordering::Relaxed);
-            slot.prev2_committed
-                .store(prev.shadow2_committed, Ordering::Relaxed);
+            slot.staged_gen.store(0, Ordering::Relaxed);
+            slot.staged_pub_mono_ns.store(0, Ordering::Relaxed);
+            slot.staged_pub_seq.store(0, Ordering::Relaxed);
             slot.seq.store(s.wrapping_add(2), Ordering::Release);
         }
     });
@@ -2069,28 +2017,31 @@ fn read_weight_gen_pub_info_checked(gen: u64) -> Result<Option<(u64, u64, bool)>
             core::hint::spin_loop();
             continue;
         }
+        let sg = slot.staged_gen.load(Ordering::Relaxed);
+        let smono = slot.staged_pub_mono_ns.load(Ordering::Relaxed);
+        let sseq = slot.staged_pub_seq.load(Ordering::Relaxed);
         let g = slot.gen.load(Ordering::Relaxed);
         let mono = slot.pub_mono_ns.load(Ordering::Relaxed);
         let pub_seq = slot.pub_seq.load(Ordering::Relaxed);
-        let committed = slot.committed.load(Ordering::Relaxed);
         let pg = slot.prev_gen.load(Ordering::Relaxed);
         let pmono = slot.prev_pub_mono_ns.load(Ordering::Relaxed);
         let pseq = slot.prev_pub_seq.load(Ordering::Relaxed);
-        let pcom = slot.prev_committed.load(Ordering::Relaxed);
         let p2g = slot.prev2_gen.load(Ordering::Relaxed);
         let p2mono = slot.prev2_pub_mono_ns.load(Ordering::Relaxed);
         let p2seq = slot.prev2_pub_seq.load(Ordering::Relaxed);
-        let p2com = slot.prev2_committed.load(Ordering::Relaxed);
         core::sync::atomic::fence(Ordering::Acquire);
         let s2 = slot.seq.load(Ordering::Acquire);
         if s1 == s2 {
-            if g == gen {
-                return Ok(Some((mono, pub_seq, committed != 0)));
+            if sg == gen {
+                return Ok(Some((smono, sseq, false)));
             }
-            if pg == gen && pcom != 0 {
+            if g == gen {
+                return Ok(Some((mono, pub_seq, true)));
+            }
+            if pg == gen {
                 return Ok(Some((pmono, pseq, true)));
             }
-            if p2g == gen && p2com != 0 {
+            if p2g == gen {
                 return Ok(Some((p2mono, p2seq, true)));
             }
             return Ok(None);
@@ -2294,18 +2245,18 @@ fn ensure_weight_hist_slot_with_registry_locked(
                         slot.len.store(0, Ordering::Relaxed);
                         slot.write_idx.store(0, Ordering::Relaxed);
                         slot.quota_active.store(0, Ordering::Relaxed);
-                        slot.staged_for_gen.store(0, Ordering::Relaxed);
-                        slot.staged_evicted_gen.store(0, Ordering::Relaxed);
-                        slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
-                        slot.staged_evicted_scale.store(0, Ordering::Relaxed);
-                        slot.staged_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
-                        slot.staged_evicted_pub_mono_valid
-                            .store(0, Ordering::Relaxed);
-                        slot.prior_evicted_gen.store(0, Ordering::Relaxed);
-                        slot.prior_prev_evicted_max.store(0, Ordering::Relaxed);
-                        slot.prior_evicted_scale.store(0, Ordering::Relaxed);
-                        slot.prior_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
-                        slot.prior_evicted_pub_mono_valid
+                        slot.staged_gen.store(0, Ordering::Relaxed);
+                        slot.staged_scale.store(0, Ordering::Relaxed);
+                        slot.prev_evicted_gen.store(0, Ordering::Relaxed);
+                        slot.prev_evicted_prev_max.store(0, Ordering::Relaxed);
+                        slot.prev_evicted_scale.store(0, Ordering::Relaxed);
+                        slot.prev_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
+                        slot.prev_evicted_pub_mono_valid.store(0, Ordering::Relaxed);
+                        slot.prev2_evicted_gen.store(0, Ordering::Relaxed);
+                        slot.prev2_evicted_prev_max.store(0, Ordering::Relaxed);
+                        slot.prev2_evicted_scale.store(0, Ordering::Relaxed);
+                        slot.prev2_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
+                        slot.prev2_evicted_pub_mono_valid
                             .store(0, Ordering::Relaxed);
                         for k in 0..WEIGHT_HIST_PER_CG_CAP {
                             slot.pub_mono_ns[k].store(0, Ordering::Relaxed);
@@ -2342,18 +2293,18 @@ fn ensure_weight_hist_slot_with_registry_locked(
         slot.len.store(0, Ordering::Relaxed);
         slot.write_idx.store(0, Ordering::Relaxed);
         slot.quota_active.store(0, Ordering::Relaxed);
-        slot.staged_for_gen.store(0, Ordering::Relaxed);
-        slot.staged_evicted_gen.store(0, Ordering::Relaxed);
-        slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
-        slot.staged_evicted_scale.store(0, Ordering::Relaxed);
-        slot.staged_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
-        slot.staged_evicted_pub_mono_valid
-            .store(0, Ordering::Relaxed);
-        slot.prior_evicted_gen.store(0, Ordering::Relaxed);
-        slot.prior_prev_evicted_max.store(0, Ordering::Relaxed);
-        slot.prior_evicted_scale.store(0, Ordering::Relaxed);
-        slot.prior_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
-        slot.prior_evicted_pub_mono_valid
+        slot.staged_gen.store(0, Ordering::Relaxed);
+        slot.staged_scale.store(0, Ordering::Relaxed);
+        slot.prev_evicted_gen.store(0, Ordering::Relaxed);
+        slot.prev_evicted_prev_max.store(0, Ordering::Relaxed);
+        slot.prev_evicted_scale.store(0, Ordering::Relaxed);
+        slot.prev_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
+        slot.prev_evicted_pub_mono_valid.store(0, Ordering::Relaxed);
+        slot.prev2_evicted_gen.store(0, Ordering::Relaxed);
+        slot.prev2_evicted_prev_max.store(0, Ordering::Relaxed);
+        slot.prev2_evicted_scale.store(0, Ordering::Relaxed);
+        slot.prev2_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
+        slot.prev2_evicted_pub_mono_valid
             .store(0, Ordering::Relaxed);
         for k in 0..WEIGHT_HIST_PER_CG_CAP {
             slot.pub_mono_ns[k].store(0, Ordering::Relaxed);
@@ -2435,157 +2386,106 @@ fn init_new_cgroup_slot_with_registry_locked(
     });
 }
 
-/// Record one per-cgroup hierarchical weight transition into `cgroup_id`'s
-/// dedicated slot (caller MUST hold `CPU_WEIGHT_PUBLISH_LOCK`), logging the
-/// exact overwritten ring entry and metadata into `WEIGHT_HIST_UNDO` so an
-/// aborted/unwinding publication restores history bit-for-bit (B10-M02 / C10-m2).
+/// Stage one per-cgroup hierarchical weight transition into `cgroup_id`'s
+/// double-buffered `(staged_gen, staged_scale)` slot without mutating ANY
+/// committed ring entry or shadow (`A27-3 / B27-05 / B27-02 / C27-M2`).
 fn record_weight_transition_locked(cgroup_id: CgroupId, gen: u64, new_scale: u64) {
-    let Some((slot_idx, was_new_slot)) =
-        ensure_weight_hist_slot_with_registry_locked(cgroup_id, None)
-    else {
+    let Some((slot_idx, _)) = ensure_weight_hist_slot_with_registry_locked(cgroup_id, None) else {
         WEIGHT_HIST_OVERFLOW_GEN.store(gen, Ordering::Release);
         return;
     };
-    let slot = &WEIGHT_HIST_SLOTS[slot_idx];
-    let cur_len = slot.len.load(Ordering::Relaxed) as usize;
-    let cur_write_idx = slot.write_idx.load(Ordering::Relaxed);
-    let pos = (cur_write_idx as usize) & (WEIGHT_HIST_PER_CG_CAP - 1);
-    let prev_gen = slot.gens[pos].load(Ordering::Relaxed);
-    let prev_scale = slot.scales[pos].load(Ordering::Relaxed);
-    let prev_pub_mono_ns = slot.pub_mono_ns[pos].load(Ordering::Relaxed);
-    let prev_pub_mono_valid = slot.pub_mono_valid[pos].load(Ordering::Relaxed);
-    let prev_evicted = slot.evicted_max_gen.load(Ordering::Relaxed);
-    let prev_staged_for_gen = slot.staged_for_gen.load(Ordering::Relaxed);
-    let prev_staged_evicted_gen = slot.staged_evicted_gen.load(Ordering::Relaxed);
-    let prev_staged_prev_evicted_max = slot.staged_prev_evicted_max.load(Ordering::Relaxed);
-    let prev_staged_evicted_scale = slot.staged_evicted_scale.load(Ordering::Relaxed);
-    let prev_staged_evicted_pub_mono_ns = slot.staged_evicted_pub_mono_ns.load(Ordering::Relaxed);
-    let prev_staged_evicted_pub_mono_valid =
-        slot.staged_evicted_pub_mono_valid.load(Ordering::Relaxed);
-    let prev_prior_evicted_gen = slot.prior_evicted_gen.load(Ordering::Relaxed);
-    let prev_prior_prev_evicted_max = slot.prior_prev_evicted_max.load(Ordering::Relaxed);
-    let prev_prior_evicted_scale = slot.prior_evicted_scale.load(Ordering::Relaxed);
-    let prev_prior_evicted_pub_mono_ns = slot.prior_evicted_pub_mono_ns.load(Ordering::Relaxed);
-    let prev_prior_evicted_pub_mono_valid =
-        slot.prior_evicted_pub_mono_valid.load(Ordering::Relaxed);
     {
-        let mut undo = WEIGHT_HIST_UNDO.lock();
-        if undo.len < MAX_CGROUPS {
-            let idx = undo.len;
-            undo.entries[idx] = WeightHistUndoEntry {
-                slot_idx: slot_idx as u16,
-                pos: pos as u8,
-                prev_len: cur_len as u8,
-                prev_write_idx: cur_write_idx,
-                was_new_slot,
-                prev_scale,
-                prev_gen,
-                prev_pub_mono_ns,
-                prev_pub_mono_valid,
-                prev_evicted_max_gen: prev_evicted,
-                prev_staged_for_gen,
-                prev_staged_evicted_gen,
-                prev_staged_prev_evicted_max,
-                prev_staged_evicted_scale,
-                prev_staged_evicted_pub_mono_ns,
-                prev_staged_evicted_pub_mono_valid,
-                prev_prior_evicted_gen,
-                prev_prior_prev_evicted_max,
-                prev_prior_evicted_scale,
-                prev_prior_evicted_pub_mono_ns,
-                prev_prior_evicted_pub_mono_valid,
-            };
-            undo.len = idx + 1;
+        let mut staged = WEIGHT_HIST_STAGED.lock();
+        if staged.len < MAX_CGROUPS {
+            let idx = staged.len;
+            staged.slot_indices[idx] = slot_idx as u16;
+            staged.len = idx + 1;
         }
     }
+    let slot = &WEIGHT_HIST_SLOTS[slot_idx];
     without_irqs_cgroup(|| {
         let s = slot.seq.load(Ordering::Acquire);
         slot.seq.store(s.wrapping_add(1), Ordering::Release);
         core::sync::atomic::fence(Ordering::Release);
-        if cur_len >= WEIGHT_HIST_PER_CG_CAP {
-            // Preserve any prior committed shadow (`T1`) in `prior_evicted_*`
-            // both while `T10` is staged AND after `T10` commits (until a
-            // subsequent wrap replaces it — `A24-4 / B24-06 / A25-6`).
-            if prev_staged_for_gen != 0 && prev_staged_evicted_gen != 0 {
-                slot.prior_evicted_gen
-                    .store(prev_staged_evicted_gen, Ordering::Relaxed);
-                slot.prior_prev_evicted_max
-                    .store(prev_staged_prev_evicted_max, Ordering::Relaxed);
-                slot.prior_evicted_scale
-                    .store(prev_staged_evicted_scale, Ordering::Relaxed);
-                slot.prior_evicted_pub_mono_ns
-                    .store(prev_staged_evicted_pub_mono_ns, Ordering::Relaxed);
-                slot.prior_evicted_pub_mono_valid
-                    .store(prev_staged_evicted_pub_mono_valid, Ordering::Relaxed);
-            } else {
-                slot.prior_evicted_gen.store(0, Ordering::Relaxed);
-                slot.prior_prev_evicted_max.store(0, Ordering::Relaxed);
-                slot.prior_evicted_scale.store(0, Ordering::Relaxed);
-                slot.prior_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
-                slot.prior_evicted_pub_mono_valid
-                    .store(0, Ordering::Relaxed);
-            }
-            slot.staged_for_gen.store(gen, Ordering::Relaxed);
-            slot.staged_evicted_gen.store(prev_gen, Ordering::Relaxed);
-            slot.staged_prev_evicted_max
-                .store(prev_evicted, Ordering::Relaxed);
-            slot.staged_evicted_scale
-                .store(prev_scale, Ordering::Relaxed);
-            slot.staged_evicted_pub_mono_ns
-                .store(prev_pub_mono_ns, Ordering::Relaxed);
-            slot.staged_evicted_pub_mono_valid
-                .store(prev_pub_mono_valid, Ordering::Relaxed);
-            if prev_gen > prev_evicted {
-                slot.evicted_max_gen.store(prev_gen, Ordering::Relaxed);
-            }
-        } else {
-            slot.prior_evicted_gen.store(0, Ordering::Relaxed);
-            slot.prior_prev_evicted_max.store(0, Ordering::Relaxed);
-            slot.prior_evicted_scale.store(0, Ordering::Relaxed);
-            slot.prior_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
-            slot.prior_evicted_pub_mono_valid
-                .store(0, Ordering::Relaxed);
-            slot.staged_for_gen.store(0, Ordering::Relaxed);
-            slot.staged_evicted_gen.store(0, Ordering::Relaxed);
-            slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
-            slot.staged_evicted_scale.store(0, Ordering::Relaxed);
-            slot.staged_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
-            slot.staged_evicted_pub_mono_valid
-                .store(0, Ordering::Relaxed);
-        }
-        slot.gens[pos].store(gen, Ordering::Relaxed);
-        slot.scales[pos].store(new_scale.min(u32::MAX as u64) as u32, Ordering::Relaxed);
-        slot.pub_mono_ns[pos].store(0, Ordering::Relaxed);
-        slot.pub_mono_valid[pos].store(0, Ordering::Relaxed);
-        slot.write_idx.store(
-            ((pos + 1) & (WEIGHT_HIST_PER_CG_CAP - 1)) as u8,
-            Ordering::Relaxed,
-        );
-        slot.len.store(
-            cur_len.saturating_add(1).min(WEIGHT_HIST_PER_CG_CAP) as u8,
-            Ordering::Relaxed,
-        );
+        slot.staged_gen.store(gen, Ordering::Relaxed);
+        slot.staged_scale
+            .store(new_scale.min(u32::MAX as u64) as u32, Ordering::Relaxed);
         slot.seq.store(s.wrapping_add(2), Ordering::Release);
     });
 }
 
-/// Backfill the committed `pub_mono_ns` directly onto every per-cgroup ring
-/// entry written during `published_gen` so per-cgroup transition timestamps
-/// remain permanently immune to global `WEIGHT_GEN_PUB_MONO` eviction by
-/// unrelated cgroup commits (`B25-04`).
-fn backfill_weight_hist_pub_mono_locked(published_gen: u64, pub_mono_ns: u64) {
-    let undo = WEIGHT_HIST_UNDO.lock();
-    for i in 0..undo.len {
-        let entry = undo.entries[i];
-        let slot = &WEIGHT_HIST_SLOTS[entry.slot_idx as usize];
-        let pos = entry.pos as usize;
+/// Atomically promote every Phase-1 staged transition into its per-cgroup
+/// committed ring with `pub_mono_ns` (`pub_mono_valid = 1`), preserving two
+/// committed-evicted shadows (`prev_evicted_*`, `prev2_evicted_*`) across
+/// commit BEFORE exposing global committed state (`B25-04 / B26-04 / A27-3`).
+fn commit_weight_hist_staged_locked(published_gen: u64, pub_mono_ns: u64) {
+    let staged = WEIGHT_HIST_STAGED.lock();
+    for i in 0..staged.len {
+        let slot = &WEIGHT_HIST_SLOTS[staged.slot_indices[i] as usize];
         without_irqs_cgroup(|| {
-            if slot.gens[pos].load(Ordering::Relaxed) == published_gen {
+            if slot.staged_gen.load(Ordering::Relaxed) == published_gen {
                 let s = slot.seq.load(Ordering::Acquire);
                 slot.seq.store(s.wrapping_add(1), Ordering::Release);
                 core::sync::atomic::fence(Ordering::Release);
+                let new_scale = slot.staged_scale.load(Ordering::Relaxed);
+                let cur_len = slot.len.load(Ordering::Relaxed) as usize;
+                let cur_write_idx = slot.write_idx.load(Ordering::Relaxed);
+                let pos = (cur_write_idx as usize) & (WEIGHT_HIST_PER_CG_CAP - 1);
+                if cur_len >= WEIGHT_HIST_PER_CG_CAP {
+                    let displaced_gen = slot.gens[pos].load(Ordering::Relaxed);
+                    let displaced_scale = slot.scales[pos].load(Ordering::Relaxed);
+                    let displaced_mono = slot.pub_mono_ns[pos].load(Ordering::Relaxed);
+                    let displaced_valid = slot.pub_mono_valid[pos].load(Ordering::Relaxed);
+                    let old_evicted_max = slot.evicted_max_gen.load(Ordering::Relaxed);
+                    let old_prev_gen = slot.prev_evicted_gen.load(Ordering::Relaxed);
+                    if old_prev_gen != 0 {
+                        slot.prev2_evicted_gen
+                            .store(old_prev_gen, Ordering::Relaxed);
+                        slot.prev2_evicted_prev_max.store(
+                            slot.prev_evicted_prev_max.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                        slot.prev2_evicted_scale.store(
+                            slot.prev_evicted_scale.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                        slot.prev2_evicted_pub_mono_ns.store(
+                            slot.prev_evicted_pub_mono_ns.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                        slot.prev2_evicted_pub_mono_valid.store(
+                            slot.prev_evicted_pub_mono_valid.load(Ordering::Relaxed),
+                            Ordering::Relaxed,
+                        );
+                    }
+                    slot.prev_evicted_gen
+                        .store(displaced_gen, Ordering::Relaxed);
+                    slot.prev_evicted_prev_max
+                        .store(old_evicted_max, Ordering::Relaxed);
+                    slot.prev_evicted_scale
+                        .store(displaced_scale, Ordering::Relaxed);
+                    slot.prev_evicted_pub_mono_ns
+                        .store(displaced_mono, Ordering::Relaxed);
+                    slot.prev_evicted_pub_mono_valid
+                        .store(displaced_valid, Ordering::Relaxed);
+                    if displaced_gen > old_evicted_max {
+                        slot.evicted_max_gen.store(displaced_gen, Ordering::Relaxed);
+                    }
+                }
+                slot.gens[pos].store(published_gen, Ordering::Relaxed);
+                slot.scales[pos].store(new_scale, Ordering::Relaxed);
                 slot.pub_mono_ns[pos].store(pub_mono_ns, Ordering::Relaxed);
                 slot.pub_mono_valid[pos].store(1, Ordering::Relaxed);
+                slot.write_idx.store(
+                    ((pos + 1) & (WEIGHT_HIST_PER_CG_CAP - 1)) as u8,
+                    Ordering::Relaxed,
+                );
+                slot.len.store(
+                    cur_len.saturating_add(1).min(WEIGHT_HIST_PER_CG_CAP) as u8,
+                    Ordering::Relaxed,
+                );
+                slot.staged_gen.store(0, Ordering::Relaxed);
+                slot.staged_scale.store(0, Ordering::Relaxed);
                 slot.seq.store(s.wrapping_add(2), Ordering::Release);
             }
         });
@@ -2593,58 +2493,22 @@ fn backfill_weight_hist_pub_mono_locked(published_gen: u64, pub_mono_ns: u64) {
 }
 
 fn clear_weight_hist_undo_locked() {
-    // Keep BOTH `staged_evicted_*` AND `prior_evicted_*` shadows intact after
-    // commit so pre-sample buffered segments flushing in or after Phase 2 never
-    // lose `T1` on a successful `T10` wrap (`A22-2 / A25-6`).
-    WEIGHT_HIST_UNDO.lock().len = 0;
+    WEIGHT_HIST_STAGED.lock().len = 0;
 }
 
-/// Restore every `WEIGHT_HIST_SLOTS` ring entry (including previously committed
-/// primary and secondary shadow fields) mutated during an aborted Phase-1
-/// publication (caller MUST hold `CPU_WEIGHT_PUBLISH_LOCK` — `B10-M02 /
-/// C10-m2 / B23-06 / A24-4 / B24-06 / A25-6`).
+/// Discard every tentative Phase-1 `(staged_gen, staged_scale)` entry on abort
+/// (committed ring & shadows were NEVER mutated — `A27-3 / B27-05 / C27-M2`).
 fn rollback_weight_hist_undo_locked() {
-    let mut undo = WEIGHT_HIST_UNDO.lock();
-    while undo.len > 0 {
-        undo.len -= 1;
-        let entry = undo.entries[undo.len];
-        let slot = &WEIGHT_HIST_SLOTS[entry.slot_idx as usize];
+    let mut staged = WEIGHT_HIST_STAGED.lock();
+    while staged.len > 0 {
+        staged.len -= 1;
+        let slot = &WEIGHT_HIST_SLOTS[staged.slot_indices[staged.len] as usize];
         without_irqs_cgroup(|| {
             let s = slot.seq.load(Ordering::Acquire);
             slot.seq.store(s.wrapping_add(1), Ordering::Release);
             core::sync::atomic::fence(Ordering::Release);
-            slot.gens[entry.pos as usize].store(entry.prev_gen, Ordering::Relaxed);
-            slot.scales[entry.pos as usize].store(entry.prev_scale, Ordering::Relaxed);
-            slot.pub_mono_ns[entry.pos as usize].store(entry.prev_pub_mono_ns, Ordering::Relaxed);
-            slot.pub_mono_valid[entry.pos as usize]
-                .store(entry.prev_pub_mono_valid, Ordering::Relaxed);
-            slot.len.store(entry.prev_len, Ordering::Relaxed);
-            slot.write_idx
-                .store(entry.prev_write_idx, Ordering::Relaxed);
-            slot.evicted_max_gen
-                .store(entry.prev_evicted_max_gen, Ordering::Relaxed);
-            slot.staged_for_gen
-                .store(entry.prev_staged_for_gen, Ordering::Relaxed);
-            slot.staged_evicted_gen
-                .store(entry.prev_staged_evicted_gen, Ordering::Relaxed);
-            slot.staged_prev_evicted_max
-                .store(entry.prev_staged_prev_evicted_max, Ordering::Relaxed);
-            slot.staged_evicted_scale
-                .store(entry.prev_staged_evicted_scale, Ordering::Relaxed);
-            slot.staged_evicted_pub_mono_ns
-                .store(entry.prev_staged_evicted_pub_mono_ns, Ordering::Relaxed);
-            slot.staged_evicted_pub_mono_valid
-                .store(entry.prev_staged_evicted_pub_mono_valid, Ordering::Relaxed);
-            slot.prior_evicted_gen
-                .store(entry.prev_prior_evicted_gen, Ordering::Relaxed);
-            slot.prior_prev_evicted_max
-                .store(entry.prev_prior_prev_evicted_max, Ordering::Relaxed);
-            slot.prior_evicted_scale
-                .store(entry.prev_prior_evicted_scale, Ordering::Relaxed);
-            slot.prior_evicted_pub_mono_ns
-                .store(entry.prev_prior_evicted_pub_mono_ns, Ordering::Relaxed);
-            slot.prior_evicted_pub_mono_valid
-                .store(entry.prev_prior_evicted_pub_mono_valid, Ordering::Relaxed);
+            slot.staged_gen.store(0, Ordering::Relaxed);
+            slot.staged_scale.store(0, Ordering::Relaxed);
             slot.seq.store(s.wrapping_add(2), Ordering::Release);
         });
     }
@@ -2681,18 +2545,18 @@ fn retire_cgroup_weight_history_locked(cgroup_id: CgroupId) {
                     slot.len.store(0, Ordering::Relaxed);
                     slot.write_idx.store(0, Ordering::Relaxed);
                     slot.quota_active.store(0, Ordering::Relaxed);
-                    slot.staged_for_gen.store(0, Ordering::Relaxed);
-                    slot.staged_evicted_gen.store(0, Ordering::Relaxed);
-                    slot.staged_prev_evicted_max.store(0, Ordering::Relaxed);
-                    slot.staged_evicted_scale.store(0, Ordering::Relaxed);
-                    slot.staged_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
-                    slot.staged_evicted_pub_mono_valid
-                        .store(0, Ordering::Relaxed);
-                    slot.prior_evicted_gen.store(0, Ordering::Relaxed);
-                    slot.prior_prev_evicted_max.store(0, Ordering::Relaxed);
-                    slot.prior_evicted_scale.store(0, Ordering::Relaxed);
-                    slot.prior_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
-                    slot.prior_evicted_pub_mono_valid
+                    slot.staged_gen.store(0, Ordering::Relaxed);
+                    slot.staged_scale.store(0, Ordering::Relaxed);
+                    slot.prev_evicted_gen.store(0, Ordering::Relaxed);
+                    slot.prev_evicted_prev_max.store(0, Ordering::Relaxed);
+                    slot.prev_evicted_scale.store(0, Ordering::Relaxed);
+                    slot.prev_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
+                    slot.prev_evicted_pub_mono_valid.store(0, Ordering::Relaxed);
+                    slot.prev2_evicted_gen.store(0, Ordering::Relaxed);
+                    slot.prev2_evicted_prev_max.store(0, Ordering::Relaxed);
+                    slot.prev2_evicted_scale.store(0, Ordering::Relaxed);
+                    slot.prev2_evicted_pub_mono_ns.store(0, Ordering::Relaxed);
+                    slot.prev2_evicted_pub_mono_valid
                         .store(0, Ordering::Relaxed);
                     for k in 0..WEIGHT_HIST_PER_CG_CAP {
                         slot.pub_mono_ns[k].store(0, Ordering::Relaxed);
@@ -2816,7 +2680,7 @@ pub fn try_collect_weight_transitions_via_registry_after(
         };
         idx
     };
-    collect_weight_transitions_from_slot(slot_idx, cgroup_id, after_gen, up_to_gen, out, true, 64)
+    collect_weight_transitions_from_slot(slot_idx, cgroup_id, after_gen, up_to_gen, out, true, 0)
 }
 
 fn collect_weight_transitions_from_slot(
@@ -2828,8 +2692,18 @@ fn collect_weight_transitions_from_slot(
     prefer_slot_mono: bool,
     max_slot_retries: usize,
 ) -> Result<(usize, bool), ()> {
+    // When `max_slot_retries == 0` (exhausted-pool fallback), read under a
+    // standard deadlock-free seqlock loop (`A27-4`): every writer of `slot.seq`
+    // executes pure non-panicking atomic stores inside `without_irqs_cgroup`
+    // with zero nested locks or callbacks, so termination on SMP is guaranteed
+    // without stale-weight fallback.
     let slot = &WEIGHT_HIST_SLOTS[slot_idx];
-    for _ in 0..max_slot_retries.max(1) {
+    let mut attempts = 0usize;
+    loop {
+        if max_slot_retries != 0 && attempts >= max_slot_retries {
+            return Err(());
+        }
+        attempts += 1;
         let s1 = slot.seq.load(Ordering::Acquire);
         if (s1 & 1) != 0 {
             core::hint::spin_loop();
@@ -2837,17 +2711,16 @@ fn collect_weight_transitions_from_slot(
         }
         let cid = slot.cgroup_id.load(Ordering::Relaxed);
         let evicted_max = slot.evicted_max_gen.load(Ordering::Relaxed);
-        let staged_for_gen = slot.staged_for_gen.load(Ordering::Relaxed);
-        let staged_evicted_gen = slot.staged_evicted_gen.load(Ordering::Relaxed);
-        let staged_prev_evicted_max = slot.staged_prev_evicted_max.load(Ordering::Relaxed);
-        let staged_evicted_scale = slot.staged_evicted_scale.load(Ordering::Relaxed);
-        let staged_evicted_mono = slot.staged_evicted_pub_mono_ns.load(Ordering::Relaxed);
-        let staged_evicted_mono_valid = slot.staged_evicted_pub_mono_valid.load(Ordering::Relaxed);
-        let prior_evicted_gen = slot.prior_evicted_gen.load(Ordering::Relaxed);
-        let prior_prev_evicted_max = slot.prior_prev_evicted_max.load(Ordering::Relaxed);
-        let prior_evicted_scale = slot.prior_evicted_scale.load(Ordering::Relaxed);
-        let prior_evicted_mono = slot.prior_evicted_pub_mono_ns.load(Ordering::Relaxed);
-        let prior_evicted_mono_valid = slot.prior_evicted_pub_mono_valid.load(Ordering::Relaxed);
+        let prev_evicted_gen = slot.prev_evicted_gen.load(Ordering::Relaxed);
+        let prev_evicted_prev_max = slot.prev_evicted_prev_max.load(Ordering::Relaxed);
+        let prev_evicted_scale = slot.prev_evicted_scale.load(Ordering::Relaxed);
+        let prev_evicted_mono = slot.prev_evicted_pub_mono_ns.load(Ordering::Relaxed);
+        let prev_evicted_mono_valid = slot.prev_evicted_pub_mono_valid.load(Ordering::Relaxed);
+        let prev2_evicted_gen = slot.prev2_evicted_gen.load(Ordering::Relaxed);
+        let prev2_evicted_prev_max = slot.prev2_evicted_prev_max.load(Ordering::Relaxed);
+        let prev2_evicted_scale = slot.prev2_evicted_scale.load(Ordering::Relaxed);
+        let prev2_evicted_mono = slot.prev2_evicted_pub_mono_ns.load(Ordering::Relaxed);
+        let prev2_evicted_mono_valid = slot.prev2_evicted_pub_mono_valid.load(Ordering::Relaxed);
         let len = slot.len.load(Ordering::Relaxed);
         let write_idx = slot.write_idx.load(Ordering::Relaxed);
         let mut gens = [0u64; WEIGHT_HIST_PER_CG_CAP];
@@ -2868,14 +2741,14 @@ fn collect_weight_transitions_from_slot(
         if cid != cgroup_id {
             return Err(());
         }
-        // Preserve BOTH `staged_evicted_*` (`T2`) AND `prior_evicted_*` (`T1`)
-        // across staging AND commit (`B21-03 / A22-2 / A24-4 / B24-06 / A25-6`).
-        let has_shadow = staged_for_gen != 0 && staged_evicted_gen != 0;
-        let has_prior_shadow = has_shadow && prior_evicted_gen != 0;
-        let effective_evicted_max = if has_prior_shadow {
-            prior_prev_evicted_max
-        } else if has_shadow {
-            staged_prev_evicted_max
+        // Committed ring + two committed-evicted shadows (`T1`, `T2`, `T3..T10`),
+        // NEVER mutated during tentative staging (`A27-3 / B27-05 / C27-M2`).
+        let has_prev = prev_evicted_gen != 0;
+        let has_prev2 = has_prev && prev2_evicted_gen != 0;
+        let effective_evicted_max = if has_prev2 {
+            prev2_evicted_prev_max
+        } else if has_prev {
+            prev_evicted_prev_max
         } else {
             evicted_max
         };
@@ -2896,18 +2769,18 @@ fn collect_weight_transitions_from_slot(
                 Err(()) => Err(()),
             }
         };
-        if has_prior_shadow && prior_evicted_gen > after_gen && prior_evicted_gen <= up_to_gen {
+        if has_prev2 && prev2_evicted_gen > after_gen && prev2_evicted_gen <= up_to_gen {
             match resolve_mono(
-                prior_evicted_gen,
-                prior_evicted_mono,
-                prior_evicted_mono_valid,
+                prev2_evicted_gen,
+                prev2_evicted_mono,
+                prev2_evicted_mono_valid,
             )? {
                 Some(mono) => {
                     if count < out.len() {
                         out[count] = WeightTransition {
-                            gen: prior_evicted_gen,
+                            gen: prev2_evicted_gen,
                             pub_mono_ns: mono,
-                            new_scale: prior_evicted_scale as u64,
+                            new_scale: prev2_evicted_scale as u64,
                         };
                         count += 1;
                     } else {
@@ -2919,18 +2792,14 @@ fn collect_weight_transitions_from_slot(
                 }
             }
         }
-        if has_shadow && staged_evicted_gen > after_gen && staged_evicted_gen <= up_to_gen {
-            match resolve_mono(
-                staged_evicted_gen,
-                staged_evicted_mono,
-                staged_evicted_mono_valid,
-            )? {
+        if has_prev && prev_evicted_gen > after_gen && prev_evicted_gen <= up_to_gen {
+            match resolve_mono(prev_evicted_gen, prev_evicted_mono, prev_evicted_mono_valid)? {
                 Some(mono) => {
                     if count < out.len() {
                         out[count] = WeightTransition {
-                            gen: staged_evicted_gen,
+                            gen: prev_evicted_gen,
                             pub_mono_ns: mono,
-                            new_scale: staged_evicted_scale as u64,
+                            new_scale: prev_evicted_scale as u64,
                         };
                         count += 1;
                     } else {
@@ -2966,7 +2835,6 @@ fn collect_weight_transitions_from_slot(
         }
         return Ok((count, complete));
     }
-    Err(())
 }
 
 pub fn collect_weight_transitions_after(
@@ -3003,11 +2871,12 @@ pub fn weight_transition_scale_at_gen(
             continue;
         }
         let cid = slot.cgroup_id.load(Ordering::Relaxed);
-        let staged_for_gen = slot.staged_for_gen.load(Ordering::Relaxed);
-        let staged_evicted_gen = slot.staged_evicted_gen.load(Ordering::Relaxed);
-        let staged_evicted_scale = slot.staged_evicted_scale.load(Ordering::Relaxed);
-        let prior_evicted_gen = slot.prior_evicted_gen.load(Ordering::Relaxed);
-        let prior_evicted_scale = slot.prior_evicted_scale.load(Ordering::Relaxed);
+        let staged_gen = slot.staged_gen.load(Ordering::Relaxed);
+        let staged_scale = slot.staged_scale.load(Ordering::Relaxed);
+        let prev_evicted_gen = slot.prev_evicted_gen.load(Ordering::Relaxed);
+        let prev_evicted_scale = slot.prev_evicted_scale.load(Ordering::Relaxed);
+        let prev2_evicted_gen = slot.prev2_evicted_gen.load(Ordering::Relaxed);
+        let prev2_evicted_scale = slot.prev2_evicted_scale.load(Ordering::Relaxed);
         let len = slot.len.load(Ordering::Relaxed);
         let write_idx = slot.write_idx.load(Ordering::Relaxed);
         let mut gens = [0u64; WEIGHT_HIST_PER_CG_CAP];
@@ -3024,11 +2893,14 @@ pub fn weight_transition_scale_at_gen(
         if cid != cgroup_id {
             return Err(());
         }
-        if staged_for_gen != 0 && staged_evicted_gen == target_gen {
-            return Ok(Some(staged_evicted_scale as u64));
+        if staged_gen == target_gen {
+            return Ok(Some(staged_scale as u64));
         }
-        if staged_for_gen != 0 && prior_evicted_gen == target_gen {
-            return Ok(Some(prior_evicted_scale as u64));
+        if prev_evicted_gen == target_gen {
+            return Ok(Some(prev_evicted_scale as u64));
+        }
+        if prev2_evicted_gen == target_gen {
+            return Ok(Some(prev2_evicted_scale as u64));
         }
         let stored = (len as usize).min(WEIGHT_HIST_PER_CG_CAP);
         let oldest =
@@ -6008,16 +5880,26 @@ impl CgroupNode {
     /// * `InvalidLimit` - Value is invalid (e.g., zero weight/period)
     /// Apply limits to this cgroup node (production entry point sampling live clocks).
     pub fn set_limit(&self, updated: CgroupLimits) -> Result<(), CgroupError> {
-        self.set_limit_with_clock(updated, || {
-            (
-                crate::time::monotonic_ns(),
-                crate::time::get_ticks().saturating_mul(1_000_000),
-            )
-        })
+        self.set_limit_with_clock_internal(
+            updated,
+            || {
+                (
+                    crate::time::monotonic_ns(),
+                    crate::time::get_ticks().saturating_mul(1_000_000),
+                )
+            },
+            || {},
+            || {},
+            || {},
+            || {},
+        )
     }
 
     /// Apply limits with an injected `(now_mono_ns, now_budget_ns)` clock for
-    /// deterministic live-weight-boundary testing (A4-MAJOR-03).
+    /// deterministic live-weight-boundary testing (A4-MAJOR-03). Restricted to
+    /// test/hosted builds so production bare-metal `sample_clock()` is provably
+    /// non-reentrant `monotonic_ns()` under `without_irqs_cgroup` (`A27-1`).
+    #[cfg(any(test, feature = "host_harness"))]
     pub fn set_limit_with_clock(
         &self,
         updated: CgroupLimits,
@@ -6030,7 +5912,7 @@ impl CgroupNode {
     /// publishing generation and storing `cpu_weight_atomic`, BEFORE Phase 1
     /// writes transition records and advances `CGROUP_WEIGHT_COMMITTED_GEN`
     /// (A7-MAJOR-01 / B7-01 / C7-M1).
-    #[cfg(not(target_os = "none"))]
+    #[cfg(any(test, feature = "host_harness"))]
     pub fn set_limit_with_clock_and_hook(
         &self,
         updated: CgroupLimits,
@@ -6051,7 +5933,7 @@ impl CgroupNode {
     /// `on_after_sample_before_commit` (after `sample_clock()` returns
     /// `pub_mono_ns`, BEFORE `WEIGHT_GEN_PUB_MONO` and
     /// `CGROUP_WEIGHT_COMMITTED_GEN` are published — A8-MAJOR-01 / B8-01 / C8-M3).
-    #[cfg(not(target_os = "none"))]
+    #[cfg(any(test, feature = "host_harness"))]
     pub fn set_limit_with_clock_and_hooks(
         &self,
         updated: CgroupLimits,
@@ -6230,7 +6112,6 @@ impl CgroupNode {
             prev_com_gen: u64,
             aborted_gen: u64,
             aborted_pub_seq: u64,
-            prev_pub_mono: Option<PrevWeightGenPubMono>,
             active: bool,
         }
         impl Drop for WeightPubRollbackGuard<'_> {
@@ -6239,26 +6120,12 @@ impl CgroupNode {
                     self.node
                         .cpu_weight_atomic
                         .store(self.prev_weight, Ordering::Release);
-                    // Blocking `limits.lock()` is deadlock-free here because
-                    // `limits` was already dropped before Phase 1 / test hooks
-                    // (strict order: `CPU_WEIGHT_PUBLISH_LOCK` -> `self.limits`),
-                    // guaranteeing exact `Option<u32>` restoration (B10-M02 / C10-m2).
                     {
                         let mut limits = self.node.limits.lock();
                         limits.cpu_weight = self.prev_limits_weight;
                     }
-                    // Bit-for-bit restore of every overwritten `WEIGHT_HIST_SLOTS`
-                    // ring entry, `write_idx`, `len`, and `evicted_max_gen` plus
-                    // previous `WEIGHT_GEN_PUB_MONO` ring slot contents (B10-M02 /
-                    // B11-05 / C10-m2).
                     rollback_weight_hist_undo_locked();
-                    if let Some(prev) = self.prev_pub_mono {
-                        restore_weight_gen_pub_mono_locked(
-                            self.aborted_gen,
-                            self.aborted_pub_seq,
-                            prev,
-                        );
-                    }
+                    clear_staged_weight_gen_pub_mono_locked(self.aborted_gen, self.aborted_pub_seq);
                     // Advance `CGROUP_WEIGHT_PUB_SEQ` BEFORE exposing the
                     // restored quiescent `CGROUP_WEIGHT_PUBLISHING_GEN` (and
                     // clearing `PUBLISHING_ROOT_CGROUP_ID`) so NO reader that
@@ -6271,6 +6138,17 @@ impl CgroupNode {
                         Ordering::Acquire,
                         |s| Some(s.wrapping_add(1).max(1)),
                     );
+                    #[cfg(test)]
+                    {
+                        ROLLBACK_BEFORE_RESTORE_PUB_SEQ.store(
+                            CGROUP_WEIGHT_PUB_SEQ.load(Ordering::Acquire),
+                            Ordering::Release,
+                        );
+                        ROLLBACK_BEFORE_RESTORE_PUB_GEN.store(
+                            CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire),
+                            Ordering::Release,
+                        );
+                    }
                     CGROUP_WEIGHT_COMMIT_STAGE.store(0, Ordering::Release);
                     CGROUP_WEIGHT_ACTIVE_PUB_SEQ.store(0, Ordering::Release);
                     PUBLISHING_ROOT_CGROUP_ID.store(0, Ordering::Release);
@@ -6310,7 +6188,6 @@ impl CgroupNode {
                 prev_com_gen: 1,
                 aborted_gen: 0,
                 aborted_pub_seq: 0,
-                prev_pub_mono: None,
                 active: false,
             };
             {
@@ -6402,7 +6279,6 @@ impl CgroupNode {
                     pub_seq,
                     &mut sample_clock,
                     on_after_sample_before_commit,
-                    &mut pub_rollback.prev_pub_mono,
                     &mut pub_rollback.active,
                 );
             }
@@ -11536,15 +11412,13 @@ fn reconcile_subtree_after_weight_change_locked(
     pub_seq: u64,
     sample_clock: &mut impl FnMut() -> (u64, u64),
     on_after_sample_before_commit: impl FnOnce(),
-    prev_pub_mono_out: &mut Option<PrevWeightGenPubMono>,
     rollback_active: &mut bool,
 ) -> u64 {
     const CG_BATCH: usize = 32;
     const PID_BATCH: usize = 64;
-    // Phase 1: publish per-cgroup transition records into dedicated slots
-    // BEFORE advancing `CGROUP_WEIGHT_COMMITTED_GEN`. Uses
-    // `collect_registered_subtree_ids_batch` so tentatively-deleted nodes whose
-    // deletion may roll back still receive Phase-1 records (B11-01).
+    // Phase 1: stage per-cgroup transition records into each slot's dedicated
+    // `(staged_gen, staged_scale)` without touching ANY committed ring entry
+    // (`A27-3 / B27-05 / C27-M2`).
     {
         let mut cg_cursor = None;
         let mut cg_ids = [0u64; CG_BATCH];
@@ -11565,31 +11439,36 @@ fn reconcile_subtree_after_weight_change_locked(
         }
     }
 
-    // Commit point: enter commit-stage, sample `(pub_mono_ns, pub_budget_ns)`,
-    // and publish the staged (uncommitted) timestamp in one short IRQ-disabled
-    // critical section with zero nested locks, saving the prior ring slot so
-    // an abort restores any collided `g - 256` committed entry bit-for-bit
-    // (A8-MAJOR-01 / A10-MAJOR-02..03 / B10-04..05 / B11-05 / C10-M2..M3).
-    let ((pub_mono_ns, pub_budget_ns), prev_slot) = without_irqs_cgroup(|| {
+    // Commit point: enter commit-stage, record publisher context token, sample
+    // `(pub_mono_ns, pub_budget_ns)`, and publish the double-buffered staged
+    // timestamp in one short IRQ-disabled critical section with zero nested
+    // locks (`A8-MAJOR-01 / B10-04..05 / A27-1 / A27-3`).
+    struct SampleOwnerGuard;
+    impl Drop for SampleOwnerGuard {
+        fn drop(&mut self) {
+            CGROUP_WEIGHT_SAMPLE_OWNER.store(0, Ordering::Release);
+        }
+    }
+    let (pub_mono_ns, pub_budget_ns) = without_irqs_cgroup(|| {
+        CGROUP_WEIGHT_SAMPLE_OWNER.store(current_weight_sample_owner_token(), Ordering::Release);
+        let _owner_guard = SampleOwnerGuard;
         CGROUP_WEIGHT_ACTIVE_PUB_SEQ.store(pub_seq, Ordering::Release);
         CGROUP_WEIGHT_COMMIT_STAGE.store(published_gen, Ordering::Release);
         let sampled = sample_clock();
-        let prev = record_weight_gen_pub_mono_locked(published_gen, sampled.0, pub_seq, false);
-        (sampled, prev)
+        record_weight_gen_pub_mono_locked(published_gen, sampled.0, pub_seq, false);
+        sampled
     });
-    *prev_pub_mono_out = Some(prev_slot);
     on_after_sample_before_commit();
-    // Backfill per-slot committed `pub_mono_ns` BEFORE exposing global
-    // `committed = true` so the gap between committed timestamp publication
-    // and `CGROUP_WEIGHT_COMMITTED_GEN` is minimized to one store and every
-    // per-slot timestamp is immediately valid upon commit (`B25-04 / B26-04`).
-    backfill_weight_hist_pub_mono_locked(published_gen, pub_mono_ns);
-    let _ = record_weight_gen_pub_mono_locked(published_gen, pub_mono_ns, pub_seq, true);
+    // Commit double-buffered staged per-slot transitions (with `pub_mono_ns`)
+    // BEFORE exposing global committed state so committed history is atomic
+    // and never suffers reversible tentative eviction (`B25-04 / B26-04 / A27-3`).
+    commit_weight_hist_staged_locked(published_gen, pub_mono_ns);
+    record_weight_gen_pub_mono_locked(published_gen, pub_mono_ns, pub_seq, true);
     CGROUP_WEIGHT_COMMITTED_GEN.store(published_gen, Ordering::Release);
     PUBLISHING_ROOT_CGROUP_ID.store(0, Ordering::Release);
     CGROUP_WEIGHT_COMMIT_STAGE.store(0, Ordering::Release);
     CGROUP_WEIGHT_ACTIVE_PUB_SEQ.store(0, Ordering::Release);
-    // Publication committed cleanly; disarm unwind rollback guard and clear undo log (C9-m3 / C10-m2).
+    // Publication committed cleanly; disarm unwind rollback guard and clear staged log (C9-m3 / C10-m2).
     *rollback_active = false;
     clear_weight_hist_undo_locked();
 
@@ -15979,6 +15858,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn delete_cgroup_reparents_page_cache_and_shared_anon_without_underflow() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         init();
         let _ = mem_unpin_underflow_take();
