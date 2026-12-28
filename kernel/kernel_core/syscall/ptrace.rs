@@ -1810,16 +1810,8 @@ fn poke_tracee_word(
 
 /// Resolve an executable file byte offset (`uprobe` offset) for `binary_path`
 /// into a live user virtual address inside `target_pid` by validating
-/// `proc.exe_path` and inspecting both demand-loaded and eagerly-loaded ELF
-/// segments (P1-3).
-pub(crate) fn resolve_uprobe_user_va_for_pid(
-    target_pid: ProcessId,
-    binary_path: &str,
-    file_offset: u64,
-) -> Option<u64> {
-    resolve_uprobe_user_va_for_pid_gen(target_pid, binary_path, file_offset, None)
-}
-
+/// `proc.exe_path`, optional `(pid_gen, mm_exec_gen)` identity, and inspecting
+/// both demand-loaded and eagerly-loaded ELF segments (P1-3 / A16-M6).
 pub(crate) fn resolve_uprobe_user_va_for_pid_gen(
     target_pid: ProcessId,
     binary_path: &str,
@@ -1905,34 +1897,6 @@ pub(crate) fn resolve_uprobe_user_va_for_pid_gen(
 /// update + `0xCC` patching inside a single leaf `(IF=0) slot.step_lock` critical
 /// section while `Process -> MmState -> AS_PT_LOCK` excludes concurrent `fork`,
 /// `munmap`, `mremap`, `execve`, and `exit`.
-pub(crate) fn patch_user_uprobe_byte_cow<F>(
-    target_pid: ProcessId,
-    user_va: u64,
-    new_byte: Option<u8>,
-    expected_existing_byte: Option<u8>,
-    force_cow_restore: bool,
-    on_atomic_commit: F,
-) -> Result<(u8, u64), SyscallError>
-where
-    F: FnMut(
-        u8,
-        u64,
-        u64,
-        &mut dyn FnMut() -> Result<(), SyscallError>,
-    ) -> Result<(), SyscallError>,
-{
-    patch_user_uprobe_byte_cow_for_gen(
-        target_pid,
-        user_va,
-        new_byte,
-        expected_existing_byte,
-        force_cow_restore,
-        None,
-        on_atomic_commit,
-    )
-}
-
-#[cfg(target_os = "none")]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn patch_user_uprobe_byte_cow_for_gen<F>(
     target_pid: ProcessId,
