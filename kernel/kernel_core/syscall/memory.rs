@@ -3006,8 +3006,11 @@ pub(super) fn sys_brk(addr: usize) -> SyscallResult {
         // brk_in_progress. This closes the TOCTOU window where a CLONE_VM sibling's
         // sys_mmap could race between the old two-lock sequence.
         if new_top_val > old_top_val {
-            // Check for overlap with existing mmap regions (O(log N) VMA tree probe).
-            if mm.has_vma_overlap(old_top_val, new_top_val) {
+            // Check for overlap with existing mmap regions or recorded ELF /
+            // dynamic-linker PT_LOAD segments (including unfaulted demand BSS).
+            if mm.has_vma_overlap(old_top_val, new_top_val)
+                || mm.has_elf_segment_overlap(old_top_val, new_top_val)
+            {
                 // Overlap detected - return current brk unchanged (Linux semantics)
                 return Ok(old_brk_val);
             }
@@ -5505,7 +5508,7 @@ fn mmap_attach_shared_backing_slice_inner(
             if rlim_as != crate::process::RLIM_INFINITY {
                 let current_as = mm
                     .vm_charged_bytes
-                    .saturating_add(mm.elf_charged_bytes)
+                    .saturating_add(mm.elf_as_bytes())
                     .saturating_add(length_aligned as u64);
                 if current_as > rlim_as {
                     return Err(SyscallError::ENOMEM);
@@ -5645,7 +5648,7 @@ pub(super) fn sys_mmap_4k_anon_fast_on_cpu(cpu: usize, pid: ProcessId) -> Option
         if rlim_as != crate::process::RLIM_INFINITY {
             let current_as = mm
                 .vm_charged_bytes
-                .saturating_add(mm.elf_charged_bytes)
+                .saturating_add(mm.elf_as_bytes())
                 .saturating_add(LENGTH as u64);
             if current_as > rlim_as {
                 return Some(Err(SyscallError::ENOMEM));
@@ -6511,7 +6514,7 @@ pub(super) fn sys_mmap(
         if rlim_as != crate::process::RLIM_INFINITY {
             let current_as = mm
                 .vm_charged_bytes
-                .saturating_add(mm.elf_charged_bytes)
+                .saturating_add(mm.elf_as_bytes())
                 .saturating_add(length_aligned as u64);
             if current_as > rlim_as {
                 return Err(SyscallError::ENOMEM);
@@ -11967,7 +11970,7 @@ fn sys_mremap_shared_file(
                 if rlim_as != crate::process::RLIM_INFINITY {
                     let projected_as = mm
                         .vm_charged_bytes
-                        .saturating_add(mm.elf_charged_bytes)
+                        .saturating_add(mm.elf_as_bytes())
                         .saturating_add((new_len - old_len) as u64);
                     if projected_as > rlim_as {
                         return Err(SyscallError::ENOMEM);
@@ -12593,7 +12596,7 @@ pub(super) fn sys_mremap(
                     let projected_as = mm
                         .vm_charged_bytes
                         .saturating_sub(evicted_charged_bytes)
-                        .saturating_add(mm.elf_charged_bytes)
+                        .saturating_add(mm.elf_as_bytes())
                         .saturating_add(as_delta as u64);
                     if projected_as > rlim_as {
                         return Err(SyscallError::ENOMEM);
@@ -12885,7 +12888,7 @@ pub(super) fn sys_mremap(
                 if rlim_as != crate::process::RLIM_INFINITY {
                     let projected_as = mm
                         .vm_charged_bytes
-                        .saturating_add(mm.elf_charged_bytes)
+                        .saturating_add(mm.elf_as_bytes())
                         .saturating_add(as_delta as u64);
                     if projected_as > rlim_as {
                         return Err(SyscallError::ENOMEM);
@@ -16783,6 +16786,7 @@ pub(super) fn sys_mincore_fast_on_cpu(
                                 && mm.brk > mm.brk_start
                                 && va >= (mm.brk_start & !0xfff)
                                 && va < ((mm.brk.saturating_add(0xfff)) & !0xfff))
+                            || mm.has_elf_segment_overlap(va, va.saturating_add(0x1000))
                             || mm.mmap_regions.range(..=va).next_back().is_some_and(
                                 |(&start, &entry)| {
                                     va < start.saturating_add(mmap_region_len(entry))
@@ -16812,6 +16816,47 @@ pub(super) fn sys_mincore_fast_on_cpu(
     }
 }
 
+/// Return the exclusive end VA of the mapping covering `va` in `mm` for
+/// `mincore(2)` (including vvar/vDSO, brk, eager ELF segments, unfaulted
+/// demand-paged ELF / BSS tails, and `mmap_regions`), or `None` if unmapped.
+#[inline]
+pub(crate) fn mincore_mm_covered_end(mm: &crate::process::MmState, va: usize) -> Option<usize> {
+    if mm.vvar_va != 0 && va == mm.vvar_va {
+        return Some(va.saturating_add(0x1000));
+    }
+    if mm.vdso_va != 0 && va == mm.vdso_va {
+        return Some(va.saturating_add(0x1000));
+    }
+    if mm.brk_start != 0 && mm.brk > mm.brk_start {
+        let brk_lo = mm.brk_start & !0xfff;
+        let brk_end = (mm.brk.saturating_add(0xfff)) & !0xfff;
+        if va >= brk_lo && va < brk_end {
+            return Some(brk_end);
+        }
+    }
+    if let Some(segs) = mm.elf_segments.as_deref() {
+        for &(seg_start, seg_end) in segs {
+            if va >= seg_start && va < seg_end {
+                return Some(seg_end);
+            }
+        }
+    }
+    if let Some(dsegs) = mm.elf_demand_segments.as_deref() {
+        for seg in dsegs {
+            if va >= seg.page_base && va < seg.page_end {
+                return Some(seg.page_end);
+            }
+        }
+    }
+    if let Some((&start, &entry)) = mm.mmap_regions.range(..=va).next_back() {
+        let span_end = start.saturating_add(mmap_region_len(entry));
+        if va < span_end {
+            return Some(span_end);
+        }
+    }
+    None
+}
+
 #[inline(never)]
 pub(super) fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> SyscallResult {
     if (addr & 0xfff) != 0 {
@@ -16833,28 +16878,7 @@ pub(super) fn sys_mincore(addr: usize, length: usize, vec: *mut u8) -> SyscallRe
     let pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let process = get_process(pid).ok_or(SyscallError::ESRCH)?;
 
-    let mm_covered_end = |mm: &crate::process::MmState, va: usize| -> Option<usize> {
-        if mm.vvar_va != 0 && va == mm.vvar_va {
-            return Some(va.saturating_add(0x1000));
-        }
-        if mm.vdso_va != 0 && va == mm.vdso_va {
-            return Some(va.saturating_add(0x1000));
-        }
-        if mm.brk_start != 0 && mm.brk > mm.brk_start {
-            let brk_lo = mm.brk_start & !0xfff;
-            let brk_end = (mm.brk.saturating_add(0xfff)) & !0xfff;
-            if va >= brk_lo && va < brk_end {
-                return Some(brk_end);
-            }
-        }
-        if let Some((&start, &entry)) = mm.mmap_regions.range(..=va).next_back() {
-            let span_end = start.saturating_add(mmap_region_len(entry));
-            if va < span_end {
-                return Some(span_end);
-            }
-        }
-        None
-    };
+    let mm_covered_end = mincore_mm_covered_end;
 
     // Phase 1: Validate full range coverage before writing any bytes to `vec`
     // so an unmapped hole / guard page fails atomically with `ENOMEM`, while
@@ -18338,4 +18362,77 @@ pub(super) fn sys_msync(addr: usize, len: usize, flags: i32) -> SyscallResult {
     drop(sync_only_backings);
     drop(slices);
     Ok(0)
+}
+
+#[cfg(test)]
+mod elf_bss_memory_tests {
+    use super::*;
+
+    struct DummyBssBacking;
+    impl crate::process::MmapFileBacking for DummyBssBacking {
+        fn dev_ino(&self) -> (u64, u64) {
+            (0, 0)
+        }
+        fn file_size(&self) -> Result<u64, SyscallError> {
+            Ok(0)
+        }
+        fn read_at(&self, _offset: u64, _dst: &mut [u8]) -> Result<usize, SyscallError> {
+            Ok(0)
+        }
+        fn is_writable(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn mincore_and_brk_overlap_cover_eager_and_unfaulted_demand_elf_bss() {
+        let _counter_guard = crate::elf_loader::DEMAND_ELF_COUNTER_TEST_LOCK.lock();
+        let mut mm = crate::process::MmState::new(0x1000_0000);
+        let eager_start = 0x0040_0000usize;
+        let eager_end = 0x0040_2000usize;
+        let bss_start = 0x0040_2000usize;
+        let bss_end = 0x0041_2000usize;
+        let interp_bss_start = 0x7000_2000usize;
+        let interp_bss_end = 0x7000_6000usize;
+
+        mm.elf_segments = Some(Arc::new(alloc::vec![(eager_start, eager_end)]));
+        mm.elf_demand_segments = Some(Arc::new(alloc::vec![
+            crate::elf_loader::DemandElfSegment::new(
+                bss_start,
+                bss_end,
+                bss_start,
+                0,
+                0,
+                true,
+                true,
+                false,
+                Arc::new(DummyBssBacking),
+            ),
+            crate::elf_loader::DemandElfSegment::new(
+                interp_bss_start,
+                interp_bss_end,
+                interp_bss_start,
+                0,
+                0,
+                true,
+                true,
+                false,
+                Arc::new(DummyBssBacking),
+            ),
+        ]));
+
+        // Both mincore general coverage and fast-path/brk overlap recognize eager + unfaulted BSS.
+        assert_eq!(mincore_mm_covered_end(&mm, eager_start), Some(eager_end));
+        assert_eq!(mincore_mm_covered_end(&mm, bss_start), Some(bss_end));
+        assert_eq!(
+            mincore_mm_covered_end(&mm, interp_bss_start + 0x1000),
+            Some(interp_bss_end)
+        );
+        assert_eq!(mincore_mm_covered_end(&mm, bss_end), None);
+        assert_eq!(mincore_mm_covered_end(&mm, interp_bss_end), None);
+
+        assert!(mm.has_elf_segment_overlap(bss_start, bss_start + 0x1000));
+        assert!(mm.has_elf_segment_overlap(interp_bss_start - 0x1000, interp_bss_start + 0x1000));
+        assert!(!mm.has_elf_segment_overlap(bss_end, bss_end + 0x1000));
+    }
 }
