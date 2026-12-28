@@ -1829,7 +1829,8 @@ mod tests {
     #[test]
     fn hugetlb_buddy_backend_clears_rmap_overflow_and_stale_meta_on_recycle() {
         let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
-        const OVERFLOW_BITS: u64 = (1u64 << 60) | (1u64 << 61) | (1u64 << 62);
+        const OVERFLOW_BITS: u64 =
+            (1u64 << 58) | (1u64 << 59) | (1u64 << 60) | (1u64 << 61) | (1u64 << 62);
         let pool = PhysicalHugeTlbPool::new(BuddyHuge2MBackend, 0, 4);
         assert_eq!(pool.set_nr_hugepages(2), Ok(2));
 

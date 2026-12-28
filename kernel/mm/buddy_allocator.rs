@@ -1779,17 +1779,21 @@ impl BuddyAllocator {
 
     /// Validate a direct non-PCP block and, when `self.clear_rmap_on_free` is
     /// enabled and any page in `[frame, frame + pages * 4096)` has non-zero
-    /// per-frame rmap metadata, atomically claim the block into `PAGE_FREEING`
-    /// so the caller can drop `GLOBAL_BUDDY`, run authoritative rmap/LRU
-    /// reconciliation without lock-order inversion, and finish committing.
+    /// per-frame rmap metadata, either fail closed with `FreeError::Busy`
+    /// (`reject_dirty_as_busy == true` for strictly nonblocking frees) or
+    /// atomically claim the block into `PAGE_FREEING` so the caller can drop
+    /// `GLOBAL_BUDDY`, run authoritative rmap/LRU reconciliation without
+    /// lock-order inversion, and finish committing.
     ///
-    /// Returns `Ok(true)` if claimed into `PAGE_FREEING`, or `Ok(false)` when
-    /// all pages have clean (`0`) rmap metadata and can take the single-lock
-    /// `try_free_pages` fast path directly.
+    /// Always validates `poisoned`, `order`, alignment, zone range, allocation
+    /// start/order, and tail states BEFORE scanning per-frame rmap metadata so
+    /// invalid requests return their exact validation error in O(1) without
+    /// scanning unbounded ranges or masking `OrderMismatch` with `Busy`.
     fn try_claim_pages_for_reconcile(
         &mut self,
         frame: PhysFrame,
         order: usize,
+        reject_dirty_as_busy: bool,
     ) -> Result<bool, FreeError> {
         if !self.clear_rmap_on_free {
             return Ok(false);
@@ -1818,9 +1822,6 @@ impl BuddyAllocator {
             .is_none_or(|end| end > self.total_pages)
         {
             return Err(FreeError::RangeOutOfBounds);
-        }
-        if !crate::rmap::rmap_frame_range_needs_reconcile(addr.as_u64(), pages) {
-            return Ok(false);
         }
 
         let start_state = self
@@ -1854,6 +1855,16 @@ impl BuddyAllocator {
             return Err(FreeError::MetadataCorrupt);
         }
 
+        if !crate::rmap::rmap_frame_range_needs_reconcile(addr.as_u64(), pages) {
+            return Ok(false);
+        }
+        if reject_dirty_as_busy {
+            // Strictly nonblocking free cannot spin on rmap/LRU or a second
+            // buddy lock phase: fail closed with zero state mutation so the
+            // caller defers reconciliation to a blocking release context.
+            return Err(FreeError::Busy);
+        }
+
         if order == 0 {
             // Same-allocation-lifetime atomic claim serializing against
             // concurrent lock-free PCP frees that do not hold `self.buddy`.
@@ -1875,37 +1886,6 @@ impl BuddyAllocator {
             }
         }
         Ok(true)
-    }
-
-    /// Roll back a `PAGE_FREEING` claim if strictly nonblocking reconciliation
-    /// observed contention and aborted with zero rmap/LRU mutations.
-    fn rollback_claimed_pages(&mut self, frame: PhysFrame, order: usize) {
-        let Some(start_state) = allocation_start_state(order) else {
-            return;
-        };
-        let Some(tail_state) = allocation_tail_state(order) else {
-            return;
-        };
-        let addr = frame.start_address();
-        if addr < self.base_addr {
-            return;
-        }
-        let offset = addr.as_u64() - self.base_addr.as_u64();
-        if offset % PAGE_SIZE as u64 != 0 {
-            return;
-        }
-        let block_idx = (offset / PAGE_SIZE as u64) as usize;
-        let pages = 1usize << order;
-        if block_idx
-            .checked_add(pages)
-            .is_none_or(|end| end > self.total_pages)
-        {
-            return;
-        }
-        self.page_state.store(block_idx, start_state);
-        for index in block_idx + 1..block_idx + pages {
-            self.page_state.store(index, tail_state);
-        }
     }
 
     fn try_free_pages_internal(
@@ -2074,7 +2054,19 @@ impl BuddyAllocator {
         }
 
         // Commit only after the entire merge chain and final destination are
-        // proven. For direct non-PCP order-0 frees, claim exclusive ownership
+        // proven. On published kernel allocators (`clear_rmap_on_free == true`),
+        // direct `FreePhase::Direct` frees (such as `try_with_allocator*`
+        // rollback callbacks) are permitted ONLY for clean frames (`slot == 0`):
+        // any frame carrying non-zero rmap/LRU metadata fails closed with
+        // `FreeError::Busy` BEFORE any buddy mutation so dirty frames can never
+        // bypass authoritative outside-buddy reconciliation.
+        if phase == FreePhase::Direct
+            && self.clear_rmap_on_free
+            && crate::rmap::rmap_frame_range_needs_reconcile(addr.as_u64(), pages)
+        {
+            return Err(FreeError::Busy);
+        }
+        // For direct non-PCP order-0 frees, claim exclusive ownership
         // atomically (`PAGE_ALLOC_ORDER0 -> PAGE_PCP_CACHED`) to serialize
         // overlapping release attempts within the same allocation lifetime
         // against concurrent lock-free PCP frees that do not hold `self.buddy`.
@@ -2096,13 +2088,6 @@ impl BuddyAllocator {
                     FreeError::NotAllocationStart
                 });
             }
-        }
-        // Clear sticky per-frame rmap overflow state ONLY for direct standalone
-        // buddy frees (never for PCP-drain transfers already cleaned before
-        // entering PCP, never for FinishReconciled transfers already reconciled
-        // outside `GLOBAL_BUDDY`, and never for coalesced neighbor blocks).
-        if phase == FreePhase::Direct && self.clear_rmap_on_free {
-            crate::rmap::rmap_clear_frame_overflow_on_free(addr.as_u64(), pages);
         }
         for bit in merge_bits.iter().take(merge_count).flatten().copied() {
             self.free_map.commit_set(bit, false);
@@ -2974,26 +2959,20 @@ impl BuddyZoneSet {
         &mut self,
         frame: PhysFrame,
         order: usize,
+        reject_dirty_as_busy: bool,
     ) -> Result<bool, FreeError> {
         let phys = frame.start_address().as_u64();
         if phys % PAGE_SIZE as u64 != 0 {
             return Err(FreeError::AddressMisaligned);
         }
         let zone = self.zone_for_phys_mut(phys)?;
-        let res = zone.try_claim_pages_for_reconcile(frame, order);
+        let res = zone.try_claim_pages_for_reconcile(frame, order, reject_dirty_as_busy);
         if let Err(err) = res {
             if err.is_metadata_corruption() {
                 self.mark_all_poisoned();
             }
         }
         res
-    }
-
-    fn rollback_claimed_pages(&mut self, frame: PhysFrame, order: usize) {
-        let phys = frame.start_address().as_u64();
-        if let Ok(zone) = self.zone_for_phys_mut(phys) {
-            zone.rollback_claimed_pages(frame, order);
-        }
     }
 
     fn try_finish_free_claimed_pages(
@@ -5209,6 +5188,9 @@ impl PcpBuddyPool {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(FreeError::AllocatorPoisoned);
         }
+        if order >= ORDER_COUNT {
+            return Err(FreeError::OrderTooLarge);
+        }
         let addr = frame.start_address().as_u64();
         let pages = 1usize << order;
         if let Some((_states, start_idx)) = self.zone_slice_for_range(addr, pages) {
@@ -5222,17 +5204,7 @@ impl PcpBuddyPool {
             }
         }
         let phase1 = |guard: &mut BuddyZoneSet| -> Result<bool, FreeError> {
-            // Strictly nonblocking frees cannot drain `GLOBAL_LRU` under
-            // contention; fail closed BEFORE claiming `PAGE_FREEING` or
-            // mutating any buddy or rmap metadata whenever any page in the
-            // block still carries active LRU accounting state.
-            if nonblocking
-                && self.clear_rmap_on_free.load(Ordering::Acquire)
-                && crate::rmap::rmap_frame_range_has_lru_state(addr, pages)
-            {
-                return Err(FreeError::Busy);
-            }
-            match guard.try_claim_pages_for_reconcile(frame, order) {
+            match guard.try_claim_pages_for_reconcile(frame, order, nonblocking) {
                 Ok(true) => Ok(true),
                 Ok(false) => {
                     let res = guard.try_free_pages(frame, order);
@@ -5253,6 +5225,9 @@ impl PcpBuddyPool {
             }
         };
         let claimed_for_reconcile = if nonblocking {
+            // Strictly nonblocking: never spins on a second buddy lock or
+            // rmap/LRU lock. Dirty ranges are rejected as `Busy` inside
+            // `phase1` before mutating any state.
             self.try_with_buddy_locked(phase1)
                 .unwrap_or(Err(FreeError::Busy))?
         } else {
@@ -5262,21 +5237,12 @@ impl PcpBuddyPool {
             return Ok(());
         }
 
-        // Phase 2: `self.buddy` is NOT held and every page in `[addr, addr +
-        // pages * 4096)` is exclusively owned in `PAGE_FREEING`. Reconcile
-        // `KERNEL_RMAP` (including `overflow_cache`), `GLOBAL_LRU`, and
-        // `ANON_MAPCOUNT` cleanly without any `GLOBAL_BUDDY -> RmapShard/LRU`
+        // Phase 2 (blocking only): `self.buddy` is NOT held and every page in
+        // `[addr, addr + pages * 4096)` is exclusively owned in `PAGE_FREEING`.
+        // Reconcile `KERNEL_RMAP` (including `overflow_cache`), `GLOBAL_LRU`,
+        // and `ANON_MAPCOUNT` cleanly without any `GLOBAL_BUDDY -> RmapShard/LRU`
         // lock-order inversion.
-        if nonblocking {
-            if !crate::rmap::rmap_try_reconcile_frame_on_free_nonblocking(addr, pages) {
-                self.with_buddy_locked(|guard| {
-                    guard.rollback_claimed_pages(frame, order);
-                });
-                return Err(FreeError::Busy);
-            }
-        } else {
-            crate::rmap::rmap_reconcile_frame_on_free(addr, pages);
-        }
+        crate::rmap::rmap_reconcile_frame_on_free(addr, pages);
 
         // Phase 3: Re-acquire `self.buddy` to coalesce and expose the cleanly
         // reconciled block.
@@ -7004,6 +6970,9 @@ pub fn try_free_physical_pages_nonblocking(
         return Err(FreeError::InvalidCount);
     }
     let order = pages.trailing_zeros() as usize;
+    if order >= ORDER_COUNT {
+        return Err(FreeError::OrderTooLarge);
+    }
     GLOBAL_BUDDY.try_free_multi_nonblocking_with_phys(
         frame,
         order,
@@ -8468,11 +8437,13 @@ mod tests {
 
     #[test]
     fn buddy_free_paths_clear_rmap_overflow_under_exclusive_ownership_only() {
+        let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
         // 2 MiB aligned, disjoint from all rmap GLOBAL_LRU/ANON_MAPCOUNT test zones.
         const TEST_BASE: u64 = 0x8000_0000;
         const REJECTED_INIT_BASE: u64 = 0xC000_0000;
         const TOTAL_PAGES: usize = 1024; // 4 MiB = two 2 MiB blocks
-        const OVERFLOW_BITS: u64 = (1u64 << 60) | (1u64 << 61) | (1u64 << 62);
+        const OVERFLOW_BITS: u64 =
+            (1u64 << 58) | (1u64 << 59) | (1u64 << 60) | (1u64 << 61) | (1u64 << 62);
 
         // 0a. Dense oversized `init_buddy_allocator_zones` (> MAX_BUDDY_ZONES)
         //     must NOT enable `clear_rmap_on_free` on any retained allocator.
@@ -8633,7 +8604,16 @@ mod tests {
                 .expect("free fb1");
             assert_eq!(slot_for(pb1).load(Ordering::Acquire), 0);
 
-            // 2c. Multi-order (order-2 = 4 pages) and nonblocking Busy rejection.
+            // 2c. Multi-order (order-2 = 4 pages) nonblocking fast-path & fail-closed
+            //     Busy rejection (buddy contention or dirty metadata), plus order/range
+            //     error priority before metadata scan.
+            let f_clean = pool
+                .try_alloc_multi_with(2, 4, 1, false, AllocClass::Kernel)
+                .expect("alloc clean order-2");
+            // Clean (`slot == 0`) nonblocking free succeeds in one `try_lock`.
+            pool.try_free_multi_nonblocking_with_phys(f_clean, 2, |_, _| 0)
+                .expect("clean nonblocking order-2 free");
+
             let f_ord2 = pool
                 .try_alloc_multi_with(2, 4, 1, false, AllocClass::Kernel)
                 .expect("alloc order-2");
@@ -8641,6 +8621,30 @@ mod tests {
             for i in 0..4u64 {
                 slot_for(p_ord2 + i * 4096).store(OVERFLOW_BITS, Ordering::Release);
             }
+            // Oversized order (`>= ORDER_COUNT`, e.g. `1usize << 40` pages) and
+            // out-of-zone frames must fail in O(1) without scanning metadata.
+            assert_eq!(
+                pool.try_free_multi_nonblocking_with_phys(
+                    PhysFrame::containing_address(PhysAddr::new(TEST_BASE + 0x1000_0000)),
+                    40,
+                    |_, _| 0,
+                ),
+                Err(FreeError::OrderTooLarge)
+            );
+            assert_eq!(
+                pool.try_free_multi_nonblocking_with_phys(
+                    PhysFrame::containing_address(PhysAddr::new(TEST_BASE + 0x1000_0000)),
+                    2,
+                    |_, _| 0,
+                ),
+                Err(FreeError::RangeOutOfBounds)
+            );
+            // Wrong-order free on a dirty block must report `OrderMismatch`, NOT `Busy`.
+            assert_eq!(
+                pool.try_free_multi_nonblocking_with_phys(f_ord2, 1, |_, _| 0),
+                Err(FreeError::OrderMismatch)
+            );
+            // Contended buddy lock returns `Busy` without touching metadata.
             {
                 let _hold = pool.buddy.lock();
                 assert_eq!(
@@ -8648,6 +8652,13 @@ mod tests {
                     Err(FreeError::Busy)
                 );
             }
+            // Uncontended strictly-nonblocking free on a dirty block also fails
+            // closed with `Busy` (zero spinning / zero state mutation) so blocking
+            // release reconciles it cleanly outside `self.buddy`.
+            assert_eq!(
+                pool.try_free_multi_nonblocking_with_phys(f_ord2, 2, |_, _| 0),
+                Err(FreeError::Busy)
+            );
             for i in 0..4u64 {
                 assert_eq!(
                     slot_for(p_ord2 + i * 4096).load(Ordering::Acquire),
@@ -8655,8 +8666,8 @@ mod tests {
                     "Busy nonblocking free must not touch metadata"
                 );
             }
-            pool.try_free_multi_nonblocking_with_phys(f_ord2, 2, |_, _| 0)
-                .expect("nonblocking order-2 free");
+            pool.try_free_multi_with_phys(f_ord2, 2, |_, _| 0)
+                .expect("blocking order-2 free reconciles dirty metadata");
             for i in 0..4u64 {
                 assert_eq!(slot_for(p_ord2 + i * 4096).load(Ordering::Acquire), 0);
             }
@@ -8677,45 +8688,64 @@ mod tests {
 
             // 2e. Direct buddy frees with residual `ACCOUNTED_4K | OVERFLOW_4K | 1`
             //     and live `GLOBAL_LRU` residency:
+            //     - Wrong-order free reports `OrderMismatch` (not `Busy`).
             //     - Nonblocking direct free MUST fail closed with `Busy` without
             //       exposing the frame or dropping its metadata/LRU state.
+            //     - Raw `BuddyAllocator::try_free_pages` on a published zone
+            //       (`clear_rmap_on_free == true`) MUST reject dirty frames with
+            //       `Busy` so callback-based frees cannot bypass reconciliation,
+            //       while clean frames succeed.
             //     - Blocking direct free MUST reconcile metadata, `KERNEL_RMAP`,
             //       and `GLOBAL_LRU` outside `self.buddy` cleanly back to 0 before
             //       the frame is re-exposed for reuse!
+            let f_dirty = pool
+                .try_alloc_multi_with(1, 2, 1, false, AllocClass::Kernel)
+                .expect("alloc order-1 for dirty direct free");
+            let p_dirty = f_dirty.start_address().as_u64();
+            assert!(crate::rmap::rmap_add(
+                p_dirty,
+                901,
+                0x5000_0000,
+                crate::rmap::RMAP_FLAG_ANON
+            ));
+            slot_for(p_dirty).fetch_or(OVERFLOW_BITS, Ordering::AcqRel);
+            assert_eq!(crate::reclaim::lru_anon_pages_in_range(p_dirty, 2), (0, 1));
+
+            assert_eq!(
+                pool.try_free_multi_nonblocking_with_phys(f_dirty, 0, |_, _| 0),
+                Err(FreeError::OrderMismatch),
+                "wrong-order free on LRU-accounted frame must report OrderMismatch"
+            );
+            assert_eq!(
+                pool.try_free_multi_nonblocking_with_phys(f_dirty, 1, |_, _| 0),
+                Err(FreeError::Busy),
+                "nonblocking direct free must fail closed when metadata requires reconciliation"
+            );
+            assert_ne!(slot_for(p_dirty).load(Ordering::Acquire), 0);
+            assert_eq!(crate::reclaim::lru_anon_pages_in_range(p_dirty, 2), (0, 1));
+
+            // Raw `BuddyAllocator::try_free_pages` on a published zone rejects dirty
+            // frames without mutating buddy or rmap state, while clean frames succeed.
             {
-                let _lru_serial = crate::reclaim::tests::GLOBAL_LRU_TEST_LOCK.lock();
-                let f_dirty = pool
-                    .try_alloc_multi_with(1, 2, 1, false, AllocClass::Kernel)
-                    .expect("alloc order-1 for dirty direct free");
-                let p_dirty = f_dirty.start_address().as_u64();
-                assert!(crate::rmap::rmap_add(
-                    p_dirty,
-                    901,
-                    0x5000_0000,
-                    crate::rmap::RMAP_FLAG_ANON
-                ));
-                slot_for(p_dirty).fetch_or(OVERFLOW_BITS, Ordering::AcqRel);
-                assert_eq!(crate::reclaim::lru_anon_pages_in_range(p_dirty, 2), (0, 1));
-
-                assert_eq!(
-                    pool.try_free_multi_nonblocking_with_phys(f_dirty, 1, |_, _| 0),
-                    Err(FreeError::Busy),
-                    "nonblocking direct free must fail closed when LRU state requires blocking drain"
-                );
-                assert_ne!(slot_for(p_dirty).load(Ordering::Acquire), 0);
-                assert_eq!(crate::reclaim::lru_anon_pages_in_range(p_dirty, 2), (0, 1));
-
-                pool.try_free_multi_with_phys(f_dirty, 1, |_, _| 0)
-                    .expect("blocking direct free reconciles dirty LRU/rmap outside buddy lock");
-                assert_eq!(slot_for(p_dirty).load(Ordering::Acquire), 0);
-                assert_eq!(slot_for(p_dirty + 4096).load(Ordering::Acquire), 0);
-                assert_eq!(crate::reclaim::lru_anon_pages_in_range(p_dirty, 2), (0, 0));
-                assert_eq!(
-                    crate::rmap::rmap_lookup_flags(p_dirty, 901, 0x5000_0000),
-                    None
-                );
-                assert!(!crate::rmap::rmap_mapping_count_checked(p_dirty).incomplete);
+                let mut guard = pool.buddy.lock();
+                let zone = guard.zones[0].as_mut().expect("published zone 0");
+                assert_eq!(zone.try_free_pages(f_dirty, 1), Err(FreeError::Busy));
+                let clean_raw = zone.try_alloc_pages(0).expect("alloc raw clean frame");
+                assert_eq!(zone.try_free_pages(clean_raw, 0), Ok(()));
             }
+            assert_ne!(slot_for(p_dirty).load(Ordering::Acquire), 0);
+            assert_eq!(crate::reclaim::lru_anon_pages_in_range(p_dirty, 2), (0, 1));
+
+            pool.try_free_multi_with_phys(f_dirty, 1, |_, _| 0)
+                .expect("blocking direct free reconciles dirty LRU/rmap outside buddy lock");
+            assert_eq!(slot_for(p_dirty).load(Ordering::Acquire), 0);
+            assert_eq!(slot_for(p_dirty + 4096).load(Ordering::Acquire), 0);
+            assert_eq!(crate::reclaim::lru_anon_pages_in_range(p_dirty, 2), (0, 0));
+            assert_eq!(
+                crate::rmap::rmap_lookup_flags(p_dirty, 901, 0x5000_0000),
+                None
+            );
+            assert!(!crate::rmap::rmap_mapping_count_checked(p_dirty).incomplete);
         });
     }
 
