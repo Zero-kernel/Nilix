@@ -30618,11 +30618,14 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // Keep PID 1 completion oracles and abnormal exits always
         // logged; downgrade routine non-init clean exits to Debug to eliminate
         // IRQ-masked global serial spinlock contention on thread-churn bursts.
-        // For thread group 1, reserve the canonical `Process 1 terminated with
-        // exit code <N>` completion line strictly for the last-live group exit
-        // (matching `CI-EXIT pid=1 code=<N>`) so an early normal leader exit
-        // followed by a late-fatal sibling never emits conflicting CI evidence.
+        // For thread group 1, reserve BOTH canonical completion lines
+        // (`Process 1 exited with code <N>` and `Process 1 terminated with
+        // exit code <N>`) strictly for the last-live group exit (matching
+        // `CI-EXIT pid=1 code=<N>`) so an early normal leader exit followed by
+        // a late-fatal sibling never emits conflicting CI evidence while every
+        // boot/SMP/mitigation gate observes the exact expected completion lines.
         if is_pid1_group_exit {
+            klog_always!("Process 1 exited with code {}", pid1_group_exit_code);
             klog_always!(
                 "Process 1 terminated with exit code {}",
                 pid1_group_exit_code
