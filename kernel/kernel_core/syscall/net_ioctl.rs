@@ -1004,9 +1004,9 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
                     require_net_admin_in(&ns)?;
                     let snap = net::vlan::lookup_vlan_by_name(ns_id, dev1)
                         .map_err(|_| SyscallError::ENODEV)?;
-                    net::vlan::delete_vlan(ns_id, snap.ifindex)
+                    let _retire_guard = net::vlan::delete_vlan(ns_id, snap.ifindex)
                         .map_err(|_| SyscallError::ENODEV)?;
-                    ns.remove_routes_for_ifindex(snap.ifindex);
+                    ns.cleanup_deleted_ifindex(snap.ifindex);
                     crate::netlink::broadcast_vlan_link_event(ns_id, 17, &snap);
                     crate::netlink::emit_netdev_uevent(
                         ns_id,
@@ -1076,7 +1076,7 @@ fn handle_net_ioctl(cmd: u64, arg: u64) -> SyscallResult {
             let rt = read_rtentry(arg)?;
             let (entry, _gw) = parse_rtentry_to_route(&rt, &ns)?;
             ns.add_v4_route(entry).map(|_| 0).map_err(|e| {
-                if (entry.ifindex == IFINDEX_ETH0 || net::vlan::is_vlan_ifindex(entry.ifindex))
+                if (entry.ifindex == IFINDEX_ETH0 || net::is_virtual_ifindex(entry.ifindex))
                     && e == RouteError::NotFound
                 {
                     SyscallError::ENODEV

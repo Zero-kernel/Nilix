@@ -3846,6 +3846,7 @@ mod tests {
 
     #[test]
     fn fb_var_and_fix_screeninfo_encoding() {
+        let _guard = crate::HEAP_TEST_LOCK.lock();
         let fb = drivers::framebuffer::FramebufferSnapshot {
             width: 1024,
             height: 768,
