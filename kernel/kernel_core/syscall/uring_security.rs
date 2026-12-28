@@ -1864,6 +1864,51 @@ impl core::fmt::Debug for AsyncReqEntry {
     }
 }
 
+/// Heap-admitted `Box<AsyncIoReservation>` charged against `HeapClass::Cgroup`
+/// for the full lifetime of a parked `io_uring` async I/O throttle reservation.
+struct AdmittedAsyncIoReservation {
+    inner: alloc::boxed::Box<crate::cgroup::AsyncIoReservation>,
+    _charge: mm::HeapCharge,
+}
+
+impl AdmittedAsyncIoReservation {
+    fn try_new_for_device(
+        bytes: u64,
+        op: crate::cgroup::IoDirection,
+        dev: crate::cgroup::IoDeviceKey,
+    ) -> Result<Self, SyscallError> {
+        let charge_bytes = mm::heap_admission::allocation_charge_bytes(
+            core::mem::size_of::<crate::cgroup::AsyncIoReservation>(),
+            core::mem::align_of::<crate::cgroup::AsyncIoReservation>(),
+        )
+        .map_err(|_| SyscallError::ENOMEM)?;
+        let reservation = mm::heap_admission::try_reserve(mm::HeapClass::Cgroup, charge_bytes)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let inner = alloc::boxed::Box::try_new(crate::cgroup::AsyncIoReservation::new_for_device(
+            bytes, op, dev,
+        ))
+        .map_err(|_| SyscallError::ENOMEM)?;
+        let _charge = reservation.commit().map_err(|_| SyscallError::ENOMEM)?;
+        Ok(Self { inner, _charge })
+    }
+}
+
+impl core::ops::Deref for AdmittedAsyncIoReservation {
+    type Target = crate::cgroup::AsyncIoReservation;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl core::ops::DerefMut for AdmittedAsyncIoReservation {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.inner
+    }
+}
+
 struct IoWqJob {
     ring_id: u64,
     sqe: IoUringSqe,
@@ -1876,10 +1921,11 @@ struct IoWqJob {
     slot_acquired: bool,
     subscription: Option<IoWqSubscription>,
     /// In-progress non-blocking cgroup `io.max` reservation carried across
-    /// async throttle parks (boxed lazily on throttled ops to keep `IoWqJob`
-    /// compact); dropping `IoWqJob` on cancel/timeout/exit/close settles and
-    /// refunds any partial reservation exactly once.
-    io_throttle: Option<alloc::boxed::Box<crate::cgroup::AsyncIoReservation>>,
+    /// async throttle parks (lazily heap-admitted under `HeapClass::Cgroup` on
+    /// throttled ops to keep `IoWqJob` compact); dropping `IoWqJob` on
+    /// cancel/timeout/exit/close settles and refunds any partial reservation
+    /// and releases its `HeapCharge` exactly once.
+    io_throttle: Option<AdmittedAsyncIoReservation>,
     /// Immutable maximum byte length established by preflight for the active
     /// `io.max` reservation so concurrent file growth while parked can never
     /// cause backing reads to exceed admitted bytes.
@@ -7286,12 +7332,11 @@ fn advance_iowq_io_admission(
             .map(|f| f.io_device_key(op))
             .unwrap_or(crate::cgroup::IoDeviceKey::WILDCARD);
         if job.io_throttle.is_none() {
-            let Ok(boxed) = alloc::boxed::Box::try_new(
-                crate::cgroup::AsyncIoReservation::new_for_device(bytes, op, cur_dev),
-            ) else {
+            let Ok(admitted) = AdmittedAsyncIoReservation::try_new_for_device(bytes, op, cur_dev)
+            else {
                 return IoWqThrottleAdmission::Error(SyscallError::ENOMEM);
             };
-            job.io_throttle = Some(boxed);
+            job.io_throttle = Some(admitted);
         }
         let res = job
             .io_throttle
@@ -31449,20 +31494,31 @@ mod uring_wave4_tests {
             "live gen-2 commit must succeed after rejecting stale gen-1 commit"
         );
         poll_recheck_mark_idle(&ring.poll_recheck_state);
-        if let Some(wq) = ctrl_wq {
-            wq.try_preallocate_pending(32).expect("prealloc ctrl wq");
-            wq.set_test_virtual_worker_ready(true);
-            assert!(
-                io_uring_try_on_wait_key_notify(wk),
-                "non-blocking io_uring_try_on_wait_key_notify must succeed once ctrl worker is ready"
-            );
-            assert_eq!(
-                ring.poll_recheck_state.load(Ordering::Acquire) & POLL_RECHECK_STATE_MASK,
-                POLL_RECHECK_QUEUED_CTRL
-            );
-            poll_recheck_mark_idle(&ring.poll_recheck_state);
-            wq.clear_test_pending_items();
+        let wq = ctrl_wq.expect("control workqueue fixture must exist in hosted test");
+        wq.try_preallocate_pending(32).expect("prealloc ctrl wq");
+        wq.set_test_virtual_worker_ready(true);
+        let mut notified_ok = false;
+        for _ in 0..64 {
+            if io_uring_try_on_wait_key_notify(wk) {
+                notified_ok = true;
+                break;
+            }
+            core::hint::spin_loop();
         }
+        assert!(
+            notified_ok,
+            "non-blocking io_uring_try_on_wait_key_notify must succeed once ctrl worker is ready"
+        );
+        assert_eq!(
+            ring.poll_recheck_state.load(Ordering::Acquire) & POLL_RECHECK_STATE_MASK,
+            POLL_RECHECK_QUEUED_CTRL
+        );
+        assert!(
+            wq.test_pending_has_fn(io_uring_poll_recheck_work),
+            "io_uring_try_on_wait_key_notify must enqueue io_uring_poll_recheck_work on ctrl_wq"
+        );
+        poll_recheck_mark_idle(&ring.poll_recheck_state);
+        wq.clear_test_pending_items();
 
         // 2b2. [B8-B1 / B8-M1 / C8-B1 / C9-m1] Intrusive lock-free `release_ring_arc_nonblocking`
         //      + production softirq retry (`retry_deferred_ring_drop_drain_softirq`) + worker drain:
@@ -31477,9 +31533,7 @@ mod uring_wave4_tests {
             let ephemeral_ring = make_test_io_uring_state(99_449, 4, 4);
             let _ = IO_URING_RINGS.lock().remove(&99_449);
             let ephemeral_weak = Arc::downgrade(&ephemeral_ring);
-            if let Some(wq) = ctrl_wq {
-                wq.set_test_virtual_worker_ready(false);
-            }
+            wq.set_test_virtual_worker_ready(false);
             let scheduled = release_ring_arc_nonblocking(99_449, ephemeral_ring);
             assert!(
                 ephemeral_weak.upgrade().is_some(),
@@ -31490,15 +31544,25 @@ mod uring_wave4_tests {
                 !scheduled && DEFERRED_RING_DROP_RETRY_PENDING.load(Ordering::Acquire),
                 "failed drain scheduling must latch DEFERRED_RING_DROP_RETRY_PENDING for softirq retry"
             );
-            if let Some(wq) = ctrl_wq {
-                wq.try_preallocate_pending(32).expect("prealloc ctrl wq");
-                wq.set_test_virtual_worker_ready(true);
-                assert!(
-                    !retry_deferred_ring_drop_drain_softirq(),
-                    "production softirq retry must durably schedule drain once worker is ready"
-                );
-                wq.clear_test_pending_items();
+            wq.try_preallocate_pending(32).expect("prealloc ctrl wq");
+            wq.set_test_virtual_worker_ready(true);
+            let mut drain_scheduled = false;
+            for _ in 0..64 {
+                if !retry_deferred_ring_drop_drain_softirq() {
+                    drain_scheduled = true;
+                    break;
+                }
+                core::hint::spin_loop();
             }
+            assert!(
+                drain_scheduled,
+                "production softirq retry must durably schedule drain once worker is ready"
+            );
+            assert!(
+                wq.test_pending_has_fn(io_uring_drain_deferred_drops_work),
+                "retry_deferred_ring_drop_drain_softirq must enqueue io_uring_drain_deferred_drops_work on ctrl_wq"
+            );
+            wq.clear_test_pending_items();
             io_uring_drain_deferred_drops_work(0);
             assert!(
                 ephemeral_weak.upgrade().is_none(),

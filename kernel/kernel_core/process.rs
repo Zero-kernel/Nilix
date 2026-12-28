@@ -24280,6 +24280,48 @@ fn lookup_io_cgroup_override(pid: ProcessId) -> Option<crate::cgroup::CgroupId> 
     best_cgid
 }
 
+#[inline]
+fn try_lookup_io_cgroup_override(pid: ProcessId) -> Result<Option<crate::cgroup::CgroupId>, ()> {
+    if IO_CGROUP_OVERRIDE_ACTIVE.load(Ordering::Acquire) == 0 {
+        return Ok(None);
+    }
+    let Some(table) = IO_CGROUP_OVERRIDES.try_lock() else {
+        return Err(());
+    };
+    let mut best_frame_id: u64 = 0;
+    let mut best_cgid: Option<crate::cgroup::CgroupId> = None;
+    for &(frame_id, slot_pid, cgid) in table.iter() {
+        if frame_id != 0 && slot_pid == pid && frame_id >= best_frame_id {
+            best_frame_id = frame_id;
+            best_cgid = Some(cgid);
+        }
+    }
+    Ok(best_cgid)
+}
+
+/// Strictly non-blocking variant of [`current_authoritative_io_cgroup_id`] for
+/// callers executing under VFS or topology locks (e.g. overlayfs metacopy
+/// finalization): uses only `try_lock` / `try_read` on `IO_CGROUP_OVERRIDES`,
+/// `PROCESS_TABLE`, and the current PCB, returning `None` on lock contention so
+/// callers cleanly return `FsError::Again` without spinning on a PCB lock.
+pub fn try_current_authoritative_io_cgroup_id() -> Option<crate::cgroup::CgroupId> {
+    if let Some(slot_pid) = io_task_slot_pid() {
+        match try_lookup_io_cgroup_override(slot_pid) {
+            Ok(Some(ov)) => return Some(ov),
+            Ok(None) => {}
+            Err(()) => return None,
+        }
+    }
+    let Some(pid) = current_pid() else {
+        return Some(current_cgroup_id_fast());
+    };
+    match try_get_process(pid) {
+        Some(Some(proc_arc)) => proc_arc.try_lock().map(|p| p.cgroup_id),
+        Some(None) => Some(current_cgroup_id_fast()),
+        None => None,
+    }
+}
+
 /// Read the authoritative cgroup ID for I/O admission/accounting of the current
 /// task: honors any active task-local `IoCgroupOverrideGuard` (e.g. `io_uring`
 /// `io-wq` worker acting for a submitting owner) and otherwise reads `proc.cgroup_id`

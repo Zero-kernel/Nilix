@@ -137,10 +137,18 @@ fn control_files_enforce_live_delegation_and_mapped_identity() {
         65534
     );
     assert_eq!(memory_max.stat().unwrap().uid, 65534);
-    for inode in &controls {
+    for (name, inode) in names.iter().zip(controls.iter()) {
         assert_ne!(inode.stat().unwrap().mode.perm & 0o444, 0);
         assert!(open(&fs, inode).is_ok());
-        assert!(!read(inode).unwrap().is_empty());
+        let content = read(inode).unwrap();
+        if *name == "io.stat" {
+            assert!(
+                content.is_empty(),
+                "empty cgroup with zero device activity must emit empty io.stat"
+            );
+        } else {
+            assert!(!content.is_empty(), "{name}");
+        }
     }
     assert_eq!(read(&memory_max).unwrap(), "8192\n");
     assert_eq!(memory_max.write_at(0, b"4096").unwrap(), 4);
@@ -305,6 +313,24 @@ fn control_files_enforce_live_delegation_and_mapped_identity() {
             root_cpu_psi.write_at(1, b"some 100000 1000000\n"),
             Err(FsError::Invalid)
         );
+        // Owned PSI trigger registration happens through an opened descriptor
+        // and cleans up cleanly on drop (never orphaning triggers on raw writes).
+        {
+            let psi_fd = root_cpu_psi
+                .clone()
+                .open(
+                    OpenFlags::new(OpenFlags::O_RDWR),
+                    PreparedFileHandle::try_new()
+                        .unwrap()
+                        .bind_filesystem(fs.clone()),
+                )
+                .unwrap();
+            let psi_handle = psi_fd.as_any().downcast_ref::<FileHandle>().unwrap();
+            assert_eq!(
+                psi_handle.write(b"some 100000 1000000\n").unwrap(),
+                b"some 100000 1000000\n".len()
+            );
+        }
 
         // 2. Child cgroup control files via `child_dir`.
         let root_stat = fs.lookup(&root_dir, "cgroup.stat").unwrap();
@@ -347,6 +373,22 @@ fn control_files_enforce_live_delegation_and_mapped_identity() {
         assert!(child_cpu_txt.contains("some avg10="));
         assert!(child_cpu_txt.contains("full avg10="));
         assert!(child_cpu_psi.write_at(0, b"full 100000 1000000\n").is_ok());
+        {
+            let psi_fd = child_cpu_psi
+                .clone()
+                .open(
+                    OpenFlags::new(OpenFlags::O_RDWR),
+                    PreparedFileHandle::try_new()
+                        .unwrap()
+                        .bind_filesystem(fs.clone()),
+                )
+                .unwrap();
+            let psi_handle = psi_fd.as_any().downcast_ref::<FileHandle>().unwrap();
+            assert_eq!(
+                psi_handle.write(b"full 100000 1000000\n").unwrap(),
+                b"full 100000 1000000\n".len()
+            );
+        }
 
         // memory.stat / memory.events / memory.min / memory.low / memory.oom.group / peak
         let mem_stat = fs.lookup(&child_dir, "memory.stat").unwrap();

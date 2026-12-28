@@ -2536,6 +2536,15 @@ impl Workqueue {
         while inner.pending.pop_front_retaining_capacity().is_some() {}
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_pending_has_fn(&self, func: WorkFn) -> bool {
+        let inner = self.core.inner.lock();
+        inner
+            .pending
+            .iter()
+            .any(|item| core::ptr::fn_addr_eq(item.func, func))
+    }
+
     /// Enqueue a delayed work item to become runnable at `now_ms + delay_ms`.
     pub fn queue_delayed_work_at(
         &self,
