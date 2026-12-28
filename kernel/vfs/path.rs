@@ -385,6 +385,36 @@ impl FsLifecycle {
         }
     }
 
+    /// Acquire an additional logical owner token on an `ACTIVE` lifecycle
+    /// within the same atomic mount-propagation transaction (before
+    /// `mark_published()` has exposed the filesystem to external callers).
+    pub(crate) fn try_acquire_owner_in_transaction(
+        self: &Arc<Self>,
+    ) -> Result<FsOwnerGuard, FsError> {
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let phase = cur & LIFECYCLE_PHASE_MASK;
+            let published_bit = cur & LIFECYCLE_PUBLISHED_BIT;
+            if phase != LIFECYCLE_PHASE_ACTIVE {
+                return Err(FsError::Busy);
+            }
+            let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
+            let owners = cur & LIFECYCLE_OWNER_MASK;
+            let next_owners = owners.checked_add(1).ok_or(FsError::NoMem)?;
+            if (next_owners & !LIFECYCLE_OWNER_MASK) != 0 {
+                return Err(FsError::NoMem);
+            }
+            let next = LIFECYCLE_PHASE_ACTIVE | reboot_bit | published_bit | next_owners;
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Ok(FsOwnerGuard::new(Arc::clone(self))),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
     /// Atomically decide whether an ordinary unmount releasing `batch_owners`
     /// (`> 0`) idle logical owners is non-final (other owners remain) or final
     /// (sole remaining owners -> transitions to `FINALIZING(batch_owners)`).

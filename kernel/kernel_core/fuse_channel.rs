@@ -1899,7 +1899,7 @@ impl FuseChannel {
 
         {
             let mut st = self.inner.lock();
-            if st.mounted || st.mount_reserved || st.aborted {
+            if st.mounted || st.mount_reserved || st.aborted || st.dev_open_count == 0 {
                 return Err(SyscallError::EINVAL);
             }
             let pending_need = st.copyout_inflight + 1;
@@ -1926,7 +1926,7 @@ impl FuseChannel {
     ) -> Result<ReservedFuseMount, SyscallError> {
         {
             let mut st = self.inner.lock();
-            if st.mounted || st.mount_reserved || st.aborted {
+            if st.mounted || st.mount_reserved || st.aborted || st.dev_open_count == 0 {
                 return Err(SyscallError::EINVAL);
             }
             let pending_need = st.copyout_inflight + 1;
@@ -1965,7 +1965,7 @@ impl FuseChannel {
         let wake = {
             let mut st = self.inner.lock();
             st.mount_reserved = false;
-            if st.aborted {
+            if st.aborted || st.dev_open_count == 0 {
                 false
             } else {
                 st.pending_reqs
@@ -3658,7 +3658,7 @@ impl FuseDevEndpoint {
                 (a, b)
             };
 
-            if !src_st.mounted || src_st.aborted || old_st.mounted {
+            if !src_st.mounted || src_st.aborted || old_st.mounted || old_st.mount_reserved {
                 return Err(SyscallError::EINVAL);
             }
             src_st.dev_open_count = src_st
@@ -4258,6 +4258,20 @@ mod tests {
             Some(SyscallError::EINVAL),
             "competing reserve_mount_commit must fail while channel is reserved"
         );
+        // A-MAJOR-1 / B-R10-1: `FUSE_DEV_IOC_CLONE` onto a reserved endpoint
+        // must fail with `EINVAL` so cloning cannot steal or abort the channel
+        // across `reserve_mount_commit -> finalize_reserved_mount`.
+        let ep_clone_src = mounted_endpoint();
+        assert_eq!(
+            ep_prep.clone_from(&ep_clone_src).err(),
+            Some(SyscallError::EINVAL),
+            "clone_from onto a mount-reserved endpoint must fail with EINVAL"
+        );
+        assert!(
+            !ch_prep.is_aborted(),
+            "rejected clone_from onto a reserved endpoint must not abort the channel"
+        );
+        drop(ep_clone_src);
         let mut init_probe_buf = [0u8; 256];
         assert_eq!(
             ep_prep.read(&mut init_probe_buf, true).err(),

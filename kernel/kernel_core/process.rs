@@ -29532,7 +29532,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 pid,
                 tgid,
                 exit_code,
-                crate::acct::is_active(),
+                crate::acct::is_active,
                 notify_robust_futex_cleanup,
                 perform_exit_clear_child_tid,
                 harvest_and_stage_dirty_shared_mappings_for_exit,
@@ -29569,17 +29569,53 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // last-live sibling must find a non-last leader's Zombie and
             // exit identity together when it takes the leader PCB lock.
             if last_live {
+                let (
+                    acct_has_robust,
+                    acct_clear_child_tid,
+                    acct_gen,
+                    acct_owner_tid,
+                    acct_mm_space,
+                ) = {
+                    let owner_tid =
+                        crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain)
+                            .unwrap_or(pid);
+                    (
+                        proc.robust_list_head != 0,
+                        proc.clear_child_tid,
+                        proc.generation,
+                        owner_tid,
+                        proc.memory_space,
+                    )
+                };
                 drop(proc);
                 crate::probes::cleanup_uprobes_for_tgid(tgid);
                 // Emit process accounting for EVERY authoritative last-live
                 // exit strictly BEFORE `publish_zombie_locked()` while the task
                 // is still `Running` and schedulable (with zero PCB locks held),
                 // so blocking accounting filesystems (e.g. FUSE) and sleepable
-                // `AcctWriteGuard` never run in `Zombie` state. For `tgid == 1`,
-                // if a sibling exited in the narrow window between
-                // `try_leave_if_last_live()` and `leave_live()`, run shutdown
-                // sync immediately after accounting.
-                if !pid1_acct_emitted && crate::acct::is_active() {
+                // `AcctWriteGuard` never run in `Zombie` state.
+                //
+                // Strictly BEFORE blocking in `record_process_exit()`, release
+                // any userspace robust-futex and PI-futex ownership (plus
+                // `clear_child_tid`) so a dying task cannot hold a futex needed
+                // by a userspace FUSE accounting daemon while waiting on its
+                // write reply. Guard on `!pid1_sync_done` so once PID 1's
+                // shutdown sync has already completed, a concurrently enabled
+                // accounting target never writes after sync.
+                if !pid1_acct_emitted && !pid1_sync_done && crate::acct::is_active() {
+                    notify_robust_futex_cleanup(pid, tgid, acct_gen, acct_owner_tid);
+                    if acct_has_robust {
+                        process.lock().robust_list_head = 0;
+                    }
+                    if acct_clear_child_tid != 0 && acct_mm_space != 0 {
+                        perform_exit_clear_child_tid(
+                            &process,
+                            pid,
+                            tgid,
+                            acct_clear_child_tid,
+                            acct_mm_space,
+                        );
+                    }
                     if let Some(info) = stage_acct_exit_info(&process, pid, exit_code) {
                         crate::acct::record_process_exit(&info);
                     }
@@ -34134,34 +34170,41 @@ impl DeferredProcessTeardown {
 /// completed.
 struct Pid1CiExitCoordinator {
     leader_exit_code: core::sync::atomic::AtomicI32,
-    leader_teardown_done: AtomicBool,
-    group_shutdown_done: AtomicBool,
-    marker_emitted: AtomicBool,
+    state: core::sync::atomic::AtomicU8,
 }
 
 impl Pid1CiExitCoordinator {
+    const LEADER_DONE: u8 = 1 << 0;
+    const GROUP_DONE: u8 = 1 << 1;
+    const EMITTED: u8 = 1 << 2;
+    const READY: u8 = Self::LEADER_DONE | Self::GROUP_DONE;
+
     const fn new() -> Self {
         Self {
             leader_exit_code: core::sync::atomic::AtomicI32::new(0),
-            leader_teardown_done: AtomicBool::new(false),
-            group_shutdown_done: AtomicBool::new(false),
-            marker_emitted: AtomicBool::new(false),
+            state: core::sync::atomic::AtomicU8::new(0),
         }
     }
 
     fn note_leader_teardown(&self, exit_code: i32) {
         self.leader_exit_code.store(exit_code, Ordering::Release);
-        self.leader_teardown_done.store(true, Ordering::Release);
+        self.state.fetch_or(Self::LEADER_DONE, Ordering::AcqRel);
     }
 
     fn note_group_shutdown(&self) {
-        self.group_shutdown_done.store(true, Ordering::Release);
+        self.state.fetch_or(Self::GROUP_DONE, Ordering::AcqRel);
     }
 
     fn try_claim_marker(&self) -> Option<i32> {
-        if self.leader_teardown_done.load(Ordering::Acquire)
-            && self.group_shutdown_done.load(Ordering::Acquire)
-            && !self.marker_emitted.swap(true, Ordering::AcqRel)
+        if self
+            .state
+            .compare_exchange(
+                Self::READY,
+                Self::READY | Self::EMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
         {
             Some(self.leader_exit_code.load(Ordering::Acquire))
         } else {
@@ -34179,7 +34222,8 @@ struct Pid1PreZombieOutcome {
     /// transition (`1 -> 0`) and executed the durability sweep (`on_sync`).
     claimed_last_live: bool,
     /// `true` iff this task already emitted PID 1's process accounting record
-    /// strictly before `on_sync`, so the post-Zombie fallback must skip it.
+    /// strictly before `on_sync`, so the subsequent pre-Zombie last-live path
+    /// skips emitting a duplicate record.
     acct_emitted: bool,
 }
 
@@ -34284,7 +34328,7 @@ fn run_pid1_pre_zombie_flush_with(
     pid: ProcessId,
     tgid: ProcessId,
     exit_code: i32,
-    acct_active: bool,
+    acct_active: impl FnOnce() -> bool,
     mut on_robust: impl FnMut(ProcessId, ProcessId, u64, ProcessId),
     mut on_clear_tid: impl FnMut(&ProcessArc, ProcessId, ProcessId, u64, usize),
     mut on_harvest: impl FnMut(&ProcessArc),
@@ -34303,8 +34347,8 @@ fn run_pid1_pre_zombie_flush_with(
             proc.memory_space,
         )
     };
+    on_robust(pid, tgid, p1_gen, p1_owner_tid);
     if p1_has_robust {
-        on_robust(pid, tgid, p1_gen, p1_owner_tid);
         process.lock().robust_list_head = 0;
     }
     if p1_clear_child_tid != 0 && p1_mm_space != 0 {
@@ -34312,11 +34356,10 @@ fn run_pid1_pre_zombie_flush_with(
     }
     on_harvest(process);
     // Atomically claim the last-live transition (`1 -> 0`) under the PCB lock
-    // BEFORE emitting accounting and running `invoke_vfs_shutdown_sync()` so a
-    // racing sibling cannot make this task become last-live only *after* VFS
-    // shutdown completes. If another sibling is still live (`live > 1`), leave
-    // `group_live = true` so the true last-live member emits accounting and
-    // flushes filesystems before publishing `Zombie`.
+    // BEFORE checking `acct_active()`, emitting accounting, and running
+    // `invoke_vfs_shutdown_sync()` so a racing sibling cannot make this task
+    // become last-live only *after* VFS shutdown completes and accounting
+    // activation is sampled strictly after the last-live claim.
     let claimed_last_live = {
         let mut proc = process.lock();
         if !proc.group_live {
@@ -34330,7 +34373,7 @@ fn run_pid1_pre_zombie_flush_with(
     };
     let mut acct_emitted = false;
     if claimed_last_live {
-        if acct_active {
+        if acct_active() {
             if let Some(info) = stage_acct_exit_info(process, pid, exit_code) {
                 on_acct(&info);
                 acct_emitted = true;
@@ -39201,7 +39244,14 @@ mod cap_clone_reconcile_tests {
             1,
             1,
             7,
-            true,
+            || {
+                assert_eq!(
+                    pcb.lock().thread_group.live(),
+                    0,
+                    "acct_active must be sampled strictly after claiming last-live"
+                );
+                true
+            },
             |pid, tgid, _gen, owner_tid| {
                 assert_eq!((pid, tgid, owner_tid), (1, 1, 1));
                 assert!(pcb.lock().teardown_claimed.load(Ordering::Acquire));
@@ -39267,7 +39317,7 @@ mod cap_clone_reconcile_tests {
             1,
             1,
             7,
-            true,
+            || true,
             |_, _, _, _| {},
             |_, _, _, _, _| {},
             |_| non_last_stages.lock().push("harvest"),
@@ -39312,6 +39362,22 @@ mod cap_clone_reconcile_tests {
         coord_single.note_group_shutdown();
         assert_eq!(coord_single.try_claim_marker(), Some(0));
         assert_eq!(coord_single.try_claim_marker(), None);
+
+        // Reverse order: group shutdown completes BEFORE leader finishes teardown.
+        let coord_group_first = Pid1CiExitCoordinator::new();
+        coord_group_first.note_group_shutdown();
+        assert_eq!(
+            coord_group_first.try_claim_marker(),
+            None,
+            "group shutdown completing before leader teardown must NOT emit CI-EXIT early"
+        );
+        coord_group_first.note_leader_teardown(77);
+        assert_eq!(
+            coord_group_first.try_claim_marker(),
+            Some(77),
+            "leader finishing teardown after group shutdown must emit leader's exit code"
+        );
+        assert_eq!(coord_group_first.try_claim_marker(), None);
     }
 }
 

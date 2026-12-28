@@ -58,11 +58,20 @@ static ACCT_WRITE_CONTENTION_EVENTS: core::sync::atomic::AtomicUsize =
 struct AcctWriteGuard;
 
 impl AcctWriteGuard {
-    fn acquire() -> Self {
+    fn acquire_with(mut on_contend: impl FnMut() -> bool) -> Option<Self> {
         while ACCT_WRITE_BUSY
             .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
+            if !on_contend() {
+                return None;
+            }
+        }
+        Some(Self)
+    }
+
+    fn acquire() -> Self {
+        Self::acquire_with(|| {
             #[cfg(test)]
             {
                 // Test contention counter. lint-fetch-add: allow
@@ -76,25 +85,23 @@ impl AcctWriteGuard {
             } else {
                 core::hint::spin_loop();
             }
-        }
-        Self
+            true
+        })
+        .unwrap_or_else(|| unreachable!("unbounded AcctWriteGuard::acquire_with never times out"))
     }
 
     #[cfg(test)]
     fn try_acquire_until(deadline: crate::acct::tests::InstantAlias) -> Option<Self> {
         extern crate std;
-        while ACCT_WRITE_BUSY
-            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
-            .is_err()
-        {
+        Self::acquire_with(|| {
             // Test contention counter. lint-fetch-add: allow
             ACCT_WRITE_CONTENTION_EVENTS.fetch_add(1, Ordering::AcqRel);
             if std::time::Instant::now() >= deadline {
-                return None;
+                return false;
             }
             std::thread::yield_now();
-        }
-        Some(Self)
+            true
+        })
     }
 }
 
