@@ -2576,6 +2576,18 @@ impl PreparedUserWordWrites {
                             }
                         };
                         if let Some(phys_base) = phys_base {
+                            // Clear any bounded reclaim streak for this page as
+                            // soon as Phase 1 confirms it is resolved, even if a
+                            // later output page fails preparation.
+                            let page_base = page_va & !0xfff;
+                            if let Some(pos) = reclaim_tracked[..reclaim_tracked_len]
+                                .iter()
+                                .position(|&p| p == page_base)
+                            {
+                                clear_pf_reclaim_streak(current_pid, page_base);
+                                reclaim_tracked_len -= 1;
+                                reclaim_tracked[pos] = reclaim_tracked[reclaim_tracked_len];
+                            }
                             resolved[span_idx] = Some(PreparedWordSpan {
                                 page_va,
                                 phys_base,

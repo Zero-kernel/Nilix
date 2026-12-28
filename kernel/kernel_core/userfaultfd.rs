@@ -250,10 +250,96 @@ struct QueuedUffdMsg {
     msg: UffdMsg,
 }
 
+const MAX_READ_BATCH: usize = 16;
+
 struct UffdInner {
     queue: mm::AdmittedVec<QueuedUffdMsg>,
+    /// Number of popped events currently in flight inside `commit()` callbacks.
+    /// Invariant: `queue.len() + in_flight_events <= queue.capacity()` whenever
+    /// `in_flight_events > 0`, guaranteeing allocation-free FIFO rollback.
+    in_flight_events: usize,
     waiters: mm::AdmittedVec<UffdFaultWaiter>,
     next_waiter_id: u64,
+}
+
+/// RAII transaction guard for popped `QueuedUffdMsg` events across `read(2)`
+/// user-buffer copyout. Preserves waiter identity on rollback, filters out
+/// waiters cancelled concurrently during copyout, and rolls back in-place with
+/// zero heap allocation.
+struct PoppedUffdBatch<'a> {
+    uffd: &'a UserfaultfdState,
+    entries: [Option<QueuedUffdMsg>; MAX_READ_BATCH],
+    count: usize,
+    committed: bool,
+}
+
+impl PoppedUffdBatch<'_> {
+    fn commit(mut self) {
+        self.committed = true;
+        let retired_queue = {
+            let mut inner = self.uffd.inner.lock();
+            inner.in_flight_events = inner.in_flight_events.saturating_sub(self.count);
+            if inner.in_flight_events == 0 {
+                inner.queue.take_empty_capacity()
+            } else {
+                None
+            }
+        };
+        drop(retired_queue);
+    }
+}
+
+impl Drop for PoppedUffdBatch<'_> {
+    fn drop(&mut self) {
+        if self.committed || self.count == 0 {
+            return;
+        }
+        let (restored, retired_queue) = {
+            let mut inner = self.uffd.inner.lock();
+            inner.in_flight_events = inner.in_flight_events.saturating_sub(self.count);
+            let mut restore_count = 0usize;
+            if !self.uffd.is_closed() {
+                for slot in &mut self.entries[..self.count] {
+                    let Some(entry) = slot.take() else {
+                        continue;
+                    };
+                    let still_active = entry.waiter_id == 0
+                        || inner
+                            .waiters
+                            .as_slice()
+                            .iter()
+                            .any(|w| w.id == entry.waiter_id && !w.resolved && !w.aborted);
+                    if still_active {
+                        // Invariant guarantees `queue.len() + restore_count <= queue.capacity()`
+                        // because `in_flight_events` reserved capacity across the read.
+                        let pushed = inner.queue.push_reserved(entry);
+                        debug_assert!(
+                            pushed.is_ok(),
+                            "in-flight UFFD rollback must fit within reserved queue capacity"
+                        );
+                        if pushed.is_ok() {
+                            restore_count += 1;
+                        }
+                    }
+                }
+                if restore_count > 0 {
+                    // Restore exact original FIFO order ahead of any events
+                    // enqueued while copyout was running.
+                    inner.queue.as_mut_slice().rotate_right(restore_count);
+                }
+            }
+            let retired = if inner.in_flight_events == 0 {
+                inner.queue.take_empty_capacity()
+            } else {
+                None
+            };
+            (restore_count, retired)
+        };
+        drop(retired_queue);
+        if restored > 0 {
+            notify_wait_key(WaitKey::Userfaultfd(self.uffd.id));
+        }
+    }
 }
 
 /// Shared state for a `userfaultfd(323)` file descriptor.
@@ -301,6 +387,7 @@ impl UserfaultfdState {
             next_reg_seq: AtomicU64::new(1),
             inner: Mutex::new(UffdInner {
                 queue: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                in_flight_events: 0,
                 waiters: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
                 next_waiter_id: 1,
             }),
@@ -354,9 +441,9 @@ impl UserfaultfdState {
             }
         }
         self.closed.store(true, Ordering::Release);
-        {
+        let retired_queue = {
             let mut inner = self.inner.lock();
-            inner.queue.clear();
+            inner.queue.clear_retaining_capacity();
             for waiter in inner.waiters.as_mut_slice() {
                 if waiter.is_wp {
                     // WP protection has been removed and flushed; let the faulting
@@ -366,71 +453,66 @@ impl UserfaultfdState {
                     waiter.aborted = true;
                 }
             }
-        }
+            if inner.in_flight_events == 0 {
+                inner.queue.take_empty_capacity()
+            } else {
+                None
+            }
+        };
+        drop(retired_queue);
         notify_wait_key(WaitKey::UserfaultPage(self.id));
         notify_wait_key(WaitKey::Userfaultfd(self.id));
         crate::epoll::detach_watches_for_wait_key(WaitKey::Userfaultfd(self.id));
     }
 
-    /// Pop up to `max_msgs` queued `UffdMsg` records into `out`.
-    fn pop_msgs(&self, out: &mut [u8]) -> usize {
-        let max_msgs = out.len() / 32;
+    /// Pop up to `min(out.len() / 32, MAX_READ_BATCH)` tagged events into `out`,
+    /// returning a rollback-capable [`PoppedUffdBatch`] that reserves queue
+    /// capacity until [`PoppedUffdBatch::commit`] or drop.
+    fn pop_msgs_batch(&self, out: &mut [u8]) -> (usize, Option<PoppedUffdBatch<'_>>) {
+        let max_msgs = (out.len() / 32).min(MAX_READ_BATCH);
         if max_msgs == 0 {
-            return 0;
+            return (0, None);
         }
-        let (written, retired_queue) = {
+        let mut entries: [Option<QueuedUffdMsg>; MAX_READ_BATCH] = [None; MAX_READ_BATCH];
+        let mut count = 0usize;
+        let mut written = 0usize;
+        {
             let mut inner = self.inner.lock();
-            let mut written = 0usize;
-            for _ in 0..max_msgs {
+            for slot in entries.iter_mut().take(max_msgs) {
                 let Some(entry) = inner.queue.remove_retaining_capacity(0) else {
                     break;
                 };
                 let bytes = entry.msg.to_bytes();
                 out[written..written + 32].copy_from_slice(&bytes);
                 written += 32;
+                *slot = Some(entry);
+                count += 1;
             }
-            (written, inner.queue.take_empty_capacity())
-        };
-        drop(retired_queue);
-        written
+            inner.in_flight_events = inner.in_flight_events.saturating_add(count);
+        }
+        if count == 0 {
+            (0, None)
+        } else {
+            (
+                written,
+                Some(PoppedUffdBatch {
+                    uffd: self,
+                    entries,
+                    count,
+                    committed: false,
+                }),
+            )
+        }
     }
 
-    /// Restore popped `UffdMsg` records back to the front of `inner.queue` in
-    /// original FIFO order when `commit()` fails (e.g., `EFAULT` on user buffer).
-    fn requeue_front_bytes(&self, bytes: &[u8]) {
-        let count = bytes.len() / 32;
-        if count == 0 {
-            return;
+    /// Pop and immediately commit queued `UffdMsg` records into `out` (used by unit tests).
+    #[cfg(test)]
+    fn pop_msgs(&self, out: &mut [u8]) -> usize {
+        let (written, batch) = self.pop_msgs_batch(out);
+        if let Some(batch) = batch {
+            batch.commit();
         }
-        {
-            let mut inner = self.inner.lock();
-            if self.is_closed() {
-                return;
-            }
-            let mut rebuilt = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-            if rebuilt.try_reserve(count + inner.queue.len()).is_err() {
-                return;
-            }
-            for i in 0..count {
-                let mut raw = [0u8; 32];
-                raw.copy_from_slice(&bytes[i * 32..(i + 1) * 32]);
-                // SAFETY: `UffdMsg` is `#[repr(C)]`, 32 bytes, all bit patterns valid.
-                let msg: UffdMsg = unsafe { core::mem::transmute(raw) };
-                if rebuilt
-                    .try_push(QueuedUffdMsg { waiter_id: 0, msg })
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            for &existing in inner.queue.as_slice() {
-                if rebuilt.try_push(existing).is_err() {
-                    return;
-                }
-            }
-            inner.queue = rebuilt;
-        }
-        notify_wait_key(WaitKey::Userfaultfd(self.id));
+        written
     }
 
     /// Blocking or non-blocking `read(2)` implementation for `UserfaultfdFile`.
@@ -456,12 +538,13 @@ impl UserfaultfdState {
         let wait_keys = [WaitKey::Userfaultfd(self.id)];
 
         loop {
-            let n = self.pop_msgs(buf);
-            if n > 0 {
+            let (n, batch) = self.pop_msgs_batch(buf);
+            if let Some(batch) = batch {
                 if let Err(e) = commit(&buf[..n]) {
-                    self.requeue_front_bytes(&buf[..n]);
+                    drop(batch);
                     return Err(e);
                 }
+                batch.commit();
                 return Ok(n);
             }
             if self.is_closed() {
@@ -477,13 +560,14 @@ impl UserfaultfdState {
             if let Some(ref g) = guard {
                 g.prepare_scan();
                 // Re-check after arming wait epoch to prevent lost wakeups.
-                let n2 = self.pop_msgs(buf);
-                if n2 > 0 {
+                let (n2, batch2) = self.pop_msgs_batch(buf);
+                if let Some(batch2) = batch2 {
                     drop(guard);
                     if let Err(e) = commit(&buf[..n2]) {
-                        self.requeue_front_bytes(&buf[..n2]);
+                        drop(batch2);
                         return Err(e);
                     }
+                    batch2.commit();
                     return Ok(n2);
                 }
                 if self.is_closed() {
@@ -509,12 +593,13 @@ impl UserfaultfdState {
             return Some(Err(SyscallError::EINVAL));
         }
         let mut tmp = [0u8; 32];
-        let n = self.pop_msgs(&mut tmp);
-        if n > 0 {
+        let (n, batch) = self.pop_msgs_batch(&mut tmp);
+        if let Some(batch) = batch {
             if let Err(e) = commit(&tmp[..n]) {
-                self.requeue_front_bytes(&tmp[..n]);
+                drop(batch);
                 return Some(Err(e));
             }
+            batch.commit();
             return Some(Ok(n));
         }
         if self.is_closed() {
@@ -848,7 +933,9 @@ where
         let mut retired_waiters = None;
         let step = {
             let mut inner = uffd.inner.lock();
-            if uffd.is_closed() || inner.queue.len() >= MAX_PENDING_UFFD_MSGS {
+            if uffd.is_closed()
+                || inner.queue.len().saturating_add(inner.in_flight_events) >= MAX_PENDING_UFFD_MSGS
+            {
                 Err(None)
             } else {
                 if let Some((cap, prep)) = prepared_waiters.take() {
@@ -909,7 +996,11 @@ where
                 }
                 (
                     inner.waiters.take_empty_capacity(),
-                    inner.queue.take_empty_capacity(),
+                    if inner.in_flight_events == 0 {
+                        inner.queue.take_empty_capacity()
+                    } else {
+                        None
+                    },
                 )
             };
             drop(retired_waiters);
@@ -954,7 +1045,10 @@ where
                 Some((_, true)) => EnqueueStep::Err(SyscallError::EFAULT),
                 Some((false, false)) if uffd.is_closed() => EnqueueStep::Err(SyscallError::EFAULT),
                 Some((false, false)) if !faulting => EnqueueStep::Resolved,
-                Some((false, false)) if inner.queue.len() >= MAX_PENDING_UFFD_MSGS => {
+                Some((false, false))
+                    if inner.queue.len().saturating_add(inner.in_flight_events)
+                        >= MAX_PENDING_UFFD_MSGS =>
+                {
                     EnqueueStep::Err(SyscallError::EFAULT)
                 }
                 Some((false, false)) => {
@@ -967,14 +1061,13 @@ where
                             prepared_queue = Some((cap, prep));
                         }
                     }
-                    if inner.queue.len() < inner.queue.capacity() {
+                    let total_needed = inner.queue.len().saturating_add(inner.in_flight_events);
+                    if total_needed < inner.queue.capacity() {
                         let pushed = inner.queue.push_reserved(QueuedUffdMsg { waiter_id, msg });
                         debug_assert!(pushed.is_ok(), "push_reserved with verified spare capacity");
                         EnqueueStep::Enqueued
                     } else {
-                        let target = inner
-                            .queue
-                            .len()
+                        let target = total_needed
                             .saturating_add(1)
                             .clamp(4, MAX_PENDING_UFFD_MSGS);
                         EnqueueStep::NeedCap(target)
@@ -1095,7 +1188,8 @@ pub fn handle_userfault_block(
         if uffd.is_closed() {
             return Err(());
         }
-        if inner.queue.len() >= MAX_PENDING_UFFD_MSGS {
+        let total_events = inner.queue.len().saturating_add(inner.in_flight_events);
+        if total_events >= MAX_PENDING_UFFD_MSGS {
             return Err(());
         }
         let wid = inner.next_waiter_id;
@@ -1113,15 +1207,17 @@ pub fn handle_userfault_block(
         {
             return Err(());
         }
-        if inner
-            .queue
-            .try_push(QueuedUffdMsg {
-                waiter_id: wid,
-                msg,
-            })
-            .is_err()
+        let additional = inner.in_flight_events.saturating_add(1);
+        if inner.queue.try_reserve(additional).is_err()
+            || inner
+                .queue
+                .push_reserved(QueuedUffdMsg {
+                    waiter_id: wid,
+                    msg,
+                })
+                .is_err()
         {
-            inner.waiters.retain(|w| w.id != wid);
+            inner.waiters.retain_capacity(|w| w.id != wid);
             return Err(());
         }
         wid
@@ -1136,8 +1232,12 @@ pub fn handle_userfault_block(
     }
     impl Drop for WaiterCleanup<'_> {
         fn drop(&mut self) {
-            let mut inner = self.uffd.inner.lock();
-            inner.waiters.retain(|w| w.id != self.waiter_id);
+            let retired_waiters = {
+                let mut inner = self.uffd.inner.lock();
+                inner.waiters.retain_capacity(|w| w.id != self.waiter_id);
+                inner.waiters.take_empty_capacity()
+            };
+            drop(retired_waiters);
         }
     }
     let _cleanup = WaiterCleanup {
@@ -2970,22 +3070,97 @@ mod tests {
         assert!(!st.has_pending_events());
         assert!(st.inner.lock().waiters.is_empty());
 
+        // Panic-safe, bounded worker harness: cancels & joins unconditionally
+        // on drop and wakes the blocked waiter if the worker aborts or times out.
+        struct BoundedWorker {
+            cancel: Arc<AtomicBool>,
+            uffd: Arc<UserfaultfdState>,
+            parent: ProcessArc,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl BoundedWorker {
+            fn spawn<F>(uffd: Arc<UserfaultfdState>, parent: ProcessArc, on_enqueued: F) -> Self
+            where
+                F: FnOnce(&Arc<UserfaultfdState>, &ProcessArc) + Send + 'static,
+            {
+                let cancel = Arc::new(AtomicBool::new(false));
+                let cancel_w = Arc::clone(&cancel);
+                let uffd_w = Arc::clone(&uffd);
+                let parent_w = Arc::clone(&parent);
+                let handle = std::thread::spawn(move || {
+                    struct UnblockOnDrop {
+                        uffd: Arc<UserfaultfdState>,
+                        parent: ProcessArc,
+                        disarmed: bool,
+                    }
+                    impl Drop for UnblockOnDrop {
+                        fn drop(&mut self) {
+                            if !self.disarmed {
+                                self.parent
+                                    .lock()
+                                    .pending_kill
+                                    .store(true, Ordering::Release);
+                                notify_wait_key(WaitKey::UserfaultPage(self.uffd.id));
+                            }
+                        }
+                    }
+                    let mut guard = UnblockOnDrop {
+                        uffd: Arc::clone(&uffd_w),
+                        parent: Arc::clone(&parent_w),
+                        disarmed: false,
+                    };
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                    while !uffd_w.has_pending_events() {
+                        if cancel_w.load(Ordering::Acquire) || std::time::Instant::now() >= deadline
+                        {
+                            return;
+                        }
+                        std::thread::yield_now();
+                    }
+                    on_enqueued(&uffd_w, &parent_w);
+                    guard.disarmed = true;
+                });
+                Self {
+                    cancel,
+                    uffd,
+                    parent,
+                    handle: Some(handle),
+                }
+            }
+
+            fn finish(mut self) {
+                self.cancel.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    h.join().expect("bounded UFFD worker thread join");
+                }
+            }
+        }
+        impl Drop for BoundedWorker {
+            fn drop(&mut self) {
+                self.cancel.store(true, Ordering::Release);
+                self.parent
+                    .lock()
+                    .pending_kill
+                    .store(true, Ordering::Release);
+                notify_wait_key(WaitKey::UserfaultPage(self.uffd.id));
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+
         // 3. Post-enqueue `pending_kill` (as set by `cgroup.kill` while blocked
         //    in the wait loop): must return `Err(SyscallError::EINTR)`, remove
         //    the waiter, AND withdraw the unread UffdMsg from `queue`.
         {
-            let st_killer = Arc::clone(&st);
-            let parent_killer = Arc::clone(&fixture.parent);
-            let killer = std::thread::spawn(move || {
-                while !st_killer.has_pending_events() {
-                    std::thread::yield_now();
-                }
-                parent_killer
-                    .lock()
-                    .pending_kill
-                    .store(true, Ordering::Release);
-                notify_wait_key(WaitKey::UserfaultPage(st_killer.id));
-            });
+            let worker = BoundedWorker::spawn(
+                Arc::clone(&st),
+                Arc::clone(&fixture.parent),
+                |uffd_w, parent_w| {
+                    parent_w.lock().pending_kill.store(true, Ordering::Release);
+                    notify_wait_key(WaitKey::UserfaultPage(uffd_w.id));
+                },
+            );
             assert_eq!(
                 handle_userfault_block_interruptible(
                     pid,
@@ -2997,7 +3172,7 @@ mod tests {
                 ),
                 Err(SyscallError::EINTR)
             );
-            killer.join().expect("killer thread join");
+            worker.finish();
             assert!(
                 !st.has_pending_events(),
                 "cancelled UFFD wait must withdraw its unread UffdMsg"
@@ -3017,18 +3192,17 @@ mod tests {
         //    remove the waiter, and withdraw its unread UffdMsg so the leader
         //    never deadlocks an exec drain.
         {
-            let st_exec = Arc::clone(&st);
-            let parent_exec = Arc::clone(&fixture.parent);
             let (_, sibling_pid) = fixture.pids();
-            let exec_thread = std::thread::spawn(move || {
-                while !st_exec.has_pending_events() {
-                    std::thread::yield_now();
-                }
-                parent_exec.lock().exec_handoff = Some(
-                    crate::process::ExecHandoff::test_dummy_for_wait_abort(sibling_pid),
-                );
-                notify_wait_key(WaitKey::UserfaultPage(st_exec.id));
-            });
+            let worker = BoundedWorker::spawn(
+                Arc::clone(&st),
+                Arc::clone(&fixture.parent),
+                move |uffd_w, parent_w| {
+                    parent_w.lock().exec_handoff = Some(
+                        crate::process::ExecHandoff::test_dummy_for_wait_abort(sibling_pid),
+                    );
+                    notify_wait_key(WaitKey::UserfaultPage(uffd_w.id));
+                },
+            );
             assert_eq!(
                 handle_userfault_block_interruptible(
                     pid,
@@ -3040,13 +3214,140 @@ mod tests {
                 ),
                 Err(SyscallError::EINTR)
             );
-            exec_thread.join().expect("exec handoff thread join");
+            worker.finish();
             assert!(
                 !st.has_pending_events(),
                 "exec_handoff-aborted UFFD wait must withdraw its unread UffdMsg"
             );
             assert!(st.inner.lock().waiters.is_empty());
             fixture.parent.lock().exec_handoff = None;
+        }
+
+        // 5. Failed read copyout (`EFAULT`) preserves original `waiter_id`
+        //    in-place with zero allocation so subsequent cancellation still
+        //    withdraws the restored event.
+        {
+            let worker = BoundedWorker::spawn(
+                Arc::clone(&st),
+                Arc::clone(&fixture.parent),
+                |uffd_w, parent_w| {
+                    let mut buf = [0u8; 32];
+                    let (n, batch) = uffd_w.pop_msgs_batch(&mut buf);
+                    assert_eq!(n, 32);
+                    let batch = batch.expect("popped fault event");
+                    // Simulate failed user-buffer copyout (`EFAULT`): drop
+                    // batch without commit so it rolls back in-place.
+                    drop(batch);
+                    assert!(
+                        uffd_w.has_pending_events(),
+                        "failed read copyout must restore event for active waiter"
+                    );
+                    // Now cancel the originating waiter; it must still withdraw
+                    // the restored event because its `waiter_id` was preserved.
+                    parent_w.lock().pending_kill.store(true, Ordering::Release);
+                    notify_wait_key(WaitKey::UserfaultPage(uffd_w.id));
+                },
+            );
+            assert_eq!(
+                handle_userfault_block_interruptible(
+                    pid,
+                    Arc::clone(&st),
+                    0x5000_4000,
+                    true,
+                    true,
+                    || true,
+                ),
+                Err(SyscallError::EINTR)
+            );
+            worker.finish();
+            assert!(
+                !st.has_pending_events(),
+                "post-failed-read cancellation must withdraw restored event"
+            );
+            assert!(st.inner.lock().waiters.is_empty());
+            assert_eq!(st.inner.lock().in_flight_events, 0);
+            assert_eq!(st.inner.lock().queue.capacity(), 0);
+            fixture
+                .parent
+                .lock()
+                .pending_kill
+                .store(false, Ordering::Release);
+        }
+
+        // 6. Concurrent cancellation DURING an in-flight failing read must NOT
+        //    resurrect the cancelled waiter's event, while preserving any still-
+        //    active waiter's event in original FIFO order with zero allocation.
+        {
+            let st_ro = UserfaultfdState::try_new(89, pid, Weak::new(), 0, true).expect("uffd");
+            st_ro.api_initialized.store(true, Ordering::Release);
+            {
+                let mut inner = st_ro.inner.lock();
+                inner.waiters.try_reserve(2).expect("waiters reserve");
+                inner.queue.try_reserve(3).expect("queue reserve");
+                let _ = inner.waiters.push_reserved(UffdFaultWaiter {
+                    id: 10,
+                    page_va: 0x6000_0000,
+                    is_wp: true,
+                    resolved: false,
+                    aborted: false,
+                });
+                let _ = inner.waiters.push_reserved(UffdFaultWaiter {
+                    id: 20,
+                    page_va: 0x6000_1000,
+                    is_wp: true,
+                    resolved: false,
+                    aborted: false,
+                });
+                let _ = inner.queue.push_reserved(QueuedUffdMsg {
+                    waiter_id: 10,
+                    msg: UffdMsg::pagefault(0x6000_0000, UFFD_PAGEFAULT_FLAG_WRITE, 0),
+                });
+                let _ = inner.queue.push_reserved(QueuedUffdMsg {
+                    waiter_id: 20,
+                    msg: UffdMsg::pagefault(0x6000_1000, UFFD_PAGEFAULT_FLAG_WRITE, 0),
+                });
+            }
+            let cap_before = st_ro.inner.lock().queue.capacity();
+            let mut buf = [0u8; 64];
+            let (n, batch) = st_ro.pop_msgs_batch(&mut buf);
+            assert_eq!(n, 64);
+            let batch = batch.expect("popped 2 events");
+            assert_eq!(st_ro.inner.lock().in_flight_events, 2);
+            // While copyout is in flight: waiter 10 is cancelled AND a newer
+            // waiter 30 enqueues an event after the popped pair.
+            {
+                let mut inner = st_ro.inner.lock();
+                inner.waiters.retain_capacity(|w| w.id != 10);
+                let _ = inner.waiters.try_push(UffdFaultWaiter {
+                    id: 30,
+                    page_va: 0x6000_2000,
+                    is_wp: true,
+                    resolved: false,
+                    aborted: false,
+                });
+                let _ = inner.queue.push_reserved(QueuedUffdMsg {
+                    waiter_id: 30,
+                    msg: UffdMsg::pagefault(0x6000_2000, UFFD_PAGEFAULT_FLAG_WRITE, 0),
+                });
+            }
+            // Copyout fails -> drop batch without commit.
+            drop(batch);
+            {
+                let inner = st_ro.inner.lock();
+                assert_eq!(inner.in_flight_events, 0);
+                assert_eq!(
+                    inner.queue.capacity(),
+                    cap_before,
+                    "rollback must be allocation-free"
+                );
+                let ids: alloc::vec::Vec<u64> =
+                    inner.queue.as_slice().iter().map(|e| e.waiter_id).collect();
+                assert_eq!(
+                    ids,
+                    alloc::vec![20, 30],
+                    "cancelled waiter 10 must not be resurrected; active waiter 20 must precede newer waiter 30"
+                );
+            }
         }
     }
 }
