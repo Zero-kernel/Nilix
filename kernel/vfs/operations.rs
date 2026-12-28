@@ -7518,10 +7518,9 @@ impl Vfs {
 
         let (resolved, writer_guard) = 'resolve: {
             for _ in 0..MAX_ACCT_OPEN_RETRIES {
-                let _topo = crate::topology::read();
-                let view = table.view.read();
+                let mut locks =
+                    path::ViewLock::new_releasable_reject_blocking(&table, FsError::PermDenied);
                 context.revalidate()?;
-                let mut locks = path::ViewLock::BorrowedRejectBlocking(&view, FsError::PermDenied);
                 let res = path::resolve_at_with_parent_opt_locks(
                     &context,
                     &mut locks,
@@ -7536,12 +7535,13 @@ impl Vfs {
                     Ok(pair) => pair,
                     Err(FsError::Again) => {
                         drop(locks);
-                        drop(view);
-                        drop(_topo);
                         continue;
                     }
                     Err(err) => return Err(err),
                 };
+                if locks.touched_blocking() {
+                    context.revalidate()?;
+                }
                 let resolved = match resolution {
                     Resolution::Found(r) => r,
                     Resolution::Missing { .. } => return Err(FsError::NotFound),
@@ -9634,33 +9634,41 @@ impl Vfs {
                 // Identity-checked unlink (coredump cleanup) requires atomic
                 // `(fs_id, ino)` verification under the topology write lock
                 // and MUST NOT issue blocking userspace-FS RPCs (FUSE_GETATTR /
-                // FUSE_LOOKUP / FUSE_UNLINK) during parent traversal or stat.
-                if lsm::is_permissive_noop() {
+                // FUSE_LOOKUP / FUSE_UNLINK), while still permitting pure
+                // in-kernel magic-link FD aliases (`/proc/self/fd/N`,
+                // `/dev/fd/N`) to kernel-backed directories.
+                if !force_preflight && lsm::is_permissive_noop() {
                     None
                 } else {
                     let table = self.ensure_namespace_table(context.mount_namespace())?;
                     let (parent, name, victim, _, touched_blocking) = {
-                        let _topo = crate::topology::read();
-                        let view = table.view.read();
+                        let mut locks = path::ViewLock::new_releasable_reject_blocking(
+                            &table,
+                            FsError::NotSupported,
+                        );
                         context.revalidate()?;
-                        let mut locks =
-                            path::ViewLock::BorrowedRejectBlocking(&view, FsError::NotSupported);
-                        plan_locks(&mut locks)?
+                        let planned = plan_locks(&mut locks)?;
+                        if locks.touched_blocking() {
+                            context.revalidate()?;
+                        }
+                        planned
                     };
-                    if must_dir == Some(true) {
-                        lsm::hook_file_rmdir(
-                            &context.subject,
-                            parent.inode.ino(),
-                            hash_path(&name),
-                        )
-                        .map_err(|_| FsError::PermDenied)?;
-                    } else {
-                        lsm::hook_file_unlink(
-                            &context.subject,
-                            parent.inode.ino(),
-                            hash_path(&name),
-                        )
-                        .map_err(|_| FsError::PermDenied)?;
+                    if !lsm::is_permissive_noop() {
+                        if must_dir == Some(true) {
+                            lsm::hook_file_rmdir(
+                                &context.subject,
+                                parent.inode.ino(),
+                                hash_path(&name),
+                            )
+                            .map_err(|_| FsError::PermDenied)?;
+                        } else {
+                            lsm::hook_file_unlink(
+                                &context.subject,
+                                parent.inode.ino(),
+                                hash_path(&name),
+                            )
+                            .map_err(|_| FsError::PermDenied)?;
+                        }
                     }
                     Some((parent, name, victim, touched_blocking))
                 }
@@ -9750,10 +9758,23 @@ impl Vfs {
             context.revalidate()?;
             let (current, current_name, current_victim) = match preflight {
                 Some((parent, name, victim, true)) => {
+                    if expected_inode.is_some() && parent.mount.fs.is_userspace_blocking() {
+                        return Err(FsError::NotSupported);
+                    }
                     let current = view.canonical_same_mount(&parent)?;
+                    if expected_inode.is_some() && current.mount.fs.is_userspace_blocking() {
+                        return Err(FsError::NotSupported);
+                    }
                     let current_victim = current.mount.fs.lookup(&current.inode, &name)?;
                     if current_victim.ino() != victim.ino() {
-                        return Err(FsError::Again);
+                        if let Some((exp_fs_id, exp_ino)) = expected_inode {
+                            if current.inode.fs_id() != exp_fs_id || current_victim.ino() != exp_ino
+                            {
+                                return Ok(());
+                            }
+                        } else {
+                            return Err(FsError::Again);
+                        }
                     }
                     drop(victim);
                     (current, name, current_victim)
@@ -9767,11 +9788,7 @@ impl Vfs {
                     let (current, current_name, current_victim, _, _) =
                         match plan_locks(&mut borrowed) {
                             Ok(v) => v,
-                            Err(FsError::Again)
-                                if preflight.is_none()
-                                    && !force_preflight
-                                    && expected_inode.is_none() =>
-                            {
+                            Err(FsError::Again) if preflight.is_none() && !force_preflight => {
                                 drop(borrowed);
                                 drop(view);
                                 drop(mutation);
@@ -24890,6 +24907,338 @@ mod tests {
             .err(),
             Some(FsError::NotFound)
         );
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying magiclink FD aliases for acct open and identity-checked coredump unlink on kernel-backed vs hung FUSE filesystems)
+    fn magiclink_fd_acct_open_and_identity_unlink_regressions() {
+        extern crate std;
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc as StdArc;
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        lsm::init();
+        let vfs = fixture();
+        vfs.create_trusted("/proc", FileMode::directory(0o555))
+            .expect("mkdir /proc");
+        vfs.create_trusted("/dev", FileMode::directory(0o755))
+            .expect("mkdir /dev");
+        vfs.create_trusted("/work", FileMode::directory(0o777))
+            .expect("mkdir /work");
+        vfs.create_trusted("/hung_fuse", FileMode::directory(0o755))
+            .expect("mkdir /hung_fuse");
+        vfs.mount_in_namespace(
+            &ROOT_MNT_NAMESPACE,
+            "/proc",
+            crate::procfs::ProcFs::try_new().expect("procfs"),
+        )
+        .expect("mount /proc");
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/dev", crate::devfs::DevFs::new())
+            .expect("mount /dev");
+
+        // Mount an unresponsive (hung) FUSE filesystem guarded by a bounded
+        // watchdog so any blocking RPC fails loudly instead of stalling.
+        let hung_dev =
+            kernel_core::fuse_channel::FuseDevEndpoint::open_new().expect("open hung /dev/fuse");
+        let hung_ch = hung_dev.channel();
+        let hung_fuse =
+            crate::fuse::FuseFs::mount(hung_ch.clone(), crate::fuse::FuseMountOptions::default())
+                .expect("mount hung fuse");
+        let hung_fs_id = hung_fuse.fs_id();
+        vfs.mount_in_namespace(&ROOT_MNT_NAMESPACE, "/hung_fuse", hung_fuse.clone())
+            .expect("mount /hung_fuse");
+
+        struct Watchdog {
+            done: StdArc<AtomicBool>,
+            timed_out: StdArc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for Watchdog {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test watchdog teardown)
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                if !std::thread::panicking() {
+                    assert!(
+                        !self.timed_out.load(Ordering::Acquire),
+                        "hung FUSE magic-link regression blocked until watchdog aborted channel"
+                    );
+                }
+            }
+        }
+        let wd_done = StdArc::new(AtomicBool::new(false));
+        let wd_to = StdArc::new(AtomicBool::new(false));
+        let wd_ch = hung_ch.clone();
+        let wd_done_t = wd_done.clone();
+        let wd_to_t = wd_to.clone();
+        let _watchdog = Watchdog {
+            done: wd_done,
+            timed_out: wd_to,
+            handle: Some(std::thread::spawn(move || {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !wd_done_t.load(Ordering::Acquire) {
+                    if std::time::Instant::now() >= deadline {
+                        wd_to_t.store(true, Ordering::Release);
+                        wd_ch.abort();
+                        return;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            })),
+        };
+
+        // Create kernel-backed RamFS files and open descriptors for:
+        // 1. `/work` directory FD (for identity-checked coredump cleanup via magic-link)
+        // 2. `/work/pacct` regular aligned file FD (for `acct("/proc/self/fd/N")` & `/dev/fd/N`)
+        // 3. `/hung_fuse` root dir FD & synthetic regular FUSE handle FD (zero-RPC negative controls)
+        vfs.create_trusted("/work/pacct", FileMode::regular(0o600))
+            .expect("create /work/pacct");
+        vfs.create_trusted("/work/core.proc", FileMode::regular(0o600))
+            .expect("create /work/core.proc");
+        vfs.create_trusted("/work/core.dev", FileMode::regular(0o600))
+            .expect("create /work/core.dev");
+
+        let work_dir_obj = vfs
+            .open_at_with_resolve_using(
+                -100,
+                "/work",
+                OpenFlags(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                context_at(&vfs, "/", "/", 0),
+            )
+            .expect("open /work dirfd");
+        let pacct_obj = vfs
+            .open_at_with_resolve_using(
+                -100,
+                "/work/pacct",
+                OpenFlags(OpenFlags::O_RDWR),
+                0,
+                ResolveFlags::empty(),
+                PreparedFileHandle::try_new,
+                context_at(&vfs, "/", "/", 0),
+            )
+            .expect("open /work/pacct");
+
+        // Build a FUSE directory FD on `/hung_fuse` directly from the mounted
+        // root inode (without triggering `wait_for_init()`).
+        let hung_mount = vfs
+            .lookup_using(
+                "/hung_fuse",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &context_at(&vfs, "/", "/", 0),
+            )
+            .expect("lookup /hung_fuse mountpoint");
+        let hung_dir_obj = PreparedFileHandle::try_new()
+            .expect("prepared fuse dir handle")
+            .bind_mount_only_owned(hung_mount.mount.clone())
+            .finalize(
+                hung_mount.inode.clone(),
+                OpenFlags(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+                false,
+            );
+
+        let name = kernel_core::process::ProcessNameSnapshot::from_parts("magic-acct", "");
+        let proc_arc = kernel_core::process::Process::try_new_pcb(0, 1, name, 120).unwrap();
+        let (work_dir_fd, pacct_fd, hung_dir_fd) = {
+            let mut pcb = proc_arc.lock();
+            let d = pcb
+                .allocate_fd_with_cloexec(work_dir_obj, false)
+                .expect("alloc work_dir_fd");
+            let p = pcb
+                .allocate_fd_with_cloexec(pacct_obj, false)
+                .expect("alloc pacct_fd");
+            let h = pcb
+                .allocate_fd_with_cloexec(hung_dir_obj, false)
+                .expect("alloc hung_dir_fd");
+            (d, p, h)
+        };
+        let pid = {
+            let mut table = kernel_core::process::PROCESS_TABLE.lock();
+            if table.is_empty() {
+                table.try_push(None).unwrap();
+            }
+            let slot = table.len();
+            table.try_push(Some(Arc::clone(&proc_arc))).unwrap();
+            {
+                let mut pcb = proc_arc.lock();
+                pcb.pid = slot;
+                pcb.tgid = slot;
+                pcb.state = kernel_core::process::ProcessState::Running;
+                let root_dir = vfs
+                    .lookup_using(
+                        "/",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &context_at(&vfs, "/", "/", 0),
+                    )
+                    .unwrap()
+                    .directory_handle()
+                    .unwrap();
+                let _ = pcb.fs.replace(kernel_core::fs_context::FsContextState {
+                    root: Some(Arc::clone(&root_dir)),
+                    cwd: Some(root_dir),
+                    chrooted: false,
+                    generation: 1,
+                });
+            }
+            slot
+        };
+        kernel_core::process::set_current_pid(Some(pid));
+        struct ProcCleanup(usize);
+        impl Drop for ProcCleanup {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test cleanup)
+            fn drop(&mut self) {
+                kernel_core::process::set_current_pid(None);
+                let taken = {
+                    let mut table = kernel_core::process::PROCESS_TABLE.lock();
+                    table.get_mut(self.0).and_then(Option::take)
+                };
+                drop(taken);
+            }
+        }
+        let _cleanup = ProcCleanup(pid);
+
+        // 1. Positive `open_acct_target` via `/proc/self/fd/<N>` and `/dev/fd/<N>`
+        //    on an eligible kernel-backed RamFS regular file.
+        let proc_pacct = alloc::format!("/proc/self/fd/{}", pacct_fd);
+        let dev_pacct = alloc::format!("/dev/fd/{}", pacct_fd);
+        let opened_proc = vfs
+            .open_acct_target_with_context(&proc_pacct, context_at(&vfs, "/", "/", 0))
+            .expect("acct via /proc/self/fd/<N> on RamFS must succeed");
+        drop(opened_proc);
+        let opened_dev = vfs
+            .open_acct_target_with_context(&dev_pacct, context_at(&vfs, "/", "/", 0))
+            .expect("acct via /dev/fd/<N> on RamFS must succeed");
+        drop(opened_dev);
+
+        // 2. Negative `open_acct_target` via `/proc/self/fd/<hung_dir_fd>` and
+        //    `/dev/fd/<hung_dir_fd>/pacct`: must reject with `PermDenied` without
+        //    issuing any FUSE RPCs (protected by watchdog).
+        let proc_hung_dir = alloc::format!("/proc/self/fd/{}", hung_dir_fd);
+        let dev_hung_child = alloc::format!("/dev/fd/{}/pacct", hung_dir_fd);
+        assert_eq!(
+            vfs.open_acct_target_with_context(&proc_hung_dir, context_at(&vfs, "/", "/", 0))
+                .err(),
+            Some(FsError::PermDenied),
+            "acct via /proc/self/fd/<N> targeting hung FUSE must fail closed with PermDenied"
+        );
+        assert_eq!(
+            vfs.open_acct_target_with_context(&dev_hung_child, context_at(&vfs, "/", "/", 0))
+                .err(),
+            Some(FsError::PermDenied),
+            "acct via /dev/fd/<N>/child targeting hung FUSE must fail closed with PermDenied"
+        );
+
+        // 3. Positive identity-checked coredump unlink via `/proc/self/fd/<dir_fd>/...`
+        //    and `/dev/fd/<dir_fd>/...` on kernel-backed RamFS.
+        let core_proc_res = vfs
+            .lookup_using(
+                "/work/core.proc",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &context_at(&vfs, "/", "/", 0),
+            )
+            .expect("lookup /work/core.proc");
+        let core_dev_res = vfs
+            .lookup_using(
+                "/work/core.dev",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &context_at(&vfs, "/", "/", 0),
+            )
+            .expect("lookup /work/core.dev");
+        let proc_core_path = alloc::format!("/proc/self/fd/{}/core.proc", work_dir_fd);
+        let dev_core_path = alloc::format!("/dev/fd/{}/core.dev", work_dir_fd);
+
+        // Mismatched inode must preserve file.
+        vfs.unlink_if_same_inode_with_context(
+            &proc_core_path,
+            core_proc_res.inode.fs_id(),
+            core_proc_res.inode.ino().wrapping_add(1),
+            context_at(&vfs, "/", "/", 0),
+        )
+        .expect("mismatched magic-link identity unlink is a no-op");
+        assert!(vfs
+            .lookup_using(
+                "/work/core.proc",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &context_at(&vfs, "/", "/", 0),
+            )
+            .is_ok());
+
+        // Matching inode via `/proc/self/fd/<dir_fd>/core.proc` and `/dev/fd/<dir_fd>/core.dev` must remove files.
+        vfs.unlink_if_same_inode_with_context(
+            &proc_core_path,
+            core_proc_res.inode.fs_id(),
+            core_proc_res.inode.ino(),
+            context_at(&vfs, "/", "/", 0),
+        )
+        .expect("matching /proc/self/fd/<dir>/file identity unlink succeeds");
+        vfs.unlink_if_same_inode_with_context(
+            &dev_core_path,
+            core_dev_res.inode.fs_id(),
+            core_dev_res.inode.ino(),
+            context_at(&vfs, "/", "/", 0),
+        )
+        .expect("matching /dev/fd/<dir>/file identity unlink succeeds");
+        assert_eq!(
+            vfs.lookup_using(
+                "/work/core.proc",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &context_at(&vfs, "/", "/", 0),
+            )
+            .err(),
+            Some(FsError::NotFound)
+        );
+        assert_eq!(
+            vfs.lookup_using(
+                "/work/core.dev",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &context_at(&vfs, "/", "/", 0),
+            )
+            .err(),
+            Some(FsError::NotFound)
+        );
+
+        // 4. Negative identity-checked unlink via `/proc/self/fd/<hung_dir_fd>/core.123`
+        //    and `/dev/fd/<hung_dir_fd>/core.123` must fail closed with `NotSupported`
+        //    with zero FUSE RPCs (protected by watchdog).
+        let proc_hung_core = alloc::format!("/proc/self/fd/{}/core.123", hung_dir_fd);
+        let dev_hung_core = alloc::format!("/dev/fd/{}/core.123", hung_dir_fd);
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context(
+                &proc_hung_core,
+                hung_fs_id,
+                42,
+                context_at(&vfs, "/", "/", 0),
+            ),
+            Err(FsError::NotSupported)
+        );
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context(
+                &dev_hung_core,
+                hung_fs_id,
+                42,
+                context_at(&vfs, "/", "/", 0),
+            ),
+            Err(FsError::NotSupported)
+        );
+        drop((
+            core_proc_res,
+            core_dev_res,
+            hung_mount,
+            hung_fuse,
+            hung_dev,
+            vfs,
+        ));
     }
 
     #[test]

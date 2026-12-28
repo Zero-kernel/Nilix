@@ -2675,6 +2675,12 @@ pub(crate) enum ViewLock<'a> {
         topo: Option<spin::RwLockReadGuard<'static, ()>>,
         view: Option<spin::RwLockReadGuard<'a, MountView>>,
         touched_blocking: bool,
+        /// When `Some(err)`, any userspace-blocking filesystem (`FUSE`,
+        /// `virtiofs`, userspace-backed `OverlayFS`) fails closed with `err`
+        /// BEFORE releasing locks or issuing any RPC, while pure in-kernel
+        /// magic-link FD lookups (`/proc/self/fd/N`, `/dev/fd/N`) still release
+        /// topology/view locks cleanly to inspect the caller's FD table.
+        reject_userspace_blocking: Option<FsError>,
         #[cfg(test)]
         parent_visits: usize,
     },
@@ -2689,6 +2695,24 @@ impl<'a> ViewLock<'a> {
             topo: Some(topo),
             view: Some(view),
             touched_blocking: false,
+            reject_userspace_blocking: None,
+            #[cfg(test)]
+            parent_visits: 0,
+        }
+    }
+
+    pub(crate) fn new_releasable_reject_blocking(
+        table: &'a NamespaceMountTable,
+        reject_err: FsError,
+    ) -> Self {
+        let topo = crate::topology::read();
+        let view = table.view.read();
+        Self::Releasable {
+            table,
+            topo: Some(topo),
+            view: Some(view),
+            touched_blocking: false,
+            reject_userspace_blocking: Some(reject_err),
             #[cfg(test)]
             parent_visits: 0,
         }
@@ -2721,8 +2745,40 @@ impl<'a> ViewLock<'a> {
         }
         match self {
             Self::Borrowed(_) => Err(FsError::Again),
-            Self::BorrowedRejectBlocking(_, err) => Err(*err),
-            Self::Releasable { .. } => Ok(()),
+            Self::BorrowedRejectBlocking(_, err)
+            | Self::Releasable {
+                reject_userspace_blocking: Some(err),
+                ..
+            } => Err(*err),
+            Self::Releasable {
+                reject_userspace_blocking: None,
+                ..
+            } => Ok(()),
+        }
+    }
+
+    /// Reject immediately when this walk forbids userspace-blocking filesystems
+    /// (both `BorrowedRejectBlocking` and `Releasable { reject_userspace_blocking: Some(_) }`),
+    /// while leaving ordinary `Borrowed` / `Releasable` walks untouched.
+    #[inline]
+    pub(crate) fn reject_if_userspace_blocking_disallowed(
+        &self,
+        blocking: bool,
+    ) -> Result<(), FsError> {
+        if !blocking {
+            return Ok(());
+        }
+        match self {
+            Self::BorrowedRejectBlocking(_, err)
+            | Self::Releasable {
+                reject_userspace_blocking: Some(err),
+                ..
+            } => Err(*err),
+            Self::Borrowed(_)
+            | Self::Releasable {
+                reject_userspace_blocking: None,
+                ..
+            } => Ok(()),
         }
     }
 
@@ -2740,7 +2796,42 @@ impl<'a> ViewLock<'a> {
             // userspace-blocking filesystem (e.g., symlink swap or concurrent mount
             // TOCTOU), forcing the caller to retry on the releasable lock path.
             Self::Borrowed(_) => Err(FsError::Again),
-            Self::BorrowedRejectBlocking(_, err) => Err(*err),
+            Self::BorrowedRejectBlocking(_, err)
+            | Self::Releasable {
+                reject_userspace_blocking: Some(err),
+                ..
+            } => Err(*err),
+            Self::Releasable {
+                table,
+                topo,
+                view,
+                touched_blocking,
+                reject_userspace_blocking: None,
+                ..
+            } => {
+                *touched_blocking = true;
+                *view = None;
+                *topo = None;
+                let res = f();
+                *topo = Some(crate::topology::read());
+                *view = Some(table.view.read());
+                res
+            }
+        }
+    }
+
+    /// Release topology/view locks around a pure in-kernel magic-link FD table
+    /// lookup (`/proc/self/fd/N`, `/dev/fd/N`) without treating it as a
+    /// userspace-blocking filesystem RPC. Non-releasable views return `Again` so
+    /// callers retry through a releasable lock (preserving any
+    /// `reject_userspace_blocking` policy on the resolved target).
+    #[inline]
+    pub(crate) fn with_released_for_magic_fd<T>(
+        &mut self,
+        f: impl FnOnce() -> Result<T, FsError>,
+    ) -> Result<T, FsError> {
+        match self {
+            Self::Borrowed(_) | Self::BorrowedRejectBlocking(_, _) => Err(FsError::Again),
             Self::Releasable {
                 table,
                 topo,
@@ -5269,7 +5360,7 @@ fn resolve_at_inner(
                 if flags.beneath() || flags.in_root() {
                     return Err(FsError::CrossDev);
                 }
-                Some(locks.with_released_if(true, || {
+                Some(locks.with_released_for_magic_fd(|| {
                     dev_fd.resolve_magic_target().map(unwrap_magic_target)
                 })?)
             } else if let Some(proc_fd) = next
@@ -5280,7 +5371,7 @@ fn resolve_at_inner(
                 if flags.beneath() || flags.in_root() {
                     return Err(FsError::CrossDev);
                 }
-                Some(locks.with_released_if(true, || {
+                Some(locks.with_released_for_magic_fd(|| {
                     proc_fd.resolve_magic_target().map(unwrap_magic_target)
                 })?)
             } else {
@@ -5303,6 +5394,12 @@ fn resolve_at_inner(
                             epoch: locks.view().epoch,
                         };
                         current = locks.view().canonical_same_mount(&target).unwrap_or(target);
+                        // Enforce userspace-blocking rejection IMMEDIATELY upon
+                        // landing on the descriptor's target mount, BEFORE any
+                        // parent lookup, stat, or directory check can issue an RPC.
+                        locks.reject_if_userspace_blocking_disallowed(
+                            current.mount.fs.is_userspace_blocking(),
+                        )?;
                         if clear_expire {
                             current.mount.clear_expire_mark();
                         }

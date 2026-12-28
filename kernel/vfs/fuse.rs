@@ -2974,6 +2974,57 @@ mod tests {
         extern crate std;
         use core::sync::atomic::Ordering;
 
+        pub(super) struct HungFuseWatchdog {
+            done: std::sync::Arc<core::sync::atomic::AtomicBool>,
+            timed_out: std::sync::Arc<core::sync::atomic::AtomicBool>,
+            handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl HungFuseWatchdog {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test watchdog aborting hung FUSE channel on regression)
+            pub(super) fn arm(
+                ch: alloc::sync::Arc<kernel_core::fuse_channel::FuseChannel>,
+                timeout: std::time::Duration,
+            ) -> Self {
+                let done = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+                let timed_out = std::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+                let d_done = done.clone();
+                let d_to = timed_out.clone();
+                let handle = std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + timeout;
+                    while !d_done.load(Ordering::Acquire) {
+                        if std::time::Instant::now() >= deadline {
+                            d_to.store(true, Ordering::Release);
+                            ch.abort();
+                            return;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                });
+                Self {
+                    done,
+                    timed_out,
+                    handle: Some(handle),
+                }
+            }
+        }
+
+        impl Drop for HungFuseWatchdog {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test watchdog teardown)
+            fn drop(&mut self) {
+                self.done.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+                if !std::thread::panicking() {
+                    assert!(
+                        !self.timed_out.load(Ordering::Acquire),
+                        "hung FUSE regression: operation blocked until watchdog aborted channel"
+                    );
+                }
+            }
+        }
+
         pub(super) struct AcctMutatorGuard {
             pub(super) stop: std::sync::Arc<core::sync::atomic::AtomicBool>,
             pub(super) req_tx: Option<std::sync::mpsc::Sender<Option<u64>>>,
@@ -3029,9 +3080,16 @@ mod tests {
 
         // 1. Mount a FUSE filesystem whose daemon NEVER replies. `open_acct_target`
         // must fail immediately with `PermDenied` without issuing blocking RPCs.
+        // Armed with a bounded watchdog so a regression aborts the channel and
+        // fails promptly instead of stalling while holding `HEAP_TEST_LOCK`.
         let hung_dev = FuseDevEndpoint::open_new().expect("open hung /dev/fuse");
-        let hung_fuse = FuseFs::mount(hung_dev.channel(), FuseMountOptions::default())
-            .expect("mount hung fuse");
+        let hung_ch = hung_dev.channel();
+        let _hung_watchdog = acct_test_support::HungFuseWatchdog::arm(
+            hung_ch.clone(),
+            std::time::Duration::from_secs(5),
+        );
+        let hung_fuse =
+            FuseFs::mount(hung_ch, FuseMountOptions::default()).expect("mount hung fuse");
         vfs.mount_in_namespace(root_ns, "/fuse", hung_fuse)
             .expect("mount /fuse");
         let ctx = vfs.trusted_context(root_ns).expect("trusted ctx");
@@ -3039,6 +3097,7 @@ mod tests {
             vfs.open_acct_target_with_context("/fuse/pacct", ctx).err(),
             Some(FsError::PermDenied)
         );
+        drop(_hung_watchdog);
 
         // 2. Kernel-backed OverlayFS: a lower-only misaligned file must be
         // rejected with `FsError::Io` WITHOUT copying up to the upper layer.
@@ -3618,11 +3677,16 @@ mod tests {
         };
 
         // Also mount a completely unresponsive (hung) FUSE filesystem whose
-        // daemon never replies to any request, proving identity-checked cleanup
-        // never stalls waiting on userspace.
+        // daemon never replies to any request, guarded by a bounded watchdog so
+        // any blocking regression aborts the channel and fails promptly instead
+        // of stalling while holding `HEAP_TEST_LOCK`.
         let hung_dev = FuseDevEndpoint::open_new().expect("open hung /dev/fuse");
-        let hung_fs =
-            FuseFs::mount(hung_dev.channel(), FuseMountOptions::default()).expect("mount hung");
+        let hung_ch = hung_dev.channel();
+        let _hung_watchdog = acct_test_support::HungFuseWatchdog::arm(
+            hung_ch.clone(),
+            std::time::Duration::from_secs(5),
+        );
+        let hung_fs = FuseFs::mount(hung_ch, FuseMountOptions::default()).expect("mount hung");
 
         let vfs = crate::manager::Vfs::new();
         let root_ns = &*kernel_core::ROOT_MNT_NAMESPACE;
