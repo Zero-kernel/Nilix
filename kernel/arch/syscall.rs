@@ -1437,7 +1437,7 @@ extern "C" fn syscall_dispatcher_bridge_reload_slow() -> i64 {
 
 /// Zero-spill Tier-0 leaf handler: runs with `IF=0` (~10 ns, zero locks, zero
 /// user memory accesses, zero faults); `try_dispatch_tier0_leaf` already verified
-/// `cpu_local::syscall_fast_blockers() == 0` (which proves `PENDING_SYSCALL_IRETQ_COUNT == 0`),
+/// `cpu_local::syscall_fast_blockers() == 0` and `!per_cpu.has_syscall_iretq_pending()`,
 /// so on hit only the `RFLAGS.TF` check runs before returning.
 ///
 /// Shares the exact 7-arg C ABI signature with `syscall_dispatcher_bridge` so
