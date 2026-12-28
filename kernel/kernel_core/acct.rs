@@ -47,9 +47,40 @@ pub struct VfsAcctCallbacks {
 static VFS_ACCT_CALLBACKS: spin::Once<VfsAcctCallbacks> = spin::Once::new();
 static ACCT_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ACCT_TARGET: Mutex<Option<Arc<FileDescriptor>>> = Mutex::new(None);
-/// Serializes appends to the active accounting file so concurrent exiting
-/// processes never interleave partial 64-byte records.
-static ACCT_WRITE_LOCK: Mutex<()> = Mutex::new(());
+/// Sleepable atomic lock serializing appends to the active accounting file so
+/// concurrent exiting processes never interleave partial 64-byte records and
+/// blocking filesystems (e.g. FUSE) never sleep while holding a `spin::Mutex`.
+static ACCT_WRITE_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct AcctWriteGuard;
+
+impl AcctWriteGuard {
+    fn acquire() -> Self {
+        while ACCT_WRITE_BUSY
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            #[cfg(test)]
+            {
+                extern crate std;
+                std::thread::yield_now();
+            }
+            #[cfg(not(test))]
+            if crate::process::current_task_is_runnable_for_sleepable_drain() {
+                crate::drain_and_force_reschedule();
+            } else {
+                core::hint::spin_loop();
+            }
+        }
+        Self
+    }
+}
+
+impl Drop for AcctWriteGuard {
+    fn drop(&mut self) {
+        ACCT_WRITE_BUSY.store(false, Ordering::Release);
+    }
+}
 
 /// Register VFS callbacks for BSD process accounting during VFS initialization.
 pub fn register_vfs_acct_callbacks(callbacks: VfsAcctCallbacks) {
@@ -227,7 +258,7 @@ pub fn record_process_exit(info: &AcctExitInfo) {
         ac_comm: info.comm,
     };
     let raw = record.to_bytes();
-    let _write_guard = ACCT_WRITE_LOCK.lock();
+    let _write_guard = AcctWriteGuard::acquire();
     let _ = (cbs.append)(&target, &raw);
 }
 
@@ -272,5 +303,58 @@ mod tests {
         assert_eq!(bytes[1], 3);
         assert_eq!(u32::from_le_bytes(bytes[16..20].try_into().unwrap()), 42);
         assert_eq!(&bytes[48..52], b"init");
+    }
+
+    #[test]
+    fn acct_write_guard_serializes_concurrent_blocking_appends_without_spinlock() {
+        extern crate std;
+        use core::sync::atomic::AtomicUsize;
+
+        let active = Arc::new(AtomicUsize::new(0));
+        let max_active = Arc::new(AtomicUsize::new(0));
+        let entered = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+
+        let a1 = Arc::clone(&active);
+        let m1 = Arc::clone(&max_active);
+        let e1 = Arc::clone(&entered);
+        let r1 = Arc::clone(&release);
+        let t1 = std::thread::spawn(move || {
+            let _g = AcctWriteGuard::acquire();
+            // lint-fetch-add: allow
+            let cur = a1.fetch_add(1, Ordering::AcqRel) + 1;
+            m1.fetch_max(cur, Ordering::AcqRel);
+            e1.store(true, Ordering::Release);
+            while !r1.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            a1.fetch_sub(1, Ordering::AcqRel);
+        });
+
+        while !entered.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let a2 = Arc::clone(&active);
+        let m2 = Arc::clone(&max_active);
+        let t2 = std::thread::spawn(move || {
+            let _g = AcctWriteGuard::acquire();
+            // lint-fetch-add: allow
+            let cur = a2.fetch_add(1, Ordering::AcqRel) + 1;
+            m2.fetch_max(cur, Ordering::AcqRel);
+            a2.fetch_sub(1, Ordering::AcqRel);
+        });
+        for _ in 0..8 {
+            std::thread::yield_now();
+        }
+        assert_eq!(
+            max_active.load(Ordering::Acquire),
+            1,
+            "second writer must wait while first writer holds sleepable AcctWriteGuard"
+        );
+        release.store(true, Ordering::Release);
+        t1.join().expect("join acct writer 1");
+        t2.join().expect("join acct writer 2");
+        assert_eq!(active.load(Ordering::Acquire), 0);
+        assert_eq!(max_active.load(Ordering::Acquire), 1);
     }
 }

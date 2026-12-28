@@ -89,20 +89,24 @@ pub const FUSE_CREATE: u32 = 35;
 pub const FUSE_DESTROY: u32 = 38;
 pub const FUSE_RENAME2: u32 = 45;
 
-/// Count of active structural-mutation FUSE requests (`UNLINK`, `RMDIR`,
-/// `RENAME`, `RENAME2`, `LINK`, `CREATE`, `MKDIR`, `MKNOD`, `SYMLINK`) whose
-/// daemon execution may still complete (including requests interrupted by
-/// signals after daemon pickup). Held until cancellation-before-pickup or
-/// post-reply structural notification completes so VFS blocking mount commits
-/// cannot race an interrupted in-flight FUSE mutation.
+/// Count of active structural-mutation FUSE requests (`SETATTR`, `UNLINK`,
+/// `RMDIR`, `RENAME`, `RENAME2`, `LINK`, `CREATE`, `MKDIR`, `MKNOD`,
+/// `SYMLINK`) whose daemon execution may still complete (including requests
+/// interrupted by signals after daemon pickup). Held until
+/// cancellation-before-pickup or post-reply structural notification completes
+/// so VFS blocking mount/pivot commits cannot race an interrupted in-flight
+/// FUSE structural or directory-metadata mutation.
 static INFLIGHT_FUSE_STRUCTURAL_MUTATIONS: AtomicUsize = AtomicUsize::new(0);
 static FUSE_STRUCTURAL_COMPLETE_HOOK: Once<fn()> = Once::new();
+#[cfg(test)]
+static TEST_FUSE_STRUCTURAL_COMPLETE_HOOK: Mutex<Option<fn()>> = Mutex::new(None);
 
 #[inline]
 fn is_structural_mutation_opcode(opcode: u32) -> bool {
     matches!(
         opcode,
-        FUSE_MKNOD
+        FUSE_SETATTR
+            | FUSE_MKNOD
             | FUSE_MKDIR
             | FUSE_UNLINK
             | FUSE_RMDIR
@@ -132,6 +136,15 @@ pub fn has_inflight_structural_mutations() -> bool {
 fn release_structural_mutation_barrier(req: &FusePendingRequest, notify_vfs: bool) {
     if req.structural_tracked.swap(false, Ordering::AcqRel) {
         if notify_vfs {
+            #[cfg(test)]
+            let test_hook = *TEST_FUSE_STRUCTURAL_COMPLETE_HOOK.lock();
+            #[cfg(test)]
+            if let Some(hook) = test_hook {
+                hook();
+            } else if let Some(hook) = FUSE_STRUCTURAL_COMPLETE_HOOK.get() {
+                hook();
+            }
+            #[cfg(not(test))]
             if let Some(hook) = FUSE_STRUCTURAL_COMPLETE_HOOK.get() {
                 hook();
             }
@@ -1901,6 +1914,34 @@ impl FuseChannel {
         }
         wait_key::notify_wait_key(WaitKey::FuseDev(self.conn_id));
         Ok(())
+    }
+
+    /// Roll back a `commit_mount` whose VFS mount insertion failed (e.g. `ENOMEM`)
+    /// before publication, clearing `mounted` and removing the still-queued
+    /// `FUSE_INIT` request if the daemon has not yet picked it up.
+    pub fn uncommit_unpublished_mount(&self) {
+        let removed = {
+            let mut st = self.inner.lock();
+            if !st.mounted || st.aborted {
+                return;
+            }
+            let mut removed = None;
+            if let FuseInitState::InFlight(init_unique) = st.init_state {
+                if let Some(pos) = st
+                    .pending_reqs
+                    .iter()
+                    .position(|req| req.unique == init_unique)
+                {
+                    removed = st.pending_reqs.remove_retaining_capacity(pos);
+                    st.pending_foreground = st.pending_foreground.saturating_sub(1);
+                }
+                st.init_state = FuseInitState::NotStarted;
+            }
+            st.mounted = false;
+            st.reclaim_idle_tracking_capacity();
+            removed
+        };
+        drop(removed);
     }
 
     /// Mark this channel mounted by a `FuseFs` and enqueue the asynchronous
@@ -3708,6 +3749,7 @@ mod tests {
 
     #[test]
     fn test_fuse_channel_clone_forget_and_reply_validation() {
+        let _wait_key_guard = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -3932,6 +3974,7 @@ mod tests {
 
     #[test]
     fn device_charges_follow_frames_replies_abort_and_drop() {
+        let _wait_key_guard = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let usage = || mm::heap_class_snapshot(HeapClass::Device);
@@ -3976,6 +4019,7 @@ mod tests {
 
     #[test]
     fn reply_id_precedes_admission_and_enomem_is_retryable() {
+        let _wait_key_guard = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ep = mounted_endpoint();
@@ -4007,6 +4051,7 @@ mod tests {
 
     #[test]
     fn forget_overflow_and_release_bypass_full_foreground_queue() {
+        let _wait_key_guard = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ep = mounted_endpoint();
@@ -4049,6 +4094,7 @@ mod tests {
 
     #[test]
     fn intrusive_avl_release_forget_ordering_and_async_release_barrier() {
+        let _wait_key_guard = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         let ep = mounted_endpoint();
@@ -4131,6 +4177,7 @@ mod tests {
     #[test]
     fn interrupted_structural_mutation_retains_barrier_until_daemon_reply_and_prepare_mount_is_retryable(
     ) {
+        let _wait_key_guard = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
         let _guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         mm::publish_heap_budgets();
 
@@ -4154,10 +4201,11 @@ mod tests {
         assert!(!ch_prep.is_aborted());
         drop(ep_prep);
 
-        // 2. A38: A structural FUSE mutation (`FUSE_UNLINK`) interrupted AFTER
-        //    daemon pickup must retain `has_inflight_structural_mutations() == true`
-        //    until the daemon writes its late reply, and invoke the structural
-        //    completion hook BEFORE releasing the barrier.
+        // 2. A38 / A-MAJOR-4: Structural (`FUSE_UNLINK`) and directory-metadata
+        //    (`FUSE_SETATTR`) FUSE mutations interrupted AFTER daemon pickup
+        //    must retain `has_inflight_structural_mutations() == true` until
+        //    the daemon writes its late reply, and MUST invoke the completion
+        //    hook BEFORE releasing the barrier.
         static HOOK_CALLS: AtomicUsize = AtomicUsize::new(0);
         static HOOK_SAW_BARRIER_HELD: AtomicBool = AtomicBool::new(false);
         fn test_complete_hook() {
@@ -4165,63 +4213,78 @@ mod tests {
             // Test invocation counter. lint-fetch-add: allow
             HOOK_CALLS.fetch_add(1, Ordering::AcqRel);
         }
-        register_structural_mutation_complete_hook(test_complete_hook);
+        struct ScopedTestHook(Option<fn()>);
+        impl Drop for ScopedTestHook {
+            fn drop(&mut self) {
+                *TEST_FUSE_STRUCTURAL_COMPLETE_HOOK.lock() = self.0;
+            }
+        }
+        let prev_hook = TEST_FUSE_STRUCTURAL_COMPLETE_HOOK
+            .lock()
+            .replace(test_complete_hook);
+        let _restore_hook = ScopedTestHook(prev_hook);
 
         let ep = mounted_endpoint();
         let ch = ep.channel();
         assert!(!has_inflight_structural_mutations());
 
-        let unique = ch.alloc_unique().expect("alloc unique");
-        let req = FusePendingRequest::try_new(
-            unique,
-            FUSE_UNLINK,
-            FUSE_ROOT_ID,
-            0,
-            0,
-            0,
-            b"victim\0",
-            None,
-            false,
-            false,
-        )
-        .expect("alloc FUSE_UNLINK req");
-        ch.inner
-            .lock()
-            .queue_foreground(&req)
-            .expect("queue FUSE_UNLINK");
-        assert!(
-            has_inflight_structural_mutations(),
-            "queued FUSE_UNLINK must raise structural barrier"
-        );
+        for (opcode, payload) in [(FUSE_UNLINK, &b"victim\0"[..]), (FUSE_SETATTR, &[][..])] {
+            let unique = ch.alloc_unique().expect("alloc unique");
+            let req = FusePendingRequest::try_new(
+                unique,
+                opcode,
+                FUSE_ROOT_ID,
+                0,
+                0,
+                0,
+                payload,
+                None,
+                false,
+                false,
+            )
+            .expect("alloc structural FUSE req");
+            ch.inner
+                .lock()
+                .queue_foreground(&req)
+                .expect("queue structural FUSE req");
+            assert!(
+                has_inflight_structural_mutations(),
+                "queued structural FUSE opcode {opcode} must raise structural barrier"
+            );
 
-        // Daemon picks up the request (`in_flight`).
-        let mut req_buf = [0u8; 256];
-        let n = ep
-            .read(&mut req_buf, true)
-            .expect("daemon reads FUSE_UNLINK");
-        assert!(n >= FUSE_IN_HEADER_LEN);
-        let picked_unique = u64::from_le_bytes(req_buf[8..16].try_into().unwrap());
-        assert_eq!(picked_unique, unique);
+            // Daemon picks up the request (`in_flight`).
+            let mut req_buf = [0u8; 256];
+            let n = ep
+                .read(&mut req_buf, true)
+                .expect("daemon reads structural FUSE req");
+            assert!(n >= FUSE_IN_HEADER_LEN);
+            let picked_unique = u64::from_le_bytes(req_buf[8..16].try_into().unwrap());
+            assert_eq!(picked_unique, unique);
 
-        // Caller is interrupted (EINTR) and cancels while request is in flight.
-        ch.cancel_request(unique);
-        assert!(
-            has_inflight_structural_mutations(),
-            "interrupted in-flight FUSE_UNLINK must keep structural barrier held until daemon replies"
-        );
+            // Caller is interrupted (EINTR) and cancels while request is in flight.
+            ch.cancel_request(unique);
+            assert!(
+                has_inflight_structural_mutations(),
+                "interrupted in-flight opcode {opcode} must keep structural barrier held until daemon replies"
+            );
 
-        // Daemon later completes the canceled FUSE_UNLINK.
-        let calls_before = HOOK_CALLS.load(Ordering::Acquire);
-        let mut reply = [0u8; FUSE_OUT_HEADER_LEN];
-        let rlen = reply.len() as u32;
-        reply[0..4].copy_from_slice(&rlen.to_le_bytes());
-        reply[8..16].copy_from_slice(&unique.to_le_bytes());
-        ep.write(&reply).expect("daemon replies to canceled unlink");
-        assert!(
-            !has_inflight_structural_mutations(),
-            "structural barrier must clear after daemon reply completes"
-        );
-        if HOOK_CALLS.load(Ordering::Acquire) > calls_before {
+            // Daemon later completes the canceled request.
+            let calls_before = HOOK_CALLS.load(Ordering::Acquire);
+            HOOK_SAW_BARRIER_HELD.store(false, Ordering::Release);
+            let mut reply = [0u8; FUSE_OUT_HEADER_LEN];
+            let rlen = reply.len() as u32;
+            reply[0..4].copy_from_slice(&rlen.to_le_bytes());
+            reply[8..16].copy_from_slice(&unique.to_le_bytes());
+            ep.write(&reply).expect("daemon replies to canceled req");
+            assert!(
+                !has_inflight_structural_mutations(),
+                "structural barrier must clear after daemon reply completes"
+            );
+            assert_eq!(
+                HOOK_CALLS.load(Ordering::Acquire),
+                calls_before + 1,
+                "structural completion hook must fire exactly once on late daemon reply"
+            );
             assert!(
                 HOOK_SAW_BARRIER_HELD.load(Ordering::Acquire),
                 "structural completion hook must run BEFORE decrementing barrier"

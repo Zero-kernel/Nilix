@@ -569,7 +569,24 @@ mod tests {
         assert!(PENDING_FS_SHUTDOWN_HINT.load(Ordering::Acquire));
 
         pcb.lock().state = crate::process::ProcessState::Running;
-        service_pending_fs_shutdowns_process_context();
+        // Concurrent hosted tests (e.g. epoll) may transiently hold the PCB
+        // lock, causing `current_task_is_runnable()`'s `try_lock()` to defer
+        // legitimately once. Retry with a bounded deadline until drained.
+        {
+            extern crate std;
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while PENDING_FS_SHUTDOWN_HINT.load(Ordering::Acquire) {
+                service_pending_fs_shutdowns_process_context();
+                if !PENDING_FS_SHUTDOWN_HINT.load(Ordering::Acquire) {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for runnable task to drain deferred shutdown"
+                );
+                std::thread::yield_now();
+            }
+        }
         assert_eq!(
             CALLS.load(Ordering::Acquire),
             2,

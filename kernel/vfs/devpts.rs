@@ -689,10 +689,10 @@ fn revalidate_sibling_devpts_mount(
             }
             let pts_inode = pts_res.map_err(|err| match err {
                 FsError::NotFound => SyscallError::ENOENT,
-                FsError::PermDenied => SyscallError::EACCES,
-                FsError::NoMem => SyscallError::ENOMEM,
-                FsError::Io => SyscallError::EIO,
-                _ => SyscallError::ENODEV,
+                FsError::NotDir | FsError::NoSuchDevice | FsError::SymlinkLoop => {
+                    SyscallError::ENODEV
+                }
+                other => crate::manager::fs_error_to_syscall(other),
             })?;
             if blocking {
                 if let Some(ref cov) = blocking_bind_cov {

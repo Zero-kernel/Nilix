@@ -386,6 +386,15 @@ impl FuseFs {
         Ok(())
     }
 
+    /// Roll back a committed reservation when VFS mount insertion fails (e.g.
+    /// `ENOMEM`) before the filesystem was ever published, leaving the channel
+    /// unbound and un-aborted.
+    pub fn rollback_unpublished_mount(&self) {
+        if self.channel_bound.swap(false, Ordering::AcqRel) {
+            self.channel.uncommit_unpublished_mount();
+        }
+    }
+
     /// Mount a FUSE filesystem on an already-opened `/dev/fuse` channel.
     ///
     /// Enqueues `FUSE_INIT` asynchronously without blocking so single-process
@@ -1266,6 +1275,9 @@ impl FileSystem for FuseFs {
     }
 
     fn shutdown_sync(&self) -> Result<(), FsError> {
+        if !self.channel_bound.load(Ordering::Acquire) {
+            return Ok(());
+        }
         if !self.destroyed.swap(true, Ordering::AcqRel) {
             self.channel
                 .enqueue_async(FUSE_DESTROY, FUSE_ROOT_ID, 0, 0, 0, &[]);

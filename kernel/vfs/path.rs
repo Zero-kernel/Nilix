@@ -16,7 +16,7 @@ use crate::types::{FsError, ResolveFlags};
 static NEXT_MOUNT: AtomicU64 = AtomicU64::new(1);
 static NEXT_ROOT_EPOCH: AtomicU64 = AtomicU64::new(1);
 static NEXT_PEER_GROUP: AtomicU64 = AtomicU64::new(1);
-const MAX_ANCESTORS: usize = 4096;
+pub(crate) const MAX_ANCESTORS: usize = 4096;
 pub(crate) const MAX_ROOT_TRANSITIONS: usize = 256;
 
 pub(crate) fn next_root_epoch() -> Result<u64, FsError> {
@@ -3822,8 +3822,9 @@ pub(crate) fn is_dir_beneath_root_unlocked(
     if mount_root_ino == fs_root_ino {
         return match fs.directory_parent(dir) {
             Ok(Some(parent)) => Ok(parent.attached),
-            Ok(None) | Err(FsError::NotSupported) => Ok(true),
-            Err(FsError::NotFound) => is_dir_reachable_from_root_unlocked(fs, mount_root, dir),
+            Ok(None) | Err(FsError::NotSupported | FsError::NotFound) => {
+                is_dir_reachable_from_root_unlocked(fs, mount_root, dir)
+            }
             Err(FsError::NotDir) => Ok(false),
             Err(err) => Err(err),
         };
