@@ -327,6 +327,7 @@ const ZERO_RT_HIST_CAP: usize = cpu_local::MAX_CPUS + 8;
 
 struct ZeroRtHistSlot {
     id: AtomicU64,
+    start_ns: AtomicU64,
     ended: AtomicBool,
     ended_ns: AtomicU64,
     refs: AtomicU32,
@@ -336,6 +337,7 @@ impl ZeroRtHistSlot {
     const fn new() -> Self {
         Self {
             id: AtomicU64::new(0),
+            start_ns: AtomicU64::new(0),
             ended: AtomicBool::new(false),
             ended_ns: AtomicU64::new(0),
             refs: AtomicU32::new(0),
@@ -345,13 +347,15 @@ impl ZeroRtHistSlot {
 
 static ZERO_RT_HIST_SEQ: AtomicU64 = AtomicU64::new(0);
 static NEXT_ZERO_RT_ID: AtomicU64 = AtomicU64::new(1);
+static ZERO_RT_HIST_NONEMPTY: AtomicBool = AtomicBool::new(false);
 static ZERO_RT_HIST: [ZeroRtHistSlot; ZERO_RT_HIST_CAP] =
     [const { ZeroRtHistSlot::new() }; ZERO_RT_HIST_CAP];
 
-/// Allocate and publish a global zero-runtime episode in an unreferenced
-/// (`refs == 0`) slot of `ZERO_RT_HIST`. Caller holds `SYSCTL_RT_CFG_LOCK`
-/// under `without_irqs`.
-fn record_new_zero_rt_locked() -> u64 {
+/// Allocate and publish a global zero-runtime episode starting at `start_ns`
+/// in an unreferenced (`refs == 0`) slot of `ZERO_RT_HIST`. Never overwrites a
+/// pinned (`refs > 0`) slot (returns `0` if every slot is pinned — B17-06).
+/// Caller holds `SYSCTL_RT_CFG_LOCK` under `without_irqs`.
+fn record_new_zero_rt_locked(start_ns: u64) -> u64 {
     let cur = NEXT_ZERO_RT_ID.load(AtomicOrdering::Relaxed);
     let next = cur.wrapping_add(1) & PI_FB_ID_MASK;
     NEXT_ZERO_RT_ID.store(if next == 0 { 1 } else { next }, AtomicOrdering::Relaxed);
@@ -379,11 +383,18 @@ fn record_new_zero_rt_locked() -> u64 {
             chosen = Some(idx);
         }
     }
-    let slot_idx = chosen.unwrap_or((id as usize) % ZERO_RT_HIST_CAP);
+    let Some(slot_idx) = chosen else {
+        // Every slot is actively pinned (`refs > 0`): refuse to clobber a
+        // live pinned episode (B17-06).
+        ZERO_RT_HIST_SEQ.store(s.wrapping_add(2), AtomicOrdering::Release);
+        return 0;
+    };
     let slot = &ZERO_RT_HIST[slot_idx];
     slot.id.store(id, AtomicOrdering::Relaxed);
+    slot.start_ns.store(start_ns, AtomicOrdering::Relaxed);
     slot.ended.store(false, AtomicOrdering::Relaxed);
     slot.ended_ns.store(0, AtomicOrdering::Relaxed);
+    ZERO_RT_HIST_NONEMPTY.store(true, AtomicOrdering::Release);
     ZERO_RT_HIST_SEQ.store(s.wrapping_add(2), AtomicOrdering::Release);
     encode_zero_rt_handle(slot_idx, id)
 }
@@ -419,10 +430,12 @@ fn clear_zero_rt_history_locked() {
     core::sync::atomic::fence(AtomicOrdering::SeqCst);
     for slot in &ZERO_RT_HIST {
         slot.id.store(0, AtomicOrdering::Relaxed);
+        slot.start_ns.store(0, AtomicOrdering::Relaxed);
         slot.ended.store(false, AtomicOrdering::Relaxed);
         slot.ended_ns.store(0, AtomicOrdering::Relaxed);
         slot.refs.store(0, AtomicOrdering::Relaxed);
     }
+    ZERO_RT_HIST_NONEMPTY.store(false, AtomicOrdering::Release);
     ZERO_RT_HIST_SEQ.store(s.wrapping_add(2), AtomicOrdering::Release);
 }
 
@@ -645,7 +658,20 @@ impl RtBandwidthWindow {
                 chosen = Some(idx);
             }
         }
-        let slot_idx = chosen.unwrap_or((id as usize) & (RT_THROTTLE_HIST_CAP - 1));
+        let Some(slot_idx) = chosen else {
+            // Every slot is actively pinned (`refs > 0`): never overwrite a
+            // live pinned episode; still publish the live throttle mirror with
+            // handle `0` so selection/NO_HZ stays accurate (B17-06).
+            self.published_throttled_until_ns
+                .store(published_until_ns, AtomicOrdering::Release);
+            self.published_throttle_handle
+                .store(0, AtomicOrdering::Relaxed);
+            self.published_consumed_ns
+                .store(consumed_ns, AtomicOrdering::Relaxed);
+            self.hist_seq
+                .store(s.wrapping_add(2), AtomicOrdering::Release);
+            return 0;
+        };
         let handle = encode_cpu_throttle_handle(cpu, slot_idx, id);
         let slot = &self.throttle_hist[slot_idx];
         slot.id.store(id, AtomicOrdering::Relaxed);
@@ -964,7 +990,14 @@ fn rt_bandwidth_live_throttle(cpu: usize) -> (u64, u64, u64) {
 
 /// Lock-free resolution of the effective PI-fallback boundary (`until_ns`) for
 /// a previously latched `(prev_until, prev_handle)` on `cpu_id` under `cfg`
-/// (A15-2..A15-5 / B15-01..B15-03 / C15-M1..M2 / A16-1..A16-5 / B16-01..B16-04).
+/// (A15-2..A15-5 / B15-01..B15-03 / C15-M1..M2 / A16-1..A16-5 / B16-01..B16-04 /
+/// A17-3 / A17-4).
+///
+/// Crucially, an episode that ALREADY ended early (or ended at its natural
+/// finite deadline before a later zero-runtime epoch began) resolves to its
+/// own true end timestamp even when `cfg.runtime_us == 0` right now — letting
+/// the interval union combine that prefix with any later disjoint zero-runtime
+/// episode from `ZERO_RT_HIST` without erasing the intervening RT window (A17-4).
 #[inline]
 fn resolve_pi_fallback_until(
     cpu_id: usize,
@@ -974,9 +1007,6 @@ fn resolve_pi_fallback_until(
 ) -> u64 {
     if prev_until == 0 {
         return 0;
-    }
-    if cfg.runtime_us == 0 {
-        return u64::MAX;
     }
     if prev_handle != 0 {
         let expected_id = prev_handle & PI_FB_ID_MASK;
@@ -1011,6 +1041,9 @@ fn resolve_pi_fallback_until(
                 } else {
                     0
                 };
+            }
+            if cfg.runtime_us == 0 {
+                return u64::MAX;
             }
             return cfg.cfg_epoch_since_ns;
         }
@@ -1062,12 +1095,29 @@ fn resolve_pi_fallback_until(
         // `base_until` incorporates any continuous `finite -> zero` extension
         // (`slot_orig_until == u64::MAX` — A16-4 / B16-03 / C16-M2).
         let base_until = slot_orig_until.max(prev_until);
+        // Check `ended_early` BEFORE `cfg.runtime_us == 0` so a previously
+        // early-terminated episode followed by a later zero-runtime activation
+        // preserves the intervening eligible RT window (A17-4).
         if ended_early {
             return if ended_early_ns != 0 {
                 base_until.min(ended_early_ns)
             } else {
                 0
             };
+        }
+        if cfg.runtime_us == 0 {
+            // Continuous extension when zero-runtime began at or before
+            // `base_until` (or unclocked / already extended to `u64::MAX`);
+            // if zero-runtime began strictly AFTER `base_until`, keep
+            // `base_until` here so `ZERO_RT_HIST` adds the disjoint later
+            // zero-runtime interval without erasing `(base_until, zero_rt_start)`!
+            if base_until == u64::MAX
+                || cfg.cfg_epoch_since_ns == 0
+                || cfg.cfg_epoch_since_ns <= base_until
+            {
+                return u64::MAX;
+            }
+            return prev_until;
         }
         if rt_cfg_epoch_is_older(slot_epoch, cfg.cfg_epoch) {
             return if cfg.cfg_epoch_since_ns != 0 {
@@ -1088,6 +1138,9 @@ fn resolve_pi_fallback_until(
             return base_until.min(cfg.pending_raise_since_ns);
         }
         return prev_until;
+    }
+    if cfg.runtime_us == 0 {
+        return u64::MAX;
     }
     if prev_until == u64::MAX {
         return cfg.cfg_epoch_since_ns;
@@ -1214,7 +1267,7 @@ fn set_rt_runtime_us_inner(
                     mark_zero_rt_ended_locked(old.zero_rt_handle, now_cfg_ns);
                 }
                 let zr_handle = if runtime_us == 0 {
-                    record_new_zero_rt_locked()
+                    record_new_zero_rt_locked(now_cfg_ns)
                 } else {
                     0
                 };
@@ -1272,13 +1325,14 @@ fn set_rt_runtime_us_inner(
                             let active_until = inner.throttled_until_ns;
                             inner.clear_for_epoch(new_epoch);
                             // If a finite throttle was still active on this CPU
-                            // (`since_ns < active_until`), extend that exact
-                            // episode continuously to `u64::MAX` so deferred
-                            // `5 -> 0 -> 5` settlement never truncates at the
-                            // obsolete finite deadline (A16-4 / B16-03 / C16-M2).
+                            // (`since_ns <= active_until`, including exact deadline
+                            // equality — A17-5), extend that exact episode
+                            // continuously to `u64::MAX` so deferred `5 -> 0 -> 5`
+                            // settlement never truncates at the obsolete finite
+                            // deadline (A16-4 / B16-03 / C16-M2 / A17-5).
                             if active_until != 0
                                 && active_h != 0
-                                && (since_ns == 0 || since_ns < active_until)
+                                && (since_ns == 0 || since_ns <= active_until)
                             {
                                 window.extend_throttle_to_zero_rt_locked(active_h, new_epoch);
                             } else {
@@ -1409,29 +1463,43 @@ pub fn reset_rt_bandwidth_for_test() {
 
 /// Read-only accessor for the target CPU's active RT bandwidth replenishment
 /// deadline (`Some(until_ns)` when throttled, `None` otherwise) for tickless
-/// `NO_HZ_IDLE` deadline planning.
+/// `NO_HZ_IDLE` deadline planning. Accounts for in-flight positive runtime
+/// increases (`pending_raise_since_ns`) consistently with fallback resolution
+/// (A17-2 / B17-02).
 #[inline]
 pub fn rt_bandwidth_throttled_until_ns(cpu: usize) -> Option<u64> {
-    if cpu >= cpu_local::MAX_CPUS || get_rt_runtime_us() <= 0 {
+    if cpu >= cpu_local::MAX_CPUS {
+        return None;
+    }
+    let cfg = read_rt_cfg_snapshot();
+    if cfg.runtime_us <= 0 {
         return None;
     }
     let window = &RT_BW_WINDOWS[cpu];
     if window.reset_pending.load(AtomicOrdering::Acquire) {
         return None;
     }
-    let until = window
-        .published_throttled_until_ns
-        .load(AtomicOrdering::Acquire);
-    (until != 0).then_some(until)
+    let (until, _handle, consumed) = rt_bandwidth_live_throttle(cpu);
+    if until == 0 {
+        return None;
+    }
+    if cfg.pending_raise_since_ns != 0 && consumed < (cfg.runtime_us as u64).saturating_mul(1_000) {
+        return Some(until.min(cfg.pending_raise_since_ns));
+    }
+    Some(until)
 }
 
 /// Read-only check for whether `cpu` has a due RT replenishment transition
-/// (including runtime re-enablement / unlimited transition) that must publish
-/// a wakeup once the interrupted task's crossing execution interval has been
-/// settled (A10-MAJOR-05).
+/// (including runtime re-enablement / unlimited transition / in-flight
+/// positive runtime increase) that must publish a wakeup once the interrupted
+/// task's crossing execution interval has been settled (A10-MAJOR-05 / A17-1).
 #[inline]
 pub fn rt_bandwidth_replenish_due(cpu: usize, now_ns: u64) -> bool {
-    if cpu >= cpu_local::MAX_CPUS || get_rt_runtime_us() == 0 {
+    if cpu >= cpu_local::MAX_CPUS {
+        return false;
+    }
+    let cfg = read_rt_cfg_snapshot();
+    if cfg.runtime_us == 0 {
         return false;
     }
     let window = &RT_BW_WINDOWS[cpu];
@@ -1441,13 +1509,22 @@ pub fn rt_bandwidth_replenish_due(cpu: usize, now_ns: u64) -> bool {
     {
         return true;
     }
-    let until = window
-        .published_throttled_until_ns
-        .load(AtomicOrdering::Acquire);
+    let (until, _handle, consumed) = rt_bandwidth_live_throttle(cpu);
     if window.reset_pending.load(AtomicOrdering::Acquire) {
         return until != 0;
     }
-    until != 0 && now_ns >= until
+    if until == 0 {
+        return false;
+    }
+    let eff_until = if cfg.runtime_us > 0
+        && cfg.pending_raise_since_ns != 0
+        && consumed < (cfg.runtime_us as u64).saturating_mul(1_000)
+    {
+        until.min(cfg.pending_raise_since_ns)
+    } else {
+        until
+    };
+    now_ns >= eff_until
 }
 
 /// Attribute RT execution from a remote CPU settling a task running on `cpu`
@@ -1471,27 +1548,35 @@ pub fn rt_bandwidth_account_remote(cpu: usize, now_ns: u64, delta_ns: u64) -> bo
 
 /// Read the target CPU's RT throttle status strictly lock-free and read-only
 /// without mutating window state or consuming replenishment wakeups
-/// (A8-MAJOR-07 / A10-MAJOR-04 / B10-07 / C10-M4).
+/// (A8-MAJOR-07 / A10-MAJOR-04 / B10-07 / C10-M4 / A17-2 / B17-02).
 #[inline]
 pub fn rt_bandwidth_is_throttled(cpu: usize, now_ns: u64) -> bool {
     if cpu >= cpu_local::MAX_CPUS {
         return false;
     }
-    let runtime_us = get_rt_runtime_us();
-    if runtime_us < 0 {
+    let cfg = read_rt_cfg_snapshot();
+    if cfg.runtime_us < 0 {
         return false;
     }
-    if runtime_us == 0 {
+    if cfg.runtime_us == 0 {
         return true;
     }
     let window = &RT_BW_WINDOWS[cpu];
     if window.reset_pending.load(AtomicOrdering::Acquire) {
         return false;
     }
-    window
-        .published_throttled_until_ns
-        .load(AtomicOrdering::Acquire)
-        > now_ns
+    let (until, _handle, consumed) = rt_bandwidth_live_throttle(cpu);
+    if until == 0 {
+        return false;
+    }
+    let eff_until = if cfg.pending_raise_since_ns != 0
+        && consumed < (cfg.runtime_us as u64).saturating_mul(1_000)
+    {
+        until.min(cfg.pending_raise_since_ns)
+    } else {
+        until
+    };
+    eff_until > now_ns
 }
 
 /// A throttled RT policy waits for replenishment. A PI owner retains its
@@ -1578,7 +1663,7 @@ fn rt_bandwidth_account_inner(
             if runtime_us == 0 {
                 if active_until != 0
                     && active_h != 0
-                    && (cfg_epoch_since_ns == 0 || cfg_epoch_since_ns < active_until)
+                    && (cfg_epoch_since_ns == 0 || cfg_epoch_since_ns <= active_until)
                 {
                     window.extend_throttle_to_zero_rt_locked(active_h, cfg_epoch);
                 } else {
@@ -1620,14 +1705,14 @@ fn rt_bandwidth_account_inner(
         // If a positive runtime increase (`5 -> 8 ms`) is currently mid-sweep
         // and this CPU's pre-charge consumption is already below `runtime_ns`,
         // complete lifting the obsolete throttle episode BEFORE adding
-        // `charge_ns` so crossing settlements inside the publication window
-        // account RT consumption accurately and re-throttling allocates a fresh
-        // episode (A16-1 / B16-01 / C16-M1).
+        // `charge_ns` OR advancing across `period_end_ns` so neither crossing
+        // settlements nor period-advancing charges erase the early-unthrottle
+        // boundary (A16-1 / B16-01 / C16-M1 / A17-1 / B17-01 / C17-M2).
         if !reset
             && inner.throttled_until_ns != 0
             && cfg.pending_raise_since_ns != 0
             && inner.consumed_ns < runtime_ns
-            && now_ns < inner.period_end_ns
+            && cfg.pending_raise_since_ns < inner.throttled_until_ns
         {
             let old_h = inner.active_throttle_handle;
             inner.throttled_until_ns = 0;
@@ -1781,6 +1866,31 @@ fn rt_bandwidth_poll_replenish_inner(
                 window.publish_live_throttle_locked(0, 0, 0);
             }
             return until != 0 || notify_unthrottle;
+        }
+        let runtime_ns = (runtime_us as u64).saturating_mul(1_000);
+        // Preserve a qualifying in-flight positive-runtime early-unthrottle
+        // boundary BEFORE natural period advancement clears `active_throttle_handle`
+        // so deferred settlement retains the exact `pending_raise_since_ns`
+        // timestamp rather than the obsolete `period_end_ns` (A17-1 / B17-01 / C17-M2).
+        if until != 0
+            && cfg.pending_raise_since_ns != 0
+            && inner.consumed_ns < runtime_ns
+            && cfg.pending_raise_since_ns < until
+            && now_ns >= cfg.pending_raise_since_ns
+        {
+            let old_h = inner.active_throttle_handle;
+            inner.throttled_until_ns = 0;
+            inner.active_throttle_handle = 0;
+            window.mark_throttle_ended_early_and_clear_live_locked(
+                old_h,
+                cfg.pending_raise_since_ns,
+                inner.consumed_ns,
+            );
+            if inner.period_end_ns != 0 && now_ns >= inner.period_end_ns {
+                let _ = inner.advance_aligned_period(now_ns, period_ns);
+                window.publish_live_throttle_locked(0, 0, 0);
+            }
+            return true;
         }
         if until == 0 || now_ns < until {
             // Finite, non-expired window: only return `notify_unthrottle` so a
@@ -4379,50 +4489,46 @@ pub fn refresh_pi_fallback_exec_state(
     cpu_id: usize,
     rt_now_ns: u64,
 ) {
-    refresh_pi_fallback_exec_state_inner(proc, cpu_id, rt_now_ns, false);
-}
-
-#[inline]
-fn refresh_pi_fallback_exec_state_inner(
-    proc: &mut crate::process::Process,
-    cpu_id: usize,
-    rt_now_ns: u64,
-    defer_before_zero_rt_start: bool,
-) {
+    // Saturated timestamp (`u64::MAX`) cannot satisfy `until > rt_now_ns`;
+    // release any existing handle immediately without pinning a fresh slot
+    // (B17-06).
+    if rt_now_ns == u64::MAX {
+        clear_pi_fallback_exec_state(proc);
+        return;
+    }
     let effective = proc.sched_class();
     let base = classify_task(proc.sched_policy, false);
     if effective == SchedClass::RealTime && base != SchedClass::RealTime {
         let prev_until = proc.exec_ext().exec_pi_fallback_until_ns;
         let prev_handle = proc.exec_ext().exec_pi_fallback_rt_epoch;
-        let mut chosen: (u64, u64, bool) = (0, 0, false); // (until, handle, already_pinned)
+        let mut chosen: (u64, u64, bool) = (0, 0, false); // (until, handle, newly_pinned)
         for _ in 0..4 {
             let cfg = read_rt_cfg_snapshot();
+            let prev_eff = if prev_until != 0 {
+                resolve_pi_fallback_until(cpu_id, prev_until, prev_handle, &cfg)
+            } else {
+                0
+            };
+            // Preserve an unsettled historical fallback prefix `prev_eff > rt_now_ns`
+            // (even if a later zero-runtime epoch began strictly after `prev_eff`
+            // — A15-5 / B15-03 / A17-4).
+            if prev_eff != 0 && prev_eff != u64::MAX && prev_eff > rt_now_ns {
+                chosen = (prev_eff, prev_handle, false);
+                break;
+            }
             if cfg.runtime_us == 0 {
-                // During deferred settlement of an eligible RT task strictly
-                // before `zero_rt_start`, defer arming fallback until
-                // `rt_now_ns` crosses `cfg.cfg_epoch_since_ns` (A16-3).
-                if defer_before_zero_rt_start
-                    && prev_until == 0
-                    && cfg.cfg_epoch_since_ns != 0
-                    && rt_now_ns < cfg.cfg_epoch_since_ns
-                {
-                    return;
-                }
-                // If already holding a finite throttle episode that `5 -> 0`
-                // extends continuously and `rt_now_ns < cfg.cfg_epoch_since_ns`,
-                // retain that pinned finite episode handle.
-                if prev_until != 0
-                    && prev_handle != 0
-                    && (prev_handle & PI_FB_ZERO_RT_BIT) == 0
-                    && cfg.cfg_epoch_since_ns != 0
-                    && rt_now_ns < cfg.cfg_epoch_since_ns
-                {
-                    chosen = (prev_until, prev_handle, true);
+                // Enforce the pre-zero-runtime boundary consistently across ALL
+                // refresh paths (settlement, PI boost, sched_setscheduler, arm)
+                // when no fallback episode is active at `rt_now_ns` so historical
+                // timestamps strictly before `cfg.cfg_epoch_since_ns` never
+                // backdate Fair fallback (A16-3 / A17-6 / B17-04).
+                if cfg.cfg_epoch_since_ns != 0 && rt_now_ns < cfg.cfg_epoch_since_ns {
+                    chosen = (0, 0, false);
                     break;
                 }
                 let zh = cfg.zero_rt_handle;
                 if zh == prev_handle && zh != 0 {
-                    chosen = (u64::MAX, zh, true);
+                    chosen = (u64::MAX, zh, false);
                     break;
                 }
                 if zh != 0 && try_pin_pi_fallback_handle(zh) {
@@ -4430,20 +4536,11 @@ fn refresh_pi_fallback_exec_state_inner(
                     break;
                 }
                 if zh == 0 {
-                    chosen = (u64::MAX, 0, true);
+                    chosen = (u64::MAX, 0, false);
                     break;
                 }
                 core::hint::spin_loop();
                 continue;
-            }
-            let prev_eff = if prev_until != 0 {
-                resolve_pi_fallback_until(cpu_id, prev_until, prev_handle, &cfg)
-            } else {
-                0
-            };
-            if prev_eff != 0 && prev_eff != u64::MAX && prev_eff > rt_now_ns {
-                chosen = (prev_eff, prev_handle, true);
-                break;
             }
             if cfg.runtime_us > 0
                 && cpu_id < cpu_local::MAX_CPUS
@@ -4461,11 +4558,11 @@ fn refresh_pi_fallback_exec_state_inner(
                         live_until
                     };
                     if effective_live_until <= rt_now_ns {
-                        chosen = (0, 0, true);
+                        chosen = (0, 0, false);
                         break;
                     }
                     if live_handle == prev_handle {
-                        chosen = (effective_live_until, live_handle, true);
+                        chosen = (effective_live_until, live_handle, false);
                         break;
                     }
                     if try_pin_pi_fallback_handle(live_handle) {
@@ -4476,10 +4573,10 @@ fn refresh_pi_fallback_exec_state_inner(
                     continue;
                 }
             }
-            chosen = (0, 0, true);
+            chosen = (0, 0, false);
             break;
         }
-        let (until, new_handle, _) = chosen;
+        let (until, new_handle, newly_pinned) = chosen;
         if until > rt_now_ns {
             let was_zero = prev_until == 0;
             {
@@ -4500,6 +4597,9 @@ fn refresh_pi_fallback_exec_state_inner(
                 proc.eevdf.recompute_vdeadline_for_remaining();
             }
             return;
+        }
+        if newly_pinned {
+            release_pi_fallback_handle(new_handle);
         }
     }
     clear_pi_fallback_exec_state(proc);
@@ -4563,129 +4663,283 @@ pub fn arm_task_exec(
     refresh_pi_fallback_exec_state(proc, cpu_id, rt_now_ns);
 }
 
-/// Result of splitting a settled execution interval between Fair/Idle fallback
-/// and RT execution for a PI-boosted Fair/Idle task (A3-MAJOR-03 / A16-3).
+/// Maximum disjoint Fair/Idle or RT sub-intervals emitted for a single
+/// unsettled execution interval spanning arbitrary alternating RT/Fair
+/// eligibility transitions (A16-3 / A17-3 / A17-4 / B17-03 / C17-M1).
+const MAX_PI_SPLIT_SEGS: usize = 16;
+
+/// Exact chronological partition of `[now_rt_ns - delta_ns, now_rt_ns)` into
+/// disjoint Fair/Idle fallback sub-intervals (`fair_segs`: `(end_ns, seg_ns)`)
+/// and their exact RT complement (`rt_segs`: `(end_ns, seg_ns)`), preserving
+/// each Fair segment's true monotonic endpoint for hierarchical cgroup
+/// `cpu.weight` replay and never truncating `delta_ns` when `delta_ns > now_rt_ns`
+/// (A3-MAJOR-03 / A16-3 / A17-3 / A17-4 / B17-03 / C17-M1).
 #[derive(Clone, Copy)]
-struct PiExecSplit {
+struct PiExecTimeline {
     primary_class: SchedClass,
-    fair_delta_ns: u64,
-    rt_delta_ns: u64,
-    /// `false`: Fair/Idle precedes RT (`fair_end_ns = now - rt_delta_ns`).
-    /// `true`: RT precedes Fair/Idle (`fair_end_ns = now`, e.g. eligible RT ->
-    /// `runtime_us == 0` transition — A16-3).
-    fair_is_suffix: bool,
+    fair_segs: [(u64, u64); MAX_PI_SPLIT_SEGS],
+    fair_len: usize,
+    /// `MAX_PI_SPLIT_SEGS` disjoint Fair intervals inside `(start_ns, now_rt_ns)`
+    /// produce at most `MAX_PI_SPLIT_SEGS + 1` RT complement intervals.
+    rt_segs: [(u64, u64); MAX_PI_SPLIT_SEGS + 1],
+    rt_len: usize,
 }
 
-/// Split an execution interval `[now_rt_ns - delta_ns, now_rt_ns]` for a
-/// potentially PI-boosted Fair/Idle task between Fair/Idle fallback execution
-/// and RT execution (A3-MAJOR-03 / A15-2..A15-5 / A16-1..A16-5).
+impl PiExecTimeline {
+    #[inline]
+    const fn empty(primary_class: SchedClass) -> Self {
+        Self {
+            primary_class,
+            fair_segs: [(0, 0); MAX_PI_SPLIT_SEGS],
+            fair_len: 0,
+            rt_segs: [(0, 0); MAX_PI_SPLIT_SEGS + 1],
+            rt_len: 0,
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn total_fair_ns(&self) -> u64 {
+        let mut sum = 0u64;
+        for &(_, seg_ns) in &self.fair_segs[..self.fair_len] {
+            sum = sum.saturating_add(seg_ns);
+        }
+        sum
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn total_rt_ns(&self) -> u64 {
+        let mut sum = 0u64;
+        for &(_, seg_ns) in &self.rt_segs[..self.rt_len] {
+            sum = sum.saturating_add(seg_ns);
+        }
+        sum
+    }
+}
+
+/// Lock-free coherent collection of all global zero-runtime intervals in
+/// `ZERO_RT_HIST` overlapping `[start_ns, end_ns)` (clipped to `[start_ns, end_ns)`).
 #[inline]
-fn split_exec_class_for_pi_fallback_detail(
+fn collect_overlapping_zero_rt_intervals(
+    start_ns: u64,
+    end_ns: u64,
+    out: &mut [(u64, u64); MAX_PI_SPLIT_SEGS],
+    out_len: &mut usize,
+) {
+    if start_ns >= end_ns || !ZERO_RT_HIST_NONEMPTY.load(AtomicOrdering::Acquire) {
+        return;
+    }
+    let mut snap = [(0u64, 0u64); MAX_PI_SPLIT_SEGS];
+    let snap_len = loop {
+        let s1 = ZERO_RT_HIST_SEQ.load(AtomicOrdering::Acquire);
+        if (s1 & 1) != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let mut n = 0usize;
+        for slot in &ZERO_RT_HIST {
+            if slot.id.load(AtomicOrdering::Relaxed) == 0 {
+                continue;
+            }
+            let z_start = slot.start_ns.load(AtomicOrdering::Relaxed);
+            let z_end = if slot.ended.load(AtomicOrdering::Relaxed) {
+                slot.ended_ns.load(AtomicOrdering::Relaxed)
+            } else {
+                u64::MAX
+            };
+            if z_end <= z_start {
+                continue;
+            }
+            if z_start < end_ns && z_end > start_ns {
+                let cs = z_start.max(start_ns);
+                let ce = z_end.min(end_ns);
+                if cs < ce {
+                    if n < MAX_PI_SPLIT_SEGS {
+                        snap[n] = (cs, ce);
+                        n += 1;
+                    } else {
+                        // Overflow guard: merge into last entry rather than dropping.
+                        snap[MAX_PI_SPLIT_SEGS - 1].0 = snap[MAX_PI_SPLIT_SEGS - 1].0.min(cs);
+                        snap[MAX_PI_SPLIT_SEGS - 1].1 = snap[MAX_PI_SPLIT_SEGS - 1].1.max(ce);
+                    }
+                }
+            }
+        }
+        core::sync::atomic::fence(AtomicOrdering::Acquire);
+        let s2 = ZERO_RT_HIST_SEQ.load(AtomicOrdering::Acquire);
+        if s1 == s2 {
+            break n;
+        }
+        core::hint::spin_loop();
+    };
+    for &seg in &snap[..snap_len] {
+        if *out_len < MAX_PI_SPLIT_SEGS {
+            out[*out_len] = seg;
+            *out_len += 1;
+        } else {
+            out[MAX_PI_SPLIT_SEGS - 1].0 = out[MAX_PI_SPLIT_SEGS - 1].0.min(seg.0);
+            out[MAX_PI_SPLIT_SEGS - 1].1 = out[MAX_PI_SPLIT_SEGS - 1].1.max(seg.1);
+        }
+    }
+}
+
+/// Partition an execution interval `[now_rt_ns - delta_ns, now_rt_ns)` for a
+/// potentially PI-boosted Fair/Idle task into exact disjoint chronological
+/// Fair/Idle fallback segments and RT segments (A3-MAJOR-03 / A15-2..A15-5 /
+/// A16-1..A16-5 / A17-1..A17-6 / B17-01..B17-04 / C17-M1..M2).
+#[inline]
+fn split_exec_class_for_pi_fallback_timeline(
     proc: &crate::process::Process,
     cpu_id: usize,
     now_rt_ns: u64,
     delta_ns: u64,
-) -> PiExecSplit {
+) -> PiExecTimeline {
     let effective = proc.sched_class();
     let base = classify_task(proc.sched_policy, false);
+    if delta_ns == 0 {
+        let charged = dispatch_class(proc.sched_policy, effective, cpu_id, now_rt_ns)
+            .unwrap_or(SchedClass::RealTime);
+        return PiExecTimeline::empty(charged);
+    }
     if effective == SchedClass::RealTime && base != SchedClass::RealTime {
+        let cfg = read_rt_cfg_snapshot();
         let fallback_until = proc.exec_ext().exec_pi_fallback_until_ns;
+        let fallback_handle = proc.exec_ext().exec_pi_fallback_rt_epoch;
+
+        if now_rt_ns == 0 {
+            let in_fair = if fallback_until != 0 {
+                resolve_pi_fallback_until(cpu_id, fallback_until, fallback_handle, &cfg) > 0
+            } else {
+                cfg.runtime_us == 0 || (cfg.runtime_us > 0 && rt_bandwidth_is_throttled(cpu_id, 0))
+            };
+            let mut tl = PiExecTimeline::empty(if in_fair { base } else { SchedClass::RealTime });
+            if in_fair {
+                tl.fair_segs[0] = (0, delta_ns);
+                tl.fair_len = 1;
+            } else {
+                tl.rt_segs[0] = (0, delta_ns);
+                tl.rt_len = 1;
+            }
+            return tl;
+        }
+
+        let start_ns = now_rt_ns.saturating_sub(delta_ns);
+        let pre_zero_ns = delta_ns.saturating_sub(now_rt_ns);
+        let mut raw_fair = [(0u64, 0u64); MAX_PI_SPLIT_SEGS];
+        let mut raw_len = 0usize;
+
         if fallback_until != 0 {
-            let cfg = read_rt_cfg_snapshot();
-            let fallback_handle = proc.exec_ext().exec_pi_fallback_rt_epoch;
-            let effective_fallback_until =
+            let eff_until =
                 resolve_pi_fallback_until(cpu_id, fallback_until, fallback_handle, &cfg);
-            if effective_fallback_until == u64::MAX {
-                return PiExecSplit {
-                    primary_class: base,
-                    fair_delta_ns: delta_ns,
-                    rt_delta_ns: 0,
-                    fair_is_suffix: false,
-                };
+            if eff_until > start_ns {
+                raw_fair[raw_len] = (start_ns, eff_until.min(now_rt_ns));
+                raw_len += 1;
             }
-            if effective_fallback_until != 0 {
-                if now_rt_ns <= effective_fallback_until {
-                    return PiExecSplit {
-                        primary_class: base,
-                        fair_delta_ns: delta_ns,
-                        rt_delta_ns: 0,
-                        fair_is_suffix: false,
-                    };
-                }
-                let rt_delta = now_rt_ns
-                    .saturating_sub(effective_fallback_until)
-                    .min(delta_ns);
-                let fair_delta = delta_ns.saturating_sub(rt_delta);
-                let primary = if rt_delta > 0 {
-                    SchedClass::RealTime
-                } else {
-                    base
-                };
-                return PiExecSplit {
-                    primary_class: primary,
-                    fair_delta_ns: fair_delta,
-                    rt_delta_ns: rt_delta,
-                    fair_is_suffix: false,
-                };
-            }
-        } else {
-            // A16-3: Task was armed while RT was eligible (`fallback_until == 0`)
-            // and RT later transitioned to `runtime_us == 0` at `zero_rt_start`:
-            // split into RT prefix `[start_ns, zero_rt_start)` and Fair/Idle
-            // fallback suffix `[zero_rt_start, now_rt_ns)`.
-            let cfg = read_rt_cfg_snapshot();
-            if cfg.runtime_us == 0 {
-                let zero_rt_start = cfg.cfg_epoch_since_ns;
-                let start_ns = now_rt_ns.saturating_sub(delta_ns);
-                if zero_rt_start != 0 && start_ns < zero_rt_start {
-                    if now_rt_ns <= zero_rt_start {
-                        return PiExecSplit {
-                            primary_class: SchedClass::RealTime,
-                            fair_delta_ns: 0,
-                            rt_delta_ns: delta_ns,
-                            fair_is_suffix: false,
-                        };
-                    }
-                    let fair_delta = now_rt_ns.saturating_sub(zero_rt_start).min(delta_ns);
-                    let rt_delta = delta_ns.saturating_sub(fair_delta);
-                    return PiExecSplit {
-                        primary_class: base,
-                        fair_delta_ns: fair_delta,
-                        rt_delta_ns: rt_delta,
-                        fair_is_suffix: true,
-                    };
-                }
-                return PiExecSplit {
-                    primary_class: base,
-                    fair_delta_ns: delta_ns,
-                    rt_delta_ns: 0,
-                    fair_is_suffix: true,
-                };
+        } else if cfg.runtime_us > 0 && rt_bandwidth_is_throttled(cpu_id, now_rt_ns) {
+            raw_fair[raw_len] = (start_ns, now_rt_ns);
+            raw_len += 1;
+        }
+
+        // Union with ALL global zero-runtime intervals overlapping `[start_ns, now_rt_ns)`
+        // so eligible -> zero -> eligible (`A17-3 / B17-03 / C17-M1`), throttled ->
+        // eligible -> zero (`A17-4`), and exact-deadline finite -> zero (`A17-5`)
+        // reconstruct every Fair and RT segment with exact timestamps!
+        collect_overlapping_zero_rt_intervals(start_ns, now_rt_ns, &mut raw_fair, &mut raw_len);
+
+        // If `cfg.runtime_us == 0` with an unallocated handle (`zero_rt_handle == 0`,
+        // e.g. all slots pinned under synthetic stress), still include `[zero_rt_start, now_rt_ns)`.
+        if cfg.runtime_us == 0 && cfg.zero_rt_handle == 0 {
+            let zs = cfg.cfg_epoch_since_ns.max(start_ns);
+            if zs < now_rt_ns && raw_len < MAX_PI_SPLIT_SEGS {
+                raw_fair[raw_len] = (zs, now_rt_ns);
+                raw_len += 1;
             }
         }
+
+        if raw_len == 0 {
+            let mut tl = PiExecTimeline::empty(SchedClass::RealTime);
+            tl.rt_segs[0] = (now_rt_ns, delta_ns);
+            tl.rt_len = 1;
+            return tl;
+        }
+
+        // Insertion sort by segment start (tiny bounded slice).
+        for i in 1..raw_len {
+            let key = raw_fair[i];
+            let mut j = i;
+            while j > 0 && raw_fair[j - 1].0 > key.0 {
+                raw_fair[j] = raw_fair[j - 1];
+                j -= 1;
+            }
+            raw_fair[j] = key;
+        }
+
+        // Merge overlapping or touching Fair/Idle intervals.
+        let mut merged_fair = [(0u64, 0u64); MAX_PI_SPLIT_SEGS];
+        let mut merged_len = 0usize;
+        for &(s, e) in &raw_fair[..raw_len] {
+            if s >= e {
+                continue;
+            }
+            if merged_len > 0 && s <= merged_fair[merged_len - 1].1 {
+                merged_fair[merged_len - 1].1 = merged_fair[merged_len - 1].1.max(e);
+            } else if merged_len < MAX_PI_SPLIT_SEGS {
+                merged_fair[merged_len] = (s, e);
+                merged_len += 1;
+            }
+        }
+
+        // Convert merged Fair intervals and their exact RT complement into
+        // `(end_ns, seg_ns)` entries, preserving any `delta_ns > now_rt_ns`
+        // prefix without truncation.
+        let mut tl = PiExecTimeline::empty(SchedClass::RealTime);
+        let mut cursor = start_ns;
+        for &(fs, fe) in &merged_fair[..merged_len] {
+            if fs > cursor {
+                tl.rt_segs[tl.rt_len] = (fs, fs - cursor);
+                tl.rt_len += 1;
+            }
+            tl.fair_segs[tl.fair_len] = (fe, fe - fs);
+            tl.fair_len += 1;
+            cursor = cursor.max(fe);
+        }
+        if cursor < now_rt_ns {
+            tl.rt_segs[tl.rt_len] = (now_rt_ns, now_rt_ns - cursor);
+            tl.rt_len += 1;
+        }
+        if pre_zero_ns > 0 {
+            if merged_len > 0 && merged_fair[0].0 == 0 {
+                tl.fair_segs[0].1 = tl.fair_segs[0].1.saturating_add(pre_zero_ns);
+            } else if tl.rt_len > 0 {
+                tl.rt_segs[0].1 = tl.rt_segs[0].1.saturating_add(pre_zero_ns);
+            } else if tl.fair_len > 0 {
+                tl.fair_segs[0].1 = tl.fair_segs[0].1.saturating_add(pre_zero_ns);
+            }
+        }
+
+        tl.primary_class = if tl.fair_len > 0 && tl.fair_segs[tl.fair_len - 1].0 == now_rt_ns {
+            base
+        } else {
+            SchedClass::RealTime
+        };
+        return tl;
     }
     let charged_class = dispatch_class(proc.sched_policy, effective, cpu_id, now_rt_ns)
         .unwrap_or(SchedClass::RealTime);
+    let mut tl = PiExecTimeline::empty(charged_class);
     match charged_class {
-        SchedClass::RealTime => PiExecSplit {
-            primary_class: SchedClass::RealTime,
-            fair_delta_ns: 0,
-            rt_delta_ns: delta_ns,
-            fair_is_suffix: false,
-        },
-        SchedClass::Fair | SchedClass::Idle => PiExecSplit {
-            primary_class: charged_class,
-            fair_delta_ns: delta_ns,
-            rt_delta_ns: 0,
-            fair_is_suffix: false,
-        },
-        SchedClass::Deadline => PiExecSplit {
-            primary_class: SchedClass::Deadline,
-            fair_delta_ns: 0,
-            rt_delta_ns: 0,
-            fair_is_suffix: false,
-        },
+        SchedClass::RealTime => {
+            tl.rt_segs[0] = (now_rt_ns, delta_ns);
+            tl.rt_len = 1;
+        }
+        SchedClass::Fair | SchedClass::Idle => {
+            tl.fair_segs[0] = (now_rt_ns, delta_ns);
+            tl.fair_len = 1;
+        }
+        SchedClass::Deadline => {}
     }
+    tl
 }
 
 #[cfg(test)]
@@ -4696,8 +4950,8 @@ fn split_exec_class_for_pi_fallback(
     now_rt_ns: u64,
     delta_ns: u64,
 ) -> (SchedClass, u64, u64) {
-    let s = split_exec_class_for_pi_fallback_detail(proc, cpu_id, now_rt_ns, delta_ns);
-    (s.primary_class, s.fair_delta_ns, s.rt_delta_ns)
+    let tl = split_exec_class_for_pi_fallback_timeline(proc, cpu_id, now_rt_ns, delta_ns);
+    (tl.primary_class, tl.total_fair_ns(), tl.total_rt_ns())
 }
 
 /// Compute the kernel-mode (`system_usec`) portion (`<= delta_ns`) of a settled
@@ -5723,17 +5977,14 @@ pub fn charge_task_exec_budgets_with_samples_and_rt(
         }
     }
 
-    let pi_split = split_exec_class_for_pi_fallback_detail(proc, cpu_id, now_rt_ns, delta_ns);
-    let (charged_class, fair_delta_ns, rt_delta_ns) = (
-        pi_split.primary_class,
-        pi_split.fair_delta_ns,
-        pi_split.rt_delta_ns,
-    );
-    let rt_throttled = if rt_delta_ns > 0 {
-        rt_bandwidth_account(cpu_id, now_rt_ns, SchedClass::RealTime, rt_delta_ns)
-    } else {
-        false
-    };
+    let pi_tl = split_exec_class_for_pi_fallback_timeline(proc, cpu_id, now_rt_ns, delta_ns);
+    let charged_class = pi_tl.primary_class;
+    let mut rt_throttled = false;
+    for &(re, seg_ns) in &pi_tl.rt_segs[..pi_tl.rt_len] {
+        if seg_ns > 0 {
+            rt_throttled = rt_bandwidth_account(cpu_id, re, SchedClass::RealTime, seg_ns);
+        }
+    }
     let running_class = if rt_throttled {
         classify_task(proc.sched_policy, false)
     } else {
@@ -5776,25 +6027,25 @@ pub fn charge_task_exec_budgets_with_samples_and_rt(
             if rr_expired {
                 proc.eevdf.rt_enqueue_seq = 0;
             }
-        } else if fair_delta_ns > 0 {
-            // Use the actual Fair interval endpoint: `now_rt_ns` when Fair is
-            // the post-zero-runtime suffix (`A16-3`), or `now_rt_ns - rt_delta_ns`
-            // when Fair is the pre-replenishment prefix (A6-MAJOR-04 / B6-06 / C6-M4).
-            let fair_end_ns = if pi_split.fair_is_suffix {
-                now_rt_ns
-            } else {
-                now_rt_ns.saturating_sub(rt_delta_ns)
-            };
-            if proc.eevdf.needs_vruntime_place {
-                record_unplaced_fair_exec_at(proc, fair_delta_ns, fair_end_ns);
-            } else {
-                fair_slice_expired =
-                    account_fair_slice_update_at(proc, fair_delta_ns, fair_end_ns, tick_ns);
+        } else if pi_tl.fair_len > 0 {
+            // Account each disjoint chronological Fair/Idle fallback interval
+            // at its exact monotonic endpoint `fe` so cgroup `cpu.weight`
+            // transitions align accurately across arbitrary multi-transition
+            // RT/Fair timelines (A6-MAJOR-04 / A16-3 / A17-3 / A17-4 / B17-03).
+            for &(fe, seg_ns) in &pi_tl.fair_segs[..pi_tl.fair_len] {
+                if seg_ns == 0 {
+                    continue;
+                }
+                if proc.eevdf.needs_vruntime_place {
+                    record_unplaced_fair_exec_at(proc, seg_ns, fe);
+                } else {
+                    fair_slice_expired |= account_fair_slice_update_at(proc, seg_ns, fe, tick_ns);
+                }
             }
         }
     }
 
-    refresh_pi_fallback_exec_state_inner(proc, cpu_id, now_rt_ns, true);
+    refresh_pi_fallback_exec_state(proc, cpu_id, now_rt_ns);
 
     ExecBudgetResult {
         charged_class,
@@ -6445,12 +6696,13 @@ pub fn settle_remote_exec_locked_with_outcome(
     }
 
     let now_rt_ns = rt_clock_now_ns(now_mono_ns, now_budget_ns);
-    let pi_split = split_exec_class_for_pi_fallback_detail(proc, owner_cpu, now_rt_ns, delta_ns);
-    let (fair_delta_ns, rt_delta_ns) = (pi_split.fair_delta_ns, pi_split.rt_delta_ns);
-    if rt_delta_ns > 0 && rt_bandwidth_account_remote(owner_cpu, now_rt_ns, rt_delta_ns) {
-        need_kick = true;
-        if owner_cpu < 64 {
-            crate::process::notify_cpuset_kick_cpus(1u64 << owner_cpu);
+    let pi_tl = split_exec_class_for_pi_fallback_timeline(proc, owner_cpu, now_rt_ns, delta_ns);
+    for &(re, seg_ns) in &pi_tl.rt_segs[..pi_tl.rt_len] {
+        if seg_ns > 0 && rt_bandwidth_account_remote(owner_cpu, re, seg_ns) {
+            need_kick = true;
+            if owner_cpu < 64 {
+                crate::process::notify_cpuset_kick_cpus(1u64 << owner_cpu);
+            }
         }
     }
 
@@ -6486,24 +6738,25 @@ pub fn settle_remote_exec_locked_with_outcome(
                 proc.eevdf.rt_enqueue_seq = 0;
                 need_kick = true;
             }
-        } else if fair_delta_ns > 0 {
-            // Use the actual Fair interval endpoint: `now_mono_ns` for a
-            // post-zero-runtime Fair suffix (`A16-3`), or `now_mono_ns - rt_delta_ns`
-            // for a pre-replenishment Fair prefix (A6-MAJOR-04 / B6-06 / C6-M4).
-            let fair_end_ns = if pi_split.fair_is_suffix {
-                now_mono_ns
-            } else {
-                now_mono_ns.saturating_sub(rt_delta_ns)
-            };
-            if proc.eevdf.needs_vruntime_place {
-                record_unplaced_fair_exec_at(proc, fair_delta_ns, fair_end_ns);
-            } else if account_fair_slice_update_at(proc, fair_delta_ns, fair_end_ns, tick_ns) {
-                need_kick = true;
+        } else if pi_tl.fair_len > 0 {
+            // Account each disjoint chronological Fair/Idle fallback interval
+            // at its exact monotonic endpoint (or `0` when unclocked — A6-MAJOR-04 /
+            // A16-3 / A17-3 / A17-4 / B17-03).
+            for &(fe, seg_ns) in &pi_tl.fair_segs[..pi_tl.fair_len] {
+                if seg_ns == 0 {
+                    continue;
+                }
+                let fair_end_ns = if now_mono_ns != 0 { fe } else { 0 };
+                if proc.eevdf.needs_vruntime_place {
+                    record_unplaced_fair_exec_at(proc, seg_ns, fair_end_ns);
+                } else if account_fair_slice_update_at(proc, seg_ns, fair_end_ns, tick_ns) {
+                    need_kick = true;
+                }
             }
         }
     }
 
-    refresh_pi_fallback_exec_state_inner(proc, owner_cpu, now_rt_ns, true);
+    refresh_pi_fallback_exec_state(proc, owner_cpu, now_rt_ns);
 
     Some(RemoteSettleOutcome {
         owner_cpu,
@@ -6896,7 +7149,7 @@ pub fn settle_current_exec_locked_with_samples(
         ExecDisarmMode::KeepArmed => {}
         ExecDisarmMode::Park => {
             proc.eevdf.park_exec();
-            proc.exec_ext_mut().exec_pi_fallback_until_ns = 0;
+            clear_pi_fallback_exec_state(proc);
             crate::process::set_current_cpu_exec_parked(cpu_id, true);
         }
         ExecDisarmMode::Disarm => {
@@ -12083,17 +12336,18 @@ mod tests {
         {
             reset_rt_bandwidth_for_test();
             set_rt_runtime_us(0).expect("set rt_runtime_us = 0");
+            let t0 = sample_rt_cfg_now_ns().max(10_000_000);
             assert!(
-                rt_bandwidth_is_throttled(0, 10_000_000),
+                rt_bandwidth_is_throttled(0, t0),
                 "rt_runtime_us == 0 must immediately report RT throttled (A8-MAJOR-07)"
             );
             assert_eq!(
-                dispatch_class(SCHED_FIFO, SchedClass::RealTime, 0, 10_000_000),
+                dispatch_class(SCHED_FIFO, SchedClass::RealTime, 0, t0),
                 None,
                 "native RT task must not be dispatched when rt_runtime_us == 0"
             );
             assert_eq!(
-                dispatch_class(SCHED_OTHER, SchedClass::RealTime, 0, 10_000_000),
+                dispatch_class(SCHED_OTHER, SchedClass::RealTime, 0, t0),
                 Some(SchedClass::Fair),
                 "PI owner must fall back to Fair when rt_runtime_us == 0"
             );
@@ -12102,7 +12356,10 @@ mod tests {
                 None,
                 "rt_runtime_us == 0 must not expose bogus u64::MAX NO_HZ deadline"
             );
-            assert!(!rt_bandwidth_poll_replenish(0, 2_000_000_000));
+            assert!(!rt_bandwidth_poll_replenish(
+                0,
+                t0.saturating_add(2_000_000_000)
+            ));
 
             let pcb_pi0 = Process::try_new_pcb(
                 910_508,
@@ -12117,22 +12374,22 @@ mod tests {
                 .try_update_pi_boost_at(
                     (2, 0x2000),
                     Some(PiPriority::new(SchedClass::RealTime, 10)),
-                    10_000_000,
-                    10_000_000,
+                    t0,
+                    t0,
                 )
                 .expect("pi boost");
             p.on_cpu.store(true, AtomicOrdering::Release);
-            arm_task_exec(&mut p, 0, 10_000_000, 10_000_000);
+            arm_task_exec(&mut p, 0, t0, t0);
             assert_eq!(p.exec_ext().exec_pi_fallback_until_ns, u64::MAX);
             let (cls, fair_ns, rt_ns) =
-                split_exec_class_for_pi_fallback(&p, 0, 15_000_000, 5_000_000);
+                split_exec_class_for_pi_fallback(&p, 0, t0.saturating_add(5_000_000), 5_000_000);
             assert_eq!(cls, SchedClass::Fair);
             assert_eq!(fair_ns, 5_000_000);
             assert_eq!(rt_ns, 0);
             // Raising rt_runtime_us back above 0 restores normal RT behavior:
             reset_rt_bandwidth_for_test();
-            assert!(!rt_bandwidth_is_throttled(0, 15_000_000));
-            refresh_pi_fallback_exec_state(&mut p, 0, 15_000_000);
+            assert!(!rt_bandwidth_is_throttled(0, t0.saturating_add(5_000_000)));
+            refresh_pi_fallback_exec_state(&mut p, 0, t0.saturating_add(5_000_000));
             assert_eq!(p.exec_ext().exec_pi_fallback_until_ns, 0);
         }
 
@@ -14478,8 +14735,12 @@ mod tests {
         //     20 subsequent distinct episodes — both global `ZERO_RT_HIST` AND
         //     per-CPU `RT_BW_WINDOWS[0].throttle_hist`)!
         {
-            // (7a) Repeated `0 -> 0` writes (10x) + 7/8/9/20 distinct `0 -> 5 -> 0` cycles:
-            for &extra_cycles in &[7usize, 8usize, 9usize, 20usize] {
+            // (7a) Repeated `0 -> 0` writes (10x) + 7/8/9/`ZERO_RT_HIST_CAP + 1` (73)
+            //      distinct `0 -> 5 -> 0` cycles positioned strictly AFTER `[5, 8)`
+            //      so they exercise real global table eviction without overlapping
+            //      the historical interval, AND verify pin release makes the slot
+            //      reusable (A16-2 / B16-02 / C16-M3 / C17-m2)!
+            for &extra_cycles in &[7usize, 8usize, 9usize, ZERO_RT_HIST_CAP + 1] {
                 reset_rt_bandwidth_for_test();
                 set_rt_runtime_us_at_with_hook(0, 5_000_000, || {}).expect("rt=0 at 5ms");
                 let pcb_zr = Process::try_new_pcb(
@@ -14489,6 +14750,7 @@ mod tests {
                     120,
                 )
                 .expect("a16_2z pcb");
+                let pinned_slot_idx: usize;
                 {
                     let mut p = pcb_zr.lock();
                     p.sched_policy = SCHED_OTHER;
@@ -14506,7 +14768,15 @@ mod tests {
                     p.on_cpu.store(true, AtomicOrdering::Release);
                     arm_task_exec(&mut p, 0, 5_000_000, 5_000_000);
                     assert_eq!(p.exec_ext().exec_pi_fallback_until_ns, u64::MAX);
-                    assert_ne!(p.exec_ext().exec_pi_fallback_rt_epoch, 0);
+                    let h = p.exec_ext().exec_pi_fallback_rt_epoch;
+                    assert_ne!(h, 0);
+                    pinned_slot_idx = ((h >> PI_FB_SLOT_SHIFT) & PI_FB_SLOT_MASK) as usize;
+                    assert_eq!(
+                        ZERO_RT_HIST[pinned_slot_idx]
+                            .refs
+                            .load(AtomicOrdering::Acquire),
+                        1
+                    );
                 }
                 // Issue 10 idempotent `set_rt_runtime_us(0)` writes:
                 for _ in 0..10 {
@@ -14515,9 +14785,11 @@ mod tests {
                 // First eligibility restoration at `6.0 ms`:
                 set_rt_runtime_us_at_with_hook(5_000, 6_000_000, || {})
                     .expect("first restore at 6ms");
-                // Issue `extra_cycles` distinct `0 -> 5ms` cycles after `6ms`:
+                // Issue `extra_cycles` distinct `0 -> 5ms` cycles strictly AFTER `8ms`
+                // (`20ms+`) so eviction is genuinely exercised past `ZERO_RT_HIST_CAP`
+                // without overlapping `[5ms, 8ms)` (C17-m2)!
                 for k in 0..extra_cycles {
-                    let t_zero = 7_000_000 + (k as u64) * 200_000;
+                    let t_zero = 20_000_000 + (k as u64) * 200_000;
                     let t_pos = t_zero + 100_000;
                     set_rt_runtime_us_at_with_hook(0, t_zero, || {}).expect("cycle 0");
                     set_rt_runtime_us_at_with_hook(5_000, t_pos, || {}).expect("cycle pos");
@@ -14531,8 +14803,16 @@ mod tests {
                     assert_eq!(
                         p.eevdf.vruntime - vr0,
                         1_000_000,
-                        "pinned zero-runtime episode must survive {} subsequent episodes and preserve 1ms Fair [5,6) (A16-2 / B16-02 / C16-M3)",
+                        "pinned zero-runtime episode must survive {} subsequent episodes and preserve 1ms Fair [5,6) (A16-2 / B16-02 / C16-M3 / C17-m2)",
                         extra_cycles
+                    );
+                    assert_eq!(p.exec_ext().exec_pi_fallback_rt_epoch, 0);
+                    assert_eq!(
+                        ZERO_RT_HIST[pinned_slot_idx]
+                            .refs
+                            .load(AtomicOrdering::Acquire),
+                        0,
+                        "settled episode must release pin so slot becomes reusable (C17-m2)"
                     );
                 }
             }
@@ -14653,11 +14933,12 @@ mod tests {
 
             {
                 let mut p = pcb_a16_3.lock();
-                let split = split_exec_class_for_pi_fallback_detail(&p, 0, 8_000_000, 3_000_000);
-                assert_eq!(split.primary_class, SchedClass::Fair);
-                assert_eq!(split.rt_delta_ns, 1_000_000);
-                assert_eq!(split.fair_delta_ns, 2_000_000);
-                assert!(split.fair_is_suffix);
+                let tl = split_exec_class_for_pi_fallback_timeline(&p, 0, 8_000_000, 3_000_000);
+                assert_eq!(tl.primary_class, SchedClass::Fair);
+                assert_eq!(tl.total_rt_ns(), 1_000_000);
+                assert_eq!(tl.total_fair_ns(), 2_000_000);
+                assert_eq!(tl.fair_len, 1);
+                assert_eq!(tl.fair_segs[0], (8_000_000, 2_000_000));
 
                 let vr0 = p.eevdf.vruntime;
                 let out = charge_task_exec_budgets(&mut p, 0, 8_000_000, 3_000_000, TICK_NS);
@@ -14802,6 +15083,405 @@ mod tests {
                     RT_BW_WINDOWS[0].inner.lock().consumed_ns,
                     1_000_000,
                     "post-8ms suffix [8,9) must charge 1ms RT (A16-5 / B16-04)"
+                );
+            }
+            reset_rt_bandwidth_for_test();
+        }
+
+        // Round 18 regressions (`A17-1..A17-7 / B17-01..B17-06 / C17-M1..M2 / C17-m1..m2`):
+        //
+        // (11) A17-1 / B17-01 / C17-M2: Replenishment poll AND period-crossing
+        //      accounter racing inside `set_rt_runtime_us_at_with_hook(8_000, 6ms, ...)`
+        //      at `10 ms` (natural period expiry) MUST preserve the `6 ms` early
+        //      unthrottle boundary (NOT losing it to `10 ms`)!
+        for &use_accounter in &[false, true] {
+            reset_rt_bandwidth_for_test();
+            set_rt_runtime_us(5_000).expect("rt=5ms");
+            set_rt_period_us(10_000).expect("period=10ms");
+            assert!(rt_bandwidth_account(
+                0,
+                5_000_000,
+                SchedClass::RealTime,
+                5_000_000
+            ));
+            let pcb_a17_1 = Process::try_new_pcb(
+                910_632,
+                0,
+                ProcessNameSnapshot::from_parts("a17_1", ""),
+                120,
+            )
+            .expect("a17_1 pcb");
+            {
+                let mut p = pcb_a17_1.lock();
+                p.sched_policy = SCHED_OTHER;
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.eevdf.place(10_000_000, false);
+                let _ = p
+                    .try_update_pi_boost_at(
+                        (70, 0x1701),
+                        Some(PiPriority::new(SchedClass::RealTime, 10)),
+                        5_000_000,
+                        5_000_000,
+                    )
+                    .expect("pi boost");
+                p.on_cpu.store(true, AtomicOrdering::Release);
+                arm_task_exec(&mut p, 0, 5_000_000, 5_000_000);
+            }
+            set_rt_runtime_us_at_with_hook(8_000, 6_000_000, || {
+                if use_accounter {
+                    assert!(!rt_bandwidth_account(
+                        0,
+                        10_500_000,
+                        SchedClass::RealTime,
+                        500_000
+                    ));
+                } else {
+                    assert!(rt_bandwidth_poll_replenish(0, 10_000_000));
+                }
+            })
+            .expect("5->8ms at 6ms with period-crossing poll/account");
+            {
+                let mut p = pcb_a17_1.lock();
+                let vr0 = p.eevdf.vruntime;
+                let out = charge_task_exec_budgets(&mut p, 0, 11_000_000, 6_000_000, TICK_NS);
+                assert_eq!(out.charged_class, SchedClass::RealTime);
+                assert_eq!(
+                    p.eevdf.vruntime - vr0,
+                    1_000_000,
+                    "pending-raise 6ms boundary must survive period-crossing poll/account (use_accounter={}, A17-1 / B17-01 / C17-M2)",
+                    use_accounter
+                );
+            }
+            reset_rt_bandwidth_for_test();
+        }
+
+        // (12) A17-2 / B17-02: Splitting a hook settlement into `[5, 6)` (which
+        //      clears the fallback marker at `6 ms`) followed by `[6, 6.5)`
+        //      INSIDE `set_rt_runtime_us_at_with_hook(8_000, 6_000_000, ...)`
+        //      MUST classify `[6, 6.5)` as RT (`consumed == 5.5 ms`, 0 extra Fair)!
+        {
+            reset_rt_bandwidth_for_test();
+            set_rt_runtime_us(5_000).expect("rt=5ms");
+            set_rt_period_us(10_000).expect("period=10ms");
+            assert!(rt_bandwidth_account(
+                0,
+                5_000_000,
+                SchedClass::RealTime,
+                5_000_000
+            ));
+            let pcb_a17_2 = Process::try_new_pcb(
+                910_633,
+                0,
+                ProcessNameSnapshot::from_parts("a17_2", ""),
+                120,
+            )
+            .expect("a17_2 pcb");
+            {
+                let mut p = pcb_a17_2.lock();
+                p.sched_policy = SCHED_OTHER;
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.eevdf.place(10_000_000, false);
+                let _ = p
+                    .try_update_pi_boost_at(
+                        (70, 0x1702),
+                        Some(PiPriority::new(SchedClass::RealTime, 10)),
+                        5_000_000,
+                        5_000_000,
+                    )
+                    .expect("pi boost");
+                p.on_cpu.store(true, AtomicOrdering::Release);
+                arm_task_exec(&mut p, 0, 5_000_000, 5_000_000);
+            }
+            set_rt_runtime_us_at_with_hook(8_000, 6_000_000, || {
+                assert!(!rt_bandwidth_is_throttled(0, 6_000_000));
+                let mut p = pcb_a17_2.lock();
+                let vr0 = p.eevdf.vruntime;
+                let out1 = charge_task_exec_budgets(&mut p, 0, 6_000_000, 1_000_000, TICK_NS);
+                assert_eq!(out1.charged_class, SchedClass::Fair);
+                assert_eq!(p.eevdf.vruntime - vr0, 1_000_000);
+                assert_eq!(p.exec_ext().exec_pi_fallback_until_ns, 0);
+
+                let vr1 = p.eevdf.vruntime;
+                let out2 = charge_task_exec_budgets(&mut p, 0, 6_500_000, 500_000, TICK_NS);
+                assert_eq!(out2.charged_class, SchedClass::RealTime);
+                assert_eq!(
+                    p.eevdf.vruntime - vr1,
+                    0,
+                    "marker-free settlement [6,6.5) inside positive-raise hook must charge RT, not Fair (A17-2 / B17-02)"
+                );
+                assert_eq!(
+                    RT_BW_WINDOWS[0].inner.lock().consumed_ns,
+                    5_500_000,
+                    "marker-free settlement [6,6.5) must add 0.5ms RT -> 5.5ms (A17-2 / B17-02)"
+                );
+            })
+            .expect("5->8ms at 6ms split hook");
+            reset_rt_bandwidth_for_test();
+        }
+
+        // (13) A17-3 / B17-03 / C17-M1: Eligible PI owner across complete
+        //      intervening zero-runtime episode (`5ms` RT -> `0` at `6ms` ->
+        //      `5ms` at `7ms` -> settle `[5, 8)`), with cgroup weight transition
+        //      (`100 -> 50`) at `6.5 ms` proving `[6, 7)` Fair is positioned at
+        //      exact `[6, 7)` (`0.5ms @ 1024 + 0.5ms @ 512 = 1.5ms` vruntime)
+        //      AND `[7, 8)` charges `1 ms` RT!
+        {
+            reset_rt_bandwidth_for_test();
+            set_rt_runtime_us(5_000).expect("rt=5ms");
+            set_rt_period_us(10_000).expect("period=10ms");
+            let cg_a17_3 = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("A17-3 cg");
+            cleanup.cgs.push(cg_a17_3.id());
+            let g_a17_3 = cgroup::cpu_weight_generation();
+            let pcb_a17_3 = Process::try_new_pcb(
+                910_634,
+                0,
+                ProcessNameSnapshot::from_parts("a17_3", ""),
+                120,
+            )
+            .expect("a17_3 pcb");
+            {
+                let mut p = pcb_a17_3.lock();
+                p.cgroup_id = cg_a17_3.id();
+                p.sched_policy = SCHED_OTHER;
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.apply_eevdf_weight_scale(100, g_a17_3);
+                p.eevdf.place(10_000_000, false);
+                let _ = p
+                    .try_update_pi_boost_at(
+                        (70, 0x1703),
+                        Some(PiPriority::new(SchedClass::RealTime, 10)),
+                        5_000_000,
+                        5_000_000,
+                    )
+                    .expect("pi boost");
+                p.on_cpu.store(true, AtomicOrdering::Release);
+                arm_task_exec(&mut p, 0, 5_000_000, 5_000_000);
+                assert_eq!(p.exec_ext().exec_pi_fallback_until_ns, 0);
+            }
+            set_rt_runtime_us_at_with_hook(0, 6_000_000, || {}).expect("pos->0 at 6ms");
+            cg_a17_3
+                .set_limit_with_clock(
+                    CgroupLimits {
+                        cpu_weight: Some(50),
+                        ..Default::default()
+                    },
+                    || (6_500_000, 6_500_000),
+                )
+                .expect("weight 50 at 6.5ms");
+            set_rt_runtime_us_at_with_hook(5_000, 7_000_000, || {}).expect("0->pos at 7ms");
+            {
+                let mut p = pcb_a17_3.lock();
+                let vr0 = p.eevdf.vruntime;
+                let out = charge_task_exec_budgets(&mut p, 0, 8_000_000, 3_000_000, TICK_NS);
+                assert_eq!(out.charged_class, SchedClass::RealTime);
+                assert!(!out.rt_throttled);
+                // `[6.0, 6.5)` @ 1024 = 500_000 + `[6.5, 7.0)` @ 512 = 1_000_000 => 1_500_000!
+                assert_eq!(
+                    p.eevdf.vruntime - vr0,
+                    1_500_000,
+                    "intervening [6,7) zero-runtime episode must be charged Fair with exact weight split at 6.5ms (A17-3 / B17-03 / C17-M1)"
+                );
+                assert_eq!(
+                    RT_BW_WINDOWS[0].inner.lock().consumed_ns,
+                    1_000_000,
+                    "post-7ms RT suffix [7,8) must charge 1ms RT (A17-3 / B17-03 / C17-M1)"
+                );
+            }
+            reset_rt_bandwidth_for_test();
+        }
+
+        // (14) A17-4: Multi-transition Fair -> RT -> Fair (`5ms` finite throttle
+        //      -> `5->8ms` at `6ms` -> `0` at `7ms` -> settle `[5, 8)`):
+        //      MUST charge `[5, 6)` = 1 ms Fair, `[6, 7)` = 1 ms RT, `[7, 8)` = 1 ms Fair
+        //      (total 2 ms Fair, NOT 3 ms Fair)!
+        {
+            reset_rt_bandwidth_for_test();
+            set_rt_runtime_us(5_000).expect("rt=5ms");
+            set_rt_period_us(10_000).expect("period=10ms");
+            assert!(rt_bandwidth_account(
+                0,
+                5_000_000,
+                SchedClass::RealTime,
+                5_000_000
+            ));
+            let pcb_a17_4 = Process::try_new_pcb(
+                910_635,
+                0,
+                ProcessNameSnapshot::from_parts("a17_4", ""),
+                120,
+            )
+            .expect("a17_4 pcb");
+            {
+                let mut p = pcb_a17_4.lock();
+                p.sched_policy = SCHED_OTHER;
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.eevdf.place(10_000_000, false);
+                let _ = p
+                    .try_update_pi_boost_at(
+                        (70, 0x1704),
+                        Some(PiPriority::new(SchedClass::RealTime, 10)),
+                        5_000_000,
+                        5_000_000,
+                    )
+                    .expect("pi boost");
+                p.on_cpu.store(true, AtomicOrdering::Release);
+                arm_task_exec(&mut p, 0, 5_000_000, 5_000_000);
+            }
+            set_rt_runtime_us_at_with_hook(8_000, 6_000_000, || {}).expect("5->8ms at 6ms");
+            set_rt_runtime_us_at_with_hook(0, 7_000_000, || {}).expect("8->0 at 7ms");
+            {
+                let mut p = pcb_a17_4.lock();
+                let tl = split_exec_class_for_pi_fallback_timeline(&p, 0, 8_000_000, 3_000_000);
+                assert_eq!(tl.fair_len, 2);
+                assert_eq!(tl.fair_segs[0], (6_000_000, 1_000_000));
+                assert_eq!(tl.fair_segs[1], (8_000_000, 1_000_000));
+                assert_eq!(tl.rt_len, 1);
+                assert_eq!(tl.rt_segs[0], (7_000_000, 1_000_000));
+                let vr0 = p.eevdf.vruntime;
+                let out = charge_task_exec_budgets(&mut p, 0, 8_000_000, 3_000_000, TICK_NS);
+                assert_eq!(out.charged_class, SchedClass::Fair);
+                assert_eq!(
+                    p.eevdf.vruntime - vr0,
+                    2_000_000,
+                    "Fair->RT->Fair [5,6)+[6,7)+[7,8) must charge exactly 2ms Fair, preserving intervening 1ms RT (A17-4)"
+                );
+            }
+            reset_rt_bandwidth_for_test();
+        }
+
+        // (15) A17-5: Exact deadline equality (`5ms` finite throttle until `10ms`
+        //      -> `0` at EXACTLY `10ms` -> `5ms` at `12ms` -> deferred `[8, 13)`):
+        //      MUST charge full `4 ms` Fair (`[8, 12)`) + `1 ms` RT (`[12, 13)`)!
+        {
+            reset_rt_bandwidth_for_test();
+            set_rt_runtime_us(5_000).expect("rt=5ms");
+            set_rt_period_us(10_000).expect("period=10ms");
+            assert!(rt_bandwidth_account(
+                0,
+                5_000_000,
+                SchedClass::RealTime,
+                5_000_000
+            ));
+            let pcb_a17_5 = Process::try_new_pcb(
+                910_636,
+                0,
+                ProcessNameSnapshot::from_parts("a17_5", ""),
+                120,
+            )
+            .expect("a17_5 pcb");
+            {
+                let mut p = pcb_a17_5.lock();
+                p.sched_policy = SCHED_OTHER;
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.eevdf.place(10_000_000, false);
+                let _ = p
+                    .try_update_pi_boost_at(
+                        (70, 0x1705),
+                        Some(PiPriority::new(SchedClass::RealTime, 10)),
+                        8_000_000,
+                        8_000_000,
+                    )
+                    .expect("pi boost");
+                p.on_cpu.store(true, AtomicOrdering::Release);
+                arm_task_exec(&mut p, 0, 8_000_000, 8_000_000);
+            }
+            set_rt_runtime_us_at_with_hook(0, 10_000_000, || {}).expect("5->0 at exact 10ms");
+            set_rt_runtime_us_at_with_hook(5_000, 12_000_000, || {}).expect("0->5 at 12ms");
+            {
+                let mut p = pcb_a17_5.lock();
+                let vr0 = p.eevdf.vruntime;
+                let out = charge_task_exec_budgets(&mut p, 0, 13_000_000, 5_000_000, TICK_NS);
+                assert_eq!(out.charged_class, SchedClass::RealTime);
+                assert_eq!(
+                    p.eevdf.vruntime - vr0,
+                    4_000_000,
+                    "finite->zero at exact 10ms deadline must merge continuously to 12ms -> 4ms Fair [8,12) (A17-5)"
+                );
+                assert_eq!(RT_BW_WINDOWS[0].inner.lock().consumed_ns, 1_000_000);
+            }
+            reset_rt_bandwidth_for_test();
+        }
+
+        // (16) A17-6 / B17-04 + A17-7 / B17-05 / C17-m1 + B17-06:
+        //      - Public `refresh_pi_fallback_exec_state` at `5.5 ms` after `0`
+        //        started at `6.0 ms` MUST NOT arm zero-runtime fallback prematurely!
+        //      - `ExecDisarmMode::Park` MUST clear BOTH `exec_pi_fallback_until_ns`
+        //        AND `exec_pi_fallback_rt_epoch` AND release the slot's `refs`!
+        //      - `refresh_pi_fallback_exec_state` at `u64::MAX` MUST NOT leak a pin!
+        {
+            reset_rt_bandwidth_for_test();
+            set_rt_runtime_us_at_with_hook(0, 6_000_000, || {}).expect("rt=0 at 6ms");
+            let zh = read_rt_cfg_snapshot().zero_rt_handle;
+            let z_slot = ((zh >> PI_FB_SLOT_SHIFT) & PI_FB_SLOT_MASK) as usize;
+            let pcb_a17_6 = Process::try_new_pcb(
+                910_637,
+                0,
+                ProcessNameSnapshot::from_parts("a17_6", ""),
+                120,
+            )
+            .expect("a17_6 pcb");
+            {
+                let mut p = pcb_a17_6.lock();
+                p.sched_policy = SCHED_OTHER;
+                p.eevdf.short_burst = false;
+                p.eevdf.slice_ns = DEFAULT_SLICE_NS;
+                p.eevdf.place(10_000_000, false);
+                let _ = p
+                    .try_update_pi_boost_at(
+                        (70, 0x1706),
+                        Some(PiPriority::new(SchedClass::RealTime, 10)),
+                        5_500_000,
+                        5_500_000,
+                    )
+                    .expect("pi boost");
+                p.on_cpu.store(true, AtomicOrdering::Release);
+                // Public refresh at `5.5 ms < 6.0 ms`: MUST NOT backdate fallback!
+                refresh_pi_fallback_exec_state(&mut p, 0, 5_500_000);
+                assert_eq!(
+                    p.exec_ext().exec_pi_fallback_until_ns,
+                    0,
+                    "public refresh at 5.5ms < zero_rt_start 6.0ms must not arm fallback (A17-6 / B17-04)"
+                );
+                assert_eq!(p.exec_ext().exec_pi_fallback_rt_epoch, 0);
+
+                // Saturated `rt_now_ns == u64::MAX`: MUST NOT leak a pin (B17-06)!
+                refresh_pi_fallback_exec_state(&mut p, 0, u64::MAX);
+                assert_eq!(p.exec_ext().exec_pi_fallback_until_ns, 0);
+                assert_eq!(p.exec_ext().exec_pi_fallback_rt_epoch, 0);
+                assert_eq!(ZERO_RT_HIST[z_slot].refs.load(AtomicOrdering::Acquire), 0);
+
+                // Arm at `6.5 ms >= 6.0 ms` -> pins `z_slot`, then `Park` MUST
+                // clear BOTH fields AND release `z_slot`'s `refs` (A17-7 / B17-05 / C17-m1)!
+                arm_task_exec(&mut p, 0, 6_500_000, 6_500_000);
+                assert_eq!(p.exec_ext().exec_pi_fallback_until_ns, u64::MAX);
+                assert_eq!(p.exec_ext().exec_pi_fallback_rt_epoch, zh);
+                assert_eq!(ZERO_RT_HIST[z_slot].refs.load(AtomicOrdering::Acquire), 1);
+
+                let _ = settle_current_exec_locked_with_samples(
+                    &mut p,
+                    0,
+                    7_000_000,
+                    7_000_000,
+                    TICK_NS,
+                    0,
+                    0,
+                    ExecDisarmMode::Park,
+                );
+                assert_eq!(p.exec_ext().exec_pi_fallback_until_ns, 0);
+                assert_eq!(
+                    p.exec_ext().exec_pi_fallback_rt_epoch,
+                    0,
+                    "ExecDisarmMode::Park must clear exec_pi_fallback_rt_epoch (A17-7 / B17-05 / C17-m1)"
+                );
+                assert_eq!(
+                    ZERO_RT_HIST[z_slot].refs.load(AtomicOrdering::Acquire),
+                    0,
+                    "ExecDisarmMode::Park must release pinned episode refcount (A17-7 / B17-05 / C17-m1)"
                 );
             }
             reset_rt_bandwidth_for_test();
