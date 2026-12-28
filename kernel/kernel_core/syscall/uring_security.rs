@@ -2212,9 +2212,67 @@ struct DeferredLinkChainInner {
     slot_counter: Option<DeferredChainSlotGuard>,
 }
 
-/// Linked SQE successors deferred until their asynchronous predecessor completes.
-struct DeferredLinkChain(alloc::boxed::Box<DeferredLinkChainInner>);
+/// Zero-sized whole-heap-admitted `Allocator` for [`DeferredLinkChain`] so
+/// `size_of::<DeferredLinkChain>() == size_of::<Option<DeferredLinkChain>>() == 8`
+/// while every boxed chain reserves and releases its exact `HeapClass::CoreProcess`
+/// whole-heap slab charge via [`mm::AdmittedArcAllocator`].
+#[derive(Clone, Copy, Default)]
+struct CoreProcessBoxAllocator;
 
+// SAFETY: Every `allocate`/`deallocate` delegates directly to
+// `mm::AdmittedArcAllocator::new(mm::HeapClass::CoreProcess)` with identical
+// `(ptr, layout)` contracts; `grow`/`shrink` are unused by `Box` and fail closed.
+unsafe impl core::alloc::Allocator for CoreProcessBoxAllocator {
+    #[inline]
+    fn allocate(
+        &self,
+        layout: core::alloc::Layout,
+    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
+        mm::AdmittedArcAllocator::new(mm::HeapClass::CoreProcess).allocate(layout)
+    }
+
+    #[inline]
+    unsafe fn deallocate(&self, ptr: core::ptr::NonNull<u8>, layout: core::alloc::Layout) {
+        unsafe {
+            mm::AdmittedArcAllocator::new(mm::HeapClass::CoreProcess).deallocate(ptr, layout);
+        }
+    }
+
+    #[inline]
+    unsafe fn grow(
+        &self,
+        _ptr: core::ptr::NonNull<u8>,
+        _old_layout: core::alloc::Layout,
+        _new_layout: core::alloc::Layout,
+    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
+        Err(core::alloc::AllocError)
+    }
+
+    #[inline]
+    unsafe fn grow_zeroed(
+        &self,
+        _ptr: core::ptr::NonNull<u8>,
+        _old_layout: core::alloc::Layout,
+        _new_layout: core::alloc::Layout,
+    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
+        Err(core::alloc::AllocError)
+    }
+
+    #[inline]
+    unsafe fn shrink(
+        &self,
+        _ptr: core::ptr::NonNull<u8>,
+        _old_layout: core::alloc::Layout,
+        _new_layout: core::alloc::Layout,
+    ) -> Result<core::ptr::NonNull<[u8]>, core::alloc::AllocError> {
+        Err(core::alloc::AllocError)
+    }
+}
+
+/// Linked SQE successors deferred until their asynchronous predecessor completes.
+struct DeferredLinkChain(alloc::boxed::Box<DeferredLinkChainInner, CoreProcessBoxAllocator>);
+
+const _: () = assert!(core::mem::size_of::<CoreProcessBoxAllocator>() == 0);
 const _: () = assert!(core::mem::size_of::<DeferredLinkChain>() == core::mem::size_of::<usize>());
 const _: () =
     assert!(core::mem::size_of::<Option<DeferredLinkChain>>() == core::mem::size_of::<usize>());
@@ -2238,7 +2296,10 @@ impl core::ops::DerefMut for DeferredLinkChain {
 #[cfg(test)]
 impl DeferredLinkChain {
     fn new_for_test(inner: DeferredLinkChainInner) -> Self {
-        Self(alloc::boxed::Box::try_new(inner).expect("test DeferredLinkChain alloc"))
+        Self(
+            alloc::boxed::Box::try_new_in(inner, CoreProcessBoxAllocator)
+                .expect("test DeferredLinkChain alloc"),
+        )
     }
 }
 
@@ -14071,18 +14132,21 @@ fn build_deferred_chain(
         let _ = meta.push_reserved(fresh_meta);
         let _ = iovecs.push_reserved(fresh_iov);
     }
-    // Allocate the heap box BEFORE Pass 2 moves any pre-imported snapshots so
-    // OOM here leaves `preimported` / `preimported_meta` untouched and drops
-    // `slot_guard` cleanly.
-    let mut boxed = alloc::boxed::Box::try_new(DeferredLinkChainInner {
-        sqes,
-        iovecs,
-        meta,
-        start_idx: 0,
-        hardlink,
-        owner: owner.cloned(),
-        slot_counter: Some(slot_guard),
-    })
+    // Allocate the admitted heap box BEFORE Pass 2 moves any pre-imported
+    // snapshots so admission refusal or OOM here leaves `preimported` /
+    // `preimported_meta` untouched and drops `slot_guard` cleanly.
+    let mut boxed = alloc::boxed::Box::try_new_in(
+        DeferredLinkChainInner {
+            sqes,
+            iovecs,
+            meta,
+            start_idx: 0,
+            hardlink,
+            owner: owner.cloned(),
+            slot_counter: Some(slot_guard),
+        },
+        CoreProcessBoxAllocator,
+    )
     .map_err(|_| SyscallError::ENOMEM)?;
     // Pass 2 (infallible): all capacities, heap storage, and fallible
     // snapshots are secured, so moving existing snapshots cannot fail or lose
@@ -56648,6 +56712,172 @@ mod uring_wave4_tests {
             "B21-M1/C21-M1: deferred WRITEV must complete with captured submission-time EINVAL without re-importing"
         );
         assert_eq!(r_j.deferred_chain_slots.load(Ordering::Acquire), 0);
+
+        // (c) Whole-heap admission accounting & refusal for boxed
+        //     `DeferredLinkChainInner` (`CoreProcessBoxAllocator` / Round 24 B):
+        //     Verify (1) building a chain charges `HeapClass::CoreProcess` for
+        //     the boxed `DeferredLinkChainInner` and releases the exact charge
+        //     on drop, and (2) when per-owner admission refuses the box
+        //     allocation (after the small `AdmittedVec` reserves succeed),
+        //     `build_deferred_chain` returns `ENOMEM`, preserves ALL pre-imported
+        //     snapshots, and rolls back `deferred_chain_slots` to 0!
+        {
+            struct ResetHeapOwnerGuard;
+            impl Drop for ResetHeapOwnerGuard {
+                fn drop(&mut self) {
+                    mm::heap_admission::set_current_owner(None);
+                }
+            }
+            let j_heap_owner =
+                mm::heap_admission::HeapOwner::try_new_for_uid(59_919).expect("j_heap_owner");
+            let _reset_owner = ResetHeapOwnerGuard;
+            mm::heap_admission::set_current_owner(Some(Arc::clone(&j_heap_owner)));
+
+            // Measure exact whole-heap charge of `Box::try_new_in` alone and of
+            // `build_deferred_chain` (all snapshots pre-populated, queue already
+            // has capacity >= 1 from J2(b)).
+            let base_used = j_heap_owner.snapshot().used_bytes;
+            let probe_box = DeferredLinkChain::new_for_test(DeferredLinkChainInner {
+                sqes: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                iovecs: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                meta: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+                start_idx: 0,
+                hardlink: true,
+                owner: None,
+                slot_counter: None,
+            });
+            let box_only_charge = j_heap_owner.snapshot().used_bytes.saturating_sub(base_used);
+            assert!(
+                box_only_charge >= core::mem::size_of::<DeferredLinkChainInner>(),
+                "boxed DeferredLinkChainInner must reserve its CoreProcess slab charge (got {})",
+                box_only_charge
+            );
+            drop(probe_box);
+            assert_eq!(
+                j_heap_owner.snapshot().used_bytes,
+                base_used,
+                "dropping DeferredLinkChain must release its exact CoreProcess admission charge"
+            );
+
+            let mut j3_iov_measure = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            j3_iov_measure
+                .try_push((0x7000_1000usize, 16usize))
+                .expect("iov");
+            let mut j3_pre_iovs_m: [Option<mm::AdmittedVec<(usize, usize)>>; 3] =
+                [None, None, Some(j3_iov_measure)];
+            let mut j3_pre_meta_m: [Option<DeferredSubmitMeta>; 3] = [
+                None,
+                Some(DeferredSubmitMeta::EpollEvent(Ok((
+                    crate::poll::POLLIN as u32,
+                    0x19_0000_CAFE,
+                )))),
+                None,
+            ];
+            let used_before_build = j_heap_owner.snapshot().used_bytes;
+            let built_m = build_deferred_chain(
+                &r_j,
+                &j_batch,
+                Some(&mut j3_pre_iovs_m),
+                Some(&mut j3_pre_meta_m),
+                1,
+                true,
+                Some(&owner),
+            )
+            .expect("admitted build")
+            .expect("some chain");
+            let total_build_charge = j_heap_owner
+                .snapshot()
+                .used_bytes
+                .saturating_sub(used_before_build);
+            assert!(
+                total_build_charge > box_only_charge,
+                "build_deferred_chain charge ({}) must exceed box-only charge ({})",
+                total_build_charge,
+                box_only_charge
+            );
+            drop(built_m);
+            assert_eq!(r_j.deferred_chain_slots.load(Ordering::Acquire), 0);
+
+            // Prepare fresh pre-imported snapshots outside the exhaustion window,
+            // then fill `j_heap_owner` leaving strictly less than `total_build_charge`
+            // (specifically `total_build_charge - box_only_charge + 32` bytes so the
+            // 3 `AdmittedVec` reserves succeed and `Box::try_new_in` is refused!).
+            let mut j3_iov = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+            j3_iov.try_push((0x7000_1000usize, 16usize)).expect("iov");
+            let mut j3_pre_iovs: [Option<mm::AdmittedVec<(usize, usize)>>; 3] =
+                [None, None, Some(j3_iov)];
+            let mut j3_pre_meta: [Option<DeferredSubmitMeta>; 3] = [
+                None,
+                Some(DeferredSubmitMeta::EpollEvent(Ok((
+                    crate::poll::POLLIN as u32,
+                    0x19_0000_D00D,
+                )))),
+                None,
+            ];
+            let headroom = total_build_charge
+                .saturating_sub(box_only_charge)
+                .saturating_add(32);
+            let remaining = mm::heap_admission::runtime_owner_non_exec_bytes()
+                .saturating_sub(j_heap_owner.snapshot().used_bytes);
+            let fill_total = remaining.saturating_sub(headroom);
+            let p_part = (fill_total / 2).min(256 * 1024);
+            let r_part = (fill_total - p_part) / 2;
+            let c_part = fill_total - p_part - r_part;
+            let _fillers = (
+                mm::heap_admission::try_reserve_owned(
+                    mm::HeapClass::Pipe,
+                    p_part,
+                    Some(Arc::clone(&j_heap_owner)),
+                )
+                .expect("pipe filler"),
+                mm::heap_admission::try_reserve_owned(
+                    mm::HeapClass::RamFs,
+                    r_part,
+                    Some(Arc::clone(&j_heap_owner)),
+                )
+                .expect("ramfs filler"),
+                mm::heap_admission::try_reserve_owned(
+                    mm::HeapClass::Coverage,
+                    c_part,
+                    Some(Arc::clone(&j_heap_owner)),
+                )
+                .expect("cov filler"),
+            );
+            let used_before_refusal = j_heap_owner.snapshot().used_bytes;
+            let refused = build_deferred_chain(
+                &r_j,
+                &j_batch,
+                Some(&mut j3_pre_iovs),
+                Some(&mut j3_pre_meta),
+                1,
+                true,
+                Some(&owner),
+            );
+            assert_eq!(
+                refused.err(),
+                Some(SyscallError::ENOMEM),
+                "admission refusal on boxed DeferredLinkChainInner must return ENOMEM"
+            );
+            assert!(
+                j3_pre_meta[1].is_some(),
+                "admission refusal on box allocation must preserve pre-imported EPOLL_CTL metadata"
+            );
+            assert!(
+                j3_pre_iovs[2].is_some(),
+                "admission refusal on box allocation must preserve pre-imported WRITEV iovecs"
+            );
+            assert_eq!(
+                r_j.deferred_chain_slots.load(Ordering::Acquire),
+                0,
+                "admission refusal on box allocation must roll back deferred_chain_slots"
+            );
+            assert_eq!(
+                j_heap_owner.snapshot().used_bytes,
+                used_before_refusal,
+                "failed build_deferred_chain must leave zero leaked CoreProcess admission charge"
+            );
+        }
+
         let _ = proc_arc.lock().remove_fd(j_target_fd);
         let _ = proc_arc.lock().remove_fd(j_ep_fd);
         drop(r_j);
