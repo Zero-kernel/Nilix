@@ -1735,6 +1735,14 @@ fn write_hosted_frame(pfn: u64, page_off: usize, src: &[u8]) -> Result<(), FsErr
     }
 }
 
+#[cfg(feature = "host_harness")]
+pub(crate) fn zero_drm_hosted_page_frame(
+    page: &mm::PageCacheEntry,
+) -> Result<(), kernel_core::SyscallError> {
+    const ZERO_PAGE: [u8; mm::PAGE_SIZE] = [0u8; mm::PAGE_SIZE];
+    drm_copy_to_page_frame(page, 0, &ZERO_PAGE).map_err(kernel_core::SyscallError::from)
+}
+
 #[cfg(all(test, feature = "host_harness"))]
 fn clear_hosted_frames() {
     HOSTED_DRM_FRAMES.lock().clear();
@@ -1768,7 +1776,6 @@ fn read_drm_prime_coherent(prime: &DrmPrimeBuffer, rel_off: u64, dst: &mut [u8])
                     let _ = prime.read_at(cur_rel as usize, &mut dst[pos..pos + chunk]);
                 }
             }
-            page.put();
             drop(page);
         } else {
             let _ = prime.read_at(cur_rel as usize, &mut dst[pos..pos + chunk]);
@@ -1815,7 +1822,6 @@ fn write_drm_prime_coherent(
                         Ok(())
                     }
                 };
-                page.put();
                 drop(page);
                 if let Err(err) = copy_res {
                     return if pos > 0 { Ok(pos) } else { Err(err) };
@@ -2074,7 +2080,6 @@ fn load_drm_prime_page(
         },
     )
     .ok_or(FsError::NoMem)?;
-    page.put();
     Ok(page)
 }
 
@@ -2413,7 +2418,10 @@ pub(crate) struct DrmClientInode {
 /// close and drop the pins only after all `PageCacheEntry` references release.
 pub(crate) struct DrmClientMmapPinSet {
     owner_id: u64,
-    pins: spin::Mutex<alloc::vec::Vec<CachedPrime>>,
+    pins: spin::Mutex<mm::AdmittedVec<CachedPrime>>,
+    // Declared last so `pins` drops its backing allocation and `CachedPrime`
+    // refs strictly BEFORE releasing this struct's whole-heap admission charge.
+    _self_charge: mm::HeapCharge,
 }
 
 impl DrmClientMmapPinSet {
@@ -2424,9 +2432,17 @@ impl DrmClientMmapPinSet {
         let Some(client) = inode.as_any().downcast_ref::<DrmClientInode>() else {
             return Ok(None);
         };
+        let self_bytes = mm::heap_admission::arc_charge_bytes::<Self>()
+            .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
+        let self_reservation = mm::try_reserve_heap(mm::HeapClass::Device, self_bytes)
+            .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
+        let self_charge = self_reservation
+            .commit()
+            .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
         let pin_set = Arc::try_new(Self {
             owner_id: client.owner_id,
-            pins: spin::Mutex::new(alloc::vec::Vec::new()),
+            pins: spin::Mutex::new(mm::AdmittedVec::new(mm::HeapClass::Device)),
+            _self_charge: self_charge,
         })
         .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
         Ok(Some(pin_set))
@@ -2435,7 +2451,10 @@ impl DrmClientMmapPinSet {
 
 impl Drop for DrmClientMmapPinSet {
     fn drop(&mut self) {
-        let pins = core::mem::take(self.pins.get_mut());
+        let pins = core::mem::replace(
+            self.pins.get_mut(),
+            mm::AdmittedVec::new(mm::HeapClass::Device),
+        );
         drop(pins);
     }
 }
@@ -2484,12 +2503,9 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
                 redundant = Some(prime);
                 Ok(())
             } else {
-                match guard.try_reserve(1) {
-                    Ok(()) => {
-                        guard.push(prime);
-                        Ok(())
-                    }
-                    Err(_) => {
+                match guard.try_push(prime) {
+                    Ok(()) => Ok(()),
+                    Err((_, prime)) => {
                         failed_prime = Some(prime);
                         Err(kernel_core::SyscallError::ENOMEM)
                     }
@@ -2559,7 +2575,7 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
             return Ok(());
         }
         // Snapshot matching pins outside `self.pins` so two pin locks are never nested.
-        let mut staged: alloc::vec::Vec<CachedPrime> = alloc::vec::Vec::new();
+        let mut staged: mm::AdmittedVec<CachedPrime> = mm::AdmittedVec::new(mm::HeapClass::Device);
         {
             let guard = src.pins.lock();
             for pin in guard.iter() {
@@ -2570,14 +2586,15 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
                     staged
                         .try_reserve(1)
                         .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
-                    staged.push(pin.clone_ref());
+                    let _ = staged.push_reserved(pin.clone_ref());
                 }
             }
         }
         if staged.is_empty() {
             return Ok(());
         }
-        let mut redundant: alloc::vec::Vec<CachedPrime> = alloc::vec::Vec::new();
+        let mut redundant: mm::AdmittedVec<CachedPrime> =
+            mm::AdmittedVec::new(mm::HeapClass::Device);
         redundant
             .try_reserve_exact(staged.len())
             .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
@@ -2586,13 +2603,9 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
             let mut err = Ok(());
             while let Some(pin) = staged.pop() {
                 if guard.iter().any(|p| p.backing_id() == pin.backing_id()) {
-                    // lint-fallible: PREALLOCATED(redundant pre-reserved to staged.len() above)
-                    redundant.push(pin);
-                } else if guard.try_reserve(1).is_ok() {
-                    guard.push(pin);
-                } else {
-                    // lint-fallible: PREALLOCATED(redundant pre-reserved to staged.len() above)
-                    redundant.push(pin);
+                    let _ = redundant.push_reserved(pin);
+                } else if let Err((_, pin)) = guard.try_push(pin) {
+                    let _ = redundant.push_reserved(pin);
                     err = Err(kernel_core::SyscallError::ENOMEM);
                     break;
                 }
@@ -2626,7 +2639,7 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
         if raw_primes.is_empty() {
             return Ok(());
         }
-        let mut staged: alloc::vec::Vec<CachedPrime> = alloc::vec::Vec::new();
+        let mut staged: mm::AdmittedVec<CachedPrime> = mm::AdmittedVec::new(mm::HeapClass::Device);
         if staged.try_reserve_exact(raw_primes.len()).is_err() {
             for raw in raw_primes {
                 drop(CachedPrime::new(raw));
@@ -2634,9 +2647,10 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
             return Err(kernel_core::SyscallError::ENOMEM);
         }
         for raw in raw_primes {
-            staged.push(CachedPrime::new(raw));
+            let _ = staged.push_reserved(CachedPrime::new(raw));
         }
-        let mut redundant: alloc::vec::Vec<CachedPrime> = alloc::vec::Vec::new();
+        let mut redundant: mm::AdmittedVec<CachedPrime> =
+            mm::AdmittedVec::new(mm::HeapClass::Device);
         redundant
             .try_reserve_exact(staged.len())
             .map_err(|_| kernel_core::SyscallError::ENOMEM)?;
@@ -2645,11 +2659,9 @@ impl kernel_core::process::SharedFilePinSet for DrmClientMmapPinSet {
             let mut err = Ok(());
             while let Some(pin) = staged.pop() {
                 if guard.iter().any(|p| p.backing_id() == pin.backing_id()) {
-                    redundant.push(pin);
-                } else if guard.try_reserve(1).is_ok() {
-                    guard.push(pin);
-                } else {
-                    redundant.push(pin);
+                    let _ = redundant.push_reserved(pin);
+                } else if let Err((_, pin)) = guard.try_push(pin) {
+                    let _ = redundant.push_reserved(pin);
                     err = Err(kernel_core::SyscallError::ENOMEM);
                     break;
                 }
@@ -2843,7 +2855,7 @@ pub(crate) fn invalidate_drm_dumb_pages(offset: u64, size: u64) {
             mm::PAGE_CACHE.clear_dirty(&page);
         }
         drop(page);
-        let _ = mm::PAGE_CACHE.remove_from_cache(DRM_CARD_PAGE_CACHE_ID, page_index);
+        let _ = mm::PAGE_CACHE.retire_page_from_cache(DRM_CARD_PAGE_CACHE_ID, page_index);
         match page_index.checked_add(1) {
             Some(n) if n <= last_page => next = n,
             _ => break,

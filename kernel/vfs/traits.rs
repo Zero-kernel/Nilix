@@ -6099,6 +6099,14 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
         crate::devfs::DrmClientMmapPinSet::try_new_for_inode(self.inode.as_ref())
     }
 
+    #[cfg(feature = "host_harness")]
+    fn zero_hosted_page_frame(&self, page: &mm::PageCacheEntry) -> Result<(), SyscallError> {
+        if crate::devfs::is_drm_shared_backing(self.inode.as_ref()) {
+            return crate::devfs::zero_drm_hosted_page_frame(page);
+        }
+        Ok(())
+    }
+
     fn shared_fault_lock(&self) -> Option<&spin::Mutex<()>> {
         self.inode.mmap_fault_lock()
     }

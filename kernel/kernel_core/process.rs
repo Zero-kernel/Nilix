@@ -1537,6 +1537,14 @@ pub trait MmapFileBacking: Send + Sync {
     /// Roll back a writable upgrade performed by `try_on_shared_mmap_upgrade_writable`
     /// if a multi-VMA `mprotect` fails on a subsequent region.
     fn rollback_shared_mmap_writable(&self) {}
+
+    /// Hosted-harness hook to zero the simulated page frame backing `page`
+    /// during `SharedFilePages::zero_range()` (when direct physical memory is
+    /// unavailable in hosted tests).
+    #[cfg(feature = "host_harness")]
+    fn zero_hosted_page_frame(&self, _page: &mm::PageCacheEntry) -> Result<(), SyscallError> {
+        Ok(())
+    }
 }
 
 /// Per-`SharedFilePages` lifetime pin set for device backings (such as DRM card
@@ -1604,7 +1612,10 @@ pub struct SharedFilePages {
     reserved_pages: usize,
     pub(crate) fault_on_access: bool,
     pub(crate) registered_cache_id: core::sync::atomic::AtomicU64,
-    pub(crate) pages: Vec<spin::Mutex<Option<Arc<mm::PageCacheEntry>>>>,
+    pub(crate) pages: mm::AdmittedVec<spin::Mutex<Option<Arc<mm::PageCacheEntry>>>>,
+    // Declared last so `pages` and `pin_set` free their allocations strictly
+    // BEFORE releasing this struct's own whole-heap admission charge.
+    _self_charge: mm::HeapCharge,
 }
 
 impl SharedFilePages {
@@ -1614,12 +1625,23 @@ impl SharedFilePages {
         base_file_page: u64,
         page_count: usize,
     ) -> Result<Self, SyscallError> {
-        let mut pages = Vec::new();
+        let self_bytes =
+            mm::heap_admission::arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
+        let self_reservation = mm::try_reserve_heap(mm::HeapClass::CoreProcess, self_bytes)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let mut pages = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         pages
             .try_reserve_exact(page_count)
             .map_err(|_| SyscallError::ENOMEM)?;
-        pages.resize_with(page_count, || spin::Mutex::new(None));
+        for _ in 0..page_count {
+            pages
+                .push_reserved(spin::Mutex::new(None))
+                .map_err(|_| SyscallError::ENOMEM)?;
+        }
         let pin_set = backing.try_new_shared_pin_set()?;
+        let self_charge = self_reservation
+            .commit()
+            .map_err(|_| SyscallError::ENOMEM)?;
         backing.try_on_shared_mmap_attach(writable)?;
         Ok(Self {
             fault_on_access: backing.shared_fault_lock().is_some(),
@@ -1634,6 +1656,7 @@ impl SharedFilePages {
             base_file_page,
             reserved_pages: page_count,
             pages,
+            _self_charge: self_charge,
         })
     }
 
@@ -1649,7 +1672,14 @@ impl SharedFilePages {
         let Some(pin_set) = backing.try_new_shared_pin_set()? else {
             return Ok(None);
         };
+        let self_bytes =
+            mm::heap_admission::arc_charge_bytes::<Self>().map_err(|_| SyscallError::ENOMEM)?;
+        let self_reservation = mm::try_reserve_heap(mm::HeapClass::CoreProcess, self_bytes)
+            .map_err(|_| SyscallError::ENOMEM)?;
         pin_set.pin_range(base_file_page, page_count)?;
+        let self_charge = self_reservation
+            .commit()
+            .map_err(|_| SyscallError::ENOMEM)?;
         backing.try_on_shared_mmap_attach(false)?;
         let sfp = Arc::try_new(Self {
             fault_on_access: backing.shared_fault_lock().is_some(),
@@ -1663,7 +1693,8 @@ impl SharedFilePages {
             }),
             base_file_page,
             reserved_pages: page_count,
-            pages: Vec::new(),
+            pages: mm::AdmittedVec::new(mm::HeapClass::CoreProcess),
+            _self_charge: self_charge,
         })
         .map_err(|_| SyscallError::ENOMEM)?;
         Ok(Some(sfp))
@@ -2090,6 +2121,10 @@ impl SharedFilePages {
                             }
                         }
                     }
+                    #[cfg(feature = "host_harness")]
+                    {
+                        self.backing.zero_hosted_page_frame(&page)?;
+                    }
                 }
                 mm::PAGE_CACHE.mark_dirty(&page);
                 self.sync_page(page_idx, &page, false)?;
@@ -2309,7 +2344,7 @@ impl Drop for SharedFilePages {
                 }
             }
         }
-        for slot in self.pages.drain(..) {
+        while let Some(slot) = self.pages.pop() {
             if let Some(page) = slot.into_inner() {
                 let phys_addr = page.physical_address() as usize;
                 let _ = crate::fork::PAGE_REF_COUNT.release(phys_addr);

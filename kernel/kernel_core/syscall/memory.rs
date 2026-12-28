@@ -15241,25 +15241,28 @@ fn evict_map_fixed_overlaps(
 
         // Inspect all overlapping VMAs AND verify no untracked ELF/kernel-owned
         // leaf PTE exists in any uncovered sub-gap of `[base, end)`.
-        let mut overlaps: vec::Vec<(usize, MmapEntry)> = vec::Vec::new();
+        let mut overlaps: mm::AdmittedVec<(usize, MmapEntry)> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
         if let Some((&pb, &pe)) = mm.mmap_regions.range(..base).next_back() {
             let plen = mmap_region_len(pe);
             let pend = pb.checked_add(plen).ok_or(SyscallError::EFAULT)?;
             if plen > 0 && pend > base {
-                overlaps.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
-                overlaps.push((pb, pe));
+                overlaps
+                    .try_push((pb, pe))
+                    .map_err(|_| SyscallError::ENOMEM)?;
             }
         }
         for (&rb, &re) in mm.mmap_regions.range(base..end) {
             let rlen = mmap_region_len(re);
             let _ = rb.checked_add(rlen).ok_or(SyscallError::EFAULT)?;
-            overlaps.try_reserve(1).map_err(|_| SyscallError::ENOMEM)?;
-            overlaps.push((rb, re));
+            overlaps
+                .try_push((rb, re))
+                .map_err(|_| SyscallError::ENOMEM)?;
         }
 
         // Reject transient or partially-overlapped shared VMAs before any mutation.
         let mut cursor = base;
-        for &(rb, re) in &overlaps {
+        for &(rb, re) in overlaps.as_slice() {
             if re.has_transient() {
                 return Err(SyscallError::EBUSY);
             }
@@ -15288,6 +15291,44 @@ fn evict_map_fixed_overlaps(
             return Ok(());
         }
 
+        // Pre-admit and preallocate all retirement vectors from the already-inspected
+        // overlap set BEFORE splitting boundaries or mutating `mm` so cleanup
+        // never ignores a fallible reservation or fails mid-eviction.
+        let mut file_overlap_cap = 0usize;
+        let mut shared_overlap_cap = 0usize;
+        for &(_, re) in overlaps.as_slice() {
+            if re.is_file() {
+                file_overlap_cap += 1;
+            }
+            if re.is_shared() {
+                shared_overlap_cap += 1;
+            }
+        }
+        let mut fast_remove: mm::AdmittedVec<(usize, usize, usize)> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        fast_remove
+            .try_reserve_exact(overlaps.len())
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let mut live_unmap: mm::AdmittedVec<(
+            usize,
+            usize,
+            usize,
+            Option<(Arc<crate::process::SharedFilePages>, u64)>,
+        )> = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        live_unmap
+            .try_reserve_exact(overlaps.len())
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let mut fast_removed_files: mm::AdmittedVec<crate::process::FileMmapRegion> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        fast_removed_files
+            .try_reserve_exact(file_overlap_cap)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let mut fast_removed_shared: mm::AdmittedVec<Arc<crate::fork::SharedAnonRegion>> =
+            mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
+        fast_removed_shared
+            .try_reserve_exact(shared_overlap_cap)
+            .map_err(|_| SyscallError::ENOMEM)?;
+
         // Sample the resident high-water mark once before evicting overlaps so
         // MAP_FIXED replacement (e.g. with PROT_NONE) preserves peak `ru_maxrss`.
         let _ = mm.sample_hiwater_rss();
@@ -15300,22 +15341,15 @@ fn evict_map_fixed_overlaps(
             &mut retired_split_sfps,
         )?;
 
-        let mut fast_remove: vec::Vec<(usize, usize, usize)> = vec::Vec::new();
-        let mut live_unmap: vec::Vec<(
-            usize,
-            usize,
-            usize,
-            Option<(Arc<crate::process::SharedFilePages>, u64)>,
-        )> = vec::Vec::new();
         for (&rb, &re) in mm.mmap_regions.range(base..end) {
             let rlen = mmap_region_len(re);
             let rflags = re.flags();
             let no_live_ptes = re.is_prot_none() || (re.is_unfaulted() && !re.is_shared());
             if no_live_ptes {
+                debug_assert!(fast_remove.len() < fast_remove.capacity());
                 fast_remove
-                    .try_reserve(1)
+                    .push_reserved((rb, rlen, rflags))
                     .map_err(|_| SyscallError::ENOMEM)?;
-                fast_remove.push((rb, rlen, rflags));
             } else {
                 // N-20: Capture shared file pages + file_offset so we harvest PTE
                 // dirty bits before `unmap_vma_pt_range` tears down the page tables.
@@ -15330,18 +15364,16 @@ fn evict_map_fixed_overlaps(
                 } else {
                     None
                 };
+                debug_assert!(live_unmap.len() < live_unmap.capacity());
                 live_unmap
-                    .try_reserve(1)
+                    .push_reserved((rb, rlen, rflags, sfp_info))
                     .map_err(|_| SyscallError::ENOMEM)?;
-                live_unmap.push((rb, rlen, rflags, sfp_info));
             }
         }
 
         let cgroup_id = proc.cgroup_id;
-        let mut fast_removed_files: vec::Vec<crate::process::FileMmapRegion> = vec::Vec::new();
-        let mut fast_removed_shared: vec::Vec<Arc<crate::fork::SharedAnonRegion>> = vec::Vec::new();
         let mut fast_uffd_removed = mm::AdmittedVec::new(mm::HeapClass::CoreProcess);
-        for &(rb, rlen, rflags) in &fast_remove {
+        for &(rb, rlen, rflags) in fast_remove.as_slice() {
             if mm.mmap_regions.remove(&rb).is_some() {
                 mm.clear_huge_policy_range(rb, rb.saturating_add(rlen));
                 mm.clear_madv_flags_range(rb, rb.saturating_add(rlen));
@@ -15352,14 +15384,24 @@ fn evict_map_fixed_overlaps(
                 }
                 if (rflags & MMAP_REGION_FLAG_SHARED) != 0 {
                     if let Some(sr) = mm.shared_regions.remove(&rb) {
-                        let _ = fast_removed_shared.try_reserve(1);
-                        fast_removed_shared.push(sr);
+                        if let Err(sr) = fast_removed_shared.push_reserved(sr) {
+                            debug_assert!(
+                                false,
+                                "fast_removed_shared pre-reserved to shared_overlap_cap"
+                            );
+                            drop(sr);
+                        }
                     }
                 }
                 if (rflags & MMAP_REGION_FLAG_FILE) != 0 {
                     if let Some(fr) = mm.file_regions.remove(&rb) {
-                        let _ = fast_removed_files.try_reserve(1);
-                        fast_removed_files.push(fr);
+                        if let Err(fr) = fast_removed_files.push_reserved(fr) {
+                            debug_assert!(
+                                false,
+                                "fast_removed_files pre-reserved to file_overlap_cap"
+                            );
+                            drop(fr);
+                        }
                     }
                 }
                 if (rflags & MMAP_REGION_FLAG_MLOCKED) != 0 {
@@ -15376,7 +15418,7 @@ fn evict_map_fixed_overlaps(
             mm.reclaim_empty_shared_fault_pt_capacity();
         }
 
-        for &(rb, rlen, rflags, _) in &live_unmap {
+        for &(rb, rlen, rflags, _) in live_unmap.as_slice() {
             mm.mmap_regions
                 .try_insert(
                     rb,
@@ -15398,11 +15440,12 @@ fn evict_map_fixed_overlaps(
     };
     drop(retired_split_sfps);
     drop(prepared_split_sfps);
-    for fr in &fast_removed_files {
+    for fr in fast_removed_files.iter() {
         fr.stage_dirty_shared_pages();
     }
     drop(fast_removed_files);
-    for sr in fast_removed_shared {
+    let mut fast_removed_shared = fast_removed_shared;
+    while let Some(sr) = fast_removed_shared.pop() {
         crate::fork::SharedAnonRegion::drop_preemptible(sr);
     }
     for (uffd, ustart, uend) in fast_uffd_removed.as_slice() {

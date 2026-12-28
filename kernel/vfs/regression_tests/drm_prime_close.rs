@@ -42,12 +42,16 @@ pub(super) fn record_invalidation(offset: u64, size: u64) {
         return;
     }
     // Verify the current thread does not hold `GLOBAL_DRM_DEVICE` without
-    // flaking if another thread legitimately holds it briefly.
+    // flaking if a sibling thread legitimately holds it across a preemption.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     let mut acquired = false;
-    for _ in 0..10_000 {
+    loop {
         if let Some(guard) = drm::GLOBAL_DRM_DEVICE.try_lock() {
             drop(guard);
             acquired = true;
+            break;
+        }
+        if std::time::Instant::now() >= deadline {
             break;
         }
         std::thread::yield_now();
@@ -195,11 +199,16 @@ fn card_shared_mapping_pins_backing_across_gem_close_syncs_slots_and_evicts_on_u
 
     // Populate actual SharedFilePages slots (matching populate_file_shared_pages)
     // so SharedFilePages::drop exercises real slot sync -> slot drain -> pin_set drop.
+    let mut phys_addrs = alloc::vec::Vec::new();
     for i in 0..page_count {
         let page = sfp.get_or_load_page(first + i).unwrap();
-        write_hosted_frame(page.pfn(), 0, &[(0x30 + i) as u8; 64]);
+        let phys = page.physical_address() as usize;
+        phys_addrs.push(phys);
+        write_hosted_frame(page.pfn(), 0, &[(0x30 + i) as u8; 64])
+            .expect("initialize hosted DRM frame");
         mm::PAGE_CACHE.mark_dirty(&page);
         pin_slot_for_test(&sfp, i as usize, page);
+        assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys), 1);
     }
 
     // Closing the GEM handle while `sfp` is live must NOT evict yet.
@@ -210,6 +219,13 @@ fn card_shared_mapping_pins_backing_across_gem_close_syncs_slots_and_evicts_on_u
     // (1) flush every populated dirty slot into the pinned backing pixels,
     // (2) release every `Arc<PageCacheEntry>` slot BEFORE dropping `pin_set`.
     drop(sfp);
+    for phys in phys_addrs {
+        assert_eq!(
+            kernel_core::fork::PAGE_REF_COUNT.count(phys),
+            0,
+            "mapping owner refcount must return to 0 after SharedFilePages drop"
+        );
+    }
 
     // Verify `SharedFilePages::drop` actually wrote dirty frame pixels back to backing.
     let mut check = [0u8; 64];
@@ -229,10 +245,29 @@ fn card_shared_mapping_pins_backing_across_gem_close_syncs_slots_and_evicts_on_u
     drop(backing);
 }
 
+struct HeapScaleGuard(usize);
+
+impl HeapScaleGuard {
+    fn set(scale: usize) -> Self {
+        let prev = mm::heap_admission::admission_scale();
+        mm::heap_admission::set_scale_for_host_test(scale);
+        Self(prev)
+    }
+}
+
+impl Drop for HeapScaleGuard {
+    fn drop(&mut self) {
+        mm::heap_admission::set_scale_for_host_test(self.0);
+    }
+}
+
 #[test]
 fn shared_file_pages_subrange_and_concat_subrange_inherit_only_overlapping_pins() {
     let _serial = crate::HEAP_TEST_LOCK.lock();
     mm::publish_heap_budgets();
+    // Three simultaneous 128 MiB-stride slot arrays require >= 2 MiB CoreProcess
+    // heap admission headroom (4x RAM scale). Restore the prior scale on Drop.
+    let _scale = HeapScaleGuard::set(4);
     init_test_cow_zone();
     let probe = InvalidationProbeGuard::start();
     const OWNER: u64 = 46;
@@ -261,15 +296,21 @@ fn shared_file_pages_subrange_and_concat_subrange_inherit_only_overlapping_pins(
     let span_ba = (page_a - page_b + 1) as usize;
     let sfp_ba = SharedFilePages::try_new(Arc::clone(&backing), true, page_b, span_ba).unwrap();
     let pb = sfp_ba.get_or_load_page(page_b).unwrap();
+    let phys_b = pb.physical_address() as usize;
     pin_slot_for_test(&sfp_ba, 0, pb);
     let pa = sfp_ba.get_or_load_page(page_a).unwrap();
+    let phys_a = pa.physical_address() as usize;
     pin_slot_for_test(&sfp_ba, span_ba - 1, pa);
+    assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys_b), 1);
+    assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys_a), 1);
 
     let tail_base = page_a + 1;
     let span_tail = (page_c - tail_base + 1) as usize;
     let sfp_c = SharedFilePages::try_new(Arc::clone(&backing), true, tail_base, span_tail).unwrap();
     let pc = sfp_c.get_or_load_page(page_c).unwrap();
+    let phys_c = pc.physical_address() as usize;
     pin_slot_for_test(&sfp_c, span_tail - 1, pc);
+    assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys_c), 1);
 
     // Truncated prefix or noncontiguous tail must be rejected with EINVAL.
     assert_eq!(
@@ -283,9 +324,13 @@ fn shared_file_pages_subrange_and_concat_subrange_inherit_only_overlapping_pins(
 
     // Clone only buffer A's 1-page subrange via real `try_clone_subrange`.
     let shrunk_a = sfp_ba.try_clone_subrange(page_a, 1).unwrap();
+    assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys_a), 2);
+    assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys_b), 1);
     // Concatenate only buffer A's 1-page suffix with the contiguous tail covering buffer C.
     let regrown_ac = sfp_ba.try_concat_subrange(page_a, 1, &sfp_c).unwrap();
     assert_eq!(regrown_ac.page_count_for_test(), 1 + span_tail);
+    assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys_a), 3);
+    assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys_c), 2);
 
     // Close all three GEM handles and drop the original full mapping + tail.
     assert_eq!(
@@ -302,6 +347,9 @@ fn shared_file_pages_subrange_and_concat_subrange_inherit_only_overlapping_pins(
     );
     drop(sfp_ba);
     drop(sfp_c);
+    assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys_b), 0);
+    assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys_a), 2);
+    assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys_c), 1);
 
     // Buffer B was excluded from both `shrunk_a` and `regrown_ac` -> must evict now.
     assert_eq!(probe.take(), alloc::vec![(off_b, buf_b.size)]);
@@ -317,6 +365,8 @@ fn shared_file_pages_subrange_and_concat_subrange_inherit_only_overlapping_pins(
 
     // Dropping `regrown_ac` releases buffer C while `shrunk_a` still pins buffer A.
     drop(regrown_ac);
+    assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys_c), 0);
+    assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys_a), 1);
     assert_eq!(probe.take(), alloc::vec![(off_c, buf_c.size)]);
     assert!(mm::PAGE_CACHE
         .find_get_page(DRM_CARD_PAGE_CACHE_ID, page_c)
@@ -324,6 +374,7 @@ fn shared_file_pages_subrange_and_concat_subrange_inherit_only_overlapping_pins(
 
     // Dropping `shrunk_a` releases buffer A cleanly.
     drop(shrunk_a);
+    assert_eq!(kernel_core::fork::PAGE_REF_COUNT.count(phys_a), 0);
     assert_eq!(probe.take(), alloc::vec![(off_a, buf_a.size)]);
     assert!(mm::PAGE_CACHE
         .find_get_page(DRM_CARD_PAGE_CACHE_ID, page_a)
@@ -385,8 +436,8 @@ fn flush_helpers_skip_non_uptodate_pages_preserve_pixels_and_clear_uptodate_dirt
     // page 1 as Uptodate with new mapped pixel bytes, both marked dirty.
     seed_card_pages(first, 1, 0x6500, true, false);
     seed_card_pages(second, 1, 0x6501, true, true);
-    write_hosted_frame(0x6500, 0, &[0xEEu8; 64]);
-    write_hosted_frame(0x6501, 0, &[0x77u8; 64]);
+    write_hosted_frame(0x6500, 0, &[0xEEu8; 64]).expect("initialize hosted DRM frame");
+    write_hosted_frame(0x6501, 0, &[0x77u8; 64]).expect("initialize hosted DRM frame");
 
     // Flush via PRIME helper: page 0 must NOT overwrite backing pixels (0x11)
     // and remains dirty; page 1 flushes 0x77 to backing and clears dirty.
@@ -416,7 +467,7 @@ fn flush_helpers_skip_non_uptodate_pages_preserve_pixels_and_clear_uptodate_dirt
 
     // Update page 1 frame pixels to 0x88 and verify flush_drm_dumb_pages flushes
     // page 1 while still leaving page 0 backing pixels (0x11) untouched.
-    write_hosted_frame(0x6501, 0, &[0x88u8; 64]);
+    write_hosted_frame(0x6501, 0, &[0x88u8; 64]).expect("initialize hosted DRM frame");
     drop(p0);
     drop(p1);
     flush_drm_dumb_pages(OWNER, prime.mmap_base_offset(), buf.size);
@@ -474,7 +525,7 @@ fn card_direct_io_keeps_backing_and_cache_frame_coherent() {
     // Simulate a live MAP_SHARED write directly into the cached frame and verify
     // `read_at` overlays the newer cached frame bytes over older backing pixels.
     let mapped_write = [0xCDu8; 64];
-    write_hosted_frame(0x6600, 0, &mapped_write);
+    write_hosted_frame(0x6600, 0, &mapped_write).expect("initialize hosted DRM frame");
     let mut readback = [0u8; 64];
     assert_eq!(
         client.read_at(offset, &mut readback).unwrap(),
@@ -496,6 +547,7 @@ fn card_mmap_rejects_unowned_or_closed_offset_without_seeding_cache() {
     let _serial = crate::HEAP_TEST_LOCK.lock();
     mm::publish_heap_budgets();
     const OWNER: u64 = 45;
+    const OTHER_OWNER: u64 = 450;
 
     let buf = drm::create_dumb_owned_global(OWNER, 64, 32, 32).unwrap();
     let offset = drm::with_drm_device(|dev| dev.map_dumb_offset_owned(OWNER, buf.handle).unwrap());
@@ -505,10 +557,37 @@ fn card_mmap_rejects_unowned_or_closed_offset_without_seeding_cache() {
         VfsMmapBacking::new_for_test(client, DevFs::new(), true);
     let sfp = SharedFilePages::try_new(Arc::clone(&backing), true, page_index, 1).unwrap();
 
-    // Destroy handle before any page was ever faulted.
-    if let Ok(Some((off, size))) = drm::destroy_dumb_owned_global(OWNER, buf.handle) {
-        invalidate_drm_dumb_pages(off, size);
-    }
+    // A second client that does not own `buf` must be rejected while `buf` is live
+    // without seeding any page-cache entry.
+    let other_client = new_test_client(OTHER_OWNER, 30);
+    let other_backing: Arc<dyn MmapFileBacking> =
+        VfsMmapBacking::new_for_test(other_client.clone(), DevFs::new(), true);
+    let other_sfp =
+        SharedFilePages::try_new(Arc::clone(&other_backing), true, page_index, 1).unwrap();
+    assert_eq!(
+        other_sfp.get_or_load_page(page_index).err(),
+        Some(SyscallError::EACCES)
+    );
+    let mut probe_buf = [0u8; 16];
+    assert_eq!(
+        other_client.read_at(offset, &mut probe_buf),
+        Err(FsError::PermDenied)
+    );
+    assert_eq!(
+        other_client.write_at(offset, &probe_buf),
+        Err(FsError::PermDenied)
+    );
+    assert!(mm::PAGE_CACHE
+        .find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index)
+        .is_none());
+    drop(other_sfp);
+
+    // Destroy handle before any page was ever faulted — exact final eviction range returned.
+    assert_eq!(
+        drm::destroy_dumb_owned_global(OWNER, buf.handle),
+        Ok(Some((offset, buf.size)))
+    );
+    invalidate_drm_dumb_pages(offset, buf.size);
 
     assert_eq!(
         sfp.get_or_load_page(page_index).err(),
@@ -673,7 +752,231 @@ fn provisional_writable_upgrade_blocks_subrange_clone() {
     drop(cloned);
     drop(sfp);
 
-    if let Ok(Some((off, size))) = drm::destroy_dumb_owned_global(OWNER, buf.handle) {
-        invalidate_drm_dumb_pages(off, size);
+    assert_eq!(
+        drm::destroy_dumb_owned_global(OWNER, buf.handle),
+        Ok(Some((offset, buf.size)))
+    );
+    invalidate_drm_dumb_pages(offset, buf.size);
+}
+
+#[test]
+fn final_invalidation_retires_page_immediately_and_releases_slot_after_external_arc_drops() {
+    let _serial = crate::HEAP_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    let probe = InvalidationProbeGuard::start();
+    const OWNER: u64 = 52;
+
+    let baseline_slots = mm::PAGE_CACHE.allocated_slots();
+    let buf = drm::create_dumb_owned_global(OWNER, 64, 16, 32).unwrap();
+    let prime = CachedPrime::new(drm::with_drm_device(|dev| {
+        dev.export_prime_backing_owned(OWNER, buf.handle).unwrap()
+    }));
+    let offset = prime.mmap_base_offset();
+    let first = offset / mm::PAGE_SIZE as u64;
+    let page_count = buf.size / mm::PAGE_SIZE as u64;
+    seed_card_pages(first, page_count, 0x6900, true, true);
+    assert_eq!(
+        mm::PAGE_CACHE.allocated_slots(),
+        baseline_slots + page_count
+    );
+
+    // Hold an independent external Arc across final close (modeling transient
+    // cache visitors such as `reparent_cgroup` or an in-flight shrinker).
+    let external_ref = mm::PAGE_CACHE
+        .find_get_page(DRM_CARD_PAGE_CACHE_ID, first)
+        .expect("seeded DRM page must be indexed");
+
+    assert_eq!(drm::destroy_dumb_owned_global(OWNER, buf.handle), Ok(None));
+    drop(prime);
+
+    // Invalidation runs exactly once and immediately unindexes every page so
+    // stale entries can never remain resident in `PAGE_CACHE`.
+    assert_eq!(probe.take(), alloc::vec![(offset, buf.size)]);
+    assert!(!mm::PAGE_CACHE.contains_page(DRM_CARD_PAGE_CACHE_ID, first));
+    assert!(mm::PAGE_CACHE
+        .next_inode_page(DRM_CARD_PAGE_CACHE_ID, first, first + page_count - 1)
+        .is_none());
+    assert!(!external_ref.is_dirty());
+
+    // Hard metadata slot invariant: the retired entry with a live external Arc
+    // still accounts for its slot until the external Arc drops.
+    assert_eq!(mm::PAGE_CACHE.allocated_slots(), baseline_slots + 1);
+
+    drop(external_ref);
+    assert_eq!(mm::PAGE_CACHE.allocated_slots(), baseline_slots);
+}
+
+#[test]
+fn drm_mapping_metadata_heap_admission_returns_to_baseline() {
+    let _serial = crate::HEAP_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    init_test_cow_zone();
+    let probe = InvalidationProbeGuard::start();
+    const OWNER: u64 = 53;
+
+    // 64x32x32 = 8 KiB = 2 contiguous pages (`page_a` and `page_a + 1`) so
+    // realistic subrange/concat metadata fits within the 1x CoreProcess budget.
+    let buf_a = drm::create_dumb_owned_global(OWNER, 64, 32, 32).unwrap();
+    let off_a = drm::with_drm_device(|dev| dev.map_dumb_offset_owned(OWNER, buf_a.handle).unwrap());
+    let page_a = off_a / mm::PAGE_SIZE as u64;
+    seed_card_pages(page_a, 2, 0x6A00, false, true);
+
+    let client = new_test_client(OWNER, 12);
+    let backing: Arc<dyn MmapFileBacking> =
+        VfsMmapBacking::new_for_test(client, DevFs::new(), true);
+
+    let dev_before = mm::heap_admission::class_snapshot(mm::HeapClass::Device);
+    let core_before = mm::heap_admission::class_snapshot(mm::HeapClass::CoreProcess);
+
+    {
+        let sfp_a = SharedFilePages::try_new(Arc::clone(&backing), true, page_a, 1).unwrap();
+        let pa = sfp_a.get_or_load_page(page_a).unwrap();
+        pin_slot_for_test(&sfp_a, 0, pa);
+
+        let sfp_b = SharedFilePages::try_new(Arc::clone(&backing), true, page_a + 1, 1).unwrap();
+        let pb = sfp_b.get_or_load_page(page_a + 1).unwrap();
+        pin_slot_for_test(&sfp_b, 0, pb);
+
+        let cloned = sfp_a.try_clone_subrange(page_a, 1).unwrap();
+        let concat = sfp_a.try_concat_subrange(page_a, 1, &sfp_b).unwrap();
+        // Failed concat and oversized CoreProcess admission refusal must both
+        // fail cleanly and roll back all temporary reservations.
+        assert_eq!(
+            sfp_a.try_concat_subrange(page_a, 2, &sfp_b).err(),
+            Some(SyscallError::EINVAL)
+        );
+        assert_eq!(
+            SharedFilePages::try_new(Arc::clone(&backing), true, page_a, 128 * 1024).err(),
+            Some(SyscallError::ENOMEM)
+        );
+
+        let dev_live = mm::heap_admission::class_snapshot(mm::HeapClass::Device);
+        let core_live = mm::heap_admission::class_snapshot(mm::HeapClass::CoreProcess);
+        assert!(
+            dev_live.committed_bytes > dev_before.committed_bytes,
+            "DRM pin-set metadata must be whole-heap admitted under HeapClass::Device"
+        );
+        assert!(
+            core_live.committed_bytes > core_before.committed_bytes,
+            "SharedFilePages metadata must be whole-heap admitted under HeapClass::CoreProcess"
+        );
+        assert_eq!(dev_live.reserved_bytes, dev_before.reserved_bytes);
+        assert_eq!(core_live.reserved_bytes, core_before.reserved_bytes);
+
+        drop(concat);
+        drop(cloned);
+        drop(sfp_b);
+        drop(sfp_a);
     }
+
+    let dev_after = mm::heap_admission::class_snapshot(mm::HeapClass::Device);
+    let core_after = mm::heap_admission::class_snapshot(mm::HeapClass::CoreProcess);
+    assert_eq!(dev_after.committed_bytes, dev_before.committed_bytes);
+    assert_eq!(dev_after.reserved_bytes, dev_before.reserved_bytes);
+    assert_eq!(core_after.committed_bytes, core_before.committed_bytes);
+    assert_eq!(core_after.reserved_bytes, core_before.reserved_bytes);
+
+    assert_eq!(
+        drm::destroy_dumb_owned_global(OWNER, buf_a.handle),
+        Ok(Some((off_a, buf_a.size)))
+    );
+    invalidate_drm_dumb_pages(off_a, buf_a.size);
+    assert_eq!(probe.take(), alloc::vec![(off_a, buf_a.size)]);
+}
+
+#[test]
+fn coherent_drm_io_and_load_preserve_explicit_page_pin_count() {
+    let _serial = crate::HEAP_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    let _probe = InvalidationProbeGuard::start();
+    const OWNER: u64 = 54;
+
+    let buf = drm::create_dumb_owned_global(OWNER, 64, 16, 32).unwrap();
+    let prime = CachedPrime::new(drm::with_drm_device(|dev| {
+        dev.export_prime_backing_owned(OWNER, buf.handle).unwrap()
+    }));
+    let offset = prime.mmap_base_offset();
+    let page_index = offset / mm::PAGE_SIZE as u64;
+    seed_card_pages(page_index, 1, 0x6B00, false, true);
+
+    let pinned = mm::PAGE_CACHE
+        .find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index)
+        .unwrap();
+    assert_eq!(pinned.refcount(), 0);
+    pinned.get();
+    assert_eq!(pinned.refcount(), 1);
+
+    let client = new_test_client(OWNER, 13);
+    let backing: Arc<dyn MmapFileBacking> =
+        VfsMmapBacking::new_for_test(client.clone(), DevFs::new(), true);
+    let sfp = SharedFilePages::try_new(Arc::clone(&backing), true, page_index, 1).unwrap();
+
+    let payload = [0x42u8; 32];
+    assert_eq!(client.write_at(offset, &payload).unwrap(), payload.len());
+    assert_eq!(pinned.refcount(), 1);
+
+    let mut out = [0u8; 32];
+    assert_eq!(client.read_at(offset, &mut out).unwrap(), out.len());
+    assert_eq!(out, payload);
+    assert_eq!(pinned.refcount(), 1);
+
+    let loaded = sfp.get_or_load_page(page_index).unwrap();
+    assert!(Arc::ptr_eq(&loaded, &pinned));
+    assert_eq!(pinned.refcount(), 1);
+
+    drop(loaded);
+    drop(sfp);
+    pinned.put();
+    assert_eq!(pinned.refcount(), 0);
+    drop(pinned);
+
+    assert_eq!(drm::destroy_dumb_owned_global(OWNER, buf.handle), Ok(None));
+    drop(prime);
+    assert!(mm::PAGE_CACHE
+        .find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index)
+        .is_none());
+}
+
+#[test]
+fn hosted_shared_file_pages_zero_range_zeroes_frame_and_backing() {
+    let _serial = crate::HEAP_TEST_LOCK.lock();
+    mm::publish_heap_budgets();
+    init_test_cow_zone();
+    let probe = InvalidationProbeGuard::start();
+    const OWNER: u64 = 55;
+
+    let buf = drm::create_dumb_owned_global(OWNER, 64, 16, 32).unwrap();
+    let observer = CachedPrime::new(drm::with_drm_device(|dev| {
+        dev.export_prime_backing_owned(OWNER, buf.handle).unwrap()
+    }));
+    let offset = observer.mmap_base_offset();
+    let page_index = offset / mm::PAGE_SIZE as u64;
+    seed_card_pages(page_index, 1, 0x6C00, false, true);
+
+    assert_eq!(observer.write_at(0, &[0x5Au8; 64]), 64);
+    write_hosted_frame(0x6C00, 0, &[0xA5u8; 64]).expect("initialize hosted DRM frame");
+
+    let client = new_test_client(OWNER, 14);
+    let backing: Arc<dyn MmapFileBacking> =
+        VfsMmapBacking::new_for_test(client.clone(), DevFs::new(), true);
+    let sfp = SharedFilePages::try_new(Arc::clone(&backing), true, page_index, 1).unwrap();
+    let page = sfp.get_or_load_page(page_index).unwrap();
+    pin_slot_for_test(&sfp, 0, page);
+
+    sfp.zero_range(page_index, page_index + 1).unwrap();
+
+    let mut backing_bytes = [0xFFu8; 64];
+    let mut coherent_bytes = [0xFFu8; 64];
+    assert_eq!(observer.read_at(0, &mut backing_bytes), 64);
+    assert_eq!(client.read_at(offset, &mut coherent_bytes).unwrap(), 64);
+    assert_eq!(backing_bytes, [0u8; 64]);
+    assert_eq!(coherent_bytes, [0u8; 64]);
+
+    drop(sfp);
+    assert_eq!(drm::destroy_dumb_owned_global(OWNER, buf.handle), Ok(None));
+    drop(observer);
+    assert_eq!(probe.take(), alloc::vec![(offset, buf.size)]);
+    assert!(mm::PAGE_CACHE
+        .find_get_page(DRM_CARD_PAGE_CACHE_ID, page_index)
+        .is_none());
 }

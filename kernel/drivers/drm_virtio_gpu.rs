@@ -1397,7 +1397,7 @@ impl DrmKmsDevice {
         owner_id: u64,
         start_offset: u64,
         end_offset: u64,
-    ) -> Result<Vec<DrmPrimeBuffer>, ()> {
+    ) -> Result<Vec<DrmPrimeBuffer>, alloc::collections::TryReserveError> {
         let mut out = Vec::new();
         if start_offset >= end_offset {
             return Ok(out);
@@ -1415,7 +1415,7 @@ impl DrmKmsDevice {
                 {
                     continue;
                 }
-                out.try_reserve(1).map_err(|_| ())?;
+                out.try_reserve(1)?;
                 out.push(DrmPrimeBuffer {
                     backing: Arc::clone(&slot.backing),
                 });
