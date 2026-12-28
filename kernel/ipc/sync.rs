@@ -1946,7 +1946,7 @@ impl WaitQueue {
                         && matches!(proc.state, ProcessState::Running | ProcessState::Ready)
                         && !proc.eevdf.is_exec_active()
                     {
-                        proc.eevdf.arm_exec(kernel_core::time::monotonic_ns());
+                        proc.arm_exec_clock_now();
                     }
                 }
 

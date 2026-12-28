@@ -890,6 +890,8 @@ mod cgroup_attach_exec_tests {
         struct AttachFixtureGuard {
             pid: Option<usize>,
             saved_pid: Option<usize>,
+            saved_need_resched: bool,
+            saved_mandatory_desched: bool,
             src_id: Option<u64>,
             dst_id: Option<u64>,
             parent_id: Option<u64>,
@@ -897,6 +899,12 @@ mod cgroup_attach_exec_tests {
         impl Drop for AttachFixtureGuard {
             fn drop(&mut self) {
                 set_current_pid(self.saved_pid);
+                if self.saved_mandatory_desched {
+                    crate::scheduler_hook::mark_mandatory_desched_retry();
+                } else {
+                    crate::scheduler_hook::clear_mandatory_desched_retry();
+                }
+                crate::scheduler_hook::restore_need_resched(self.saved_need_resched);
                 if let Some(pid) = self.pid {
                     let removed = {
                         let mut table = PROCESS_TABLE.lock();
@@ -935,10 +943,14 @@ mod cgroup_attach_exec_tests {
         let mut fx = AttachFixtureGuard {
             pid: None,
             saved_pid: current_pid(),
+            saved_need_resched: crate::scheduler_hook::is_need_resched_pending(),
+            saved_mandatory_desched: crate::scheduler_hook::is_mandatory_desched_pending(),
             src_id: None,
             dst_id: None,
             parent_id: None,
         };
+        crate::scheduler_hook::clear_mandatory_desched_retry();
+        crate::scheduler_hook::restore_need_resched(false);
 
         let parent = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("attach parent cg");
         fx.parent_id = Some(parent.id());
@@ -995,10 +1007,32 @@ mod cgroup_attach_exec_tests {
         }
         set_current_pid(Some(pid));
 
-        // Prove `sys_cgroup_attach_with_clock` samples clocks INSIDE the locked
-        // settlement boundary (after precharging), NOT at syscall entry (B4-01 / C4-M2):
-        // the clock starts at 30.0 ms at entry, and advances to 30.05 ms only
-        // when the settlement closure is invoked!
+        // Early rejection before PCB lock (non-existent target cgroup ID):
+        // settlement and flush clocks MUST NOT be sampled (C5-m4).
+        let mut rejected_exec_calls = 0usize;
+        let mut rejected_flush_calls = 0usize;
+        assert_eq!(
+            sys_cgroup_attach_with_clock(
+                9_999_999,
+                Some(&pcb),
+                || {
+                    rejected_exec_calls += 1;
+                    (30_050_000, 30_000_000)
+                },
+                || {
+                    rejected_flush_calls += 1;
+                    30_000_000
+                },
+            ),
+            Err(SyscallError::ENOENT)
+        );
+        assert_eq!(rejected_exec_calls, 0);
+        assert_eq!(rejected_flush_calls, 0);
+
+        // Prove `sys_cgroup_attach_with_clock` samples clocks STRICTLY INSIDE
+        // the locked settlement boundary (after precharging), NOT at syscall
+        // entry (B4-01 / C4-M2 / C5-m4): `pcb.try_lock().is_none()` proves the
+        // target PCB lock is already held when `exec_clock` runs!
         let mut exec_clock_calls = 0usize;
         let mut flush_clock_calls = 0usize;
         let res = sys_cgroup_attach_with_clock(
@@ -1006,6 +1040,10 @@ mod cgroup_attach_exec_tests {
             Some(&pcb),
             || {
                 exec_clock_calls += 1;
+                assert!(
+                    pcb.try_lock().is_none(),
+                    "settlement clock must be sampled while target PCB lock is held (C5-m4)"
+                );
                 (30_050_000, 30_000_000)
             },
             || {

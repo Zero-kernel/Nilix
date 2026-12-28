@@ -188,23 +188,33 @@ impl<'a, T> PriorityBucketRef<'a, T> {
 
 struct PriorityBucketMut<'a, T> {
     entries: &'a mut AdmittedMap<ReadyMapKey, T>,
+    mutation_seq: &'a mut u64,
     priority: Priority,
 }
 
 impl<T> PriorityBucketMut<'_, T> {
     fn try_insert(&mut self, pid: Pid, value: T) -> Result<Option<T>, mm::AdmittedAllocError> {
-        self.entries.try_insert((self.priority, pid), value)
+        let res = self.entries.try_insert((self.priority, pid), value)?;
+        *self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        Ok(res)
     }
 
     fn insert_unique_reserved(&mut self, pid: Pid, value: T) -> Result<(), (Pid, T)> {
         self.entries
             .insert_unique_reserved((self.priority, pid), value)
-            .map_err(|((_priority, pid), value)| (pid, value))
+            .map_err(|((_priority, pid), value)| (pid, value))?;
+        *self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        Ok(())
     }
 
     fn remove_retaining_capacity(&mut self, pid: &Pid) -> Option<T> {
-        self.entries
-            .remove_retaining_capacity(&(self.priority, *pid))
+        let removed = self
+            .entries
+            .remove_retaining_capacity(&(self.priority, *pid));
+        if removed.is_some() {
+            *self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        }
+        removed
     }
 
     fn install_prepared_deferred(
@@ -223,6 +233,10 @@ struct PriorityQueues<T> {
     /// enqueue/removal paths preserve this count until migration
     /// either restores the source membership or commits its removal.
     rollback_slots: usize,
+    /// Monotonic mutation counter bumped on every membership insert/remove
+    /// so process-context batch scans (`query_task_rq_fair_load`) can
+    /// revalidate queue coherence after dropping the queue lock (A5-MINOR-05 / B5-M03).
+    mutation_seq: u64,
 }
 
 impl<T> PriorityQueues<T> {
@@ -230,6 +244,7 @@ impl<T> PriorityQueues<T> {
         Self {
             entries: AdmittedMap::new(HeapClass::Scheduler),
             rollback_slots: 0,
+            mutation_seq: 0,
         }
     }
 
@@ -245,6 +260,7 @@ impl<T> PriorityQueues<T> {
     fn bucket_mut(&mut self, priority: Priority) -> PriorityBucketMut<'_, T> {
         PriorityBucketMut {
             entries: &mut self.entries,
+            mutation_seq: &mut self.mutation_seq,
             priority,
         }
     }
@@ -6389,9 +6405,7 @@ impl Scheduler {
                         // stack. Keep on_cpu set until a real restore returns
                         // to this CPU's permanently parked no-process frame.
                         assert!(old.on_cpu.load(Ordering::Acquire));
-                        old.eevdf.disarm_exec();
-                        old.exec_ext_mut().exec_pi_fallback_until_ns = 0;
-                        old.remote_unclassified_ticks = 0;
+                        sched_policy::disarm_task_exec_on_switch_out(&mut old, local_cpu);
                         let bootstrap = bootstrap_context()
                             .target()
                             .expect("terminal idle handoff lacks a saved kernel context");
@@ -6537,9 +6551,7 @@ impl Scheduler {
                                 if old.rseq_addr != 0 {
                                     old.rseq_preempt_seq = old.rseq_preempt_seq.wrapping_add(1);
                                 }
-                                old.eevdf.disarm_exec();
-                                old.exec_ext_mut().exec_pi_fallback_until_ns = 0;
-                                old.remote_unclassified_ticks = 0;
+                                sched_policy::disarm_task_exec_on_switch_out(&mut old, local_cpu);
                                 old.enter_ready_at(kernel_core::get_ticks());
                                 if queue.len() > SELECT_VISIT_BUDGET
                                     && disallowed_drain_handoff
@@ -9070,20 +9082,27 @@ impl Scheduler {
     }
 
     /// Scan `entries` for any runnable Fair or `SCHED_IDLE` task (Linux 6.12
-    /// `fair_sched_class` parity — B-M3-01 / A4-MINOR-03), returning:
+    /// `fair_sched_class` parity — B-M3-01 / A4-MINOR-03 / A5-MINOR-04), returning:
     /// - `Some(weight > 0)` immediately upon observing any runnable Fair/Idle task
     /// - `Some(0)` ONLY when every entry was acquired uncontended and none was runnable
     /// - `None` when any PCB `try_lock()` contended before finding runnable Fair/Idle load
     ///
-    /// Uses `Process::is_runnable_fair_load_contributor(now_tick)` so physically
-    /// parked, sleeping, stopped, and blocked tasks are strictly excluded even
-    /// while `on_cpu` remains set across an in-place `hlt` wait (A4-MINOR-03).
-    fn scan_fair_load_in_queue(queue: &ReadyQueues, now_tick: u64) -> Option<u64> {
+    /// Uses `Process::is_runnable_fair_load_contributor_on_cpu` so active
+    /// PI-boosted Fair/Idle fallback tasks during RT throttling ARE counted
+    /// while physically parked, sleeping, stopped, and blocked tasks are excluded.
+    fn scan_fair_load_in_queue(
+        queue: &ReadyQueues,
+        target_cpu: usize,
+        now_tick: u64,
+        rt_now_ns: u64,
+    ) -> Option<u64> {
         let mut saw_contended = false;
         for (&(_prio, _pid), pcb) in queue.entries.iter() {
             match pcb.try_lock() {
                 Some(proc) => {
-                    if proc.is_runnable_fair_load_contributor(now_tick) {
+                    if proc
+                        .is_runnable_fair_load_contributor_on_cpu(target_cpu, now_tick, rt_now_ns)
+                    {
                         return Some(proc.eevdf.weight.max(1));
                     }
                 }
@@ -9099,52 +9118,71 @@ impl Scheduler {
         }
     }
 
-    /// Collect up to `contended.len()` contended PCBs from `queue` without heap
-    /// allocation so `query_task_rq_fair_load` can inspect them conclusively in
-    /// `IF=1` process context AFTER releasing `READY_QUEUE` (M4-02).
-    fn scan_or_collect_contended_fair_load(
+    /// Collect the next batch (up to `contended.len()`) of contended PCBs from
+    /// `queue` starting strictly after `after_key` without heap allocation so
+    /// `query_task_rq_fair_load` can inspect arbitrarily many contended peers
+    /// conclusively in `IF=1` process context AFTER releasing `READY_QUEUE`
+    /// (M4-02 / A5-MINOR-05 / B5-M03).
+    ///
+    /// Returns:
+    /// - `Ok(Some(weight))` if an uncontended runnable Fair/Idle task was found
+    /// - `Ok(None)` if the iterator reached the end with 0 contended PCBs in this batch
+    /// - `Err((n, reached_end))` with `n > 0` contended PCBs collected in `contended[..n]`
+    fn scan_or_collect_contended_fair_load_batch(
         queue: &ReadyQueues,
+        target_cpu: usize,
         now_tick: u64,
-        contended: &mut [Option<ProcessControlBlock>],
+        rt_now_ns: u64,
+        after_key: &mut Option<ReadyMapKey>,
+        contended: &mut [Option<(ReadyMapKey, ProcessControlBlock)>],
     ) -> Result<Option<u64>, (usize, bool)> {
+        use core::ops::Bound::{Excluded, Unbounded};
         let mut n = 0usize;
-        let mut overflowed = false;
-        for (&(_prio, _pid), pcb) in queue.entries.iter() {
+        let bounds = match *after_key {
+            Some(k) => (Excluded(k), Unbounded),
+            None => (Unbounded, Unbounded),
+        };
+        for (&key, pcb) in queue.entries.range(bounds) {
             match pcb.try_lock() {
                 Some(proc) => {
-                    if proc.is_runnable_fair_load_contributor(now_tick) {
+                    *after_key = Some(key);
+                    if proc
+                        .is_runnable_fair_load_contributor_on_cpu(target_cpu, now_tick, rt_now_ns)
+                    {
                         return Ok(Some(proc.eevdf.weight.max(1)));
                     }
                 }
                 None => {
                     if n < contended.len() {
-                        contended[n] = Some(pcb.clone());
+                        contended[n] = Some((key, pcb.clone()));
                         n += 1;
+                        *after_key = Some(key);
                     } else {
-                        overflowed = true;
+                        // Batch full with more entries remaining after `*after_key`.
+                        return Err((n, false));
                     }
                 }
             }
         }
-        if n == 0 && !overflowed {
-            Ok(Some(0))
+        if n == 0 {
+            Ok(None)
         } else {
-            Err((n, overflowed))
+            Err((n, true))
         }
     }
 
     /// Query a coherent snapshot of runnable Fair/Idle load on the runqueue
     /// currently owning `pid` (falling back to `fallback_cpu` when off-queue)
     /// for Linux 6.12-parity `sched_rr_get_interval(2)` (A3-MINOR-04 / B3-06 /
-    /// B-M3-01 / C-M4 / A4-MINOR-03 / M4-02).
+    /// B-M3-01 / C-M4 / A4-MINOR-03 / M4-02 / A5-MINOR-04 / A5-MINOR-05 / B5-M03).
     ///
     /// Strictly process context (`IF=1`, NEVER disables interrupts across
     /// `READY_QUEUE` acquisition), canonical `READY_QUEUE -> PCB` lock order on
     /// the fast path, `O(1)` early exit on the first runnable Fair/Idle task,
-    /// bounded `try_lock` retries, followed by a conclusive outside-queue
-    /// blocking PCB inspection of contended peers (and published load fallback
-    /// if >16 peers contend simultaneously) so unknown peer load is never
-    /// converted into false `0`.
+    /// bounded `try_lock` retries, followed by a cursor-batched,
+    /// queue-mutation-sequence-revalidated outside-queue blocking PCB inspection
+    /// handling arbitrarily many (>16) contended peers with zero heap allocation
+    /// and zero fallback to stale published load or false `Some(0)`.
     pub fn query_task_rq_fair_load(pid: usize, fallback_cpu: usize) -> Option<u64> {
         #[cfg(all(target_arch = "x86_64", target_os = "none"))]
         if !interrupts::are_enabled() {
@@ -9152,6 +9190,7 @@ impl Scheduler {
         }
         const MAX_ATTEMPTS: usize = 64;
         const CONTENDED_CAP: usize = 16;
+        const MAX_FALLBACK_ROUNDS: usize = 8;
         let mut last_target_cpu = fallback_cpu;
         for _ in 0..MAX_ATTEMPTS {
             let owned_cpu = steal_hint::hint().queue_cpu(pid);
@@ -9164,12 +9203,16 @@ impl Scheduler {
                 return Some(0);
             };
             let now_tick = kernel_core::get_ticks();
+            let rt_now_ns = sched_policy::rt_clock_now_ns(
+                kernel_core::time::monotonic_ns(),
+                now_tick.saturating_mul(TICK_NS),
+            );
             let sample = {
                 let queue = queue_ref.lock();
                 if steal_hint::hint().queue_cpu(pid) != owned_cpu {
                     None
                 } else {
-                    Self::scan_fair_load_in_queue(&queue, now_tick)
+                    Self::scan_fair_load_in_queue(&queue, target_cpu, now_tick, rt_now_ns)
                 }
             };
             if let Some(load) = sample {
@@ -9178,49 +9221,124 @@ impl Scheduler {
             core::hint::spin_loop();
         }
 
-        // Conclusive process-context fallback (M4-02): snapshot contended PCBs
-        // under `READY_QUEUE`, release `READY_QUEUE`, then lock each contended
-        // PCB outside `READY_QUEUE` (zero nested locks, zero heap alloc).
-        let owned_cpu = steal_hint::hint().queue_cpu(pid);
-        let target_cpu = owned_cpu.unwrap_or(last_target_cpu);
-        if target_cpu >= max_cpus() {
-            return Some(0);
-        }
-        let Some(queue_ref) = Self::ready_queue_for_cpu(target_cpu) else {
-            return Some(0);
-        };
-        let now_tick = kernel_core::get_ticks();
-        let mut contended: [Option<ProcessControlBlock>; CONTENDED_CAP] =
+        #[cfg(test)]
+        QUERY_FAIR_LOAD_FALLBACK_ENTERED.store(true, Ordering::Release);
+
+        // Conclusive process-context cursor-batched fallback (M4-02 / A5-MINOR-05 / B5-M03):
+        // iterates arbitrarily many (>16) contended peers in 16-entry zero-alloc
+        // batches while validating both `queue_cpu(pid)` ownership AND
+        // `queue.mutation_seq` coherence across external blocking PCB locks.
+        let mut contended: [Option<(ReadyMapKey, ProcessControlBlock)>; CONTENDED_CAP] =
             core::array::from_fn(|_| None);
-        let (n_contended, overflowed) = {
-            let queue = queue_ref.lock();
-            match Self::scan_or_collect_contended_fair_load(&queue, now_tick, &mut contended) {
-                Ok(Some(load)) => return Some(load),
-                Ok(None) => return None,
-                Err(pair) => pair,
+        for _round in 0..MAX_FALLBACK_ROUNDS {
+            let owned_cpu = steal_hint::hint().queue_cpu(pid);
+            let target_cpu = owned_cpu.unwrap_or(last_target_cpu);
+            last_target_cpu = target_cpu;
+            if target_cpu >= max_cpus() {
+                return Some(0);
             }
-        };
-        let check_tick = kernel_core::get_ticks();
-        for slot in contended.iter_mut().take(n_contended) {
-            if let Some(pcb) = slot.take() {
-                let proc = pcb.lock();
-                if proc.is_runnable_fair_load_contributor(check_tick) {
-                    return Some(proc.eevdf.weight.max(1));
+            let Some(queue_ref) = Self::ready_queue_for_cpu(target_cpu) else {
+                return Some(0);
+            };
+            let mut after_key: Option<ReadyMapKey> = None;
+            let mut expected_seq: Option<u64> = None;
+            let mut restart_round = false;
+
+            loop {
+                let now_tick = kernel_core::get_ticks();
+                let rt_now_ns = sched_policy::rt_clock_now_ns(
+                    kernel_core::time::monotonic_ns(),
+                    now_tick.saturating_mul(TICK_NS),
+                );
+                let batch_step = {
+                    let queue = queue_ref.lock();
+                    if steal_hint::hint().queue_cpu(pid) != owned_cpu {
+                        restart_round = true;
+                        Ok(None)
+                    } else if let Some(seq) = expected_seq {
+                        if queue.mutation_seq != seq {
+                            restart_round = true;
+                            Ok(None)
+                        } else {
+                            Self::scan_or_collect_contended_fair_load_batch(
+                                &queue,
+                                target_cpu,
+                                now_tick,
+                                rt_now_ns,
+                                &mut after_key,
+                                &mut contended,
+                            )
+                        }
+                    } else {
+                        expected_seq = Some(queue.mutation_seq);
+                        Self::scan_or_collect_contended_fair_load_batch(
+                            &queue,
+                            target_cpu,
+                            now_tick,
+                            rt_now_ns,
+                            &mut after_key,
+                            &mut contended,
+                        )
+                    }
+                };
+                if restart_round {
+                    for slot in &mut contended {
+                        let _ = slot.take();
+                    }
+                    break;
+                }
+                match batch_step {
+                    Ok(Some(load)) => return Some(load),
+                    Ok(None) => {
+                        // Reached end with zero contended peers in this final batch.
+                        return Some(0);
+                    }
+                    Err((n_contended, reached_end)) => {
+                        let check_tick = kernel_core::get_ticks();
+                        let check_rt_now = sched_policy::rt_clock_now_ns(
+                            kernel_core::time::monotonic_ns(),
+                            check_tick.saturating_mul(TICK_NS),
+                        );
+                        for slot in contended.iter_mut().take(n_contended) {
+                            if let Some((peer_key, pcb)) = slot.take() {
+                                let proc = pcb.lock();
+                                let peer_still_here =
+                                    steal_hint::hint().queue_cpu(peer_key.1) == Some(target_cpu);
+                                if peer_still_here
+                                    && proc.is_runnable_fair_load_contributor_on_cpu(
+                                        target_cpu,
+                                        check_tick,
+                                        check_rt_now,
+                                    )
+                                {
+                                    return Some(proc.eevdf.weight.max(1));
+                                }
+                            }
+                        }
+                        if reached_end {
+                            // Revalidate queue ownership and mutation_seq before concluding 0!
+                            let still_coherent = {
+                                let queue = queue_ref.lock();
+                                steal_hint::hint().queue_cpu(pid) == owned_cpu
+                                    && expected_seq == Some(queue.mutation_seq)
+                            };
+                            if still_coherent {
+                                return Some(0);
+                            }
+                            break;
+                        }
+                    }
                 }
             }
         }
-        if !overflowed {
-            Some(0)
-        } else {
-            let published = RQ_PUBLISHED_FAIR_LOAD[target_cpu].load(Ordering::Acquire);
-            if published > 0 {
-                Some(published)
-            } else {
-                None
-            }
-        }
+        None
     }
 }
+
+/// Deterministic test-only hook set when `query_task_rq_fair_load` enters
+/// its outside-queue blocking fallback loop (C5-m5).
+#[cfg(test)]
+static QUERY_FAIR_LOAD_FALLBACK_ENTERED: AtomicBool = AtomicBool::new(false);
 
 /// 初始化调度器
 pub fn init() {
@@ -9578,48 +9696,33 @@ mod exact_exec_integration_tests {
         )
         .expect("conc place pcb");
 
-        // Deterministic two-way barrier handshake (C4-m1): the worker acquires
+        // Bounded-timeout mpsc handshake (C4-m1 / C5-m5): the worker acquires
         // `READY_QUEUE[0]` EXCLUSIVELY, updates `EEVDF_RQ_STATE[0]` + atomic
-        // mirror, signals `locked_barrier`, and HOLDS `READY_QUEUE[0]` until
-        // the reader completes `place_running_fair_if_needed` and arrives at
-        // `release_barrier`. Any blocking `READY_QUEUE[0]` acquisition inside
-        // `place_running_fair_if_needed` would deterministically deadlock here!
-        // Unwind-safe join guard ensures worker shutdown even on panic.
-        let locked_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
-        let release_barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        // mirror, signals `locked_tx`, and HOLDS `READY_QUEUE[0]` until the
+        // reader completes `place_running_fair_if_needed` and sends on
+        // `release_tx`. Any blocking `READY_QUEUE[0]` acquisition inside
+        // `place_running_fair_if_needed` times out cleanly in <= 2s instead of
+        // deadlocking the test runner!
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let stop = std::sync::Arc::new(AtomicBool::new(false));
-        let phase = std::sync::Arc::new(core::sync::atomic::AtomicU8::new(0));
 
         struct WorkerJoinGuard {
             stop: std::sync::Arc<AtomicBool>,
-            phase: std::sync::Arc<core::sync::atomic::AtomicU8>,
-            locked: std::sync::Arc<std::sync::Barrier>,
-            release: std::sync::Arc<std::sync::Barrier>,
+            release_tx: Option<std::sync::mpsc::Sender<()>>,
             handle: Option<std::thread::JoinHandle<()>>,
         }
         impl Drop for WorkerJoinGuard {
             fn drop(&mut self) {
                 self.stop.store(true, Ordering::Release);
+                // Dropping `release_tx` unblocks any waiting `release_rx.recv_timeout`.
+                let _ = self.release_tx.take();
                 if let Some(h) = self.handle.take() {
-                    if !h.is_finished() {
-                        match self.phase.load(Ordering::Acquire) {
-                            0 => {
-                                let _ = self.locked.wait();
-                                let _ = self.release.wait();
-                            }
-                            1 => {
-                                let _ = self.release.wait();
-                            }
-                            _ => {}
-                        }
-                    }
                     let _ = h.join();
                 }
             }
         }
 
-        let b_locked = locked_barrier.clone();
-        let b_release = release_barrier.clone();
         let stop_w = stop.clone();
         let writer = std::thread::spawn(move || {
             let queue_ref = Scheduler::ready_queue_for_cpu(0).expect("rq 0");
@@ -9634,25 +9737,29 @@ mod exact_exec_integration_tests {
                 v = v.wrapping_add(1_000);
                 rq.avg_vruntime = v;
                 advance_avg_vruntime_atomic(0, v);
-                // Handshake: prove READY_QUEUE[0] is held BEFORE reader enters placement.
-                b_locked.wait();
+                if locked_tx.send(()).is_err() {
+                    break;
+                }
                 // Keep READY_QUEUE[0] held UNTIL reader finishes lock-free placement!
-                b_release.wait();
+                if release_rx
+                    .recv_timeout(std::time::Duration::from_secs(2))
+                    .is_err()
+                {
+                    break;
+                }
                 drop(_q);
             }
         });
         let mut join_guard = WorkerJoinGuard {
             stop: stop.clone(),
-            phase: phase.clone(),
-            locked: locked_barrier.clone(),
-            release: release_barrier.clone(),
+            release_tx: Some(release_tx),
             handle: Some(writer),
         };
 
         for _ in 0..64 {
-            phase.store(0, Ordering::Release);
-            locked_barrier.wait();
-            phase.store(1, Ordering::Release);
+            locked_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .expect("worker must acquire READY_QUEUE[0] within 2s");
             {
                 let mut proc = pcb.lock();
                 proc.state = ProcessState::Running;
@@ -9664,10 +9771,15 @@ mod exact_exec_integration_tests {
                 assert_eq!(proc.exec_ext().unplaced_fair_exec_ns, 0);
                 assert!(proc.eevdf.vruntime >= 10_001_000);
             }
-            release_barrier.wait();
+            join_guard
+                .release_tx
+                .as_ref()
+                .expect("release channel open")
+                .send(())
+                .expect("release worker");
         }
-        phase.store(2, Ordering::Release);
         stop.store(true, Ordering::Release);
+        let _ = join_guard.release_tx.take();
         if let Some(h) = join_guard.handle.take() {
             h.join().expect("join writer");
         }
@@ -9700,8 +9812,8 @@ mod exact_exec_integration_tests {
         let _entry_guard = {
             let mut queue = q1.lock();
             queue
-                .entries
-                .try_insert((139, 30_011), idle_pcb.clone())
+                .bucket_mut(139)
+                .try_insert(30_011, idle_pcb.clone())
                 .expect("insert idle task");
             steal_hint::hint().note_enqueued(30_011, 1, queue.len());
             QueueEntryGuard {
@@ -9723,33 +9835,114 @@ mod exact_exec_integration_tests {
         {
             let _held_pcb = idle_pcb.lock();
             let queue = q1.lock();
-            assert_eq!(Scheduler::scan_fair_load_in_queue(&queue, 0), None);
+            assert_eq!(Scheduler::scan_fair_load_in_queue(&queue, 1, 0, 0), None);
         }
 
         // 3b. Sleeping target sharing CPU 1 with a transiently contended runnable
-        //     peer MUST STILL obtain conclusive nonzero peer load (never false 0 — M4-02)!
-        let locked_b = std::sync::Arc::new(std::sync::Barrier::new(2));
+        //     peer MUST deterministically enter fallback (signaled via
+        //     `QUERY_FAIR_LOAD_FALLBACK_ENTERED`, zero fixed sleep — C5-m5) and
+        //     obtain conclusive nonzero peer load (never false 0 — M4-02)!
+        QUERY_FAIR_LOAD_FALLBACK_ENTERED.store(false, Ordering::Release);
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
         let peer_for_thread = idle_pcb.clone();
-        let lb2 = locked_b.clone();
         let holder = std::thread::spawn(move || {
             let _held = peer_for_thread.lock();
-            lb2.wait();
-            // Hold long enough to exhaust the 64 try_lock retries, then release so
-            // the conclusive outside-queue fallback acquires it cleanly.
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            let _ = locked_tx.send(());
+            let start = std::time::Instant::now();
+            while !QUERY_FAIR_LOAD_FALLBACK_ENTERED.load(Ordering::Acquire)
+                && start.elapsed() < std::time::Duration::from_secs(2)
+            {
+                std::thread::yield_now();
+            }
         });
-        locked_b.wait();
+        locked_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("holder locked peer");
         let queried = Scheduler::query_task_rq_fair_load(30_012, 1);
         holder.join().expect("join peer holder");
+        assert!(
+            QUERY_FAIR_LOAD_FALLBACK_ENTERED.load(Ordering::Acquire),
+            "contended peer test must deterministically exercise fallback path (C5-m5)"
+        );
         assert_eq!(
             queried,
             Some(sched_policy::SCHED_IDLE_WEIGHT),
             "sleeping task with contended runnable peer must receive nonzero peer load"
         );
 
+        // 3c. >16 simultaneously contended peers (20 peers: 19 non-Fair RT +
+        //     20th runnable Fair peer): cursor-batched fallback MUST traverse
+        //     beyond batch 1 (16 entries) and report exact Fair peer weight
+        //     without relying on stale RQ_PUBLISHED_FAIR_LOAD (A5-MINOR-05 / B5-M03)!
+        drop(_entry_guard);
+        let mut peer_pcbs = alloc::vec::Vec::new();
+        let mut peer_guards = alloc::vec::Vec::new();
+        for idx in 0..20usize {
+            let ppid = 30_100 + idx;
+            let prio = if idx < 19 { 10u8 } else { 120u8 };
+            let pcb =
+                Process::try_new_pcb(ppid, 0, ProcessNameSnapshot::from_parts("peer20", ""), prio)
+                    .expect("peer20 pcb");
+            {
+                let mut p = pcb.lock();
+                if idx < 19 {
+                    p.sched_policy = sched_policy::SCHED_FIFO;
+                    p.sched_rt_priority = 50;
+                    p.state = ProcessState::Ready;
+                } else {
+                    p.sched_policy = sched_policy::SCHED_OTHER;
+                    p.nice = 0;
+                    p.state = ProcessState::Ready;
+                    p.refresh_eevdf_weight();
+                }
+            }
+            {
+                let mut queue = q1.lock();
+                queue
+                    .bucket_mut(prio)
+                    .try_insert(ppid, pcb.clone())
+                    .expect("insert peer20");
+                steal_hint::hint().note_enqueued(ppid, 1, queue.len());
+            }
+            peer_guards.push(QueueEntryGuard {
+                cpu: 1,
+                prio,
+                pid: ppid,
+            });
+            peer_pcbs.push(pcb);
+        }
+        QUERY_FAIR_LOAD_FALLBACK_ENTERED.store(false, Ordering::Release);
+        let (all_locked_tx, all_locked_rx) = std::sync::mpsc::channel::<()>();
+        let peers_for_holder = peer_pcbs.clone();
+        let holder20 = std::thread::spawn(move || {
+            let mut guards = alloc::vec::Vec::with_capacity(peers_for_holder.len());
+            for p in &peers_for_holder {
+                guards.push(p.lock());
+            }
+            let _ = all_locked_tx.send(());
+            let start = std::time::Instant::now();
+            while !QUERY_FAIR_LOAD_FALLBACK_ENTERED.load(Ordering::Acquire)
+                && start.elapsed() < std::time::Duration::from_secs(2)
+            {
+                std::thread::yield_now();
+            }
+            drop(guards);
+        });
+        all_locked_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("holder20 locked all 20 peers");
+        let queried20 = Scheduler::query_task_rq_fair_load(30_199, 1);
+        holder20.join().expect("join holder20");
+        assert_eq!(
+            queried20,
+            Some(sched_policy::NICE_0_LOAD),
+            "cursor-batched fallback must discover the 20th contended runnable Fair peer (A5-MINOR-05 / B5-M03)"
+        );
+        drop(peer_guards);
+        drop(peer_pcbs);
+
         // 4. Physically parked Fair task (`on_cpu == true`, `ExecClockState::Parked`)
         //    on an otherwise empty queue MUST NOT contribute runnable load (A4-MINOR-03)!
-        drop(_entry_guard);
         let parked_pcb = Process::try_new_pcb(
             30_013,
             0,
@@ -9762,13 +9955,13 @@ mod exact_exec_integration_tests {
             p.state = ProcessState::Running;
             p.on_cpu.store(true, Ordering::Release);
             p.eevdf.park_exec();
-            assert!(!p.is_runnable_fair_load_contributor(0));
+            assert!(!p.is_runnable_fair_load_contributor_on_cpu(1, 0, 0));
         }
         let _parked_guard = {
             let mut queue = q1.lock();
             queue
-                .entries
-                .try_insert((120, 30_013), parked_pcb.clone())
+                .bucket_mut(120)
+                .try_insert(30_013, parked_pcb.clone())
                 .expect("insert parked task");
             steal_hint::hint().note_enqueued(30_013, 1, queue.len());
             QueueEntryGuard {
@@ -9783,6 +9976,66 @@ mod exact_exec_integration_tests {
             "parked Fair task must not contribute runnable Fair load"
         );
         drop(_parked_guard);
+
+        // 5. PI-boosted Fair task running in Fair fallback during RT bandwidth
+        //    throttling MUST contribute runnable Fair load (A5-MINOR-04)!
+        {
+            struct RtParamRestore(i64, u64);
+            impl Drop for RtParamRestore {
+                fn drop(&mut self) {
+                    let _ = sched_policy::set_rt_period_us(self.1);
+                    let _ = sched_policy::set_rt_runtime_us(self.0);
+                }
+            }
+            let _rt_restore = RtParamRestore(
+                sched_policy::get_rt_runtime_us(),
+                sched_policy::get_rt_period_us(),
+            );
+            const PI_CPU: usize = 7;
+            const BASE_NS: u64 = 1_000_000_000_000;
+            sched_policy::set_rt_runtime_us(50_000).expect("50 ms runtime");
+            sched_policy::set_rt_period_us(100_000).expect("100 ms period");
+            assert!(sched_policy::rt_bandwidth_account(
+                PI_CPU,
+                BASE_NS,
+                sched_policy::SchedClass::RealTime,
+                50_000_000
+            ));
+            let pi_pcb = Process::try_new_pcb(
+                30_014,
+                0,
+                ProcessNameSnapshot::from_parts("rq_pi_fb", ""),
+                120,
+            )
+            .expect("pi fallback pcb");
+            {
+                let mut p = pi_pcb.lock();
+                p.sched_policy = sched_policy::SCHED_OTHER;
+                p.nice = 0;
+                p.state = ProcessState::Ready;
+                p.last_cpu = PI_CPU as u8;
+                p.refresh_eevdf_weight();
+                let _ = p.pi_boosts.try_insert(
+                    (1, 0x9000),
+                    sched_policy::PiPriority::new(sched_policy::SchedClass::RealTime, 20),
+                );
+                p.recompute_effective_priority();
+                assert_eq!(p.sched_class(), sched_policy::SchedClass::RealTime);
+                // While PI_CPU RT bandwidth is throttled (rt_now = BASE_NS + 10 ms < BASE_NS + 100 ms),
+                // dispatch_class falls back to Fair -> MUST count as runnable Fair load!
+                assert!(p.is_runnable_fair_load_contributor_on_cpu(
+                    PI_CPU,
+                    10,
+                    BASE_NS + 10_000_000
+                ));
+                // After replenishment (rt_now = BASE_NS + 100 ms), it runs as RT -> NOT Fair load!
+                assert!(!p.is_runnable_fair_load_contributor_on_cpu(
+                    PI_CPU,
+                    100,
+                    BASE_NS + 100_000_000
+                ));
+            }
+        }
         assert_eq!(Scheduler::query_task_rq_fair_load(30_011, 1), Some(0));
     }
 }

@@ -11101,7 +11101,7 @@ fn generate_stat(identity: &ProcIdentity, bound: &BoundProcess) -> Result<Admitt
             ProcessState::Ready | ProcessState::Running => 'R',
             ProcessState::Provisioning | ProcessState::Blocked | ProcessState::Sleeping => 'S',
         };
-        let sys_ms = process.sys_ticks as u64;
+        let sys_ms = process.sys_ticks_u64();
         let user_ms = process.user_ticks();
         let (cu_ms, cs_ms, _) = process.thread_group.children_rusage();
         (

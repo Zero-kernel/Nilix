@@ -3594,6 +3594,26 @@ mod tests {
             kind: CtrlKind::Procs,
             _heap_charge: None,
         };
+        // Early rejection before PCB lock (non-existent PID): settlement and
+        // flush clocks MUST NOT be sampled (C5-m4).
+        let mut rejected_exec_samples = 0usize;
+        let mut rejected_flush_samples = 0usize;
+        assert!(dst_procs
+            .write_content_with_clock(
+                "9999999\n",
+                || {
+                    rejected_exec_samples += 1;
+                    (10_050_000, 10_000_000)
+                },
+                || {
+                    rejected_flush_samples += 1;
+                    10_000_000
+                },
+            )
+            .is_err());
+        assert_eq!(rejected_exec_samples, 0);
+        assert_eq!(rejected_flush_samples, 0);
+
         let pid_text = alloc::format!("{worker}\n");
         let mut exec_samples = 0usize;
         let mut flush_samples = 0usize;
@@ -3602,6 +3622,12 @@ mod tests {
                 &pid_text,
                 || {
                     exec_samples += 1;
+                    // Prove settlement clock is sampled STRICTLY INSIDE the
+                    // target PCB lock boundary (C5-m4).
+                    assert!(
+                        worker_arc.try_lock().is_none(),
+                        "settlement clock must be sampled while worker PCB lock is held"
+                    );
                     (10_050_000, 10_000_000)
                 },
                 || {

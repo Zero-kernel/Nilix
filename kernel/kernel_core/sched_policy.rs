@@ -1769,16 +1769,86 @@ pub struct ExecBudgetResult {
 /// (`proc.eevdf.weight`), and ONLY AFTER charging refreshes `eevdf.weight` and
 /// residual `vdeadline` for future service so live hierarchical `cpu.weight`
 /// updates never retroactively reprice prior execution (A4-MAJOR-03).
+/// Update EEVDF virtual runtime & remaining slice for `delta_ns` ending at
+/// `now_mono_ns` (or `0` when unclocked), splitting across a live
+/// `cpu.weight` publication boundary (`LAST_CPU_WEIGHT_CHANGE_MONO_NS`) whenever
+/// `proc.exec_ext().weight_gen != cpu_weight_generation()` so neither
+/// pre-change nor post-change execution is ever repriced under the wrong weight
+/// (A4-MAJOR-03 / A5-MAJOR-02 / B5-04).
 #[inline]
-pub fn account_fair_slice_update(
+pub fn account_fair_slice_update_at(
     proc: &mut crate::process::Process,
     delta_ns: u64,
+    now_mono_ns: u64,
     tick_ns: u64,
 ) -> bool {
     if delta_ns == 0 {
         return false;
     }
-    let slice_expired = proc.eevdf.account_fair_exec(delta_ns);
+    let cg_gen = crate::cgroup::cpu_weight_generation();
+    let old_weight_gen = proc.exec_ext().weight_gen;
+    let mut slice_expired = false;
+    if now_mono_ns > 0 && old_weight_gen != 0 && old_weight_gen != cg_gen {
+        let change_ns = crate::cgroup::last_cpu_weight_change_mono_ns();
+        let start_ns = now_mono_ns.saturating_sub(delta_ns);
+        if change_ns > 0 {
+            let new_scale_opt = crate::cgroup::try_effective_cpu_weight_scale(proc.cgroup_id);
+            let old_weight = proc.eevdf.weight;
+            let weight_differs = new_scale_opt.is_some_and(|scale| {
+                effective_fair_weight(proc.sched_policy, proc.nice.clamp(-20, 19) as i8, scale)
+                    != old_weight
+            });
+            if change_ns <= start_ns {
+                // Entire interval occurred AFTER the live weight publication.
+                if let Some(scale) = new_scale_opt {
+                    proc.apply_eevdf_weight_scale(scale, cg_gen);
+                }
+            } else if change_ns < now_mono_ns && weight_differs {
+                // Interval straddles `[start_ns, change_ns)` (OLD) and `[change_ns, now_mono_ns]` (NEW).
+                let pre_ns = change_ns.saturating_sub(start_ns).min(delta_ns);
+                let post_ns = delta_ns.saturating_sub(pre_ns);
+                if pre_ns > 0 {
+                    slice_expired |= proc.eevdf.account_fair_exec(pre_ns);
+                }
+                if let Some(scale) = new_scale_opt {
+                    proc.apply_eevdf_weight_scale(scale, cg_gen);
+                }
+                if slice_expired {
+                    proc.eevdf.slice_remaining_ns = proc.eevdf.slice_ns;
+                    proc.eevdf.vdeadline =
+                        calc_vdeadline(proc.eevdf.vruntime, proc.eevdf.slice_ns, proc.eevdf.weight);
+                }
+                if post_ns > 0 {
+                    let post_exp = proc.eevdf.account_fair_exec(post_ns);
+                    slice_expired |= post_exp;
+                    if post_exp {
+                        proc.eevdf.slice_remaining_ns = proc.eevdf.slice_ns;
+                        proc.eevdf.vdeadline = calc_vdeadline(
+                            proc.eevdf.vruntime,
+                            proc.eevdf.slice_ns,
+                            proc.eevdf.weight,
+                        );
+                    }
+                }
+                let ticks_div = tick_ns.max(1);
+                proc.time_slice = (proc.eevdf.slice_remaining_ns / ticks_div).max(1) as u32;
+                return slice_expired;
+            } else if change_ns > now_mono_ns {
+                // Entire interval strictly precedes `change_ns`: charge under OLD
+                // weight without prematurely applying the future weight!
+                slice_expired = proc.eevdf.account_fair_exec(delta_ns);
+                if slice_expired {
+                    proc.eevdf.slice_remaining_ns = proc.eevdf.slice_ns;
+                    proc.eevdf.vdeadline =
+                        calc_vdeadline(proc.eevdf.vruntime, proc.eevdf.slice_ns, proc.eevdf.weight);
+                }
+                let ticks_div = tick_ns.max(1);
+                proc.time_slice = (proc.eevdf.slice_remaining_ns / ticks_div).max(1) as u32;
+                return slice_expired;
+            }
+        }
+    }
+    slice_expired = proc.eevdf.account_fair_exec(delta_ns);
     proc.refresh_eevdf_weight();
     if slice_expired {
         proc.eevdf.slice_remaining_ns = proc.eevdf.slice_ns;
@@ -1788,6 +1858,74 @@ pub fn account_fair_slice_update(
     let ticks_div = tick_ns.max(1);
     proc.time_slice = (proc.eevdf.slice_remaining_ns / ticks_div).max(1) as u32;
     slice_expired
+}
+
+/// Update EEVDF virtual runtime & remaining slice for `delta_ns` without a
+/// monotonic endpoint (compatibility wrapper for unit tests).
+#[inline]
+pub fn account_fair_slice_update(
+    proc: &mut crate::process::Process,
+    delta_ns: u64,
+    tick_ns: u64,
+) -> bool {
+    account_fair_slice_update_at(proc, delta_ns, 0, tick_ns)
+}
+
+/// Record unplaced Fair execution (`needs_vruntime_place == true`), splitting
+/// across any live `cpu.weight` publication boundary inside `(start_ns, now_mono_ns)`
+/// so pre-change and post-change service keep exact execution-time weights
+/// (A3-MAJOR-02 / B3-05 / A5-MAJOR-02 / B5-04).
+#[inline]
+fn record_unplaced_fair_exec_at(
+    proc: &mut crate::process::Process,
+    fair_delta_ns: u64,
+    now_mono_ns: u64,
+) {
+    if fair_delta_ns == 0 {
+        return;
+    }
+    let cg_gen = crate::cgroup::cpu_weight_generation();
+    let old_weight_gen = proc.exec_ext().weight_gen;
+    if now_mono_ns > 0 && old_weight_gen != 0 && old_weight_gen != cg_gen {
+        let change_ns = crate::cgroup::last_cpu_weight_change_mono_ns();
+        let start_ns = now_mono_ns.saturating_sub(fair_delta_ns);
+        if change_ns > 0 {
+            let new_scale_opt = crate::cgroup::try_effective_cpu_weight_scale(proc.cgroup_id);
+            if change_ns <= start_ns {
+                if let Some(scale) = new_scale_opt {
+                    proc.apply_eevdf_weight_scale(scale, cg_gen);
+                }
+            } else if change_ns < now_mono_ns {
+                if let Some(scale) = new_scale_opt {
+                    let old_w = proc.eevdf.weight.max(1);
+                    let new_w = effective_fair_weight(
+                        proc.sched_policy,
+                        proc.nice.clamp(-20, 19) as i8,
+                        scale,
+                    )
+                    .max(1);
+                    if new_w != old_w {
+                        let pre_ns = change_ns.saturating_sub(start_ns).min(fair_delta_ns);
+                        let post_ns = fair_delta_ns.saturating_sub(pre_ns);
+                        let vdelta = calc_delta_fair(pre_ns, old_w)
+                            .saturating_add(calc_delta_fair(post_ns, new_w));
+                        proc.apply_eevdf_weight_scale(scale, cg_gen);
+                        let ext = proc.exec_ext_mut();
+                        ext.unplaced_fair_exec_ns =
+                            ext.unplaced_fair_exec_ns.saturating_add(fair_delta_ns);
+                        ext.unplaced_fair_vruntime_ns =
+                            ext.unplaced_fair_vruntime_ns.saturating_add(vdelta);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+    let exec_weight = proc.eevdf.weight.max(1);
+    let vdelta = calc_delta_fair(fair_delta_ns, exec_weight);
+    let ext = proc.exec_ext_mut();
+    ext.unplaced_fair_exec_ns = ext.unplaced_fair_exec_ns.saturating_add(fair_delta_ns);
+    ext.unplaced_fair_vruntime_ns = ext.unplaced_fair_vruntime_ns.saturating_add(vdelta);
 }
 
 /// Returns `true` when `proc` holds any deferred cgroup debt (quota-bearing,
@@ -1922,6 +2060,56 @@ pub const fn compute_exec_sys_ns(
     }
 }
 
+/// Allocate kernel-mode nanoseconds across three execution buckets `(a_ns, b_ns, c_ns)`
+/// from a SINGLE `(user_samples, sys_samples)` sample budget so mixed user+sys
+/// samples are never double-counted across intervals (A5-MINOR-01 / B5-02 / C5-M3).
+#[inline]
+pub const fn allocate_mode_sys_ns_across_three(
+    a_ns: u64,
+    b_ns: u64,
+    c_ns: u64,
+    tick_ns: u64,
+    user_samples: u64,
+    sys_samples: u64,
+) -> (u64, u64, u64) {
+    let total_ns = a_ns.saturating_add(b_ns).saturating_add(c_ns);
+    let total_sys = compute_exec_sys_ns(total_ns, tick_ns, user_samples, sys_samples);
+    let sys_a = if total_sys < a_ns { total_sys } else { a_ns };
+    let rem1 = total_sys.saturating_sub(sys_a);
+    let sys_b = if rem1 < b_ns { rem1 } else { b_ns };
+    let rem2 = rem1.saturating_sub(sys_b);
+    let sys_c = if rem2 < c_ns { rem2 } else { c_ns };
+    (sys_a, sys_b, sys_c)
+}
+
+/// Four-bucket sibling of [`allocate_mode_sys_ns_across_three`] covering
+/// `(remote_unclassified_ns, unclass_usage_debt_ns, unclass_quota_debt_ns, delta_ns)`
+/// from one shared sample budget (A5-MINOR-01 / B5-02 / C5-M3).
+#[inline]
+pub const fn allocate_mode_sys_ns_across_four(
+    a_ns: u64,
+    b_ns: u64,
+    c_ns: u64,
+    d_ns: u64,
+    tick_ns: u64,
+    user_samples: u64,
+    sys_samples: u64,
+) -> (u64, u64, u64, u64) {
+    let total_ns = a_ns
+        .saturating_add(b_ns)
+        .saturating_add(c_ns)
+        .saturating_add(d_ns);
+    let total_sys = compute_exec_sys_ns(total_ns, tick_ns, user_samples, sys_samples);
+    let sys_a = if total_sys < a_ns { total_sys } else { a_ns };
+    let rem1 = total_sys.saturating_sub(sys_a);
+    let sys_b = if rem1 < b_ns { rem1 } else { b_ns };
+    let rem2 = rem1.saturating_sub(sys_b);
+    let sys_c = if rem2 < c_ns { rem2 } else { c_ns };
+    let rem3 = rem2.saturating_sub(sys_c);
+    let sys_d = if rem3 < d_ns { rem3 } else { d_ns };
+    (sys_a, sys_b, sys_c, sys_d)
+}
+
 /// Place a Fair/Idle entity at `avg_vruntime` and immediately reconcile any
 /// unplaced Fair execution accumulated while `needs_vruntime_place` was set,
 /// using the exact pre-weighted `unplaced_fair_vruntime_ns` computed under the
@@ -2013,18 +2201,49 @@ fn land_or_defer_mode_split_locked(
     record_deferred_cgroup_debt(cpu_id, proc.pid);
 }
 
-/// Reconcile any remotely settled unclassified cgroup execution
-/// (`remote_unclassified_cgid`, `remote_unclassified_ns`) using owner-side
-/// `(user_samples, sys_samples)` or finalization (on disarm/exit) WITHOUT
-/// re-charging `cpu_time_ns` or `cpu.max` quota (B4-04 / A4-MINOR-02 / C4-M4).
+/// Append newly charged unclassified remote execution (`unclass_ns`) onto
+/// `proc`'s `(remote_unclassified_cgid, remote_unclassified_ns)` accumulator,
+/// flushing any prior mismatched cgroup's unclassified remainder cleanly into
+/// mode attribution first.
 #[inline]
-fn reconcile_remote_unclassified_cgroup_mode(
+fn append_remote_unclassified_locked(
+    proc: &mut crate::process::Process,
+    owner_cpu: usize,
+    cgid: crate::cgroup::CgroupId,
+    unclass_ns: u64,
+) {
+    if unclass_ns == 0 {
+        return;
+    }
+    let old_pair = {
+        let ext = proc.exec_ext_mut();
+        if ext.remote_unclassified_ns > 0 && ext.remote_unclassified_cgid != cgid {
+            let prev = (ext.remote_unclassified_cgid, ext.remote_unclassified_ns);
+            ext.remote_unclassified_cgid = cgid;
+            ext.remote_unclassified_ns = unclass_ns;
+            Some(prev)
+        } else {
+            ext.remote_unclassified_cgid = cgid;
+            ext.remote_unclassified_ns = ext.remote_unclassified_ns.saturating_add(unclass_ns);
+            None
+        }
+    };
+    if let Some((old_cgid, old_ns)) = old_pair {
+        land_or_defer_mode_split_locked(proc, owner_cpu, old_cgid, old_ns, 0);
+    }
+}
+
+/// Reconcile any remotely settled unclassified cgroup execution
+/// (`remote_unclassified_cgid`, `remote_unclassified_ns`) using a pre-allocated
+/// kernel-mode share `sys_ns <= remote_unclassified_ns` (or finalizing as user
+/// on disarm/exit) WITHOUT re-charging `cpu_time_ns` or `cpu.max` quota
+/// (B4-04 / A4-MINOR-02 / C4-M4 / A5-MINOR-01 / B5-02 / C5-M3).
+#[inline]
+fn reconcile_remote_unclassified_cgroup_mode_with_sys(
     proc: &mut crate::process::Process,
     cpu_id: usize,
-    tick_ns: u64,
-    user_samples: u64,
-    sys_samples: u64,
-    finalize_as_user: bool,
+    allocated_sys_ns: u64,
+    resolve: bool,
 ) {
     if !try_repay_mode_debt_locked(proc) {
         record_deferred_cgroup_debt(cpu_id, proc.pid);
@@ -2033,14 +2252,10 @@ fn reconcile_remote_unclassified_cgroup_mode(
         let ext = proc.exec_ext();
         (ext.remote_unclassified_cgid, ext.remote_unclassified_ns)
     };
-    if rns == 0 || (user_samples == 0 && sys_samples == 0 && !finalize_as_user) {
+    if rns == 0 || !resolve {
         return;
     }
-    let sys_ns = if sys_samples > 0 {
-        compute_exec_sys_ns(rns, tick_ns, user_samples, sys_samples)
-    } else {
-        0
-    };
+    let sys_ns = allocated_sys_ns.min(rns);
     let user_ns = rns.saturating_sub(sys_ns);
     {
         let ext = proc.exec_ext_mut();
@@ -2050,27 +2265,45 @@ fn reconcile_remote_unclassified_cgroup_mode(
     land_or_defer_mode_split_locked(proc, cpu_id, rcgid, user_ns, sys_ns);
 }
 
-/// Core mixed-debt repayment helper parameterized by non-blocking usage-only
-/// and quota-bearing charge closures for deterministic fault-injection testing
-/// (A3-MINOR-03 / B3-04 / C-M1).
-///
-/// Guarantees that if usage-only (or mode-only) repayment fails while
-/// quota-bearing repayment succeeds (`Allowed` / `Unlimited`), returns
-/// `UsageContentionDeferred` so callers ALWAYS retain recovery tracking. If
-/// quota-bearing repayment returns `Throttled(until)`, preserves
-/// `Throttled(until)` while leaving remaining usage/mode debt nonzero so
-/// callers checking `has_pending_cgroup_debt` both note `until` and re-record
-/// recovery tracking.
-fn retry_cgroup_exec_debt_with_ops<U, Q>(
+#[inline]
+fn reconcile_remote_unclassified_cgroup_mode(
+    proc: &mut crate::process::Process,
+    cpu_id: usize,
+    tick_ns: u64,
+    user_samples: u64,
+    sys_samples: u64,
+    finalize_as_user: bool,
+) {
+    let rns = proc.exec_ext().remote_unclassified_ns;
+    let resolve = user_samples > 0 || sys_samples > 0 || finalize_as_user;
+    let sys_ns = if resolve && sys_samples > 0 {
+        compute_exec_sys_ns(rns, tick_ns, user_samples, sys_samples)
+    } else {
+        0
+    };
+    reconcile_remote_unclassified_cgroup_mode_with_sys(proc, cpu_id, sys_ns, resolve);
+}
+
+/// Full mixed-debt repayment helper preserving `cpu_quota_unclassified_debt_ns`
+/// and `cpu_usage_unclassified_debt_ns` across BOTH `ContentionDeferred` and
+/// `UsageContentionDeferred` recovery so remotely settled execution is never
+/// prematurely turned into `cpu_user_ns` before owner-side samples arrive
+/// (A3-MINOR-03 / B3-04 / C-M1 / A5-MINOR-02 / B5-01 / C5-M2).
+fn retry_cgroup_exec_debt_with_ops_full<U, UU, Q, QU>(
     proc: &mut crate::process::Process,
     now_ns: u64,
     mut try_usage_only: U,
+    mut try_usage_only_unclassified: UU,
     mut try_quota_exec: Q,
+    mut try_quota_unclassified: QU,
 ) -> crate::cgroup::CpuQuotaStatus
 where
     U: FnMut(crate::cgroup::CgroupId, u64, u64) -> bool,
+    UU: FnMut(crate::cgroup::CgroupId, u64) -> bool,
     Q: FnMut(crate::cgroup::CgroupId, u64, u64, u64) -> crate::cgroup::CpuQuotaStatus,
+    QU: FnMut(crate::cgroup::CgroupId, u64, u64) -> crate::cgroup::CpuQuotaStatus,
 {
+    let owner_cpu = (proc.last_cpu as usize).min(cpu_local::MAX_CPUS - 1);
     let mode_repaid = try_repay_mode_debt_locked(proc);
     if proc.cpu_quota_debt_ns == 0 && proc.exec_ext().cpu_usage_debt_ns == 0 {
         return if mode_repaid {
@@ -2086,23 +2319,38 @@ where
         ext.cpu_quota_unclassified_debt_ns = 0;
         ext.cpu_usage_debt_ns = 0;
         ext.cpu_usage_sys_debt_ns = 0;
+        ext.cpu_usage_unclassified_debt_ns = 0;
         return if mode_repaid {
             crate::cgroup::CpuQuotaStatus::Allowed
         } else {
             crate::cgroup::CpuQuotaStatus::UsageContentionDeferred
         };
     }
-    let (u_debt, u_sys) = {
+    let charged_cgid = proc.cgroup_id;
+    let (u_debt, u_sys, u_unclass) = {
         let ext = proc.exec_ext();
-        (
-            ext.cpu_usage_debt_ns,
-            ext.cpu_usage_sys_debt_ns.min(ext.cpu_usage_debt_ns),
-        )
+        let u = ext.cpu_usage_debt_ns;
+        let us = ext.cpu_usage_sys_debt_ns.min(u);
+        let uu = ext.cpu_usage_unclassified_debt_ns.min(u.saturating_sub(us));
+        (u, us, uu)
     };
-    if u_debt > 0 && try_usage_only(proc.cgroup_id, u_debt, u_sys) {
-        let ext = proc.exec_ext_mut();
-        ext.cpu_usage_debt_ns = 0;
-        ext.cpu_usage_sys_debt_ns = 0;
+    if u_debt > 0 {
+        if u_unclass == 0 {
+            if try_usage_only(charged_cgid, u_debt, u_sys) {
+                let ext = proc.exec_ext_mut();
+                ext.cpu_usage_debt_ns = 0;
+                ext.cpu_usage_sys_debt_ns = 0;
+                ext.cpu_usage_unclassified_debt_ns = 0;
+            }
+        } else if try_usage_only_unclassified(charged_cgid, u_debt) {
+            let ext = proc.exec_ext_mut();
+            ext.cpu_usage_debt_ns = 0;
+            ext.cpu_usage_sys_debt_ns = 0;
+            ext.cpu_usage_unclassified_debt_ns = 0;
+            let u_known_user = u_debt.saturating_sub(u_sys).saturating_sub(u_unclass);
+            land_or_defer_mode_split_locked(proc, owner_cpu, charged_cgid, u_known_user, u_sys);
+            append_remote_unclassified_locked(proc, owner_cpu, charged_cgid, u_unclass);
+        }
     }
     let debt_ns = proc.cpu_quota_debt_ns;
     if debt_ns == 0 {
@@ -2112,18 +2360,38 @@ where
             crate::cgroup::CpuQuotaStatus::Allowed
         };
     }
-    let debt_sys_ns = proc.exec_ext().cpu_quota_sys_debt_ns.min(debt_ns);
-    match try_quota_exec(proc.cgroup_id, debt_ns, debt_sys_ns, now_ns) {
+    let (debt_sys_ns, debt_unclass_ns) = {
+        let ext = proc.exec_ext();
+        let ds = ext.cpu_quota_sys_debt_ns.min(debt_ns);
+        let du = ext
+            .cpu_quota_unclassified_debt_ns
+            .min(debt_ns.saturating_sub(ds));
+        (ds, du)
+    };
+    let status = if debt_unclass_ns == 0 {
+        try_quota_exec(charged_cgid, debt_ns, debt_sys_ns, now_ns)
+    } else {
+        try_quota_unclassified(charged_cgid, debt_ns, now_ns)
+    };
+    match status {
         status @ crate::cgroup::CpuQuotaStatus::ContentionDeferred(_) => status,
         crate::cgroup::CpuQuotaStatus::UsageContentionDeferred => {
             // Host is currently unlimited (`ACTIVE_CPU_QUOTA_COUNT == 0 && ANY_CGROUP_FROZEN == 0`):
-            // fold into usage-only debt so future quota installation cannot retroactively bill it.
+            // fold into usage-only debt while preserving `debt_unclass_ns` so future
+            // quota installation cannot bill it AND owner samples can still classify it!
             let ext = proc.exec_ext_mut();
             ext.cpu_usage_debt_ns = ext.cpu_usage_debt_ns.saturating_add(debt_ns);
             ext.cpu_usage_sys_debt_ns = ext
                 .cpu_usage_sys_debt_ns
                 .saturating_add(debt_sys_ns)
                 .min(ext.cpu_usage_debt_ns);
+            ext.cpu_usage_unclassified_debt_ns = ext
+                .cpu_usage_unclassified_debt_ns
+                .saturating_add(debt_unclass_ns)
+                .min(
+                    ext.cpu_usage_debt_ns
+                        .saturating_sub(ext.cpu_usage_sys_debt_ns),
+                );
             ext.cpu_quota_sys_debt_ns = 0;
             ext.cpu_quota_unclassified_debt_ns = 0;
             proc.cpu_quota_debt_ns = 0;
@@ -2131,17 +2399,47 @@ where
         }
         status @ crate::cgroup::CpuQuotaStatus::Throttled(_) => {
             proc.cpu_quota_debt_ns = 0;
-            let ext = proc.exec_ext_mut();
-            ext.cpu_quota_sys_debt_ns = 0;
-            ext.cpu_quota_unclassified_debt_ns = 0;
+            {
+                let ext = proc.exec_ext_mut();
+                ext.cpu_quota_sys_debt_ns = 0;
+                ext.cpu_quota_unclassified_debt_ns = 0;
+            }
+            if debt_unclass_ns > 0 {
+                let q_known_user = debt_ns
+                    .saturating_sub(debt_sys_ns)
+                    .saturating_sub(debt_unclass_ns);
+                land_or_defer_mode_split_locked(
+                    proc,
+                    owner_cpu,
+                    charged_cgid,
+                    q_known_user,
+                    debt_sys_ns,
+                );
+                append_remote_unclassified_locked(proc, owner_cpu, charged_cgid, debt_unclass_ns);
+            }
             status
         }
         status @ (crate::cgroup::CpuQuotaStatus::Allowed
         | crate::cgroup::CpuQuotaStatus::Unlimited) => {
             proc.cpu_quota_debt_ns = 0;
-            let ext = proc.exec_ext_mut();
-            ext.cpu_quota_sys_debt_ns = 0;
-            ext.cpu_quota_unclassified_debt_ns = 0;
+            {
+                let ext = proc.exec_ext_mut();
+                ext.cpu_quota_sys_debt_ns = 0;
+                ext.cpu_quota_unclassified_debt_ns = 0;
+            }
+            if debt_unclass_ns > 0 {
+                let q_known_user = debt_ns
+                    .saturating_sub(debt_sys_ns)
+                    .saturating_sub(debt_unclass_ns);
+                land_or_defer_mode_split_locked(
+                    proc,
+                    owner_cpu,
+                    charged_cgid,
+                    q_known_user,
+                    debt_sys_ns,
+                );
+                append_remote_unclassified_locked(proc, owner_cpu, charged_cgid, debt_unclass_ns);
+            }
             if has_pending_cgroup_debt(proc) {
                 crate::cgroup::CpuQuotaStatus::UsageContentionDeferred
             } else {
@@ -2149,6 +2447,26 @@ where
             }
         }
     }
+}
+
+fn retry_cgroup_exec_debt_with_ops<U, Q>(
+    proc: &mut crate::process::Process,
+    now_ns: u64,
+    try_usage_only: U,
+    try_quota_exec: Q,
+) -> crate::cgroup::CpuQuotaStatus
+where
+    U: FnMut(crate::cgroup::CgroupId, u64, u64) -> bool,
+    Q: FnMut(crate::cgroup::CgroupId, u64, u64, u64) -> crate::cgroup::CpuQuotaStatus,
+{
+    retry_cgroup_exec_debt_with_ops_full(
+        proc,
+        now_ns,
+        try_usage_only,
+        crate::cgroup::try_charge_cgroup_usage_only_unclassified,
+        try_quota_exec,
+        crate::cgroup::charge_cgroup_exec_unclassified,
+    )
 }
 
 /// admission (`probe_only == false`).
@@ -2189,10 +2507,10 @@ pub fn reconcile_ticks_for_credited_with_samples(
     let direct_sys = avail_sys.min(whole_ticks);
     let mut leftover_sys = avail_sys.saturating_sub(direct_sys);
 
-    // Clamp `remote_unclassified_ticks` defensively so `sys_ticks + remote_unclassified_ticks <= cpu_time`.
+    // Clamp `remote_unclassified_ticks` defensively so `sys_ticks_u64 + remote_unclassified_ticks <= cpu_time`.
     let head_room_after_direct = proc
         .cpu_time
-        .saturating_sub(proc.sys_ticks as u64)
+        .saturating_sub(proc.sys_ticks_u64())
         .saturating_sub(direct_sys);
     let max_retro = (proc.remote_unclassified_ticks as u64).min(head_room_after_direct);
     let mut retro_sys = 0u64;
@@ -2206,9 +2524,8 @@ pub fn reconcile_ticks_for_credited_with_samples(
 
     let sys_add = direct_sys.saturating_add(retro_sys);
     if sys_add > 0 {
-        let cap = proc.cpu_time.saturating_sub(proc.sys_ticks as u64);
-        let bounded = sys_add.min(cap).min(u32::MAX as u64) as u32;
-        proc.sys_ticks = proc.sys_ticks.saturating_add(bounded);
+        let cap = proc.cpu_time.saturating_sub(proc.sys_ticks_u64());
+        proc.add_sys_ticks(sys_add.min(cap));
     }
 
     // Any user samples beyond the non-sys portion of `whole_ticks` confirm
@@ -2223,10 +2540,10 @@ pub fn reconcile_ticks_for_credited_with_samples(
     if finalize_remote {
         proc.remote_unclassified_ticks = 0;
     }
-    // Enforce hard invariant `sys_ticks + remote_unclassified_ticks <= cpu_time`.
+    // Enforce hard invariant `sys_ticks_u64 + remote_unclassified_ticks <= cpu_time`.
     let max_unclassified = proc
         .cpu_time
-        .saturating_sub(proc.sys_ticks as u64)
+        .saturating_sub(proc.sys_ticks_u64())
         .min(u16::MAX as u64) as u16;
     if proc.remote_unclassified_ticks > max_unclassified {
         proc.remote_unclassified_ticks = max_unclassified;
@@ -2269,16 +2586,15 @@ fn reconcile_remote_credited_ticks(proc: &mut crate::process::Process, whole_tic
     }
     let direct_sys = (proc.pending_sys_samples as u64).min(whole_ticks);
     if direct_sys > 0 {
-        let cap = proc.cpu_time.saturating_sub(proc.sys_ticks as u64);
-        let bounded = direct_sys.min(cap).min(u32::MAX as u64) as u32;
-        proc.sys_ticks = proc.sys_ticks.saturating_add(bounded);
+        let cap = proc.cpu_time.saturating_sub(proc.sys_ticks_u64());
+        proc.add_sys_ticks(direct_sys.min(cap));
         proc.pending_sys_samples = 0;
     }
     let unclassified = whole_ticks.saturating_sub(direct_sys);
     if unclassified > 0 {
         let max_add = proc
             .cpu_time
-            .saturating_sub(proc.sys_ticks as u64)
+            .saturating_sub(proc.sys_ticks_u64())
             .saturating_sub(proc.remote_unclassified_ticks as u64);
         let add = unclassified.min(max_add).min(u16::MAX as u64) as u16;
         proc.remote_unclassified_ticks = proc.remote_unclassified_ticks.saturating_add(add);
@@ -2385,54 +2701,103 @@ pub fn charge_task_exec_budgets_with_samples_and_rt(
         proc.cpu_time = proc.cpu_time.saturating_add(whole_ticks);
     }
     reconcile_ticks_for_credited_with_samples(proc, whole_ticks, user_samples, sys_samples, false);
+
+    let charged_cgid = proc.cgroup_id;
+    let have_samples = user_samples > 0 || sys_samples > 0;
+    let (
+        debt_ns,
+        base_debt_sys_ns,
+        unclass_quota_debt,
+        usage_debt_ns,
+        base_usage_sys_debt_ns,
+        unclass_usage_debt,
+    ) = if proc.cpu_quota_debt_cgid == charged_cgid {
+        let ext = proc.exec_ext();
+        let q = proc.cpu_quota_debt_ns;
+        let qs = ext.cpu_quota_sys_debt_ns.min(q);
+        let qu = ext.cpu_quota_unclassified_debt_ns.min(q.saturating_sub(qs));
+        let u = ext.cpu_usage_debt_ns;
+        let us = ext.cpu_usage_sys_debt_ns.min(u);
+        let uu = ext.cpu_usage_unclassified_debt_ns.min(u.saturating_sub(us));
+        (q, qs, qu, u, us, uu)
+    } else {
+        proc.cpu_quota_debt_ns = 0;
+        let ext = proc.exec_ext_mut();
+        ext.cpu_quota_sys_debt_ns = 0;
+        ext.cpu_quota_unclassified_debt_ns = 0;
+        ext.cpu_usage_debt_ns = 0;
+        ext.cpu_usage_sys_debt_ns = 0;
+        ext.cpu_usage_unclassified_debt_ns = 0;
+        (0, 0, 0, 0, 0, 0)
+    };
+
+    // Allocate `(user_samples, sys_samples)` ONCE across all unclassified
+    // buckets plus `delta_ns` so mixed samples are NEVER double-counted across
+    // remote/debt/local intervals (A5-MINOR-01 / B5-02 / C5-M3).
+    let remote_ns = if have_samples {
+        proc.exec_ext().remote_unclassified_ns
+    } else {
+        0
+    };
+    let resolve_unclass_usage = if have_samples { unclass_usage_debt } else { 0 };
+    let resolve_unclass_quota = if have_samples { unclass_quota_debt } else { 0 };
+    let (remote_sys_ns, extra_usage_sys_ns, extra_quota_sys_ns, delta_sys_ns) =
+        allocate_mode_sys_ns_across_four(
+            remote_ns,
+            resolve_unclass_usage,
+            resolve_unclass_quota,
+            delta_ns,
+            tick_ns,
+            user_samples,
+            sys_samples,
+        );
+
     // Reconcile any remotely settled unclassified cgroup execution (and retry
     // any deferred mode-only debt) WITHOUT re-charging `cpu_time_ns` or quota
-    // (B4-04 / A4-MINOR-02 / C4-M4).
-    reconcile_remote_unclassified_cgroup_mode(
-        proc,
-        cpu_id,
-        tick_ns,
-        user_samples,
-        sys_samples,
-        false,
-    );
+    // (B4-04 / A4-MINOR-02 / C4-M4 / A5-MINOR-01).
+    reconcile_remote_unclassified_cgroup_mode_with_sys(proc, cpu_id, remote_sys_ns, have_samples);
 
-    let delta_sys_ns = compute_exec_sys_ns(delta_ns, tick_ns, user_samples, sys_samples);
-    let charged_cgid = proc.cgroup_id;
-    let (debt_ns, debt_sys_ns, usage_debt_ns, usage_sys_debt_ns) =
-        if proc.cpu_quota_debt_cgid == charged_cgid {
-            let ext = proc.exec_ext();
-            let q = proc.cpu_quota_debt_ns;
-            let unclass_q = ext.cpu_quota_unclassified_debt_ns.min(q);
-            let extra_sys = if unclass_q > 0 && sys_samples > 0 {
-                compute_exec_sys_ns(unclass_q, tick_ns, user_samples, sys_samples)
-            } else {
-                0
-            };
-            (
-                q,
-                ext.cpu_quota_sys_debt_ns.saturating_add(extra_sys).min(q),
-                ext.cpu_usage_debt_ns,
-                ext.cpu_usage_sys_debt_ns.min(ext.cpu_usage_debt_ns),
-            )
-        } else {
-            proc.cpu_quota_debt_ns = 0;
-            let ext = proc.exec_ext_mut();
-            ext.cpu_quota_sys_debt_ns = 0;
-            ext.cpu_quota_unclassified_debt_ns = 0;
-            ext.cpu_usage_debt_ns = 0;
-            ext.cpu_usage_sys_debt_ns = 0;
-            (0, 0, 0, 0)
-        };
+    let usage_sys_debt_ns = base_usage_sys_debt_ns
+        .saturating_add(extra_usage_sys_ns)
+        .min(usage_debt_ns);
+    let remaining_unclass_usage = if have_samples { 0 } else { unclass_usage_debt };
     if usage_debt_ns > 0 {
-        if crate::cgroup::try_charge_cgroup_usage_only_split(
+        if remaining_unclass_usage == 0 {
+            if crate::cgroup::try_charge_cgroup_usage_only_split(
+                charged_cgid,
+                usage_debt_ns,
+                usage_sys_debt_ns,
+            ) {
+                let ext = proc.exec_ext_mut();
+                ext.cpu_usage_debt_ns = 0;
+                ext.cpu_usage_sys_debt_ns = 0;
+                ext.cpu_usage_unclassified_debt_ns = 0;
+            } else {
+                // Persist resolved classification even if registry contended!
+                let ext = proc.exec_ext_mut();
+                ext.cpu_usage_sys_debt_ns = usage_sys_debt_ns;
+                ext.cpu_usage_unclassified_debt_ns = 0;
+                record_deferred_cgroup_debt(cpu_id, proc.pid);
+            }
+        } else if crate::cgroup::try_charge_cgroup_usage_only_unclassified(
             charged_cgid,
             usage_debt_ns,
-            usage_sys_debt_ns,
         ) {
             let ext = proc.exec_ext_mut();
             ext.cpu_usage_debt_ns = 0;
             ext.cpu_usage_sys_debt_ns = 0;
+            ext.cpu_usage_unclassified_debt_ns = 0;
+            let u_known_user = usage_debt_ns
+                .saturating_sub(usage_sys_debt_ns)
+                .saturating_sub(remaining_unclass_usage);
+            land_or_defer_mode_split_locked(
+                proc,
+                cpu_id,
+                charged_cgid,
+                u_known_user,
+                usage_sys_debt_ns,
+            );
+            append_remote_unclassified_locked(proc, cpu_id, charged_cgid, remaining_unclass_usage);
         } else {
             record_deferred_cgroup_debt(cpu_id, proc.pid);
         }
@@ -2440,22 +2805,36 @@ pub fn charge_task_exec_budgets_with_samples_and_rt(
     let enforce_quota = !proc.needs_exit_progress();
     let mut preempted_by_quota = false;
     let mut quota_contention_deferred = false;
+    let debt_sys_ns = base_debt_sys_ns
+        .saturating_add(extra_quota_sys_ns)
+        .min(debt_ns);
+    let remaining_unclass_quota = if have_samples { 0 } else { unclass_quota_debt };
     let total_charge_ns = delta_ns.saturating_add(debt_ns);
     let total_charge_sys_ns = delta_sys_ns
         .saturating_add(debt_sys_ns)
         .min(total_charge_ns);
     if total_charge_ns > 0 {
-        match crate::cgroup::charge_cgroup_exec_split(
-            charged_cgid,
-            total_charge_ns,
-            total_charge_sys_ns,
-            now_budget_ns,
-        ) {
+        let quota_res = if remaining_unclass_quota == 0 {
+            crate::cgroup::charge_cgroup_exec_split(
+                charged_cgid,
+                total_charge_ns,
+                total_charge_sys_ns,
+                now_budget_ns,
+            )
+        } else {
+            crate::cgroup::charge_cgroup_exec_unclassified(
+                charged_cgid,
+                total_charge_ns,
+                now_budget_ns,
+            )
+        };
+        match quota_res {
             crate::cgroup::CpuQuotaStatus::ContentionDeferred(_) => {
                 proc.cpu_quota_debt_ns = total_charge_ns;
                 let ext = proc.exec_ext_mut();
                 ext.cpu_quota_sys_debt_ns = total_charge_sys_ns;
-                ext.cpu_quota_unclassified_debt_ns = 0;
+                ext.cpu_quota_unclassified_debt_ns = remaining_unclass_quota
+                    .min(total_charge_ns.saturating_sub(total_charge_sys_ns));
                 proc.cpu_quota_debt_cgid = charged_cgid;
                 quota_contention_deferred = true;
                 preempted_by_quota = enforce_quota;
@@ -2464,14 +2843,20 @@ pub fn charge_task_exec_budgets_with_samples_and_rt(
             crate::cgroup::CpuQuotaStatus::UsageContentionDeferred => {
                 // Unlimited host (`ACTIVE_CPU_QUOTA_COUNT == 0 && ANY_CGROUP_FROZEN == 0`):
                 // preserve exact cpuacct repayment in `cpu_usage_debt_ns` (never
-                // `cpu_quota_debt_ns`) so a subsequently installed `cpu.max`
-                // quota can never retroactively bill this historical usage.
+                // `cpu_quota_debt_ns`) AND preserve any unclassified remainder!
                 let ext = proc.exec_ext_mut();
                 ext.cpu_usage_debt_ns = ext.cpu_usage_debt_ns.saturating_add(total_charge_ns);
                 ext.cpu_usage_sys_debt_ns = ext
                     .cpu_usage_sys_debt_ns
                     .saturating_add(total_charge_sys_ns)
                     .min(ext.cpu_usage_debt_ns);
+                ext.cpu_usage_unclassified_debt_ns = ext
+                    .cpu_usage_unclassified_debt_ns
+                    .saturating_add(remaining_unclass_quota)
+                    .min(
+                        ext.cpu_usage_debt_ns
+                            .saturating_sub(ext.cpu_usage_sys_debt_ns),
+                    );
                 ext.cpu_quota_sys_debt_ns = 0;
                 ext.cpu_quota_unclassified_debt_ns = 0;
                 proc.cpu_quota_debt_ns = 0;
@@ -2480,16 +2865,56 @@ pub fn charge_task_exec_budgets_with_samples_and_rt(
             }
             crate::cgroup::CpuQuotaStatus::Throttled(_) => {
                 proc.cpu_quota_debt_ns = 0;
-                let ext = proc.exec_ext_mut();
-                ext.cpu_quota_sys_debt_ns = 0;
-                ext.cpu_quota_unclassified_debt_ns = 0;
+                {
+                    let ext = proc.exec_ext_mut();
+                    ext.cpu_quota_sys_debt_ns = 0;
+                    ext.cpu_quota_unclassified_debt_ns = 0;
+                }
+                if remaining_unclass_quota > 0 {
+                    let known_user = total_charge_ns
+                        .saturating_sub(total_charge_sys_ns)
+                        .saturating_sub(remaining_unclass_quota);
+                    land_or_defer_mode_split_locked(
+                        proc,
+                        cpu_id,
+                        charged_cgid,
+                        known_user,
+                        total_charge_sys_ns,
+                    );
+                    append_remote_unclassified_locked(
+                        proc,
+                        cpu_id,
+                        charged_cgid,
+                        remaining_unclass_quota,
+                    );
+                }
                 preempted_by_quota = enforce_quota;
             }
             crate::cgroup::CpuQuotaStatus::Allowed | crate::cgroup::CpuQuotaStatus::Unlimited => {
                 proc.cpu_quota_debt_ns = 0;
-                let ext = proc.exec_ext_mut();
-                ext.cpu_quota_sys_debt_ns = 0;
-                ext.cpu_quota_unclassified_debt_ns = 0;
+                {
+                    let ext = proc.exec_ext_mut();
+                    ext.cpu_quota_sys_debt_ns = 0;
+                    ext.cpu_quota_unclassified_debt_ns = 0;
+                }
+                if remaining_unclass_quota > 0 {
+                    let known_user = total_charge_ns
+                        .saturating_sub(total_charge_sys_ns)
+                        .saturating_sub(remaining_unclass_quota);
+                    land_or_defer_mode_split_locked(
+                        proc,
+                        cpu_id,
+                        charged_cgid,
+                        known_user,
+                        total_charge_sys_ns,
+                    );
+                    append_remote_unclassified_locked(
+                        proc,
+                        cpu_id,
+                        charged_cgid,
+                        remaining_unclass_quota,
+                    );
+                }
             }
         }
     }
@@ -2545,14 +2970,10 @@ pub fn charge_task_exec_budgets_with_samples_and_rt(
             }
         } else if fair_delta_ns > 0 {
             if proc.eevdf.needs_vruntime_place {
-                let exec_weight = proc.eevdf.weight.max(1);
-                let vdelta = calc_delta_fair(fair_delta_ns, exec_weight);
-                let ext = proc.exec_ext_mut();
-                ext.unplaced_fair_exec_ns = ext.unplaced_fair_exec_ns.saturating_add(fair_delta_ns);
-                ext.unplaced_fair_vruntime_ns =
-                    ext.unplaced_fair_vruntime_ns.saturating_add(vdelta);
+                record_unplaced_fair_exec_at(proc, fair_delta_ns, now_rt_ns);
             } else {
-                fair_slice_expired = account_fair_slice_update(proc, fair_delta_ns, tick_ns);
+                fair_slice_expired =
+                    account_fair_slice_update_at(proc, fair_delta_ns, now_rt_ns, tick_ns);
             }
         }
     }
@@ -2981,20 +3402,36 @@ pub fn deferred_cgroup_debt_has_pending_for_test(cpu_id: usize) -> bool {
 ///
 /// Returns `Some(owner_cpu)` when an active remote interval was settled so the
 /// caller can notify `owner_cpu` after releasing `proc`'s lock.
-pub fn settle_remote_exec_locked(
+/// Outcome returned by [`settle_remote_exec_locked_with_outcome`] so remote
+/// callers (e.g. live `cpu.weight` subtree updates) propagate owner-CPU
+/// reschedule kicks after dropping PCB locks (A5-MAJOR-03).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteSettleOutcome {
+    pub owner_cpu: usize,
+    pub need_kick: bool,
+}
+
+/// Settle outstanding active execution on a task currently running on a REMOTE
+/// CPU and report whether `owner_cpu` requires a reschedule kick (RT throttle,
+/// CBS exhaustion, RR quantum expiry, Fair slice expiry, or cgroup quota
+/// throttling/contention deferral — A5-MAJOR-03).
+pub fn settle_remote_exec_locked_with_outcome(
     proc: &mut crate::process::Process,
     now_mono_ns: u64,
     now_budget_ns: u64,
     tick_ns: u64,
     defer_cgroup_for_blocking_flush: bool,
-) -> Option<usize> {
+) -> Option<RemoteSettleOutcome> {
     if !proc.on_cpu.load(AtomicOrdering::Acquire) || !proc.eevdf.is_exec_active() {
         return None;
     }
     let owner_cpu = (proc.last_cpu as usize).min(cpu_local::MAX_CPUS - 1);
     let delta_ns = proc.eevdf.take_elapsed_ns(now_mono_ns);
     if delta_ns == 0 {
-        return Some(owner_cpu);
+        return Some(RemoteSettleOutcome {
+            owner_cpu,
+            need_kick: false,
+        });
     }
 
     let whole_ticks = proc.eevdf.credit_cpu_time_ticks(delta_ns, tick_ns);
@@ -3003,7 +3440,7 @@ pub fn settle_remote_exec_locked(
     }
     // Consume any pre-existing `pending_sys_samples` FIRST and add ONLY
     // genuinely unclassified ticks to `remote_unclassified_ticks` so
-    // `sys_ticks + remote_unclassified_ticks <= cpu_time` holds unconditionally
+    // `sys_ticks_u64 + remote_unclassified_ticks <= cpu_time` holds unconditionally
     // (B4-02 / A4-MINOR-01 / C4-M3).
     let direct_sys_ticks = reconcile_remote_credited_ticks(proc, whole_ticks);
     let direct_sys_ns = direct_sys_ticks.saturating_mul(tick_ns).min(delta_ns);
@@ -3016,16 +3453,16 @@ pub fn settle_remote_exec_locked(
         existing_unclassified_debt,
         existing_usage_debt,
         existing_usage_sys,
+        existing_usage_unclass,
     ) = if proc.cpu_quota_debt_cgid == charged_cgid {
         let ext = proc.exec_ext();
         let q = proc.cpu_quota_debt_ns;
-        (
-            q,
-            ext.cpu_quota_sys_debt_ns.min(q),
-            ext.cpu_quota_unclassified_debt_ns.min(q),
-            ext.cpu_usage_debt_ns,
-            ext.cpu_usage_sys_debt_ns.min(ext.cpu_usage_debt_ns),
-        )
+        let qs = ext.cpu_quota_sys_debt_ns.min(q);
+        let qu = ext.cpu_quota_unclassified_debt_ns.min(q.saturating_sub(qs));
+        let u = ext.cpu_usage_debt_ns;
+        let us = ext.cpu_usage_sys_debt_ns.min(u);
+        let uu = ext.cpu_usage_unclassified_debt_ns.min(u.saturating_sub(us));
+        (q, qs, qu, u, us, uu)
     } else {
         proc.cpu_quota_debt_ns = 0;
         let ext = proc.exec_ext_mut();
@@ -3033,7 +3470,8 @@ pub fn settle_remote_exec_locked(
         ext.cpu_quota_unclassified_debt_ns = 0;
         ext.cpu_usage_debt_ns = 0;
         ext.cpu_usage_sys_debt_ns = 0;
-        (0, 0, 0, 0, 0)
+        ext.cpu_usage_unclassified_debt_ns = 0;
+        (0, 0, 0, 0, 0, 0)
     };
     let total_charge_ns = delta_ns.saturating_add(existing_debt);
     let known_sys_ns = direct_sys_ns
@@ -3045,6 +3483,8 @@ pub fn settle_remote_exec_locked(
     let known_user_ns = total_charge_ns
         .saturating_sub(known_sys_ns)
         .saturating_sub(total_unclassified_ns);
+    let mut need_kick = false;
+    let enforce_quota = !proc.needs_exit_progress();
     if defer_cgroup_for_blocking_flush {
         proc.cpu_quota_debt_cgid = charged_cgid;
         proc.cpu_quota_debt_ns = total_charge_ns;
@@ -3056,14 +3496,43 @@ pub fn settle_remote_exec_locked(
             record_deferred_cgroup_debt(owner_cpu, proc.pid);
         }
         if existing_usage_debt > 0 {
-            if crate::cgroup::try_charge_cgroup_usage_only_split(
+            if existing_usage_unclass == 0 {
+                if crate::cgroup::try_charge_cgroup_usage_only_split(
+                    charged_cgid,
+                    existing_usage_debt,
+                    existing_usage_sys,
+                ) {
+                    let ext = proc.exec_ext_mut();
+                    ext.cpu_usage_debt_ns = 0;
+                    ext.cpu_usage_sys_debt_ns = 0;
+                    ext.cpu_usage_unclassified_debt_ns = 0;
+                } else {
+                    record_deferred_cgroup_debt(owner_cpu, proc.pid);
+                }
+            } else if crate::cgroup::try_charge_cgroup_usage_only_unclassified(
                 charged_cgid,
                 existing_usage_debt,
-                existing_usage_sys,
             ) {
                 let ext = proc.exec_ext_mut();
                 ext.cpu_usage_debt_ns = 0;
                 ext.cpu_usage_sys_debt_ns = 0;
+                ext.cpu_usage_unclassified_debt_ns = 0;
+                let u_known_user = existing_usage_debt
+                    .saturating_sub(existing_usage_sys)
+                    .saturating_sub(existing_usage_unclass);
+                land_or_defer_mode_split_locked(
+                    proc,
+                    owner_cpu,
+                    charged_cgid,
+                    u_known_user,
+                    existing_usage_sys,
+                );
+                append_remote_unclassified_locked(
+                    proc,
+                    owner_cpu,
+                    charged_cgid,
+                    existing_usage_unclass,
+                );
             } else {
                 record_deferred_cgroup_debt(owner_cpu, proc.pid);
             }
@@ -3084,7 +3553,8 @@ pub fn settle_remote_exec_locked(
                     ext.cpu_quota_unclassified_debt_ns = total_unclassified_ns;
                     proc.cpu_quota_debt_cgid = charged_cgid;
                     record_deferred_cgroup_debt(owner_cpu, proc.pid);
-                    if !proc.needs_exit_progress() {
+                    if enforce_quota {
+                        need_kick = true;
                         crate::cgroup::note_throttle_expiry_on_cpu(
                             owner_cpu,
                             now_budget_ns.saturating_add(tick_ns),
@@ -3092,12 +3562,22 @@ pub fn settle_remote_exec_locked(
                     }
                 }
                 crate::cgroup::CpuQuotaStatus::UsageContentionDeferred => {
+                    // Preserve `total_unclassified_ns` across `UsageContentionDeferred`
+                    // so subsequent repayment before owner samples never turns it into
+                    // `cpu_user_ns` (A5-MINOR-02 / B5-01 / C5-M2).
                     let ext = proc.exec_ext_mut();
                     ext.cpu_usage_debt_ns = ext.cpu_usage_debt_ns.saturating_add(total_charge_ns);
                     ext.cpu_usage_sys_debt_ns = ext
                         .cpu_usage_sys_debt_ns
                         .saturating_add(known_sys_ns)
                         .min(ext.cpu_usage_debt_ns);
+                    ext.cpu_usage_unclassified_debt_ns = ext
+                        .cpu_usage_unclassified_debt_ns
+                        .saturating_add(total_unclassified_ns)
+                        .min(
+                            ext.cpu_usage_debt_ns
+                                .saturating_sub(ext.cpu_usage_sys_debt_ns),
+                        );
                     ext.cpu_quota_sys_debt_ns = 0;
                     ext.cpu_quota_unclassified_debt_ns = 0;
                     proc.cpu_quota_debt_ns = 0;
@@ -3115,6 +3595,9 @@ pub fn settle_remote_exec_locked(
                     }
                     if let crate::cgroup::CpuQuotaStatus::Throttled(until) = status {
                         crate::cgroup::note_throttle_expiry_on_cpu(owner_cpu, until);
+                        if enforce_quota {
+                            need_kick = true;
+                        }
                     }
                     // Immediately land any already-classified portion (e.g.
                     // `pending_sys_samples` or previously classified debt).
@@ -3128,29 +3611,12 @@ pub fn settle_remote_exec_locked(
                     // Retain the unclassified remote execution tagged with its
                     // originating cgroup ID for exact owner-side mode
                     // reconciliation without double-charging usage or quota.
-                    if total_unclassified_ns > 0 {
-                        let old_pair = {
-                            let ext = proc.exec_ext_mut();
-                            if ext.remote_unclassified_ns > 0
-                                && ext.remote_unclassified_cgid != charged_cgid
-                            {
-                                let prev =
-                                    (ext.remote_unclassified_cgid, ext.remote_unclassified_ns);
-                                ext.remote_unclassified_cgid = charged_cgid;
-                                ext.remote_unclassified_ns = total_unclassified_ns;
-                                Some(prev)
-                            } else {
-                                ext.remote_unclassified_cgid = charged_cgid;
-                                ext.remote_unclassified_ns = ext
-                                    .remote_unclassified_ns
-                                    .saturating_add(total_unclassified_ns);
-                                None
-                            }
-                        };
-                        if let Some((old_cgid, old_ns)) = old_pair {
-                            land_or_defer_mode_split_locked(proc, owner_cpu, old_cgid, old_ns, 0);
-                        }
-                    }
+                    append_remote_unclassified_locked(
+                        proc,
+                        owner_cpu,
+                        charged_cgid,
+                        total_unclassified_ns,
+                    );
                 }
             }
         }
@@ -3160,6 +3626,7 @@ pub fn settle_remote_exec_locked(
     let (_charged_class, fair_delta_ns, rt_delta_ns) =
         split_exec_class_for_pi_fallback(proc, owner_cpu, now_rt_ns, delta_ns);
     if rt_delta_ns > 0 && rt_bandwidth_account_remote(owner_cpu, now_rt_ns, rt_delta_ns) {
+        need_kick = true;
         if owner_cpu < 64 {
             crate::process::notify_cpuset_kick_cpus(1u64 << owner_cpu);
         }
@@ -3180,10 +3647,11 @@ pub fn settle_remote_exec_locked(
         if proc
             .dl
             .account_exec(delta_ns, now_budget_ns, dl_rt, dl_dl, dl_per)
-            && proc.dl.throttled
-            && proc.dl.replenish_ns > 0
         {
-            crate::process::note_dl_replenish_ns(owner_cpu, proc.dl.replenish_ns);
+            need_kick = true;
+            if proc.dl.throttled && proc.dl.replenish_ns > 0 {
+                crate::process::note_dl_replenish_ns(owner_cpu, proc.dl.replenish_ns);
+            }
         }
     }
 
@@ -3194,24 +3662,40 @@ pub fn settle_remote_exec_locked(
             proc.time_slice = proc.eevdf.slice_remaining_ns.div_ceil(ticks_div).max(1) as u32;
             if rr_expired {
                 proc.eevdf.rt_enqueue_seq = 0;
+                need_kick = true;
             }
         } else if fair_delta_ns > 0 {
             if proc.eevdf.needs_vruntime_place {
-                let exec_weight = proc.eevdf.weight.max(1);
-                let vdelta = calc_delta_fair(fair_delta_ns, exec_weight);
-                let ext = proc.exec_ext_mut();
-                ext.unplaced_fair_exec_ns = ext.unplaced_fair_exec_ns.saturating_add(fair_delta_ns);
-                ext.unplaced_fair_vruntime_ns =
-                    ext.unplaced_fair_vruntime_ns.saturating_add(vdelta);
-            } else {
-                let _ = account_fair_slice_update(proc, fair_delta_ns, tick_ns);
+                record_unplaced_fair_exec_at(proc, fair_delta_ns, now_mono_ns);
+            } else if account_fair_slice_update_at(proc, fair_delta_ns, now_mono_ns, tick_ns) {
+                need_kick = true;
             }
         }
     }
 
     refresh_pi_fallback_exec_state(proc, owner_cpu, now_rt_ns);
 
-    Some(owner_cpu)
+    Some(RemoteSettleOutcome {
+        owner_cpu,
+        need_kick,
+    })
+}
+
+pub fn settle_remote_exec_locked(
+    proc: &mut crate::process::Process,
+    now_mono_ns: u64,
+    now_budget_ns: u64,
+    tick_ns: u64,
+    defer_cgroup_for_blocking_flush: bool,
+) -> Option<usize> {
+    settle_remote_exec_locked_with_outcome(
+        proc,
+        now_mono_ns,
+        now_budget_ns,
+        tick_ns,
+        defer_cgroup_for_blocking_flush,
+    )
+    .map(|o| o.owner_cpu)
 }
 
 /// Outcome of inspecting/retrying a task's deferred cgroup execution debt
@@ -3256,7 +3740,7 @@ where
     U: FnMut(crate::cgroup::CgroupId, u64, u64) -> bool,
     Q: FnMut(crate::cgroup::CgroupId, u64, u64, u64) -> crate::cgroup::CpuQuotaStatus,
 {
-    if proc.cpu_quota_debt_ns == 0 && proc.exec_ext().cpu_usage_debt_ns == 0 {
+    if !has_pending_cgroup_debt(proc) {
         return MigrationDebtState::default();
     }
     let throttle_until =
@@ -6516,14 +7000,37 @@ mod tests {
         use crate::cgroup::{self, CgroupControllers, CgroupLimits};
         use crate::process::{Process, ProcessNameSnapshot};
 
+        struct UnplacedCleanup {
+            cg_a: Option<u64>,
+            cg_b: Option<u64>,
+        }
+        impl Drop for UnplacedCleanup {
+            fn drop(&mut self) {
+                if let Some(id) = self.cg_b {
+                    let _ = cgroup::delete_cgroup(id);
+                }
+                if let Some(id) = self.cg_a {
+                    let _ = cgroup::delete_cgroup(id);
+                }
+                reset_deferred_cgroup_debt_for_test();
+                reset_rt_bandwidth_for_test();
+            }
+        }
+
         const TICK_NS: u64 = 1_000_000;
         let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
         let _rt_guard = RT_BW_TEST_LOCK.lock();
         reset_deferred_cgroup_debt_for_test();
         reset_rt_bandwidth_for_test();
+        let mut cleanup = UnplacedCleanup {
+            cg_a: None,
+            cg_b: None,
+        };
 
         let cg_a = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("unplaced cg a");
+        cleanup.cg_a = Some(cg_a.id());
         let cg_b = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("unplaced cg b");
+        cleanup.cg_b = Some(cg_b.id());
         cg_b.set_limit(CgroupLimits {
             cpu_weight: Some(200),
             ..Default::default()
@@ -6576,14 +7083,9 @@ mod tests {
 
             // Migrate to cg_b (weight scale 200) and refresh weight BEFORE placement.
             proc.cgroup_id = cg_b.id();
-            for _ in 0..128 {
-                cgroup::wait_for_registry_quiesce_for_test();
-                proc.refresh_eevdf_weight();
-                if proc.eevdf.weight == effective_fair_weight(SCHED_OTHER, 5, 200) {
-                    break;
-                }
-                std::thread::yield_now();
-            }
+            let scale_b =
+                cgroup::effective_cpu_weight_scale_blocking(cg_b.id()).expect("cg_b scale");
+            proc.apply_eevdf_weight_scale(scale_b, cgroup::cpu_weight_generation());
             let final_w = effective_fair_weight(SCHED_OTHER, 5, 200);
             assert_eq!(proc.eevdf.weight, final_w);
 
@@ -6651,11 +7153,6 @@ mod tests {
             assert!(proc.eevdf.burst_slice_expired);
             assert_eq!(proc.eevdf.slice_remaining_ns, DEFAULT_SLICE_NS);
         }
-
-        let _ = cgroup::delete_cgroup(cg_a.id());
-        let _ = cgroup::delete_cgroup(cg_b.id());
-        reset_deferred_cgroup_debt_for_test();
-        reset_rt_bandwidth_for_test();
     }
 
     #[test]
@@ -6837,6 +7334,61 @@ mod tests {
                 .try_update_pi_boost_at((2, 0x2000), None, 100_400_000, 100_000_000)
                 .expect("remove PI boost"));
             assert_eq!(proc.eevdf.vdeadline, expected_vd);
+
+            // A5-MAJOR-01 / B5-05: Inserting a SECOND RT donation key while
+            // ALREADY PI-boosted and executing in Fair fallback across RT
+            // replenishment MUST settle `[299.2 ms, 300.0 ms)` as Fair and
+            // `[300.0 ms, 300.3 ms]` as RT BEFORE refreshing `exec_pi_fallback_until_ns`!
+            reset_rt_bandwidth_for_test();
+            set_rt_runtime_us(50_000).expect("50 ms runtime");
+            set_rt_period_us(100_000).expect("100 ms period");
+            assert!(rt_bandwidth_account(
+                CPU,
+                250_000_000,
+                SchedClass::RealTime,
+                50_000_000
+            ));
+            assert_eq!(rt_bandwidth_throttled_until_ns(CPU), Some(300_000_000));
+            proc.nice = 0;
+            proc.refresh_eevdf_weight();
+            assert_eq!(proc.eevdf.weight, NICE_0_LOAD);
+            proc.eevdf.place(80_000_000, false);
+            assert!(proc
+                .try_update_pi_boost_at(
+                    (3, 0x3000),
+                    Some(PiPriority::new(SchedClass::RealTime, 25)),
+                    299_200_000,
+                    299_000_000,
+                )
+                .expect("insert key 1"));
+            assert_eq!(proc.sched_class(), SchedClass::RealTime);
+            arm_task_exec(&mut proc, CPU, 299_200_000, 299_200_000);
+            assert_eq!(proc.exec_ext().exec_pi_fallback_until_ns, 300_000_000);
+            let vr_two_key = proc.eevdf.vruntime;
+            // Insert second RT donation key at 300.3 ms (300 us past replenishment).
+            let _ = proc
+                .try_update_pi_boost_at(
+                    (4, 0x4000),
+                    Some(PiPriority::new(SchedClass::RealTime, 15)),
+                    300_300_000,
+                    300_000_000,
+                )
+                .expect("insert second RT key");
+            assert_eq!(
+                proc.eevdf.vruntime,
+                vr_two_key + 800_000,
+                "pre-replenishment 800 us must be billed to Fair before clearing fallback state (A5-MAJOR-01 / B5-05)"
+            );
+            assert_eq!(proc.eevdf.exec_start_ns, 300_300_000);
+            assert_eq!(proc.exec_ext().exec_pi_fallback_until_ns, 0);
+            // Post-replenishment 300 us MUST have hit the [300 ms, 400 ms) RT window!
+            // Charge remaining 49.7 ms strictly inside [300.3 ms, 350.0 ms] -> throttles!
+            assert!(
+                rt_bandwidth_account(CPU, 350_000_000, SchedClass::RealTime, 49_700_000),
+                "post-replenishment 300 us must have been charged to the new RT window (A5-MAJOR-01 / B5-05)"
+            );
+            let _ = proc.try_update_pi_boost_at((3, 0x3000), None, 300_300_000, 300_000_000);
+            let _ = proc.try_update_pi_boost_at((4, 0x4000), None, 300_300_000, 300_000_000);
         }
 
         reset_rt_bandwidth_for_test();
@@ -6940,6 +7492,59 @@ mod tests {
                 vr_start + 950_000,
                 "900 us at weight 100 + 100 us at weight 200 must charge exact 950_000 ns vruntime (A4-MAJOR-03)"
             );
+
+            // A5-MAJOR-02 / B5-04: Simulate an owner CPU ticking ACROSS a live
+            // publication boundary BEFORE the subtree sweep reaches its PCB!
+            // Keep weight_gen at the old generation (weight 200), publish
+            // parent weight = 400 at pub_mono = 11_400_000 while PCB is detached
+            // from leaf temporarily, then re-attach & settle [11.0 ms, 11.8 ms]:
+            // [11.0, 11.4) (400 us @ w=200 => +200_000) + [11.4, 11.8] (400 us @ w=400 => +100_000) = +300_000!
+            let vr_split0 = proc.eevdf.vruntime;
+            drop(proc);
+            let _ = leaf.detach_task(pid as u64);
+            parent
+                .set_limit_with_clock(
+                    CgroupLimits {
+                        cpu_weight: Some(400),
+                        ..Default::default()
+                    },
+                    || (11_400_000, 11_000_000),
+                )
+                .expect("publish weight 400 at 11.4 ms");
+            leaf.attach_task(pid as u64).expect("reattach to leaf");
+            let mut proc = pcb.lock();
+            assert_eq!(
+                proc.eevdf.weight,
+                effective_fair_weight(SCHED_OTHER, 0, 200)
+            );
+            let _ = settle_remote_exec_locked(&mut proc, 11_800_000, 11_000_000, TICK_NS, false);
+            assert_eq!(
+                proc.eevdf.weight,
+                effective_fair_weight(SCHED_OTHER, 0, 400)
+            );
+            assert_eq!(
+                proc.eevdf.vruntime,
+                vr_split0 + 300_000,
+                "owner tick straddling weight publication boundary must split exact 400 us @ w=200 + 400 us @ w=400 (A5-MAJOR-02 / B5-04)"
+            );
+
+            // A5-MAJOR-03: Remote settlement exhausting SCHED_RR quantum MUST
+            // report `need_kick == true` so callers propagate owner-CPU kicks!
+            proc.sched_policy = SCHED_RR;
+            proc.sched_rt_priority = 20;
+            proc.eevdf.slice_remaining_ns = 500_000;
+            proc.eevdf.rt_enqueue_seq = 77;
+            proc.eevdf.arm_exec(20_000_000);
+            let rr_out = settle_remote_exec_locked_with_outcome(
+                &mut proc, 20_600_000, 20_000_000, TICK_NS, false,
+            )
+            .expect("remote RR outcome");
+            assert_eq!(rr_out.owner_cpu, 2);
+            assert!(
+                rr_out.need_kick,
+                "remote RR quantum expiry must report need_kick == true (A5-MAJOR-03)"
+            );
+            assert_eq!(proc.eevdf.rt_enqueue_seq, 0);
         }
     }
 
@@ -6951,6 +7556,27 @@ mod tests {
             flush_cgroup_debt_snapshot, take_cgroup_debts_locked, Process, ProcessNameSnapshot,
         };
 
+        struct RetroCleanup {
+            child: Option<u64>,
+            child2: Option<u64>,
+            parent: Option<u64>,
+        }
+        impl Drop for RetroCleanup {
+            fn drop(&mut self) {
+                if let Some(id) = self.child {
+                    let _ = cgroup::delete_cgroup(id);
+                }
+                if let Some(id) = self.child2 {
+                    let _ = cgroup::delete_cgroup(id);
+                }
+                if let Some(id) = self.parent {
+                    let _ = cgroup::delete_cgroup(id);
+                }
+                reset_deferred_cgroup_debt_for_test();
+                reset_rt_bandwidth_for_test();
+            }
+        }
+
         const TICK_NS: u64 = 1_000_000;
         let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
         let _rt_guard = RT_BW_TEST_LOCK.lock();
@@ -6958,12 +7584,20 @@ mod tests {
         cgroup::init();
         reset_deferred_cgroup_debt_for_test();
         reset_rt_bandwidth_for_test();
+        let mut cleanup = RetroCleanup {
+            child: None,
+            child2: None,
+            parent: None,
+        };
 
         let parent = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("retro parent cg");
+        cleanup.parent = Some(parent.id());
         let child =
             cgroup::create_cgroup(parent.id(), CgroupControllers::CPU).expect("retro child cg");
+        cleanup.child = Some(child.id());
         let child2 =
             cgroup::create_cgroup(parent.id(), CgroupControllers::CPU).expect("retro child2 cg");
+        cleanup.child2 = Some(child2.id());
         child
             .set_limit(CgroupLimits {
                 cpu_max: Some((5_000, 100_000)),
@@ -7002,7 +7636,7 @@ mod tests {
             // remote_unclassified_ticks = 0`) -> subsequent owner sys sample
             // with 0 whole ticks MUST NEVER inflate `sys_ticks` to 2 > `cpu_time`!
             proc.cpu_time = 0;
-            proc.sys_ticks = 0;
+            proc.reset_sys_ticks();
             proc.pending_sys_samples = 0;
             proc.remote_unclassified_ticks = 0;
             proc.eevdf.exec_rem_ns = 0;
@@ -7045,7 +7679,7 @@ mod tests {
             //    exact hierarchical totals on `parent`!
             proc.cgroup_id = child.id();
             proc.cpu_time = 0;
-            proc.sys_ticks = 0;
+            proc.reset_sys_ticks();
             proc.pending_sys_samples = 0;
             proc.remote_unclassified_ticks = 0;
             proc.eevdf.exec_rem_ns = 0;
@@ -7113,15 +7747,71 @@ mod tests {
             proc.cgroup_id = child2.id();
         }
         assert!(cgroup::delete_cgroup(child.id()).is_ok());
+        cleanup.child = None;
         assert_eq!(parent.get_stats().cpu_time_ns, 2_200_000);
         assert_eq!(parent.get_stats().cpu_system_ns, 2_200_000);
         assert_eq!(parent.get_stats().cpu_user_ns, 0);
         assert_eq!(child2.get_stats().cpu_time_ns, 0);
 
-        let _ = cgroup::delete_cgroup(child2.id());
-        let _ = cgroup::delete_cgroup(parent.id());
-        reset_deferred_cgroup_debt_for_test();
-        reset_rt_bandwidth_for_test();
+        // A5-MINOR-01 / B5-02 / C5-M3 exact counterexample:
+        // 1 ms remote unclassified execution + 1 ms local execution settled with
+        // mixed `(user_samples = 1, sys_samples = 1)` MUST charge EXACTLY
+        // 1 ms system + 1 ms user (NEVER double-counting the 1 sys sample into 2 ms sys!).
+        {
+            let mut proc = pcb.lock();
+            proc.cgroup_id = child2.id();
+            proc.cpu_time = 0;
+            proc.reset_sys_ticks();
+            proc.pending_sys_samples = 0;
+            proc.remote_unclassified_ticks = 0;
+            proc.eevdf.exec_rem_ns = 0;
+            proc.exec_ext_mut().reset();
+            proc.eevdf.arm_exec(30_000_000);
+            assert_eq!(
+                settle_remote_exec_locked(&mut proc, 31_000_000, 31_000_000, TICK_NS, false),
+                Some(1)
+            );
+            if has_pending_cgroup_debt(&proc) {
+                let _ = drain_cgroup_debt_bounded(&mut proc, 31_000_000);
+            }
+            let _ = settle_current_exec_locked_with_samples(
+                &mut proc,
+                1,
+                32_000_000,
+                32_000_000,
+                TICK_NS,
+                1,
+                1,
+                ExecDisarmMode::Disarm,
+            );
+            if has_pending_cgroup_debt(&proc) {
+                let _ = drain_cgroup_debt_bounded(&mut proc, 32_000_000);
+            }
+            let c2 = child2.get_stats();
+            assert_eq!(c2.cpu_time_ns, 2_000_000);
+            assert_eq!(
+                c2.cpu_system_ns, 1_000_000,
+                "mixed (1 user, 1 sys) across 1 ms remote + 1 ms local must charge exactly 1 ms sys (A5-MINOR-01 / B5-02 / C5-M3)"
+            );
+            assert_eq!(
+                c2.cpu_user_ns, 1_000_000,
+                "mixed (1 user, 1 sys) across 1 ms remote + 1 ms local must charge exactly 1 ms user (A5-MINOR-01 / B5-02 / C5-M3)"
+            );
+
+            // B5-M04: `sys_ticks_u64` MUST NOT saturate at `u32::MAX` (49.71 days)
+            // or spill subsequent kernel ticks into derived `user_ticks()`!
+            proc.cpu_time = (u32::MAX as u64) + 10;
+            proc.reset_sys_ticks();
+            proc.add_sys_ticks(u32::MAX as u64);
+            reconcile_ticks_for_credited_with_samples(&mut proc, 5, 0, 5, false);
+            assert_eq!(proc.sys_ticks_u64(), (u32::MAX as u64) + 5);
+            assert_eq!(proc.sys_ticks, u32::MAX);
+            assert_eq!(
+                proc.user_ticks(),
+                5,
+                "64-bit sys_ticks_u64 must keep user_ticks exact past u32::MAX (B5-M04)"
+            );
+        }
     }
 
     #[test]
@@ -7263,6 +7953,73 @@ mod tests {
         assert_eq!(quota_calls, 1);
         assert!(!deferred_cgroup_debt_has_pending_for_test(TRACKER_CPU));
         assert!(!has_pending_cgroup_debt(&pcb.lock()));
+
+        // Case 5 (A5-MINOR-02 / B5-01 / C5-M2): Unclassified remote quota debt
+        // transitioning through `UsageContentionDeferred` and subsequent
+        // `retry_cgroup_exec_debt_with_ops_full` BEFORE owner samples arrive
+        // MUST preserve unclassified status in `remote_unclassified_ns` (never
+        // prematurely attributing it to `cpu_user_ns`)!
+        {
+            let mut p = pcb.lock();
+            p.cgroup_id = 7;
+            p.cpu_quota_debt_cgid = 7;
+            p.cpu_quota_debt_ns = 2_000_000;
+            p.exec_ext_mut().reset();
+            p.exec_ext_mut().cpu_quota_unclassified_debt_ns = 2_000_000;
+            // First retry hits UsageContentionDeferred -> moves into cpu_usage_unclassified_debt_ns!
+            let st1 = retry_cgroup_exec_debt_with_ops_full(
+                &mut p,
+                12_000_000,
+                |_cg, _u, _us| panic!("must not call classified usage-only"),
+                |_cg, _u| true,
+                |_cg, _d, _ds, _now| panic!("must not call classified quota"),
+                |_cg, d, _now| {
+                    assert_eq!(d, 2_000_000);
+                    CpuQuotaStatus::UsageContentionDeferred
+                },
+            );
+            assert!(matches!(st1, CpuQuotaStatus::UsageContentionDeferred));
+            assert_eq!(p.exec_ext().cpu_usage_debt_ns, 2_000_000);
+            assert_eq!(p.exec_ext().cpu_usage_unclassified_debt_ns, 2_000_000);
+            assert_eq!(p.exec_ext().cpu_usage_sys_debt_ns, 0);
+            // Second retry repays usage-only unclassified -> transfers to remote_unclassified_ns!
+            let mut saw_unclass_usage = 0u64;
+            let st2 = retry_cgroup_exec_debt_with_ops_full(
+                &mut p,
+                13_000_000,
+                |_cg, _u, _us| panic!("must not call classified usage-only for unclassified debt"),
+                |_cg, u| {
+                    saw_unclass_usage = u;
+                    true
+                },
+                |_cg, _d, _ds, _now| panic!("no quota debt remains"),
+                |_cg, _d, _now| panic!("no quota debt remains"),
+            );
+            assert!(matches!(st2, CpuQuotaStatus::Allowed));
+            assert_eq!(saw_unclass_usage, 2_000_000);
+            assert_eq!(p.exec_ext().cpu_usage_debt_ns, 0);
+            assert_eq!(p.exec_ext().cpu_usage_unclassified_debt_ns, 0);
+            assert_eq!(p.exec_ext().remote_unclassified_cgid, 7);
+            assert_eq!(p.exec_ext().remote_unclassified_ns, 2_000_000);
+
+            // Case 6 (C5-m1): Mode-only debt with zero quota/usage debt MUST be
+            // attempted and tracked by `settle_or_capture_migration_debt_with_ops`!
+            p.exec_ext_mut().reset();
+            p.cpu_quota_debt_ns = 0;
+            p.exec_ext_mut().mode_debt_cgid = 0; // root cgroup succeeds immediately
+            p.exec_ext_mut().mode_debt_user_ns = 123_000;
+            p.exec_ext_mut().mode_debt_sys_ns = 45_000;
+            assert!(has_pending_cgroup_debt(&p));
+            let mig_mode = settle_or_capture_migration_debt_with_ops(
+                &mut p,
+                14_000_000,
+                |_cg, _u, _us| panic!("no usage debt"),
+                |_cg, _d, _ds, _now| panic!("no quota debt"),
+            );
+            assert!(!mig_mode.has_deferred_debt);
+            assert_eq!(p.exec_ext().mode_debt_user_ns, 0);
+            assert_eq!(p.exec_ext().mode_debt_sys_ns, 0);
+        }
 
         reset_deferred_cgroup_debt_for_test();
         crate::cgroup::reset_throttle_trackers_for_test();

@@ -4334,7 +4334,7 @@ pub(super) struct WaitChildRusage {
 impl WaitChildRusage {
     #[inline]
     pub(super) fn from_child_locked(child: &crate::process::Process) -> Self {
-        let self_s = child.sys_ticks as u64;
+        let self_s = child.sys_ticks_u64();
         let self_u = child.user_ticks();
         let (exited_u, exited_s) = child.thread_group.exited_member_ticks();
         let (cu, cs, cmaxrss) = child.thread_group.children_rusage();
@@ -4385,7 +4385,7 @@ impl WaitChildRusage {
             if let Some(arc) = slot {
                 let p = arc.lock();
                 if p.tgid == child_tgid && Arc::ptr_eq(&p.thread_group, &group) {
-                    let s = p.sys_ticks as u64;
+                    let s = p.sys_ticks_u64();
                     let u = p.user_ticks();
                     live_u = live_u.saturating_add(u);
                     live_s = live_s.saturating_add(s);

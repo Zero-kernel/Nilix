@@ -337,9 +337,15 @@ where
     R: FnMut(u64, &mut [u8]) -> Result<(), ()>,
     W: FnMut(u64, &[u8]) -> Result<(), ()>,
 {
-    let cpu_bytes = cur_cpu.to_ne_bytes();
-    write_user(rseq_addr, &cpu_bytes).map_err(|()| RseqFixupError::UserAccessFault)?;
-    write_user(rseq_addr + 4, &cpu_bytes).map_err(|()| RseqFixupError::UserAccessFault)?;
+    let mut cpu_pair = [0u8; 8];
+    cpu_pair[0..4].copy_from_slice(&cur_cpu.to_ne_bytes());
+    cpu_pair[4..8].copy_from_slice(&cur_cpu.to_ne_bytes());
+    write_user(rseq_addr, &cpu_pair).map_err(|()| RseqFixupError::UserAccessFault)?;
+    // Offsets 20 (`node_id`) and 24 (`mm_cid`) fit inside every valid `rseq_len >= 32`.
+    let mut node_cid = [0u8; 8];
+    node_cid[0..4].copy_from_slice(&0u32.to_ne_bytes());
+    node_cid[4..8].copy_from_slice(&cur_cpu.to_ne_bytes());
+    write_user(rseq_addr + 20, &node_cid).map_err(|()| RseqFixupError::UserAccessFault)?;
 
     // Check `rseq.flags` (offset 16): Linux 6.x rejects deprecated/unknown flags.
     let mut rseq_flags_bytes = [0u8; 4];
@@ -1045,7 +1051,14 @@ mod modern_syscall_tests {
         const SIG: u32 = 0x5305_3053;
 
         let rseq_mem = core::cell::RefCell::new([0u8; 32]);
-        rseq_mem.borrow_mut()[8..16].copy_from_slice(&CS_ADDR.to_ne_bytes());
+        {
+            let mut m = rseq_mem.borrow_mut();
+            m[0..4].copy_from_slice(&0x1111_1111u32.to_ne_bytes());
+            m[4..8].copy_from_slice(&0x2222_2222u32.to_ne_bytes());
+            m[8..16].copy_from_slice(&CS_ADDR.to_ne_bytes());
+            m[20..24].copy_from_slice(&0xDEAD_BEEFu32.to_ne_bytes());
+            m[24..28].copy_from_slice(&99u32.to_ne_bytes());
+        }
 
         let mut cs_mem = [0u8; 32];
         cs_mem[8..16].copy_from_slice(&START_IP.to_ne_bytes());
@@ -1133,10 +1146,30 @@ mod modern_syscall_tests {
         );
         assert_eq!(res2, Ok(true));
         assert_eq!(rip, ABORT_IP);
-        assert_eq!(
-            u64::from_ne_bytes(rseq_mem.borrow()[8..16].try_into().unwrap()),
-            0
-        );
+        {
+            let m = rseq_mem.borrow();
+            assert_eq!(
+                u32::from_ne_bytes(m[0..4].try_into().unwrap()),
+                2,
+                "cpu_id_start"
+            );
+            assert_eq!(u32::from_ne_bytes(m[4..8].try_into().unwrap()), 2, "cpu_id");
+            assert_eq!(
+                u64::from_ne_bytes(m[8..16].try_into().unwrap()),
+                0,
+                "rseq_cs cleared"
+            );
+            assert_eq!(
+                u32::from_ne_bytes(m[20..24].try_into().unwrap()),
+                0,
+                "node_id"
+            );
+            assert_eq!(
+                u32::from_ne_bytes(m[24..28].try_into().unwrap()),
+                2,
+                "mm_cid"
+            );
+        }
 
         // Phase 3: permanently wrong signature -> `InvalidAbi` (fatal SIGSEGV)
         // without clearing `rseq_cs` or mutating `rip`.

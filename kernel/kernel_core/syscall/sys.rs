@@ -1399,7 +1399,7 @@ fn thread_group_user_sys_ticks_total(
         if let Some(proc_arc) = slot {
             let p = proc_arc.lock();
             if p.tgid == tgid {
-                let s = p.sys_ticks as u64;
+                let s = p.sys_ticks_u64();
                 let u = p.user_ticks();
                 user_total = user_total.saturating_add(u);
                 sys_total = sys_total.saturating_add(s);
@@ -1433,7 +1433,7 @@ pub(super) fn sys_getrusage(
                 let mm_peak = p.mm.lock().sample_hiwater_rss();
                 p.thread_group.record_exit_maxrss_kb(mm_peak);
                 let maxrss = p.thread_group.exit_maxrss_kb() as i64;
-                let s = p.sys_ticks as u64;
+                let s = p.sys_ticks_u64();
                 let u = p.user_ticks();
                 // Load `members()` (Acquire) BEFORE reading `exited_member_ticks()` so
                 // any worker that finished `cleanup_zombie_inner` (which adds its ticks
@@ -1458,7 +1458,7 @@ pub(super) fn sys_getrusage(
                     let mm_peak = p.mm.lock().sample_hiwater_rss();
                     p.thread_group.record_exit_maxrss_kb(mm_peak);
                     let maxrss = p.thread_group.exit_maxrss_kb() as i64;
-                    let s = p.sys_ticks as u64;
+                    let s = p.sys_ticks_u64();
                     let u = p.user_ticks();
                     let single_member = p.thread_group.members() <= 1;
                     let (eu, es) = p.thread_group.exited_member_ticks();
@@ -1629,7 +1629,7 @@ pub(super) fn sys_times_on_cpu(cpu: usize, pid: ProcessId, buf_ptr: *mut u8) -> 
     if !buf_ptr.is_null() {
         let (tgid, self_u, self_s, single_member, exited_u, exited_s, cu, cs, group) =
             crate::process::with_current_process_locked_on_cpu(cpu, pid, |p| {
-                let s = p.sys_ticks as u64;
+                let s = p.sys_ticks_u64();
                 let u = p.user_ticks();
                 let single_member = p.thread_group.members() <= 1;
                 let (eu, es) = p.thread_group.exited_member_ticks();
@@ -1649,7 +1649,7 @@ pub(super) fn sys_times_on_cpu(cpu: usize, pid: ProcessId, buf_ptr: *mut u8) -> 
             .or_else(|| {
                 crate::process::with_process_ref(pid, |proc_arc| {
                     let p = proc_arc.lock();
-                    let s = p.sys_ticks as u64;
+                    let s = p.sys_ticks_u64();
                     let u = p.user_ticks();
                     let single_member = p.thread_group.members() <= 1;
                     let (eu, es) = p.thread_group.exited_member_ticks();
@@ -1702,7 +1702,7 @@ pub(super) fn sys_times(buf_ptr: *mut u8) -> SyscallResult {
         let (tgid, self_u, self_s, single_member, exited_u, exited_s, cu, cs, group) =
             crate::process::with_process_ref(pid, |proc_arc| {
                 let p = proc_arc.lock();
-                let s = p.sys_ticks as u64;
+                let s = p.sys_ticks_u64();
                 let u = p.user_ticks();
                 let single_member = p.thread_group.members() <= 1;
                 let (eu, es) = p.thread_group.exited_member_ticks();
@@ -2631,15 +2631,22 @@ pub(super) fn sys_sched_rr_get_interval(pid: i32, tp: *mut u8) -> SyscallResult 
             )
         };
         let now_tick = crate::time::get_ticks();
-        // Linux 6.12 includes `SCHED_IDLE` in `fair_sched_class` (weight = 3);
-        // exclude parked/sleeping/stopped/blocked tasks even while `on_cpu`
-        // remains set across an in-place `hlt` wait (B-M3-01 / A4-MINOR-03).
-        let self_load = if t.is_runnable_fair_load_contributor(now_tick) {
-            t.eevdf.weight.max(1)
-        } else {
-            0
-        };
-        (t.sched_policy, slice, t.last_cpu as usize, self_load)
+        let rt_now_ns = crate::sched_policy::rt_clock_now_ns(
+            crate::time::monotonic_ns(),
+            now_tick.saturating_mul(1_000_000),
+        );
+        let target_cpu = t.last_cpu as usize;
+        // Linux 6.12 includes `SCHED_IDLE` in `fair_sched_class` (weight = 3)
+        // and active PI-boosted Fair/Idle tasks running in Fair fallback during
+        // RT throttling; exclude parked/sleeping/stopped/blocked tasks even
+        // while `on_cpu` remains set across an in-place `hlt` wait (A5-MINOR-04).
+        let self_load =
+            if t.is_runnable_fair_load_contributor_on_cpu(target_cpu, now_tick, rt_now_ns) {
+                t.eevdf.weight.max(1)
+            } else {
+                0
+            };
+        (t.sched_policy, slice, target_cpu, self_load)
     };
     let (tv_sec, tv_nsec): (i64, i64) = match policy {
         SCHED_FIFO | SCHED_DEADLINE => (0, 0),

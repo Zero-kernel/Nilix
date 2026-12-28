@@ -9108,6 +9108,19 @@ pub struct ExecAcctExt {
     /// Portion (`<= cpu_quota_debt_ns`) of `Process::cpu_quota_debt_ns` accrued
     /// by a contended remote settlement awaiting owner-side mode classification.
     pub cpu_quota_unclassified_debt_ns: u64,
+    /// Portion (`<= cpu_usage_debt_ns`) of `cpu_usage_debt_ns` accrued by a
+    /// contended remote settlement awaiting owner-side mode classification
+    /// (A5-MINOR-02 / B5-01 / C5-M2).
+    pub cpu_usage_unclassified_debt_ns: u64,
+    /// Full 64-bit kernel-mode CPU ticks (`1 ms` per tick) mirroring and
+    /// extending `Process::sys_ticks: u32` without saturating at 49.71 days
+    /// (B5-M04).
+    pub sys_ticks_u64: u64,
+    /// Last `cgroup::cpu_weight_generation()` reflected in `eevdf.weight`,
+    /// enabling exact split accounting across live `cpu.weight` publication
+    /// boundaries even if an owner ticks before the subtree sweep reaches its
+    /// PCB (A5-MAJOR-02 / B5-04).
+    pub weight_gen: u64,
 }
 
 impl ExecAcctExt {
@@ -9125,6 +9138,9 @@ impl ExecAcctExt {
             mode_debt_user_ns: 0,
             mode_debt_sys_ns: 0,
             cpu_quota_unclassified_debt_ns: 0,
+            cpu_usage_unclassified_debt_ns: 0,
+            sys_ticks_u64: 0,
+            weight_gen: 0,
         }
     }
 
@@ -13872,21 +13888,22 @@ impl Process {
         };
     }
 
-    /// Recompute cached EEVDF load weight from current policy, nice, and hierarchical cgroup weight.
-    ///
-    /// Preserves the last validated effective weight if `CGROUP_REGISTRY` is
-    /// transiently contended rather than substituting neutral weight 100.
+    /// Apply a pre-resolved hierarchical cgroup `cpu.weight` scale (`cg_scale`)
+    /// and generation stamp (`weight_gen`), updating `eevdf.weight`, `slice_ns`,
+    /// and placed Fair/Idle residual `vdeadline` without touching `CGROUP_REGISTRY`
+    /// under the PCB lock (A5-MAJOR-02 / B5-04 / C5-M1).
     #[inline]
-    pub fn refresh_eevdf_weight(&mut self) {
+    pub fn apply_eevdf_weight_scale(&mut self, cg_scale: u64, weight_gen: u64) {
         let old_weight = self.eevdf.weight;
         let old_slice = self.eevdf.slice_ns;
-        if let Some(cg_scale) = crate::cgroup::try_effective_cpu_weight_scale(self.cgroup_id) {
-            let weight = crate::sched_policy::effective_fair_weight(
-                self.sched_policy,
-                self.nice.clamp(-20, 19) as i8,
-                cg_scale,
-            );
-            self.eevdf.update_weight(weight);
+        let weight = crate::sched_policy::effective_fair_weight(
+            self.sched_policy,
+            self.nice.clamp(-20, 19) as i8,
+            cg_scale,
+        );
+        self.eevdf.update_weight(weight);
+        if weight_gen != 0 {
+            self.exec_ext_mut().weight_gen = weight_gen;
         }
         let base_slice = crate::sched_policy::uclamp_adjusted_slice_ns(
             crate::sched_policy::DEFAULT_SLICE_NS,
@@ -13906,6 +13923,63 @@ impl Process {
         }
     }
 
+    /// Recompute cached EEVDF load weight from current policy, nice, and hierarchical cgroup weight.
+    ///
+    /// Preserves the last validated effective weight if `CGROUP_REGISTRY` is
+    /// transiently contended rather than substituting neutral weight 100.
+    #[inline]
+    pub fn refresh_eevdf_weight(&mut self) {
+        let gen_before = crate::cgroup::cpu_weight_generation();
+        if let Some(cg_scale) = crate::cgroup::try_effective_cpu_weight_scale(self.cgroup_id) {
+            self.apply_eevdf_weight_scale(cg_scale, gen_before);
+            return;
+        }
+        let old_slice = self.eevdf.slice_ns;
+        let base_slice = crate::sched_policy::uclamp_adjusted_slice_ns(
+            crate::sched_policy::DEFAULT_SLICE_NS,
+            self.sched_util_min,
+            self.sched_util_max,
+        );
+        self.eevdf.slice_ns = self.eevdf.adaptive_slice_ns(base_slice);
+        if self.eevdf.slice_ns != old_slice
+            && matches!(
+                crate::sched_policy::classify_task(self.sched_policy, false),
+                crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
+            )
+            && !self.eevdf.needs_vruntime_place
+        {
+            self.eevdf.slice_remaining_ns = self.eevdf.slice_remaining_ns.min(self.eevdf.slice_ns);
+            self.eevdf.recompute_vdeadline_for_remaining();
+        }
+    }
+
+    /// Full 64-bit kernel-mode CPU ticks (`1 ms` per tick), never saturating at
+    /// `u32::MAX` (49.71 days) while remaining backwards-compatible with direct
+    /// `self.sys_ticks` writes in unit tests (B5-M04).
+    #[inline]
+    pub fn sys_ticks_u64(&self) -> u64 {
+        self.exec_ext().sys_ticks_u64.max(self.sys_ticks as u64)
+    }
+
+    /// Increment kernel-mode CPU ticks in full 64-bit precision, mirroring the
+    /// saturating `u32` prefix into `self.sys_ticks` for legacy field readers.
+    #[inline]
+    pub fn add_sys_ticks(&mut self, delta: u64) {
+        if delta == 0 {
+            return;
+        }
+        let next = self.sys_ticks_u64().saturating_add(delta);
+        self.exec_ext_mut().sys_ticks_u64 = next;
+        self.sys_ticks = next.min(u32::MAX as u64) as u32;
+    }
+
+    /// Zero both `sys_ticks` and its 64-bit extension `sys_ticks_u64`.
+    #[inline]
+    pub fn reset_sys_ticks(&mut self) {
+        self.sys_ticks = 0;
+        self.exec_ext_mut().sys_ticks_u64 = 0;
+    }
+
     /// Monotonically non-decreasing published user CPU ticks (1 ms per tick).
     ///
     /// Excludes `remote_unclassified_ticks` until owner-side tick-sample
@@ -13915,21 +13989,34 @@ impl Process {
     #[inline]
     pub fn user_ticks(&self) -> u64 {
         self.cpu_time
-            .saturating_sub(self.sys_ticks as u64)
+            .saturating_sub(self.sys_ticks_u64())
             .saturating_sub(self.remote_unclassified_ticks as u64)
     }
 
     /// True iff `self` currently contributes runnable Fair or `SCHED_IDLE` load
-    /// for Linux 6.12 `sched_rr_get_interval(2)` (`fair_sched_class` parity).
+    /// on `cpu_id` at `(now_tick, rt_now_ns)` for Linux 6.12
+    /// `sched_rr_get_interval(2)` (`fair_sched_class` parity).
     ///
-    /// Explicitly excludes physically parked (`ExecClockState::Parked`),
-    /// sleeping, stopped, logically blocked, and terminal tasks even while
-    /// `on_cpu` remains set across an in-place `hlt` wait (A4-MINOR-03).
+    /// Uses `dispatch_class(sched_policy, sched_class, cpu_id, rt_now_ns)` so
+    /// active PI-boosted Fair/Idle tasks running in Fair fallback during RT
+    /// bandwidth throttling ARE counted, while physically parked, sleeping,
+    /// stopped, blocked, and terminal tasks are strictly excluded (A5-MINOR-04).
     #[inline]
-    pub fn is_runnable_fair_load_contributor(&self, now_tick: u64) -> bool {
-        if !matches!(
+    pub fn is_runnable_fair_load_contributor_on_cpu(
+        &self,
+        cpu_id: usize,
+        now_tick: u64,
+        rt_now_ns: u64,
+    ) -> bool {
+        let eff_class = crate::sched_policy::dispatch_class(
+            self.sched_policy,
             self.sched_class(),
-            crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
+            cpu_id,
+            rt_now_ns,
+        );
+        if !matches!(
+            eff_class,
+            Some(crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle)
         ) {
             return false;
         }
@@ -13950,6 +14037,17 @@ impl Process {
         }
         self.on_cpu.load(Ordering::Acquire)
             || matches!(self.state, ProcessState::Running | ProcessState::Ready)
+    }
+
+    /// Convenience wrapper evaluating [`is_runnable_fair_load_contributor_on_cpu`]
+    /// on `self.last_cpu` using live monotonic/tick clocks.
+    #[inline]
+    pub fn is_runnable_fair_load_contributor(&self, now_tick: u64) -> bool {
+        let rt_now_ns = crate::sched_policy::rt_clock_now_ns(
+            crate::time::monotonic_ns(),
+            now_tick.saturating_mul(1_000_000),
+        );
+        self.is_runnable_fair_load_contributor_on_cpu(self.last_cpu as usize, now_tick, rt_now_ns)
     }
 
     /// Arm this task's execution clock at explicit `(now_mono_ns, now_budget_ns)`
@@ -14150,7 +14248,8 @@ impl Process {
                         return Ok(false);
                     }
                     let may_change_class = non_native_rt
-                        && (old_class == crate::sched_policy::SchedClass::RealTime
+                        && (self.exec_ext().exec_pi_fallback_until_ns != 0
+                            || old_class == crate::sched_policy::SchedClass::RealTime
                             || priority.donates_rt());
                     if may_change_class {
                         let _ =
@@ -14168,9 +14267,14 @@ impl Process {
                         let additional = 1 + usize::from(self.pi_boost_reservation.is_some());
                         self.pi_boosts.try_reserve(additional).map_err(|_| ())?;
                     }
+                    // Always settle BEFORE mutating `pi_boosts` or calling
+                    // `refresh_pi_fallback_exec_state` whenever non-native RT
+                    // fallback or RT class is active — even when inserting a
+                    // second RT donation key while already RT (A5-MAJOR-01 / B5-05).
                     if non_native_rt
-                        && priority.donates_rt()
-                        && old_class != crate::sched_policy::SchedClass::RealTime
+                        && (self.exec_ext().exec_pi_fallback_until_ns != 0
+                            || old_class == crate::sched_policy::SchedClass::RealTime
+                            || priority.donates_rt())
                     {
                         let _ =
                             settle_exec_for_sched_param_locked_at(self, now_mono_ns, now_budget_ns);
@@ -14185,9 +14289,12 @@ impl Process {
             None => {
                 self.cancel_pi_boost_reservation(&key);
                 if self.pi_boosts.contains_key(&key) {
-                    // Settle local PI-boosted RT execution BEFORE removing the
-                    // donation so boosted work reaches the local RT bandwidth window.
-                    if non_native_rt && old_class == crate::sched_policy::SchedClass::RealTime {
+                    // Settle local PI-boosted RT / fallback execution BEFORE removing
+                    // the donation so boosted work reaches the exact window.
+                    if non_native_rt
+                        && (self.exec_ext().exec_pi_fallback_until_ns != 0
+                            || old_class == crate::sched_policy::SchedClass::RealTime)
+                    {
                         let _ =
                             settle_exec_for_sched_param_locked_at(self, now_mono_ns, now_budget_ns);
                     }
@@ -24295,19 +24402,9 @@ pub fn take_cgroup_debts_locked(proc: &mut Process) -> CgroupDebtSnapshot {
     let ext = proc.exec_ext_mut();
     let unclassified_quota = ext.cpu_quota_unclassified_debt_ns.min(quota_ns);
     let base_quota_sys = ext.cpu_quota_sys_debt_ns.min(quota_ns);
-    let extra_quota_sys = if unclassified_quota > 0 && eff_sys_samples > 0 {
-        crate::sched_policy::compute_exec_sys_ns(
-            unclassified_quota,
-            TICK_NS,
-            peek_user,
-            eff_sys_samples,
-        )
-    } else {
-        0
-    };
-    let quota_sys_ns = base_quota_sys.saturating_add(extra_quota_sys).min(quota_ns);
     let usage_ns = ext.cpu_usage_debt_ns;
-    let usage_sys_ns = ext.cpu_usage_sys_debt_ns.min(usage_ns);
+    let unclassified_usage = ext.cpu_usage_unclassified_debt_ns.min(usage_ns);
+    let base_usage_sys = ext.cpu_usage_sys_debt_ns.min(usage_ns);
 
     let mode_cgid = ext.mode_debt_cgid;
     let mode_user_ns = ext.mode_debt_user_ns;
@@ -24315,14 +24412,25 @@ pub fn take_cgroup_debts_locked(proc: &mut Process) -> CgroupDebtSnapshot {
 
     let remote_cgid = ext.remote_unclassified_cgid;
     let remote_ns = ext.remote_unclassified_ns;
+
+    // Allocate `(peek_user, eff_sys_samples)` ONCE across all unclassified
+    // buckets so a mixed sample budget is never double-counted across
+    // `remote_unclassified_ns`, `cpu_quota_unclassified_debt_ns`, and
+    // `cpu_usage_unclassified_debt_ns` (A5-MINOR-01 / B5-01 / B5-02 / C5-M3).
+    let (remote_sys_alloc, extra_quota_sys, extra_usage_sys) =
+        crate::sched_policy::allocate_mode_sys_ns_across_three(
+            remote_ns,
+            unclassified_quota,
+            unclassified_usage,
+            TICK_NS,
+            peek_user,
+            eff_sys_samples,
+        );
+    let quota_sys_ns = base_quota_sys.saturating_add(extra_quota_sys).min(quota_ns);
+    let usage_sys_ns = base_usage_sys.saturating_add(extra_usage_sys).min(usage_ns);
     let (remote_mode_cgid, remote_mode_user_ns, remote_mode_sys_ns) = if remote_ns > 0 {
-        let sys_ns = if eff_sys_samples > 0 {
-            crate::sched_policy::compute_exec_sys_ns(remote_ns, TICK_NS, peek_user, eff_sys_samples)
-        } else {
-            0
-        };
-        let user_ns = remote_ns.saturating_sub(sys_ns);
-        (remote_cgid, user_ns, sys_ns)
+        let user_ns = remote_ns.saturating_sub(remote_sys_alloc);
+        (remote_cgid, user_ns, remote_sys_alloc)
     } else {
         (0, 0, 0)
     };
@@ -24331,6 +24439,7 @@ pub fn take_cgroup_debts_locked(proc: &mut Process) -> CgroupDebtSnapshot {
     ext.cpu_quota_unclassified_debt_ns = 0;
     ext.cpu_usage_debt_ns = 0;
     ext.cpu_usage_sys_debt_ns = 0;
+    ext.cpu_usage_unclassified_debt_ns = 0;
     ext.mode_debt_cgid = 0;
     ext.mode_debt_user_ns = 0;
     ext.mode_debt_sys_ns = 0;
@@ -24469,12 +24578,15 @@ pub fn settle_self_exec_locked(
     settle_self_exec_locked_at(proc, cpu_id, now_mono_ns, now_budget_ns, disarm_mode);
 }
 
-/// Deterministic-timestamp core of [`settle_exec_for_sched_param_locked`].
-pub fn settle_exec_for_sched_param_locked_at(
+/// Deterministic-timestamp core of [`settle_exec_for_sched_param_locked`]
+/// returning full [`crate::sched_policy::RemoteSettleOutcome`] so remote callers
+/// (e.g. live `cpu.weight` subtree updates) propagate RR/CBS/Fair/RT/quota
+/// reschedule kicks to the owning CPU after dropping PCB locks (A5-MAJOR-03).
+pub fn settle_exec_for_sched_param_locked_at_with_outcome(
     proc: &mut Process,
     now_mono_ns: u64,
     now_budget_ns: u64,
-) -> Option<usize> {
+) -> Option<crate::sched_policy::RemoteSettleOutcome> {
     if !proc.on_cpu.load(Ordering::Acquire) {
         return None;
     }
@@ -24488,7 +24600,7 @@ pub fn settle_exec_for_sched_param_locked_at(
         );
         None
     } else {
-        crate::sched_policy::settle_remote_exec_locked(
+        crate::sched_policy::settle_remote_exec_locked_with_outcome(
             proc,
             now_mono_ns,
             now_budget_ns,
@@ -24496,6 +24608,16 @@ pub fn settle_exec_for_sched_param_locked_at(
             false,
         )
     }
+}
+
+/// Deterministic-timestamp core of [`settle_exec_for_sched_param_locked`].
+pub fn settle_exec_for_sched_param_locked_at(
+    proc: &mut Process,
+    now_mono_ns: u64,
+    now_budget_ns: u64,
+) -> Option<usize> {
+    settle_exec_for_sched_param_locked_at_with_outcome(proc, now_mono_ns, now_budget_ns)
+        .map(|o| o.owner_cpu)
 }
 
 /// Settle active execution on `proc` (whether executing locally on this CPU OR
@@ -32983,13 +33105,15 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let returned = proc.return_claimed_signals(u64::MAX);
             let chosen = core::mem::take(&mut proc.shared_chosen);
             let released = returned | chosen;
-            // Fold per-thread CPU ticks, signal/core flags, and leader exit
-            // metadata into `ThreadGroup` strictly BEFORE `leave_live()`
-            // (`AcqRel`) so whichever sibling observes `last_live == true`
-            // sees complete group-level accounting data.
-            let self_s = proc.sys_ticks as u64;
-            let self_u = proc.user_ticks();
-            proc.thread_group.record_acct_member_ticks(self_u, self_s);
+            // Settle and disarm active on-CPU execution BEFORE snapshotting
+            // per-thread CPU ticks into `ThreadGroup::record_acct_member_ticks`
+            // and calling `leave_live()` so `acct(2)` records include any final
+            // tick boundary or resolved remote ticks (B5-M01).
+            settle_self_exec_locked(&mut proc, crate::sched_policy::ExecDisarmMode::Disarm);
+            let pre_leave_s = proc.sys_ticks_u64();
+            let pre_leave_u = proc.user_ticks();
+            proc.thread_group
+                .record_acct_member_ticks(pre_leave_u, pre_leave_s);
             fold_member_exit_signal_and_leader_locked(&proc, pid, exit_code, false);
             // G8: leave the live set exactly once. A leader that exits
             // before its last thread keeps its PID-namespace identity (its tgid
@@ -33052,6 +33176,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 crate::time::monotonic_ns(),
                 crate::time::get_ticks().saturating_mul(1_000_000),
             );
+            if last_live {
+                let extra_s = proc.sys_ticks_u64().saturating_sub(pre_leave_s);
+                let extra_u = proc.user_ticks().saturating_sub(pre_leave_u);
+                if extra_u != 0 || extra_s != 0 {
+                    proc.thread_group.record_acct_member_ticks(extra_u, extra_s);
+                }
+            }
             parent_pid = proc.ppid;
             vfork_parent = proc.vfork_parent.take();
             let detached_tracer_pid = proc.tracer_pid.take();
@@ -33218,7 +33349,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 None
             };
             detached_tracer = tracer_handoff_meta.map(|(tpid, tgen)| {
-                let self_s = proc.sys_ticks as u64;
+                let self_s = proc.sys_ticks_u64();
                 let self_u = proc.user_ticks();
                 let (rep_u, rep_s, rep_maxrss) = if proc.tgid == pid {
                     let (eu, es) = proc.thread_group.exited_member_ticks();
@@ -33831,7 +33962,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                             && p.state != ProcessState::Terminated
                             && Arc::ptr_eq(&p.thread_group, &own_group)
                         {
-                            let s = p.sys_ticks as u64;
+                            let s = p.sys_ticks_u64();
                             let u = p.user_ticks();
                             live_u = live_u.saturating_add(u);
                             live_s = live_s.saturating_add(s);
@@ -37205,7 +37336,7 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
                         let cpuset_id = proc.cpuset_id;
                         let group = Arc::clone(&proc.thread_group);
                         if tgid != reaped_pid {
-                            let s = proc.sys_ticks as u64;
+                            let s = proc.sys_ticks_u64();
                             let u = proc.user_ticks();
                             group.record_exited_member_ticks(u, s);
                         }
@@ -37275,7 +37406,7 @@ fn cleanup_zombie_inner(pid: ProcessId, expected_generation: Option<u64>) {
                         let cpuset_id = proc.cpuset_id;
                         let group = Arc::clone(&proc.thread_group);
                         if tgid != reaped_pid {
-                            let s = proc.sys_ticks as u64;
+                            let s = proc.sys_ticks_u64();
                             let u = proc.user_ticks();
                             group.record_exited_member_ticks(u, s);
                         }
