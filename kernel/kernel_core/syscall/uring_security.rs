@@ -184,7 +184,11 @@ fn current_has_root_cap(cap_bit: u32) -> Result<bool, SyscallError> {
         let proc = process.lock();
         let creds_arc = proc.shared_credentials();
         let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-        Ok(proc.user_ns.is_root() && creds.has_cap(cap_bit))
+        let ok = proc.user_ns.is_root() && creds.has_cap(cap_bit);
+        if ok {
+            proc.thread_group.mark_acct_su();
+        }
+        Ok(ok)
     })
     .ok_or(SyscallError::ESRCH)?
 }

@@ -4605,9 +4605,15 @@ impl RamFsInode {
         &self,
         data_in: &[u8],
         direct_align: Option<usize>,
+        eof_align: Option<u64>,
     ) -> Result<(usize, u64), FsError> {
         if let Some(align) = direct_align {
             if !data_in.is_empty() && !data_in.len().is_multiple_of(align) {
+                return Err(FsError::Invalid);
+            }
+        }
+        if let Some(align) = eof_align {
+            if align == 0 {
                 return Err(FsError::Invalid);
             }
         }
@@ -4624,6 +4630,11 @@ impl RamFsInode {
                     if let Some(align) = direct_align {
                         if !data_in.is_empty() && !off.is_multiple_of(align as u64) {
                             return Err(FsError::Invalid);
+                        }
+                    }
+                    if let Some(align) = eof_align {
+                        if !data_in.is_empty() && !off.is_multiple_of(align) {
+                            return Err(FsError::Io);
                         }
                     }
                     if !data_in.is_empty() && self.swapped_pages.load(Ordering::Acquire) > 0 {
@@ -5917,11 +5928,33 @@ impl Inode for RamFsInode {
 
     // Atomic append write with inode-level serialization
     fn append_write(&self, data_in: &[u8]) -> Result<(usize, u64), FsError> {
-        self.append_write_inner(data_in, None)
+        self.append_write_inner(data_in, None, None)
+    }
+
+    fn append_write_aligned(&self, data_in: &[u8], align: u64) -> Result<(usize, u64), FsError> {
+        self.append_write_inner(data_in, None, Some(align))
     }
 
     fn append_write_direct(&self, data: &[u8], _sync: bool) -> Result<(usize, u64), FsError> {
-        self.append_write_inner(data, self.direct_io_align())
+        self.append_write_inner(data, self.direct_io_align(), None)
+    }
+
+    fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {
+        if let Some(ref seal_lock) = self.memfd_seals {
+            let seals = seal_lock.lock().seals;
+            if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_GROW) != 0 {
+                return Err(FsError::PermDenied);
+            }
+        }
+        let NodeKind::File { state: state_lock } = &self.kind else {
+            return Err(FsError::PermDenied);
+        };
+        let cur_len = state_lock.read().len();
+        let required = cur_len.checked_add(record_len).ok_or(FsError::Invalid)?;
+        if required > i64::MAX as u64 {
+            return Err(FsError::Invalid);
+        }
+        Ok(())
     }
 
     fn truncate(&self, len: u64) -> Result<(), FsError> {
@@ -6966,6 +6999,10 @@ impl FileSystem for RamFs {
     }
 
     fn supports_overlay_upper(&self) -> bool {
+        true
+    }
+
+    fn supports_acct_target(&self) -> bool {
         true
     }
 

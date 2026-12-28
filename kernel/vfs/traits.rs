@@ -255,6 +255,19 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Whether regular files on this filesystem support BSD process accounting
+    /// (`acct(2)`) atomic record appends without depending on a userspace
+    /// daemon or synthetic pseudo-filesystem control node.
+    fn supports_acct_target(&self) -> bool {
+        false
+    }
+
+    /// Maximum representable regular-file byte length for accounting target
+    /// appendability preflight (defaults to `i64::MAX`).
+    fn max_acct_file_size(&self) -> u64 {
+        i64::MAX as u64
+    }
+
     /// Returns true if this filesystem is mounted on a loop block device (or a
     /// partition of a loop block device), used to reject recursive loop-on-loop
     /// attachment.
@@ -1179,6 +1192,35 @@ pub trait Inode: Send + Sync {
     /// `O_SYNC`/`O_DSYNC`; defaults to synchronous `append_write`.
     fn append_write_buffered(&self, data: &[u8]) -> Result<(usize, u64), FsError> {
         self.append_write(data)
+    }
+
+    /// Atomic record-aligned append write primitive for BSD process accounting
+    /// (`acct(2)`): checks `eof % align == 0` and appends `data` under the same
+    /// inode-level serialization lock as ordinary append and truncate,
+    /// returning `Err(FsError::Io)` if EOF is misaligned.
+    fn append_write_aligned(&self, data: &[u8], align: u64) -> Result<(usize, u64), FsError> {
+        let _ = (data, align);
+        Err(FsError::NotSupported)
+    }
+
+    /// Buffered variant of [`Self::append_write_aligned`]; defaults to
+    /// [`Self::append_write_aligned`].
+    fn append_write_buffered_aligned(
+        &self,
+        data: &[u8],
+        align: u64,
+    ) -> Result<(usize, u64), FsError> {
+        self.append_write_aligned(data, align)
+    }
+
+    /// Non-mutating pre-check for BSD process accounting (`acct(2)`): rejects
+    /// deterministic append failures (immutable flags, unsupported write
+    /// layouts, memfd write/grow seals, or file-size limits that cannot fit
+    /// another `record_len`-byte record) before installing a new target or
+    /// performing OverlayFS copy-up.
+    fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {
+        let _ = record_len;
+        Ok(())
     }
 
     /// Flush any in-memory buffered writes belonging to this inode to its
@@ -3115,13 +3157,18 @@ impl Clone for FileHandle {
 
 /// Opaque VFS target object captured by FD-reporting `fanotify(7)` events so
 /// `read(fanotify_fd)` can materialize a real read-only `FileDescriptor`.
+///
+/// `_charge` is declared last so the inner `Mount` and `Inode` references drop
+/// before releasing the `HeapClass::Vfs` charge back to the heap admission ledger.
 pub(crate) struct FanotifyObjectRef {
     pub(crate) mount: Arc<crate::path::Mount>,
     pub(crate) inode: Arc<dyn Inode>,
+    _charge: mm::HeapCharge,
 }
 
-/// Fallibly box a `(Mount, Inode)` pair for fanotify FD delivery.
-/// Returns `None` when no watches are active or on allocation failure.
+/// Fallibly box a `(Mount, Inode)` pair for fanotify FD delivery with an
+/// explicit lifetime-matched `HeapClass::Vfs` charge.
+/// Returns `None` when no watches are active or on admission/allocation failure.
 #[inline]
 pub(crate) fn make_fanotify_object(
     mount: &Arc<crate::path::Mount>,
@@ -3130,11 +3177,17 @@ pub(crate) fn make_fanotify_object(
     if !kernel_core::fs_notify::has_active_watches() {
         return None;
     }
+    let bytes = mm::arc_charge_bytes::<FanotifyObjectRef>().ok()?;
+    let charge = mm::try_reserve_heap(mm::HeapClass::Vfs, bytes)
+        .ok()?
+        .commit()
+        .ok()?;
     let obj = Arc::try_new(FanotifyObjectRef {
         mount: Arc::clone(mount),
         inode: inode
             .persistent_inode()
             .unwrap_or_else(|| Arc::clone(inode)),
+        _charge: charge,
     })
     .ok()?;
     Some(obj as Arc<dyn Any + Send + Sync>)
@@ -3608,6 +3661,51 @@ impl FileHandle {
 
     pub fn write_nonatomic(&self, data: &[u8]) -> Result<usize, FsError> {
         self.write_with_atomicity(data, false)
+    }
+
+    /// Atomically verify `eof % align == 0` and append `data` under the
+    /// inode's append serialization lock (no TOCTOU between size check and
+    /// write). Used by BSD process accounting (`acct(2)`).
+    pub fn append_aligned(&self, data: &[u8], align: u64) -> Result<usize, FsError> {
+        let flags = self.flags();
+        if !flags.is_writable() {
+            return Err(FsError::BadFd);
+        }
+        if !self.is_special_cached() && self.pinned_mount().is_some_and(|m| m.is_readonly()) {
+            return Err(FsError::ReadOnly);
+        }
+        if self.is_active_swap_inode() {
+            return Err(FsError::Busy);
+        }
+        if !flags.is_append() || !self.seekable || self.fuse_open_handle().is_some() {
+            return Err(FsError::PermDenied);
+        }
+        if align == 0 {
+            return Err(FsError::Invalid);
+        }
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let sync = flags.is_sync();
+        let _pos_guard = self.offset.lock_pos();
+        let (n, final_offset) = if sync {
+            self.inode.append_write_aligned(data, align)?
+        } else {
+            self.inode.append_write_buffered_aligned(data, align)?
+        };
+        *self.offset.lock() = final_offset;
+        drop(_pos_guard);
+        if n > 0 {
+            maybe_clear_setid_on_modify(&self.inode);
+            crate::manager::operations::invalidate_exec_image_cache_ino(self.inode.ino());
+            emit_file_io_notify(
+                &self.inode,
+                &self.offset,
+                self.flags,
+                kernel_core::fs_notify::IN_MODIFY,
+            );
+        }
+        Ok(n)
     }
 
     fn write_with_atomicity(&self, data: &[u8], atomic_small: bool) -> Result<usize, FsError> {
