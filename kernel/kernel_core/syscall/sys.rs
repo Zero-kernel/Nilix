@@ -2593,10 +2593,12 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
                 t.eevdf.is_exec_active() && t.on_cpu.load(core::sync::atomic::Ordering::Acquire);
             if crate::sched_policy::is_rt_class_policy(base_policy) {
                 t.eevdf.rt_enqueue_seq = 0;
-                let ext = t.exec_ext_mut();
-                ext.unplaced_fair_exec_ns = 0;
-                ext.unplaced_fair_vruntime_ns = 0;
-                ext.exec_pi_fallback_until_ns = 0;
+                {
+                    let ext = t.exec_ext_mut();
+                    ext.unplaced_fair_exec_ns = 0;
+                    ext.unplaced_fair_vruntime_ns = 0;
+                }
+                crate::sched_policy::clear_pi_fallback_exec_state(&mut t);
             } else if was_rt || old_base_class != new_base_class {
                 if was_rt {
                     t.eevdf.vlag = 0;
@@ -2613,11 +2615,13 @@ pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: *const i32) -
                         crate::sched_policy::SchedClass::Fair
                             | crate::sched_policy::SchedClass::Idle
                     );
-                let ext = t.exec_ext_mut();
-                ext.unplaced_fair_exec_ns = 0;
-                ext.unplaced_fair_vruntime_ns = 0;
+                {
+                    let ext = t.exec_ext_mut();
+                    ext.unplaced_fair_exec_ns = 0;
+                    ext.unplaced_fair_vruntime_ns = 0;
+                }
                 if !preserve_pi_fallback {
-                    ext.exec_pi_fallback_until_ns = 0;
+                    crate::sched_policy::clear_pi_fallback_exec_state(&mut t);
                 }
                 t.eevdf.needs_vruntime_place = true;
             } else if !t.eevdf.needs_vruntime_place {
@@ -2774,15 +2778,19 @@ fn apply_sched_setattr_queue_transition(
         if rt_order_changed {
             t.eevdf.rt_enqueue_seq = 0;
         }
-        let ext = t.exec_ext_mut();
-        ext.unplaced_fair_exec_ns = 0;
-        ext.unplaced_fair_vruntime_ns = 0;
-        ext.exec_pi_fallback_until_ns = 0;
+        {
+            let ext = t.exec_ext_mut();
+            ext.unplaced_fair_exec_ns = 0;
+            ext.unplaced_fair_vruntime_ns = 0;
+        }
+        crate::sched_policy::clear_pi_fallback_exec_state(t);
     } else if new_policy == SCHED_DEADLINE {
-        let ext = t.exec_ext_mut();
-        ext.unplaced_fair_exec_ns = 0;
-        ext.unplaced_fair_vruntime_ns = 0;
-        ext.exec_pi_fallback_until_ns = 0;
+        {
+            let ext = t.exec_ext_mut();
+            ext.unplaced_fair_exec_ns = 0;
+            ext.unplaced_fair_vruntime_ns = 0;
+        }
+        crate::sched_policy::clear_pi_fallback_exec_state(t);
     } else if was_rt || old_base_class != new_base_class {
         if was_rt {
             t.eevdf.vlag = 0;
@@ -2797,11 +2805,13 @@ fn apply_sched_setattr_queue_transition(
                 new_base_class,
                 crate::sched_policy::SchedClass::Fair | crate::sched_policy::SchedClass::Idle
             );
-        let ext = t.exec_ext_mut();
-        ext.unplaced_fair_exec_ns = 0;
-        ext.unplaced_fair_vruntime_ns = 0;
+        {
+            let ext = t.exec_ext_mut();
+            ext.unplaced_fair_exec_ns = 0;
+            ext.unplaced_fair_vruntime_ns = 0;
+        }
         if !preserve_pi_fallback {
-            ext.exec_pi_fallback_until_ns = 0;
+            crate::sched_policy::clear_pi_fallback_exec_state(t);
         }
         t.eevdf.needs_vruntime_place = true;
     } else if !t.eevdf.needs_vruntime_place {

@@ -9163,14 +9163,18 @@ pub struct ExecAcctExt {
     pub unplaced_fair_vruntime_ns: u64,
     /// Active RT-throttle deadline (ns) under which a PI-boosted Fair/Idle task
     /// is running in Fair/Idle fallback (`u64::MAX` for zero-runtime RT, `0`
-    /// when not in fallback). Paired with `exec_pi_fallback_rt_epoch` (per-CPU
-    /// RT throttle episode ID) so natural period expiry preserves the original
-    /// fallback deadline while config-driven early unthrottling caps it at the
-    /// exact early-unthrottle instant (A3-MAJOR-03 / A13-3 / A15-2..A15-5).
+    /// when not in fallback). Paired with `exec_pi_fallback_rt_epoch` (a pinned
+    /// per-CPU or global zero-runtime episode handle) so natural period expiry
+    /// preserves the original fallback deadline, finite->zero transitions extend
+    /// continuously, and config-driven early unthrottling caps at the exact
+    /// early-unthrottle instant without eviction loss (A3-MAJOR-03 / A13-3 /
+    /// A15-2..A15-5 / A16-1..A16-5).
     pub exec_pi_fallback_until_ns: u64,
-    /// Per-CPU `RtBandwidthWindow` throttle episode ID active when
-    /// `exec_pi_fallback_until_ns` was latched (`0` when unset or synthetic
-    /// test / pre-window zero-runtime fallback — A15-2..A15-5 / B15-05).
+    /// Pinned handle encoding `(is_zero_rt, slot_idx, cpu_id, episode_id)` for
+    /// the RT throttle episode active when `exec_pi_fallback_until_ns` was
+    /// latched (`0` when unset or synthetic test fallback). Always released via
+    /// `sched_policy::release_pi_fallback_handle` on clear, reset, or drop
+    /// (A15-2..A15-5 / B15-05 / A16-1..A16-5).
     pub exec_pi_fallback_rt_epoch: u64,
     /// Originating cgroup ID for remotely settled execution (`remote_unclassified_ns`)
     /// whose total `cpu_time_ns` & `cpu.max` quota have already been charged once
@@ -9318,6 +9322,9 @@ impl ExecAcctExt {
         if self.has_unresolved_weight_work() {
             crate::sched_policy::dec_unresolved_weight_pending();
         }
+        if self.exec_pi_fallback_rt_epoch != 0 {
+            crate::sched_policy::release_pi_fallback_handle(self.exec_pi_fallback_rt_epoch);
+        }
         *self = Self::zeroed();
     }
 }
@@ -9392,6 +9399,9 @@ impl Drop for ExecAcctSlot {
             let slot = &mut *EXEC_ACCT_SLOTS[index].0.get();
             if slot.has_unresolved_weight_work() {
                 crate::sched_policy::dec_unresolved_weight_pending();
+            }
+            if slot.exec_pi_fallback_rt_epoch != 0 {
+                crate::sched_policy::release_pi_fallback_handle(slot.exec_pi_fallback_rt_epoch);
             }
             *slot = ExecAcctExt::zeroed();
         }
@@ -14645,7 +14655,7 @@ impl Process {
             let rt_now = crate::sched_policy::rt_clock_now_ns(now_mono_ns, now_budget_ns);
             crate::sched_policy::refresh_pi_fallback_exec_state(self, cpu_id, rt_now);
         } else if new_class != crate::sched_policy::SchedClass::RealTime {
-            self.exec_ext_mut().exec_pi_fallback_until_ns = 0;
+            crate::sched_policy::clear_pi_fallback_exec_state(self);
         }
         // Revalidate placed Fair/Idle residual virtual deadline upon PI donation
         // removal or transition into Fair fallback (A4-MAJOR-04).

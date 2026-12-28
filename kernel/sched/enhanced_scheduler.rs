@@ -10841,14 +10841,14 @@ mod exact_exec_integration_tests {
 
     #[test]
     fn verified_continue_preserves_unsettled_pi_fallback_across_rt_reconfiguration() {
-        // C15-m1 / A14-3 / B14-04: Real `Scheduler::prepare_switch` returning
-        // `PrepareSwitchOutcome::VerifiedContinue` MUST NOT overwrite or clear
-        // `old`'s `exec_pi_fallback_until_ns` using the later Phase-2 `rt_now_ns`
-        // while `old`'s execution clock is still armed at the earlier Phase-1
-        // `settle_rt_ns` — so a concurrent RT runtime raise (`5 ms -> 8 ms`)
-        // between settlement (`+1 ms`) and Phase-2 recheck (`+5 ms`) still
-        // charges `[+1, +3)` ms to Fair and `[+3, +5)` ms to RT on the next
-        // settlement!
+        // C15-m1 / A14-3 / B14-04 / B16-06: Real `Scheduler::prepare_switch`
+        // returning `PrepareSwitchOutcome::VerifiedContinue` MUST NOT overwrite
+        // or clear `old`'s `exec_pi_fallback_until_ns` using the later Phase-2
+        // `rt_now_ns` while `old`'s execution clock is still armed at the
+        // earlier Phase-1 `settle_rt_ns` — so a concurrent RT runtime raise
+        // (`5 ms -> 8 ms` at `+2 ms`) between settlement (`+1 ms`) and Phase-2
+        // recheck (`+4 ms`) still charges `[+1, +2)` ms to Fair and `[+2, +4)`
+        // ms to RT on the next settlement!
         let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
         let _guard = SchedTestGuard::new(0);
         install_sched_test_callbacks();
