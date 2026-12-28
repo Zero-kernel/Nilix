@@ -2713,6 +2713,7 @@ fn apply_sched_setattr_queue_transition(
     new_policy: u32,
     rt_order_changed: bool,
     was_rt: bool,
+    rt_now_ns: u64,
 ) {
     let old_base_class = crate::sched_policy::classify_task(old_policy, false);
     let new_base_class = crate::sched_policy::classify_task(new_policy, false);
@@ -2747,19 +2748,17 @@ fn apply_sched_setattr_queue_transition(
         t.eevdf.recompute_vdeadline_for_remaining();
         t.time_slice = (t.eevdf.slice_remaining_ns / 1_000_000).max(1) as u32;
     }
-    // Rebuild PI-fallback throttle snapshot if an active task retains an RT PI
-    // donation across a scheduling-policy transition (A6-MAJOR-05 / B6-M01).
+    // Rebuild PI-fallback throttle snapshot using the SAME settlement timestamp
+    // (`rt_now_ns`) so a replenishment boundary between settlement and queue
+    // transition can never erase an outstanding pre-replenishment Fair prefix
+    // (A6-MAJOR-05 / B6-M01 / A7-MAJOR-04 / B7-M01 / C7-M4).
     if t.eevdf.is_exec_active() && t.on_cpu.load(core::sync::atomic::Ordering::Acquire) {
         let owner_cpu = if crate::process::current_pid() == Some(t.pid) {
             cpu_local::current_cpu_id()
         } else {
             (t.last_cpu as usize).min(cpu_local::MAX_CPUS - 1)
         };
-        let rt_now = crate::sched_policy::rt_clock_now_ns(
-            crate::time::monotonic_ns(),
-            crate::time::get_ticks().saturating_mul(1_000_000),
-        );
-        crate::sched_policy::refresh_pi_fallback_exec_state(t, owner_cpu, rt_now);
+        crate::sched_policy::refresh_pi_fallback_exec_state(t, owner_cpu, rt_now_ns);
     }
 }
 
@@ -3021,6 +3020,12 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
             let policy_or_prio_changed =
                 rt_order_changed || old_nice != new_nice || dl_params_changed || uclamp_changed;
             let old_policy = t.sched_policy;
+            let old_deadline = t.sched_deadline;
+            // Capture ONE coherent timestamp pair for settlement, CBS rebase,
+            // and PI-fallback reconstruction (A7-MAJOR-04 / B7-M01 / C7-M4).
+            let now_mono_ns = crate::time::monotonic_ns();
+            let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+            let rt_now_ns = crate::sched_policy::rt_clock_now_ns(now_mono_ns, now_budget_ns);
             if new_policy == SCHED_DEADLINE {
                 let online_mask = crate::process::sched_online_cpu_mask();
                 if online_mask != 0 && (t.allowed_cpus & online_mask) != online_mask {
@@ -3038,21 +3043,27 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
                     t.dl.reserved_bw_units = new_bw;
                 }
                 if policy_or_prio_changed {
-                    let _ = crate::process::settle_exec_for_sched_param_locked(t);
+                    let _ = crate::process::settle_exec_for_sched_param_locked_at(
+                        t,
+                        now_mono_ns,
+                        now_budget_ns,
+                    );
                 }
                 if !was_dl {
-                    let now_ns = crate::time::get_ticks().saturating_mul(1_000_000);
-                    t.dl.init_cbs(now_ns, new_runtime, new_deadline);
+                    t.dl.init_cbs(now_budget_ns, new_runtime, new_deadline);
                 } else if dl_params_changed {
-                    // Already SCHED_DEADLINE: never unthrottle or refill budget
-                    // on a parameter tweak; clamp remaining runtime to new cap.
-                    t.dl.remaining_runtime_ns =
-                        t.dl.remaining_runtime_ns
-                            .min(new_runtime.min(i64::MAX as u64) as i64);
+                    // Already SCHED_DEADLINE: rebase `abs_deadline_ns` against
+                    // the existing period anchor and clamp remaining runtime
+                    // without unthrottling or refilling early (A7-MAJOR-05).
+                    t.dl.update_cbs_params(now_budget_ns, old_deadline, new_runtime, new_deadline);
                 }
             } else {
                 if policy_or_prio_changed {
-                    let _ = crate::process::settle_exec_for_sched_param_locked(t);
+                    let _ = crate::process::settle_exec_for_sched_param_locked_at(
+                        t,
+                        now_mono_ns,
+                        now_budget_ns,
+                    );
                 }
                 t.dl.release_bandwidth();
             }
@@ -3082,6 +3093,7 @@ pub(super) fn sys_sched_setattr_self_fast_on_cpu(
                     new_policy,
                     rt_order_changed,
                     was_rt,
+                    rt_now_ns,
                 );
             }
             Ok((
@@ -3323,6 +3335,12 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
         let policy_or_prio_changed =
             rt_order_changed || old_nice != new_nice || dl_params_changed || uclamp_changed;
         let old_policy = t.sched_policy;
+        let old_deadline = t.sched_deadline;
+        // Capture ONE coherent timestamp pair for settlement, CBS rebase, and
+        // PI-fallback reconstruction (A7-MAJOR-04 / B7-M01 / C7-M4).
+        let now_mono_ns = crate::time::monotonic_ns();
+        let now_budget_ns = crate::time::get_ticks().saturating_mul(1_000_000);
+        let rt_now_ns = crate::sched_policy::rt_clock_now_ns(now_mono_ns, now_budget_ns);
         if new_policy == SCHED_DEADLINE {
             let online_mask = crate::process::sched_online_cpu_mask();
             if online_mask != 0 && (t.allowed_cpus & online_mask) != online_mask {
@@ -3340,21 +3358,27 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
                 t.dl.reserved_bw_units = new_bw;
             }
             if policy_or_prio_changed {
-                let _ = crate::process::settle_exec_for_sched_param_locked(&mut t);
+                let _ = crate::process::settle_exec_for_sched_param_locked_at(
+                    &mut t,
+                    now_mono_ns,
+                    now_budget_ns,
+                );
             }
             if !was_dl {
-                let now_ns = crate::time::get_ticks().saturating_mul(1_000_000);
-                t.dl.init_cbs(now_ns, new_runtime, new_deadline);
+                t.dl.init_cbs(now_budget_ns, new_runtime, new_deadline);
             } else if dl_params_changed {
-                // Already SCHED_DEADLINE: never unthrottle or refill budget on
-                // a parameter tweak; clamp remaining runtime to the new cap.
-                t.dl.remaining_runtime_ns =
-                    t.dl.remaining_runtime_ns
-                        .min(new_runtime.min(i64::MAX as u64) as i64);
+                // Already SCHED_DEADLINE: rebase `abs_deadline_ns` against the
+                // existing period anchor and clamp remaining runtime without
+                // unthrottling or refilling early (A7-MAJOR-05).
+                t.dl.update_cbs_params(now_budget_ns, old_deadline, new_runtime, new_deadline);
             }
         } else {
             if policy_or_prio_changed {
-                let _ = crate::process::settle_exec_for_sched_param_locked(&mut t);
+                let _ = crate::process::settle_exec_for_sched_param_locked_at(
+                    &mut t,
+                    now_mono_ns,
+                    now_budget_ns,
+                );
             }
             t.dl.release_bandwidth();
         }
@@ -3384,6 +3408,7 @@ pub(super) fn sys_sched_setattr(pid: i32, attr_ptr: *mut u8, flags: u32) -> Sysc
                 new_policy,
                 rt_order_changed,
                 was_rt,
+                rt_now_ns,
             );
         }
         let nice_changed = (
@@ -4519,7 +4544,7 @@ mod sysinfo_rusage_priority_tests {
             // Clamp-only update (`rt_order_changed == false`): MUST preserve
             // `rt_enqueue_seq = 10` (and partially consumed RR quantum!).
             proc.sched_util_min = 512;
-            apply_sched_setattr_queue_transition(&mut proc, policy, policy, false, true);
+            apply_sched_setattr_queue_transition(&mut proc, policy, policy, false, true, 0);
             assert_eq!(
                 proc.eevdf.rt_enqueue_seq, 10,
                 "policy {policy} queue position must not rotate on clamp-only update"
@@ -4533,8 +4558,112 @@ mod sysinfo_rusage_priority_tests {
 
             // Actual RT priority change (`rt_order_changed == true`): resets `rt_enqueue_seq = 0`.
             proc.sched_rt_priority = 60;
-            apply_sched_setattr_queue_transition(&mut proc, policy, policy, true, true);
+            apply_sched_setattr_queue_transition(&mut proc, policy, policy, true, true, 0);
             assert_eq!(proc.eevdf.rt_enqueue_seq, 0);
+        }
+
+        // A7-MAJOR-04 / B7-M01 / C7-M4: Passing the single settlement timestamp
+        // `rt_now_ns = 99.9 ms` into `apply_sched_setattr_queue_transition`
+        // preserves `exec_pi_fallback_until_ns = 100 ms` across a base-policy
+        // / clamp tweak even if RT replenishment subsequently elapses before
+        // the next settlement at `100.4 ms` (splitting 100 us Fair + 400 us RT).
+        {
+            let _rt_guard = crate::sched_policy::RT_BW_TEST_LOCK.lock();
+            crate::sched_policy::reset_rt_bandwidth_for_test();
+            crate::sched_policy::set_rt_runtime_us(50_000).expect("50 ms runtime");
+            crate::sched_policy::set_rt_period_us(100_000).expect("100 ms period");
+            const CPU: usize = 2;
+            assert!(crate::sched_policy::rt_bandwidth_account(
+                CPU,
+                50_000_000,
+                crate::sched_policy::SchedClass::RealTime,
+                50_000_000,
+            ));
+            assert_eq!(
+                crate::sched_policy::rt_bandwidth_throttled_until_ns(CPU),
+                Some(100_000_000)
+            );
+            let pi_pcb = Process::try_new_pcb(
+                910_305,
+                0,
+                ProcessNameSnapshot::from_parts("pi_setattr", ""),
+                120,
+            )
+            .expect("pi setattr pcb");
+            let mut pi_proc = pi_pcb.lock();
+            pi_proc.sched_policy = SCHED_OTHER;
+            pi_proc.nice = 0;
+            pi_proc.last_cpu = CPU as u8;
+            pi_proc
+                .on_cpu
+                .store(true, core::sync::atomic::Ordering::Release);
+            pi_proc.refresh_eevdf_weight();
+            pi_proc.eevdf.place(50_000_000, false);
+            assert!(pi_proc
+                .try_update_pi_boost_at(
+                    (77, 0x7700),
+                    Some(crate::sched_policy::PiPriority::new(
+                        crate::sched_policy::SchedClass::RealTime,
+                        20,
+                    )),
+                    99_000_000,
+                    99_000_000,
+                )
+                .expect("install RT PI donation"));
+            crate::sched_policy::arm_task_exec(&mut pi_proc, CPU, 99_000_000, 99_000_000);
+            assert_eq!(pi_proc.exec_ext().exec_pi_fallback_until_ns, 100_000_000);
+
+            // Settle at 99.9 ms and transition base policy (`SCHED_OTHER` -> `SCHED_BATCH`
+            // / uclamp) using the SAME `rt_now_ns = 99_900_000` (not a later clock!).
+            let settle_mono = 99_900_000u64;
+            let settle_budget = 99_000_000u64;
+            let settle_rt = crate::sched_policy::rt_clock_now_ns(settle_mono, settle_budget);
+            let _ = crate::process::settle_exec_for_sched_param_locked_at(
+                &mut pi_proc,
+                settle_mono,
+                settle_budget,
+            );
+            pi_proc.sched_policy = SCHED_BATCH;
+            pi_proc.sched_util_min = 256;
+            pi_proc.refresh_eevdf_weight();
+            apply_sched_setattr_queue_transition(
+                &mut pi_proc,
+                SCHED_OTHER,
+                SCHED_BATCH,
+                true,
+                false,
+                settle_rt,
+            );
+            assert_eq!(
+                pi_proc.exec_ext().exec_pi_fallback_until_ns,
+                100_000_000,
+                "same-timestamp PI fallback refresh must preserve pre-replenishment fallback deadline (A7-MAJOR-04 / C7-M4)"
+            );
+            let vr_before_split = pi_proc.eevdf.vruntime;
+            // Next settlement at 100.4 ms MUST split exact 100 us Fair + 400 us RT!
+            let _ = crate::sched_policy::settle_remote_exec_locked(
+                &mut pi_proc,
+                100_400_000,
+                100_000_000,
+                1_000_000,
+                false,
+            );
+            assert_eq!(
+                pi_proc.eevdf.vruntime,
+                vr_before_split + 100_000,
+                "pre-replenishment 100 us prefix must remain Fair (not charged as RT)"
+            );
+            assert!(
+                crate::sched_policy::rt_bandwidth_account(
+                    CPU,
+                    150_000_000,
+                    crate::sched_policy::SchedClass::RealTime,
+                    49_600_000,
+                ),
+                "only post-replenishment 400 us may consume the new RT window"
+            );
+            let _ = pi_proc.try_update_pi_boost_at((77, 0x7700), None, 100_400_000, 100_000_000);
+            crate::sched_policy::reset_rt_bandwidth_for_test();
         }
 
         // Behavioral regression for `sys_sched_setparam` (`apply_sched_setparam_locked_at`):

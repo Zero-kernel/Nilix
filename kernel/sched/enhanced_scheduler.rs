@@ -1286,12 +1286,51 @@ static TICK_DEBT_MIRROR_GEN: [CacheAlignedAtomicU64; cpu_local::max_cpus()] =
 static TICK_DEBT_MIRROR_SAMPLES: [CacheAlignedAtomicU64; cpu_local::max_cpus()] =
     [const { CacheAlignedAtomicU64::new(0) }; cpu_local::max_cpus()];
 
-/// Per-CPU published runnable Fair/Idle load indicator (updated during EEVDF
-/// selection under `READY_QUEUE[cpu]`), used as a final fallback only if >16
-/// PCBs on a runqueue are simultaneously contended during `sched_rr_get_interval`
-/// (M4-02).
-static RQ_PUBLISHED_FAIR_LOAD: [CacheAlignedAtomicU64; cpu_local::max_cpus()] =
-    [const { CacheAlignedAtomicU64::new(0) }; cpu_local::max_cpus()];
+/// Validated per-CPU snapshot of queued runnable Fair/Idle load, serialized by
+/// `READY_QUEUE[cpu]`.
+///
+/// Only marked `valid == true` after a complete, unskipped selection scan and
+/// counts strictly QUEUED Fair/Idle peers (never `current_fair`, which may
+/// block in-place without mutating `queue.mutation_seq`). On fallback
+/// exhaustion, `query_task_rq_fair_load` accepts this snapshot ONLY when queue
+/// mutation sequence, wake sequence, tick, RT throttle state, and target CPU
+/// ownership all match — otherwise returning `None` (A7-MINOR-04 / B7-M02).
+#[derive(Clone, Copy)]
+struct PublishedFairLoadSnapshot {
+    valid: bool,
+    load: u64,
+    mutation_seq: u64,
+    wake_seq: u64,
+    tick: u64,
+    rt_throttled: bool,
+}
+
+impl PublishedFairLoadSnapshot {
+    const fn invalid() -> Self {
+        Self {
+            valid: false,
+            load: 0,
+            mutation_seq: 0,
+            wake_seq: 0,
+            tick: 0,
+            rt_throttled: false,
+        }
+    }
+}
+
+#[repr(align(64))]
+struct PerCpuPublishedFairLoad(UnsafeCell<PublishedFairLoadSnapshot>);
+// SAFETY: Every access to `RQ_PUBLISHED_FAIR_LOAD[cpu]` is serialized by holding `READY_QUEUE[cpu]`.
+unsafe impl Sync for PerCpuPublishedFairLoad {}
+
+impl PerCpuPublishedFairLoad {
+    const fn new() -> Self {
+        Self(UnsafeCell::new(PublishedFairLoadSnapshot::invalid()))
+    }
+}
+
+static RQ_PUBLISHED_FAIR_LOAD: [PerCpuPublishedFairLoad; cpu_local::max_cpus()] =
+    [const { PerCpuPublishedFairLoad::new() }; cpu_local::max_cpus()];
 
 /// Generation paired with the scheduler's per-CPU current PID. A fixed array
 /// avoids lazy allocation on the timer IRQ's first touch.
@@ -1823,6 +1862,149 @@ fn settle_switch_out_prev_locked_at(
     res
 }
 
+/// Deterministic-timestamp blocked/stopped physically-active tick-debt
+/// settlement helper (called by `drain_tick_debt_before_switch`).
+///
+/// Charges outstanding execution BEFORE placing an unplaced Fair/Idle entity so
+/// historical weight transitions are split accurately before `place_running_fair_if_needed`
+/// refreshes `eevdf.weight` and `weight_gen` (A7-MAJOR-03 / B7-03 / C7-M3).
+fn settle_blocked_active_tick_debt_locked_at(
+    proc: &mut Process,
+    cpu_id: usize,
+    now_mono_ns: u64,
+    now_ns: u64,
+    user_ticks: u64,
+    sys_ticks: u64,
+) -> (bool, bool) {
+    let physically_parked = proc.eevdf.is_exec_parked()
+        || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated);
+    let rt_now_ns = sched_policy::rt_clock_now_ns(now_mono_ns, now_ns);
+    let active_fallback_ns = TICK_NS.saturating_mul(user_ticks.saturating_add(sys_ticks));
+    let exec_delta_ns = if physically_parked {
+        0
+    } else {
+        proc.eevdf
+            .take_elapsed_or_fallback(now_mono_ns, active_fallback_ns)
+    };
+    let mut dl_exhausted = false;
+    let mut mandatory_desched = false;
+    let mut resched_requested = false;
+    let has_debt = sched_policy::has_pending_cgroup_debt(proc);
+    // All `sys_ticks` in `TICK_DEBT` were captured while the task was
+    // physically executing (before parking); preserve them even when
+    // drained after parking (A-MINOR-01 / B2-05 / C-M5).
+    if exec_delta_ns > 0 || has_debt {
+        let budget = sched_policy::charge_task_exec_budgets_with_samples_and_rt(
+            proc,
+            cpu_id,
+            now_ns,
+            rt_now_ns,
+            exec_delta_ns,
+            TICK_NS,
+            user_ticks,
+            sys_ticks,
+        );
+        if budget.preempted_by_quota
+            || budget.rt_throttled
+            || budget.dl_throttled
+            || (budget.quota_contention_deferred && !proc.needs_exit_progress())
+        {
+            mandatory_desched = true;
+            kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+        } else if sched_policy::should_resched_after_budget_settlement(&budget) {
+            resched_requested = true;
+            current_cpu().set_need_resched();
+        }
+        if budget.quota_contention_deferred && !proc.needs_exit_progress() {
+            cgroup::note_throttle_expiry_on_cpu(cpu_id, now_ns.saturating_add(TICK_NS));
+        }
+        if budget.dl_replenish_ns > 0 {
+            process::note_dl_replenish_ns(cpu_id, budget.dl_replenish_ns);
+        }
+        dl_exhausted = budget.dl_throttled;
+    } else if user_ticks > 0 || sys_ticks > 0 {
+        sched_policy::reconcile_parked_deferred_samples(
+            proc, cpu_id, TICK_NS, user_ticks, sys_ticks,
+        );
+    }
+    // Place unplaced Fair/Idle entity AFTER charging outstanding execution so
+    // historical weight transitions are never overwritten before settlement
+    // (A7-MAJOR-03 / B7-03 / C7-M3).
+    let unplaced_slice_expired = if !physically_parked {
+        Scheduler::place_running_fair_if_needed(proc, cpu_id, rt_now_ns)
+    } else {
+        false
+    };
+    if unplaced_slice_expired && !mandatory_desched && !resched_requested {
+        current_cpu().set_need_resched();
+    }
+    (dl_exhausted, unplaced_slice_expired)
+}
+
+/// Deterministic-timestamp blocked/stopped physically-active clock-tick
+/// settlement helper (called by `on_clock_tick`).
+///
+/// Charges residual execution BEFORE placing an unplaced Fair/Idle entity
+/// (A7-MAJOR-03 / B7-03 / C7-M3) and passes BOTH `debt_user` and `sys_total`
+/// through `reconcile_parked_deferred_samples` when zero residual execution
+/// elapsed so peeked migration samples are always deducted cleanly (B7-05).
+fn settle_blocked_active_clock_tick_locked_at(
+    proc: &mut Process,
+    cpu_id: usize,
+    now_mono_ns: u64,
+    now_ns: u64,
+    debt_user: u64,
+    sys_total: u64,
+) -> (u64, bool) {
+    let active_fallback_ns = TICK_NS.saturating_mul(debt_user.saturating_add(sys_total));
+    let settle_rt_ns = sched_policy::rt_clock_now_ns(now_mono_ns, now_ns);
+    let residual_ns = proc
+        .eevdf
+        .take_elapsed_or_fallback(now_mono_ns, active_fallback_ns);
+    let has_debt = sched_policy::has_pending_cgroup_debt(proc);
+    let mut mandatory_desched = false;
+    let mut resched_requested = false;
+    if residual_ns > 0 || has_debt {
+        let outcome = sched_policy::charge_task_exec_budgets_with_samples_and_rt(
+            proc,
+            cpu_id,
+            now_ns,
+            settle_rt_ns,
+            residual_ns,
+            TICK_NS,
+            debt_user,
+            sys_total,
+        );
+        if outcome.preempted_by_quota
+            || outcome.rt_throttled
+            || outcome.dl_throttled
+            || (outcome.quota_contention_deferred && !proc.needs_exit_progress())
+        {
+            mandatory_desched = true;
+            kernel_core::scheduler_hook::mark_mandatory_desched_retry();
+        } else if sched_policy::should_resched_after_budget_settlement(&outcome) {
+            resched_requested = true;
+            current_cpu().set_need_resched();
+        }
+        if outcome.quota_contention_deferred && !proc.needs_exit_progress() {
+            cgroup::note_throttle_expiry_on_cpu(cpu_id, now_ns.saturating_add(TICK_NS));
+        }
+        if outcome.dl_replenish_ns > 0 {
+            process::note_dl_replenish_ns(cpu_id, outcome.dl_replenish_ns);
+        }
+    } else if debt_user > 0 || sys_total > 0 {
+        sched_policy::reconcile_parked_deferred_samples(
+            proc, cpu_id, TICK_NS, debt_user, sys_total,
+        );
+    }
+    let unplaced_slice_expired =
+        Scheduler::place_running_fair_if_needed(proc, cpu_id, settle_rt_ns);
+    if unplaced_slice_expired && !mandatory_desched && !resched_requested {
+        current_cpu().set_need_resched();
+    }
+    (settle_rt_ns, unplaced_slice_expired)
+}
+
 fn drain_tick_debt_before_switch() -> DrainTickDebtOutcome {
     let cpu_id = current_cpu_id();
     let slot = unsafe { &mut *TICK_DEBT[cpu_id].0.get() };
@@ -1905,59 +2087,16 @@ fn drain_tick_debt_before_switch() -> DrainTickDebtOutcome {
             proc.thread_group
                 .account_cpu_itimer_tick(proc.tgid, 0, sys_ns);
         }
-        let physically_parked = proc.eevdf.is_exec_parked()
-            || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated);
-
         let now_mono_ns = kernel_core::time::monotonic_ns();
         let now_ns = kernel_core::get_ticks().saturating_mul(TICK_NS);
-        let rt_now_ns = sched_policy::rt_clock_now_ns(now_mono_ns, now_ns);
-        let active_fallback_ns = user_ns.saturating_add(sys_ns);
-        if !physically_parked {
-            Scheduler::place_running_fair_if_needed(&mut proc, cpu_id, rt_now_ns);
-        }
-        let exec_delta_ns = if physically_parked {
-            0
-        } else {
-            proc.eevdf
-                .take_elapsed_or_fallback(now_mono_ns, active_fallback_ns)
-        };
-        let mut dl_exhausted = false;
-        let has_debt = sched_policy::has_pending_cgroup_debt(&proc);
-        // All `sys_ticks` in `TICK_DEBT` were captured while the task was
-        // physically executing (before parking); preserve them even when
-        // drained after parking (A-MINOR-01 / B2-05 / C-M5).
-        if exec_delta_ns > 0 || has_debt {
-            let budget = sched_policy::charge_task_exec_budgets_with_samples_and_rt(
-                &mut proc,
-                cpu_id,
-                now_ns,
-                rt_now_ns,
-                exec_delta_ns,
-                TICK_NS,
-                user_ticks,
-                sys_ticks,
-            );
-            if budget.preempted_by_quota
-                || budget.rt_throttled
-                || budget.dl_throttled
-                || (budget.quota_contention_deferred && !proc.needs_exit_progress())
-            {
-                kernel_core::scheduler_hook::mark_mandatory_desched_retry();
-            } else if sched_policy::should_resched_after_budget_settlement(&budget) {
-                current_cpu().set_need_resched();
-            }
-            if budget.quota_contention_deferred && !proc.needs_exit_progress() {
-                cgroup::note_throttle_expiry_on_cpu(cpu_id, now_ns.saturating_add(TICK_NS));
-            }
-            if budget.dl_replenish_ns > 0 {
-                process::note_dl_replenish_ns(cpu_id, budget.dl_replenish_ns);
-            }
-            dl_exhausted = budget.dl_throttled;
-        } else if user_ticks > 0 || sys_ticks > 0 {
-            sched_policy::reconcile_parked_deferred_samples(
-                &mut proc, cpu_id, TICK_NS, user_ticks, sys_ticks,
-            );
-        }
+        let (dl_exhausted, _unplaced_exp) = settle_blocked_active_tick_debt_locked_at(
+            &mut proc,
+            cpu_id,
+            now_mono_ns,
+            now_ns,
+            user_ticks,
+            sys_ticks,
+        );
         return DrainTickDebtOutcome {
             ready: true,
             dl_exhausted,
@@ -3054,16 +3193,30 @@ impl Scheduler {
                         .0
                         .store(post_place_idle_avg, Ordering::Release);
                 }
-                let published_load = if all_fair_len > 0 || included_current_fair {
+                // Publish validated queued-only Fair/Idle load snapshot under
+                // `READY_QUEUE[cpu]` (A7-MINOR-04 / B7-M02). Only mark valid on
+                // a complete, unskipped scan; exclude `current_fair` because a
+                // running task can block in-place without bumping `mutation_seq`.
+                let pub_rt_now_ns =
+                    sched_policy::rt_clock_now_ns(kernel_core::time::monotonic_ns(), now_ns);
+                let queued_published_load = if all_fair_len > 0 {
                     sched_policy::NICE_0_LOAD
-                } else if all_idle_len > 0
-                    || current_fair.is_some_and(|c| c.class == SchedClass::Idle)
-                {
+                } else if all_idle_len > 0 {
                     sched_policy::SCHED_IDLE_WEIGHT
                 } else {
                     0
                 };
-                RQ_PUBLISHED_FAIR_LOAD[cpu].store(published_load, Ordering::Release);
+                // SAFETY: caller holds `READY_QUEUE[cpu]`.
+                unsafe {
+                    *RQ_PUBLISHED_FAIR_LOAD[cpu].0.get() = PublishedFairLoadSnapshot {
+                        valid: complete_cycle && !scan_had_blind_skip,
+                        load: queued_published_load,
+                        mutation_seq: queue.mutation_seq,
+                        wake_seq: steal_hint::hint().wake_seq(cpu),
+                        tick: now_tick,
+                        rt_throttled: sched_policy::rt_bandwidth_is_throttled(cpu, pub_rt_now_ns),
+                    };
+                }
             }
         }
 
@@ -5706,51 +5859,18 @@ impl Scheduler {
                         && !proc.eevdf.is_exec_parked();
                     if physically_active {
                         let sys_total = debt_sys.saturating_add(tick_delta);
-                        let active_fallback_ns =
-                            TICK_NS.saturating_mul(debt_user.saturating_add(sys_total));
                         let now_mono_ns = kernel_core::time::monotonic_ns();
-                        let settle_rt_ns = sched_policy::rt_clock_now_ns(now_mono_ns, now_ns);
+                        let (settle_rt_ns, _unplaced_exp) =
+                            settle_blocked_active_clock_tick_locked_at(
+                                &mut proc,
+                                cpu_id,
+                                now_mono_ns,
+                                now_ns,
+                                debt_user,
+                                sys_total,
+                            );
                         rt_replenish_guard.now_rt_ns =
                             rt_replenish_guard.now_rt_ns.max(settle_rt_ns);
-                        Self::place_running_fair_if_needed(&mut proc, cpu_id, settle_rt_ns);
-                        let residual_ns = proc
-                            .eevdf
-                            .take_elapsed_or_fallback(now_mono_ns, active_fallback_ns);
-                        let has_debt = sched_policy::has_pending_cgroup_debt(&proc);
-                        if residual_ns > 0 || has_debt {
-                            let outcome =
-                                sched_policy::charge_task_exec_budgets_with_samples_and_rt(
-                                    &mut proc,
-                                    cpu_id,
-                                    now_ns,
-                                    settle_rt_ns,
-                                    residual_ns,
-                                    TICK_NS,
-                                    debt_user,
-                                    sys_total,
-                                );
-                            if outcome.preempted_by_quota
-                                || outcome.rt_throttled
-                                || outcome.dl_throttled
-                                || (outcome.quota_contention_deferred
-                                    && !proc.needs_exit_progress())
-                            {
-                                kernel_core::scheduler_hook::mark_mandatory_desched_retry();
-                            }
-                            if outcome.quota_contention_deferred && !proc.needs_exit_progress() {
-                                cgroup::note_throttle_expiry_on_cpu(
-                                    cpu_id,
-                                    now_ns.saturating_add(TICK_NS),
-                                );
-                            }
-                            if outcome.dl_replenish_ns > 0 {
-                                process::note_dl_replenish_ns(cpu_id, outcome.dl_replenish_ns);
-                            }
-                        } else if sys_total > 0 {
-                            sched_policy::reconcile_parked_deferred_samples(
-                                &mut proc, cpu_id, TICK_NS, 0, sys_total,
-                            );
-                        }
                         process::note_cpu_system_ticks(cpu_id, sys_total);
                         proc.thread_group.account_cpu_itimer_tick(
                             proc.tgid,
@@ -9063,7 +9183,7 @@ impl Scheduler {
     }
 
     /// Place an actively running Fair/Idle entity that still has
-    /// `needs_vruntime_place == true` BEFORE consuming its elapsed execution
+    /// `needs_vruntime_place == true` AFTER consuming its elapsed execution
     /// delta, and immediately apply any accumulated `unplaced_fair_exec_ns` /
     /// `unplaced_fair_vruntime_ns`.
     ///
@@ -9373,12 +9493,33 @@ impl Scheduler {
             }
         }
         // Exhausted all fallback rounds under extreme concurrent queue churn:
-        // preserve nonzero authoritative published load if present instead of
-        // collapsing a sleeping target with runnable peers into false 0 (B6-M02).
-        if last_target_cpu < max_cpus() {
-            let published = RQ_PUBLISHED_FAIR_LOAD[last_target_cpu].load(Ordering::Acquire);
-            if published > 0 {
-                return Some(published);
+        // ONLY accept the published queued Fair/Idle load snapshot when queue
+        // mutation sequence, wake sequence, tick, RT throttle state, AND target
+        // CPU ownership all remain validated under `READY_QUEUE`; otherwise
+        // return `None` rather than presenting stale load as coherent
+        // (A7-MINOR-04 / B7-M02).
+        let owned_cpu = steal_hint::hint().queue_cpu(pid);
+        let target_cpu = owned_cpu.unwrap_or(last_target_cpu);
+        if target_cpu < max_cpus() {
+            if let Some(queue_ref) = Self::ready_queue_for_cpu(target_cpu) {
+                let now_tick = kernel_core::get_ticks();
+                let rt_now_ns = sched_policy::rt_clock_now_ns(
+                    kernel_core::time::monotonic_ns(),
+                    now_tick.saturating_mul(TICK_NS),
+                );
+                let rt_throttled = sched_policy::rt_bandwidth_is_throttled(target_cpu, rt_now_ns);
+                let queue = queue_ref.lock();
+                // SAFETY: `READY_QUEUE[target_cpu]` is held here.
+                let snap = unsafe { *RQ_PUBLISHED_FAIR_LOAD[target_cpu].0.get() };
+                if steal_hint::hint().queue_cpu(pid) == owned_cpu
+                    && snap.valid
+                    && snap.mutation_seq == queue.mutation_seq
+                    && snap.wake_seq == steal_hint::hint().wake_seq(target_cpu)
+                    && snap.tick == now_tick
+                    && snap.rt_throttled == rt_throttled
+                {
+                    return Some(snap.load);
+                }
             }
         }
         None
@@ -9481,7 +9622,8 @@ mod exact_exec_integration_tests {
         saved_avg_vruntime_atomic: i64,
         saved_idle_avg_vruntime: i64,
         saved_idle_avg_vruntime_atomic: i64,
-        saved_published_fair_load: u64,
+        saved_published_fair_load: PublishedFairLoadSnapshot,
+        saved_cpu_time_stats: process::CpuTimeStats,
     }
 
     impl SchedTestGuard {
@@ -9493,21 +9635,22 @@ mod exact_exec_integration_tests {
             let saved_parked = process::is_current_cpu_exec_parked(cpu);
             let saved_gen = CURRENT_GENERATION[cpu].load(Ordering::Acquire);
             let saved_current_pid = process::current_pid();
-            let (saved_avg_vruntime, saved_idle_avg_vruntime) =
+            let (saved_avg_vruntime, saved_idle_avg_vruntime, saved_published_fair_load) =
                 if let Some(q) = Scheduler::ready_queue_for_cpu(cpu) {
                     let _ql = q.lock();
                     // SAFETY: `READY_QUEUE[cpu]` is held exclusively here.
                     let rq = unsafe { &*EEVDF_RQ_STATE[cpu].0.get() };
-                    (rq.avg_vruntime, rq.idle_avg_vruntime)
+                    let pub_snap = unsafe { *RQ_PUBLISHED_FAIR_LOAD[cpu].0.get() };
+                    (rq.avg_vruntime, rq.idle_avg_vruntime, pub_snap)
                 } else {
-                    (0, 0)
+                    (0, 0, PublishedFairLoadSnapshot::invalid())
                 };
             let saved_avg_vruntime_atomic =
                 EEVDF_AVG_VRUNTIME_ATOMIC[cpu].0.load(Ordering::Acquire);
             let saved_idle_avg_vruntime_atomic = EEVDF_IDLE_AVG_VRUNTIME_ATOMIC[cpu]
                 .0
                 .load(Ordering::Acquire);
-            let saved_published_fair_load = RQ_PUBLISHED_FAIR_LOAD[cpu].load(Ordering::Acquire);
+            let saved_cpu_time_stats = process::snapshot_cpu_time_stats(cpu);
             Self::clear_tick_debt(cpu);
             sched_policy::reset_rt_bandwidth_for_test();
             sched_policy::reset_deferred_cgroup_debt_for_test();
@@ -9521,6 +9664,7 @@ mod exact_exec_integration_tests {
                 saved_idle_avg_vruntime,
                 saved_idle_avg_vruntime_atomic,
                 saved_published_fair_load,
+                saved_cpu_time_stats,
             }
         }
 
@@ -9548,6 +9692,8 @@ mod exact_exec_integration_tests {
                 let rq = unsafe { &mut *EEVDF_RQ_STATE[self.cpu].0.get() };
                 rq.avg_vruntime = self.saved_avg_vruntime;
                 rq.idle_avg_vruntime = self.saved_idle_avg_vruntime;
+                *unsafe { &mut *RQ_PUBLISHED_FAIR_LOAD[self.cpu].0.get() } =
+                    self.saved_published_fair_load;
             }
             EEVDF_AVG_VRUNTIME_ATOMIC[self.cpu]
                 .0
@@ -9555,8 +9701,7 @@ mod exact_exec_integration_tests {
             EEVDF_IDLE_AVG_VRUNTIME_ATOMIC[self.cpu]
                 .0
                 .store(self.saved_idle_avg_vruntime_atomic, Ordering::Release);
-            RQ_PUBLISHED_FAIR_LOAD[self.cpu]
-                .store(self.saved_published_fair_load, Ordering::Release);
+            process::restore_cpu_time_stats(self.cpu, self.saved_cpu_time_stats);
             process::set_current_cpu_exec_parked(self.cpu, self.saved_parked);
             CURRENT_GENERATION[self.cpu].store(self.saved_gen, Ordering::Release);
             process::set_current_pid(self.saved_current_pid);
@@ -10185,5 +10330,255 @@ mod exact_exec_integration_tests {
                 "unplaced running tick crossing midpoint weight change must charge exact 600_000 ns before placement (A6-MAJOR-03 / B6-05)"
             );
         }
+    }
+
+    #[test]
+    fn blocked_active_tick_and_debt_drain_preserve_historical_weight_split_before_placement() {
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let stats_before = process::snapshot_cpu_time_stats(0);
+        {
+            let _guard = SchedTestGuard::new(0);
+            mm::publish_heap_budgets();
+            cgroup::init();
+
+            let cg = cgroup::create_cgroup(0, cgroup::CgroupControllers::CPU)
+                .expect("blocked active cg");
+            let _cg_guard = CgroupCleanupGuard(cg.id());
+            let scale_init =
+                cgroup::effective_cpu_weight_scale_blocking(cg.id()).expect("initial scale");
+            let gen_init = cgroup::cpu_weight_generation();
+
+            let pcb_tick = Process::try_new_pcb(
+                30_021,
+                0,
+                ProcessNameSnapshot::from_parts("blk_tick", ""),
+                120,
+            )
+            .expect("blocked tick pcb");
+            let pcb_debt = Process::try_new_pcb(
+                30_022,
+                0,
+                ProcessNameSnapshot::from_parts("blk_debt", ""),
+                120,
+            )
+            .expect("blocked debt pcb");
+            for (pcb, state) in [
+                (&pcb_tick, ProcessState::Blocked),
+                (&pcb_debt, ProcessState::Stopped),
+            ] {
+                let mut proc = pcb.lock();
+                proc.cgroup_id = cg.id();
+                proc.state = state;
+                proc.last_cpu = 0;
+                proc.on_cpu.store(true, Ordering::Release);
+                proc.nice = 0;
+                proc.eevdf.short_burst = false;
+                proc.apply_eevdf_weight_scale(scale_init, gen_init);
+                assert_eq!(proc.eevdf.weight, sched_policy::NICE_0_LOAD);
+                proc.eevdf.needs_vruntime_place = true;
+                proc.eevdf.arm_exec(10_000_000);
+            }
+
+            // Publish weight 100 -> 200 at midpoint 10.4 ms while both blocked/stopped
+            // physically active tasks are unplaced.
+            cg.set_limit_with_clock(
+                cgroup::CgroupLimits {
+                    cpu_weight: Some(200),
+                    ..Default::default()
+                },
+                || (10_400_000, 10_000_000),
+            )
+            .expect("publish weight 200");
+
+            {
+                let q0 = Scheduler::ready_queue_for_cpu(0).expect("rq 0");
+                let _ql = q0.lock();
+                let rq = unsafe { &mut *EEVDF_RQ_STATE[0].0.get() };
+                rq.avg_vruntime = 50_000_000;
+                EEVDF_AVG_VRUNTIME_ATOMIC[0]
+                    .0
+                    .store(50_000_000, Ordering::Release);
+            }
+
+            // Path 1: blocked physically-active clock tick at 10.8 ms -> exact 600_000 ns
+            // (400 us @ w=1024 + 400 us @ w=2048), NOT 400_000 ns (A7-MAJOR-03 / B7-03 / C7-M3).
+            {
+                let mut proc = pcb_tick.lock();
+                let (_rt, _exp) = settle_blocked_active_clock_tick_locked_at(
+                    &mut proc, 0, 10_800_000, 10_000_000, 0, 1,
+                );
+                assert!(!proc.eevdf.needs_vruntime_place);
+                assert_eq!(proc.exec_ext().unplaced_fair_exec_ns, 0);
+                assert_eq!(
+                    proc.eevdf.vruntime,
+                    50_000_000 + 600_000,
+                    "blocked-active clock tick must settle historical weight split before placement"
+                );
+            }
+
+            // Path 2: stopped physically-active tick-debt drain at 10.8 ms -> exact 600_000 ns!
+            {
+                let mut proc = pcb_debt.lock();
+                let (_dl, _exp) = settle_blocked_active_tick_debt_locked_at(
+                    &mut proc, 0, 10_800_000, 10_000_000, 0, 1,
+                );
+                assert!(!proc.eevdf.needs_vruntime_place);
+                assert_eq!(proc.exec_ext().unplaced_fair_exec_ns, 0);
+                assert_eq!(
+                    proc.eevdf.vruntime,
+                    50_000_000 + 600_000,
+                    "blocked-active debt drain must settle historical weight split before placement"
+                );
+            }
+
+            // Exercise per-CPU time counter mutation so we verify `SchedTestGuard::drop` restores it (C7-m1).
+            process::note_cpu_system_ticks(0, 7);
+            process::note_cpu_user_ticks(0, 3, false);
+        }
+        assert_eq!(
+            process::snapshot_cpu_time_stats(0),
+            stats_before,
+            "SchedTestGuard must restore PER_CPU_TIME_STATS on drop (C7-m1)"
+        );
+    }
+
+    #[test]
+    fn multi_migration_production_tick_debt_peek_deduplicates_user_and_sys_samples() {
+        let _serial = SCHED_INTEGRATION_LOCK.lock().expect("sched test lock");
+        let _guard = SchedTestGuard::new(0);
+        install_sched_test_callbacks();
+        mm::publish_heap_budgets();
+        cgroup::init();
+
+        let cg_src = cgroup::create_cgroup(0, cgroup::CgroupControllers::CPU).expect("cg src");
+        let _g_src = CgroupCleanupGuard(cg_src.id());
+        let cg_mid = cgroup::create_cgroup(0, cgroup::CgroupControllers::CPU).expect("cg mid");
+        let _g_mid = CgroupCleanupGuard(cg_mid.id());
+        let cg_dst = cgroup::create_cgroup(0, cgroup::CgroupControllers::CPU).expect("cg dst");
+        let _g_dst = CgroupCleanupGuard(cg_dst.id());
+
+        let pcb = Process::try_new_pcb(
+            30_030,
+            0,
+            ProcessNameSnapshot::from_parts("mig_peek", ""),
+            120,
+        )
+        .expect("mig peek pcb");
+        let gen = pcb.lock().generation;
+        {
+            let mut proc = pcb.lock();
+            proc.cgroup_id = cg_src.id();
+            proc.state = ProcessState::Running;
+            proc.last_cpu = 0;
+            proc.on_cpu.store(true, Ordering::Release);
+            proc.eevdf.arm_exec(20_000_000);
+        }
+
+        // Seed real `TICK_DEBT` mirror on CPU 0 with 1 deferred user sample + 1 deferred sys sample
+        // (matching production `record_tick_debt` mirror layout — C7-M5).
+        unsafe {
+            *TICK_DEBT[0].0.get() = (30_030, gen, 1, 1);
+        }
+        TICK_DEBT_MIRROR_PID[0].store(30_030, Ordering::Relaxed);
+        TICK_DEBT_MIRROR_SAMPLES[0].store((1u64 << 32) | 1u64, Ordering::Relaxed);
+        TICK_DEBT_MIRROR_GEN[0].store(gen, Ordering::Release);
+        TICK_DEBT_PENDING[0].store(true, Ordering::Release);
+        assert_eq!(peek_remote_tick_debt_samples(0, 30_030, gen), (1, 1));
+
+        // Migration 1 (`cg_src` -> `cg_mid`): remote settlement produces 1 ms unclassified
+        // in `cg_src`. Production `take_cgroup_debts_locked` peeks `(1, 1)` -> allocates
+        // 1 ms sys (`avail_peek_sys` consumes 1 sys sample) and records
+        // `mode_peeked_sys_samples = 1, mode_peeked_user_samples = 0`!
+        let snap1 = {
+            let mut proc = pcb.lock();
+            assert_eq!(
+                sched_policy::settle_remote_exec_locked(
+                    &mut proc, 21_000_000, 21_000_000, TICK_NS, false
+                ),
+                Some(0)
+            );
+            let s = process::take_cgroup_debts_locked(&mut proc);
+            assert_eq!(proc.exec_ext().mode_peeked_sys_samples, 1);
+            assert_eq!(proc.exec_ext().mode_peeked_user_samples, 0);
+            proc.cgroup_id = cg_mid.id();
+            s
+        };
+        process::flush_cgroup_debt_snapshot(snap1, 21_000_000);
+        let src_stats = cg_src.get_stats();
+        assert_eq!(src_stats.cpu_time_ns, 1_000_000);
+        assert_eq!(src_stats.cpu_system_ns, 1_000_000);
+        assert_eq!(src_stats.cpu_user_ns, 0);
+
+        // Migration 2 (`cg_mid` -> `cg_dst`) BEFORE owner drains `TICK_DEBT`:
+        // remote settlement produces 1 ms unclassified in `cg_mid`.
+        // Production `take_cgroup_debts_locked` peeks `(1, 1)` again, deducts
+        // `mode_peeked_sys_samples == 1` -> `avail_peek_sys == 0, avail_peek_user == 1`!
+        // Therefore `cg_mid` MUST receive 1 ms USER (NEVER reusing the already-consumed
+        // sys sample!) and `mode_peeked_user_samples` increments to `1`!
+        let snap2 = {
+            let mut proc = pcb.lock();
+            assert_eq!(
+                sched_policy::settle_remote_exec_locked(
+                    &mut proc, 22_000_000, 22_000_000, TICK_NS, false
+                ),
+                Some(0)
+            );
+            let s = process::take_cgroup_debts_locked(&mut proc);
+            assert_eq!(proc.exec_ext().mode_peeked_sys_samples, 1);
+            assert_eq!(proc.exec_ext().mode_peeked_user_samples, 1);
+            proc.cgroup_id = cg_dst.id();
+            s
+        };
+        process::flush_cgroup_debt_snapshot(snap2, 22_000_000);
+        let mid_stats = cg_mid.get_stats();
+        assert_eq!(mid_stats.cpu_time_ns, 1_000_000);
+        assert_eq!(
+            mid_stats.cpu_system_ns, 0,
+            "second migration must NOT reuse sys sample already consumed by first migration (C7-M5)"
+        );
+        assert_eq!(mid_stats.cpu_user_ns, 1_000_000);
+
+        // Owner finally drains `TICK_DEBT` `(1 user, 1 sys)` at 22.0 ms (zero physical delta)
+        // via production `settle_current_exec_locked_with_samples`:
+        // - Task ticks receive the full raw `(1 user, 1 sys)` (`sys_ticks == 1, user_ticks == 1`)!
+        // - Both `mode_peeked_user_samples` and `mode_peeked_sys_samples` deduct cleanly to 0 (B7-05 / C7-M5)!
+        // - `cg_dst` receives 0 spurious mode attribution!
+        {
+            let (u_debt, s_debt) = take_current_tick_debt(30_030, gen);
+            assert_eq!((u_debt, s_debt), (1, 1));
+            let mut proc = pcb.lock();
+            let _ = sched_policy::settle_current_exec_locked_with_samples(
+                &mut proc,
+                0,
+                22_000_000,
+                22_000_000,
+                TICK_NS,
+                u_debt,
+                s_debt,
+                sched_policy::ExecDisarmMode::KeepArmed,
+            );
+            assert_eq!(proc.cpu_time, 2);
+            assert_eq!(proc.sys_ticks_u64(), 1);
+            assert_eq!(proc.user_ticks(), 1);
+            assert_eq!(proc.exec_ext().mode_peeked_user_samples, 0);
+            assert_eq!(proc.exec_ext().mode_peeked_sys_samples, 0);
+
+            // Subsequent fresh 1 ms sys execution in `cg_dst` MUST NOT have its
+            // sys sample eaten by any stale peek counter (B7-05)!
+            let _ = sched_policy::settle_current_exec_locked_with_samples(
+                &mut proc,
+                0,
+                23_000_000,
+                23_000_000,
+                TICK_NS,
+                0,
+                1,
+                sched_policy::ExecDisarmMode::Disarm,
+            );
+        }
+        let dst_stats = cg_dst.get_stats();
+        assert_eq!(dst_stats.cpu_time_ns, 1_000_000);
+        assert_eq!(dst_stats.cpu_system_ns, 1_000_000);
+        assert_eq!(dst_stats.cpu_user_ns, 0);
     }
 }

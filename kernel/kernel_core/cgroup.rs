@@ -1342,44 +1342,106 @@ static ACTIVE_CPU_QUOTA_COUNT: AtomicU32 = AtomicU32::new(0);
 
 /// Monotonic generation bumped whenever any cgroup's `cpu.weight` changes or a
 /// cgroup is deleted, validating the lock-free hierarchical weight cache.
-static CGROUP_WEIGHT_GENERATION: AtomicU64 = AtomicU64::new(1);
+/// Global committed generation counter for hierarchical `cpu.weight` changes.
+///
+/// Only advances AFTER every affected subtree cgroup's transition record and
+/// publication timestamp have been published into lock-free per-cgroup storage,
+/// so IRQ/owner readers seeing `committed_gen` are mathematically guaranteed
+/// that all transitions `<= committed_gen` are visible without partial windows
+/// (A7-MAJOR-01 / B7-01 / C7-M1).
+static CGROUP_WEIGHT_COMMITTED_GEN: AtomicU64 = AtomicU64::new(1);
 
-/// Process-context lock serializing live `cpu.weight` publications and subtree
-/// reconciliation sweeps so publication generations, lock-free transition log
-/// records, and PCB updates always commit in strict monotonic order
-/// (A6-MAJOR-01 / B6-03 / C6-M3). NEVER acquired from IRQ context or under any
-/// PCB lock.
+/// In-progress publication generation counter (equals `CGROUP_WEIGHT_COMMITTED_GEN`
+/// when quiescent, or `committed_gen + 1` while `CPU_WEIGHT_PUBLISH_LOCK` is
+/// mid-publication before the atomic commit point).
+///
+/// Used to invalidate `CGROUP_WEIGHT_SCALE_CACHE` immediately upon mutating
+/// `cpu_weight_atomic` and to prevent `refresh_eevdf_weight()` from observing
+/// uncommitted weights or prematurely advancing `weight_gen`.
+static CGROUP_WEIGHT_PUBLISHING_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Process-context lock serializing live `cpu.weight` publications, subtree
+/// reconciliation sweeps, and deleted-cgroup history slot retirement so
+/// publication generations, per-cgroup transition history, and PCB updates
+/// always commit in strict monotonic order (A6-MAJOR-01 / A7-MAJOR-01 /
+/// B6-03 / B7-01 / C6-M3 / C7-M1). NEVER acquired from IRQ context, under any
+/// PCB lock, or while holding `CGROUP_REGISTRY`.
 static CPU_WEIGHT_PUBLISH_LOCK: Mutex<()> = Mutex::new(());
 
-const WEIGHT_TRANSITION_LOG_CAP: usize = 64;
+/// Per-generation publication timestamp table (256-entry ring keyed by
+/// `gen & 255`). Written right before `CGROUP_WEIGHT_COMMITTED_GEN` advances
+/// so an entire up-to-4096-cgroup subtree publication commits its timestamp
+/// atomically in one `Release` store (A7-MAJOR-01 / B7-01 / C7-M1).
+const WEIGHT_GEN_PUB_MONO_CAP: usize = 256;
 
-/// Lock-free seqlock-protected per-cgroup hierarchical weight transition entry,
-/// readable from IRQ/owner context with ZERO `CGROUP_REGISTRY` lock so
-/// overlapping weight changes and registry contention never misprice execution
-/// (A6-MAJOR-01 / A6-MAJOR-02 / B6-03 / B6-04 / C6-M1 / C6-M3).
-struct WeightTransitionSlot {
+struct WeightGenPubMonoSlot {
     seq: AtomicU64,
     gen: AtomicU64,
-    cgroup_id: AtomicU64,
     pub_mono_ns: AtomicU64,
-    new_scale: AtomicU64,
 }
 
-impl WeightTransitionSlot {
+impl WeightGenPubMonoSlot {
     const fn new() -> Self {
         Self {
             seq: AtomicU64::new(0),
             gen: AtomicU64::new(0),
-            cgroup_id: AtomicU64::new(0),
             pub_mono_ns: AtomicU64::new(0),
-            new_scale: AtomicU64::new(100),
         }
     }
 }
 
-static WEIGHT_TRANSITION_LOG: [WeightTransitionSlot; WEIGHT_TRANSITION_LOG_CAP] =
-    [const { WeightTransitionSlot::new() }; WEIGHT_TRANSITION_LOG_CAP];
-static WEIGHT_TRANSITION_HEAD: AtomicU64 = AtomicU64::new(0);
+static WEIGHT_GEN_PUB_MONO: [WeightGenPubMonoSlot; WEIGHT_GEN_PUB_MONO_CAP] =
+    [const { WeightGenPubMonoSlot::new() }; WEIGHT_GEN_PUB_MONO_CAP];
+
+/// Per-cgroup dedicated weight transition history slot capacity (`MAX_CGROUPS`
+/// live slots — ZERO cross-cgroup eviction even when a single hierarchical
+/// update spans all live cgroups, A7-MAJOR-02 / B7-02 / C7-M2).
+const WEIGHT_HIST_PER_CG_CAP: usize = 8;
+const WEIGHT_HIST_INDEX_CAP: usize = MAX_CGROUPS * 2;
+const WEIGHT_HIST_INDEX_MASK: usize = WEIGHT_HIST_INDEX_CAP - 1;
+const WEIGHT_HIST_INDEX_EMPTY: u64 = 0;
+const WEIGHT_HIST_INDEX_TOMBSTONE: u64 = u64::MAX;
+const WEIGHT_HIST_TOMBSTONE_REHASH_THRESHOLD: usize = MAX_CGROUPS / 2;
+
+const _: () = assert!(WEIGHT_HIST_INDEX_CAP.is_power_of_two());
+const _: () = assert!(MAX_CGROUPS <= (u16::MAX as usize));
+
+/// Lock-free seqlock-protected per-cgroup weight transition history slot
+/// (all-zero initialized -> ELF `.bss`, zero heap allocation, zero
+/// `CGROUP_REGISTRY` lock on IRQ/owner reads).
+struct CgroupWeightHistorySlot {
+    seq: AtomicU64,
+    cgroup_id: AtomicU64,
+    evicted_max_gen: AtomicU64,
+    count: AtomicU32,
+    gens: [AtomicU64; WEIGHT_HIST_PER_CG_CAP],
+    scales: [AtomicU32; WEIGHT_HIST_PER_CG_CAP],
+}
+
+impl CgroupWeightHistorySlot {
+    const fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(0),
+            cgroup_id: AtomicU64::new(0),
+            evicted_max_gen: AtomicU64::new(0),
+            count: AtomicU32::new(0),
+            gens: [const { AtomicU64::new(0) }; WEIGHT_HIST_PER_CG_CAP],
+            scales: [const { AtomicU32::new(0) }; WEIGHT_HIST_PER_CG_CAP],
+        }
+    }
+}
+
+static WEIGHT_HIST_SLOTS: [CgroupWeightHistorySlot; MAX_CGROUPS] =
+    [const { CgroupWeightHistorySlot::new() }; MAX_CGROUPS];
+
+/// Lock-free open-addressed hash index mapping `cgroup_id` -> `slot_idx + 1`:
+/// packs `(cgroup_id_48 << 16) | ((slot_idx as u64) + 1)`.
+static WEIGHT_HIST_INDEX: [AtomicU64; WEIGHT_HIST_INDEX_CAP] =
+    [const { AtomicU64::new(0) }; WEIGHT_HIST_INDEX_CAP];
+static WEIGHT_HIST_INDEX_SEQ: AtomicU64 = AtomicU64::new(0);
+static WEIGHT_HIST_TOMBSTONES: core::sync::atomic::AtomicUsize =
+    core::sync::atomic::AtomicUsize::new(0);
+static WEIGHT_HIST_OVERFLOW_GEN: AtomicU64 = AtomicU64::new(0);
 
 /// Snapshot of one published hierarchical `cpu.weight` transition for a cgroup.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1416,7 +1478,7 @@ impl WeightCacheSlot {
 ///
 /// Readers validate the seqlock sequence and full 64-bit generation atomically,
 /// so `set_limit(cpu_weight)` and `delete_cgroup` invalidate every cached entry in
-/// one atomic increment without locking, zeroing, or 24-bit generation wrap.
+/// one atomic store without locking, zeroing, or 24-bit generation wrap.
 static CGROUP_WEIGHT_SCALE_CACHE: [WeightCacheSlot; CGROUP_WEIGHT_CACHE_SLOTS] =
     [const { WeightCacheSlot::new() }; CGROUP_WEIGHT_CACHE_SLOTS];
 
@@ -1447,85 +1509,343 @@ mod hotpath_test_counters {
     }
 }
 
-/// Returns the current cgroup hierarchical `cpu.weight` cache generation.
+/// Returns the current committed cgroup hierarchical `cpu.weight` generation.
 #[inline]
 pub fn cpu_weight_generation() -> u64 {
-    CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire)
+    CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire)
 }
 
-/// Record one per-cgroup hierarchical weight transition into the lock-free
-/// seqlock ring (caller MUST hold `CPU_WEIGHT_PUBLISH_LOCK`).
-fn record_weight_transition(cgroup_id: CgroupId, gen: u64, pub_mono_ns: u64, new_scale: u64) {
-    let idx = WEIGHT_TRANSITION_HEAD.load(Ordering::Acquire);
-    let slot = &WEIGHT_TRANSITION_LOG[(idx as usize) & (WEIGHT_TRANSITION_LOG_CAP - 1)];
+/// Returns the in-progress publishing generation (`== cpu_weight_generation()`
+/// when no weight publication is mid-flight).
+#[inline]
+pub fn cpu_weight_publishing_generation() -> u64 {
+    CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire)
+}
+
+#[inline]
+fn weight_hist_hash(cgroup_id: CgroupId) -> usize {
+    ((cgroup_id.wrapping_mul(0x9E37_79B9_7F4A_7C15)) >> 51) as usize & WEIGHT_HIST_INDEX_MASK
+}
+
+#[inline]
+fn record_weight_gen_pub_mono_locked(gen: u64, pub_mono_ns: u64) {
+    let slot = &WEIGHT_GEN_PUB_MONO[(gen as usize) & (WEIGHT_GEN_PUB_MONO_CAP - 1)];
     let s = slot.seq.load(Ordering::Acquire);
     slot.seq.store(s.wrapping_add(1), Ordering::Release);
     core::sync::atomic::fence(Ordering::Release);
     slot.gen.store(gen, Ordering::Relaxed);
-    slot.cgroup_id.store(cgroup_id, Ordering::Relaxed);
     slot.pub_mono_ns.store(pub_mono_ns, Ordering::Relaxed);
-    slot.new_scale.store(new_scale, Ordering::Relaxed);
     slot.seq.store(s.wrapping_add(2), Ordering::Release);
-    WEIGHT_TRANSITION_HEAD.store(idx.wrapping_add(1), Ordering::Release);
-    populate_weight_scale_cache(cgroup_id, gen, new_scale);
 }
 
 #[inline]
-fn read_weight_transition_slot(slot: &WeightTransitionSlot) -> Option<(u64, CgroupId, u64, u64)> {
+fn read_weight_gen_pub_mono(gen: u64) -> Option<u64> {
+    let slot = &WEIGHT_GEN_PUB_MONO[(gen as usize) & (WEIGHT_GEN_PUB_MONO_CAP - 1)];
     for _ in 0..4 {
         let s1 = slot.seq.load(Ordering::Acquire);
         if (s1 & 1) != 0 {
             core::hint::spin_loop();
             continue;
         }
-        let gen = slot.gen.load(Ordering::Relaxed);
-        let cgid = slot.cgroup_id.load(Ordering::Relaxed);
+        let g = slot.gen.load(Ordering::Relaxed);
         let mono = slot.pub_mono_ns.load(Ordering::Relaxed);
-        let scale = slot.new_scale.load(Ordering::Relaxed);
         core::sync::atomic::fence(Ordering::Acquire);
         let s2 = slot.seq.load(Ordering::Acquire);
         if s1 == s2 {
-            return Some((gen, cgid, mono, scale));
+            return (g == gen).then_some(mono);
         }
     }
     None
 }
 
-/// Collect up to `out.len()` published hierarchical weight transitions for
-/// `cgroup_id` strictly newer than `after_gen` in ascending publication order.
+/// Lock-free probe of `WEIGHT_HIST_INDEX` returning:
+/// - `Ok(Some(slot_idx))` when `cgroup_id` has an active history slot
+/// - `Ok(None)` when `cgroup_id` has no history slot (never changed weight)
+/// - `Err(())` when a table rehash is in progress
+#[inline]
+fn lookup_weight_hist_slot_lockfree(cgroup_id: CgroupId) -> Result<Option<usize>, ()> {
+    if cgroup_id == 0 || cgroup_id >= CGROUP_WEIGHT_ID48_LIMIT {
+        return Ok(None);
+    }
+    let s1 = WEIGHT_HIST_INDEX_SEQ.load(Ordering::Acquire);
+    if (s1 & 1) != 0 {
+        return Err(());
+    }
+    let start = weight_hist_hash(cgroup_id);
+    let mut found = None;
+    for probe in 0..WEIGHT_HIST_INDEX_CAP {
+        let idx = (start + probe) & WEIGHT_HIST_INDEX_MASK;
+        let entry = WEIGHT_HIST_INDEX[idx].load(Ordering::Acquire);
+        if entry == WEIGHT_HIST_INDEX_EMPTY {
+            break;
+        }
+        if entry != WEIGHT_HIST_INDEX_TOMBSTONE && (entry >> 16) == cgroup_id {
+            let slot_plus_one = (entry & 0xFFFF) as usize;
+            if slot_plus_one >= 1 && slot_plus_one <= MAX_CGROUPS {
+                found = Some(slot_plus_one - 1);
+            }
+            break;
+        }
+    }
+    core::sync::atomic::fence(Ordering::Acquire);
+    let s2 = WEIGHT_HIST_INDEX_SEQ.load(Ordering::Acquire);
+    if s1 != s2 {
+        return Err(());
+    }
+    Ok(found)
+}
+
+/// Compact `WEIGHT_HIST_INDEX` under `CPU_WEIGHT_PUBLISH_LOCK` to remove
+/// tombstones after cgroup deletion churn while keeping lock-free readers
+/// seqlock-coherent.
+fn rehash_weight_hist_index_locked() {
+    let s = WEIGHT_HIST_INDEX_SEQ.load(Ordering::Acquire);
+    WEIGHT_HIST_INDEX_SEQ.store(s.wrapping_add(1), Ordering::Release);
+    core::sync::atomic::fence(Ordering::Release);
+    for entry in WEIGHT_HIST_INDEX.iter() {
+        entry.store(WEIGHT_HIST_INDEX_EMPTY, Ordering::Relaxed);
+    }
+    for (slot_idx, slot) in WEIGHT_HIST_SLOTS.iter().enumerate() {
+        let cid = slot.cgroup_id.load(Ordering::Relaxed);
+        if cid == 0 || cid >= CGROUP_WEIGHT_ID48_LIMIT {
+            continue;
+        }
+        let start = weight_hist_hash(cid);
+        let packed = (cid << 16) | ((slot_idx as u64) + 1);
+        for probe in 0..WEIGHT_HIST_INDEX_CAP {
+            let idx = (start + probe) & WEIGHT_HIST_INDEX_MASK;
+            if WEIGHT_HIST_INDEX[idx].load(Ordering::Relaxed) == WEIGHT_HIST_INDEX_EMPTY {
+                WEIGHT_HIST_INDEX[idx].store(packed, Ordering::Relaxed);
+                break;
+            }
+        }
+    }
+    WEIGHT_HIST_TOMBSTONES.store(0, Ordering::Relaxed);
+    WEIGHT_HIST_INDEX_SEQ.store(s.wrapping_add(2), Ordering::Release);
+}
+
+/// Find or allocate the dedicated `WEIGHT_HIST_SLOTS` slot for `cgroup_id`
+/// (caller MUST hold `CPU_WEIGHT_PUBLISH_LOCK`).
+fn ensure_weight_hist_slot_locked(cgroup_id: CgroupId) -> Option<usize> {
+    if cgroup_id == 0 || cgroup_id >= CGROUP_WEIGHT_ID48_LIMIT {
+        return None;
+    }
+    // Check existing index entry first.
+    let start = weight_hist_hash(cgroup_id);
+    let mut first_tombstone: Option<usize> = None;
+    let mut insert_idx: Option<usize> = None;
+    for probe in 0..WEIGHT_HIST_INDEX_CAP {
+        let idx = (start + probe) & WEIGHT_HIST_INDEX_MASK;
+        let entry = WEIGHT_HIST_INDEX[idx].load(Ordering::Relaxed);
+        if entry == WEIGHT_HIST_INDEX_EMPTY {
+            insert_idx = Some(first_tombstone.unwrap_or(idx));
+            break;
+        }
+        if entry == WEIGHT_HIST_INDEX_TOMBSTONE {
+            if first_tombstone.is_none() {
+                first_tombstone = Some(idx);
+            }
+            continue;
+        }
+        if (entry >> 16) == cgroup_id {
+            let slot_plus_one = (entry & 0xFFFF) as usize;
+            if slot_plus_one >= 1 && slot_plus_one <= MAX_CGROUPS {
+                return Some(slot_plus_one - 1);
+            }
+        }
+    }
+
+    // Allocate a free slot from `WEIGHT_HIST_SLOTS`.
+    let mut free_slot = WEIGHT_HIST_SLOTS
+        .iter()
+        .position(|s| s.cgroup_id.load(Ordering::Relaxed) == 0);
+    if free_slot.is_none() {
+        // Defensive sweep: reclaim any slot whose cgroup is no longer in
+        // `CGROUP_REGISTRY` (lock order: `CPU_WEIGHT_PUBLISH_LOCK` -> `CGROUP_REGISTRY.read()`).
+        let registry = CGROUP_REGISTRY.read();
+        for (idx, slot) in WEIGHT_HIST_SLOTS.iter().enumerate() {
+            let cid = slot.cgroup_id.load(Ordering::Relaxed);
+            if cid != 0 && !registry.contains_key(&cid) {
+                let s = slot.seq.load(Ordering::Acquire);
+                slot.seq.store(s.wrapping_add(1), Ordering::Release);
+                core::sync::atomic::fence(Ordering::Release);
+                slot.cgroup_id.store(0, Ordering::Relaxed);
+                slot.evicted_max_gen.store(0, Ordering::Relaxed);
+                slot.count.store(0, Ordering::Relaxed);
+                slot.seq.store(s.wrapping_add(2), Ordering::Release);
+                if free_slot.is_none() {
+                    free_slot = Some(idx);
+                }
+            }
+        }
+        drop(registry);
+        rehash_weight_hist_index_locked();
+        insert_idx = None;
+    }
+
+    let slot_idx = free_slot?;
+    let slot = &WEIGHT_HIST_SLOTS[slot_idx];
+    let s = slot.seq.load(Ordering::Acquire);
+    slot.seq.store(s.wrapping_add(1), Ordering::Release);
+    core::sync::atomic::fence(Ordering::Release);
+    slot.cgroup_id.store(cgroup_id, Ordering::Relaxed);
+    slot.evicted_max_gen.store(0, Ordering::Relaxed);
+    slot.count.store(0, Ordering::Relaxed);
+    slot.seq.store(s.wrapping_add(2), Ordering::Release);
+
+    if let Some(idx) = insert_idx {
+        let was_tombstone =
+            WEIGHT_HIST_INDEX[idx].load(Ordering::Relaxed) == WEIGHT_HIST_INDEX_TOMBSTONE;
+        let packed = (cgroup_id << 16) | ((slot_idx as u64) + 1);
+        WEIGHT_HIST_INDEX[idx].store(packed, Ordering::Release);
+        if was_tombstone {
+            let _ =
+                WEIGHT_HIST_TOMBSTONES.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(1))
+                });
+        }
+    } else {
+        rehash_weight_hist_index_locked();
+    }
+    Some(slot_idx)
+}
+
+/// Record one per-cgroup hierarchical weight transition into `cgroup_id`'s
+/// dedicated slot (caller MUST hold `CPU_WEIGHT_PUBLISH_LOCK`).
+fn record_weight_transition_locked(cgroup_id: CgroupId, gen: u64, new_scale: u64) {
+    let Some(slot_idx) = ensure_weight_hist_slot_locked(cgroup_id) else {
+        WEIGHT_HIST_OVERFLOW_GEN.store(gen, Ordering::Release);
+        return;
+    };
+    let slot = &WEIGHT_HIST_SLOTS[slot_idx];
+    let s = slot.seq.load(Ordering::Acquire);
+    slot.seq.store(s.wrapping_add(1), Ordering::Release);
+    core::sync::atomic::fence(Ordering::Release);
+    let cnt = slot.count.load(Ordering::Relaxed);
+    let pos = (cnt as usize) & (WEIGHT_HIST_PER_CG_CAP - 1);
+    if cnt >= WEIGHT_HIST_PER_CG_CAP as u32 {
+        let evicted = slot.gens[pos].load(Ordering::Relaxed);
+        let prev_evicted = slot.evicted_max_gen.load(Ordering::Relaxed);
+        if evicted > prev_evicted {
+            slot.evicted_max_gen.store(evicted, Ordering::Relaxed);
+        }
+    }
+    slot.gens[pos].store(gen, Ordering::Relaxed);
+    slot.scales[pos].store(new_scale.min(u32::MAX as u64) as u32, Ordering::Relaxed);
+    slot.count.store(cnt.wrapping_add(1), Ordering::Relaxed);
+    slot.seq.store(s.wrapping_add(2), Ordering::Release);
+}
+
+/// Retire a deleted cgroup's history slot (caller MUST hold
+/// `CPU_WEIGHT_PUBLISH_LOCK` and MUST NOT hold `CGROUP_REGISTRY`).
+fn retire_cgroup_weight_history_locked(cgroup_id: CgroupId) {
+    if cgroup_id == 0 || cgroup_id >= CGROUP_WEIGHT_ID48_LIMIT {
+        return;
+    }
+    let start = weight_hist_hash(cgroup_id);
+    for probe in 0..WEIGHT_HIST_INDEX_CAP {
+        let idx = (start + probe) & WEIGHT_HIST_INDEX_MASK;
+        let entry = WEIGHT_HIST_INDEX[idx].load(Ordering::Relaxed);
+        if entry == WEIGHT_HIST_INDEX_EMPTY {
+            return;
+        }
+        if entry != WEIGHT_HIST_INDEX_TOMBSTONE && (entry >> 16) == cgroup_id {
+            let slot_plus_one = (entry & 0xFFFF) as usize;
+            WEIGHT_HIST_INDEX[idx].store(WEIGHT_HIST_INDEX_TOMBSTONE, Ordering::Release);
+            if slot_plus_one >= 1 && slot_plus_one <= MAX_CGROUPS {
+                let slot = &WEIGHT_HIST_SLOTS[slot_plus_one - 1];
+                let s = slot.seq.load(Ordering::Acquire);
+                slot.seq.store(s.wrapping_add(1), Ordering::Release);
+                core::sync::atomic::fence(Ordering::Release);
+                slot.cgroup_id.store(0, Ordering::Relaxed);
+                slot.evicted_max_gen.store(0, Ordering::Relaxed);
+                slot.count.store(0, Ordering::Relaxed);
+                slot.seq.store(s.wrapping_add(2), Ordering::Release);
+            }
+            let tombs = WEIGHT_HIST_TOMBSTONES
+                .load(Ordering::Relaxed)
+                .saturating_add(1);
+            WEIGHT_HIST_TOMBSTONES.store(tombs, Ordering::Relaxed);
+            if tombs >= WEIGHT_HIST_TOMBSTONE_REHASH_THRESHOLD {
+                rehash_weight_hist_index_locked();
+            }
+            return;
+        }
+    }
+}
+
+/// Collect up to `out.len()` committed hierarchical weight transitions for
+/// `cgroup_id` with `after_gen < tr.gen <= up_to_gen` in ascending publication
+/// order.
 ///
 /// Completely lock-free (ZERO `CGROUP_REGISTRY` acquisition, safe from IRQ
-/// context and under held PCB locks). Returns `(count, complete)` where
-/// `complete == false` iff the 64-entry ring wrapped past `after_gen` or
-/// `out` filled before reaching the log head (A6-MAJOR-01 / A6-MAJOR-02 /
-/// B6-03 / B6-04 / C6-M1 / C6-M3).
+/// context and under held PCB locks). Because every live cgroup owns a
+/// dedicated slot in `WEIGHT_HIST_SLOTS` and `CGROUP_WEIGHT_COMMITTED_GEN`
+/// only advances AFTER Phase 1 records all affected subtree cgroups and their
+/// publication timestamp, `(0, true)` for `up_to_gen <= committed_gen`
+/// mathematically proves `cgroup_id` had no committed transition in
+/// `(after_gen..=up_to_gen]` (A7-MAJOR-01 / A7-MAJOR-02 / B7-01 / B7-02 /
+/// C7-M1 / C7-M2).
 pub fn collect_weight_transitions_after(
     cgroup_id: CgroupId,
     after_gen: u64,
+    up_to_gen: u64,
     out: &mut [WeightTransition],
 ) -> (usize, bool) {
-    let head = WEIGHT_TRANSITION_HEAD.load(Ordering::Acquire);
-    if head == 0 || cgroup_id == 0 {
+    if cgroup_id == 0 || after_gen >= up_to_gen {
         return (0, true);
     }
-    let start = head.saturating_sub(WEIGHT_TRANSITION_LOG_CAP as u64);
-    let mut count = 0usize;
-    let mut complete = true;
-    for idx in start..head {
-        let slot = &WEIGHT_TRANSITION_LOG[(idx as usize) & (WEIGHT_TRANSITION_LOG_CAP - 1)];
-        let Some((gen, cgid, mono, scale)) = read_weight_transition_slot(slot) else {
-            complete = false;
-            break;
-        };
-        if idx == start && start > 0 && gen > after_gen.saturating_add(1) {
-            complete = false;
+    if WEIGHT_HIST_OVERFLOW_GEN.load(Ordering::Acquire) > after_gen {
+        return (0, false);
+    }
+    let slot_idx = match lookup_weight_hist_slot_lockfree(cgroup_id) {
+        Ok(Some(idx)) => idx,
+        Ok(None) => return (0, true),
+        Err(()) => return (0, false),
+    };
+    let slot = &WEIGHT_HIST_SLOTS[slot_idx];
+    for _ in 0..4 {
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            core::hint::spin_loop();
+            continue;
         }
-        if cgid == cgroup_id && gen > after_gen {
+        let cid = slot.cgroup_id.load(Ordering::Relaxed);
+        let evicted_max = slot.evicted_max_gen.load(Ordering::Relaxed);
+        let cnt = slot.count.load(Ordering::Relaxed);
+        let mut gens = [0u64; WEIGHT_HIST_PER_CG_CAP];
+        let mut scales = [0u32; WEIGHT_HIST_PER_CG_CAP];
+        for i in 0..WEIGHT_HIST_PER_CG_CAP {
+            gens[i] = slot.gens[i].load(Ordering::Relaxed);
+            scales[i] = slot.scales[i].load(Ordering::Relaxed);
+        }
+        core::sync::atomic::fence(Ordering::Acquire);
+        let s2 = slot.seq.load(Ordering::Acquire);
+        if s1 != s2 {
+            continue;
+        }
+        if cid != cgroup_id {
+            return (0, false);
+        }
+        let mut complete = evicted_max <= after_gen;
+        let stored = (cnt as usize).min(WEIGHT_HIST_PER_CG_CAP);
+        let start = cnt.wrapping_sub(stored as u32);
+        let mut count = 0usize;
+        for offset in 0..stored {
+            let pos = (start.wrapping_add(offset as u32) as usize) & (WEIGHT_HIST_PER_CG_CAP - 1);
+            let gen = gens[pos];
+            if gen <= after_gen || gen > up_to_gen {
+                continue;
+            }
+            let Some(pub_mono_ns) = read_weight_gen_pub_mono(gen) else {
+                complete = false;
+                continue;
+            };
             if count < out.len() {
                 out[count] = WeightTransition {
                     gen,
-                    pub_mono_ns: mono,
-                    new_scale: scale,
+                    pub_mono_ns,
+                    new_scale: scales[pos] as u64,
                 };
                 count += 1;
             } else {
@@ -1533,31 +1853,40 @@ pub fn collect_weight_transitions_after(
                 break;
             }
         }
+        return (count, complete);
     }
-    let head_after = WEIGHT_TRANSITION_HEAD.load(Ordering::Acquire);
-    if head_after.saturating_sub(start) > WEIGHT_TRANSITION_LOG_CAP as u64 {
-        complete = false;
-    }
-    (count, complete)
+    (0, false)
 }
 
-/// Lock-free lookup of the most recently published hierarchical weight scale
-/// for `cgroup_id` in `WEIGHT_TRANSITION_LOG` (fallback when `CGROUP_REGISTRY`
-/// is transiently contended — A6-MAJOR-02 / B6-04 / C6-M1).
+/// Lock-free lookup of the most recently committed hierarchical weight scale
+/// for `cgroup_id` in its dedicated `WEIGHT_HIST_SLOTS` entry (fallback when
+/// `CGROUP_REGISTRY` is transiently contended — A6-MAJOR-02 / B6-04 / C6-M1).
 fn latest_published_weight_scale(cgroup_id: CgroupId) -> Option<u64> {
-    let head = WEIGHT_TRANSITION_HEAD.load(Ordering::Acquire);
-    if head == 0 || cgroup_id == 0 {
-        return None;
-    }
-    let start = head.saturating_sub(WEIGHT_TRANSITION_LOG_CAP as u64);
-    let mut idx = head;
-    while idx > start {
-        idx -= 1;
-        let slot = &WEIGHT_TRANSITION_LOG[(idx as usize) & (WEIGHT_TRANSITION_LOG_CAP - 1)];
-        if let Some((_gen, cgid, _mono, scale)) = read_weight_transition_slot(slot) {
-            if cgid == cgroup_id {
-                return Some(scale);
+    let committed_gen = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+    let slot_idx = lookup_weight_hist_slot_lockfree(cgroup_id).ok()??;
+    let slot = &WEIGHT_HIST_SLOTS[slot_idx];
+    for _ in 0..4 {
+        let s1 = slot.seq.load(Ordering::Acquire);
+        if (s1 & 1) != 0 {
+            core::hint::spin_loop();
+            continue;
+        }
+        let cid = slot.cgroup_id.load(Ordering::Relaxed);
+        let cnt = slot.count.load(Ordering::Relaxed);
+        let stored = (cnt as usize).min(WEIGHT_HIST_PER_CG_CAP);
+        let mut best_gen = 0u64;
+        let mut best_scale = 0u64;
+        for i in 0..stored {
+            let g = slot.gens[i].load(Ordering::Relaxed);
+            if g <= committed_gen && g > best_gen {
+                best_gen = g;
+                best_scale = slot.scales[i].load(Ordering::Relaxed) as u64;
             }
+        }
+        core::sync::atomic::fence(Ordering::Acquire);
+        let s2 = slot.seq.load(Ordering::Acquire);
+        if s1 == s2 {
+            return (cid == cgroup_id && best_gen != 0 && best_scale != 0).then_some(best_scale);
         }
     }
     None
@@ -1572,9 +1901,20 @@ pub fn wait_for_registry_quiesce_for_test() {
 }
 
 #[inline]
+fn bump_cpu_weight_generation_quiescent_locked() {
+    let next = CGROUP_WEIGHT_COMMITTED_GEN
+        .load(Ordering::Acquire)
+        .wrapping_add(1)
+        .max(2);
+    CGROUP_WEIGHT_PUBLISHING_GEN.store(next, Ordering::Release);
+    CGROUP_WEIGHT_COMMITTED_GEN.store(next, Ordering::Release);
+}
+
+#[cfg(test)]
+#[inline]
 fn bump_cpu_weight_generation() {
-    // lint-fetch-add: allow (monotonic cgroup weight cache generation)
-    CGROUP_WEIGHT_GENERATION.fetch_add(1, Ordering::AcqRel);
+    let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
+    bump_cpu_weight_generation_quiescent_locked();
 }
 
 // ============================================================================
@@ -4163,7 +4503,30 @@ impl CgroupNode {
     pub fn set_limit_with_clock(
         &self,
         updated: CgroupLimits,
+        sample_clock: impl FnMut() -> (u64, u64),
+    ) -> Result<(), CgroupError> {
+        self.set_limit_with_clock_internal(updated, sample_clock, || {})
+    }
+
+    /// Hosted test helper: invoke `on_before_commit` after reserving the new
+    /// publishing generation and storing `cpu_weight_atomic`, BEFORE Phase 1
+    /// writes transition records and advances `CGROUP_WEIGHT_COMMITTED_GEN`
+    /// (A7-MAJOR-01 / B7-01 / C7-M1).
+    #[cfg(not(target_os = "none"))]
+    pub fn set_limit_with_clock_and_hook(
+        &self,
+        updated: CgroupLimits,
+        sample_clock: impl FnMut() -> (u64, u64),
+        on_before_commit: impl FnOnce(),
+    ) -> Result<(), CgroupError> {
+        self.set_limit_with_clock_internal(updated, sample_clock, on_before_commit)
+    }
+
+    fn set_limit_with_clock_internal(
+        &self,
+        updated: CgroupLimits,
         mut sample_clock: impl FnMut() -> (u64, u64),
+        on_before_commit: impl FnOnce(),
     ) -> Result<(), CgroupError> {
         // Validate controller availability
         if updated.cpu_weight.is_some() || updated.cpu_max.is_some() {
@@ -4262,20 +4625,28 @@ impl CgroupNode {
         let mut weight_kick_mask = 0u64;
         if updated.cpu_weight.is_some() {
             let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
-            let mut weight_change_boundary: Option<(u64, u64, u64)> = None;
+            let mut weight_change_gen: Option<u64> = None;
             {
                 let mut limits = self.limits.lock();
                 if let Some(v) = updated.cpu_weight {
                     let prev = self.cpu_weight_atomic.load(Ordering::Acquire);
                     limits.cpu_weight = Some(v);
-                    self.cpu_weight_atomic.store(v, Ordering::Release);
                     if v != prev {
-                        let (pub_mono_ns, pub_budget_ns) = sample_clock();
-                        bump_cpu_weight_generation();
-                        weight_change_boundary =
-                            Some((pub_mono_ns, pub_budget_ns, cpu_weight_generation()));
+                        let next_gen = CGROUP_WEIGHT_COMMITTED_GEN
+                            .load(Ordering::Acquire)
+                            .wrapping_add(1)
+                            .max(2);
+                        // Reserve publishing generation BEFORE mutating
+                        // `cpu_weight_atomic` so stale cache entries invalidate
+                        // immediately while `CGROUP_WEIGHT_COMMITTED_GEN` stays
+                        // unchanged until Phase 1 finishes publishing all
+                        // affected subtree cgroups (A7-MAJOR-01 / B7-01 / C7-M1).
+                        CGROUP_WEIGHT_PUBLISHING_GEN.store(next_gen, Ordering::Release);
+                        self.cpu_weight_atomic.store(v, Ordering::Release);
+                        weight_change_gen = Some(next_gen);
                     } else {
-                        bump_cpu_weight_generation();
+                        self.cpu_weight_atomic.store(v, Ordering::Release);
+                        bump_cpu_weight_generation_quiescent_locked();
                     }
                 }
                 if let Some(v) = updated.cpu_max {
@@ -4321,12 +4692,12 @@ impl CgroupNode {
                     limits.vfs_dir_max = Some(v);
                 }
             }
-            if let Some((pub_mono_ns, pub_budget_ns, published_gen)) = weight_change_boundary {
-                weight_kick_mask = reconcile_subtree_after_weight_change(
+            if let Some(published_gen) = weight_change_gen {
+                on_before_commit();
+                weight_kick_mask = reconcile_subtree_after_weight_change_locked(
                     self.id,
-                    pub_mono_ns,
-                    pub_budget_ns,
                     published_gen,
+                    &mut sample_clock,
                 );
             }
         } else {
@@ -5905,7 +6276,11 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
         node.cpuset_mems_configured.store(0, Ordering::Release);
     }
     node.cpu_quota.clear_on_delete();
-    bump_cpu_weight_generation();
+    {
+        let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
+        retire_cgroup_weight_history_locked(id);
+        bump_cpu_weight_generation_quiescent_locked();
+    }
     drop(retired_children);
     drop(retired_registry);
     drop(removed);
@@ -6800,8 +7175,9 @@ fn populate_weight_scale_cache(cgroup_id: CgroupId, gen_before: u64, scale: u64)
     if cgroup_id >= CGROUP_WEIGHT_ID48_LIMIT || gen_before == 0 {
         return;
     }
-    let gen_after = CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire);
-    if gen_after == gen_before {
+    let pub_after = CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire);
+    let com_after = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+    if pub_after == gen_before && com_after == gen_before {
         let cache_idx = (cgroup_id as usize) & (CGROUP_WEIGHT_CACHE_SLOTS - 1);
         let slot = &CGROUP_WEIGHT_SCALE_CACHE[cache_idx];
         let s = slot.seq.load(Ordering::Acquire);
@@ -6825,8 +7201,9 @@ pub fn try_effective_cpu_weight_scale(cgroup_id: CgroupId) -> Option<u64> {
     }
     let cacheable = cgroup_id < CGROUP_WEIGHT_ID48_LIMIT;
     let cache_idx = (cgroup_id as usize) & (CGROUP_WEIGHT_CACHE_SLOTS - 1);
-    let gen_before = CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire);
-    if cacheable && gen_before != 0 {
+    let pub_before = CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire);
+    let com_before = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
+    if cacheable && pub_before != 0 && pub_before == com_before {
         let slot = &CGROUP_WEIGHT_SCALE_CACHE[cache_idx];
         let s1 = slot.seq.load(Ordering::Acquire);
         if (s1 & 1) == 0 {
@@ -6834,7 +7211,7 @@ pub fn try_effective_cpu_weight_scale(cgroup_id: CgroupId) -> Option<u64> {
             let id_scale = slot.id_and_scale.load(Ordering::Relaxed);
             core::sync::atomic::fence(Ordering::Acquire);
             let s2 = slot.seq.load(Ordering::Relaxed);
-            if s1 == s2 && slot_gen == gen_before && (id_scale >> 16) == cgroup_id {
+            if s1 == s2 && slot_gen == com_before && (id_scale >> 16) == cgroup_id {
                 return Some((id_scale & 0xFFFF) as u64);
             }
         }
@@ -6842,11 +7219,17 @@ pub fn try_effective_cpu_weight_scale(cgroup_id: CgroupId) -> Option<u64> {
     #[cfg(test)]
     hotpath_test_counters::inc_registry_reads();
     let Some(registry) = CGROUP_REGISTRY.try_read() else {
-        return latest_published_weight_scale(cgroup_id);
+        let scale = latest_published_weight_scale(cgroup_id)?;
+        if pub_before == com_before {
+            populate_weight_scale_cache(cgroup_id, com_before, scale);
+        }
+        return Some(scale);
     };
     let scale = compute_effective_cpu_weight_scale_from_registry(&registry, cgroup_id)?;
     drop(registry);
-    populate_weight_scale_cache(cgroup_id, gen_before, scale);
+    if pub_before == com_before {
+        populate_weight_scale_cache(cgroup_id, com_before, scale);
+    }
     Some(scale)
 }
 
@@ -6858,11 +7241,14 @@ pub fn effective_cpu_weight_scale_blocking(cgroup_id: CgroupId) -> Option<u64> {
     if cgroup_id == 0 {
         return Some(100);
     }
-    let gen_before = CGROUP_WEIGHT_GENERATION.load(Ordering::Acquire);
+    let pub_before = CGROUP_WEIGHT_PUBLISHING_GEN.load(Ordering::Acquire);
+    let com_before = CGROUP_WEIGHT_COMMITTED_GEN.load(Ordering::Acquire);
     let registry = CGROUP_REGISTRY.read();
     let scale = compute_effective_cpu_weight_scale_from_registry(&registry, cgroup_id)?;
     drop(registry);
-    populate_weight_scale_cache(cgroup_id, gen_before, scale);
+    if pub_before == com_before {
+        populate_weight_scale_cache(cgroup_id, com_before, scale);
+    }
     Some(scale)
 }
 
@@ -9203,28 +9589,30 @@ fn collect_cgroup_pids_batch(
 
 /// Post-publication live `cpu.weight` reconciliation across `root_cgroup_id`'s
 /// subtree (caller MUST hold `CPU_WEIGHT_PUBLISH_LOCK` — A5-MAJOR-02 /
-/// A6-MAJOR-01 / A6-MAJOR-02 / B6-03 / B6-04 / C6-M1 / C6-M3):
+/// A6-MAJOR-01 / A6-MAJOR-02 / A7-MAJOR-01 / A7-MAJOR-02 / B6-03 / B6-04 /
+/// B7-01 / B7-02 / C6-M1 / C6-M3 / C7-M1 / C7-M2):
 ///
-/// 1. First records every affected subtree cgroup's exact `(cid, published_gen,
-///    pub_mono_ns, new_scale)` into the lock-free `WEIGHT_TRANSITION_LOG` using
-///    blocking `effective_cpu_weight_scale_blocking` OUTSIDE any PCB lock so
-///    concurrent owner ticks split at the exact per-cgroup boundary without
-///    ever acquiring `CGROUP_REGISTRY`.
-/// 2. Sweeps attached members once: settles any active execution starting before
-///    `pub_mono_ns`, applies `(new_scale, published_gen)` monotonically (never
-///    overwriting a newer generation), and returns `kick_mask` for caller to
-///    publish after dropping all locks.
-fn reconcile_subtree_after_weight_change(
+/// 1. Phase 1 records EVERY affected subtree cgroup's exact `(published_gen,
+///    new_scale)` into its dedicated per-cgroup slot in `WEIGHT_HIST_SLOTS`
+///    (zero cross-cgroup eviction for up to `MAX_CGROUPS` live cgroups) BEFORE
+///    advancing `CGROUP_WEIGHT_COMMITTED_GEN`.
+/// 2. Commit point: samples `(pub_mono_ns, pub_budget_ns)`, writes
+///    `WEIGHT_GEN_PUB_MONO[published_gen & 255]`, and atomically publishes
+///    `CGROUP_WEIGHT_COMMITTED_GEN = published_gen` (`Release`), making the
+///    entire subtree's transitions visible in one atomic store.
+/// 3. Phase 2 sweeps attached members once: settles any active execution
+///    starting before `pub_mono_ns`, applies `(new_scale, published_gen)`
+///    monotonically, and returns `kick_mask` for caller to flush after dropping
+///    all locks.
+fn reconcile_subtree_after_weight_change_locked(
     root_cgroup_id: CgroupId,
-    pub_mono_ns: u64,
-    pub_budget_ns: u64,
     published_gen: u64,
+    sample_clock: &mut impl FnMut() -> (u64, u64),
 ) -> u64 {
     const CG_BATCH: usize = 32;
     const PID_BATCH: usize = 64;
-    // Phase 1: publish per-cgroup transition records lock-free BEFORE member
-    // sweeps so any concurrent owner tick immediately sees its exact boundary
-    // and new scale with zero registry lock.
+    // Phase 1: publish per-cgroup transition records into dedicated slots
+    // BEFORE advancing `CGROUP_WEIGHT_COMMITTED_GEN`.
     {
         let mut cg_cursor = None;
         let mut cg_ids = [0u64; CG_BATCH];
@@ -9235,7 +9623,7 @@ fn reconcile_subtree_after_weight_change(
             }
             for &cid in &cg_ids[..n_cgs] {
                 if let Some(new_cg_scale) = effective_cpu_weight_scale_blocking(cid) {
-                    record_weight_transition(cid, published_gen, pub_mono_ns, new_cg_scale);
+                    record_weight_transition_locked(cid, published_gen, new_cg_scale);
                 }
             }
             if n_cgs < CG_BATCH {
@@ -9243,6 +9631,12 @@ fn reconcile_subtree_after_weight_change(
             }
         }
     }
+
+    // Commit point: sample publication timestamp and atomically expose
+    // `published_gen` once every affected cgroup's dedicated slot is populated.
+    let (pub_mono_ns, pub_budget_ns) = sample_clock();
+    record_weight_gen_pub_mono_locked(published_gen, pub_mono_ns);
+    CGROUP_WEIGHT_COMMITTED_GEN.store(published_gen, Ordering::Release);
 
     // Phase 2: settle active pre-boundary members and apply new scale monotonically.
     let mut cg_cursor = None;
@@ -9258,6 +9652,7 @@ fn reconcile_subtree_after_weight_change(
                 continue;
             };
             let new_cg_scale = effective_cpu_weight_scale_blocking(cid).unwrap_or(100);
+            populate_weight_scale_cache(cid, published_gen, new_cg_scale);
             let mut pid_cursor = None;
             let mut pids = [0u64; PID_BATCH];
             loop {

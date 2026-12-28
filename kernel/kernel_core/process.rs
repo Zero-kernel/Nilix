@@ -14000,13 +14000,21 @@ impl Process {
     /// Recompute cached EEVDF load weight from current policy, nice, and hierarchical cgroup weight.
     ///
     /// Preserves the last validated effective weight if `CGROUP_REGISTRY` is
-    /// transiently contended rather than substituting neutral weight 100.
+    /// transiently contended OR if a live `cpu.weight` publication is mid-flight
+    /// (`cpu_weight_publishing_generation() != cpu_weight_generation()`), so
+    /// uncommitted weights never leak into `eevdf.weight` or prematurely advance
+    /// `weight_gen` before transition commit (A7-MAJOR-01 / B7-01 / C7-M1).
     #[inline]
     pub fn refresh_eevdf_weight(&mut self) {
-        let gen_before = crate::cgroup::cpu_weight_generation();
-        if let Some(cg_scale) = crate::cgroup::try_effective_cpu_weight_scale(self.cgroup_id) {
-            self.apply_eevdf_weight_scale(cg_scale, gen_before);
-            return;
+        let pub_before = crate::cgroup::cpu_weight_publishing_generation();
+        let com_before = crate::cgroup::cpu_weight_generation();
+        if pub_before == com_before {
+            if let Some(cg_scale) = crate::cgroup::try_effective_cpu_weight_scale(self.cgroup_id) {
+                if crate::cgroup::cpu_weight_publishing_generation() == com_before {
+                    self.apply_eevdf_weight_scale(cg_scale, com_before);
+                    return;
+                }
+            }
         }
         let old_slice = self.eevdf.slice_ns;
         let base_slice = crate::sched_policy::uclamp_adjusted_slice_ns(
@@ -19258,6 +19266,44 @@ pub fn note_cpu_idle_ticks(cpu: usize, ticks: u64) {
     }
 }
 
+/// Hosted test helper: snapshot one CPU's cumulative time counters so
+/// integration test guards can restore `PER_CPU_TIME_STATS` without cross-test
+/// leakage (C7-m1).
+#[cfg(not(target_os = "none"))]
+pub fn snapshot_cpu_time_stats(cpu: usize) -> CpuTimeStats {
+    if let Some(slot) = PER_CPU_TIME_STATS.get(cpu) {
+        CpuTimeStats {
+            user_ticks: slot.user_ticks.load(Ordering::Acquire),
+            nice_ticks: slot.nice_ticks.load(Ordering::Acquire),
+            system_ticks: slot.system_ticks.load(Ordering::Acquire),
+            idle_ticks: slot.idle_ticks.load(Ordering::Acquire),
+            iowait_ticks: slot.iowait_ticks.load(Ordering::Acquire),
+            irq_ticks: slot.irq_ticks.load(Ordering::Acquire),
+            softirq_ticks: slot.softirq_ticks.load(Ordering::Acquire),
+        }
+    } else {
+        CpuTimeStats::default()
+    }
+}
+
+/// Hosted test helper: restore one CPU's cumulative time counters captured by
+/// [`snapshot_cpu_time_stats`] (C7-m1).
+#[cfg(not(target_os = "none"))]
+pub fn restore_cpu_time_stats(cpu: usize, stats: CpuTimeStats) {
+    if let Some(slot) = PER_CPU_TIME_STATS.get(cpu) {
+        slot.user_ticks.store(stats.user_ticks, Ordering::Release);
+        slot.nice_ticks.store(stats.nice_ticks, Ordering::Release);
+        slot.system_ticks
+            .store(stats.system_ticks, Ordering::Release);
+        slot.idle_ticks.store(stats.idle_ticks, Ordering::Release);
+        slot.iowait_ticks
+            .store(stats.iowait_ticks, Ordering::Release);
+        slot.irq_ticks.store(stats.irq_ticks, Ordering::Release);
+        slot.softirq_ticks
+            .store(stats.softirq_ticks, Ordering::Release);
+    }
+}
+
 /// Record one hardware interrupt handled on `cpu` (IRQ-safe, lock-free).
 #[inline]
 pub fn note_cpu_interrupt(cpu: usize) {
@@ -24486,16 +24532,17 @@ pub fn take_cgroup_debts_locked(proc: &mut Process) -> CgroupDebtSnapshot {
     } else {
         (0, 0)
     };
-    let pending_sys = proc.pending_sys_samples as u64;
     let cgid = proc.cpu_quota_debt_cgid;
     let quota_ns = proc.cpu_quota_debt_ns;
     let ext = proc.exec_ext_mut();
     // Deduct deferred samples already consumed for cgroup mode attribution by
     // an earlier migration so cross-migration peeks can never double-attribute
     // the same sample across cgroups (A6-MINOR-01 / B6-01 / C6-M5).
+    // Note: Do NOT add `proc.pending_sys_samples` here; `pending_sys_samples`
+    // carries fractional task-tick classification from an earlier local
+    // settlement whose cgroup nanoseconds were ALREADY attributed (A7-MINOR-02).
     let avail_peek_user = peek_user.saturating_sub(ext.mode_peeked_user_samples as u64);
     let avail_peek_sys = peek_sys.saturating_sub(ext.mode_peeked_sys_samples as u64);
-    let eff_sys_samples = avail_peek_sys.saturating_add(pending_sys);
 
     let unclassified_quota = ext.cpu_quota_unclassified_debt_ns.min(quota_ns);
     let base_quota_sys = ext.cpu_quota_sys_debt_ns.min(quota_ns);
@@ -24510,10 +24557,11 @@ pub fn take_cgroup_debts_locked(proc: &mut Process) -> CgroupDebtSnapshot {
     let remote_cgid = ext.remote_unclassified_cgid;
     let remote_ns = ext.remote_unclassified_ns;
 
-    // Allocate `(avail_peek_user, eff_sys_samples)` ONCE across all unclassified
+    // Allocate `(avail_peek_user, avail_peek_sys)` ONCE across all unclassified
     // buckets so a mixed sample budget is never double-counted across
     // `remote_unclassified_ns`, `cpu_quota_unclassified_debt_ns`, and
-    // `cpu_usage_unclassified_debt_ns` (A5-MINOR-01 / B5-01 / B5-02 / C5-M3).
+    // `cpu_usage_unclassified_debt_ns` (A5-MINOR-01 / B5-01 / B5-02 / C5-M3 /
+    // A7-MINOR-02).
     let (remote_sys_alloc, extra_quota_sys, extra_usage_sys) =
         crate::sched_policy::allocate_mode_sys_ns_across_three(
             remote_ns,
@@ -24521,7 +24569,7 @@ pub fn take_cgroup_debts_locked(proc: &mut Process) -> CgroupDebtSnapshot {
             unclassified_usage,
             TICK_NS,
             avail_peek_user,
-            eff_sys_samples,
+            avail_peek_sys,
         );
     let total_unclass_ns = remote_ns
         .saturating_add(unclassified_quota)
@@ -24530,10 +24578,7 @@ pub fn take_cgroup_debts_locked(proc: &mut Process) -> CgroupDebtSnapshot {
         .saturating_add(extra_quota_sys)
         .saturating_add(extra_usage_sys);
     if total_unclass_ns > 0 {
-        let sys_from_peek = total_sys_alloc
-            .saturating_sub(pending_sys.saturating_mul(TICK_NS))
-            .div_ceil(TICK_NS)
-            .min(avail_peek_sys);
+        let sys_from_peek = total_sys_alloc.div_ceil(TICK_NS).min(avail_peek_sys);
         let user_from_peek = total_unclass_ns
             .saturating_sub(total_sys_alloc)
             .div_ceil(TICK_NS)
@@ -33224,13 +33269,20 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let returned = proc.return_claimed_signals(u64::MAX);
             let chosen = core::mem::take(&mut proc.shared_chosen);
             let released = returned | chosen;
-            // Settle active on-CPU execution (KeepArmed) BEFORE snapshotting
-            // per-thread CPU ticks into `ThreadGroup::record_acct_member_ticks`
-            // and calling `leave_live()` so `acct(2)` records include any final
-            // tick boundary or resolved remote ticks (B5-M01) while keeping the
-            // execution clock armed across last-live pre-zombie cleanup
+            // Settle active on-CPU execution (KeepArmed) and resolve any
+            // remaining remote unclassified ticks BEFORE snapshotting per-thread
+            // CPU ticks into `ThreadGroup::record_acct_member_ticks` and calling
+            // `leave_live()` so `acct(2)` records include any final tick boundary
+            // AND resolved remote ticks for BOTH non-last and last-live exiting
+            // members (B5-M01 / A7-MINOR-01 / B7-04), while keeping the execution
+            // clock armed across last-live pre-zombie cleanup
             // (`cleanup_uprobes_for_tgid`, PID 1 shutdown sync — B6-07).
             settle_self_exec_locked(&mut proc, crate::sched_policy::ExecDisarmMode::KeepArmed);
+            crate::sched_policy::finalize_remote_unclassified_for_exit_locked(
+                &mut proc,
+                cpu_local::current_cpu_id(),
+                1_000_000,
+            );
             let pre_leave_s = proc.sys_ticks_u64();
             let pre_leave_u = proc.user_ticks();
             proc.thread_group

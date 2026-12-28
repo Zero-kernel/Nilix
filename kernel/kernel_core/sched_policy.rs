@@ -760,6 +760,31 @@ impl DeadlineEntity {
         true
     }
 
+    /// Update CBS parameters on an already-`SCHED_DEADLINE` task during a live
+    /// `sched_setattr(2)` tweak without unthrottling or refilling budget early,
+    /// while rebasing `abs_deadline_ns` against the existing period start anchor
+    /// (`period_start = abs_deadline_ns - old_deadline_ns`) so lengthening the
+    /// relative deadline never causes premature immediate replenishment
+    /// (A7-MAJOR-05).
+    #[inline]
+    pub fn update_cbs_params(
+        &mut self,
+        now_ns: u64,
+        old_deadline_ns: u64,
+        new_runtime_ns: u64,
+        new_deadline_ns: u64,
+    ) {
+        if self.abs_deadline_ns == 0 {
+            self.init_cbs(now_ns, new_runtime_ns, new_deadline_ns);
+            return;
+        }
+        let period_start_ns = self.abs_deadline_ns.saturating_sub(old_deadline_ns);
+        self.abs_deadline_ns = period_start_ns.saturating_add(new_deadline_ns);
+        self.remaining_runtime_ns = self
+            .remaining_runtime_ns
+            .min(new_runtime_ns.min(i64::MAX as u64) as i64);
+    }
+
     /// Linux `yield_task_dl()` semantics: surrender remaining runtime in the
     /// current CBS period and throttle until the next replenishment instant.
     #[inline]
@@ -1762,6 +1787,24 @@ pub struct ExecBudgetResult {
     pub fair_slice_expired: bool,
 }
 
+/// Centralized Fair/Idle slice expiry renewal: clears `short_burst`, marks
+/// `burst_slice_expired`, recomputes the adaptive slice duration (`slice_ns`)
+/// for the task's current uclamp bounds BEFORE renewing `slice_remaining_ns`
+/// and `vdeadline` so split-transition and preweighted-placement expiries
+/// graduate from the 1 ms short-burst slice to the full base slice identically
+/// to the regular unsplit path (A7-MINOR-03).
+#[inline]
+pub fn renew_expired_fair_slice(proc: &mut crate::process::Process) {
+    proc.eevdf.short_burst = false;
+    proc.eevdf.burst_slice_expired = true;
+    let base_slice =
+        uclamp_adjusted_slice_ns(DEFAULT_SLICE_NS, proc.sched_util_min, proc.sched_util_max);
+    proc.eevdf.slice_ns = proc.eevdf.adaptive_slice_ns(base_slice);
+    proc.eevdf.slice_remaining_ns = proc.eevdf.slice_ns;
+    proc.eevdf.vdeadline =
+        calc_vdeadline(proc.eevdf.vruntime, proc.eevdf.slice_ns, proc.eevdf.weight);
+}
+
 /// Unified fair/idle EEVDF execution update with immediate slice graduation
 /// (`short_burst` -> base slice) and mirrored `time_slice` synchronization.
 ///
@@ -1770,11 +1813,12 @@ pub struct ExecBudgetResult {
 /// residual `vdeadline` for future service so live hierarchical `cpu.weight`
 /// updates never retroactively reprice prior execution (A4-MAJOR-03).
 /// Update EEVDF virtual runtime & remaining slice for `delta_ns` ending at
-/// `now_mono_ns` (or `0` when unclocked), splitting across all per-cgroup
-/// published hierarchical `cpu.weight` transitions in `WEIGHT_TRANSITION_LOG`
-/// strictly newer than `proc.exec_ext().weight_gen` with ZERO `CGROUP_REGISTRY`
-/// locks (A4-MAJOR-03 / A5-MAJOR-02 / A6-MAJOR-01 / A6-MAJOR-02 / B6-03 / B6-04 /
-/// C6-M1 / C6-M3).
+/// `now_mono_ns` (or `0` when unclocked), splitting across all committed
+/// per-cgroup hierarchical `cpu.weight` transitions strictly newer than
+/// `proc.exec_ext().weight_gen` with ZERO `CGROUP_REGISTRY` locks
+/// (A4-MAJOR-03 / A5-MAJOR-02 / A6-MAJOR-01 / A6-MAJOR-02 / A7-MAJOR-01 /
+/// A7-MAJOR-02 / A7-MINOR-03 / B6-03 / B6-04 / B7-01 / B7-02 / C6-M1 / C6-M3 /
+/// C7-M1 / C7-M2).
 #[inline]
 pub fn account_fair_slice_update_at(
     proc: &mut crate::process::Process,
@@ -1790,11 +1834,12 @@ pub fn account_fair_slice_update_at(
     let mut slice_expired = false;
     let mut defer_final_refresh = false;
 
-    if now_mono_ns > 0 && old_weight_gen != 0 && old_weight_gen != cg_gen && proc.cgroup_id != 0 {
+    if now_mono_ns > 0 && old_weight_gen != 0 && old_weight_gen < cg_gen && proc.cgroup_id != 0 {
         let mut transitions = [crate::cgroup::WeightTransition::default(); 16];
         let (n, complete) = crate::cgroup::collect_weight_transitions_after(
             proc.cgroup_id,
             old_weight_gen,
+            cg_gen,
             &mut transitions,
         );
         if n > 0 {
@@ -1810,12 +1855,7 @@ pub fn account_fair_slice_update_at(
                         let exp = proc.eevdf.account_fair_exec(seg);
                         slice_expired |= exp;
                         if exp {
-                            proc.eevdf.slice_remaining_ns = proc.eevdf.slice_ns;
-                            proc.eevdf.vdeadline = calc_vdeadline(
-                                proc.eevdf.vruntime,
-                                proc.eevdf.slice_ns,
-                                proc.eevdf.weight,
-                            );
+                            renew_expired_fair_slice(proc);
                         }
                     }
                     proc.apply_eevdf_weight_scale_if_newer(tr.new_scale, tr.gen);
@@ -1826,12 +1866,7 @@ pub fn account_fair_slice_update_at(
                         let exp = proc.eevdf.account_fair_exec(seg);
                         slice_expired |= exp;
                         if exp {
-                            proc.eevdf.slice_remaining_ns = proc.eevdf.slice_ns;
-                            proc.eevdf.vdeadline = calc_vdeadline(
-                                proc.eevdf.vruntime,
-                                proc.eevdf.slice_ns,
-                                proc.eevdf.weight,
-                            );
+                            renew_expired_fair_slice(proc);
                         }
                     }
                     if tr.pub_mono_ns == now_mono_ns {
@@ -1851,9 +1886,7 @@ pub fn account_fair_slice_update_at(
                 let exp = proc.eevdf.account_fair_exec(rem);
                 slice_expired |= exp;
                 if exp {
-                    proc.eevdf.slice_remaining_ns = proc.eevdf.slice_ns;
-                    proc.eevdf.vdeadline =
-                        calc_vdeadline(proc.eevdf.vruntime, proc.eevdf.slice_ns, proc.eevdf.weight);
+                    renew_expired_fair_slice(proc);
                 }
             }
             if !saw_future_transition {
@@ -1867,10 +1900,10 @@ pub fn account_fair_slice_update_at(
             proc.time_slice = (proc.eevdf.slice_remaining_ns / ticks_div).max(1) as u32;
             return slice_expired;
         } else if complete {
-            // `CGROUP_WEIGHT_GENERATION` changed only for UNRELATED cgroups:
-            // no transition affected `proc.cgroup_id`; advance `weight_gen`
-            // without touching `CGROUP_REGISTRY` or mispricing on an unrelated
-            // cgroup's timestamp!
+            // `CGROUP_WEIGHT_COMMITTED_GEN` advanced only for UNRELATED cgroups:
+            // every affected cgroup's dedicated history slot is populated before
+            // commit, so `(0, true)` guarantees no committed transition affected
+            // `proc.cgroup_id`.
             defer_final_refresh = true;
             proc.exec_ext_mut().weight_gen = cg_gen;
         }
@@ -1881,9 +1914,7 @@ pub fn account_fair_slice_update_at(
         proc.refresh_eevdf_weight();
     }
     if slice_expired {
-        proc.eevdf.slice_remaining_ns = proc.eevdf.slice_ns;
-        proc.eevdf.vdeadline =
-            calc_vdeadline(proc.eevdf.vruntime, proc.eevdf.slice_ns, proc.eevdf.weight);
+        renew_expired_fair_slice(proc);
     }
     let ticks_div = tick_ns.max(1);
     proc.time_slice = (proc.eevdf.slice_remaining_ns / ticks_div).max(1) as u32;
@@ -1902,10 +1933,11 @@ pub fn account_fair_slice_update(
 }
 
 /// Record unplaced Fair execution (`needs_vruntime_place == true`), splitting
-/// across all per-cgroup published hierarchical `cpu.weight` transitions in
-/// `WEIGHT_TRANSITION_LOG` with ZERO `CGROUP_REGISTRY` locks so pre-change and
-/// post-change service keep exact execution-time weights (A3-MAJOR-02 / B3-05 /
-/// A6-MAJOR-01 / A6-MAJOR-02 / B6-03 / B6-04 / C6-M1 / C6-M3).
+/// across all committed per-cgroup hierarchical `cpu.weight` transitions with
+/// ZERO `CGROUP_REGISTRY` locks so pre-change and post-change service keep
+/// exact execution-time weights (A3-MAJOR-02 / B3-05 / A6-MAJOR-01 /
+/// A6-MAJOR-02 / A7-MAJOR-01 / A7-MAJOR-02 / B6-03 / B6-04 / B7-01 / B7-02 /
+/// C6-M1 / C6-M3 / C7-M1 / C7-M2).
 #[inline]
 fn record_unplaced_fair_exec_at(
     proc: &mut crate::process::Process,
@@ -1917,11 +1949,12 @@ fn record_unplaced_fair_exec_at(
     }
     let cg_gen = crate::cgroup::cpu_weight_generation();
     let old_weight_gen = proc.exec_ext().weight_gen;
-    if now_mono_ns > 0 && old_weight_gen != 0 && old_weight_gen != cg_gen && proc.cgroup_id != 0 {
+    if now_mono_ns > 0 && old_weight_gen != 0 && old_weight_gen < cg_gen && proc.cgroup_id != 0 {
         let mut transitions = [crate::cgroup::WeightTransition::default(); 16];
         let (n, complete) = crate::cgroup::collect_weight_transitions_after(
             proc.cgroup_id,
             old_weight_gen,
+            cg_gen,
             &mut transitions,
         );
         if n > 0 {
@@ -2024,11 +2057,33 @@ pub fn refresh_pi_fallback_exec_state(
     proc.exec_ext_mut().exec_pi_fallback_until_ns = 0;
 }
 
+/// Finalize any remaining remotely credited unclassified ticks and remote
+/// cgroup mode nanoseconds after owner tick samples have already been drained
+/// during process exit, WITHOUT disarming `proc.eevdf`'s active execution clock
+/// so `last_live` cleanup remains metered while EVERY exiting member's
+/// `ThreadGroup::record_acct_member_ticks` snapshot includes resolved remote
+/// ticks (A7-MINOR-01 / B7-04).
+#[inline]
+pub fn finalize_remote_unclassified_for_exit_locked(
+    proc: &mut crate::process::Process,
+    cpu_id: usize,
+    tick_ns: u64,
+) {
+    reconcile_ticks_for_credited_with_samples(proc, 0, 0, 0, true);
+    reconcile_remote_unclassified_cgroup_mode(proc, cpu_id, tick_ns, 0, 0, true);
+    let ext = proc.exec_ext_mut();
+    ext.cpu_quota_unclassified_debt_ns = 0;
+    ext.cpu_usage_unclassified_debt_ns = 0;
+    ext.mode_peeked_user_samples = 0;
+    ext.mode_peeked_sys_samples = 0;
+}
+
 /// Disarm `proc`'s execution clock on switch-out from `cpu_id`, finalizing any
 /// remaining remotely settled unclassified ticks/cgroup duration cleanly once
 /// all local deferred `TICK_DEBT` has been drained (B4-03 / B4-04).
 #[inline]
 pub fn disarm_task_exec_on_switch_out(proc: &mut crate::process::Process, cpu_id: usize) {
+    reconcile_ticks_for_credited_with_samples(proc, 0, 0, 0, true);
     reconcile_remote_unclassified_cgroup_mode(proc, cpu_id, 1_000_000, 0, 0, true);
     proc.eevdf.disarm_exec();
     {
@@ -2195,6 +2250,9 @@ pub fn place_eevdf_and_apply_unplaced(
         let expired = proc
             .eevdf
             .apply_preweighted_fair_exec(pending_phys, pending_vruntime);
+        if expired {
+            renew_expired_fair_slice(proc);
+        }
         let ticks_div = tick_ns.max(1);
         proc.time_slice = proc.eevdf.slice_remaining_ns.div_ceil(ticks_div).max(1) as u32;
         expired
@@ -3640,13 +3698,19 @@ pub fn settle_remote_exec_locked_with_outcome(
     if whole_ticks > 0 {
         proc.cpu_time = proc.cpu_time.saturating_add(whole_ticks);
     }
-    // Consume any pre-existing `pending_sys_samples` FIRST and add ONLY
-    // genuinely unclassified ticks to `remote_unclassified_ticks` so
-    // `sys_ticks_u64 + remote_unclassified_ticks <= cpu_time` holds unconditionally
-    // (B4-02 / A4-MINOR-01 / C4-M3).
-    let direct_sys_ticks = reconcile_remote_credited_ticks(proc, whole_ticks);
-    let direct_sys_ns = direct_sys_ticks.saturating_mul(tick_ns).min(delta_ns);
-    let delta_unclassified_ns = delta_ns.saturating_sub(direct_sys_ns);
+    // Consume any pre-existing `pending_sys_samples` FIRST for task-level
+    // `sys_ticks_u64` / `remote_unclassified_ticks` reconciliation so
+    // `sys_ticks_u64 + remote_unclassified_ticks <= cpu_time` holds
+    // unconditionally (B4-02 / A4-MINOR-01 / C4-M3).
+    //
+    // Keep cgroup nanosecond attribution separate from fractional task-tick
+    // `pending_sys_samples` (whose originating fractional local nanoseconds were
+    // ALREADY attributed to cgroup `cpu_system_ns`), so remote settlement leaves
+    // the newly settled `delta_ns` unclassified until real owner samples arrive
+    // and matches local mode attribution identically (A7-MINOR-02).
+    let _ = reconcile_remote_credited_ticks(proc, whole_ticks);
+    let direct_sys_ns = 0u64;
+    let delta_unclassified_ns = delta_ns;
 
     let charged_cgid = proc.cgroup_id;
     let (
@@ -4261,21 +4325,10 @@ pub fn settle_current_exec_locked_with_samples(
         }
         Some(out)
     } else {
-        reconcile_ticks_for_credited_with_samples(
-            proc,
-            0,
-            user_samples,
-            sys_samples,
-            disarm_mode == ExecDisarmMode::Disarm,
-        );
-        reconcile_remote_unclassified_cgroup_mode(
-            proc,
-            cpu_id,
-            tick_ns,
-            user_samples,
-            sys_samples,
-            disarm_mode == ExecDisarmMode::Disarm,
-        );
+        // Route zero-duration sample drains through the common peek-aware
+        // reconciliation helper so previously peeked migration samples are
+        // deducted before resolving remote unclassified cgroup mode (B7-05).
+        reconcile_parked_deferred_samples(proc, cpu_id, tick_ns, user_samples, sys_samples);
         None
     };
     match disarm_mode {
@@ -4286,10 +4339,7 @@ pub fn settle_current_exec_locked_with_samples(
             crate::process::set_current_cpu_exec_parked(cpu_id, true);
         }
         ExecDisarmMode::Disarm => {
-            reconcile_remote_unclassified_cgroup_mode(proc, cpu_id, tick_ns, 0, 0, true);
-            proc.eevdf.disarm_exec();
-            proc.exec_ext_mut().exec_pi_fallback_until_ns = 0;
-            proc.remote_unclassified_ticks = 0;
+            disarm_task_exec_on_switch_out(proc, cpu_id);
             crate::process::set_current_cpu_exec_parked(cpu_id, false);
         }
     }
@@ -8666,5 +8716,415 @@ mod tests {
 
         let _ = cgroup::delete_cgroup(cg_mode.id());
         let _ = cgroup::delete_cgroup(cg.id());
+    }
+
+    #[test]
+    fn weight_publication_pause_large_subtree_cbs_rebase_exit_ticks_and_slice_graduation() {
+        use crate::cgroup::{self, CgroupControllers, CgroupLimits};
+        use crate::process::{Process, ProcessNameSnapshot, PROCESS_TABLE};
+        use alloc::vec::Vec;
+
+        struct MultiCgCleanup {
+            pids: Vec<usize>,
+            cgs: Vec<u64>,
+        }
+        impl Drop for MultiCgCleanup {
+            fn drop(&mut self) {
+                for &pid in &self.pids {
+                    let removed = {
+                        let mut table = PROCESS_TABLE.lock();
+                        if pid < table.len() {
+                            table[pid].take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(pcb) = &removed {
+                        let cid = pcb.lock().cgroup_id;
+                        if let Some(cg) = cgroup::lookup_cgroup(cid) {
+                            let _ = cg.detach_task(pid as u64);
+                        }
+                    }
+                    drop(removed);
+                }
+                for &cid in self.cgs.iter().rev() {
+                    let _ = cgroup::delete_cgroup(cid);
+                }
+                reset_deferred_cgroup_debt_for_test();
+                reset_rt_bandwidth_for_test();
+            }
+        }
+
+        const TICK_NS: u64 = 1_000_000;
+        let _throttle_guard = cgroup::THROTTLE_TEST_LOCK.lock();
+        let _rt_guard = RT_BW_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        cgroup::init();
+        reset_deferred_cgroup_debt_for_test();
+        reset_rt_bandwidth_for_test();
+        let mut cleanup = MultiCgCleanup {
+            pids: Vec::new(),
+            cgs: Vec::new(),
+        };
+
+        // 1. A7-MAJOR-01 / B7-01 / C7-M1: Writer pauses after reserving
+        // `CGROUP_WEIGHT_PUBLISHING_GEN` and updating `cpu_weight_atomic`,
+        // BEFORE Phase 1 records transitions and advances `CGROUP_WEIGHT_COMMITTED_GEN`.
+        // Both placed and unplaced owner accounting + `refresh_eevdf_weight()`
+        // during the pause MUST preserve old weight and MUST NOT advance `weight_gen`!
+        let cg_pause_parent =
+            cgroup::create_cgroup(0, CgroupControllers::CPU).expect("pause parent");
+        cleanup.cgs.push(cg_pause_parent.id());
+        let cg_pause_leaf = cgroup::create_cgroup(cg_pause_parent.id(), CgroupControllers::CPU)
+            .expect("pause leaf");
+        cleanup.cgs.push(cg_pause_leaf.id());
+
+        let scale_init =
+            cgroup::effective_cpu_weight_scale_blocking(cg_pause_leaf.id()).expect("init scale");
+        let gen_init = cgroup::cpu_weight_generation();
+        let pcb_placed = Process::try_new_pcb(
+            910_401,
+            0,
+            ProcessNameSnapshot::from_parts("pause_pl", ""),
+            120,
+        )
+        .expect("placed pcb");
+        let pcb_unplaced = Process::try_new_pcb(
+            910_402,
+            0,
+            ProcessNameSnapshot::from_parts("pause_unpl", ""),
+            120,
+        )
+        .expect("unplaced pcb");
+        {
+            let mut p = pcb_placed.lock();
+            p.cgroup_id = cg_pause_leaf.id();
+            p.nice = 0;
+            p.eevdf.short_burst = false;
+            p.apply_eevdf_weight_scale(scale_init, gen_init);
+            p.eevdf.place(10_000_000, false);
+        }
+        {
+            let mut p = pcb_unplaced.lock();
+            p.cgroup_id = cg_pause_leaf.id();
+            p.nice = 0;
+            p.eevdf.short_burst = false;
+            p.apply_eevdf_weight_scale(scale_init, gen_init);
+            p.eevdf.needs_vruntime_place = true;
+        }
+
+        cg_pause_parent
+            .set_limit_with_clock_and_hook(
+                CgroupLimits {
+                    cpu_weight: Some(200),
+                    ..Default::default()
+                },
+                || (10_400_000, 10_000_000),
+                || {
+                    // During the pause: publishing_gen == committed_gen + 1!
+                    assert_eq!(
+                        cgroup::cpu_weight_publishing_generation(),
+                        cgroup::cpu_weight_generation() + 1
+                    );
+                    // Placed owner accounting during the pause MUST stay at old
+                    // weight (1024) and MUST NOT advance `weight_gen`!
+                    {
+                        let mut p = pcb_placed.lock();
+                        let vr0 = p.eevdf.vruntime;
+                        p.refresh_eevdf_weight();
+                        assert_eq!(p.eevdf.weight, NICE_0_LOAD);
+                        assert_eq!(p.exec_ext().weight_gen, gen_init);
+                        let _ = account_fair_slice_update_at(&mut p, 200_000, 10_200_000, TICK_NS);
+                        assert_eq!(p.eevdf.vruntime, vr0 + 200_000);
+                        assert_eq!(p.eevdf.weight, NICE_0_LOAD);
+                        assert_eq!(p.exec_ext().weight_gen, gen_init);
+                    }
+                    // Unplaced owner accounting during the pause MUST stay at old
+                    // weight (1024) and MUST NOT advance `weight_gen`!
+                    {
+                        let mut p = pcb_unplaced.lock();
+                        p.refresh_eevdf_weight();
+                        assert_eq!(p.eevdf.weight, NICE_0_LOAD);
+                        assert_eq!(p.exec_ext().weight_gen, gen_init);
+                        record_unplaced_fair_exec_at(&mut p, 200_000, 10_200_000);
+                        assert_eq!(p.exec_ext().unplaced_fair_vruntime_ns, 200_000);
+                        assert_eq!(p.eevdf.weight, NICE_0_LOAD);
+                        assert_eq!(p.exec_ext().weight_gen, gen_init);
+                    }
+                },
+            )
+            .expect("publish paused weight 200");
+
+        // After commit, both PCBs split [10.2, 10.8] cleanly at 10.4 ms:
+        // 200 us @ w=1024 (200_000) + 400 us @ w=2048 (200_000) = 400_000 ns!
+        {
+            let mut p = pcb_placed.lock();
+            let vr_mid = p.eevdf.vruntime;
+            let _ = account_fair_slice_update_at(&mut p, 600_000, 10_800_000, TICK_NS);
+            assert_eq!(p.eevdf.vruntime, vr_mid + 400_000);
+            assert_eq!(p.eevdf.weight, effective_fair_weight(SCHED_OTHER, 0, 200));
+            assert_eq!(p.exec_ext().weight_gen, cgroup::cpu_weight_generation());
+        }
+        {
+            let mut p = pcb_unplaced.lock();
+            let v0 = p.exec_ext().unplaced_fair_vruntime_ns;
+            record_unplaced_fair_exec_at(&mut p, 600_000, 10_800_000);
+            assert_eq!(p.exec_ext().unplaced_fair_vruntime_ns, v0 + 400_000);
+            assert_eq!(p.eevdf.weight, effective_fair_weight(SCHED_OTHER, 0, 200));
+            assert_eq!(p.exec_ext().weight_gen, cgroup::cpu_weight_generation());
+        }
+
+        // 2. A7-MAJOR-02 / B7-02 / C7-M2: Hierarchical parent weight update
+        // spanning 70 (> 64) descendant cgroups MUST retain the FIRST leaf's
+        // transition with ZERO same-generation eviction!
+        let cg_big_parent = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("big parent");
+        cleanup.cgs.push(cg_big_parent.id());
+        let mut leaves = Vec::with_capacity(70);
+        for _ in 0..70 {
+            let leaf = cgroup::create_cgroup(cg_big_parent.id(), CgroupControllers::CPU)
+                .expect("descendant leaf");
+            cleanup.cgs.push(leaf.id());
+            leaves.push(leaf);
+        }
+        let first_leaf_id = leaves[0].id();
+        let gen_before_big = cgroup::cpu_weight_generation();
+        let scale_before_big =
+            cgroup::effective_cpu_weight_scale_blocking(first_leaf_id).expect("first leaf scale");
+        let pcb_first = Process::try_new_pcb(
+            910_403,
+            0,
+            ProcessNameSnapshot::from_parts("big_leaf0", ""),
+            120,
+        )
+        .expect("first leaf pcb");
+        {
+            let mut p = pcb_first.lock();
+            p.cgroup_id = first_leaf_id;
+            p.nice = 0;
+            p.eevdf.short_burst = false;
+            p.apply_eevdf_weight_scale(scale_before_big, gen_before_big);
+            p.eevdf.place(20_000_000, false);
+        }
+        cg_big_parent
+            .set_limit_with_clock(
+                CgroupLimits {
+                    cpu_weight: Some(200),
+                    ..Default::default()
+                },
+                || (30_400_000, 30_000_000),
+            )
+            .expect("publish 70-leaf parent weight 200");
+        let gen_after_big = cgroup::cpu_weight_generation();
+        let mut tr_buf = [cgroup::WeightTransition::default(); 8];
+        let (tr_n, tr_complete) = cgroup::collect_weight_transitions_after(
+            first_leaf_id,
+            gen_before_big,
+            gen_after_big,
+            &mut tr_buf,
+        );
+        assert_eq!(
+            (tr_n, tr_complete),
+            (1, true),
+            "first of 70 affected descendants must not be evicted from transition history (A7-MAJOR-02 / B7-02 / C7-M2)"
+        );
+        assert_eq!(tr_buf[0].pub_mono_ns, 30_400_000);
+        assert_eq!(tr_buf[0].new_scale, 200);
+        {
+            let mut p = pcb_first.lock();
+            let _ = account_fair_slice_update_at(&mut p, 800_000, 30_800_000, TICK_NS);
+            assert_eq!(
+                p.eevdf.vruntime,
+                20_000_000 + 600_000,
+                "first leaf of 70-cgroup subtree must split exact 400us@1024 + 400us@2048 = 600_000 ns"
+            );
+        }
+
+        // 3. A7-MAJOR-05: Live CBS deadline parameter change rebases
+        // `abs_deadline_ns` against `period_start_ns = abs_deadline_ns - old_deadline_ns`
+        // so lengthening `deadline` from 2 ms to 10 ms inside a 10 ms period does
+        // NOT cause immediate replenishment when remaining 1 ms expires at t=2 ms!
+        {
+            let mut dl = DeadlineEntity::default();
+            dl.init_cbs(0, 2_000_000, 2_000_000);
+            assert!(!dl.account_exec(1_000_000, 1_000_000, 2_000_000, 2_000_000, 10_000_000));
+            assert_eq!(dl.remaining_runtime_ns, 1_000_000);
+            assert_eq!(dl.abs_deadline_ns, 2_000_000);
+            // Parameter change at t=1 ms: (2ms, 2ms, 10ms) -> (2ms, 10ms, 10ms).
+            dl.update_cbs_params(1_000_000, 2_000_000, 2_000_000, 10_000_000);
+            assert_eq!(dl.abs_deadline_ns, 10_000_000);
+            assert_eq!(dl.remaining_runtime_ns, 1_000_000);
+            // Consume remaining 1 ms at t=2 ms -> MUST throttle until 10 ms!
+            assert!(dl.account_exec(1_000_000, 2_000_000, 2_000_000, 10_000_000, 10_000_000));
+            assert!(
+                dl.throttled,
+                "CBS deadline lengthening must throttle until end of existing 10 ms period (A7-MAJOR-05)"
+            );
+            assert_eq!(dl.replenish_ns, 10_000_000);
+            assert_eq!(dl.abs_deadline_ns, 20_000_000);
+        }
+
+        // 4. B7-04 / A7-MINOR-01: Non-last thread exit with 1 remotely credited
+        // unclassified whole tick resolves it via `finalize_remote_unclassified_for_exit_locked`
+        // BEFORE `record_acct_member_ticks`, preserving `user_ticks == 1` in `ThreadGroup`!
+        {
+            let cg_exit = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("exit cg");
+            cleanup.cgs.push(cg_exit.id());
+            let pcb_exit = Process::try_new_pcb(
+                910_404,
+                0,
+                ProcessNameSnapshot::from_parts("nonlast_exit", ""),
+                120,
+            )
+            .expect("exit pcb");
+            let mut p = pcb_exit.lock();
+            p.cgroup_id = cg_exit.id();
+            p.last_cpu = 1;
+            p.on_cpu.store(true, AtomicOrdering::Release);
+            p.eevdf.arm_exec(40_000_000);
+            assert_eq!(
+                settle_remote_exec_locked(&mut p, 41_000_000, 41_000_000, TICK_NS, false),
+                Some(1)
+            );
+            assert_eq!(p.cpu_time, 1);
+            assert_eq!(p.remote_unclassified_ticks, 1);
+            assert_eq!(p.user_ticks(), 0);
+            // Exit pre-leave sequence: settle KeepArmed -> finalize_remote_unclassified_for_exit_locked -> record_acct_member_ticks!
+            let _ = settle_current_exec_locked_with_samples(
+                &mut p,
+                1,
+                41_000_000,
+                41_000_000,
+                TICK_NS,
+                0,
+                0,
+                ExecDisarmMode::KeepArmed,
+            );
+            finalize_remote_unclassified_for_exit_locked(&mut p, 1, TICK_NS);
+            assert_eq!(p.remote_unclassified_ticks, 0);
+            assert_eq!(p.user_ticks(), 1);
+            assert!(
+                p.eevdf.is_exec_active(),
+                "finalize_remote_unclassified_for_exit_locked must keep exec clock armed for last-live cleanup"
+            );
+            p.thread_group
+                .record_acct_member_ticks(p.user_ticks(), p.sys_ticks_u64());
+            assert_eq!(p.thread_group.acct_ticks(), (1, 0));
+            disarm_task_exec_on_switch_out(&mut p, 1);
+        }
+
+        // 5. A7-MINOR-02: Fractional 600 us local sys (`pending_sys_samples = 1`)
+        // followed by 400 us remote unsampled MUST match local cgroup mode
+        // attribution (`600 us` sys + `400 us` user, NOT `1000 us` sys + `0` user)
+        // while still crediting `proc.sys_ticks == 1`!
+        {
+            let cg_frac = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("frac cg");
+            cleanup.cgs.push(cg_frac.id());
+            let pcb_frac = Process::try_new_pcb(
+                910_405,
+                0,
+                ProcessNameSnapshot::from_parts("frac_remote", ""),
+                120,
+            )
+            .expect("frac pcb");
+            {
+                let mut p = pcb_frac.lock();
+                p.cgroup_id = cg_frac.id();
+                p.last_cpu = 1;
+                p.on_cpu.store(true, AtomicOrdering::Release);
+                p.eevdf.arm_exec(50_000_000);
+                let _ = charge_task_exec_budgets_with_samples_and_rt(
+                    &mut p, 1, 50_000_000, 50_600_000, 600_000, TICK_NS, 0, 1,
+                );
+                assert_eq!(p.pending_sys_samples, 1);
+                p.eevdf.arm_exec(50_600_000);
+                assert_eq!(
+                    settle_remote_exec_locked(&mut p, 51_000_000, 51_000_000, TICK_NS, false),
+                    Some(1)
+                );
+                assert_eq!(p.cpu_time, 1);
+                assert_eq!(p.sys_ticks_u64(), 1);
+                assert_eq!(p.pending_sys_samples, 0);
+                // Owner switch-out with 0 fresh sys samples resolves the 400 us remote delta as user!
+                disarm_task_exec_on_switch_out(&mut p, 1);
+            }
+            let st = cg_frac.get_stats();
+            assert_eq!(st.cpu_time_ns, 1_000_000);
+            assert_eq!(
+                st.cpu_system_ns, 600_000,
+                "remote settlement must not reuse already-accounted fractional pending_sys_samples for cgroup mode (A7-MINOR-02)"
+            );
+            assert_eq!(st.cpu_user_ns, 400_000);
+        }
+
+        // 6. A7-MINOR-03: Short-burst (1 ms) slice expiring during BOTH a split
+        // weight transition AND preweighted placement MUST graduate `slice_ns`
+        // and `slice_remaining_ns` to full `DEFAULT_SLICE_NS` (4 ms)!
+        {
+            let cg_burst = cgroup::create_cgroup(0, CgroupControllers::CPU).expect("burst cg");
+            cleanup.cgs.push(cg_burst.id());
+            let scale0 = cgroup::effective_cpu_weight_scale_blocking(cg_burst.id()).expect("s0");
+            let gen0 = cgroup::cpu_weight_generation();
+            let pcb_burst = Process::try_new_pcb(
+                910_406,
+                0,
+                ProcessNameSnapshot::from_parts("burst_grad", ""),
+                120,
+            )
+            .expect("burst pcb");
+            {
+                let mut p = pcb_burst.lock();
+                p.cgroup_id = cg_burst.id();
+                p.nice = 0;
+                p.eevdf.short_burst = true;
+                p.apply_eevdf_weight_scale(scale0, gen0);
+                assert_eq!(p.eevdf.slice_ns, MIN_SLICE_NS);
+                p.eevdf.place(60_000_000, false);
+                assert_eq!(p.eevdf.slice_remaining_ns, MIN_SLICE_NS);
+            }
+            cg_burst
+                .set_limit_with_clock(
+                    CgroupLimits {
+                        cpu_weight: Some(200),
+                        ..Default::default()
+                    },
+                    || (61_000_000, 61_000_000),
+                )
+                .expect("burst weight 200");
+            {
+                let mut p = pcb_burst.lock();
+                assert!(account_fair_slice_update_at(
+                    &mut p, 1_200_000, 61_200_000, TICK_NS
+                ));
+                assert!(!p.eevdf.short_burst);
+                assert_eq!(
+                    p.eevdf.slice_ns, DEFAULT_SLICE_NS,
+                    "split-transition expiry must graduate slice_ns from 1 ms to 4 ms (A7-MINOR-03)"
+                );
+                assert_eq!(
+                    p.eevdf.slice_remaining_ns,
+                    DEFAULT_SLICE_NS - 200_000,
+                    "post-expiry 200 us segment must deduct from graduated 4 ms slice"
+                );
+            }
+            // Preweighted placement expiry graduation:
+            {
+                let mut p = pcb_burst.lock();
+                p.eevdf.short_burst = true;
+                p.refresh_eevdf_weight();
+                assert_eq!(p.eevdf.slice_ns, MIN_SLICE_NS);
+                p.eevdf.needs_vruntime_place = true;
+                p.exec_ext_mut().unplaced_fair_exec_ns = MIN_SLICE_NS;
+                p.exec_ext_mut().unplaced_fair_vruntime_ns = MIN_SLICE_NS;
+                assert!(place_eevdf_and_apply_unplaced(
+                    &mut p, 70_000_000, false, TICK_NS
+                ));
+                assert!(!p.eevdf.short_burst);
+                assert_eq!(
+                    p.eevdf.slice_ns, DEFAULT_SLICE_NS,
+                    "preweighted placement expiry must graduate slice_ns to 4 ms (A7-MINOR-03)"
+                );
+                assert_eq!(p.eevdf.slice_remaining_ns, DEFAULT_SLICE_NS);
+            }
+        }
     }
 }
