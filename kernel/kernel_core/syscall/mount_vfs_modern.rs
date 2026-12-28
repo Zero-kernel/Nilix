@@ -237,7 +237,11 @@ fn require_root_cap_sys_admin() -> Result<bool, SyscallError> {
         let proc = process.lock();
         let creds_arc = proc.shared_credentials();
         let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-        Ok(proc.user_ns.is_root() && creds.has_cap(CAP_SYS_ADMIN))
+        let allowed = proc.user_ns.is_root() && creds.has_cap(CAP_SYS_ADMIN);
+        if allowed {
+            proc.thread_group.mark_acct_su();
+        }
+        Ok(allowed)
     })
     .ok_or(SyscallError::ESRCH)??;
     if !ok {

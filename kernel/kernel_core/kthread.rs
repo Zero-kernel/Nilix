@@ -779,7 +779,7 @@ pub fn kthread_create_with_options(
         }
     }
 
-    let ctrl = Arc::new(KthreadControl {
+    let ctrl = match Arc::try_new(KthreadControl {
         id: kthread_id,
         pid,
         generation,
@@ -798,7 +798,18 @@ pub fn kthread_create_with_options(
         start_state: Mutex::new(KthreadStartState::UnwokenReserved(permit)),
         wait_q: net::WaitQueue::new(HeapClass::Scheduler),
         _heap_charge: heap_charge,
-    });
+    }) {
+        Ok(ctrl) => ctrl,
+        Err(_) => {
+            // `KthreadControl` (carrying `permit` and `_heap_charge`) was
+            // dropped on allocation failure, canceling the scheduler
+            // reservation and uncharging `HeapClass::Scheduler`. Reap the
+            // unpublished worker PCB via the generation-checked path.
+            terminate_process(pid, -1);
+            cleanup_zombie_with_generation(pid, generation);
+            return Err(KthreadError::OutOfMemory);
+        }
+    };
 
     // Save result in a separate statement so the KTHREAD_REGISTRY MutexGuard is
     // strictly dropped BEFORE `retire_unwoken()` re-acquires the registry lock.
