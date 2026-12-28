@@ -1717,6 +1717,16 @@ pub fn weight_gen_pub_mono_ns(gen: u64) -> Option<u64> {
 }
 
 /// Lock-free lookup of staged or committed publication metadata
+/// `(pub_mono_ns, pub_seq, is_committed)` for `gen`, distinguishing transient
+/// seqlock contention (`Err(())`) from confirmed absence (`Ok(None)`) so
+/// unresolved-weight replay never mistakes a mid-commit metadata rewrite for
+/// an abort (A10-MAJOR-02..03 / A12-5 / B10-04..05 / C10-M2..M3).
+#[inline]
+pub fn try_weight_gen_staged_pub_info(gen: u64) -> Result<Option<(u64, u64, bool)>, ()> {
+    read_weight_gen_pub_info_checked(gen)
+}
+
+/// Lock-free lookup of staged or committed publication metadata
 /// `(pub_mono_ns, pub_seq, is_committed)` for `gen` (A10-MAJOR-02..03 /
 /// B10-04..05 / C10-M2..M3).
 #[inline]
@@ -1724,11 +1734,37 @@ pub fn weight_gen_staged_pub_info(gen: u64) -> Option<(u64, u64, bool)> {
     read_weight_gen_pub_info(gen)
 }
 
+/// Lock-free lookup of the committed publication sequence for `gen`, returning
+/// `Err(())` on transient seqlock contention (`Ok(None)` iff confirmed
+/// uncommitted or aborted — A12-5).
+#[inline]
+pub fn try_weight_gen_committed_seq(gen: u64) -> Result<Option<u64>, ()> {
+    read_weight_gen_pub_info_checked(gen)
+        .map(|opt| opt.and_then(|(_, seq, committed)| committed.then_some(seq)))
+}
+
 /// Lock-free lookup of the committed publication sequence for `gen` (`None` if
 /// `gen` has not committed or was aborted).
 #[inline]
 pub fn weight_gen_committed_seq(gen: u64) -> Option<u64> {
     read_weight_gen_pub_info(gen).and_then(|(_, seq, committed)| committed.then_some(seq))
+}
+
+#[cfg(test)]
+pub fn with_weight_gen_pub_mono_odd_seq<R>(gen: u64, f: impl FnOnce() -> R) -> R {
+    let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
+    let slot = &WEIGHT_GEN_PUB_MONO[(gen as usize) & (WEIGHT_GEN_PUB_MONO_CAP - 1)];
+    struct SeqGuard(&'static WeightGenPubMonoSlot, u64);
+    impl Drop for SeqGuard {
+        fn drop(&mut self) {
+            self.0.seq.store(self.1.wrapping_add(2), Ordering::Release);
+        }
+    }
+    let s = slot.seq.load(Ordering::Acquire);
+    slot.seq.store(s.wrapping_add(1), Ordering::Release);
+    core::sync::atomic::fence(Ordering::Release);
+    let _guard = SeqGuard(slot, s);
+    f()
 }
 
 #[inline]
@@ -1757,46 +1793,52 @@ fn record_weight_gen_pub_mono_locked(
 ) -> PrevWeightGenPubMono {
     let slot_idx = (gen as usize) & (WEIGHT_GEN_PUB_MONO_CAP - 1);
     let slot = &WEIGHT_GEN_PUB_MONO[slot_idx];
-    let prev = PrevWeightGenPubMono {
-        slot_idx,
-        gen: slot.gen.load(Ordering::Relaxed),
-        pub_mono_ns: slot.pub_mono_ns.load(Ordering::Relaxed),
-        pub_seq: slot.pub_seq.load(Ordering::Relaxed),
-        committed: slot.committed.load(Ordering::Relaxed),
-    };
-    let s = slot.seq.load(Ordering::Acquire);
-    slot.seq.store(s.wrapping_add(1), Ordering::Release);
-    core::sync::atomic::fence(Ordering::Release);
-    slot.gen.store(gen, Ordering::Relaxed);
-    slot.pub_mono_ns.store(pub_mono_ns, Ordering::Relaxed);
-    slot.pub_seq.store(pub_seq, Ordering::Relaxed);
-    slot.committed.store(u8::from(committed), Ordering::Relaxed);
-    slot.seq.store(s.wrapping_add(2), Ordering::Release);
-    prev
+    without_irqs_cgroup(|| {
+        let prev = PrevWeightGenPubMono {
+            slot_idx,
+            gen: slot.gen.load(Ordering::Relaxed),
+            pub_mono_ns: slot.pub_mono_ns.load(Ordering::Relaxed),
+            pub_seq: slot.pub_seq.load(Ordering::Relaxed),
+            committed: slot.committed.load(Ordering::Relaxed),
+        };
+        let s = slot.seq.load(Ordering::Acquire);
+        slot.seq.store(s.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+        slot.gen.store(gen, Ordering::Relaxed);
+        slot.pub_mono_ns.store(pub_mono_ns, Ordering::Relaxed);
+        slot.pub_seq.store(pub_seq, Ordering::Relaxed);
+        slot.committed.store(u8::from(committed), Ordering::Relaxed);
+        slot.seq.store(s.wrapping_add(2), Ordering::Release);
+        prev
+    })
 }
 
 #[inline]
 fn restore_weight_gen_pub_mono_locked(gen: u64, pub_seq: u64, prev: PrevWeightGenPubMono) {
     let slot = &WEIGHT_GEN_PUB_MONO[prev.slot_idx];
-    if slot.gen.load(Ordering::Relaxed) == gen && slot.pub_seq.load(Ordering::Relaxed) == pub_seq {
-        let s = slot.seq.load(Ordering::Acquire);
-        slot.seq.store(s.wrapping_add(1), Ordering::Release);
-        core::sync::atomic::fence(Ordering::Release);
-        slot.gen.store(prev.gen, Ordering::Relaxed);
-        slot.pub_mono_ns.store(prev.pub_mono_ns, Ordering::Relaxed);
-        slot.pub_seq.store(prev.pub_seq, Ordering::Relaxed);
-        slot.committed.store(prev.committed, Ordering::Relaxed);
-        slot.seq.store(s.wrapping_add(2), Ordering::Release);
-    }
+    without_irqs_cgroup(|| {
+        if slot.gen.load(Ordering::Relaxed) == gen
+            && slot.pub_seq.load(Ordering::Relaxed) == pub_seq
+        {
+            let s = slot.seq.load(Ordering::Acquire);
+            slot.seq.store(s.wrapping_add(1), Ordering::Release);
+            core::sync::atomic::fence(Ordering::Release);
+            slot.gen.store(prev.gen, Ordering::Relaxed);
+            slot.pub_mono_ns.store(prev.pub_mono_ns, Ordering::Relaxed);
+            slot.pub_seq.store(prev.pub_seq, Ordering::Relaxed);
+            slot.committed.store(prev.committed, Ordering::Relaxed);
+            slot.seq.store(s.wrapping_add(2), Ordering::Release);
+        }
+    });
 }
 
 #[inline]
-fn read_weight_gen_pub_info(gen: u64) -> Option<(u64, u64, bool)> {
+fn read_weight_gen_pub_info_checked(gen: u64) -> Result<Option<(u64, u64, bool)>, ()> {
     if gen == 0 {
-        return None;
+        return Ok(None);
     }
     let slot = &WEIGHT_GEN_PUB_MONO[(gen as usize) & (WEIGHT_GEN_PUB_MONO_CAP - 1)];
-    for _ in 0..4 {
+    for _ in 0..8 {
         let s1 = slot.seq.load(Ordering::Acquire);
         if (s1 & 1) != 0 {
             core::hint::spin_loop();
@@ -1809,10 +1851,16 @@ fn read_weight_gen_pub_info(gen: u64) -> Option<(u64, u64, bool)> {
         core::sync::atomic::fence(Ordering::Acquire);
         let s2 = slot.seq.load(Ordering::Acquire);
         if s1 == s2 {
-            return (g == gen).then_some((mono, pub_seq, committed != 0));
+            return Ok((g == gen).then_some((mono, pub_seq, committed != 0)));
         }
+        core::hint::spin_loop();
     }
-    None
+    Err(())
+}
+
+#[inline]
+fn read_weight_gen_pub_info(gen: u64) -> Option<(u64, u64, bool)> {
+    read_weight_gen_pub_info_checked(gen).ok().flatten()
 }
 
 #[inline]
@@ -2448,6 +2496,34 @@ fn refresh_subtree_quota_active_locked(root_cgroup_id: CgroupId, force_active: b
         if n_cgs < CG_BATCH {
             break;
         }
+    }
+}
+
+/// Acquire `CPU_WEIGHT_PUBLISH_LOCK`; in hosted tests, invoke
+/// `on_lock_contended` once after observing a failed `try_lock()` attempt so
+/// forced-overlap tests deterministically prove competing lock acquisition
+/// before releasing the holder (C12-M2).
+#[inline]
+fn acquire_cpu_weight_publish_lock(
+    on_lock_contended: impl FnOnce(),
+) -> spin::MutexGuard<'static, ()> {
+    #[cfg(test)]
+    {
+        let mut on_lock_contended = Some(on_lock_contended);
+        loop {
+            if let Some(guard) = CPU_WEIGHT_PUBLISH_LOCK.try_lock() {
+                return guard;
+            }
+            if let Some(cb) = on_lock_contended.take() {
+                cb();
+            }
+            core::hint::spin_loop();
+        }
+    }
+    #[cfg(not(test))]
+    {
+        let _ = on_lock_contended;
+        CPU_WEIGHT_PUBLISH_LOCK.lock()
     }
 }
 
@@ -5233,7 +5309,7 @@ impl CgroupNode {
         updated: CgroupLimits,
         sample_clock: impl FnMut() -> (u64, u64),
     ) -> Result<(), CgroupError> {
-        self.set_limit_with_clock_internal(updated, sample_clock, || {}, || {}, || {})
+        self.set_limit_with_clock_internal(updated, sample_clock, || {}, || {}, || {}, || {})
     }
 
     /// Hosted test helper: invoke `on_before_commit` after reserving the new
@@ -5247,7 +5323,14 @@ impl CgroupNode {
         sample_clock: impl FnMut() -> (u64, u64),
         on_before_commit: impl FnOnce(),
     ) -> Result<(), CgroupError> {
-        self.set_limit_with_clock_internal(updated, sample_clock, on_before_commit, || {}, || {})
+        self.set_limit_with_clock_internal(
+            updated,
+            sample_clock,
+            on_before_commit,
+            || {},
+            || {},
+            || {},
+        )
     }
 
     /// Hosted test helper: invoke BOTH `on_before_commit` (before Phase 1) AND
@@ -5267,6 +5350,7 @@ impl CgroupNode {
             sample_clock,
             on_before_commit,
             on_after_sample_before_commit,
+            || {},
             || {},
         )
     }
@@ -5290,6 +5374,31 @@ impl CgroupNode {
             || {},
             || {},
             on_after_quota_mirror,
+            || {},
+        )
+    }
+
+    /// Hosted test helper: invoke `on_lock_contended` after observing a failed
+    /// `CPU_WEIGHT_PUBLISH_LOCK.try_lock()` attempt so forced-overlap tests
+    /// prove deterministic competing lock acquisition (C12-M2).
+    #[cfg(test)]
+    pub fn set_limit_with_lock_contention_hook(
+        &self,
+        updated: CgroupLimits,
+        on_lock_contended: impl FnOnce(),
+    ) -> Result<(), CgroupError> {
+        self.set_limit_with_clock_internal(
+            updated,
+            || {
+                (
+                    crate::time::monotonic_ns(),
+                    crate::time::get_ticks().saturating_mul(1_000_000),
+                )
+            },
+            || {},
+            || {},
+            || {},
+            on_lock_contended,
         )
     }
 
@@ -5300,6 +5409,7 @@ impl CgroupNode {
         on_before_commit: impl FnOnce(),
         on_after_sample_before_commit: impl FnOnce(),
         on_after_quota_mirror: impl FnOnce(),
+        on_lock_contended: impl FnOnce(),
     ) -> Result<(), CgroupError> {
         // Validate controller availability
         if updated.cpu_weight.is_some() || updated.cpu_max.is_some() {
@@ -5455,7 +5565,7 @@ impl CgroupNode {
         let mut weight_kick_mask = 0u64;
         let cpu_max_finite = updated.cpu_max.map(|(max_us, _)| max_us != u64::MAX);
         if updated.cpu_weight.is_some() || updated.cpu_max.is_some() {
-            let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
+            let _pub_guard = acquire_cpu_weight_publish_lock(on_lock_contended);
             let _root_quota_guard = if cpu_max_finite == Some(true) && self.id == 0 {
                 ROOT_QUOTA_ACTIVATING.store(true, Ordering::Release);
                 RootQuotaActivatingGuard(true)
@@ -5691,7 +5801,7 @@ impl CgroupNode {
     /// Tasks in frozen subtrees are skipped by `cpu_quota_is_throttled_for_cpu`
     /// until thawed; thawing arms per-CPU wakeup trackers and kicks the scheduler.
     pub fn set_frozen(&self, freeze: bool) -> Result<(), CgroupError> {
-        self.set_frozen_internal(freeze, || {})
+        self.set_frozen_internal(freeze, || {}, || {})
     }
 
     #[cfg(test)]
@@ -5700,13 +5810,23 @@ impl CgroupNode {
         freeze: bool,
         on_after_mirror_before_flag: impl FnOnce(),
     ) -> Result<(), CgroupError> {
-        self.set_frozen_internal(freeze, on_after_mirror_before_flag)
+        self.set_frozen_internal(freeze, on_after_mirror_before_flag, || {})
+    }
+
+    #[cfg(test)]
+    pub fn set_frozen_with_lock_contention_hook(
+        &self,
+        freeze: bool,
+        on_lock_contended: impl FnOnce(),
+    ) -> Result<(), CgroupError> {
+        self.set_frozen_internal(freeze, || {}, on_lock_contended)
     }
 
     fn set_frozen_internal(
         &self,
         freeze: bool,
         on_after_mirror_before_flag: impl FnOnce(),
+        on_lock_contended: impl FnOnce(),
     ) -> Result<(), CgroupError> {
         if self.id == 0 {
             return Err(CgroupError::InvalidLimit);
@@ -5717,7 +5837,7 @@ impl CgroupNode {
         // `quota_active == false` mirror on a frozen hierarchy (A9-MAJOR-08 /
         // B9-02 / C9-M4).
         let changed = {
-            let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
+            let _pub_guard = acquire_cpu_weight_publish_lock(on_lock_contended);
             if freeze {
                 // Always arm subtree `quota_active` mirrors BEFORE checking
                 // `self.deleted` under `self.freeze_lock` so a tentative
@@ -6906,6 +7026,21 @@ pub fn delegate_cgroup(
 /// any late attaches from threads holding old Arc<CgroupNode> references.
 /// The attach_task() method checks this flag and rejects attaches to deleted cgroups.
 pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
+    delete_cgroup_internal(id, || {})
+}
+
+#[cfg(test)]
+fn delete_cgroup_with_tentative_hook(
+    id: CgroupId,
+    on_while_tentatively_deleted: impl FnOnce(),
+) -> Result<(), CgroupError> {
+    delete_cgroup_internal(id, on_while_tentatively_deleted)
+}
+
+fn delete_cgroup_internal(
+    id: CgroupId,
+    on_while_tentatively_deleted: impl FnOnce(),
+) -> Result<(), CgroupError> {
     if id == 0 {
         return Err(CgroupError::PermissionDenied);
     }
@@ -7094,6 +7229,7 @@ pub fn delete_cgroup(id: CgroupId) -> Result<(), CgroupError> {
             return Err(CgroupError::NotFound);
         };
         drop(registry);
+        on_while_tentatively_deleted();
 
         if live_mem != 0 {
             mm::page_cache::PAGE_CACHE.reparent_cgroup(id, parent_id, reparent_memory_charge);
@@ -16067,22 +16203,29 @@ mod cgroup_kill_race_tests {
                     .expect("hooked finite");
             });
             b_enter.wait();
-            let t2_ready = StdArc::new(AtomicBool::new(false));
-            let t2_ready_w = StdArc::clone(&t2_ready);
+            let t2_contended = StdArc::new(AtomicBool::new(false));
+            let t2_contended_w = StdArc::clone(&t2_contended);
             let p_unl = cg_parent.clone();
             let t_unl = std::thread::spawn(move || {
-                t2_ready_w.store(true, Ordering::Release);
                 p_unl
-                    .set_limit(CgroupLimits {
-                        cpu_max: Some((u64::MAX, 100_000)),
-                        ..Default::default()
-                    })
+                    .set_limit_with_lock_contention_hook(
+                        CgroupLimits {
+                            cpu_max: Some((u64::MAX, 100_000)),
+                            ..Default::default()
+                        },
+                        || {
+                            t2_contended_w.store(true, Ordering::Release);
+                        },
+                    )
                     .expect("contending unlimited");
             });
-            while !t2_ready.load(Ordering::Acquire) {
+            while !t2_contended.load(Ordering::Acquire) {
                 std::thread::yield_now();
             }
-            std::thread::yield_now();
+            assert!(
+                t2_contended.load(Ordering::Acquire),
+                "writer 2 must observe failed CPU_WEIGHT_PUBLISH_LOCK.try_lock() before writer 1 releases (C12-M2)"
+            );
             b_release.wait();
             t_fin.join().expect("join fin");
             t_unl.join().expect("join unl");
@@ -16122,22 +16265,29 @@ mod cgroup_kill_race_tests {
                     .expect("hooked unlim");
             });
             b_enter2.wait();
-            let t2_ready2 = StdArc::new(AtomicBool::new(false));
-            let t2_ready2_w = StdArc::clone(&t2_ready2);
+            let t2_contended2 = StdArc::new(AtomicBool::new(false));
+            let t2_contended2_w = StdArc::clone(&t2_contended2);
             let p_fin2 = cg_parent.clone();
             let t_fin2 = std::thread::spawn(move || {
-                t2_ready2_w.store(true, Ordering::Release);
                 p_fin2
-                    .set_limit(CgroupLimits {
-                        cpu_max: Some((500, 100_000)),
-                        ..Default::default()
-                    })
+                    .set_limit_with_lock_contention_hook(
+                        CgroupLimits {
+                            cpu_max: Some((500, 100_000)),
+                            ..Default::default()
+                        },
+                        || {
+                            t2_contended2_w.store(true, Ordering::Release);
+                        },
+                    )
                     .expect("contending finite");
             });
-            while !t2_ready2.load(Ordering::Acquire) {
+            while !t2_contended2.load(Ordering::Acquire) {
                 std::thread::yield_now();
             }
-            std::thread::yield_now();
+            assert!(
+                t2_contended2.load(Ordering::Acquire),
+                "finite writer must observe failed CPU_WEIGHT_PUBLISH_LOCK.try_lock() before unlimited releases (C12-M2)"
+            );
             b_release2.wait();
             t_unl2.join().expect("join unl2");
             t_fin2.join().expect("join fin2");
@@ -16178,17 +16328,23 @@ mod cgroup_kill_race_tests {
                     .expect("hooked freeze");
             });
             b_frz_in.wait();
-            let thw_ready = StdArc::new(AtomicBool::new(false));
-            let thw_ready_w = StdArc::clone(&thw_ready);
+            let thw_contended = StdArc::new(AtomicBool::new(false));
+            let thw_contended_w = StdArc::clone(&thw_contended);
             let p_thw = cg_parent.clone();
             let t_thw = std::thread::spawn(move || {
-                thw_ready_w.store(true, Ordering::Release);
-                p_thw.set_frozen(false).expect("contending thaw");
+                p_thw
+                    .set_frozen_with_lock_contention_hook(false, || {
+                        thw_contended_w.store(true, Ordering::Release);
+                    })
+                    .expect("contending thaw");
             });
-            while !thw_ready.load(Ordering::Acquire) {
+            while !thw_contended.load(Ordering::Acquire) {
                 std::thread::yield_now();
             }
-            std::thread::yield_now();
+            assert!(
+                thw_contended.load(Ordering::Acquire),
+                "thaw writer must observe failed CPU_WEIGHT_PUBLISH_LOCK.try_lock() before freeze releases (C12-M2)"
+            );
             b_frz_rel.wait();
             t_frz.join().expect("join frz");
             t_thw.join().expect("join thw");
@@ -16215,17 +16371,23 @@ mod cgroup_kill_race_tests {
                     .expect("hooked thaw");
             });
             b_thw_in.wait();
-            let frz_ready = StdArc::new(AtomicBool::new(false));
-            let frz_ready_w = StdArc::clone(&frz_ready);
+            let frz_contended = StdArc::new(AtomicBool::new(false));
+            let frz_contended_w = StdArc::clone(&frz_contended);
             let p_frz2 = cg_parent.clone();
             let t_frz2 = std::thread::spawn(move || {
-                frz_ready_w.store(true, Ordering::Release);
-                p_frz2.set_frozen(true).expect("contending freeze");
+                p_frz2
+                    .set_frozen_with_lock_contention_hook(true, || {
+                        frz_contended_w.store(true, Ordering::Release);
+                    })
+                    .expect("contending freeze");
             });
-            while !frz_ready.load(Ordering::Acquire) {
+            while !frz_contended.load(Ordering::Acquire) {
                 std::thread::yield_now();
             }
-            std::thread::yield_now();
+            assert!(
+                frz_contended.load(Ordering::Acquire),
+                "freeze writer must observe failed CPU_WEIGHT_PUBLISH_LOCK.try_lock() before thaw releases (C12-M2)"
+            );
             b_thw_rel.wait();
             t_thw2.join().expect("join thw2");
             t_frz2.join().expect("join frz2");
@@ -16445,6 +16607,235 @@ mod cgroup_kill_race_tests {
         let (r_scale, r_gen) = retried_pair.expect("retried fallback must return Some");
         assert_eq!(r_scale, 500, "retried fallback must return post-commit scale 500, never torn (250, gen_at_500) (C10-M6)");
         assert!(r_gen >= gen_at_500);
+
+        // C12-m1 / B11-01: Targeted failed-delete rollback regression.
+        // Force a tentative `delete_cgroup` (`node.deleted == true` with
+        // `CGROUP_REGISTRY` dropped), publish parent weight + finite `cpu.max` +
+        // freeze while `cg_del.deleted == true`, let `delete_cgroup` roll back
+        // (`Err(NotEmpty)`), and verify the surviving child's inherited scale,
+        // `quota_active` mirror, and `ContentionDeferred` behavior!
+        {
+            let cg_dp = create_cgroup(0, CgroupControllers::CPU | CgroupControllers::MEMORY)
+                .expect("B11-01 parent");
+            let cg_dc = create_cgroup(
+                cg_dp.id(),
+                CgroupControllers::CPU | CgroupControllers::MEMORY,
+            )
+            .expect("B11-01 child");
+            struct DelCleanup {
+                p: CgroupArc,
+                c: CgroupArc,
+                pinned: bool,
+            }
+            impl Drop for DelCleanup {
+                fn drop(&mut self) {
+                    if self.pinned {
+                        self.c.stats.mem_pinned.fetch_sub(1, Ordering::AcqRel);
+                    }
+                    let _ = self.p.set_frozen(false);
+                    let _ = self.p.set_limit(CgroupLimits {
+                        cpu_max: Some((u64::MAX, 100_000)),
+                        ..Default::default()
+                    });
+                    let _ = delete_cgroup(self.c.id());
+                    let _ = delete_cgroup(self.p.id());
+                }
+            }
+            let _ = cg_dc
+                .stats
+                .mem_pinned
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+                    Some(v.saturating_add(1))
+                });
+            let mut del_guard = DelCleanup {
+                p: cg_dp.clone(),
+                c: cg_dc.clone(),
+                pinned: true,
+            };
+            let mut hook_ran = false;
+            let del_res = delete_cgroup_with_tentative_hook(cg_dc.id(), || {
+                hook_ran = true;
+                assert!(
+                    cg_dc.deleted.load(Ordering::Acquire),
+                    "child must be tentatively deleted inside B11-01 hook"
+                );
+                cg_dp
+                    .set_limit_with_clock(
+                        CgroupLimits {
+                            cpu_weight: Some(300),
+                            cpu_max: Some((500, 100_000)),
+                            ..Default::default()
+                        },
+                        || (25_000_000, 25_000_000),
+                    )
+                    .expect("publish weight + quota while child tentatively deleted");
+                cg_dp
+                    .set_frozen(true)
+                    .expect("freeze parent while child tentatively deleted");
+                assert_eq!(
+                    cg_dc.set_frozen(true),
+                    Err(CgroupError::NotFound),
+                    "direct set_frozen on tentatively-deleted child returns NotFound after arming mirror"
+                );
+                assert_eq!(
+                    cgroup_has_active_quota_or_frozen_lockfree(cg_dc.id()),
+                    Ok(true),
+                    "tentatively-deleted child must still receive subtree mirror updates (B11-01)"
+                );
+            });
+            assert!(hook_ran);
+            assert_eq!(del_res, Err(CgroupError::NotEmpty));
+            cg_dc.stats.mem_pinned.fetch_sub(1, Ordering::AcqRel);
+            del_guard.pinned = false;
+            assert!(!cg_dc.deleted.load(Ordering::Acquire));
+            invalidate_weight_scale_cache_for_test(cg_dc.id());
+            let scale_after = {
+                let _reg_w = CGROUP_REGISTRY.write();
+                let s = try_effective_committed_cpu_weight_scale(cg_dc.id());
+                assert!(
+                    matches!(
+                        charge_cgroup_exec_split(cg_dc.id(), 400_000, 100_000, 10_000_000),
+                        CpuQuotaStatus::ContentionDeferred(_)
+                    ),
+                    "surviving child after failed delete must return ContentionDeferred under active quota/freeze (B11-01 / C12-m1)"
+                );
+                s
+            };
+            assert_eq!(
+                scale_after.map(|(s, _)| s),
+                Some(300),
+                "surviving child after failed delete must retain Phase-1 inherited weight scale 300 (B11-01 / C12-m1)"
+            );
+            assert_eq!(
+                cgroup_has_active_quota_or_frozen_lockfree(cg_dc.id()),
+                Ok(true)
+            );
+            cg_dp.set_frozen(false).expect("thaw B11-01 parent");
+            cg_dp
+                .set_limit(CgroupLimits {
+                    cpu_max: Some((u64::MAX, 100_000)),
+                    ..Default::default()
+                })
+                .expect("clear B11-01 parent quota");
+            assert_eq!(
+                cgroup_has_active_quota_or_frozen_lockfree(cg_dc.id()),
+                Ok(false),
+                "clearing parent quota and freeze must return surviving child mirror to Ok(false)"
+            );
+            drop(del_guard);
+        }
+
+        // C12-m2 / B11-05: Targeted 256-entry `WEIGHT_GEN_PUB_MONO` ring collision
+        // rollback regression. Establish committed `(mono0, seq0, true)` at gen `g0`,
+        // advance to `g0 + 255`, stage an aborting publication at `g0 + 256`
+        // colliding on the exact same ring index, panic after staging, and verify
+        // `g0`'s timestamp, sequence, and committed status are restored bit-for-bit!
+        {
+            let cg_ring = create_cgroup(0, CgroupControllers::CPU).expect("B11-05 ring cgroup");
+            struct RingCleanup(CgroupId);
+            impl Drop for RingCleanup {
+                fn drop(&mut self) {
+                    let _ = delete_cgroup(self.0);
+                }
+            }
+            let _ring_cleanup = RingCleanup(cg_ring.id());
+            let mut verified_ring_restore = false;
+            for attempt in 0..16u32 {
+                let base_w = if attempt % 2 == 0 { 120 } else { 125 };
+                let mono0 = 77_000_000u64 + (attempt as u64) * 1_000;
+                cg_ring
+                    .set_limit_with_clock(
+                        CgroupLimits {
+                            cpu_weight: Some(base_w),
+                            ..Default::default()
+                        },
+                        || (mono0, mono0),
+                    )
+                    .expect("publish base gen g0");
+                let g0 = cpu_weight_generation();
+                let Some((got_mono0, seq0, true)) = weight_gen_staged_pub_info(g0) else {
+                    continue;
+                };
+                if got_mono0 != mono0 {
+                    continue;
+                }
+                let mut toggle = false;
+                while cpu_weight_generation() < g0 + (WEIGHT_GEN_PUB_MONO_CAP as u64 - 1) {
+                    toggle = !toggle;
+                    let w = if toggle { 121 } else { 122 };
+                    cg_ring
+                        .set_limit_with_clock(
+                            CgroupLimits {
+                                cpu_weight: Some(w),
+                                ..Default::default()
+                            },
+                            || (78_000_000, 78_000_000),
+                        )
+                        .expect("advance gen toward ring collision");
+                }
+                if cpu_weight_generation() != g0 + (WEIGHT_GEN_PUB_MONO_CAP as u64 - 1) {
+                    continue;
+                }
+                let staged_gen_seen = std::sync::atomic::AtomicU64::new(0);
+                let staged_seq_seen = std::sync::atomic::AtomicU64::new(0);
+                let in_hook_staged = std::sync::Mutex::new(None);
+                let in_hook_old = std::sync::Mutex::new(None);
+                let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = cg_ring.set_limit_with_clock_and_hooks(
+                        CgroupLimits {
+                            cpu_weight: Some(130),
+                            ..Default::default()
+                        },
+                        || (99_000_000, 99_000_000),
+                        || {},
+                        || {
+                            let sg = cpu_weight_commit_stage();
+                            let ss = weight_active_pub_seq();
+                            staged_gen_seen.store(sg, Ordering::Release);
+                            staged_seq_seen.store(ss, Ordering::Release);
+                            *in_hook_staged.lock().unwrap() = weight_gen_staged_pub_info(sg);
+                            *in_hook_old.lock().unwrap() = weight_gen_staged_pub_info(g0);
+                            panic!("inject B11-05 ring collision abort");
+                        },
+                    );
+                }));
+                assert!(panic_res.is_err());
+                let sg = staged_gen_seen.load(Ordering::Acquire);
+                let ss = staged_seq_seen.load(Ordering::Acquire);
+                if sg == g0 + (WEIGHT_GEN_PUB_MONO_CAP as u64) {
+                    assert_eq!(
+                        *in_hook_staged.lock().unwrap(),
+                        Some((99_000_000, ss, false)),
+                        "colliding staged gen g0+256 must occupy the ring slot before abort"
+                    );
+                    assert_eq!(
+                        *in_hook_old.lock().unwrap(),
+                        None,
+                        "colliding staged gen g0+256 must temporarily overwrite g0 in the 256-entry ring"
+                    );
+                    let _pub_guard = CPU_WEIGHT_PUBLISH_LOCK.lock();
+                    if cpu_weight_generation() == sg - 1 {
+                        assert_eq!(
+                            weight_gen_staged_pub_info(g0),
+                            Some((mono0, seq0, true)),
+                            "aborting g0+256 must restore g0 timestamp, sequence, and committed status bit-for-bit (B11-05 / C12-m2)"
+                        );
+                        assert_eq!(
+                            weight_gen_staged_pub_info(sg),
+                            None,
+                            "aborted g0+256 must no longer appear in WEIGHT_GEN_PUB_MONO"
+                        );
+                        verified_ring_restore = true;
+                        break;
+                    }
+                }
+            }
+            assert!(
+                verified_ring_restore,
+                "B11-05 256-entry ring collision rollback regression must execute"
+            );
+        }
+
         reset_throttle_trackers_for_test();
     }
 }
