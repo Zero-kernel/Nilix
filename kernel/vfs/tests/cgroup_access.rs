@@ -289,11 +289,12 @@ fn control_files_enforce_live_delegation_and_mapped_identity() {
                 "{hidden} must not exist on root cgroup"
             );
         }
-        // Root `cpu.pressure` omits `full` line and rejects `full` trigger & oversized payloads.
+        // Root `cpu.pressure` emits Linux 6.1+ zero-valued compatibility `full` line
+        // and still rejects `full` trigger writes & oversized payloads.
         let root_cpu_psi = fs.lookup(&root_dir, "cpu.pressure").unwrap();
         let root_cpu_txt = read_big(&root_cpu_psi);
         assert!(root_cpu_txt.contains("some avg10="));
-        assert!(!root_cpu_txt.contains("full avg10="));
+        assert!(root_cpu_txt.contains("full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"));
         assert_eq!(
             root_cpu_psi.write_at(0, b"full 100000 1000000\n"),
             Err(FsError::Invalid)

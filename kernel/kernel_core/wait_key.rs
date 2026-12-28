@@ -1580,9 +1580,9 @@ fn wake_poll_slots_for<const TRY: bool>(key: WaitKey) -> bool {
 pub fn try_notify_wait_key(key: WaitKey) -> bool {
     let _ = bump_wait_key_epoch_irq(key);
 
-    if !wake_poll_slots_for::<true>(key) {
-        return false;
-    }
+    // Never short-circuit io_uring or epoll wakeups when an unrelated poll
+    // wait-queue hash bucket transiently contends; accumulate delivery status.
+    let mut all_ok = wake_poll_slots_for::<true>(key);
 
     if ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
         let raw = IO_URING_TRY_WAIT_KEY_HOOK.load(Ordering::Acquire);
@@ -1590,13 +1590,13 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
             // SAFETY: `raw` was published by `register_io_uring_try_wait_key_hook` from a `fn(WaitKey) -> bool`.
             let hook: fn(WaitKey) -> bool = unsafe { core::mem::transmute(raw) };
             if !hook(key) {
-                return false;
+                all_ok = false;
             }
         }
     }
 
     if ACTIVE_EPOLL_SUBS.load(Ordering::SeqCst) == 0 {
-        return true;
+        return all_ok;
     }
 
     if NESTED_EPOLL_SUBS.load(Ordering::SeqCst) == 0
@@ -1637,18 +1637,19 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
                 }
                 let Some(woke) = crate::epoll::try_notify_epoll_instance(epoll_id, exclusive)
                 else {
-                    return false;
+                    all_ok = false;
+                    continue;
                 };
                 if exclusive && woke {
                     exclusive_woken = true;
                 }
                 let _ = bump_wait_key_epoch_irq(WaitKey::Epoll(epoll_id));
             }
-            return true;
+            return all_ok;
         }
     }
 
-    notify_wait_key_nested_slow::<true, TRY_FRONTIER_CAP>(key)
+    all_ok && notify_wait_key_nested_slow::<true, TRY_FRONTIER_CAP>(key)
 }
 
 // ============================================================================

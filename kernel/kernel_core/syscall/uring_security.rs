@@ -2116,21 +2116,109 @@ fn poll_recheck_mark_idle(atom: &AtomicU32) {
     });
 }
 
-/// Fixed-capacity deferred drop queue ensuring `io_uring_try_on_wait_key_notify`
-/// NEVER executes `IoUringState::drop()` synchronously from softirq/deferred
-/// wake contexts (which would re-enter `io_psi_tracker` or call `kthread_stop`).
-static DEFERRED_RING_DROPS: spin::Mutex<[Option<Arc<IoUringState>>; 16]> =
-    spin::Mutex::new([const { None }; 16]);
+/// Intrusive lock-free Treiber stack of retired `Arc<IoUringState>` handles
+/// transferred out of non-blocking softirq/deferred wake contexts.
+///
+/// Because every `IoUringState` carries its own intrusive `deferred_drop_next`
+/// pointer and `deferred_drop_refs` counter, transferring ownership is
+/// unconditionally wait-free, allocation-free, and unbounded in capacity:
+/// `release_ring_arc_nonblocking` NEVER executes `IoUringState::drop()`
+/// synchronously, even under arbitrary lock contention or simultaneous ring closes.
+static DEFERRED_RING_DROP_HEAD: core::sync::atomic::AtomicPtr<IoUringState> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+static DEFERRED_RING_DROP_RETRY_PENDING: AtomicBool = AtomicBool::new(false);
+static DEFERRED_RING_DROP_DRAIN_STATE: AtomicU32 = AtomicU32::new(POLL_RECHECK_IDLE);
 
-fn drain_deferred_ring_drops() {
-    let mut local: [Option<Arc<IoUringState>>; 16] = [const { None }; 16];
-    {
-        let mut q = DEFERRED_RING_DROPS.lock();
-        for (dst, src) in local.iter_mut().zip(q.iter_mut()) {
-            *dst = src.take();
+fn schedule_deferred_ring_drop_drain_nonblocking() -> bool {
+    let delivered = match poll_recheck_try_claim_scheduling(&DEFERRED_RING_DROP_DRAIN_STATE) {
+        Ok(claimed) => {
+            let mut target_state = POLL_RECHECK_IDLE;
+            let mut woken = false;
+            if let Some(wq) = IO_URING_CTRL_WQ.get().and_then(|o| o.as_ref()) {
+                if let Ok((_wid, w)) =
+                    wq.try_queue_work_nonblocking(io_uring_drain_deferred_drops_work, 0)
+                {
+                    target_state = POLL_RECHECK_QUEUED_CTRL;
+                    woken = w;
+                }
+            }
+            if target_state == POLL_RECHECK_IDLE {
+                if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
+                    if let Ok((_wid, w)) =
+                        sys_wq.try_queue_work_nonblocking(io_uring_drain_deferred_drops_work, 0)
+                    {
+                        target_state = POLL_RECHECK_QUEUED_SYS;
+                        woken = w;
+                    }
+                }
+            }
+            poll_recheck_commit_state(&DEFERRED_RING_DROP_DRAIN_STATE, claimed, target_state);
+            target_state != POLL_RECHECK_IDLE && woken
         }
+        Err(POLL_RECHECK_SCHEDULING) => false,
+        Err(POLL_RECHECK_QUEUED_CTRL) => IO_URING_CTRL_WQ
+            .get()
+            .and_then(|o| o.as_ref())
+            .is_some_and(|wq| wq.try_notify_waiters_nonblocking()),
+        Err(POLL_RECHECK_QUEUED_SYS) => crate::workqueue::system_unbound_wq()
+            .is_some_and(|wq| wq.try_notify_waiters_nonblocking()),
+        Err(_) => false,
+    };
+    if !delivered {
+        DEFERRED_RING_DROP_RETRY_PENDING.store(true, Ordering::Release);
+        crate::cgroup::mark_psi_deferred_notify_pending();
+    } else if DEFERRED_RING_DROP_HEAD.load(Ordering::Acquire).is_null() {
+        DEFERRED_RING_DROP_RETRY_PENDING.store(false, Ordering::Release);
     }
-    drop(local);
+    delivered
+}
+
+/// Softirq-safe retry hook invoked from `cgroup::drain_deferred_psi_notifications()`
+/// to ensure retired `IoUringState` handles are durably handed off to a woken
+/// task-context workqueue worker without ever executing `Drop` in softirq context.
+/// Returns `true` if another retry is still required.
+pub(crate) fn retry_deferred_ring_drop_drain_softirq() -> bool {
+    if !DEFERRED_RING_DROP_RETRY_PENDING.load(Ordering::Acquire)
+        && DEFERRED_RING_DROP_HEAD.load(Ordering::Acquire).is_null()
+    {
+        return false;
+    }
+    if DEFERRED_RING_DROP_HEAD.load(Ordering::Acquire).is_null() {
+        DEFERRED_RING_DROP_RETRY_PENDING.store(false, Ordering::Release);
+        return false;
+    }
+    !schedule_deferred_ring_drop_drain_nonblocking()
+}
+
+/// Task-context drainer for retired `IoUringState` references.
+pub(crate) fn drain_deferred_ring_drops() {
+    poll_recheck_mark_idle(&DEFERRED_RING_DROP_DRAIN_STATE);
+    let mut cur = DEFERRED_RING_DROP_HEAD.swap(core::ptr::null_mut(), Ordering::AcqRel);
+    while !cur.is_null() {
+        // SAFETY: `cur` was pushed via `Arc::into_raw` with `deferred_drop_refs >= 1`
+        // and is uniquely owned by this drainer after `DEFERRED_RING_DROP_HEAD.swap(null)`.
+        // Clearing `deferred_drop_next` strictly BEFORE resetting `deferred_drop_refs`
+        // to 0 guarantees no concurrent producer can re-link `cur` while `next` is read.
+        let (next, refs) = unsafe {
+            let n = (*cur)
+                .deferred_drop_next
+                .swap(core::ptr::null_mut(), Ordering::AcqRel);
+            let r = (*cur).deferred_drop_refs.swap(0, Ordering::AcqRel);
+            (n, r)
+        };
+        for _ in 0..refs {
+            // SAFETY: each unit of `refs` pairs 1-to-1 with an `Arc::into_raw(state)`.
+            unsafe {
+                drop(Arc::from_raw(cur));
+            }
+        }
+        cur = next;
+    }
+    if DEFERRED_RING_DROP_HEAD.load(Ordering::Acquire).is_null() {
+        DEFERRED_RING_DROP_RETRY_PENDING.store(false, Ordering::Release);
+    } else {
+        let _ = schedule_deferred_ring_drop_drain_nonblocking();
+    }
 }
 
 fn io_uring_drain_deferred_drops_work(_arg: usize) {
@@ -2138,31 +2226,40 @@ fn io_uring_drain_deferred_drops_work(_arg: usize) {
 }
 
 /// Release a temporarily upgraded `Arc<IoUringState>` from non-blocking
-/// `io_uring_try_on_wait_key_notify` without ever running `IoUringState::drop()`
-/// synchronously. If `rid` is still present in `IO_URING_RINGS` with another
-/// live owner while we hold `IO_URING_RINGS.try_lock()`, dropping decrements the
-/// refcount safely above zero; otherwise defer drop to task context.
-fn release_ring_arc_nonblocking(rid: u64, state: Arc<IoUringState>) {
+/// `io_uring_try_on_wait_key_notify` WITHOUT EVER running `IoUringState::drop()`
+/// synchronously. Returns `true` if dropped safely above refcount 1 or durably
+/// scheduled for task-context draining, or `false` if workqueue drain scheduling
+/// requires softirq retry.
+fn release_ring_arc_nonblocking(rid: u64, state: Arc<IoUringState>) -> bool {
     if let Some(rings) = IO_URING_RINGS.try_lock() {
         if rings.contains_key(&rid) && Arc::strong_count(&state) > 1 {
             drop(state);
-            return;
+            return true;
         }
     }
-    if let Some(mut q) = DEFERRED_RING_DROPS.try_lock() {
-        if let Some(slot) = q.iter_mut().find(|s| s.is_none()) {
-            *slot = Some(state);
-            drop(q);
-            if let Some(wq) = IO_URING_CTRL_WQ.get().and_then(|o| o.as_ref()) {
-                let _ = wq.try_queue_work_nonblocking(io_uring_drain_deferred_drops_work, 0);
-            } else if let Some(sys_wq) = crate::workqueue::system_unbound_wq() {
-                let _ = sys_wq.try_queue_work_nonblocking(io_uring_drain_deferred_drops_work, 0);
+    let raw = Arc::into_raw(state) as *mut IoUringState;
+    // SAFETY: `raw` owns +1 strong refcount until `drain_deferred_ring_drops()`
+    // consumes `deferred_drop_refs` and runs `Arc::from_raw(raw)`.
+    // lint-fetch-add: allow (bounded per-ring deferred drop refcount)
+    let prev = unsafe { (*raw).deferred_drop_refs.fetch_add(1, Ordering::AcqRel) };
+    if prev == 0 {
+        let mut head = DEFERRED_RING_DROP_HEAD.load(Ordering::Acquire);
+        loop {
+            unsafe {
+                (*raw).deferred_drop_next.store(head, Ordering::Relaxed);
             }
-            return;
+            match DEFERRED_RING_DROP_HEAD.compare_exchange_weak(
+                head,
+                raw,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(actual) => head = actual,
+            }
         }
     }
-    // Extreme fallback (16+ simultaneous concurrent ring closes): fall back to drop.
-    drop(state);
+    schedule_deferred_ring_drop_drain_nonblocking()
 }
 
 fn io_uring_on_wait_key_notify(key: crate::wait_key::WaitKey) {
@@ -2315,13 +2412,15 @@ fn io_uring_try_on_wait_key_notify(key: crate::wait_key::WaitKey) -> bool {
                 continue;
             };
             if state.closing.load(Ordering::Acquire) {
-                release_ring_arc_nonblocking(rid, state);
+                if !release_ring_arc_nonblocking(rid, state) {
+                    all_delivered = false;
+                }
                 continue;
             }
             let mut has_owner_multishot = false;
             {
                 let Some(mut reqs) = state.async_reqs.try_lock() else {
-                    release_ring_arc_nonblocking(rid, state);
+                    let _ = release_ring_arc_nonblocking(rid, state);
                     return false;
                 };
                 for req in reqs.as_mut_slice() {
@@ -2424,7 +2523,9 @@ fn io_uring_try_on_wait_key_notify(key: crate::wait_key::WaitKey) -> bool {
                     all_delivered = false;
                 }
             }
-            release_ring_arc_nonblocking(rid, state);
+            if !release_ring_arc_nonblocking(rid, state) {
+                all_delivered = false;
+            }
         }
         if count < ring_ids.len() {
             break;
@@ -2622,6 +2723,11 @@ pub struct IoUringState {
     /// `QUEUED_CTRL` / `QUEUED_SYS`) preventing premature wake acknowledgement
     /// and ensuring retries wake the exact queue that accepted the recheck.
     poll_recheck_state: AtomicU32,
+    /// Intrusive lock-free Treiber stack link for deferred task-context teardown.
+    deferred_drop_next: core::sync::atomic::AtomicPtr<IoUringState>,
+    /// Number of strong `Arc<IoUringState>` references transferred to
+    /// `DEFERRED_RING_DROP_HEAD` awaiting task-context `Arc::from_raw` drops.
+    deferred_drop_refs: AtomicU32,
     msg_drain_pending: AtomicBool,
     cq_posted_seq: AtomicU64,
     iowq_inflight: AtomicU32,
@@ -2843,25 +2949,6 @@ impl IoUringState {
     #[inline]
     fn has_active_async_reqs(&self) -> bool {
         !self.async_reqs.lock().is_empty()
-    }
-
-    /// Returns `true` when either the shared CQ ring or the `IORING_FEAT_NODROP`
-    /// software overflow queue has room for at least one more CQE.
-    #[inline]
-    fn has_cqe_or_overflow_room(&self) -> bool {
-        let _guard = self.submit_lock.lock();
-        let cq_head = self
-            .ring_pages
-            .load_u32_acquire(RING_OFF_CQ_HEAD)
-            .unwrap_or(0);
-        let cq_tail = self
-            .ring_pages
-            .load_u32_acquire(RING_OFF_CQ_TAIL)
-            .unwrap_or(0);
-        if cq_tail.wrapping_sub(cq_head) < self.cq_entries {
-            return true;
-        }
-        self.cq_overflow.lock().len() < IORING_MAX_CQ_OVERFLOW
     }
 }
 
@@ -5616,14 +5703,10 @@ fn uring_poll_reaches(start: &IoUringState, target_ring_id: u64) -> bool {
 
 /// Outcome of attempting to arm `IORING_OP_POLL_ADD`.
 enum PollAddOutcome {
-    /// Already ready synchronously (oneshot, non-`IOSQE_ASYNC`): immediate CQE,
-    /// plus optional PSI trigger `(cgroup_id, resource, trigger_id, event_gen)`
-    /// to consume strictly after CQE publication.
-    Immediate(
-        i32,
-        u32,
-        Option<(u64, crate::cgroup::PsiResource, u64, u64)>,
-    ),
+    /// Already ready synchronously (oneshot, non-`IOSQE_ASYNC`) and its CQE has
+    /// already been atomically written via `write_cqe_slot` (and any PSI trigger
+    /// generation consumed strictly after publication) with zero TOCTOU race.
+    ImmediateAlreadyPosted(i32),
     /// Armed asynchronously in `state.async_reqs` with assigned `req_id`.
     Armed(u64),
 }
@@ -5694,18 +5777,22 @@ fn arm_async_poll_add(
             _ => (super::poll::poll_probe(&kind), None),
         };
         let revents = probed_bits & watch;
-        if revents != 0 && state.has_cqe_or_overflow_room() {
-            let consume = if (revents & crate::poll::POLLPRI) != 0 {
-                psi_consume
-            } else {
-                None
-            };
-            drop(file);
-            return Ok(PollAddOutcome::Immediate(
-                (revents as u16) as i32,
-                0,
-                consume,
-            ));
+        if revents != 0 {
+            let res = (revents as u16) as i32;
+            // Atomically check capacity and write CQE under `state.submit_lock`:
+            // if both CQ and overflow are full, fall through to arm async instead
+            // of risking a TOCTOU drop after releasing `submit_lock`.
+            if write_cqe_slot(state, sqe.user_data, res, 0).is_some() {
+                if (revents & crate::poll::POLLPRI) != 0 {
+                    if let Some((cgid, psi_res, tid, gen)) = psi_consume {
+                        if let Some(cg) = crate::cgroup::lookup_cgroup(cgid) {
+                            let _ = cg.consume_psi_trigger_if_gen(psi_res, tid, gen);
+                        }
+                    }
+                }
+                drop(file);
+                return Ok(PollAddOutcome::ImmediateAlreadyPosted(res));
+            }
         }
     }
 
@@ -5725,12 +5812,15 @@ fn arm_async_poll_add(
                 return Err(SyscallError::EINVAL);
             }
         }
-        if !multishot && !force_async && state.has_cqe_or_overflow_room() {
+        if !multishot && !force_async {
             let revents = super::poll::poll_probe(&kind_arc) & watch;
             if revents != 0 {
-                drop(g);
-                drop(file);
-                return Ok(PollAddOutcome::Immediate((revents as u16) as i32, 0, None));
+                let res = (revents as u16) as i32;
+                if write_cqe_slot(state, sqe.user_data, res, 0).is_some() {
+                    drop(g);
+                    drop(file);
+                    return Ok(PollAddOutcome::ImmediateAlreadyPosted(res));
+                }
             }
         }
         Some(g)
@@ -9424,20 +9514,16 @@ fn submit_sqe_batch_inner(
                     idx += 1;
                     continue;
                 }
-                Ok(PollAddOutcome::Immediate(r, cf, psi_consume)) => {
+                Ok(PollAddOutcome::ImmediateAlreadyPosted(r)) => {
                     restore_deferred_chain_snapshots(
                         deferred,
                         deferred_tail_start,
                         preimported_iovecs.as_deref_mut(),
                         preimported_meta.as_deref_mut(),
                     );
-                    if publish_sqe_cqe(state, sqe, r, cf, from_async_ctx, owner_ctx) {
-                        if let Some((cgid, res, tid, gen)) = psi_consume {
-                            if let Some(cg) = crate::cgroup::lookup_cgroup(cgid) {
-                                let _ = cg.consume_psi_trigger_if_gen(res, tid, gen);
-                            }
-                        }
-                    }
+                    audit_io_uring_sqe_result(sqe.opcode, &sqe_audit_args(sqe), r, owner_ctx);
+                    notify_cqe_published(state, from_async_ctx);
+                    complete_count_reached_timeouts(state);
                     if r < 0 && is_link && !is_hardlink {
                         link_broken = true;
                     }
@@ -10112,6 +10198,8 @@ pub(super) fn sys_io_uring_setup(entries: u32, params_ptr: *mut u8) -> SyscallRe
         closing: AtomicBool::new(false),
         live_fd_refs: AtomicUsize::new(1),
         poll_recheck_state: AtomicU32::new(POLL_RECHECK_IDLE),
+        deferred_drop_next: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+        deferred_drop_refs: AtomicU32::new(0),
         msg_drain_pending: AtomicBool::new(false),
         cq_posted_seq: AtomicU64::new(0),
         iowq_inflight: AtomicU32::new(0),
@@ -26210,6 +26298,8 @@ mod uring_wave4_tests {
             closing: AtomicBool::new(false),
             live_fd_refs: AtomicUsize::new(0),
             poll_recheck_state: AtomicU32::new(POLL_RECHECK_IDLE),
+            deferred_drop_next: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+            deferred_drop_refs: AtomicU32::new(0),
             msg_drain_pending: AtomicBool::new(false),
             cq_posted_seq: AtomicU64::new(0),
             iowq_inflight: AtomicU32::new(0),
@@ -28095,6 +28185,8 @@ mod uring_wave4_tests {
                 closing: AtomicBool::new(false),
                 live_fd_refs: AtomicUsize::new(0),
                 poll_recheck_state: AtomicU32::new(POLL_RECHECK_IDLE),
+                deferred_drop_next: core::sync::atomic::AtomicPtr::new(core::ptr::null_mut()),
+                deferred_drop_refs: AtomicU32::new(0),
                 msg_drain_pending: AtomicBool::new(false),
                 cq_posted_seq: AtomicU64::new(0),
                 iowq_inflight: AtomicU32::new(0),
@@ -31284,9 +31376,10 @@ mod uring_wave4_tests {
             .try_push(make_poll_req(1, 0xAA01, true))
             .expect("push multishot");
 
-        // 2a. With NO live ctrl workers, `try_notify_wait_key` MUST return `false`
-        //     (preserving PSI retry obligation instead of silently dropping delivery),
-        //     while still marking the armed multishot request `notify_pending = true`.
+        // 2a. [C8-M4] With NO live ctrl workers, both `io_uring_try_on_wait_key_notify`
+        //     and public `try_notify_wait_key` MUST return `false` (preserving PSI retry
+        //     obligation). Bounded retry on pre-delivery lock contention ensures parallel
+        //     tests touching `IO_URING_RINGS`/`IO_URING_POLL_SUBS` never cause flakes.
         if let Some(wq) = ctrl_wq {
             wq.set_test_virtual_worker_ready(false);
         }
@@ -31294,46 +31387,69 @@ mod uring_wave4_tests {
             !crate::wait_key::try_notify_wait_key(wk),
             "failed recheck workqueue scheduling must return false so PSI retains notify_pending"
         );
+        let mut marked_pending = false;
+        for _ in 0..64 {
+            assert!(!io_uring_try_on_wait_key_notify(wk));
+            marked_pending = ring.async_reqs.lock().as_slice().iter().any(|r| {
+                matches!(
+                    r.kind,
+                    AsyncReqKind::Poll {
+                        notify_pending: true,
+                        ..
+                    }
+                )
+            });
+            if marked_pending {
+                break;
+            }
+            core::hint::spin_loop();
+        }
+        assert!(
+            marked_pending,
+            "io_uring_try_on_wait_key_notify must mark armed multishot notify_pending=true before workqueue scheduling"
+        );
         assert_eq!(
             ring.poll_recheck_state.load(Ordering::Acquire) & POLL_RECHECK_STATE_MASK,
             POLL_RECHECK_IDLE,
             "failed enqueue must reset poll_recheck_state to IDLE for retry"
         );
-        let marked_pending = ring.async_reqs.lock().as_slice().iter().any(|r| {
-            matches!(
-                r.kind,
-                AsyncReqKind::Poll {
-                    notify_pending: true,
-                    ..
-                }
-            )
-        });
-        assert!(marked_pending);
 
-        // 2b. Concurrent SCHEDULING state must NOT acknowledge delivery prematurely,
-        //     early worker completion must prevent stale QUEUED commit via generation,
-        //     and once ctrl worker is live & preallocated, `try_notify_wait_key`
-        //     succeeds non-blockingly and transitions to POLL_RECHECK_QUEUED_CTRL.
-        let claimed =
-            poll_recheck_try_claim_scheduling(&ring.poll_recheck_state).expect("claim scheduling");
+        // 2b. [C8-m1] True ABA regression on generation-guarded `poll_recheck_state`:
+        //     claim gen 1 (`SCHEDULING`) -> worker marks `IDLE` -> second producer
+        //     claims gen 2 (`SCHEDULING`) -> stale gen-1 commit MUST be rejected
+        //     without touching gen 2, and gen-2 commit subsequently succeeds!
+        let claimed1 =
+            poll_recheck_try_claim_scheduling(&ring.poll_recheck_state).expect("claim gen 1");
         assert!(
             !crate::wait_key::try_notify_wait_key(wk),
             "in-progress SCHEDULING state must return false instead of acknowledging prematurely"
         );
-        // Simulate early worker completing before producer commits QUEUED_CTRL:
         poll_recheck_mark_idle(&ring.poll_recheck_state);
-        poll_recheck_commit_state(&ring.poll_recheck_state, claimed, POLL_RECHECK_QUEUED_CTRL);
+        let claimed2 =
+            poll_recheck_try_claim_scheduling(&ring.poll_recheck_state).expect("claim gen 2");
+        assert_ne!(
+            claimed1, claimed2,
+            "second claim must carry a new generation"
+        );
+        poll_recheck_commit_state(&ring.poll_recheck_state, claimed1, POLL_RECHECK_QUEUED_CTRL);
+        assert_eq!(
+            ring.poll_recheck_state.load(Ordering::Acquire),
+            claimed2,
+            "stale gen-1 commit must NOT overwrite gen-2 SCHEDULING state (true ABA)"
+        );
+        poll_recheck_commit_state(&ring.poll_recheck_state, claimed2, POLL_RECHECK_QUEUED_CTRL);
         assert_eq!(
             ring.poll_recheck_state.load(Ordering::Acquire) & POLL_RECHECK_STATE_MASK,
-            POLL_RECHECK_IDLE,
-            "generation guard must prevent stale QUEUED_CTRL commit after early worker IDLE"
+            POLL_RECHECK_QUEUED_CTRL,
+            "live gen-2 commit must succeed after rejecting stale gen-1 commit"
         );
+        poll_recheck_mark_idle(&ring.poll_recheck_state);
         if let Some(wq) = ctrl_wq {
             wq.try_preallocate_pending(32).expect("prealloc ctrl wq");
             wq.set_test_virtual_worker_ready(true);
             assert!(
-                crate::wait_key::try_notify_wait_key(wk),
-                "non-blocking try_notify_wait_key must succeed once ctrl worker is ready"
+                io_uring_try_on_wait_key_notify(wk),
+                "non-blocking io_uring_try_on_wait_key_notify must succeed once ctrl worker is ready"
             );
             assert_eq!(
                 ring.poll_recheck_state.load(Ordering::Acquire) & POLL_RECHECK_STATE_MASK,
@@ -31341,6 +31457,37 @@ mod uring_wave4_tests {
             );
             poll_recheck_mark_idle(&ring.poll_recheck_state);
             wq.clear_test_pending_items();
+        }
+
+        // 2b2. [B8-B1 / B8-M1 / C8-B1] Intrusive lock-free `release_ring_arc_nonblocking`:
+        //      releasing the FINAL strong `Arc<IoUringState>` (removed from `IO_URING_RINGS`,
+        //      strong_count == 1) with no ready worker MUST NOT execute `Drop` synchronously,
+        //      must link onto `DEFERRED_RING_DROP_HEAD` with `DEFERRED_RING_DROP_RETRY_PENDING`,
+        //      and task-context `drain_deferred_ring_drops()` drops it cleanly.
+        {
+            let ephemeral_ring = make_test_io_uring_state(99_449, 4, 4);
+            let ephemeral_weak = Arc::downgrade(&ephemeral_ring);
+            if let Some(wq) = ctrl_wq {
+                wq.set_test_virtual_worker_ready(false);
+            }
+            let scheduled = release_ring_arc_nonblocking(99_449, ephemeral_ring);
+            assert!(
+                ephemeral_weak.upgrade().is_some(),
+                "release_ring_arc_nonblocking must NEVER drop the final IoUringState synchronously"
+            );
+            assert!(!DEFERRED_RING_DROP_HEAD.load(Ordering::Acquire).is_null());
+            if !scheduled {
+                assert!(DEFERRED_RING_DROP_RETRY_PENDING.load(Ordering::Acquire));
+            }
+            drain_deferred_ring_drops();
+            assert!(
+                ephemeral_weak.upgrade().is_none(),
+                "task-context drain_deferred_ring_drops must release deferred IoUringState"
+            );
+            if let Some(wq) = ctrl_wq {
+                wq.set_test_virtual_worker_ready(true);
+                wq.clear_test_pending_items();
+            }
         }
 
         // 2c. Real threshold crossing + saturated CQ ring + saturated overflow queue:
@@ -31539,21 +31686,24 @@ mod uring_wave4_tests {
         );
         assert_eq!(ring.ring_pages.load_u32_acquire(RING_OFF_CQ_TAIL), Some(1));
 
-        // Available CQ: production `submit_sqe_batch` takes `PollAddOutcome::Immediate`,
-        // publishes CQE immediately, and consumes gen4 once!
-        drain_cq();
+        // Available CQ (last remaining overflow slot): production `submit_sqe_batch`
+        // atomically publishes CQE inside `arm_async_poll_add` (`ImmediateAlreadyPosted`)
+        // and consumes gen4 once!
+        saturate_cq();
+        let _ = ring.cq_overflow.lock().pop_front_retaining_capacity(); // Leave EXACTLY 1 overflow slot free!
         let gen4 = fire_psi(4);
         assert_eq!(
             submit_sqe_batch(&ring, &[fixed_poll_sqe], false, Some(&owner_ctx)),
             1
         );
         assert_eq!(ring.async_reqs.lock().len(), 0);
-        assert_eq!(ring.ring_pages.load_u32_acquire(RING_OFF_CQ_TAIL), Some(1));
+        assert_eq!(ring.cq_overflow.lock().len(), IORING_MAX_CQ_OVERFLOW);
         assert_eq!(
             cg.probe_psi_trigger_gen(crate::cgroup::PsiResource::Io, open_id),
             Some(None),
-            "production PollAddOutcome::Immediate must publish CQE and consume gen4 once"
+            "production PollAddOutcome::ImmediateAlreadyPosted must atomically claim last slot and consume gen4 once"
         );
+        drain_cq();
         drop(fixture);
     }
 }

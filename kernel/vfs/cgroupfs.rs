@@ -1327,8 +1327,18 @@ impl CgroupCtrlInode {
             }
             CtrlKind::CpuPressure => {
                 let snap = cgroup.psi_snapshot(cgroup::PsiResource::Cpu);
-                // Root cgroup cpu.pressure matches /proc/pressure/cpu (`some`-only).
-                write_psi_to(&mut w, &snap, self.cgroup_id != 0);
+                // Linux 6.1+ PSI ABI emits a zero-valued compatibility `full` line
+                // on root `cpu.pressure` while still rejecting `full` trigger writes.
+                if self.cgroup_id == 0 {
+                    let mut root_snap = snap;
+                    root_snap.full_avg10 = (0, 0);
+                    root_snap.full_avg60 = (0, 0);
+                    root_snap.full_avg300 = (0, 0);
+                    root_snap.full_total_us = 0;
+                    write_psi_to(&mut w, &root_snap, true);
+                } else {
+                    write_psi_to(&mut w, &snap, true);
+                }
                 Some(w.len)
             }
             CtrlKind::MemoryPressure => {
@@ -4279,6 +4289,23 @@ mod tests {
             );
             // Drop closes FD -> unregisters trigger slot!
             drop(fd);
+
+            // [C8-m3] Root `cpu.pressure` emits Linux 6.1+ zero-valued compatibility `full` line
+            // while still rejecting `full` trigger writes.
+            let root_cpu = CgroupCtrlInode {
+                fs_id: 0,
+                ino: cgroup_ctrl_ino(0, CtrlKind::CpuPressure.index()),
+                cgroup_id: 0,
+                kind: CtrlKind::CpuPressure,
+                _heap_charge: None,
+            };
+            let root_cpu_txt = root_cpu.format_content(&cgroup::root_cgroup());
+            assert!(root_cpu_txt.contains("some avg10="));
+            assert!(
+                root_cpu_txt.contains("full avg10=0.00 avg60=0.00 avg300=0.00 total=0\n"),
+                "root cpu.pressure must emit zero-valued Linux compatibility full line, got: {}",
+                root_cpu_txt
+            );
         }
     }
 
