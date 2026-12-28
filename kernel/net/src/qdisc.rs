@@ -1338,19 +1338,6 @@ impl<T> FqPacingQdisc<T> {
         self.flow_hash_unlink(slot_idx, net_ns_id, flow_hash);
         let remove_ns = if let Some(ns) = ns_slot_mut(self.ns_slots.as_mut_slice(), ns_slot) {
             ns.flows = ns.flows.saturating_sub(1);
-            if ns.flows > 0
-                && ns.idle_heap.capacity() >= 16
-                && ns.idle_heap.capacity() >= ns.flows.saturating_mul(4)
-            {
-                let mut compact: mm::AdmittedVec<(u64, u32)> =
-                    mm::AdmittedVec::new(mm::HeapClass::SocketPayload);
-                if compact.try_reserve_exact(ns.flows).is_ok() {
-                    for &entry in ns.idle_heap.as_slice() {
-                        let _ = compact.push_reserved(entry);
-                    }
-                    ns.idle_heap = compact;
-                }
-            }
             ns.flows == 0 && ns.packets == 0
         } else {
             false
@@ -2665,15 +2652,45 @@ impl<T> FqPacingQdisc<T> {
         }
     }
 
-    /// Purge up to `budget` idle flow buckets whose queues are empty and whose
-    /// pacing EDT is at or before `now_ns`, popping directly from `idle_heap`
-    /// in O(k log N) without scanning still-cooling flows.
+    /// Best-effort exact compaction of an oversized per-namespace `idle_heap`
+    /// invoked strictly from budgeted periodic GC maintenance (`gc_idle_flows_budgeted`)
+    /// so transaction-critical replacement paths stay allocation-free and O(log N),
+    /// while accounting copied entries against the caller's GC work budget.
+    fn compact_ns_idle_heap_budgeted(&mut self, ns_slot: u32, max_copy: usize) -> usize {
+        let Some(ns) = ns_slot_mut(self.ns_slots.as_mut_slice(), ns_slot) else {
+            return 0;
+        };
+        let len = ns.idle_heap.len();
+        if ns.flows == 0
+            || ns.idle_heap.capacity() < 16
+            || ns.idle_heap.capacity() < ns.flows.saturating_mul(4)
+            || len > max_copy
+        {
+            return 0;
+        }
+        let mut compact: mm::AdmittedVec<(u64, u32)> =
+            mm::AdmittedVec::new(mm::HeapClass::SocketPayload);
+        if compact.try_reserve_exact(ns.flows).is_ok() {
+            for &entry in ns.idle_heap.as_slice() {
+                let _ = compact.push_reserved(entry);
+            }
+            ns.idle_heap = compact;
+            return len.max(1);
+        }
+        0
+    }
+
+    /// Purge up to `budget` work units of idle flow buckets whose queues are empty
+    /// and whose pacing EDT is at or before `now_ns`, popping directly from
+    /// `idle_heap` in O(budget log N) without scanning still-cooling flows and
+    /// performing budgeted best-effort compaction of oversized per-namespace heaps.
     pub fn gc_idle_flows_budgeted(&mut self, now_ns: u64, budget: usize) -> usize {
         if budget == 0 || self.idle_heap.is_empty() {
             return 0;
         }
         let mut reclaimed = 0usize;
-        while reclaimed < budget {
+        let mut work = 0usize;
+        while work < budget {
             let Some(&(expiry_ns, slot_idx)) = self.idle_heap.as_slice().first() else {
                 break;
             };
@@ -2682,8 +2699,17 @@ impl<T> FqPacingQdisc<T> {
             if expiry_ns > now_ns {
                 break;
             }
+            let ns_slot = slot_ref(self.slots.as_slice(), slot_idx).map(|f| f.ns_slot);
             if self.remove_idle_slot(slot_idx) {
                 reclaimed += 1;
+                work += 1;
+                if let Some(ns_s) = ns_slot {
+                    let remaining = budget.saturating_sub(work);
+                    if remaining > 0 {
+                        work = work
+                            .saturating_add(self.compact_ns_idle_heap_budgeted(ns_s, remaining));
+                    }
+                }
             } else {
                 break;
             }
@@ -2930,8 +2956,10 @@ impl Drop for FqDrainGuard {
             state.qdisc.release_all_inflight_on_unwind();
             state.drain_active = false;
             state.drain_pending = false;
-            let now = crate::socket::socket_wait_hooks_monotonic_ns()
-                .map_or(self.effective_now_ns, |m| m.max(self.effective_now_ns));
+            let mut now = self.effective_now_ns.max(state.drain_pending_now_ns);
+            if let Some(mono) = crate::socket::socket_wait_hooks_monotonic_ns() {
+                now = now.max(mono);
+            }
             let _ = state.publish_backpressure(Some(now));
             FQ_TX_DRAIN_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
             state.publish_mirrors();
@@ -4663,27 +4691,49 @@ mod tests {
         assert!(!q.has_live_flow(7, 0));
 
         // 2d. Existing-namespace `ns.idle_heap.prepare_capacity_for(need)` OOM (stage 8):
-        //     must return payload, preserve existing flows & owner charges, and succeed on retry.
+        //     fill `ns = 9` to its exact current `idle_heap` capacity so the next flow
+        //     genuinely triggers heap growth, inject stage 8, verify rollback/charges,
+        //     then retry and confirm `idle_heap.capacity()` grew cleanly (C-R7-m1).
         assert!(q
             .enqueue_for_ns(9, 1, 101, 1000, 1_000_000, t_expired)
             .is_ok());
+        let ns9_slot = q.ns_lookup(9).expect("ns 9 slot");
+        let ns9_initial_cap = ns_slot_ref(q.ns_slots.as_slice(), ns9_slot)
+            .expect("ns 9")
+            .idle_heap
+            .capacity();
+        assert!(ns9_initial_cap >= 1);
+        for f in 2..=(ns9_initial_cap as u64) {
+            assert!(q
+                .enqueue_for_ns(9, f, 100 + f as u32, 1000, 1_000_000, t_expired)
+                .is_ok());
+        }
+        let grow_flow = ns9_initial_cap as u64 + 1;
         let ns9_bytes = owner.snapshot().used_bytes;
         let ns9_drops = q.stats().drops_nomem;
         q.fail_prepare_at = Some(8);
         let (err, ret) = q
-            .enqueue_for_ns(9, 2, 202, 1000, 1_000_000, t_expired)
+            .enqueue_for_ns(9, grow_flow, 202, 1000, 1_000_000, t_expired)
             .unwrap_err();
         assert_eq!(err, FqEnqueueError::NoMemory);
         assert_eq!(ret, 202);
         assert!(q.has_live_flow(9, 1));
-        assert!(!q.has_live_flow(9, 2));
+        assert!(!q.has_live_flow(9, grow_flow));
         assert_eq!(q.stats().drops_nomem, ns9_drops + 1);
         assert_eq!(owner.snapshot().used_bytes, ns9_bytes);
         assert_qdisc_invariants(&q);
         assert!(q
-            .enqueue_for_ns(9, 2, 202, 1000, 1_000_000, t_expired)
+            .enqueue_for_ns(9, grow_flow, 202, 1000, 1_000_000, t_expired)
             .is_ok());
-        assert!(q.has_live_flow(9, 2));
+        assert!(q.has_live_flow(9, grow_flow));
+        assert!(
+            ns_slot_ref(q.ns_slots.as_slice(), ns9_slot)
+                .expect("ns 9 grown")
+                .idle_heap
+                .capacity()
+                > ns9_initial_cap,
+            "retry after stage-8 OOM must actually grow ns.idle_heap capacity"
+        );
         assert_qdisc_invariants(&q);
         assert!(q.has_live_flow(7, 99_999));
         assert_qdisc_invariants(&q);
@@ -5680,6 +5730,62 @@ mod tests {
             "per-ns idle_heap must compact peak 256-flow capacity down after GC, got {compact_cap}"
         );
         assert_qdisc_invariants(&q);
+        drop(q);
+
+        // Verify saturated aggregate non-root quota same-namespace victim replacement
+        // crossing the compaction threshold (5 -> 4 -> 5 with cap >= 16) NEVER shrinks
+        // `ns.idle_heap` below `ns.flows` (A-R7-MAJOR 1 / B7-m1 / C-R7-M1):
+        let mut qr: FqPacingQdisc<()> = FqPacingQdisc::new(FqConfig::default());
+        let target_ns = 90u64;
+        // Grow `target_ns` to 16 flows (idle_heap cap >= 16), keep 5 (1 expired + 4 cooling).
+        for f in 0..16u64 {
+            let rate = if f < 4 { 100 } else { 0 };
+            qr.enqueue_for_ns(target_ns, f, (), 1000, rate, t0)
+                .expect("grow target_ns");
+            qr.dequeue(t0).expect("drain target_ns");
+        }
+        // Reclaim 11 expired flows (leaving 4 cooling + 1 expired = 5 flows, cap >= 16).
+        // First keep flow 4 expired at t0 + 1_000 while flows 5..16 expired at t0.
+        qr.enqueue_for_ns(target_ns, 4, (), 1000, 0, t0 + 1_000)
+            .expect("keep flow 4");
+        qr.dequeue(t0 + 1_000).expect("drain flow 4");
+        assert_eq!(qr.gc_idle_flows_budgeted(t0, 64), 11);
+        let t_ns_slot = qr.ns_lookup(target_ns).expect("target_ns slot");
+        assert_eq!(
+            ns_slot_ref(qr.ns_slots.as_slice(), t_ns_slot)
+                .unwrap()
+                .flows,
+            5
+        );
+        assert!(
+            ns_slot_ref(qr.ns_slots.as_slice(), t_ns_slot)
+                .unwrap()
+                .idle_heap
+                .capacity()
+                >= 16
+        );
+        // Saturate aggregate non-root quota (768 flows) with cooling flows in other namespaces.
+        let non_root_cap = FQ_MAX_FLOWS - FQ_ROOT_RESERVE_FLOWS;
+        let mut filler_ns = 91u64;
+        let mut filler_flow = 0u64;
+        while qr.non_root_flows < non_root_cap {
+            qr.enqueue_for_ns(filler_ns, filler_flow, (), 1000, 100, t0)
+                .expect("filler non-root flow");
+            qr.dequeue(t0).expect("drain filler");
+            filler_flow += 1;
+            if filler_flow == FQ_MAX_FLOWS_PER_NS as u64 {
+                filler_flow = 0;
+                filler_ns += 1;
+            }
+        }
+        // Replace flow 4 in `target_ns` (aggregate non-root quota selects flow 4 as sole expired victim):
+        qr.enqueue_for_ns(target_ns, 999_999, (), 1000, 0, t0 + 2_000)
+            .expect("saturated-quota same-ns replacement crossing compaction threshold");
+        assert!(!qr.has_live_flow(target_ns, 4));
+        assert!(qr.has_live_flow(target_ns, 999_999));
+        assert!(qr.dequeue(t0 + 2_000).is_some());
+        assert_qdisc_invariants(&qr);
+        drop(qr);
 
         // Also exercise 254 cooling flows + 2 expired flows with staggered
         // timestamps (`t0 + 1us` and `t0 + 2us`) replaced back-to-back before
@@ -5812,9 +5918,10 @@ mod tests {
         let edt_after_mixed = qm.enqueue(99, 3, 1000, 1_000_000, t_both + 1_000).expect(
             "healthy enqueue after mixed stale discard + rollback must not inherit 100s debt",
         );
-        assert!(
-            edt_after_mixed <= t_both + 2_000_000,
-            "mixed rollback must strip discarded B's 100s debt, got edt={edt_after_mixed}"
+        assert_eq!(
+            edt_after_mixed,
+            t_both + FQ_BACKPRESSURE_DEFER_NS,
+            "mixed rollback must strip discarded B's 100s debt while preserving A's retry deadline"
         );
         assert_qdisc_invariants(&qm);
     }
