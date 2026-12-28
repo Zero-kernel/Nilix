@@ -368,10 +368,14 @@ pub struct Vfs {
     /// time, zero unbounded redirect retention when detached trees drop).
     /// Lock order: `mt_state -> topology -> mount_tables -> table.view -> detached_trees -> tree.nodes`.
     detached_trees: RwLock<mm::AdmittedVec<alloc::sync::Weak<operations::PinnedMountTree>>>,
-    /// Namespace mount tables removed while `topology` was contended/re-entered;
-    /// drained allocation-free under `topology::write()` on guard drop and
-    /// before subsequent propagation transactions.
-    pending_retired_ns_tables: spin::Mutex<mm::AdmittedVec<Arc<crate::path::NamespaceMountTable>>>,
+    /// Intrusive singly-linked list head of namespace mount tables pending
+    /// removal and peer-group retirement (queued when `remove_namespace_id`
+    /// runs while `topology` is contended/re-entered). Uses each table's
+    /// embedded `next_pending_retire` link so enqueueing is strictly O(1) and
+    /// allocation-free; drained as a complete batch under `topology::write()`
+    /// on `ReadGuard`/`WriteGuard` drop and before propagation/unmount
+    /// transactions.
+    pending_retired_ns_head: spin::Mutex<Option<Arc<crate::path::NamespaceMountTable>>>,
 }
 
 impl Vfs {

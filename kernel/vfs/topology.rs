@@ -86,13 +86,31 @@ pub(crate) fn validate_rcu_walk(seq: u64) -> bool {
     TOPOLOGY_SEQ.load(Ordering::Relaxed) == seq
 }
 
-pub(crate) fn read() -> RwLockReadGuard<'static, ()> {
-    TOPOLOGY.read()
+/// RAII read guard over `TOPOLOGY`. Releasing the guard triggers a bounded,
+/// non-blocking handoff check for any deferred global-VFS namespace retirement
+/// queued while readers held `TOPOLOGY`.
+pub(crate) struct ReadGuard {
+    lock: Option<RwLockReadGuard<'static, ()>>,
+}
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        drop(self.lock.take());
+        drain_pending_global_ns_retirement_after_unlock();
+    }
+}
+
+pub(crate) fn read() -> ReadGuard {
+    ReadGuard {
+        lock: Some(TOPOLOGY.read()),
+    }
 }
 
 #[cfg(test)]
-pub(crate) fn try_read() -> Option<RwLockReadGuard<'static, ()>> {
-    TOPOLOGY.try_read()
+pub(crate) fn try_read() -> Option<ReadGuard> {
+    Some(ReadGuard {
+        lock: Some(TOPOLOGY.try_read()?),
+    })
 }
 
 // A long parent walk can give a waiting writer a chance to enter by
@@ -139,13 +157,50 @@ impl WriteGuard {
 
 // Deferred global-VFS namespace peer-group retirement latch: set only when
 // `VFS.remove_namespace_id()` runs while `TOPOLOGY` is already locked so
-// `WriteGuard::drop()` drains pending retired namespace tables immediately
-// before releasing the exclusive topology write lock.
+// `ReadGuard::drop()`, `WriteGuard::drop()`, and the post-enqueue handoff
+// drain pending retired namespace tables immediately once `TOPOLOGY` unlocks.
 static PENDING_GLOBAL_NS_RETIREMENT: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 pub(crate) fn mark_pending_global_ns_retirement() {
-    PENDING_GLOBAL_NS_RETIREMENT.store(true, Ordering::Release);
+    PENDING_GLOBAL_NS_RETIREMENT.store(true, Ordering::SeqCst);
+}
+
+/// Bounded post-unlock handoff using raw `TOPOLOGY.try_write()` (never
+/// recurses through `WriteGuard::drop()`). Paired with `SeqCst` fencing on
+/// `PENDING_GLOBAL_NS_RETIREMENT` so neither reader-unlock nor writer-unlock
+/// can miss a concurrent deferred namespace retirement.
+pub(crate) fn drain_pending_global_ns_retirement_after_unlock() {
+    for _ in 0..4 {
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if !PENDING_GLOBAL_NS_RETIREMENT.load(Ordering::Acquire) {
+            break;
+        }
+        let Some(raw_lock) = TOPOLOGY.try_write() else {
+            // Another reader or writer holds `TOPOLOGY`; its own `ReadGuard`/
+            // `WriteGuard` drop will re-check after unlocking.
+            break;
+        };
+        // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
+        TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
+        // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
+        STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
+        // Monotonic directory DAC generation counter, never an identity. lint-fetch-add: allow
+        DIR_META_GEN.fetch_add(1, Ordering::Release);
+        UNTARGETED_WRITE_ACTIVE.store(true, Ordering::Release);
+        crate::manager::operations::clear_open_path_cache();
+        crate::cache::invalidate_all();
+        while PENDING_GLOBAL_NS_RETIREMENT.swap(false, Ordering::AcqRel) {
+            crate::manager::VFS.drain_pending_retired_ns_tables_under_write();
+        }
+        crate::cache::invalidate_all();
+        UNTARGETED_WRITE_ACTIVE.store(false, Ordering::Release);
+        // Monotonic VFS topology version counter, never an identity. lint-fetch-add: allow
+        TOPOLOGY_SEQ.fetch_add(1, Ordering::Release);
+        // Monotonic VFS structural version counter, never an identity. lint-fetch-add: allow
+        STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
+        drop(raw_lock);
+    }
 }
 
 pub(crate) fn write() -> WriteGuard {
@@ -425,8 +480,10 @@ impl WriteGuard {
 impl Drop for WriteGuard {
     fn drop(&mut self) {
         if let Some(lock) = self.lock.take() {
-            if PENDING_GLOBAL_NS_RETIREMENT.swap(false, Ordering::AcqRel) {
-                crate::manager::VFS.drain_pending_retired_ns_tables_under_write();
+            if self.structural {
+                while PENDING_GLOBAL_NS_RETIREMENT.swap(false, Ordering::AcqRel) {
+                    crate::manager::VFS.drain_pending_retired_ns_tables_under_write();
+                }
             }
             if self.untargeted_cache_flush {
                 crate::cache::invalidate_all();
@@ -439,6 +496,7 @@ impl Drop for WriteGuard {
                 STRUCTURAL_SEQ.fetch_add(1, Ordering::Release);
             }
             drop(lock);
+            drain_pending_global_ns_retirement_after_unlock();
         }
         if self.tracks_unlocked_mutation {
             let prev = INFLIGHT_UNLOCKED_MUTATIONS.fetch_sub(1, Ordering::AcqRel);

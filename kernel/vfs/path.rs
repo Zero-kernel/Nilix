@@ -1963,6 +1963,13 @@ pub(crate) struct NamespaceMountTable {
     /// Number of active two-phase ordinary unmounts currently reserving mounts
     /// in this namespace while `shutdown_sync()` runs outside `topology::write()`.
     unmounting_count: AtomicUsize,
+    /// Guard flag ensuring each namespace table is enqueued for deferred
+    /// retirement at most once (prevents intrusive-list cycles on double calls).
+    pub(crate) retire_queued: AtomicBool,
+    /// Intrusive link for allocation-free deferred namespace retirement when
+    /// `remove_namespace_id()` runs while `topology` is contended/re-entered.
+    /// Guarded by `Vfs::pending_retired_ns_head`.
+    pub(crate) next_pending_retire: spin::Mutex<Option<Arc<NamespaceMountTable>>>,
     _charge: HeapCharge,
 }
 
@@ -2147,6 +2154,8 @@ impl NamespaceMountTable {
             rcu_covered_bloom: AtomicU64::new(init_covered_bloom),
             rcu_has_transitions: AtomicBool::new(init_has_transitions),
             unmounting_count: AtomicUsize::new(0),
+            retire_queued: AtomicBool::new(false),
+            next_pending_retire: spin::Mutex::new(None),
             _charge: charge_arc::<Self>()?,
         })
         .map_err(|_| FsError::NoMem)?;
@@ -3352,7 +3361,7 @@ pub(crate) enum ViewLock<'a> {
     Borrowed(&'a MountView),
     Releasable {
         table: &'a NamespaceMountTable,
-        topo: Option<spin::RwLockReadGuard<'static, ()>>,
+        topo: Option<crate::topology::ReadGuard>,
         view: Option<spin::RwLockReadGuard<'a, MountView>>,
         touched_blocking: bool,
         #[cfg(test)]

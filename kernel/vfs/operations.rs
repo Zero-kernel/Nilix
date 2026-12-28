@@ -905,7 +905,55 @@ impl Vfs {
             tx_next_seq: core::sync::atomic::AtomicU64::new(0),
             tx_committed_seq: core::sync::atomic::AtomicU64::new(0),
             detached_trees: RwLock::new(mm::AdmittedVec::new(HeapClass::Vfs)),
-            pending_retired_ns_tables: Mutex::new(mm::AdmittedVec::new(HeapClass::Vfs)),
+            pending_retired_ns_head: Mutex::new(None),
+        }
+    }
+
+    #[inline]
+    fn enqueue_pending_retired_ns_table(&self, table: Arc<NamespaceMountTable>) {
+        if table.retire_queued.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        {
+            let mut head = self.pending_retired_ns_head.lock();
+            let prev = head.take();
+            *table.next_pending_retire.lock() = prev;
+            *head = Some(table);
+        }
+        if core::ptr::eq(self, &*crate::manager::VFS) {
+            topology::mark_pending_global_ns_retirement();
+        }
+    }
+
+    fn invalidate_ns_table_caches(table: &NamespaceMountTable) {
+        let mut fs_ids = [0u64; 64];
+        let mut count = 0usize;
+        let mut overflow = false;
+        {
+            let view = table.view.read();
+            for mount in view.mounts.values() {
+                if !mount.fs.supports_vfs_cache() {
+                    continue;
+                }
+                let fs_id = mount.fs.fs_id();
+                if fs_ids[..count].contains(&fs_id) {
+                    continue;
+                }
+                if count < fs_ids.len() {
+                    fs_ids[count] = fs_id;
+                    count += 1;
+                } else {
+                    overflow = true;
+                    break;
+                }
+            }
+        }
+        if overflow {
+            crate::cache::invalidate_all();
+        } else {
+            for &fs_id in &fs_ids[..count] {
+                crate::cache::invalidate_fs(fs_id);
+            }
         }
     }
 
@@ -984,28 +1032,28 @@ impl Vfs {
         if old_pg == 0 {
             return;
         }
-        let trees = self.detached_trees.read();
-        for weak in trees.as_slice() {
+        let mut trees = self.detached_trees.write();
+        trees.retain_capacity(|weak| {
             let Some(tree) = weak.upgrade() else {
-                continue;
+                return false;
             };
             let mut nodes = tree.nodes.lock();
             let owns_internal_group = nodes
                 .as_slice()
                 .iter()
                 .any(|n| n.propagation == crate::path::MOUNT_PROP_SHARED && n.peer_group == old_pg);
-            if owns_internal_group {
-                continue;
-            }
-            for node in nodes.as_mut_slice() {
-                if node.master_group == old_pg {
-                    node.master_group = eff_mg;
-                    if eff_mg == 0 && node.propagation == crate::path::MOUNT_PROP_SLAVE {
-                        node.propagation = crate::path::MOUNT_PROP_PRIVATE;
+            if !owns_internal_group {
+                for node in nodes.as_mut_slice() {
+                    if node.master_group == old_pg {
+                        node.master_group = eff_mg;
+                        if eff_mg == 0 && node.propagation == crate::path::MOUNT_PROP_SLAVE {
+                            node.propagation = crate::path::MOUNT_PROP_PRIVATE;
+                        }
                     }
                 }
             }
-        }
+            true
+        });
     }
 
     /// Re-parent every live mount in `mount_tables` AND every detached
@@ -1105,64 +1153,161 @@ impl Vfs {
         }
     }
 
-    /// Allocation-free peer-group retirement for a destroyed namespace table
-    /// (`view` is already unlinked from `self.mount_tables`).
-    /// Caller MUST hold `topology::write()` and MUST NOT hold any other `view` lock.
-    fn retire_removed_ns_table_under_write(&self, table: &Arc<NamespaceMountTable>) {
-        let view = table.view.read();
-        let max_hops = view.mounts.len().saturating_add(1);
-        for m in view.mounts.values() {
-            if m.propagation() != crate::path::MOUNT_PROP_SHARED {
-                continue;
+    /// Allocation-free batch peer-group retirement for one or more destroyed
+    /// namespace tables already unlinked from `self.mount_tables`.
+    ///
+    /// Resolves multi-hop master chains (`A -> B -> C -> D`) across the entire
+    /// batch before dropping any table and strictly obeys the documented lock
+    /// order `topology -> mount_tables -> table.view -> detached_trees -> tree.nodes`.
+    /// Caller MUST hold `topology::write()` and MUST NOT hold any `view` lock.
+    fn retire_removed_ns_batch_under_write(&self, batch_head: &Arc<NamespaceMountTable>) {
+        let mut total_mounts = 0usize;
+        {
+            let mut cur = Some(Arc::clone(batch_head));
+            while let Some(tbl) = cur {
+                total_mounts = total_mounts.saturating_add(tbl.view.read().mounts.len());
+                cur = tbl.next_pending_retire.lock().clone();
             }
-            let old_pg = m.peer_group();
-            if old_pg == 0 {
-                continue;
+        }
+        let max_hops = total_mounts.saturating_add(1);
+
+        let has_live_peer = |registry: &mm::AdmittedMap<NamespaceId, Arc<NamespaceMountTable>>,
+                             group_id: u64|
+         -> bool {
+            if group_id == 0 {
+                return false;
             }
-            if self.has_live_shared_peer_in_registry(old_pg) {
-                continue;
-            }
-            let mut cur = m.master_group();
-            for _ in 0..max_hops {
-                if cur == 0 || cur == old_pg {
-                    cur = 0;
-                    break;
-                }
-                if self.has_live_shared_peer_in_registry(cur) {
-                    break;
-                }
-                if let Some(upstream_removed) = view.mounts.values().find(|rm| {
-                    rm.propagation() == crate::path::MOUNT_PROP_SHARED && rm.peer_group() == cur
+            for live_tbl in registry.values() {
+                let v = live_tbl.view.read();
+                if v.mounts.values().any(|other| {
+                    other.propagation() == crate::path::MOUNT_PROP_SHARED
+                        && other.peer_group() == group_id
                 }) {
-                    let next = upstream_removed.master_group();
-                    if next == cur {
-                        cur = 0;
-                        break;
-                    }
-                    cur = next;
-                } else {
-                    cur = 0;
-                    break;
+                    return true;
                 }
             }
-            self.reparent_registry_and_detached_for_vacated_group(old_pg, cur);
+            false
+        };
+
+        let find_batch_upstream =
+            |cur_tbl: &Arc<NamespaceMountTable>, cur_view: &MountView, pg: u64| -> Option<u64> {
+                let mut scan = Some(Arc::clone(batch_head));
+                while let Some(t) = scan {
+                    let hit = if Arc::ptr_eq(&t, cur_tbl) {
+                        cur_view.mounts.values().find_map(|rm| {
+                            (rm.propagation() == crate::path::MOUNT_PROP_SHARED
+                                && rm.peer_group() == pg)
+                                .then_some(rm.master_group())
+                        })
+                    } else {
+                        let tv = t.view.read();
+                        let found = tv.mounts.values().find_map(|rm| {
+                            (rm.propagation() == crate::path::MOUNT_PROP_SHARED
+                                && rm.peer_group() == pg)
+                                .then_some(rm.master_group())
+                        });
+                        found
+                    };
+                    if hit.is_some() {
+                        return hit;
+                    }
+                    scan = t.next_pending_retire.lock().clone();
+                }
+                None
+            };
+
+        // Acquire `mount_tables.read()` BEFORE any `table.view.read()` so lock
+        // order is strictly `topology -> mount_tables -> table.view -> detached_trees -> tree.nodes`.
+        let registry = self.mount_tables.read();
+        let mut cur_opt = Some(Arc::clone(batch_head));
+        while let Some(cur_tbl) = cur_opt {
+            {
+                let cur_view = cur_tbl.view.read();
+                for m in cur_view.mounts.values() {
+                    if m.propagation() != crate::path::MOUNT_PROP_SHARED {
+                        continue;
+                    }
+                    let old_pg = m.peer_group();
+                    if old_pg == 0 || has_live_peer(&registry, old_pg) {
+                        continue;
+                    }
+                    let mut cur = m.master_group();
+                    for _ in 0..max_hops {
+                        if cur == 0 || cur == old_pg {
+                            cur = 0;
+                            break;
+                        }
+                        if has_live_peer(&registry, cur) {
+                            break;
+                        }
+                        if let Some(next) = find_batch_upstream(&cur_tbl, &cur_view, cur) {
+                            if next == cur {
+                                cur = 0;
+                                break;
+                            }
+                            cur = next;
+                        } else {
+                            cur = 0;
+                            break;
+                        }
+                    }
+                    for live_tbl in registry.values() {
+                        let lv = live_tbl.view.read();
+                        for other in lv.mounts.values() {
+                            if other.master_group() == old_pg {
+                                if cur != 0 {
+                                    other
+                                        .state
+                                        .master_group
+                                        .store(cur, core::sync::atomic::Ordering::Release);
+                                } else {
+                                    other
+                                        .state
+                                        .master_group
+                                        .store(0, core::sync::atomic::Ordering::Release);
+                                    if other.propagation() == crate::path::MOUNT_PROP_SLAVE {
+                                        other.state.propagation.store(
+                                            crate::path::MOUNT_PROP_PRIVATE,
+                                            core::sync::atomic::Ordering::Release,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    self.reparent_detached_trees_for_vacated_group(old_pg, cur);
+                }
+            }
+            cur_opt = cur_tbl.next_pending_retire.lock().clone();
         }
     }
 
     /// Drain any namespace mount tables whose destruction occurred while
-    /// `topology` was contended/re-entered and retire their vacated peer groups
-    /// allocation-free under `topology::write()`.
+    /// `topology` was contended/re-entered: atomically unlink the entire
+    /// pending batch from `self.mount_tables`, retire their vacated peer groups
+    /// together allocation-free under `topology::write()`, invalidate caches,
+    /// and iteratively drop the removed tables.
     pub(crate) fn drain_pending_retired_ns_tables_under_write(&self) {
         loop {
-            let next = {
-                let mut q = self.pending_retired_ns_tables.lock();
-                q.pop()
-            };
-            let Some(tbl) = next else {
+            let stolen = self.pending_retired_ns_head.lock().take();
+            let Some(batch_head) = stolen else {
                 break;
             };
-            self.retire_removed_ns_table_under_write(&tbl);
-            drop(tbl);
+            {
+                let mut registry = self.mount_tables.write();
+                let mut cur = Some(Arc::clone(&batch_head));
+                while let Some(tbl) = cur {
+                    let _ = registry.remove(&NamespaceId::new(tbl.ns_id()));
+                    cur = tbl.next_pending_retire.lock().clone();
+                }
+            }
+            self.retire_removed_ns_batch_under_write(&batch_head);
+            let mut cur = Some(batch_head);
+            while let Some(tbl) = cur {
+                Self::invalidate_ns_table_caches(&tbl);
+                cur = tbl.next_pending_retire.lock().take();
+                drop(tbl);
+            }
         }
     }
 
@@ -2156,55 +2301,22 @@ impl Vfs {
             }
             core::hint::spin_loop();
         }
-        let removed = self.mount_tables.write().remove(&id);
-        if let Some(ref table) = removed {
-            let mut fs_ids = [0u64; 64];
-            let mut count = 0usize;
-            let mut overflow = false;
-            {
-                let view = table.view.read();
-                for mount in view.mounts.values() {
-                    if !mount.fs.supports_vfs_cache() {
-                        continue;
-                    }
-                    let fs_id = mount.fs.fs_id();
-                    if fs_ids[..count].contains(&fs_id) {
-                        continue;
-                    }
-                    if count < fs_ids.len() {
-                        fs_ids[count] = fs_id;
-                        count += 1;
-                    } else {
-                        overflow = true;
-                        break;
-                    }
-                }
-            }
-            if topo_guard.is_some() {
-                self.drain_pending_retired_ns_tables_under_write();
-                self.retire_removed_ns_table_under_write(table);
-            } else {
-                // Topology is currently held (possibly by this same thread, e.g.
-                // dropping a last `OperationContext` inside `topology::write()`).
-                // Defer peer-group retirement without deadlocking; `WriteGuard::drop`
-                // and every subsequent propagation write transaction will drain it.
-                let mut q = self.pending_retired_ns_tables.lock();
-                if q.try_push(Arc::clone(table)).is_ok()
-                    && core::ptr::eq(self, &*crate::manager::VFS)
-                {
-                    topology::mark_pending_global_ns_retirement();
-                }
-            }
-            if overflow {
-                crate::cache::invalidate_all();
-            } else {
-                for &fs_id in &fs_ids[..count] {
-                    crate::cache::invalidate_fs(fs_id);
-                }
-            }
+        // Keep the namespace table discoverable in `mount_tables` until
+        // `topology::write()` atomically unlinks it and retires its peer groups
+        // together: readers never observe a missing master before retirement,
+        // `table.view` is never locked on the contended/reentrant path, and
+        // intrusive queueing is strictly O(1) and allocation-free.
+        let table = self.mount_tables.read().get(&id).cloned();
+        if let Some(table) = table {
+            self.enqueue_pending_retired_ns_table(table);
         }
-        drop(topo_guard);
-        drop(removed);
+        if let Some(_g) = topo_guard {
+            self.drain_pending_retired_ns_tables_under_write();
+        } else if core::ptr::eq(self, &*crate::manager::VFS) {
+            topology::drain_pending_global_ns_retirement_after_unlock();
+        } else if let Some(_g) = topology::try_write() {
+            self.drain_pending_retired_ns_tables_under_write();
+        }
     }
 
     pub fn rollback_materialized_namespace(&self, ns: &Arc<MountNamespace>) {
@@ -4201,6 +4313,7 @@ impl Vfs {
                 }
                 let entry = &plan.as_slice()[i];
                 let mut prune = false;
+                let mut prune_parent_idx: Option<usize> = None;
                 if entry.is_locked {
                     let parent_kept = plan.as_slice().iter().enumerate().any(|(j, e)| {
                         keep.as_slice()[j]
@@ -4232,31 +4345,63 @@ impl Vfs {
                                 prune = true;
                                 break;
                             }
+                            // Walk up through removed ancestors ONLY while each
+                            // intermediate edge is itself a root overmount
+                            // covering its parent's exact root inode. At an
+                            // interior edge (`top_removed` mounted on a subdir
+                            // of a kept non-local ancestor), preserve that
+                            // ancestor so `c` splices onto the exact same
+                            // interior mountpoint without shifting pathnames.
                             let mut top_removed = Arc::clone(em);
                             let mut valid_splice = false;
                             for _ in 0..=plan.len() {
-                                let p_kept = plan.as_slice().iter().enumerate().any(|(j, e)| {
-                                    keep.as_slice()[j]
-                                        && e.ns_id == entry.ns_id
-                                        && e.mount_id == top_removed.parent_id
-                                });
-                                if !p_kept {
+                                let p_kept_idx = plan
+                                    .as_slice()
+                                    .iter()
+                                    .position(|e| {
+                                        e.ns_id == entry.ns_id
+                                            && e.mount_id == top_removed.parent_id
+                                    })
+                                    .filter(|&j| keep.as_slice()[j]);
+                                let Some(pj) = p_kept_idx else {
                                     valid_splice = top_removed.parent.is_some()
                                         && top_removed.covered.as_ref().is_some_and(|cov| {
                                             cov.is_dir() == c.root_inode().is_dir()
                                         });
                                     break;
-                                }
+                                };
                                 let Some(next_p) = v.mounts.get(&top_removed.parent_id) else {
                                     break;
                                 };
+                                let edge_covers_parent_root = top_removed.covered_fs_id
+                                    == next_p.fs.fs_id()
+                                    && top_removed.covered_ino == next_p.root_inode().ino();
+                                if !edge_covers_parent_root {
+                                    if !plan.as_slice()[pj].is_local {
+                                        prune_parent_idx = Some(pj);
+                                        valid_splice = top_removed.parent.is_some()
+                                            && top_removed.covered.as_ref().is_some_and(|cov| {
+                                                cov.is_dir() == c.root_inode().is_dir()
+                                            });
+                                    }
+                                    break;
+                                }
                                 top_removed = Arc::clone(next_p);
                             }
                             if !valid_splice {
                                 prune = true;
                                 break;
                             }
+                            if prune_parent_idx.is_some() {
+                                break;
+                            }
                         }
+                    }
+                }
+                if let Some(pj) = prune_parent_idx {
+                    if keep.as_slice()[pj] {
+                        keep.as_mut_slice()[pj] = false;
+                        changed = true;
                     }
                 }
                 if prune {
@@ -4324,6 +4469,11 @@ impl Vfs {
                     let Some(next_p) = v.mounts.get(&top_removed.parent_id) else {
                         return Err(FsError::Invalid);
                     };
+                    if top_removed.covered_fs_id != next_p.fs.fs_id()
+                        || top_removed.covered_ino != next_p.root_inode().ino()
+                    {
+                        return Err(FsError::Invalid);
+                    }
                     top_removed = Arc::clone(next_p);
                 }
                 let surv_parent = top_removed
@@ -4339,6 +4489,11 @@ impl Vfs {
                 };
                 let subtree_ids =
                     Self::collect_mount_subtree_ids(&v.mounts, c.id).map_err(|_| FsError::NoMem)?;
+                for &mid in subtree_ids.as_slice() {
+                    if v.mounts.get(&mid).is_some_and(|m| m.is_unmounting()) {
+                        return Err(FsError::Busy);
+                    }
+                }
                 let mut rebuilt_local: mm::AdmittedVec<(u64, Arc<Mount>)> =
                     mm::AdmittedVec::new(mm::HeapClass::Vfs);
                 rebuilt_local
@@ -4490,6 +4645,10 @@ impl Vfs {
             )?;
             let wait_lc: Option<Arc<path::FsLifecycle>> = {
                 let _topology = topology::write();
+                // Drain any deferred namespace retirements BEFORE reading the
+                // mount table or claiming filesystem ownership so a queued dead
+                // namespace never hides a final-owner `shutdown_sync()`.
+                self.drain_pending_retired_ns_tables_under_write();
                 let mut view = table.write_view();
                 context.revalidate()?;
                 let parent_blocking = target
@@ -7615,9 +7774,10 @@ impl Vfs {
             let retirement = self
                 .retirement()
                 .map_err(crate::manager::fs_error_to_syscall)?;
-            let mut removed_mounts = {
+            let (mut removed_mounts, replaced_mounts) = {
                 let _topology = topology::write();
-                let mut view = table.write_view();
+                self.drain_pending_retired_ns_tables_under_write();
+                let view = table.write_view();
                 context
                     .revalidate()
                     .map_err(crate::manager::fs_error_to_syscall)?;
@@ -7664,8 +7824,6 @@ impl Vfs {
                 }
                 let caller_is_root_userns = context.user_namespace().is_root();
                 let origin_ns_id = view.ns_id;
-                drop(target);
-                drop(context);
 
                 let to_remove = Self::collect_mount_subtree_ids(&view.mounts, target_mount_id)?;
                 for &mid in to_remove.iter() {
@@ -7720,14 +7878,22 @@ impl Vfs {
                         .push_reserved(!parent_in_plan)
                         .map_err(|_| SyscallError::ENOMEM)?;
                 }
+                let mut replaced: mm::AdmittedVec<Arc<Mount>> =
+                    mm::AdmittedVec::new(mm::HeapClass::Vfs);
+                replaced
+                    .try_reserve(overmount_splices.len())
+                    .map_err(|_| SyscallError::ENOMEM)?;
                 let mut detached: mm::AdmittedVec<Arc<Mount>> =
                     mm::AdmittedVec::new(mm::HeapClass::Vfs);
                 detached
-                    .try_reserve(detach_plan.len().saturating_add(overmount_splices.len()))
+                    .try_reserve(detach_plan.len())
                     .map_err(|_| SyscallError::ENOMEM)?;
                 // Commit any prepared root-overmount splices allocation-free
                 // before removing the underlying propagated mounts so surviving
                 // overmounts stay atomically attached to their surviving parent.
+                // Keep replaced representations separate from detached lifecycle
+                // owners so releasing them never triggers or waits on
+                // `FINALIZING` filesystem shutdown.
                 for splice in overmount_splices.as_slice() {
                     let mut vview = splice.table.write_view();
                     if let Some(slot) = vview.mounts.get_mut(&splice.mount_id) {
@@ -7736,10 +7902,9 @@ impl Vfs {
                             prev.state.move_generation.store(next_mg, Ordering::Release);
                         }
                         vview.recompute_covered_bloom();
-                        let _ = detached.push_reserved(prev);
+                        let _ = replaced.push_reserved(prev);
                     }
                 }
-                let removed_start = detached.len();
                 for (entry, &mark_root_detached) in detach_plan
                     .as_slice()
                     .iter()
@@ -7764,9 +7929,15 @@ impl Vfs {
                         let _ = detached.push_reserved(m);
                     }
                 }
-                self.retire_removed_peer_groups_under_write(&detached.as_slice()[removed_start..]);
-                detached
+                self.retire_removed_peer_groups_under_write(detached.as_slice());
+                (detached, replaced)
             };
+            // Release `target`, `context`, and replaced overmount wrappers
+            // strictly outside `topology::write()` and `table.write_view()`
+            // before finalizing genuinely detached lifecycles.
+            drop(target);
+            drop(context);
+            drop(replaced_mounts);
             // Drop detached mounts in reverse traversal order (descendants before
             // ancestors) outside `topology::write()`. Each idle mount's `MountState`
             // releases its `FsOwnerGuard`; when the final logical owner of a
@@ -7811,6 +7982,10 @@ impl Vfs {
             };
             let wait_lc: Option<Arc<path::FsLifecycle>> = {
                 let _topology = topology::write();
+                // Drain any deferred namespace retirements BEFORE reading the
+                // mount table or claiming filesystem ownership so a queued dead
+                // namespace never hides a final-owner `shutdown_sync()`.
+                self.drain_pending_retired_ns_tables_under_write();
                 let view = table.view.read();
                 context
                     .revalidate()
@@ -18848,21 +19023,28 @@ impl Vfs {
                 .downcast_ref::<PinnedMountTree>()
                 .ok_or(FsError::Invalid)?;
             let root_final_prop = {
-                // When demoting a detached tree via `MS_SLAVE`, inspect surviving
-                // live `SHARED` peers under `topology::read()` BEFORE taking
-                // `tree.nodes.lock()` for the mutation (preserving global lock
-                // order `mt_state -> topology -> {mount_tables -> view, tree.nodes}`).
-                // Because vacated peer groups update live detached trees in place,
-                // checking live peer membership directly is exact and allocation-free
-                // at commit time.
-                let _topo = if new_prop == Some(crate::path::MOUNT_PROP_SLAVE) {
-                    Some(topology::read())
+                // Serialize detached propagation mutations under `topology::write()`
+                // and drain any pending namespace retirements first so live
+                // peer-group membership and in-place detached-tree reparenting
+                // are strictly consistent. Lock order:
+                // `mt_state -> topology -> mount_tables -> table.view -> detached_trees -> tree.nodes`.
+                let _topo = if new_prop.is_some() {
+                    let g = topology::write();
+                    self.drain_pending_retired_ns_tables_under_write();
+                    Some(g)
                 } else {
                     None
                 };
                 let mut live_shared_pgs: mm::AdmittedVec<u64> =
                     mm::AdmittedVec::new(mm::HeapClass::Vfs);
-                if new_prop == Some(crate::path::MOUNT_PROP_SLAVE) {
+                if matches!(
+                    new_prop,
+                    Some(
+                        crate::path::MOUNT_PROP_SLAVE
+                            | crate::path::MOUNT_PROP_PRIVATE
+                            | crate::path::MOUNT_PROP_UNBINDABLE
+                    )
+                ) {
                     let mut candidate_groups: mm::AdmittedVec<u64> =
                         mm::AdmittedVec::new(mm::HeapClass::Vfs);
                     {
@@ -18870,8 +19052,7 @@ impl Vfs {
                         if nodes.is_empty() {
                             return Err(FsError::Invalid);
                         }
-                        let target_len = if recursive { nodes.len() } else { 1 };
-                        for node in &nodes.as_slice()[..target_len] {
+                        for node in nodes.as_slice() {
                             for g in [node.peer_group, node.master_group] {
                                 if g != 0 && !candidate_groups.as_slice().contains(&g) {
                                     candidate_groups.try_push(g).map_err(|_| FsError::NoMem)?;
@@ -18916,11 +19097,18 @@ impl Vfs {
                         return Err(FsError::Invalid);
                     }
                 }
-                // Check whether any non-target node in the same detached tree
-                // keeps a peer group alive across this non-recursive demotion.
-                let mut non_target_shared_pgs: mm::AdmittedVec<u64> =
+                // Precompute complete propagation transitions `(prop, peer_group, master_group)`
+                // across ALL nodes in `tree.nodes` from the immutable pre-mutation
+                // graph before mutating any node. When target nodes vacate an
+                // internal peer group whose original live members already
+                // disappeared, both target slaves (recursive `MS_SLAVE`) and any
+                // non-target slaves in the same detached tree resolve through
+                // the vacating node's surviving upstream master chain (`A -> B -> C` -> `A -> C`).
+                let mut next_states: mm::AdmittedVec<(u32, u64, u64)> =
                     mm::AdmittedVec::new(mm::HeapClass::Vfs);
-                if new_prop == Some(crate::path::MOUNT_PROP_SLAVE) {
+                if let Some(p) = new_prop {
+                    let mut non_target_shared_pgs: mm::AdmittedVec<u64> =
+                        mm::AdmittedVec::new(mm::HeapClass::Vfs);
                     for node in &nodes.as_slice()[target_len..] {
                         if node.propagation == crate::path::MOUNT_PROP_SHARED
                             && node.peer_group != 0
@@ -18931,63 +19119,121 @@ impl Vfs {
                                 .map_err(|_| FsError::NoMem)?;
                         }
                     }
-                }
-                for node in &mut nodes.as_mut_slice()[..target_len] {
-                    node.flags = (node.flags & !ms_clr) | ms_set;
-                    if let Some(p) = new_prop {
-                        match p {
-                            crate::path::MOUNT_PROP_SHARED => {
-                                node.propagation = crate::path::MOUNT_PROP_SHARED;
+                    next_states
+                        .try_reserve(nodes.len())
+                        .map_err(|_| FsError::NoMem)?;
+                    let orig = nodes.as_slice();
+                    let resolve_surviving_master = |start_pg: u64| -> u64 {
+                        let mut cur = start_pg;
+                        for _ in 0..=orig.len() {
+                            if cur == 0 {
+                                return 0;
                             }
-                            crate::path::MOUNT_PROP_SLAVE => {
-                                if node.propagation == crate::path::MOUNT_PROP_UNBINDABLE {
-                                    // Linux `do_make_slave`: unbindable stays unbindable.
-                                } else {
-                                    let old_pg = node.peer_group;
-                                    if old_pg != 0
-                                        && (live_shared_pgs.as_slice().contains(&old_pg)
-                                            || non_target_shared_pgs.as_slice().contains(&old_pg))
-                                    {
-                                        node.master_group = old_pg;
-                                        node.peer_group = 0;
-                                        node.propagation = crate::path::MOUNT_PROP_SLAVE;
+                            if live_shared_pgs.as_slice().contains(&cur)
+                                || non_target_shared_pgs.as_slice().contains(&cur)
+                            {
+                                return cur;
+                            }
+                            if let Some(vacating) = orig[..target_len].iter().find(|n| {
+                                n.propagation == crate::path::MOUNT_PROP_SHARED
+                                    && n.peer_group == cur
+                            }) {
+                                let next = vacating.master_group;
+                                if next == cur {
+                                    return 0;
+                                }
+                                cur = next;
+                            } else {
+                                return 0;
+                            }
+                        }
+                        0
+                    };
+                    for (idx, node) in orig.iter().enumerate() {
+                        if idx < target_len {
+                            let state = match p {
+                                crate::path::MOUNT_PROP_SHARED => (
+                                    crate::path::MOUNT_PROP_SHARED,
+                                    node.peer_group,
+                                    node.master_group,
+                                ),
+                                crate::path::MOUNT_PROP_SLAVE => {
+                                    if node.propagation == crate::path::MOUNT_PROP_UNBINDABLE {
+                                        // Linux `do_make_slave`: unbindable stays unbindable.
+                                        (node.propagation, node.peer_group, node.master_group)
                                     } else {
-                                        let eff_mg = if node.master_group != 0
-                                            && (live_shared_pgs
-                                                .as_slice()
-                                                .contains(&node.master_group)
+                                        let old_pg = node.peer_group;
+                                        if old_pg != 0
+                                            && (live_shared_pgs.as_slice().contains(&old_pg)
                                                 || non_target_shared_pgs
                                                     .as_slice()
-                                                    .contains(&node.master_group))
+                                                    .contains(&old_pg))
                                         {
-                                            node.master_group
+                                            (crate::path::MOUNT_PROP_SLAVE, 0, old_pg)
                                         } else {
-                                            0
-                                        };
-                                        node.peer_group = 0;
-                                        node.master_group = eff_mg;
-                                        if eff_mg != 0 {
-                                            node.propagation = crate::path::MOUNT_PROP_SLAVE;
-                                        } else {
-                                            node.propagation = crate::path::MOUNT_PROP_PRIVATE;
+                                            let eff_mg =
+                                                resolve_surviving_master(node.master_group);
+                                            if eff_mg != 0 {
+                                                (crate::path::MOUNT_PROP_SLAVE, 0, eff_mg)
+                                            } else {
+                                                (crate::path::MOUNT_PROP_PRIVATE, 0, 0)
+                                            }
                                         }
                                     }
                                 }
-                            }
-                            crate::path::MOUNT_PROP_UNBINDABLE => {
-                                node.peer_group = 0;
-                                node.master_group = 0;
-                                node.propagation = crate::path::MOUNT_PROP_UNBINDABLE;
-                            }
-                            _ => {
-                                node.peer_group = 0;
-                                node.master_group = 0;
-                                node.propagation = crate::path::MOUNT_PROP_PRIVATE;
-                            }
+                                crate::path::MOUNT_PROP_UNBINDABLE => {
+                                    (crate::path::MOUNT_PROP_UNBINDABLE, 0, 0)
+                                }
+                                _ => (crate::path::MOUNT_PROP_PRIVATE, 0, 0),
+                            };
+                            next_states
+                                .push_reserved(state)
+                                .map_err(|_| FsError::NoMem)?;
+                        } else if p != crate::path::MOUNT_PROP_SHARED
+                            && node.master_group != 0
+                            && !live_shared_pgs.as_slice().contains(&node.master_group)
+                            && !non_target_shared_pgs
+                                .as_slice()
+                                .contains(&node.master_group)
+                            && orig[..target_len].iter().any(|n| {
+                                n.propagation == crate::path::MOUNT_PROP_SHARED
+                                    && n.peer_group == node.master_group
+                            })
+                        {
+                            let eff_mg = resolve_surviving_master(node.master_group);
+                            let next_prop = if eff_mg == 0
+                                && node.propagation == crate::path::MOUNT_PROP_SLAVE
+                            {
+                                crate::path::MOUNT_PROP_PRIVATE
+                            } else {
+                                node.propagation
+                            };
+                            next_states
+                                .push_reserved((next_prop, node.peer_group, eff_mg))
+                                .map_err(|_| FsError::NoMem)?;
+                        } else {
+                            next_states
+                                .push_reserved((
+                                    node.propagation,
+                                    node.peer_group,
+                                    node.master_group,
+                                ))
+                                .map_err(|_| FsError::NoMem)?;
                         }
                     }
-                    if let Some(ref idm) = idmap {
-                        node.idmap = Some(Arc::clone(idm));
+                }
+                for (idx, node) in nodes.as_mut_slice().iter_mut().enumerate() {
+                    if idx < target_len {
+                        node.flags = (node.flags & !ms_clr) | ms_set;
+                        if let Some(ref idm) = idmap {
+                            node.idmap = Some(Arc::clone(idm));
+                        }
+                    }
+                    if !next_states.is_empty() {
+                        let (np, npg, nmg) = next_states.as_slice()[idx];
+                        node.propagation = np;
+                        node.peer_group = npg;
+                        node.master_group = nmg;
                     }
                 }
                 nodes.as_slice()[0].propagation
@@ -20807,16 +21053,71 @@ impl Vfs {
         } else {
             (None, None)
         };
-        let nodes_guard = tree.nodes.lock();
         let target_is_shared = target.mount.propagation() == crate::path::MOUNT_PROP_SHARED;
-        if target_is_shared
-            && nodes_guard
+        let attach_prop_check_dir = if root_is_dir {
+            Some(Arc::clone(&target.inode))
+        } else {
+            root_single_file_parent.clone()
+        };
+        // Snapshot candidate group IDs and unbindable check from `tree.nodes`
+        // BEFORE acquiring any peer `table.view` locks so strict lock order
+        // `mt_state -> topology -> mount_tables -> table.view -> detached_trees -> tree.nodes`
+        // is never inverted.
+        let mut candidate_attach_pgs: mm::AdmittedVec<u64> =
+            mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        let (has_unbindable_node, snapshot_node_count) = {
+            let nodes_guard = tree.nodes.lock();
+            let has_unb = nodes_guard
                 .as_slice()
                 .iter()
-                .any(|n| n.propagation == crate::path::MOUNT_PROP_UNBINDABLE)
-        {
+                .any(|n| n.propagation == crate::path::MOUNT_PROP_UNBINDABLE);
+            for n in nodes_guard.as_slice() {
+                for g in [n.peer_group, n.master_group] {
+                    if g != 0 && !candidate_attach_pgs.as_slice().contains(&g) {
+                        candidate_attach_pgs
+                            .try_push(g)
+                            .map_err(|_| SyscallError::ENOMEM)?;
+                    }
+                }
+            }
+            (has_unb, nodes_guard.len())
+        };
+        if target_is_shared && has_unbindable_node {
             return Err(SyscallError::EINVAL);
         }
+        let validated_attach_peers = self
+            .validate_peer_propagation_under_write(
+                &topology,
+                &table,
+                &view,
+                &target.mount,
+                &target.inode,
+                attach_prop_check_dir.as_ref(),
+                context.user_namespace().is_root(),
+                &prepared_attach_peers,
+            )
+            .map_err(crate::manager::fs_error_to_syscall)?;
+        Self::check_peer_propagation_capacity(
+            &table,
+            Some(&view),
+            snapshot_node_count,
+            validated_attach_peers.recipients.as_slice(),
+            snapshot_node_count,
+        )
+        .map_err(crate::manager::fs_error_to_syscall)?;
+        let mut live_attach_pgs: mm::AdmittedVec<u64> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        for &g in candidate_attach_pgs.as_slice() {
+            if Self::has_live_shared_peer_in_tables(
+                g,
+                attach_tables.as_slice(),
+                Some((&table, &view)),
+            ) {
+                live_attach_pgs
+                    .try_push(g)
+                    .map_err(|_| SyscallError::ENOMEM)?;
+            }
+        }
+        let nodes_guard = tree.nodes.lock();
         // Validate EVERY cloned descendant node (both directory descendants and
         // single-file descendants) BEFORE mutating `view.mounts`, rejecting
         // invalidated/unlinked/escaped/multi-link descendants atomically across
@@ -20912,31 +21213,6 @@ impl Vfs {
                 }
             }
         }
-        let attach_prop_check_dir = if root_is_dir {
-            Some(Arc::clone(&target.inode))
-        } else {
-            root_single_file_parent.clone()
-        };
-        let validated_attach_peers = self
-            .validate_peer_propagation_under_write(
-                &topology,
-                &table,
-                &view,
-                &target.mount,
-                &target.inode,
-                attach_prop_check_dir.as_ref(),
-                context.user_namespace().is_root(),
-                &prepared_attach_peers,
-            )
-            .map_err(crate::manager::fs_error_to_syscall)?;
-        Self::check_peer_propagation_capacity(
-            &table,
-            Some(&view),
-            nodes_guard.len(),
-            validated_attach_peers.recipients.as_slice(),
-            nodes_guard.len(),
-        )
-        .map_err(crate::manager::fs_error_to_syscall)?;
         let mut created: mm::AdmittedVec<Arc<Mount>> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         created
             .try_reserve(nodes_guard.len())
@@ -20954,11 +21230,11 @@ impl Vfs {
             .begin_propagation_tx()
             .map_err(crate::manager::fs_error_to_syscall)?;
         // Precompute an attachment-wide mapping from captured `SHARED`
-        // `peer_group` IDs to effective peer-group IDs: if a captured group
-        // still has a live shared peer in `attach_tables`, reuse that ID;
-        // otherwise allocate ONE fresh replacement peer-group ID shared by
-        // every matching node (and every internal slave referencing it) in
-        // this detached tree!
+        // `peer_group` IDs to effective peer-group IDs using `live_attach_pgs`
+        // (zero additional `table.view` locks while holding `tree.nodes`): if a
+        // captured group still has a live shared peer, reuse that ID; otherwise
+        // allocate ONE fresh replacement peer-group ID shared by every matching
+        // node (and every internal slave referencing it) in this detached tree.
         let mut remapped_pg: mm::AdmittedVec<(u64, u64)> = mm::AdmittedVec::new(mm::HeapClass::Vfs);
         for node in nodes_guard.as_slice() {
             if node.propagation == crate::path::MOUNT_PROP_SHARED && node.peer_group != 0 {
@@ -20969,11 +21245,7 @@ impl Vfs {
                 {
                     continue;
                 }
-                let eff_g = if Self::has_live_shared_peer_in_tables(
-                    node.peer_group,
-                    attach_tables.as_slice(),
-                    Some((&table, &view)),
-                ) {
+                let eff_g = if live_attach_pgs.as_slice().contains(&node.peer_group) {
                     node.peer_group
                 } else {
                     crate::path::allocate_peer_group_id()
@@ -21013,7 +21285,7 @@ impl Vfs {
             // Resolve detached peer/master group IDs using the attachment-wide
             // `remapped_pg` first (preserving internal peer & master-slave
             // relationships within the detached tree even if all original live
-            // members disappeared), then falling back to live external groups
+            // members disappeared), then falling back to `live_attach_pgs`
             // (which in-place retirement already kept current).
             let resolved_src_pg =
                 if node.propagation == crate::path::MOUNT_PROP_SHARED && node.peer_group != 0 {
@@ -21033,11 +21305,7 @@ impl Vfs {
                     .find(|&&(old_g, _)| old_g == node.master_group)
                 {
                     internal_eff
-                } else if Self::has_live_shared_peer_in_tables(
-                    node.master_group,
-                    attach_tables.as_slice(),
-                    Some((&table, &view)),
-                ) {
+                } else if live_attach_pgs.as_slice().contains(&node.master_group) {
                     node.master_group
                 } else {
                     0
@@ -22913,7 +23181,7 @@ impl Vfs {
         state: &kernel_core::fs_context::FsContextState,
     ) -> Result<kernel_core::fs_context::NamespaceBindings, FsError> {
         struct Permit {
-            _topology: spin::RwLockReadGuard<'static, ()>,
+            _topology: topology::ReadGuard,
             _source: Arc<NamespaceMountTable>,
             _target: Arc<NamespaceMountTable>,
             _charge: mm::HeapCharge,
@@ -32695,7 +32963,7 @@ mod tests {
                 LifecycleCountingFs::try_new(
                     false,
                     Some(alloc::boxed::Box::new(|| {
-                        std::thread::yield_now();
+                        core::hint::spin_loop();
                         Ok(())
                     })),
                 );
@@ -33438,7 +33706,7 @@ mod tests {
                         cb1_timeout_flag.store(true, Ordering::Release);
                         return Ok(());
                     }
-                    std::thread::yield_now();
+                    core::hint::spin_loop();
                 }
                 Ok(())
             })),
@@ -33534,7 +33802,7 @@ mod tests {
                             cb1b_timeout_flag.store(true, Ordering::Release);
                             return Ok(());
                         }
-                        std::thread::yield_now();
+                        core::hint::spin_loop();
                     }
                 }
                 Ok(())
@@ -34095,7 +34363,7 @@ mod tests {
                             reb_timeout_flag.store(true, Ordering::Release);
                             return Ok(());
                         }
-                        std::thread::yield_now();
+                        core::hint::spin_loop();
                     }
                 }
                 Ok(())
@@ -42042,15 +42310,49 @@ mod tests {
                 );
             }
 
-            // A-R15-MAJOR-1 / B-R15-3 / C-MAJOR-1: Repeated MS_SHARED -> MS_PRIVATE
-            // transitions with no live detached trees must retain zero unbounded
-            // propagation-retirement state.
+            // A-R15-MAJOR-1 / B-R15-3 / C-MAJOR-1 / C-R16-MINOR-2 / A-R16-MINOR-2:
+            // Repeated production detached-tree creation + destruction AND
+            // repeated MS_SHARED -> MS_PRIVATE transitions must prune expired
+            // weak references automatically (via BOTH production registration
+            // AND peer-group retirement) without manually calling
+            // `retain_capacity()`, keeping live detached trees registered and
+            // registry length strictly bounded.
             {
-                vfs.detached_trees
-                    .write()
-                    .retain_capacity(|w| w.strong_count() > 0);
-                let det_len_before = vfs.detached_trees.read().len();
-                for _ in 0..64 {
+                let live_probe_tree = vfs
+                    .clone_mount_tree_with_context(
+                        &root_ctx(),
+                        AT_FDCWD,
+                        Some("/r11_ot_src"),
+                        true,
+                        false,
+                        false,
+                    )
+                    .expect("create live probe detached tree");
+                let baseline_len = vfs.detached_trees.read().len();
+                for _ in 0..32 {
+                    let ephemeral = vfs
+                        .clone_mount_tree_with_context(
+                            &root_ctx(),
+                            AT_FDCWD,
+                            Some("/r11_ot_src"),
+                            true,
+                            false,
+                            false,
+                        )
+                        .expect("create ephemeral detached tree");
+                    drop(ephemeral);
+                }
+                // Production registration pruned each prior expired weak entry
+                // on the next clone, so at most 1 trailing expired entry remains
+                // before retirement runs.
+                assert!(
+                    vfs.detached_trees.read().len() <= baseline_len + 1,
+                    "production registration must prune expired detached-tree weak refs automatically"
+                );
+                // Now trigger retirement via MS_SHARED -> MS_PRIVATE (A-R16-MINOR-2):
+                // even the final trailing expired weak entry must be pruned on
+                // retirement while `live_probe_tree` stays registered!
+                for _ in 0..32 {
                     vfs.mount_syscall_with_context(
                         None,
                         "/r14_x",
@@ -42072,11 +42374,26 @@ mod tests {
                     )
                     .expect("privatize /r14_x MS_PRIVATE");
                 }
-                assert_eq!(
-                    vfs.detached_trees.read().len(),
-                    det_len_before,
-                    "repeated MS_SHARED -> MS_PRIVATE transitions must not accumulate retained metadata"
-                );
+                let live_ptr = live_probe_tree
+                    .downcast_ref::<PinnedMountTree>()
+                    .expect("pinned probe")
+                    as *const PinnedMountTree;
+                {
+                    let reg = vfs.detached_trees.read();
+                    assert_eq!(
+                        reg.len(),
+                        baseline_len,
+                        "retirement must prune trailing dead weak entries and retain zero unbounded state"
+                    );
+                    assert!(
+                        reg.as_slice().iter().any(|w| {
+                            w.upgrade()
+                                .is_some_and(|t| core::ptr::eq(Arc::as_ptr(&t), live_ptr))
+                        }),
+                        "live detached tree must remain registered across pruning"
+                    );
+                }
+                drop(live_probe_tree);
             }
 
             // A-R15-MAJOR-2 / B-R15-1: Namespace destruction removing the final
@@ -42712,6 +43029,881 @@ mod tests {
                     "when parent /r15_lk2_b/p participates in detach plan, locked child /r15_lk2_b/p/c must detach with it"
                 );
             }
+
+            // Round 16/17 regressions:
+            // (1) B-R16-1: Reentrant `MNT_DETACH` on global `VFS` whose
+            //     `OperationContext` holds the final `Arc<MountNamespace>`
+            //     reference must trigger the real `MountNamespace::drop`
+            //     callback (`VFS.remove_namespace_id`) without deadlocking on
+            //     `table.view` and must cleanly remove the namespace.
+            {
+                global_namespace_fixture();
+                let _ = VFS.create_trusted("/g_r16_reent", FileMode::directory(0o755));
+                let reent_ns =
+                    MountNamespace::new_child(Arc::clone(&ROOT_MNT_NAMESPACE)).expect("reent ns");
+                let reent_id = reent_ns.id();
+                VFS.materialize_namespace(&reent_ns)
+                    .expect("materialize reent ns");
+                VFS.mount_syscall_with_context(
+                    Some("ramfs"),
+                    "/g_r16_reent",
+                    Some("ramfs"),
+                    0,
+                    None,
+                    true,
+                    Some(VFS.trusted_context(&reent_ns).expect("reent mount ctx")),
+                )
+                .expect("mount inside reent ns");
+                let reent_ctx = VFS.trusted_context(&reent_ns).expect("reent ctx");
+                // Drop local `reent_ns` so `reent_ctx` owns the sole remaining
+                // `Arc<MountNamespace>` reference and dropping `reent_ctx`
+                // inside `umount2_syscall_with_context` fires the real destroy
+                // callback!
+                drop(reent_ns);
+                VFS.umount2_syscall_with_context(
+                    "/g_r16_reent",
+                    MNT_DETACH_R13,
+                    true,
+                    Some(reent_ctx),
+                )
+                .expect("MNT_DETACH holding final MountNamespace ref must not deadlock");
+                for _ in 0..1000 {
+                    if !VFS.mount_tables.read().contains_key(&reent_id) {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                assert!(
+                    !VFS.mount_tables.read().contains_key(&reent_id),
+                    "real MountNamespace::drop during MNT_DETACH must cleanly remove namespace without deadlock"
+                );
+                let _ = VFS.unlink_trusted("/g_r16_reent", Some(true));
+                VFS.drain_pending_fs_shutdowns();
+            }
+
+            // (2) B-R16-4 / A-R16-MAJOR-3 / B-R16-3 / C-R16-MAJOR-1 / C-R16-MINOR-1:
+            //     Multi-table deferred namespace retirement under topology
+            //     contention (`A -> B -> C -> D`, where final peers of B and C
+            //     occupy two separate queued namespaces) must preserve cross-table
+            //     master chains allocation-free and reparent D all the way to A.
+            {
+                for d in ["/r16_b", "/r16_c", "/r16_d"] {
+                    vfs.create_trusted(d, FileMode::directory(0o755))
+                        .expect("mkdir r16 chain");
+                }
+                vfs.mount_syscall_with_context(
+                    Some("/r14_a"),
+                    "/r16_b",
+                    None,
+                    MS_BIND,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("bind /r16_b");
+                vfs.mount_syscall_with_context(
+                    None,
+                    "/r16_b",
+                    None,
+                    MS_SLAVE_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("slave /r16_b");
+                vfs.mount_syscall_with_context(
+                    None,
+                    "/r16_b",
+                    None,
+                    MS_SHARED_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("shared+slave /r16_b");
+                vfs.mount_syscall_with_context(
+                    Some("/r16_b"),
+                    "/r16_c",
+                    None,
+                    MS_BIND,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("bind /r16_c");
+                vfs.mount_syscall_with_context(
+                    None,
+                    "/r16_c",
+                    None,
+                    MS_SLAVE_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("slave /r16_c");
+                vfs.mount_syscall_with_context(
+                    None,
+                    "/r16_c",
+                    None,
+                    MS_SHARED_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("shared+slave /r16_c");
+                vfs.mount_syscall_with_context(
+                    Some("/r16_c"),
+                    "/r16_d",
+                    None,
+                    MS_BIND,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("bind /r16_d");
+                vfs.mount_syscall_with_context(
+                    None,
+                    "/r16_d",
+                    None,
+                    MS_SLAVE_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("slave /r16_d");
+                let r16_d_mid = vfs
+                    .lookup_using(
+                        "/r16_d",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("lookup /r16_d")
+                    .mount
+                    .id;
+
+                let ns_b = MountNamespace::new_child(Arc::clone(&ns)).expect("ns_b");
+                let ns_c = MountNamespace::new_child(Arc::clone(&ns)).expect("ns_c");
+                vfs.materialize_namespace(&ns_b).expect("materialize ns_b");
+                vfs.materialize_namespace(&ns_c).expect("materialize ns_c");
+                // Leave only B's peer in `ns_b`, and only C's peer in `ns_c`!
+                vfs.mount_syscall_with_context(
+                    None,
+                    "/r16_c",
+                    None,
+                    MS_PRIVATE_FLAG,
+                    None,
+                    true,
+                    Some(vfs.trusted_context(&ns_b).expect("ns_b ctx")),
+                )
+                .expect("privatize /r16_c in ns_b");
+                vfs.mount_syscall_with_context(
+                    None,
+                    "/r16_b",
+                    None,
+                    MS_PRIVATE_FLAG,
+                    None,
+                    true,
+                    Some(vfs.trusted_context(&ns_c).expect("ns_c ctx")),
+                )
+                .expect("privatize /r16_b in ns_c");
+                vfs.mount_syscall_with_context(
+                    None,
+                    "/r16_b",
+                    None,
+                    MS_PRIVATE_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("privatize /r16_b in root");
+                vfs.mount_syscall_with_context(
+                    None,
+                    "/r16_c",
+                    None,
+                    MS_PRIVATE_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("privatize /r16_c in root");
+
+                // Hold `topology::read()` to force BOTH namespace removals into
+                // the allocation-free intrusive deferred queue simultaneously!
+                let ns_b_id = ns_b.id();
+                let ns_c_id = ns_c.id();
+                {
+                    let _held_reader = topology::read();
+                    vfs.remove_namespace_id(ns_b_id);
+                    vfs.remove_namespace_id(ns_c_id);
+                    assert!(
+                        vfs.pending_retired_ns_head.lock().is_some(),
+                        "contended remove_namespace_id must enqueue onto intrusive pending list"
+                    );
+                    // Double removal while queued must be idempotent (no cycle!).
+                    vfs.remove_namespace_id(ns_b_id);
+                }
+                drop(ns_b);
+                drop(ns_c);
+                // Now trigger a write transaction (mounting `/r14_a/probe`),
+                // which drains the entire pending batch atomically first and
+                // propagates from A all the way to reparented D!
+                vfs.mount_syscall_with_context(
+                    Some("ramfs"),
+                    "/r14_a/probe",
+                    Some("ramfs"),
+                    0,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("mount /r14_a/probe after queued multi-ns teardown");
+                assert!(
+                    vfs.pending_retired_ns_head.lock().is_none(),
+                    "pending retired namespace batch must be completely drained"
+                );
+                let d_after = vfs
+                    .lookup_using(
+                        "/r16_d",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("lookup /r16_d after batch drain");
+                assert_eq!(d_after.mount.propagation(), crate::path::MOUNT_PROP_SLAVE);
+                assert_eq!(
+                    d_after.mount.master_group(),
+                    a_pg,
+                    "multi-table queued batch A->B->C->D must reparent D all the way to A"
+                );
+                assert_ne!(
+                    vfs.lookup_using(
+                        "/r16_d/probe",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("lookup /r16_d/probe")
+                    .mount
+                    .id,
+                    r16_d_mid,
+                    "reparented D must receive live propagation from A"
+                );
+                vfs.umount2_syscall_with_context("/r14_a/probe", 0, true, Some(root_ctx()))
+                    .expect("umount /r14_a/probe");
+            }
+
+            // (3) C-R16-MINOR-1 / A-R16-MAJOR-2: Global-VFS `ReadGuard::drop()`
+            //     and `WriteGuard::drop()` must automatically drain
+            //     `PENDING_GLOBAL_NS_RETIREMENT` with zero subsequent writer.
+            {
+                global_namespace_fixture();
+                let g_parent =
+                    MountNamespace::new_child(Arc::clone(&ROOT_MNT_NAMESPACE)).expect("g_parent");
+                VFS.materialize_namespace(&g_parent)
+                    .expect("materialize g_parent");
+                let gp_ctx = || VFS.trusted_context(&g_parent).expect("gp ctx");
+                VFS.mount_syscall_with_context(
+                    Some("ramfs"),
+                    "/",
+                    Some("ramfs"),
+                    0,
+                    None,
+                    true,
+                    Some(gp_ctx()),
+                )
+                .ok(); // root already mounted; create subdirs in child root mount
+                for (name, target) in [
+                    ("g_r16_a", "/g_r16_a"),
+                    ("g_r16_b", "/g_r16_b"),
+                    ("g_r16_c", "/g_r16_c"),
+                ] {
+                    let _ = name;
+                    let _ = VFS.create_trusted(target, FileMode::directory(0o755));
+                }
+                VFS.mount_syscall_with_context(
+                    Some("ramfs"),
+                    "/g_r16_a",
+                    Some("ramfs"),
+                    0,
+                    None,
+                    true,
+                    Some(gp_ctx()),
+                )
+                .expect("mount /g_r16_a");
+                VFS.mount_syscall_with_context(
+                    None,
+                    "/g_r16_a",
+                    None,
+                    MS_SHARED_FLAG,
+                    None,
+                    true,
+                    Some(gp_ctx()),
+                )
+                .expect("share /g_r16_a");
+                let ga_pg = VFS
+                    .lookup_using(
+                        "/g_r16_a",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &gp_ctx(),
+                    )
+                    .expect("lookup /g_r16_a")
+                    .mount
+                    .peer_group();
+                VFS.mount_syscall_with_context(
+                    Some("/g_r16_a"),
+                    "/g_r16_b",
+                    None,
+                    MS_BIND,
+                    None,
+                    true,
+                    Some(gp_ctx()),
+                )
+                .expect("bind /g_r16_b");
+                VFS.mount_syscall_with_context(
+                    None,
+                    "/g_r16_b",
+                    None,
+                    MS_SLAVE_FLAG,
+                    None,
+                    true,
+                    Some(gp_ctx()),
+                )
+                .expect("slave /g_r16_b");
+                VFS.mount_syscall_with_context(
+                    None,
+                    "/g_r16_b",
+                    None,
+                    MS_SHARED_FLAG,
+                    None,
+                    true,
+                    Some(gp_ctx()),
+                )
+                .expect("shared+slave /g_r16_b");
+                VFS.mount_syscall_with_context(
+                    Some("/g_r16_b"),
+                    "/g_r16_c",
+                    None,
+                    MS_BIND,
+                    None,
+                    true,
+                    Some(gp_ctx()),
+                )
+                .expect("bind /g_r16_c");
+                VFS.mount_syscall_with_context(
+                    None,
+                    "/g_r16_c",
+                    None,
+                    MS_SLAVE_FLAG,
+                    None,
+                    true,
+                    Some(gp_ctx()),
+                )
+                .expect("slave /g_r16_c");
+                let g_child = MountNamespace::new_child(Arc::clone(&g_parent)).expect("g_child");
+                VFS.materialize_namespace(&g_child)
+                    .expect("materialize g_child");
+                VFS.mount_syscall_with_context(
+                    None,
+                    "/g_r16_b",
+                    None,
+                    MS_PRIVATE_FLAG,
+                    None,
+                    true,
+                    Some(gp_ctx()),
+                )
+                .expect("privatize /g_r16_b in g_parent");
+                let g_child_id = g_child.id();
+                {
+                    // Hold `topology::read()`, drop `g_child` -> queued on global VFS.
+                    let _r = topology::read();
+                    drop(g_child);
+                    assert!(
+                        VFS.pending_retired_ns_head.lock().is_some(),
+                        "global VFS namespace teardown under ReadGuard must enqueue"
+                    );
+                }
+                // Releasing `_r` (`ReadGuard::drop`) must automatically drain
+                // without calling ANY VFS writer!
+                for _ in 0..1000 {
+                    if VFS.pending_retired_ns_head.lock().is_none()
+                        && !VFS.mount_tables.read().contains_key(&g_child_id)
+                    {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                assert!(
+                    VFS.pending_retired_ns_head.lock().is_none(),
+                    "ReadGuard::drop must automatically drain global VFS pending namespace retirements"
+                );
+                assert!(
+                    !VFS.mount_tables.read().contains_key(&g_child_id),
+                    "global VFS table must be unlinked on ReadGuard::drop drain"
+                );
+                assert_eq!(
+                    VFS.lookup_using(
+                        "/g_r16_c",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &gp_ctx(),
+                    )
+                    .expect("lookup /g_r16_c after ReadGuard::drop")
+                    .mount
+                    .master_group(),
+                    ga_pg,
+                    "ReadGuard::drop drain must reparent /g_r16_c to /g_r16_a"
+                );
+                let g_parent_id = g_parent.id();
+                {
+                    let _w = topology::write();
+                    drop(g_parent);
+                    assert!(
+                        VFS.pending_retired_ns_head.lock().is_some(),
+                        "global VFS namespace teardown under WriteGuard must enqueue"
+                    );
+                }
+                for _ in 0..1000 {
+                    if VFS.pending_retired_ns_head.lock().is_none()
+                        && !VFS.mount_tables.read().contains_key(&g_parent_id)
+                    {
+                        break;
+                    }
+                    core::hint::spin_loop();
+                }
+                assert!(
+                    !VFS.mount_tables.read().contains_key(&g_parent_id),
+                    "WriteGuard::drop must automatically drain global VFS pending namespace retirements"
+                );
+                for target in ["/g_r16_a", "/g_r16_b", "/g_r16_c"] {
+                    let _ = VFS.unlink_trusted(target, Some(true));
+                }
+                VFS.drain_pending_fs_shutdowns();
+            }
+
+            // (4) B-R16-2: Queued dead namespace holding an extra owner of a
+            //     failing-`shutdown_sync` (`EIO`) filesystem beneath a private
+            //     parent must be drained BEFORE ordinary unmount claims the
+            //     lifecycle so `shutdown_sync` runs and surfaces `EIO`.
+            {
+                struct EioShutdownFs {
+                    inner: Arc<RamFs>,
+                    calls: core::sync::atomic::AtomicUsize,
+                }
+                impl FileSystem for EioShutdownFs {
+                    fn fs_id(&self) -> u64 {
+                        self.inner.fs_id()
+                    }
+                    fn fs_type(&self) -> &'static str {
+                        "ramfs"
+                    }
+                    fn root_inode(&self) -> Arc<dyn Inode> {
+                        self.inner.root_inode()
+                    }
+                    fn lookup(
+                        &self,
+                        parent: &Arc<dyn Inode>,
+                        name: &str,
+                    ) -> Result<Arc<dyn Inode>, FsError> {
+                        self.inner.lookup(parent, name)
+                    }
+                    fn create(
+                        &self,
+                        parent: &Arc<dyn Inode>,
+                        name: &str,
+                        mode: FileMode,
+                        context: &crate::topology::MutationContext<'_>,
+                    ) -> Result<Arc<dyn Inode>, FsError> {
+                        self.inner.create(parent, name, mode, context)
+                    }
+                    fn shutdown_sync(&self) -> Result<(), FsError> {
+                        // lint-fetch-add: allow
+                        self.calls.fetch_add(1, Ordering::AcqRel);
+                        Err(FsError::Io)
+                    }
+                }
+                vfs.create_trusted("/r16_eio_mnt", FileMode::directory(0o755))
+                    .expect("mkdir /r16_eio_mnt");
+                let eio_fs = Arc::try_new(EioShutdownFs {
+                    inner: RamFs::try_new().expect("eio ramfs"),
+                    calls: core::sync::atomic::AtomicUsize::new(0),
+                })
+                .expect("alloc eio_fs");
+                vfs.mount_in_namespace(
+                    &ns,
+                    "/r16_eio_mnt",
+                    Arc::clone(&eio_fs) as Arc<dyn FileSystem>,
+                )
+                .expect("mount /r16_eio_mnt");
+                let eio_ns = MountNamespace::new_child(Arc::clone(&ns)).expect("eio ns");
+                let eio_ns_id = eio_ns.id();
+                vfs.materialize_namespace(&eio_ns)
+                    .expect("materialize eio ns");
+                // Queue `eio_ns` under `topology::read()` so its mount table is
+                // still pending retirement when ordinary `umount2` begins!
+                {
+                    let _r = topology::read();
+                    vfs.remove_namespace_id(eio_ns_id);
+                    assert!(vfs.pending_retired_ns_head.lock().is_some());
+                }
+                drop(eio_ns);
+                assert_eq!(
+                    vfs.umount2_syscall_with_context("/r16_eio_mnt", 0, true, Some(root_ctx()))
+                        .err(),
+                    Some(kernel_core::SyscallError::EIO),
+                    "ordinary umount2 must drain queued namespace owners before claiming lifecycle and surface EIO"
+                );
+                assert_eq!(
+                    eio_fs.calls.load(Ordering::Acquire),
+                    1,
+                    "shutdown_sync must execute once for the actual last visible mount"
+                );
+            }
+
+            // (5) B-R16-5 / A-R16-MAJOR-4 & B-R16-6 / A-R16-MAJOR-5:
+            //     (a) Nested propagated interior mounts `Q/child/x` & `Q/child/y`
+            //         each carrying an independent private root overmount must
+            //         preserve `Q/child` and splice `ov_x` onto `Q/child/x` and
+            //         `ov_y` onto `Q/child/y` WITHOUT shifting or colliding!
+            //     (b) A reserved (`is_unmounting()`) surviving root overmount
+            //         must cause lazy detach to fail atomically with `EBUSY`!
+            {
+                for d in ["/r16_ov_p", "/r16_ov_q"] {
+                    vfs.create_trusted(d, FileMode::directory(0o755))
+                        .expect("mkdir r16_ov");
+                }
+                vfs.mount_syscall_with_context(
+                    Some("ramfs"),
+                    "/r16_ov_p",
+                    Some("ramfs"),
+                    0,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("mount /r16_ov_p");
+                vfs.mount_syscall_with_context(
+                    None,
+                    "/r16_ov_p",
+                    None,
+                    MS_SHARED_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("share /r16_ov_p");
+                vfs.create_trusted("/r16_ov_p/child", FileMode::directory(0o755))
+                    .expect("mkdir /r16_ov_p/child");
+                vfs.mount_syscall_with_context(
+                    Some("/r16_ov_p"),
+                    "/r16_ov_q",
+                    None,
+                    MS_BIND,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("bind /r16_ov_q");
+                vfs.mount_syscall_with_context(
+                    Some("ramfs"),
+                    "/r16_ov_p/child",
+                    Some("ramfs"),
+                    0,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("mount /r16_ov_p/child");
+                vfs.create_trusted("/r16_ov_p/child/x", FileMode::directory(0o755))
+                    .expect("mkdir x");
+                vfs.create_trusted("/r16_ov_p/child/y", FileMode::directory(0o755))
+                    .expect("mkdir y");
+                vfs.mount_syscall_with_context(
+                    Some("ramfs"),
+                    "/r16_ov_p/child/x",
+                    Some("ramfs"),
+                    0,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("mount /r16_ov_p/child/x");
+                vfs.mount_syscall_with_context(
+                    Some("ramfs"),
+                    "/r16_ov_p/child/y",
+                    Some("ramfs"),
+                    0,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("mount /r16_ov_p/child/y");
+                for p in ["/r16_ov_q/child/x", "/r16_ov_q/child/y"] {
+                    vfs.mount_syscall_with_context(
+                        None,
+                        p,
+                        None,
+                        MS_PRIVATE_FLAG,
+                        None,
+                        true,
+                        Some(root_ctx()),
+                    )
+                    .expect("privatize q child x/y");
+                    vfs.mount_syscall_with_context(
+                        Some("ramfs"),
+                        p,
+                        Some("ramfs"),
+                        0,
+                        None,
+                        true,
+                        Some(root_ctx()),
+                    )
+                    .expect("independent overmount q child x/y");
+                }
+                let q_child_mid = vfs
+                    .lookup_using(
+                        "/r16_ov_q/child",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("lookup /r16_ov_q/child")
+                    .mount
+                    .id;
+                let ov_x_rp = vfs
+                    .lookup_using(
+                        "/r16_ov_q/child/x",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("lookup ov_x");
+                let ov_x_mid = ov_x_rp.mount.id;
+                let ov_y_mid = vfs
+                    .lookup_using(
+                        "/r16_ov_q/child/y",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("lookup ov_y")
+                    .mount
+                    .id;
+                // (b) Reserve `ov_x` as unmounting -> lazy detach of `/r16_ov_p/child`
+                //     must fail with `EBUSY` and leave everything unchanged!
+                ov_x_rp.mount.set_unmounting(true);
+                assert_eq!(
+                    vfs.umount2_syscall_with_context(
+                        "/r16_ov_p/child",
+                        MNT_DETACH_R13,
+                        true,
+                        Some(root_ctx()),
+                    )
+                    .err(),
+                    Some(kernel_core::SyscallError::EBUSY),
+                    "reserved surviving root overmount must block lazy detach with EBUSY"
+                );
+                ov_x_rp.mount.set_unmounting(false);
+                drop(ov_x_rp);
+
+                // (a) Now detach `/r16_ov_p/child`: `/r16_ov_q/child` MUST survive
+                //     at `q_child_mid`, `ov_x` MUST stay at `/r16_ov_q/child/x`
+                //     with parent `q_child_mid`, and `ov_y` MUST stay at
+                //     `/r16_ov_q/child/y` with parent `q_child_mid`!
+                vfs.umount2_syscall_with_context(
+                    "/r16_ov_p/child",
+                    MNT_DETACH_R13,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("detach /r16_ov_p/child");
+                assert_eq!(
+                    vfs.lookup_using(
+                        "/r16_ov_q/child",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("/r16_ov_q/child must survive")
+                    .mount
+                    .id,
+                    q_child_mid
+                );
+                let ov_x_after = vfs
+                    .lookup_using(
+                        "/r16_ov_q/child/x",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("ov_x must remain at /r16_ov_q/child/x");
+                assert_eq!(ov_x_after.mount.id, ov_x_mid);
+                assert_eq!(
+                    ov_x_after.mount.parent_id, q_child_mid,
+                    "ov_x must splice directly onto surviving /r16_ov_q/child"
+                );
+                let ov_y_after = vfs
+                    .lookup_using(
+                        "/r16_ov_q/child/y",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("ov_y must remain at /r16_ov_q/child/y");
+                assert_eq!(ov_y_after.mount.id, ov_y_mid);
+                assert_eq!(
+                    ov_y_after.mount.parent_id, q_child_mid,
+                    "ov_y must splice directly onto surviving /r16_ov_q/child"
+                );
+            }
+
+            // (6) B-R16-7 / A-R16-MAJOR-6: Recursive detached `MS_SLAVE` on a
+            //     detached tree containing shared+slave B (mastered by external
+            //     live A) and slave C (mastered by B) AFTER original live B
+            //     disappears must reparent BOTH B and C to A (not make C private).
+            {
+                for d in ["/r16_ds_b", "/r16_ds_attach"] {
+                    vfs.create_trusted(d, FileMode::directory(0o755))
+                        .expect("mkdir r16_ds");
+                }
+                vfs.mount_syscall_with_context(
+                    Some("/r14_a"),
+                    "/r16_ds_b",
+                    None,
+                    MS_BIND,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("bind /r16_ds_b");
+                vfs.mount_syscall_with_context(
+                    None,
+                    "/r16_ds_b",
+                    None,
+                    MS_SLAVE_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("slave /r16_ds_b");
+                vfs.mount_syscall_with_context(
+                    None,
+                    "/r16_ds_b",
+                    None,
+                    MS_SHARED_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("shared+slave /r16_ds_b");
+                vfs.create_trusted("/r16_ds_b/c", FileMode::directory(0o755))
+                    .expect("mkdir /r16_ds_b/c");
+                vfs.mount_syscall_with_context(
+                    Some("/r16_ds_b"),
+                    "/r16_ds_b/c",
+                    None,
+                    MS_BIND,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("bind /r16_ds_b/c");
+                vfs.mount_syscall_with_context(
+                    None,
+                    "/r16_ds_b/c",
+                    None,
+                    MS_SLAVE_FLAG,
+                    None,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("slave /r16_ds_b/c");
+                let det_ds = vfs
+                    .clone_mount_tree_with_context(
+                        &root_ctx(),
+                        AT_FDCWD,
+                        Some("/r16_ds_b"),
+                        true,
+                        false,
+                        true,
+                    )
+                    .expect("recursive clone /r16_ds_b");
+                let det_ds_file = kernel_core::syscall::MountTreeFile::try_new_with_pinned(
+                    "bind",
+                    "",
+                    "",
+                    MS_BIND,
+                    true,
+                    Some(Arc::clone(&det_ds)),
+                )
+                .expect("wrap det_ds");
+                // Retire original live B (detaching `/r16_ds_b` removes live B
+                // and its live child while `det_ds` keeps internal `B -> C`).
+                vfs.umount2_syscall_with_context(
+                    "/r16_ds_b",
+                    MNT_DETACH_R13,
+                    true,
+                    Some(root_ctx()),
+                )
+                .expect("detach original live /r16_ds_b");
+                // Now apply recursive `MS_SLAVE` to `det_ds`: BOTH B and C must
+                // inherit external live master `a_pg`!
+                vfs.apply_mount_tree_attr_state_with_context(
+                    &root_ctx(),
+                    &det_ds_file.state,
+                    0,
+                    0,
+                    MS_SLAVE_FLAG,
+                    None,
+                    true,
+                )
+                .expect("recursive MS_SLAVE on detached tree");
+                {
+                    let pinned = det_ds
+                        .downcast_ref::<PinnedMountTree>()
+                        .expect("pinned det_ds");
+                    let nodes = pinned.nodes.lock();
+                    assert_eq!(nodes.len(), 2);
+                    assert_eq!(
+                        nodes.as_slice()[0].propagation,
+                        crate::path::MOUNT_PROP_SLAVE
+                    );
+                    assert_eq!(nodes.as_slice()[0].master_group, a_pg);
+                    assert_eq!(
+                        nodes.as_slice()[1].propagation,
+                        crate::path::MOUNT_PROP_SLAVE,
+                        "recursive detached MS_SLAVE must keep child C as SLAVE"
+                    );
+                    assert_eq!(
+                        nodes.as_slice()[1].master_group, a_pg,
+                        "recursive detached MS_SLAVE must reparent child C to surviving upstream master A"
+                    );
+                }
+                vfs.attach_mount_tree_with_context(
+                    &root_ctx(),
+                    &det_ds,
+                    AT_FDCWD,
+                    Some("/r16_ds_attach"),
+                    true,
+                    false,
+                    None,
+                )
+                .expect("attach demoted detached tree");
+                assert_eq!(
+                    vfs.lookup_using(
+                        "/r16_ds_attach/c",
+                        ResolveFlags::empty(),
+                        FinalLink::Follow,
+                        &root_ctx(),
+                    )
+                    .expect("lookup /r16_ds_attach/c")
+                    .mount
+                    .master_group(),
+                    a_pg,
+                    "attached child C must remain mastered by A"
+                );
+            }
         }
 
         // (u) B-R11-1 / A-R12-MINOR-1 / C-MINOR-3: Recursive `MS_BIND | MS_REC`
@@ -43228,7 +44420,7 @@ mod tests {
                             th_cb.store(true, Ordering::Release);
                             return Ok(());
                         }
-                        std::thread::yield_now();
+                        core::hint::spin_loop();
                     }
                     Ok(())
                 })),
@@ -43347,7 +44539,7 @@ mod tests {
                         wait_reboot_timed_out = true;
                         break;
                     }
-                    std::thread::yield_now();
+                    core::hint::spin_loop();
                 }
                 Some(handle)
             } else {
