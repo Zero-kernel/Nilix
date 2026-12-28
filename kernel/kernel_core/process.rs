@@ -14169,7 +14169,11 @@ impl Process {
     /// Mark a task blocked and exclude the blocked interval.
     #[inline]
     pub fn enter_blocked_at(&mut self, now_tick: u64) {
+        let leaving_runnable = matches!(self.state, ProcessState::Running | ProcessState::Ready);
         self.state = ProcessState::Blocked;
+        if leaving_runnable {
+            crate::cgroup::on_task_left_runnable_irqsafe(self.cgroup_id);
+        }
         if self.sched_policy == crate::sched_policy::SCHED_DEADLINE {
             self.dl.needs_cbs_wakeup = true;
         }
@@ -14180,8 +14184,12 @@ impl Process {
     /// Mark a task stopped and exclude the stopped interval.
     #[inline]
     pub fn enter_stopped_at(&mut self, now_tick: u64) {
+        let leaving_runnable = matches!(self.state, ProcessState::Running | ProcessState::Ready);
         self.state = ProcessState::Stopped;
         self.stopped = true;
+        if leaving_runnable {
+            crate::cgroup::on_task_left_runnable_irqsafe(self.cgroup_id);
+        }
         self.wait_ticks = 0;
         self.wait_age_tick = now_tick;
     }
@@ -23870,7 +23878,11 @@ pub fn try_defer_pending_process_exit(pid: ProcessId) -> IrqExitDefer {
     // The queue's NONRUNNABLE claim already excludes scheduler admission.
     // Only after that claim succeeds may the IRQ path consume the request and
     // publish the provisional lifecycle state used by deferred teardown.
+    let leaving_runnable = matches!(proc.state, ProcessState::Running | ProcessState::Ready);
     proc.state = ProcessState::Zombie;
+    if leaving_runnable {
+        crate::cgroup::on_task_left_runnable_irqsafe(proc.cgroup_id);
+    }
     proc.dl.release_bandwidth();
     proc.exit_code = Some(exit_code);
     proc.pending_kill.store(false, Ordering::Release);
@@ -31872,7 +31884,11 @@ fn claim_exit_locked(proc: &mut Process) -> bool {
 
 fn publish_zombie_locked(proc: &mut Process, exit_code: i32) {
     debug_assert!(proc.teardown_claimed.load(Ordering::Acquire));
+    let leaving_runnable = matches!(proc.state, ProcessState::Running | ProcessState::Ready);
     proc.state = ProcessState::Zombie;
+    if leaving_runnable {
+        crate::cgroup::on_task_left_runnable_irqsafe(proc.cgroup_id);
+    }
     proc.dl.release_bandwidth();
     proc.exit_code = Some(exit_code);
 }

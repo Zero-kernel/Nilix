@@ -3379,7 +3379,13 @@ pub(crate) fn cgroup_io_begin_nonblocking_dyn(
     op: kernel_core::cgroup::IoDirection,
     respect_pre_admitted: bool,
 ) -> Result<Option<kernel_core::cgroup::IoChargeLease>, (FsError, u64)> {
-    if bytes == 0 || !inode_is_block_io_throttled_dyn(inode, op) {
+    if bytes == 0 {
+        return Ok(None);
+    }
+    if !inode_is_block_io_throttled_dyn(inode, op) {
+        if respect_pre_admitted {
+            kernel_core::cgroup::note_pre_admitted_io_unthrottled();
+        }
         return Ok(None);
     }
     let dev = inode_io_device_key_dyn(inode, op);
@@ -3408,7 +3414,13 @@ pub(crate) fn cgroup_io_begin_dyn(
     allow_ptrace_stop: bool,
     respect_pre_admitted: bool,
 ) -> Result<Option<kernel_core::cgroup::IoChargeLease>, FsError> {
-    if bytes == 0 || !inode_is_block_io_throttled_dyn(inode, op) {
+    if bytes == 0 {
+        return Ok(None);
+    }
+    if !inode_is_block_io_throttled_dyn(inode, op) {
+        if respect_pre_admitted {
+            kernel_core::cgroup::note_pre_admitted_io_unthrottled();
+        }
         return Ok(None);
     }
     let dev = inode_io_device_key_dyn(inode, op);

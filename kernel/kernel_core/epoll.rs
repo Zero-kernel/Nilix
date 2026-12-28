@@ -890,7 +890,26 @@ impl EpollInstance {
                 if leaf && matches!(target, EpollTarget::Epoll { .. }) {
                     return Err(SyscallError::EAGAIN);
                 }
-                let computed = EpollProbeScan::new(crate::current_pid()).probe(&target, 0)?;
+                let (computed, psi_event_gen) = match &target {
+                    EpollTarget::CgroupPsi {
+                        cgroup_id,
+                        resource,
+                        trigger_id,
+                    } => {
+                        let default_mask = EPOLLIN | EPOLLRDNORM | EPOLLOUT | EPOLLWRNORM;
+                        match crate::cgroup::lookup_cgroup(*cgroup_id)
+                            .and_then(|cg| cg.probe_psi_trigger_gen(*resource, *trigger_id))
+                        {
+                            None => (default_mask | EPOLLERR | EPOLLPRI, 0),
+                            Some(Some(ev_gen)) => (default_mask | EPOLLPRI, ev_gen),
+                            Some(None) => (default_mask, 0),
+                        }
+                    }
+                    _ => (
+                        EpollProbeScan::new(crate::current_pid()).probe(&target, 0)?,
+                        0,
+                    ),
+                };
                 let masked = mask_epoll_events(events, computed);
                 if masked == 0 {
                     return Ok(0);
@@ -900,7 +919,19 @@ impl EpollInstance {
                     data,
                 };
                 commit_fn(&out[..1])?;
-                consume_delivered_psi_trigger(&target, masked);
+                if (masked & EPOLLPRI) != 0 && psi_event_gen != 0 {
+                    if let EpollTarget::CgroupPsi {
+                        cgroup_id,
+                        resource,
+                        trigger_id,
+                    } = target
+                    {
+                        if let Some(cg) = crate::cgroup::lookup_cgroup(cgroup_id) {
+                            let _ =
+                                cg.consume_psi_trigger_if_gen(resource, trigger_id, psi_event_gen);
+                        }
+                    }
+                }
                 return Ok(1);
             }
             // Fall back before claiming any event or copying to user memory.
@@ -2558,25 +2589,6 @@ pub fn detach_watches_for_psi_trigger(trigger_id: u64) {
             } if tid == trigger_id
         )
     });
-}
-
-#[inline]
-fn consume_delivered_psi_trigger(target: &EpollTarget, delivered_events: u32) {
-    if (delivered_events & EPOLLPRI) == 0 {
-        return;
-    }
-    if let EpollTarget::CgroupPsi {
-        cgroup_id,
-        resource,
-        trigger_id,
-    } = target
-    {
-        if *trigger_id != 0 {
-            if let Some(cg) = crate::cgroup::lookup_cgroup(*cgroup_id) {
-                let _ = cg.poll_psi_trigger(*resource, *trigger_id, true);
-            }
-        }
-    }
 }
 
 /// Detach all epoll watches referencing `(wait_key, write_end)` globally when

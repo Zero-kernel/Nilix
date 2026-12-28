@@ -375,12 +375,21 @@ static FREE_POLL_SLOTS: Mutex<PollMask> = Mutex::new([u64::MAX; POLL_WAIT_POOL_W
 static ACTIVE_POLL_WAITERS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_IO_URING_POLLS: AtomicUsize = AtomicUsize::new(0);
 static IO_URING_WAIT_KEY_HOOK: AtomicUsize = AtomicUsize::new(0);
+static IO_URING_TRY_WAIT_KEY_HOOK: AtomicUsize = AtomicUsize::new(0);
 
 /// Register the global `io_uring` async-poll notification callback invoked by
 /// [`notify_wait_key`] whenever at least one async `IORING_OP_POLL_ADD` is armed.
 #[inline]
 pub fn register_io_uring_wait_key_hook(hook: fn(WaitKey)) {
     IO_URING_WAIT_KEY_HOOK.store(hook as usize, Ordering::Release);
+}
+
+/// Register the non-blocking `io_uring` async-poll notification callback invoked
+/// by [`try_notify_wait_key`] from deferred/softirq wake drains. Returns `false`
+/// if any `io_uring` lock was contended so the caller retains its deferred retry.
+#[inline]
+pub fn register_io_uring_try_wait_key_hook(hook: fn(WaitKey) -> bool) {
+    IO_URING_TRY_WAIT_KEY_HOOK.store(hook as usize, Ordering::Release);
 }
 
 #[inline]
@@ -1562,6 +1571,17 @@ pub fn try_notify_wait_key(key: WaitKey) -> bool {
 
     if !wake_poll_slots_for::<true>(key) {
         return false;
+    }
+
+    if ACTIVE_IO_URING_POLLS.load(Ordering::SeqCst) != 0 {
+        let raw = IO_URING_TRY_WAIT_KEY_HOOK.load(Ordering::Acquire);
+        if raw != 0 {
+            // SAFETY: `raw` was published by `register_io_uring_try_wait_key_hook` from a `fn(WaitKey) -> bool`.
+            let hook: fn(WaitKey) -> bool = unsafe { core::mem::transmute(raw) };
+            if !hook(key) {
+                return false;
+            }
+        }
     }
 
     if ACTIVE_EPOLL_SUBS.load(Ordering::SeqCst) == 0 {

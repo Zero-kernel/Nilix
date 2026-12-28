@@ -7319,7 +7319,7 @@ fn write_remote_vm_chunk(
                     Ok(_) => {}
                     Err(crate::fork::ElfDemandFaultError::DeferredIoThrottle) => {
                         crate::cgroup::note_nonblocking_io_throttle_remote_user_range(
-                            target_pid, target_gen, page_base, 4096, req_write,
+                            target_pid, target_gen, exec_gen, page_base, 4096, req_write,
                         );
                         loop_outcome = Err(SyscallError::EAGAIN);
                         break;

@@ -1366,6 +1366,7 @@ mod io_scratch_buffer_tests {
 
     #[test]
     fn small_io_scratch_buffer_uses_stack_without_blocking_io_charge() {
+        let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let before = mm::heap_class_snapshot(mm::HeapClass::BlockingIo);
 
         let mut small = IoScratchBuffer::try_zeroed(SMALL_IO_STACK_BUF)

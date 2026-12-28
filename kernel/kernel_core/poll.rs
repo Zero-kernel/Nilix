@@ -215,6 +215,14 @@ enum OwnedDirectRwInner {
             &mut [u8],
             &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
         ) -> Result<usize, crate::syscall::SyscallError>,
+        read_partial_commit: Option<
+            unsafe fn(
+                *const (),
+                bool,
+                &mut [u8],
+                &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+            ) -> Result<usize, crate::syscall::SyscallError>,
+        >,
         write: unsafe fn(*const (), bool, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
         try_read_nonblock_commit: unsafe fn(
             *const (),
@@ -302,12 +310,66 @@ impl OwnedDirectRw {
             -> Option<Result<usize, crate::syscall::SyscallError>>,
         drop_owner: unsafe fn(*const (), bool),
     ) -> Self {
+        unsafe {
+            Self::from_raw_owned_with_partial_commit(
+                ptr,
+                is_write_end,
+                read_commit,
+                None,
+                write,
+                try_read_nonblock_commit,
+                try_write_nonblock,
+                drop_owner,
+            )
+        }
+    }
+
+    /// Build a type-erased direct I/O handle from one raw strong reference with
+    /// an optional genuine partial-commit read trampoline (e.g. pipes).
+    ///
+    /// # Safety
+    /// Same safety invariants as [`Self::from_raw_owned`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn from_raw_owned_with_partial_commit(
+        ptr: *const (),
+        is_write_end: bool,
+        read_commit: unsafe fn(
+            *const (),
+            bool,
+            &mut [u8],
+            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError>,
+        read_partial_commit: Option<
+            unsafe fn(
+                *const (),
+                bool,
+                &mut [u8],
+                &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+            ) -> Result<usize, crate::syscall::SyscallError>,
+        >,
+        write: unsafe fn(*const (), bool, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        try_read_nonblock_commit: unsafe fn(
+            *const (),
+            bool,
+            &mut [core::mem::MaybeUninit<u8>],
+            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        )
+            -> Option<Result<usize, crate::syscall::SyscallError>>,
+        try_write_nonblock: unsafe fn(
+            *const (),
+            bool,
+            &[u8],
+        )
+            -> Option<Result<usize, crate::syscall::SyscallError>>,
+        drop_owner: unsafe fn(*const (), bool),
+    ) -> Self {
         debug_assert!(!ptr.is_null());
         Self {
             inner: OwnedDirectRwInner::Raw {
                 ptr,
                 is_write_end,
                 read_commit,
+                read_partial_commit,
                 write,
                 try_read_nonblock_commit,
                 try_write_nonblock,
@@ -471,12 +533,22 @@ impl OwnedDirectRw {
                 ptr,
                 is_write_end,
                 read_commit,
+                read_partial_commit,
                 ..
             } => {
+                if let Some(partial_fn) = read_partial_commit {
+                    return unsafe { partial_fn(*ptr, *is_write_end, buf, copyout) };
+                }
                 let mut copied = 0usize;
                 let n = unsafe {
                     read_commit(*ptr, *is_write_end, buf, &mut |chunk| {
-                        copied = copyout(chunk)?;
+                        let c = copyout(chunk)?;
+                        if c < chunk.len() {
+                            // Backend is all-or-nothing: abort so unread bytes are
+                            // never consumed/discarded on a partial scatter fault.
+                            return Err(crate::syscall::SyscallError::EFAULT);
+                        }
+                        copied = c;
                         Ok(())
                     })
                 }?;
@@ -672,7 +744,13 @@ pub trait DirectRwInline {
     ) -> Result<usize, crate::syscall::SyscallError> {
         let mut committed = 0usize;
         let n = self.read_with_commit(buf, &mut |chunk| {
-            committed = copyout(chunk)?;
+            let c = copyout(chunk)?;
+            if c < chunk.len() {
+                // Default all-or-nothing backend: abort transaction rather than
+                // consuming unread bytes on a partial scatter copyout fault.
+                return Err(crate::syscall::SyscallError::EFAULT);
+            }
+            committed = c;
             Ok(())
         })?;
         Ok(committed.min(n))
