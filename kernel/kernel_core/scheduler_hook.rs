@@ -958,6 +958,33 @@ pub fn cond_resched_softirq() -> bool {
     cond_resched()
 }
 
+/// Fail-closed voluntary reschedule for wait loops (e.g. Device Mapper table
+/// drain and live-reload admission) when no spinlocks are held. Returns `true`
+/// if process-context deferred work was drained and the scheduler was invoked,
+/// or `false` if yielding is unsafe in the current execution context.
+#[inline]
+pub fn try_yield_if_preemptible() -> bool {
+    if !process_deferred_work_ready() {
+        return false;
+    }
+    let interrupts_enabled = {
+        #[cfg(target_os = "none")]
+        {
+            x86_64::instructions::interrupts::are_enabled()
+        }
+        #[cfg(not(target_os = "none"))]
+        {
+            true
+        }
+    };
+    let cpu = current_cpu();
+    if !interrupts_enabled || !cpu.preemptible() || cpu.in_irq() || crate::softirq::in_softirq() {
+        return false;
+    }
+    drain_and_force_reschedule();
+    true
+}
+
 /// Total count of voluntary [`cond_resched`] preemption points taken.
 #[inline]
 pub fn cond_resched_switches() -> u64 {

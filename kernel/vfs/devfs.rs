@@ -4688,6 +4688,11 @@ impl Drop for WritableBlockDevInode {
         if self.holds_part_ref {
             if let Some(part) = self.inner.device.as_partition_device() {
                 part.dec_open_holders();
+                if self.inner.device.dev_major() == block::BLOCK_EXT_MAJOR {
+                    if let Some(parent_name) = self.inner.device.parent_name() {
+                        crate::loopdev::on_loop_partition_holder_released(parent_name);
+                    }
+                }
             }
         }
     }
@@ -4839,6 +4844,11 @@ impl Drop for PartitionOpenBlockDevInode {
     fn drop(&mut self) {
         if let Some(part) = self.inner.device.as_partition_device() {
             part.dec_open_holders();
+            if self.inner.device.dev_major() == block::BLOCK_EXT_MAJOR {
+                if let Some(parent_name) = self.inner.device.parent_name() {
+                    crate::loopdev::on_loop_partition_holder_released(parent_name);
+                }
+            }
         }
     }
 }

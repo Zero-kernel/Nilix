@@ -2917,7 +2917,8 @@ fn resolve_dm_backing_device(
     if let Some(dm_name) = dev_tok.strip_prefix("/dev/mapper/") {
         let dev_name = block::dm::GLOBAL_DM_REGISTRY
             .lock()
-            .dev_name_for(dm_name)
+            .try_dev_name_for(dm_name)
+            .map_err(|_| SyscallError::ENOMEM)?
             .ok_or(SyscallError::ENOENT)?;
         return block::get_device(&dev_name).ok_or(SyscallError::ENOENT);
     }
@@ -3090,16 +3091,17 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             require_dev_admin()?;
             let name = dm_cstr(&hdr[48..176]);
             let suspend = (get_u32(&hdr, DM_OFF_FLAGS) & DM_SUSPEND_FLAG) != 0;
-            let info = block::dm::registry_set_suspended(name, suspend).map_err(|e| match e {
-                block::BlockError::NotFound => SyscallError::ENOENT,
-                block::BlockError::Busy => SyscallError::EBUSY,
-                block::BlockError::NoMem => SyscallError::ENOMEM,
-                block::BlockError::ReadOnly => SyscallError::EROFS,
-                block::BlockError::NotSupported => SyscallError::EOPNOTSUPP,
-                block::BlockError::Io => SyscallError::EIO,
-                _ => SyscallError::EINVAL,
-            })?;
-            if !suspend {
+            let (info, retired_any) = block::dm::registry_set_suspended_with_retired(name, suspend)
+                .map_err(|e| match e {
+                    block::BlockError::NotFound => SyscallError::ENOENT,
+                    block::BlockError::Busy | block::BlockError::Suspended => SyscallError::EBUSY,
+                    block::BlockError::NoMem => SyscallError::ENOMEM,
+                    block::BlockError::ReadOnly => SyscallError::EROFS,
+                    block::BlockError::NotSupported => SyscallError::EOPNOTSUPP,
+                    block::BlockError::Io => SyscallError::EIO,
+                    _ => SyscallError::EINVAL,
+                })?;
+            if retired_any {
                 crate::loopdev::retry_pending_autoclears();
             }
             fill_dm_hdr_status(&mut hdr, &info, false);
@@ -3109,13 +3111,16 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
         DM_TABLE_CLEAR => {
             require_dev_admin()?;
             let name = dm_cstr(&hdr[48..176]);
-            let info = block::dm::registry_clear_table(name).map_err(|e| match e {
-                block::BlockError::NotFound => SyscallError::ENOENT,
-                block::BlockError::Busy => SyscallError::EBUSY,
-                block::BlockError::NoMem => SyscallError::ENOMEM,
-                _ => SyscallError::EINVAL,
-            })?;
-            crate::loopdev::retry_pending_autoclears();
+            let (info, retired_any) =
+                block::dm::registry_clear_table_with_retired(name).map_err(|e| match e {
+                    block::BlockError::NotFound => SyscallError::ENOENT,
+                    block::BlockError::Busy => SyscallError::EBUSY,
+                    block::BlockError::NoMem => SyscallError::ENOMEM,
+                    _ => SyscallError::EINVAL,
+                })?;
+            if retired_any {
+                crate::loopdev::retry_pending_autoclears();
+            }
             fill_dm_hdr_status(&mut hdr, &info, false);
             copy_to_user_safe(arg as *mut u8, &hdr).map_err(|_| SyscallError::EFAULT)?;
             Ok(0)
@@ -3125,7 +3130,7 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             let query_inactive = (get_u32(&hdr, DM_OFF_FLAGS) & DM_QUERY_INACTIVE_TABLE_FLAG) != 0;
             let info = block::dm::GLOBAL_DM_REGISTRY
                 .lock()
-                .status(name)
+                .status_for(name, query_inactive)
                 .map_err(|e| match e {
                     block::BlockError::NoMem => SyscallError::ENOMEM,
                     _ => SyscallError::ENOENT,
@@ -3193,7 +3198,10 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             Ok(0)
         }
         DM_LIST_DEVICES => {
-            let list = block::dm::GLOBAL_DM_REGISTRY.lock().list();
+            let list = block::dm::GLOBAL_DM_REGISTRY
+                .lock()
+                .try_list()
+                .map_err(|_| SyscallError::ENOMEM)?;
             let data_size = get_u32(&hdr, DM_OFF_DATA_SIZE) as usize;
             let data_start = (get_u32(&hdr, DM_OFF_DATA_START) as usize).max(DM_IOCTL_HDR_SIZE);
             let mut buffer_full = false;
@@ -3582,8 +3590,11 @@ fn dispatch_dm_control_ioctl(cmd: u32, arg: u64) -> SyscallResult {
             };
             let info = match commit_res {
                 Ok((info, retired)) => {
+                    let retired_any = retired.has_tables();
                     drop(retired);
-                    crate::loopdev::retry_pending_autoclears();
+                    if retired_any {
+                        crate::loopdev::retry_pending_autoclears();
+                    }
                     info
                 }
                 Err((err, rejected)) => {

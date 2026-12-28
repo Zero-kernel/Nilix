@@ -2519,6 +2519,11 @@ extern "C" fn kernel_main(boot_info_ptr: u64) -> ! {
     block::register_block_softirq_raiser(|| {
         kernel_core::softirq::raise_softirq(kernel_core::softirq::SoftirqVec::Block);
     });
+    block::register_dm_wait_yield(|| {
+        if !kernel_core::scheduler_hook::try_yield_if_preemptible() {
+            core::hint::spin_loop();
+        }
+    });
     kernel_core::softirq::register_block_completion_drain(block::drain_async_bio_completions);
 
     // Start per-CPU ksoftirqd/N and background MM kernel threads now that

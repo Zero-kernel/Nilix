@@ -795,8 +795,21 @@ impl PartitionBlockDevice {
         self.holder_gate.lock().retired
     }
 
+    /// Return `true` iff this partition is live (not retired) and its full
+    /// extent still fits within its parent device's current sector size and
+    /// capacity.
+    pub fn fits_parent_geometry(&self) -> bool {
+        if self.is_retired() || self.parent.sector_size() != self.sector_size {
+            return false;
+        }
+        self.start_lba
+            .checked_add(self.sector_count)
+            .is_some_and(|end| end <= self.parent.capacity_sectors())
+    }
+
     /// Translate and bounds-check `[sector, sector + count)` within this partition,
-    /// ensuring the parent device's logical sector size has not changed since discovery.
+    /// ensuring the parent device's logical sector size and capacity still cover
+    /// the requested range.
     #[inline]
     fn translate_range(&self, sector: u64, count: u64) -> Result<u64, BlockError> {
         if self.is_retired() {
@@ -809,9 +822,15 @@ impl PartitionBlockDevice {
         if rel_end > self.sector_count {
             return Err(BlockError::Invalid);
         }
-        self.start_lba
+        let phys_start = self
+            .start_lba
             .checked_add(sector)
-            .ok_or(BlockError::Invalid)
+            .ok_or(BlockError::Invalid)?;
+        let phys_end = phys_start.checked_add(count).ok_or(BlockError::Invalid)?;
+        if phys_end > self.parent.capacity_sectors() {
+            return Err(BlockError::Invalid);
+        }
+        Ok(phys_start)
     }
 }
 

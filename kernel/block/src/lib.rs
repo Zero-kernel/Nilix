@@ -580,6 +580,7 @@ fn with_completion_ring_irq_saved<R>(f: impl FnOnce(&mut AsyncBioCompletionRing)
 }
 static ASYNC_BIO_PENDING: AtomicUsize = AtomicUsize::new(0);
 static BLOCK_SOFTIRQ_RAISER: AtomicUsize = AtomicUsize::new(0);
+static DM_WAIT_YIELD: AtomicUsize = AtomicUsize::new(0);
 static ASYNC_BIO_SUBMITTED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static ASYNC_BIO_COMPLETED_TOTAL: AtomicU64 = AtomicU64::new(0);
 static ASYNC_BIO_DEFERRED_ENQUEUED: AtomicU64 = AtomicU64::new(0);
@@ -611,6 +612,38 @@ pub fn async_bio_stats() -> BlockAsyncStats {
 /// completion is deferred via [`complete_bio_async`].
 pub fn register_block_softirq_raiser(raiser: fn()) {
     BLOCK_SOFTIRQ_RAISER.store(raiser as usize, Ordering::Release);
+}
+
+/// Register the scheduler-aware yield callback invoked by Device Mapper drain
+/// and live-reload admission loops so non-preemptible kernel CPUs never
+/// livelock when a yielding backing filesystem shares the same CPU.
+pub fn register_dm_wait_yield(yield_fn: fn()) {
+    DM_WAIT_YIELD.store(yield_fn as usize, Ordering::Release);
+}
+
+#[cfg(test)]
+pub(crate) fn swap_dm_wait_yield_for_test(raw_fn: usize) -> usize {
+    DM_WAIT_YIELD.swap(raw_fn, Ordering::AcqRel)
+}
+
+#[inline]
+pub(crate) fn dm_wait_yield() {
+    let raw = DM_WAIT_YIELD.load(Ordering::Acquire);
+    if raw != 0 {
+        // SAFETY: Registered exclusively via `register_dm_wait_yield(fn())` (or restored by tests).
+        let yield_fn: fn() = unsafe { core::mem::transmute(raw) };
+        yield_fn();
+    } else {
+        #[cfg(test)]
+        {
+            extern crate std;
+            std::thread::yield_now();
+        }
+        #[cfg(not(test))]
+        {
+            core::hint::spin_loop();
+        }
+    }
 }
 
 #[inline]
