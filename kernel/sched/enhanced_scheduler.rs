@@ -7032,13 +7032,6 @@ impl Scheduler {
                                 settle_mono_ns,
                                 settle_rt_ns,
                             );
-                        } else {
-                            // Refresh cached PI-fallback state on VerifiedContinue so an
-                            // RT reconfiguration that occurred since settlement never leaves
-                            // an obsolete fallback deadline armed on the continuing task (A13-3).
-                            sched_policy::refresh_pi_fallback_exec_state(
-                                old_ref, local_cpu, rt_now_ns,
-                            );
                         }
                         process::set_current_cpu_exec_parked(local_cpu, false);
                     }
