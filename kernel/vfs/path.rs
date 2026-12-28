@@ -285,24 +285,31 @@ pub(crate) struct FsLifecycle {
 /// detached descendants (A-R25-2 / B-R25-2).
 pub(crate) struct DetachOrderHoldGuard {
     lifecycle: Arc<FsLifecycle>,
+    armed: bool,
 }
 
 impl DetachOrderHoldGuard {
     /// Release this ancestor ordering barrier without waking waiters when
     /// protection has already been handed off atomically to `FINALIZING(0)`
     /// under `topology::write()` (avoiding premature waiter wakeup under lock:
-    /// A-R27-2).
+    /// A-R27-2). Clears `armed` so normal destruction releases `self.lifecycle`
+    /// without leaking its `Arc<FsLifecycle>` or `HeapCharge` (A-R28-1).
     #[inline]
-    pub(crate) fn transfer_to_finalizing(self) {
-        self.lifecycle
-            .detach_defer_count
-            .fetch_sub(1, Ordering::AcqRel);
-        core::mem::forget(self);
+    pub(crate) fn transfer_to_finalizing(mut self) {
+        if self.armed {
+            self.armed = false;
+            self.lifecycle
+                .detach_defer_count
+                .fetch_sub(1, Ordering::AcqRel);
+        }
     }
 }
 
 impl Drop for DetachOrderHoldGuard {
     fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
         let prev = self
             .lifecycle
             .detach_defer_count
@@ -426,6 +433,7 @@ impl FsLifecycle {
         self.detach_defer_count.fetch_add(1, Ordering::SeqCst);
         let guard = DetachOrderHoldGuard {
             lifecycle: Arc::clone(self),
+            armed: true,
         };
         if self.attached_owners.load(Ordering::SeqCst) != 0 {
             drop(guard);
@@ -1020,7 +1028,13 @@ const OWNER_GUARD_DETACHED: u8 = 2;
 
 /// RAII logical ownership token attached 1-to-1 to each [`MountState`] and each
 /// `PinnedMountNode`. Never implements infallible `Clone`; acquiring another
-/// logical owner must go through [`FsLifecycle::try_acquire_owner`].
+/// logical owner must go through one of the fallible lifecycle constructors:
+/// - [`FsLifecycle::try_acquire_owner`] for attached/attachable mounts and
+///   `PinnedMountNode`s (`OWNER_GUARD_ATTACHED`),
+/// - [`FsLifecycle::try_acquire_detached_owner`] for synthetic non-attachable
+///   mounts synthesized by `fd_file_handle()` (`OWNER_GUARD_DETACHED`), or
+/// - [`FsLifecycle::try_acquire_owner_in_transaction`] for provisional
+///   multi-mount propagation transactions.
 pub(crate) struct FsOwnerGuard {
     lifecycle: Arc<FsLifecycle>,
     state: core::sync::atomic::AtomicU8,

@@ -896,7 +896,6 @@ struct PreparedDetachLifecycle {
     lifecycle: Arc<path::FsLifecycle>,
     fs_identity: usize,
     fs: Option<Arc<dyn FileSystem>>,
-    fs_weak: alloc::sync::Weak<dyn FileSystem>,
     claimed_finalizer: bool,
     has_descendant: bool,
     order_hold: Option<path::DetachOrderHoldGuard>,
@@ -5206,7 +5205,6 @@ impl Vfs {
                 lifecycle: Arc::clone(lc),
                 fs_identity: path::fs_identity(fs),
                 fs: Some(Arc::clone(fs)),
-                fs_weak: Arc::downgrade(fs),
                 claimed_finalizer: false,
                 has_descendant,
                 order_hold: None,
@@ -10031,22 +10029,20 @@ impl Vfs {
                 } else {
                     loop {
                         if entry.lifecycle.is_pending() {
-                            // Resolve the filesystem BEFORE claiming `PENDING(0)`:
-                            // prefer `self.fs_registry`, falling back to our
-                            // non-pinning `fs_weak` if this lifecycle was
-                            // registered in another `Vfs` instance (e.g. a
-                            // cross-`Vfs` `PinnedMountTree`), preserving strict
-                            // descendant-before-ancestor finalization order
-                            // without holding any strong `Arc` across earlier
-                            // blocking finalizers (A-R26-4 / A-R27-1).
+                            // Verify `self.fs_registry` ownership BEFORE
+                            // claiming `PENDING(0)` so we never claim without a
+                            // live `Arc<dyn FileSystem>` (every mount attached
+                            // into `self` is structurally guaranteed to belong
+                            // to `self.fs_registry` by
+                            // `attach_mount_tree_with_context()`), and drop `fs`
+                            // before any blocking wait (A-R26-4 / A-R28-2).
                             let fs_opt = {
                                 let registry = self.fs_registry.read();
                                 registry
                                     .get(&entry.fs_identity)
                                     .filter(|e| Arc::ptr_eq(&e.lifecycle, &entry.lifecycle))
                                     .map(|e| Arc::clone(&e.fs))
-                            }
-                            .or_else(|| entry.fs_weak.upgrade());
+                            };
                             if let Some(fs) = fs_opt {
                                 match entry.lifecycle.try_claim_pending() {
                                     path::PendingClaim::Claimed => {
@@ -23254,6 +23250,24 @@ impl Vfs {
             .map_err(crate::manager::fs_error_to_syscall)?;
         #[cfg(test)]
         Self::maybe_run_attach_mount_pre_commit_hook();
+        // Enforce VFS registry-ownership compatibility BEFORE acquiring
+        // `topology::write()`: every node in `tree` must belong to
+        // `self.fs_registry` so cross-`Vfs` `PinnedMountTree` attachment can
+        // never pollute `self` with foreign lifecycles or leak foreign registry
+        // entries upon deferred finalization (A-R27-1 / A-R28-2 / A-R28-3).
+        {
+            let nodes_check = tree.nodes.lock();
+            let registry = self.fs_registry.read();
+            for n in nodes_check.as_slice() {
+                let fs_key = path::fs_identity(&n.fs);
+                if !registry
+                    .get(&fs_key)
+                    .is_some_and(|e| Arc::ptr_eq(&e.lifecycle, n.owner.lifecycle()))
+                {
+                    return Err(SyscallError::EINVAL);
+                }
+            }
+        }
         if pre_target.mount.propagation() == crate::path::MOUNT_PROP_SHARED {
             let nodes_check = tree.nodes.lock();
             if nodes_check
@@ -53931,7 +53945,7 @@ mod tests {
             );
             assert!(
                 saw_x_reboot_wait,
-                "shutdown_sync_all_filesystems() MUST enter RebootSyncClaim::Wait on held PENDING(0) ancestor X (C-MINOR-2)"
+                "reboot_sync_one_entry() MUST enter RebootSyncClaim::Wait on held PENDING(0) ancestor X (C-MINOR-2)"
             );
             assert_eq!(
                 x_calls_during_reboot_wait, 0,
@@ -54674,27 +54688,29 @@ mod tests {
             );
         }
 
-        // (38) A-R27-1 / C-MINOR-3: Foreign-registry pending child lifecycle
-        //      (attached via cross-`Vfs` `PinnedMountTree`) MUST still finalize
-        //      strictly before its local ancestor `X` when it transitions to
-        //      `PENDING(0)` mid-detach, leaving both `Vfs` instances' pending
-        //      counters balanced and preventing any duplicate `shutdown_sync()`.
+        // (38) A-R27-1 / A-R28-1 / A-R28-2 / A-R28-3 / C-MAJOR-1 / C-MAJOR-2:
+        //      (a) `attach_mount_tree_with_context()` MUST reject attaching a
+        //          `PinnedMountTree` whose nodes belong to a foreign `Vfs`
+        //          registry with `EINVAL`, preserving the invariant that every
+        //          mounted lifecycle in `self` belongs to `self.fs_registry`
+        //          (zero leaked foreign registry entries, zero orphaned foreign
+        //          descendants). Dropping the unattached tree in `vfs_foreign`
+        //          then drains, reclaims `vfs_foreign.fs_registry`, and expires
+        //          both `Weak<dyn FileSystem>` and `Weak<FsLifecycle>`.
+        //      (b) Idle parent-child `MNT_DETACH` that hands off its pre-acquired
+        //          `DetachOrderHoldGuard` via `transfer_to_finalizing()` MUST
+        //          NOT leak `Arc<FsLifecycle>`: both `Weak<FsLifecycle>` and
+        //          `Weak<dyn FileSystem>` expire once finalization completes.
         {
             const AT_FDCWD: i32 = -100;
-            let vfs_foreign = Arc::try_new(fixture()).expect("alloc r28 38 foreign vfs");
-            let vfs_local = Arc::try_new(fixture()).expect("alloc r28 38 local vfs");
+            let vfs_foreign = Arc::try_new(fixture()).expect("alloc r29 38 foreign vfs");
+            let vfs_local = Arc::try_new(fixture()).expect("alloc r29 38 local vfs");
             let f_ctx = || context_at(&vfs_foreign, "/", "/", 0);
             let l_ctx = || context_at(&vfs_local, "/", "/", 0);
             let f_ns = Arc::clone(f_ctx().mount_namespace());
             let l_ns = Arc::clone(l_ctx().mount_namespace());
             let order_log =
                 Arc::try_new(spin::Mutex::new(alloc::vec::Vec::new())).expect("alloc 38 log");
-            let g_entered =
-                Arc::try_new(core::sync::atomic::AtomicBool::new(false)).expect("alloc 38 g_ent");
-            let g_release =
-                Arc::try_new(core::sync::atomic::AtomicBool::new(false)).expect("alloc 38 g_rel");
-            let g_timed_out =
-                Arc::try_new(core::sync::atomic::AtomicBool::new(false)).expect("alloc 38 g_to");
 
             let fs_c = Arc::try_new(R26GatedFs {
                 inner: RamFs::try_new().expect("38 fs_c"),
@@ -54707,8 +54723,74 @@ mod tests {
                 eio_first: false,
             })
             .expect("alloc 38 fs_c");
+            let fs_c_dyn = Arc::clone(&fs_c) as Arc<dyn FileSystem>;
+            let c_key = path::fs_identity(&fs_c_dyn);
+            let c_fs_weak = Arc::downgrade(&fs_c_dyn);
+            drop(fs_c_dyn);
+
+            vfs_foreign
+                .create_trusted("/f_c", FileMode::directory(0o755))
+                .expect("mkdir 38 f_c");
+            vfs_foreign
+                .mount_in_namespace(&f_ns, "/f_c", Arc::clone(&fs_c) as Arc<dyn FileSystem>)
+                .expect("mount 38 C on foreign");
+            let c_lc_weak = {
+                let m = vfs_foreign
+                    .lookup_using("/f_c", ResolveFlags::empty(), FinalLink::Follow, &f_ctx())
+                    .expect("lookup 38 C")
+                    .mount;
+                Arc::downgrade(m.lifecycle())
+            };
+            let tree_c = vfs_foreign
+                .clone_mount_tree_with_context(&f_ctx(), AT_FDCWD, Some("/f_c"), true, false, false)
+                .expect("clone 38 C");
+            vfs_foreign
+                .umount2_syscall_with_context("/f_c", 0, true, Some(f_ctx()))
+                .expect("umount 38 /f_c from foreign");
+
+            vfs_local
+                .create_trusted("/r29_for", FileMode::directory(0o755))
+                .expect("mkdir 38 local");
+            assert_eq!(
+                vfs_local.attach_mount_tree_with_context(
+                    &l_ctx(),
+                    &tree_c,
+                    AT_FDCWD,
+                    Some("/r29_for"),
+                    true,
+                    false,
+                    None,
+                ),
+                Err(kernel_core::SyscallError::EINVAL),
+                "cross-VFS PinnedMountTree attachment MUST fail closed with EINVAL (A-R28-2 / A-R28-3)"
+            );
+            assert!(
+                vfs_foreign.fs_registry.read().contains_key(&c_key),
+                "rejected foreign attach must leave originating registry entry intact"
+            );
+            drop(tree_c);
+            vfs_foreign.drain_pending_fs_shutdowns();
+            assert_eq!(fs_c.calls.load(Ordering::Acquire), 1);
+            assert!(!vfs_foreign.has_pending_fs_shutdowns());
+            assert!(
+                !vfs_foreign.fs_registry.read().contains_key(&c_key),
+                "originating registry MUST reclaim finalized entry C"
+            );
+            drop(fs_c);
+            assert!(
+                c_fs_weak.upgrade().is_none(),
+                "finalized foreign filesystem Arc must expire once external handle drops"
+            );
+            assert!(
+                c_lc_weak.upgrade().is_none(),
+                "finalized foreign FsLifecycle Arc must expire once registry reclaims it"
+            );
+
+            // (38b) A-R28-1 / B-R28-1 / C-MAJOR-1: Idle ancestor-descendant
+            //       `MNT_DETACH` transferring `DetachOrderHoldGuard` via
+            //       `transfer_to_finalizing()` MUST NOT leak `Arc<FsLifecycle>`.
             let fs_x = Arc::try_new(R26GatedFs {
-                inner: RamFs::try_new().expect("38 fs_x"),
+                inner: RamFs::try_new().expect("38b fs_x"),
                 tag: "X",
                 log: Arc::clone(&order_log),
                 calls: core::sync::atomic::AtomicUsize::new(0),
@@ -54717,172 +54799,65 @@ mod tests {
                 timed_out: None,
                 eio_first: false,
             })
-            .expect("alloc 38 fs_x");
-            let fs_g = Arc::try_new(R26GatedFs {
-                inner: RamFs::try_new().expect("38 fs_g"),
-                tag: "G",
+            .expect("alloc 38b fs_x");
+            let fs_y = Arc::try_new(R26GatedFs {
+                inner: RamFs::try_new().expect("38b fs_y"),
+                tag: "Y",
                 log: Arc::clone(&order_log),
                 calls: core::sync::atomic::AtomicUsize::new(0),
-                entered: Some(Arc::clone(&g_entered)),
-                release: Some(Arc::clone(&g_release)),
-                timed_out: Some(Arc::clone(&g_timed_out)),
+                entered: None,
+                release: None,
+                timed_out: None,
                 eio_first: false,
             })
-            .expect("alloc 38 fs_g");
+            .expect("alloc 38b fs_y");
+            let fs_x_dyn = Arc::clone(&fs_x) as Arc<dyn FileSystem>;
+            let x_key = path::fs_identity(&fs_x_dyn);
+            let x_fs_weak = Arc::downgrade(&fs_x_dyn);
+            drop(fs_x_dyn);
 
-            // Mount C in `vfs_foreign`, clone into a detached tree, then
-            // unmount from `vfs_foreign` so `C` is registered ONLY in
-            // `vfs_foreign.fs_registry`.
-            vfs_foreign
-                .create_trusted("/f_c", FileMode::directory(0o755))
-                .expect("mkdir 38 f_c");
-            vfs_foreign
-                .mount_in_namespace(&f_ns, "/f_c", Arc::clone(&fs_c) as Arc<dyn FileSystem>)
-                .expect("mount 38 C on foreign");
-            vfs_foreign
-                .create_trusted("/f_c/pin", FileMode::regular(0o644))
-                .expect("create 38 f_c/pin");
-            vfs_foreign
-                .create_trusted("/f_c/g", FileMode::directory(0o755))
-                .expect("mkdir 38 f_c/g");
-            let tree_c = vfs_foreign
-                .clone_mount_tree_with_context(&f_ctx(), AT_FDCWD, Some("/f_c"), true, false, false)
-                .expect("clone 38 C");
-            vfs_foreign
-                .umount2_syscall_with_context("/f_c", 0, true, Some(f_ctx()))
-                .expect("umount 38 /f_c from foreign");
-
-            // Attach foreign-owned C beneath local ancestor X in `vfs_local`,
-            // mount blocking grandchild G under C, and open an FD on C so C is
-            // non-idle when `MNT_DETACH /r28_for/x` starts.
-            for d in ["/r28_for", "/r28_for/x"] {
+            for d in ["/r29_reclaim", "/r29_reclaim/x"] {
                 vfs_local
                     .create_trusted(d, FileMode::directory(0o755))
-                    .expect("mkdir 38 local");
+                    .expect("mkdir 38b");
             }
             vfs_local
-                .mount_in_namespace(
-                    &l_ns,
-                    "/r28_for/x",
-                    Arc::clone(&fs_x) as Arc<dyn FileSystem>,
-                )
-                .expect("mount 38 X on local");
+                .mount_in_namespace(&l_ns, "/r29_reclaim/x", fs_x as Arc<dyn FileSystem>)
+                .expect("mount 38b X");
             vfs_local
-                .create_trusted("/r28_for/x/c", FileMode::directory(0o755))
-                .expect("mkdir 38 x/c");
+                .create_trusted("/r29_reclaim/x/y", FileMode::directory(0o755))
+                .expect("mkdir 38b X/y");
             vfs_local
-                .attach_mount_tree_with_context(
-                    &l_ctx(),
-                    &tree_c,
-                    AT_FDCWD,
-                    Some("/r28_for/x/c"),
-                    true,
-                    false,
-                    None,
-                )
-                .expect("attach 38 foreign C into local");
-            drop(tree_c);
-            vfs_local
-                .mount_in_namespace(
-                    &l_ns,
-                    "/r28_for/x/c/g",
-                    Arc::clone(&fs_g) as Arc<dyn FileSystem>,
-                )
-                .expect("mount 38 G on local");
-
-            let x_lc = Arc::clone(
-                vfs_local
+                .mount_in_namespace(&l_ns, "/r29_reclaim/x/y", fs_y as Arc<dyn FileSystem>)
+                .expect("mount 38b Y");
+            let x_lc_weak = {
+                let m = vfs_local
                     .lookup_using(
-                        "/r28_for/x",
+                        "/r29_reclaim/x",
                         ResolveFlags::empty(),
                         FinalLink::Follow,
                         &l_ctx(),
                     )
-                    .expect("lookup 38 X")
-                    .mount
-                    .lifecycle(),
-            );
-            let c_lc = Arc::clone(
-                vfs_local
-                    .lookup_using(
-                        "/r28_for/x/c",
-                        ResolveFlags::empty(),
-                        FinalLink::Follow,
-                        &l_ctx(),
-                    )
-                    .expect("lookup 38 C")
-                    .mount
-                    .lifecycle(),
-            );
-            let g_lc = Arc::clone(
-                vfs_local
-                    .lookup_using(
-                        "/r28_for/x/c/g",
-                        ResolveFlags::empty(),
-                        FinalLink::Follow,
-                        &l_ctx(),
-                    )
-                    .expect("lookup 38 G")
-                    .mount
-                    .lifecycle(),
-            );
-            let c_pin = vfs_local
-                .open_trusted("/r28_for/x/c/pin", OpenFlags::new(OpenFlags::O_RDONLY), 0)
-                .expect("open 38 C/pin");
-
-            let vfs_det = Arc::clone(&vfs_local);
-            let ctx_det = l_ctx();
-            let det_handle = std::thread::spawn(move || {
-                vfs_det.umount2_syscall_with_context(
-                    "/r28_for/x",
-                    MNT_DETACH_R26,
-                    true,
-                    Some(ctx_det),
-                )
-            });
-
-            let dl = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            let mut saw_g = false;
-            while std::time::Instant::now() < dl {
-                if g_entered.load(Ordering::Acquire) {
-                    saw_g = true;
-                    break;
-                }
-                std::thread::yield_now();
-            }
-            // Close C's FD while G is blocked so foreign-owned C transitions
-            // to PENDING(0) before `MNT_DETACH` advances past G.
-            drop(c_pin);
-            let c_pending_while_g_blocked = saw_g && c_lc.is_pending();
-            g_release.store(true, Ordering::Release);
-            // lint-fallible: INFALLIBLE-OK(std::thread::JoinHandle::join in host test)
-            let det_res = det_handle.join().expect("join 38 detach");
-
-            assert!(saw_g, "38 grandchild G must enter shutdown_sync()");
+                    .expect("lookup 38b X")
+                    .mount;
+                Arc::downgrade(m.lifecycle())
+            };
+            vfs_local
+                .umount2_syscall_with_context("/r29_reclaim/x", MNT_DETACH_R26, true, Some(l_ctx()))
+                .expect("MNT_DETACH /r29_reclaim/x");
             assert!(
-                !g_timed_out.load(Ordering::Acquire),
-                "38 G gate must not time out"
+                !vfs_local.fs_registry.read().contains_key(&x_key),
+                "reclaimed idle ancestor X must be removed from fs_registry"
             );
             assert!(
-                c_pending_while_g_blocked,
-                "closing C's FD while G is blocked must leave foreign-owned C PENDING(0)"
+                x_fs_weak.upgrade().is_none(),
+                "idle ancestor filesystem Arc must expire after MNT_DETACH"
             );
-            det_res.expect("MNT_DETACH /r28_for/x must succeed");
-            assert!(g_lc.is_finalized() && c_lc.is_finalized() && x_lc.is_finalized());
-            assert_eq!(
-                order_log.lock().as_slice(),
-                &["G", "C", "X"],
-                "foreign-registered pending child C MUST finalize strictly after G and strictly before local ancestor X (A-R27-1)"
+            assert!(
+                x_lc_weak.upgrade().is_none(),
+                "transfer_to_finalizing() MUST NOT leak Arc<FsLifecycle> on idle ancestor detach (A-R28-1 / C-MAJOR-1)"
             );
-            assert!(!vfs_local.has_pending_fs_shutdowns());
-            assert!(!vfs_foreign.has_pending_fs_shutdowns());
-            vfs_foreign.drain_pending_fs_shutdowns();
-            vfs_foreign.shutdown_sync_all_filesystems();
-            assert_eq!(
-                fs_c.calls.load(Ordering::Acquire),
-                1,
-                "foreign VFS drain/reboot must NOT double-finalize C"
-            );
+            assert_eq!(order_log.lock().as_slice(), &["C", "Y", "X"]);
         }
     }
 }
