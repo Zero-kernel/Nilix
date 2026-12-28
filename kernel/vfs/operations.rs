@@ -7521,7 +7521,7 @@ impl Vfs {
                 let _topo = crate::topology::read();
                 let view = table.view.read();
                 context.revalidate()?;
-                let mut locks = path::ViewLock::BorrowedRejectBlocking(&view);
+                let mut locks = path::ViewLock::BorrowedRejectBlocking(&view, FsError::PermDenied);
                 let res = path::resolve_at_with_parent_opt_locks(
                     &context,
                     &mut locks,
@@ -9630,7 +9630,41 @@ impl Vfs {
         };
         let mut force_preflight = false;
         loop {
-            let preflight = if !force_preflight
+            let preflight = if expected_inode.is_some() {
+                // Identity-checked unlink (coredump cleanup) requires atomic
+                // `(fs_id, ino)` verification under the topology write lock
+                // and MUST NOT issue blocking userspace-FS RPCs (FUSE_GETATTR /
+                // FUSE_LOOKUP / FUSE_UNLINK) during parent traversal or stat.
+                if lsm::is_permissive_noop() {
+                    None
+                } else {
+                    let table = self.ensure_namespace_table(context.mount_namespace())?;
+                    let (parent, name, victim, _, touched_blocking) = {
+                        let _topo = crate::topology::read();
+                        let view = table.view.read();
+                        context.revalidate()?;
+                        let mut locks =
+                            path::ViewLock::BorrowedRejectBlocking(&view, FsError::NotSupported);
+                        plan_locks(&mut locks)?
+                    };
+                    if must_dir == Some(true) {
+                        lsm::hook_file_rmdir(
+                            &context.subject,
+                            parent.inode.ino(),
+                            hash_path(&name),
+                        )
+                        .map_err(|_| FsError::PermDenied)?;
+                    } else {
+                        lsm::hook_file_unlink(
+                            &context.subject,
+                            parent.inode.ino(),
+                            hash_path(&name),
+                        )
+                        .map_err(|_| FsError::PermDenied)?;
+                    }
+                    Some((parent, name, victim, touched_blocking))
+                }
+            } else if !force_preflight
                 && lsm::is_permissive_noop()
                 && !crate::fuse::has_active_fuse_mounts()
             {
@@ -9725,11 +9759,19 @@ impl Vfs {
                     (current, name, current_victim)
                 }
                 preflight => {
-                    let mut borrowed = path::ViewLock::Borrowed(&view);
+                    let mut borrowed = if expected_inode.is_some() {
+                        path::ViewLock::BorrowedRejectBlocking(&view, FsError::NotSupported)
+                    } else {
+                        path::ViewLock::Borrowed(&view)
+                    };
                     let (current, current_name, current_victim, _, _) =
                         match plan_locks(&mut borrowed) {
                             Ok(v) => v,
-                            Err(FsError::Again) if preflight.is_none() && !force_preflight => {
+                            Err(FsError::Again)
+                                if preflight.is_none()
+                                    && !force_preflight
+                                    && expected_inode.is_none() =>
+                            {
                                 drop(borrowed);
                                 drop(view);
                                 drop(mutation);

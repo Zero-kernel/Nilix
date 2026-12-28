@@ -19590,9 +19590,7 @@ pub fn restore_or_release_ptrace_transfer(original_tid: ProcessId, transfer: Ptr
                                 ProcessState::Zombie | ProcessState::Terminated
                             )
                         {
-                            record_deferred_sigkill_locked(&mut orig);
-                            fatal =
-                                request_process_exit_locked(&mut orig, 128 + 9, crate::get_ticks());
+                            fatal = request_deferred_sigkill_locked(&mut orig, crate::get_ticks());
                         }
                     }
                 }
@@ -19620,8 +19618,7 @@ pub fn restore_or_release_ptrace_transfer(original_tid: ProcessId, transfer: Ptr
                 && !orig.teardown_done.load(Ordering::Acquire)
                 && !matches!(orig.state, ProcessState::Zombie | ProcessState::Terminated)
             {
-                record_deferred_sigkill_locked(&mut orig);
-                fatal = request_process_exit_locked(&mut orig, 128 + 9, crate::get_ticks());
+                fatal = request_deferred_sigkill_locked(&mut orig, crate::get_ticks());
             }
         }
         let _ = finish_process_exit_request(fatal);
@@ -20067,9 +20064,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
                         proc.ptrace_siginfo_uid_pending = false;
                         dec_active_ptrace_count();
                         if (transfer.options & PTRACE_O_EXITKILL_BIT) != 0 {
-                            record_deferred_sigkill_locked(&mut proc);
-                            fatal =
-                                request_process_exit_locked(&mut proc, 128 + 9, crate::get_ticks());
+                            fatal = request_deferred_sigkill_locked(&mut proc, crate::get_ticks());
                         }
                     }
                 }
@@ -20081,8 +20076,7 @@ pub fn take_exec_handoff(process: &ProcessArc) -> Option<TakenExecHandoff> {
             if (transfer.options & PTRACE_O_EXITKILL_BIT) != 0 {
                 let fatal = {
                     let mut proc = process.lock();
-                    record_deferred_sigkill_locked(&mut proc);
-                    request_process_exit_locked(&mut proc, 128 + 9, crate::get_ticks())
+                    request_deferred_sigkill_locked(&mut proc, crate::get_ticks())
                 };
                 let _ = finish_process_exit_request(fatal);
             }
@@ -23275,6 +23269,20 @@ pub(crate) fn record_deferred_sigkill_locked(proc: &mut Process) {
         proc.term_sig = sigkill;
     }
     proc.thread_group.record_term_sig_if_unset(sigkill as u32);
+}
+
+/// Post a deferred `SIGKILL` exit request and publish `SIGKILL` signal-death
+/// metadata ONLY when `request_process_exit_locked()` accepted the request
+/// (`!= FatalExitPost::None`), so a late `PTRACE_KILL` / `PTRACE_O_EXITKILL`
+/// arriving after `claim_exit_locked()` can never mutate an already-claimed
+/// ordinary exit's local or `ThreadGroup::group_term_outcome` metadata.
+#[inline]
+pub(crate) fn request_deferred_sigkill_locked(proc: &mut Process, now_tick: u64) -> FatalExitPost {
+    let post = request_process_exit_locked(proc, 128 + 9, now_tick);
+    if post != FatalExitPost::None {
+        record_deferred_sigkill_locked(proc);
+    }
+    post
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32692,11 +32700,10 @@ fn detach_ptrace_tracees_on_tracer_exit(tracer_pid: ProcessId, tracer_generation
                     proc.ptrace_stopped = false;
                     // PTRACE_O_EXITKILL terminates the entire tracee thread group
                     // (matching ordinary SIGKILL group-fatal semantics) and
-                    // publishes SIGKILL into `ThreadGroup::group_term_outcome`.
-                    record_deferred_sigkill_locked(&mut proc);
-                    // Signal 9 (SIGKILL) fatal exit encoding (128 + 9 = 137).
+                    // publishes SIGKILL into `ThreadGroup::group_term_outcome`
+                    // strictly when the exit request is accepted.
                     fatal_post =
-                        fatal_post.merge(request_process_exit_locked(&mut proc, 128 + 9, now_tick));
+                        fatal_post.merge(request_deferred_sigkill_locked(&mut proc, now_tick));
                 } else {
                     if was_forced_tf {
                         const RFLAGS_TF_BIT: u64 = 1 << 8;
@@ -39999,8 +40006,14 @@ mod cap_clone_reconcile_tests {
             // even after `maybe_deliver_ptrace_exit_event()` restores local
             // `term_sig = 31` (leaving `group_fatal = true`), folding the member
             // exit MUST preserve the tracer's SIGKILL (9) as the group's winning
-            // fatal signal and wait/accounting status.
-            let [pid_pt_lead, pid_pt_sib] = reserve_test_pids::<2>();
+            // fatal signal and wait/accounting status. Use isolated synthetic
+            // PIDs (matching `pid_ns1..pid_u137` above) with `EmergencyPidGuard`
+            // so zero `PROCESS_TABLE` slots or emergency bits leak.
+            let pid_pt_lead = PID_MAX - 104;
+            let pid_pt_sib = PID_MAX - 105;
+            let pid_claimed = PID_MAX - 106;
+            let _g4 = EmergencyPidGuard::capture(pid_pt_lead);
+            let _g5 = EmergencyPidGuard::capture(pid_claimed);
             let mut pt_leader =
                 Process::new(pid_pt_lead, 1, alloc::string::String::from("ptl"), 10);
             pt_leader.tgid = pid_pt_lead;
@@ -40016,10 +40029,11 @@ mod cap_clone_reconcile_tests {
             let saved_term_sig = pt_leader.term_sig;
             let saved_core_dumped = pt_leader.core_dumped;
             // Step 3: tracer issues `PTRACE_KILL` / `PTRACE_O_EXITKILL` via
-            // `record_deferred_sigkill_locked`, setting `group_fatal = true`
-            // and publishing SIGKILL (9) into `group_term_outcome`.
-            record_deferred_sigkill_locked(&mut pt_leader);
-            let _ = request_process_exit_locked(&mut pt_leader, 128 + 9, 1);
+            // `request_deferred_sigkill_locked` while teardown is not yet claimed:
+            // request is accepted, sets `group_fatal = true`, and publishes
+            // SIGKILL (9) into `group_term_outcome`.
+            let pt_post = request_deferred_sigkill_locked(&mut pt_leader, 1);
+            assert!(pt_post != FatalExitPost::None);
             // Step 4: `maybe_deliver_ptrace_exit_event()` restores saved local
             // status while leaving `group_fatal` intact.
             pt_leader.term_sig = saved_term_sig;
@@ -40040,6 +40054,30 @@ mod cap_clone_reconcile_tests {
                 Some(128 + 31)
             );
             assert_ne!(pt_leader.thread_group.acct_flags() & crate::acct::AXSIG, 0);
+
+            // Late `PTRACE_KILL` / `PTRACE_O_EXITKILL` arriving AFTER ordinary
+            // `exit(0)` has already claimed teardown (`teardown_claimed == true`):
+            // `request_deferred_sigkill_locked` MUST reject the request and leave
+            // local `group_fatal`, `term_sig`, and `group_term_outcome` untouched.
+            let mut claimed_exit =
+                Process::new(pid_claimed, 1, alloc::string::String::from("clm"), 10);
+            claimed_exit.tgid = pid_claimed;
+            assert!(claim_exit_locked(&mut claimed_exit));
+            assert_eq!(
+                request_deferred_sigkill_locked(&mut claimed_exit, 1),
+                FatalExitPost::None,
+                "late tracer kill after claim_exit_locked must be rejected"
+            );
+            assert!(!claimed_exit.group_fatal);
+            assert_eq!(claimed_exit.term_sig, 0);
+            assert_eq!(claimed_exit.thread_group.coredump_outcome(), (0, false));
+            fold_member_exit_signal_and_leader_locked(&claimed_exit, pid_claimed, 0, true);
+            assert_eq!(claimed_exit.thread_group.coredump_outcome(), (0, false));
+            assert_eq!(claimed_exit.thread_group.acct_leader_wait_status(), Some(0));
+            assert_eq!(
+                claimed_exit.thread_group.acct_flags() & crate::acct::AXSIG,
+                0
+            );
 
             let mut user_137 = Process::new(pid_u137, 1, alloc::string::String::from("u137"), 10);
             let post2 = request_process_exit_locked(&mut user_137, 137, 1);

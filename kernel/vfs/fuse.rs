@@ -3507,11 +3507,15 @@ mod tests {
         let ch = dev.channel();
         let fs = FuseFs::mount(ch, FuseMountOptions::default()).expect("mount fuse");
 
+        let total_post_init_rpcs = StdArc::new(AtomicUsize::new(0));
+        let getattr_cnt = StdArc::new(AtomicUsize::new(0));
         let unlink_cnt = StdArc::new(AtomicUsize::new(0));
         let lookup_cnt = StdArc::new(AtomicUsize::new(0));
         let file_exists = StdArc::new(AtomicBool::new(true));
         let stop = StdArc::new(AtomicBool::new(false));
 
+        let d_total = total_post_init_rpcs.clone();
+        let d_getattr = getattr_cnt.clone();
         let d_unlink = unlink_cnt.clone();
         let d_lookup = lookup_cnt.clone();
         let d_exists = file_exists.clone();
@@ -3537,6 +3541,10 @@ mod tests {
                                 let _ = dev.write(&reply);
                             }
                             FUSE_GETATTR => {
+                                // lint-fetch-add: allow (test rpc counters)
+                                d_total.fetch_add(1, Ordering::SeqCst);
+                                // lint-fetch-add: allow (test getattr counter)
+                                d_getattr.fetch_add(1, Ordering::SeqCst);
                                 let attr = if nodeid == FUSE_ROOT_ID {
                                     make_fuse_attr(FUSE_ROOT_ID, 0, 0o040755)
                                 } else {
@@ -3548,6 +3556,8 @@ mod tests {
                                 let _ = dev.write(&reply);
                             }
                             FUSE_LOOKUP => {
+                                // lint-fetch-add: allow (test rpc counters)
+                                d_total.fetch_add(1, Ordering::SeqCst);
                                 // lint-fetch-add: allow (test lookup counter)
                                 d_lookup.fetch_add(1, Ordering::SeqCst);
                                 if d_exists.load(Ordering::Acquire) {
@@ -3563,6 +3573,8 @@ mod tests {
                                 }
                             }
                             FUSE_UNLINK => {
+                                // lint-fetch-add: allow (test rpc counters)
+                                d_total.fetch_add(1, Ordering::SeqCst);
                                 // lint-fetch-add: allow (test unlink counter)
                                 d_unlink.fetch_add(1, Ordering::SeqCst);
                                 d_exists.store(false, Ordering::Release);
@@ -3570,6 +3582,8 @@ mod tests {
                                 let _ = dev.write(&reply);
                             }
                             _ => {
+                                // lint-fetch-add: allow (test rpc counters)
+                                d_total.fetch_add(1, Ordering::SeqCst);
                                 let reply = make_test_reply(unique, 0, &[]);
                                 let _ = dev.write(&reply);
                             }
@@ -3603,29 +3617,41 @@ mod tests {
             handle: Some(daemon),
         };
 
+        // Also mount a completely unresponsive (hung) FUSE filesystem whose
+        // daemon never replies to any request, proving identity-checked cleanup
+        // never stalls waiting on userspace.
+        let hung_dev = FuseDevEndpoint::open_new().expect("open hung /dev/fuse");
+        let hung_fs =
+            FuseFs::mount(hung_dev.channel(), FuseMountOptions::default()).expect("mount hung");
+
         let vfs = crate::manager::Vfs::new();
         let root_ns = &*kernel_core::ROOT_MNT_NAMESPACE;
         let root_fs = crate::ramfs::RamFs::try_new().expect("root ramfs");
         let root_dir = root_fs.root_inode();
         vfs.mount_in_namespace(root_ns, "/", root_fs.clone())
             .expect("mount root");
-        let _ = root_fs
-            .create(
-                &root_dir,
-                "fuse",
-                FileMode::directory(0o755),
-                &crate::topology::write().setup(0, 0),
-            )
-            .expect("mkdir /fuse");
+        {
+            let topo = crate::topology::write();
+            let setup = topo.setup(0, 0);
+            let _ = root_fs
+                .create(&root_dir, "fuse", FileMode::directory(0o755), &setup)
+                .expect("mkdir /fuse");
+            let _ = root_fs
+                .create(&root_dir, "hung_fuse", FileMode::directory(0o755), &setup)
+                .expect("mkdir /hung_fuse");
+        }
         drop(root_dir);
         let fuse_fs_id = fs.fs_id();
+        let hung_fs_id = hung_fs.fs_id();
         vfs.mount_in_namespace(root_ns, "/fuse", fs.clone())
             .expect("mount fuse");
+        vfs.mount_in_namespace(root_ns, "/hung_fuse", hung_fs.clone())
+            .expect("mount hung fuse");
 
         // Identity-checked coredump cleanup on FUSE MUST fail closed with
-        // `NotSupported` without issuing FUSE_LOOKUP/FUSE_UNLINK RPCs,
-        // preserving the replacement file (REPL_INO = 99) regardless of whether
-        // the caller passed the original inode (42) or even the replacement's inode (99).
+        // `NotSupported` BEFORE issuing ANY FUSE RPC (FUSE_GETATTR, FUSE_LOOKUP,
+        // or FUSE_UNLINK) — for direct root children, nested subdirectories,
+        // mismatched or matching inodes, and completely hung daemons.
         let ctx1 = vfs.trusted_context(root_ns).expect("ctx 1");
         assert_eq!(
             vfs.unlink_if_same_inode_with_context("/fuse/core.123", fuse_fs_id, ORIG_INO, ctx1),
@@ -3637,6 +3663,49 @@ mod tests {
             vfs.unlink_if_same_inode_with_context("/fuse/core.123", fuse_fs_id, REPL_INO, ctx2),
             Err(FsError::NotSupported),
             "identity-checked unlink on FUSE must fail closed even for matching inode (non-atomic RPC)"
+        );
+        let ctx3 = vfs.trusted_context(root_ns).expect("ctx 3");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context(
+                "/fuse/subdir/core.123",
+                fuse_fs_id,
+                ORIG_INO,
+                ctx3
+            ),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on nested FUSE path must fail closed before lookup/stat"
+        );
+        let ctx4 = vfs.trusted_context(root_ns).expect("ctx 4");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context(
+                "/hung_fuse/core.123",
+                hung_fs_id,
+                ORIG_INO,
+                ctx4
+            ),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on hung FUSE root child must not block"
+        );
+        let ctx5 = vfs.trusted_context(root_ns).expect("ctx 5");
+        assert_eq!(
+            vfs.unlink_if_same_inode_with_context(
+                "/hung_fuse/subdir/core.123",
+                hung_fs_id,
+                ORIG_INO,
+                ctx5
+            ),
+            Err(FsError::NotSupported),
+            "identity-checked unlink on hung nested FUSE path must not block"
+        );
+        assert_eq!(
+            total_post_init_rpcs.load(Ordering::SeqCst),
+            0,
+            "identity-checked unlink must issue ZERO post-init FUSE RPCs"
+        );
+        assert_eq!(
+            getattr_cnt.load(Ordering::SeqCst),
+            0,
+            "identity-checked unlink must never emit FUSE_GETATTR"
         );
         assert_eq!(
             unlink_cnt.load(Ordering::SeqCst),
@@ -3659,7 +3728,7 @@ mod tests {
         assert_eq!(unlink_cnt.load(Ordering::SeqCst), 1);
         assert!(!file_exists.load(Ordering::Acquire));
 
-        drop((vfs, fs));
+        drop((vfs, fs, hung_fs, hung_dev));
     }
 }
 

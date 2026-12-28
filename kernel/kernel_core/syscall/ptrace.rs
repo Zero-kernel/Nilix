@@ -4258,10 +4258,8 @@ pub(crate) fn prepare_child_ptrace_auto_attach(
                     child.ptrace_siginfo_uid_pending = false;
                     dec_active_ptrace_count();
                     if (options as u64 & PTRACE_O_EXITKILL) != 0 {
-                        crate::process::record_deferred_sigkill_locked(&mut child);
-                        let _ = crate::process::request_process_exit_locked(
+                        let _ = crate::process::request_deferred_sigkill_locked(
                             &mut child,
-                            128 + 9,
                             crate::get_ticks(),
                         );
                     }
@@ -5977,12 +5975,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     t.ptrace_injected_sig = None;
                     t.ptrace_injected_siginfo = None;
                     t.ptrace_deferred_sig = None;
-                    crate::process::record_deferred_sigkill_locked(&mut t);
-                    fatal = crate::process::request_process_exit_locked(
-                        &mut t,
-                        128 + 9,
-                        crate::get_ticks(),
-                    );
+                    fatal =
+                        crate::process::request_deferred_sigkill_locked(&mut t, crate::get_ticks());
                 }
                 let mut queued_interrupt = false;
                 if is_detach {
@@ -6080,12 +6074,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_injected_sig = None;
                 t.ptrace_injected_siginfo = None;
                 t.ptrace_deferred_sig = None;
-                crate::process::record_deferred_sigkill_locked(&mut t);
-                let fatal = crate::process::request_process_exit_locked(
-                    &mut t,
-                    128 + 9,
-                    crate::get_ticks(),
-                );
+                let fatal =
+                    crate::process::request_deferred_sigkill_locked(&mut t, crate::get_ticks());
                 let kick = crate::process::resume_ptrace_stop_locked(&mut t, t_pid, t_gen);
                 (kick, fatal)
             };
@@ -9078,6 +9068,9 @@ mod ptrace_tests {
         }
 
         let [pid] = crate::process::reserve_test_pids::<1>();
+        // Install slot and emergency-bitmap cleanup guards IMMEDIATELY so any
+        // subsequent allocation failure cannot strand the reserved slot.
+        let _slot_guard = OwnedSlotGuard(pid);
         let _emerg_guard = EmergencyPidGuard {
             pid,
             was_set: crate::process::is_emergency_alloc_pid(pid),
@@ -9087,11 +9080,11 @@ mod ptrace_tests {
             let mut p = task.lock();
             p.ptrace_injected_sig = Some(Signal::SIGSTOP);
         }
-        {
+        let prev_placeholder = {
             let mut table = crate::process::PROCESS_TABLE.lock();
-            table[pid] = Some(Arc::clone(&task));
-        }
-        let _slot_guard = OwnedSlotGuard(pid);
+            table[pid].replace(Arc::clone(&task))
+        };
+        drop(prev_placeholder);
         let _pid_guard = CurrentPidGuard(current_pid());
         crate::process::set_current_pid(Some(pid));
 
@@ -9105,8 +9098,7 @@ mod ptrace_tests {
             {
                 if let Some(proc_arc) = get_process(stopped_pid) {
                     let mut p = proc_arc.lock();
-                    crate::process::record_deferred_sigkill_locked(&mut p);
-                    let _ = crate::process::request_process_exit_locked(&mut p, 128 + 9, 1);
+                    let _ = crate::process::request_deferred_sigkill_locked(&mut p, 1);
                 }
             }
         }
