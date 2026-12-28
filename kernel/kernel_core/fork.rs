@@ -81,8 +81,10 @@ pub enum ForkError {
     InvalidCloneParent,
     /// `CLONE_INTO_CGROUP` target cgroup was deleted or does not exist.
     CgroupNotFound,
-    /// Target cgroup was killed (`cgroup.kill`) or the parent received a fatal
-    /// kill before the child could be committed to the scheduler.
+    /// Calling parent received a fatal kill signal before child commit (`EINTR`).
+    ParentKilled,
+    /// Target cgroup had an active `cgroup.kill` that did not drain within the
+    /// bounded attach-serialization spin budget (`EAGAIN`).
     CgroupKilled,
     /// `clone3(set_tid)` requested a PID that is already in use.
     PidAlreadyExists,
@@ -631,6 +633,47 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         _ => ForkError::ProcessCreationFailed,
     })?;
 
+    // Helper to clean up an unscheduled child after publication with zero
+    // deallocation under parent PCB locks and complete waiter notifications
+    // for the original, reparented, final, and auto-attached tracer groups.
+    let cleanup_and_wake_parents =
+        |actual_parent_pid: ProcessId,
+         target_cgroup_id: Option<u64>,
+         rolled_back_tracer_group: Option<Arc<crate::process::ThreadGroup>>| {
+            if let Some(cg_id) = target_cgroup_id {
+                crate::cgroup::detach_task_by_id(cg_id, child_pid as u64);
+            }
+            // `cleanup_partial_child` atomically unlinks `child_pid` from its final
+            // live parent under `PROCESS_TABLE.lock()` via `remove_child_defer_reclaim`
+            // (dropping any retired backing outside locks).
+            let final_ppid = cleanup_partial_child(child_pid);
+            if final_ppid == 0 {
+                let retired_actual = if actual_parent_pid == parent_pid {
+                    parent_process.lock().remove_child_defer_reclaim(child_pid)
+                } else {
+                    get_process(actual_parent_pid)
+                        .and_then(|p| p.lock().remove_child_defer_reclaim(child_pid))
+                };
+                drop(retired_actual);
+                if actual_parent_pid != parent_pid {
+                    let retired_orig = parent_process.lock().remove_child_defer_reclaim(child_pid);
+                    drop(retired_orig);
+                }
+            }
+            if final_ppid != 0 {
+                crate::process::wake_parent_for_restored_wait_event(final_ppid, child_pid);
+            }
+            if actual_parent_pid != 0 && actual_parent_pid != final_ppid {
+                crate::process::wake_parent_for_restored_wait_event(actual_parent_pid, child_pid);
+            }
+            if parent_pid != 0 && parent_pid != final_ppid && parent_pid != actual_parent_pid {
+                crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+            }
+            if let Some(ref tracer_group) = rolled_back_tracer_group {
+                crate::process::wake_thread_group_for_restored_wait_event(tracer_group, child_pid);
+            }
+        };
+
     // PREPARE: policy, PID-namespace visibility, and scheduler placement
     // inputs are snapshotted in ONE parent PCB lock before any cgroup charge or
     // page-table mutation.
@@ -648,19 +691,16 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     if let Some(uid) = child_host_uid {
         let owner = Arc::clone(&child_process.lock().thread_group.heap_owner);
         if owner.try_rebind_host_uid(uid).is_err() {
-            parent_process.lock().remove_child(child_pid);
-            cleanup_partial_child(child_pid);
+            cleanup_and_wake_parents(parent_pid, None, None);
             return Err(ForkError::CredentialBusy);
         }
     }
     let Some(parent_view_pid) = parent_view_pid else {
-        parent_process.lock().remove_child(child_pid);
-        cleanup_partial_child(child_pid);
+        cleanup_and_wake_parents(parent_pid, None, None);
         return Err(ForkError::NamespaceTranslationFailed);
     };
     if lsm::hook_task_fork(&parent_ctx, &child_ctx).is_err() {
-        parent_process.lock().remove_child(child_pid);
-        cleanup_partial_child(child_pid);
+        cleanup_and_wake_parents(parent_pid, None, None);
         return Err(ForkError::SecurityDenied);
     }
 
@@ -683,8 +723,7 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         match crate::process::prepare_scheduler_add_process(Arc::clone(&child_process)) {
             Ok(permit) => permit,
             Err(_) => {
-                parent_process.lock().remove_child(child_pid);
-                cleanup_partial_child(child_pid);
+                cleanup_and_wake_parents(parent_pid, None, None);
                 return Err(ForkError::SchedulerAdmissionFailed);
             }
         };
@@ -695,87 +734,137 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     let mm_fork_reservation = match ForkMmReservation::acquire_waiting(Arc::clone(&parent_mm)) {
         Ok(resv) => resv,
         Err(error) => {
-            parent_process.lock().remove_child(child_pid);
             drop(scheduler_permit);
-            cleanup_partial_child(child_pid);
+            cleanup_and_wake_parents(parent_pid, None, None);
             return Err(error);
         }
     };
 
-    // 重新获取父进程锁执行真正的 fork
-    let mut parent = parent_process.lock();
-
-    // Get target cgroup_id for child attachment (`CLONE_INTO_CGROUP` or parent's cgroup).
-    let target_cgroup_id = clone_config.into_cgroup_id.unwrap_or(parent.cgroup_id);
-    // Authoritative TOCTOU re-check under the held parent PCB lock when targeting
-    // a cgroup different from `parent.cgroup_id` (matching `sys_cgroup_attach`).
-    if let Some(target_cg) = clone_config.into_cgroup_id {
-        if target_cg != parent.cgroup_id {
-            let (host_euid, is_host_root, has_cap_admin) = clone_config.into_cgroup_auth;
-            if let Err(auth_err) = crate::cgroup::authorize_cgroup_migrate(
-                parent.cgroup_id,
-                target_cg,
-                host_euid,
-                is_host_root,
-                has_cap_admin,
-            ) {
-                parent.remove_child(child_pid);
+    // Acquire the parent PCB lock and attach the child to the target cgroup
+    // serialized against any concurrent `cgroup.kill` covering the target
+    // subtree (#440 kc-cgroup-ns-3) using the shared production primitive
+    // `try_attach_once_against_kill` + `wait_for_active_kills_to_drain`.
+    let (mut parent, target_cgroup_id) = {
+        const MAX_WAIT_MS: u64 = 1_000;
+        const MAX_ATTACH_ATTEMPTS: usize = 1024;
+        let strict_cgroup = clone_config.into_cgroup_id.is_some();
+        let start_ms = crate::time::current_timestamp_ms();
+        #[cfg(test)]
+        let start_instant = {
+            extern crate std;
+            std::time::Instant::now()
+        };
+        let mut attempt = 0usize;
+        loop {
+            let mut parent = parent_process.lock();
+            if parent.pending_kill.load(Ordering::Acquire) {
                 drop(parent);
                 drop(scheduler_permit);
-                cleanup_partial_child(child_pid);
-                return Err(match auth_err {
-                    crate::cgroup::CgroupError::NotFound => ForkError::CgroupNotFound,
-                    crate::cgroup::CgroupError::OutOfMemory => ForkError::MemoryAllocationFailed,
-                    _ => ForkError::SecurityDenied,
-                });
+                cleanup_and_wake_parents(parent_pid, None, None);
+                return Err(ForkError::ParentKilled);
+            }
+            let target_cgroup_id = clone_config.into_cgroup_id.unwrap_or(parent.cgroup_id);
+            if let Some(target_cg) = clone_config.into_cgroup_id {
+                if target_cg != parent.cgroup_id {
+                    let (host_euid, is_host_root, has_cap_admin) = clone_config.into_cgroup_auth;
+                    if let Err(auth_err) = crate::cgroup::authorize_cgroup_migrate(
+                        parent.cgroup_id,
+                        target_cg,
+                        host_euid,
+                        is_host_root,
+                        has_cap_admin,
+                    ) {
+                        drop(parent);
+                        drop(scheduler_permit);
+                        cleanup_and_wake_parents(parent_pid, None, None);
+                        return Err(match auth_err {
+                            crate::cgroup::CgroupError::NotFound => ForkError::CgroupNotFound,
+                            crate::cgroup::CgroupError::OutOfMemory => {
+                                ForkError::MemoryAllocationFailed
+                            }
+                            _ => ForkError::SecurityDenied,
+                        });
+                    }
+                }
+            }
+            match crate::cgroup::try_attach_once_against_kill(
+                target_cgroup_id,
+                child_pid as u64,
+                strict_cgroup,
+            ) {
+                Ok(crate::cgroup::KillSafeAttachStep::Attached) => {
+                    break (parent, target_cgroup_id);
+                }
+                Ok(crate::cgroup::KillSafeAttachStep::NeedWaitAndRetry) => {
+                    drop(parent);
+                    let wait_res = crate::cgroup::wait_for_active_kills_to_drain(
+                        target_cgroup_id,
+                        strict_cgroup,
+                        || parent_process.lock().pending_kill.load(Ordering::Acquire),
+                    );
+                    if let Err(wait_err) = wait_res {
+                        drop(scheduler_permit);
+                        cleanup_and_wake_parents(parent_pid, None, None);
+                        return Err(match wait_err {
+                            crate::cgroup::KillSafeAttachError::ParentKilled => {
+                                ForkError::ParentKilled
+                            }
+                            crate::cgroup::KillSafeAttachError::CgroupNotFound => {
+                                ForkError::CgroupNotFound
+                            }
+                            crate::cgroup::KillSafeAttachError::PidsLimitExceeded => {
+                                ForkError::CgroupPidsLimitExceeded
+                            }
+                            crate::cgroup::KillSafeAttachError::KillActive => {
+                                ForkError::CgroupKilled
+                            }
+                        });
+                    }
+                    let now_ms = crate::time::current_timestamp_ms();
+                    let timed_out = if now_ms != start_ms {
+                        now_ms.saturating_sub(start_ms) >= MAX_WAIT_MS
+                    } else {
+                        #[cfg(test)]
+                        {
+                            extern crate std;
+                            start_instant.elapsed() >= std::time::Duration::from_millis(MAX_WAIT_MS)
+                        }
+                        #[cfg(not(test))]
+                        {
+                            attempt + 1 >= MAX_ATTACH_ATTEMPTS
+                        }
+                    };
+                    if timed_out {
+                        drop(scheduler_permit);
+                        cleanup_and_wake_parents(parent_pid, None, None);
+                        return Err(
+                            if parent_process.lock().pending_kill.load(Ordering::Acquire) {
+                                ForkError::ParentKilled
+                            } else {
+                                ForkError::CgroupKilled
+                            },
+                        );
+                    }
+                    attempt = attempt.saturating_add(1);
+                }
+                Err(attach_err) => {
+                    drop(parent);
+                    drop(scheduler_permit);
+                    cleanup_and_wake_parents(parent_pid, None, None);
+                    return Err(match attach_err {
+                        crate::cgroup::KillSafeAttachError::ParentKilled => ForkError::ParentKilled,
+                        crate::cgroup::KillSafeAttachError::CgroupNotFound => {
+                            ForkError::CgroupNotFound
+                        }
+                        crate::cgroup::KillSafeAttachError::PidsLimitExceeded => {
+                            ForkError::CgroupPidsLimitExceeded
+                        }
+                        crate::cgroup::KillSafeAttachError::KillActive => ForkError::CgroupKilled,
+                    });
+                }
             }
         }
-    }
-    // Snapshot the target cgroup ancestry's kill state BEFORE attaching the child
-    // so any concurrent `cgroup.kill` touching this subtree (even before attach)
-    // is observed before the child is committed to the scheduler (#440 kc-cgroup-ns-3).
-    let cgroup_kill_token = crate::cgroup::snapshot_kill_state(target_cgroup_id);
-    if cgroup_kill_token.is_missing() && clone_config.into_cgroup_id.is_some() {
-        parent.remove_child(child_pid);
-        drop(parent);
-        drop(scheduler_permit);
-        cleanup_partial_child(child_pid);
-        crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
-        return Err(ForkError::CgroupNotFound);
-    }
-    if parent.pending_kill.load(Ordering::Acquire)
-        || cgroup_kill_token.is_active()
-        || cgroup_kill_token.is_missing()
-    {
-        parent.remove_child(child_pid);
-        drop(parent);
-        drop(scheduler_permit);
-        cleanup_partial_child(child_pid);
-        crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
-        return Err(ForkError::CgroupKilled);
-    }
-
-    // Attach child to cgroup BEFORE the expensive fork_inner() PT copy.
-    // This eliminates the pids.max TOCTOU window where multiple concurrent forks
-    // all pass check_fork_allowed but waste kernel resources (kernel stack, PID,
-    // page table copy) before attach_task() serially rejects them.
-    let attach_res = if clone_config.into_cgroup_id.is_some() {
-        crate::cgroup::attach_task_strict(target_cgroup_id, child_pid as u64)
-    } else {
-        crate::cgroup::attach_task_by_id(target_cgroup_id, child_pid as u64)
     };
-    if let Err(cg_err) = attach_res {
-        parent.remove_child(child_pid);
-        drop(parent);
-        // READY_QUEUE -> child PCB cancellation must run with no parent
-        // PCB held (canonical scheduler lock order).
-        drop(scheduler_permit);
-        cleanup_partial_child(child_pid);
-        return Err(match cg_err {
-            crate::cgroup::CgroupError::NotFound => ForkError::CgroupNotFound,
-            _ => ForkError::CgroupPidsLimitExceeded,
-        });
-    }
 
     let (
         displaced_fs_state,
@@ -783,6 +872,13 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
         child_fd_count,
         child_cpuset_id,
         fork_uprobe_snapshot,
+        mut child_set_tid_plan,
+        mut timens_vdso_guard,
+        child_mm_publish_guard,
+        child_vdso_va,
+        child_memory_space,
+        child_user_memory_space,
+        child_view_pid,
     ) = match fork_inner(
         &mut parent,
         &child_process,
@@ -793,11 +889,9 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     ) {
         Ok(res) => res,
         Err(error) => {
-            parent.remove_child(child_pid);
-            crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
             drop(parent);
             drop(scheduler_permit);
-            cleanup_partial_child(child_pid);
+            cleanup_and_wake_parents(parent_pid, Some(target_cgroup_id), None);
             // P0-1 / Round-5 P0-3: Clear any `cow_readonly_flag()` left on parent's
             // uprobe PTEs if `fork_inner` failed after `copy_page_table_cow`.
             crate::probes::reclaim_parent_uprobe_cow_for_as(parent_tgid, parent_root as u64);
@@ -825,110 +919,20 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     )
     .is_err()
     {
+        drop(child_mm_publish_guard);
+        drop(timens_vdso_guard);
+        drop(child_set_tid_plan);
         drop(charge_guard);
-        parent_process.lock().remove_child(child_pid);
-        crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
         drop(scheduler_permit);
-        cleanup_partial_child(child_pid);
+        cleanup_and_wake_parents(parent_pid, Some(target_cgroup_id), None);
         crate::probes::reclaim_parent_uprobe_cow_for_as(parent_tgid, parent_root as u64);
         return Err(ForkError::MemoryAllocationFailed);
     }
 
-    // Write CLONE_PARENT_SETTID BEFORE reparenting or committing cgroup/cpuset/
-    // scheduler ownership so a faulting `parent_tid` rolls back cleanly with
-    // `EFAULT` and zero leaked cgroup memory, FD budget, or cpuset count.
-    if clone_config.parent_set_tid != 0 {
-        let tid_i32 = parent_view_pid as i32;
-        if crate::syscall::copy_to_user(
-            clone_config.parent_set_tid as *mut u8,
-            &tid_i32.to_ne_bytes(),
-        )
-        .is_err()
-        {
-            drop(charge_guard);
-            parent_process.lock().remove_child(child_pid);
-            crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
-            drop(scheduler_permit);
-            cleanup_partial_child(child_pid);
-            return Err(ForkError::InvalidChildTid);
-        }
-    }
-
-    // CLONE_PIDFD: reserve parent O_CLOEXEC FD slot + capability AFTER fork_inner
-    // (so the child's copied fd_table never inherits the parent's pidfd), create
-    // the PidFdInstance, and copy the FD number to userspace BEFORE committing
-    // CLONE_PARENT / cgroup / scheduler runnability.
-    let pidfd_cap_authority = if clone_config.pidfd_user_ptr != 0 {
-        Some(parent_process.lock().capability_table_authority())
-    } else {
-        None
-    };
-    let pidfd_staged = if clone_config.pidfd_user_ptr != 0 {
-        let child_gen = child_process.lock().generation;
-        let creds = parent_process.lock().shared_credentials();
-        let stage_res: Result<_, ForkError> = (|| {
-            let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
-                .map_err(|_| ForkError::MemoryAllocationFailed)?;
-            let fd_res = crate::syscall::FdPublicationReservation::try_new(
-                Arc::clone(&parent_process),
-                true,
-            )
-            .map_err(|e| match e {
-                crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
-                _ => ForkError::MemoryAllocationFailed,
-            })?;
-            let auth = creds.begin_authorization();
-            let cap_res = {
-                let p = parent_process.lock();
-                crate::syscall::prepare_process_cap_allocation_authorized(
-                    &p,
-                    pidfd_cap_authority.as_ref().unwrap(),
-                    auth,
-                )
-                .map_err(|e| match e {
-                    crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
-                    crate::syscall::SyscallError::EPERM => ForkError::SecurityDenied,
-                    _ => ForkError::MemoryAllocationFailed,
-                })?
-            };
-            let pfd =
-                crate::event_fd::create_pidfd(child_pid, child_gen, false).map_err(
-                    |e| match e {
-                        crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
-                        _ => ForkError::MemoryAllocationFailed,
-                    },
-                )?;
-            let fd_num = fd_res.fd();
-            if crate::syscall::copy_to_user(
-                clone_config.pidfd_user_ptr as *mut u8,
-                &fd_num.to_ne_bytes(),
-            )
-            .is_err()
-            {
-                crate::event_fd::close_pidfd(pfd.id);
-                return Err(ForkError::InvalidChildTid);
-            }
-            Ok((descriptor, fd_res, cap_res, pfd))
-        })();
-        match stage_res {
-            Ok(staged) => Some(staged),
-            Err(err) => {
-                drop(charge_guard);
-                parent_process.lock().remove_child(child_pid);
-                crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
-                drop(scheduler_permit);
-                cleanup_partial_child(child_pid);
-                return Err(err);
-            }
-        }
-    } else {
-        None
-    };
-
     // CLONE_PARENT: atomically re-parent the newly created child under
-    // `PROCESS_TABLE` (one PCB lock at a time) BEFORE making it runnable,
-    // reading live `parent.ppid`, respecting `PR_SET_CHILD_SUBREAPER` and PID
-    // namespace init, and rolling back on `children.try_push` OOM.
+    // `PROCESS_TABLE` (one PCB lock at a time) BEFORE user-visible TID/pidfd
+    // copyouts or making it runnable, reading live `parent.ppid`, respecting
+    // `PR_SET_CHILD_SUBREAPER` and PID namespace init, and rolling back cleanly.
     let mut actual_parent_pid = parent_pid;
     if clone_config.clone_parent {
         let reparent_res: Result<ProcessId, ForkError> = {
@@ -1040,39 +1044,112 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
                 chosen = Some(cand);
                 break;
             }
-            if oom {
-                Err(ForkError::MemoryAllocationFailed)
+            let retired_parent_children = if oom {
+                None
             } else if let Some(final_ppid) = chosen {
-                parent_process.lock().remove_child(child_pid);
+                let retired = parent_process.lock().remove_child_defer_reclaim(child_pid);
                 {
                     let mut child = child_process.lock();
                     child.ppid = final_ppid;
                     child.exit_signal = inherited_exit_signal;
                 }
+                retired
+            } else {
+                None
+            };
+            drop(table);
+            drop(retired_parent_children);
+            if oom {
+                Err(ForkError::MemoryAllocationFailed)
+            } else if let Some(final_ppid) = chosen {
                 Ok(final_ppid)
             } else {
                 Err(ForkError::InvalidCloneParent)
             }
         };
         match reparent_res {
-            Ok(final_ppid) => actual_parent_pid = final_ppid,
+            Ok(final_ppid) => {
+                actual_parent_pid = final_ppid;
+                // Wake any waiter in the original parent's thread group that
+                // observed the provisional child before CLONE_PARENT moved it.
+                crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+            }
             Err(err) => {
-                if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
-                    crate::event_fd::close_pidfd(pfd.id);
-                }
+                drop(child_mm_publish_guard);
+                drop(timens_vdso_guard);
+                drop(child_set_tid_plan);
                 drop(charge_guard);
-                parent_process.lock().remove_child(child_pid);
-                crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
                 drop(scheduler_permit);
-                cleanup_partial_child(child_pid);
+                cleanup_and_wake_parents(parent_pid, Some(target_cgroup_id), None);
                 return Err(err);
             }
         }
     }
 
+    // CLONE_PIDFD: reserve parent O_CLOEXEC FD slot + capability + PidFdInstance
+    // BEFORE user-visible TID/pidfd copyouts and BEFORE committing scheduler
+    // runnability so EMFILE/ENOMEM/EPERM never leaves stale TIDs in user memory.
+    let pidfd_cap_authority = if clone_config.pidfd_user_ptr != 0 {
+        Some(parent_process.lock().capability_table_authority())
+    } else {
+        None
+    };
+    let pidfd_staged = if clone_config.pidfd_user_ptr != 0 {
+        let child_gen = child_process.lock().generation;
+        let creds = parent_process.lock().shared_credentials();
+        let stage_res: Result<_, ForkError> = (|| {
+            let descriptor = crate::process::FileDescriptor::try_prepare(HeapClass::SocketObject)
+                .map_err(|_| ForkError::MemoryAllocationFailed)?;
+            let fd_res = crate::syscall::FdPublicationReservation::try_new(
+                Arc::clone(&parent_process),
+                true,
+            )
+            .map_err(|e| match e {
+                crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
+                _ => ForkError::MemoryAllocationFailed,
+            })?;
+            let auth = creds.begin_authorization();
+            let cap_res = {
+                let p = parent_process.lock();
+                crate::syscall::prepare_process_cap_allocation_authorized(
+                    &p,
+                    pidfd_cap_authority.as_ref().unwrap(),
+                    auth,
+                )
+                .map_err(|e| match e {
+                    crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
+                    crate::syscall::SyscallError::EPERM => ForkError::SecurityDenied,
+                    _ => ForkError::MemoryAllocationFailed,
+                })?
+            };
+            let pfd =
+                crate::event_fd::create_pidfd(child_pid, child_gen, false).map_err(
+                    |e| match e {
+                        crate::syscall::SyscallError::EMFILE => ForkError::FdTableFull,
+                        _ => ForkError::MemoryAllocationFailed,
+                    },
+                )?;
+            Ok((descriptor, fd_res, cap_res, pfd))
+        })();
+        match stage_res {
+            Ok(staged) => Some(staged),
+            Err(err) => {
+                drop(child_mm_publish_guard);
+                drop(timens_vdso_guard);
+                drop(child_set_tid_plan);
+                drop(charge_guard);
+                drop(scheduler_permit);
+                cleanup_and_wake_parents(actual_parent_pid, Some(target_cgroup_id), None);
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+
     // Prepare ptrace child auto-attachment (PTRACE_O_TRACEFORK/CLONE or
-    // CLONE_PTRACE) and strip parent-forced TF BEFORE irreversible commits so
-    // any tracer exit-report OOM rolls back cleanly.
+    // CLONE_PTRACE) and strip parent-forced TF BEFORE user-visible copyouts and
+    // irreversible commits so any tracer exit-report OOM rolls back cleanly.
     let ptrace_plan = match crate::syscall::ptrace::prepare_child_ptrace_auto_attach(
         &parent_process,
         &child_process,
@@ -1084,68 +1161,137 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
             if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
                 crate::event_fd::close_pidfd(pfd.id);
             }
+            drop(child_mm_publish_guard);
+            drop(timens_vdso_guard);
+            drop(child_set_tid_plan);
             drop(charge_guard);
-            if actual_parent_pid == parent_pid {
-                parent_process.lock().remove_child(child_pid);
-            } else if let Some(actual_parent) = get_process(actual_parent_pid) {
-                actual_parent.lock().remove_child(child_pid);
-            }
-            crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
             drop(scheduler_permit);
-            cleanup_partial_child(child_pid);
+            cleanup_and_wake_parents(actual_parent_pid, Some(target_cgroup_id), None);
             return Err(ForkError::MemoryAllocationFailed);
         }
     };
 
-    // Close the `cgroup.kill` vs `fork()` race (#440 kc-cgroup-ns-3): if a kill
-    // touched the target cgroup at any point since `cgroup_kill_token` was
-    // captured (or the parent already has a fatal kill pending), roll the child
-    // back cleanly BEFORE any irrevocable commit so no child can survive
-    // `cgroup.kill`.
-    let parent_pending_kill = parent_process.lock().pending_kill.load(Ordering::Acquire);
-    if parent_pending_kill
-        || crate::cgroup::kill_state_triggered(target_cgroup_id, cgroup_kill_token)
-    {
-        let rolled_back_tracer =
+    // Mid-fork fatal-signal check BEFORE any user-visible TID/pidfd copyout and
+    // BEFORE freezing `time_ns`: if the parent received a fatal kill while
+    // constructing the child, roll back cleanly and return `EINTR` (matching
+    // Linux `copy_process`). Any `cgroup.kill` starting after our serialized
+    // cgroup attachment above already snapshots `child_pid` directly and
+    // delivers `SIGKILL` exactly once.
+    if parent_process.lock().pending_kill.load(Ordering::Acquire) {
+        let rolled_back_tracer_group =
             crate::syscall::ptrace::rollback_child_ptrace_auto_attach(&child_process, ptrace_plan);
         if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
             crate::event_fd::close_pidfd(pfd.id);
         }
+        drop(child_mm_publish_guard);
+        drop(timens_vdso_guard);
+        drop(child_set_tid_plan);
         drop(charge_guard);
-        if actual_parent_pid == parent_pid {
-            parent_process.lock().remove_child(child_pid);
-        } else if let Some(actual_parent) = get_process(actual_parent_pid) {
-            actual_parent.lock().remove_child(child_pid);
-        }
-        crate::cgroup::detach_task_by_id(target_cgroup_id, child_pid as u64);
         drop(scheduler_permit);
-        // `cleanup_partial_child` atomically unlinks `child_pid` from its final
-        // live parent under `PROCESS_TABLE.lock()` before PID recycling can occur.
-        let final_ppid = cleanup_partial_child(child_pid);
-        if final_ppid != 0 {
-            crate::process::wake_parent_for_restored_wait_event(final_ppid, child_pid);
-        }
-        if actual_parent_pid != 0 && actual_parent_pid != final_ppid {
-            crate::process::wake_parent_for_restored_wait_event(actual_parent_pid, child_pid);
-        }
-        if parent_pid != 0 && parent_pid != final_ppid && parent_pid != actual_parent_pid {
-            crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
-        }
-        if let Some(tracer_pid) = rolled_back_tracer {
-            if tracer_pid != 0
-                && tracer_pid != final_ppid
-                && tracer_pid != actual_parent_pid
-                && tracer_pid != parent_pid
-            {
-                crate::process::wake_parent_for_restored_wait_event(tracer_pid, child_pid);
-            }
-        }
-        return Err(ForkError::CgroupKilled);
+        cleanup_and_wake_parents(
+            actual_parent_pid,
+            Some(target_cgroup_id),
+            rolled_back_tracer_group,
+        );
+        return Err(ForkError::ParentKilled);
     }
 
-    // All fallible operations (including CLONE_PARENT_SETTID, CLONE_PIDFD, and
-    // CLONE_PARENT) have succeeded. Commit pidfd FD/cap, cgroup memory/FD
-    // ownership, cpuset membership, and scheduler runnability atomically together.
+    // Write CLONE_PARENT_SETTID and CLONE_PIDFD to user memory only AFTER all
+    // non-usercopy fallible allocations, reparenting, ptrace staging, and fatal
+    // parent checks have succeeded.
+    if clone_config.parent_set_tid != 0 {
+        let tid_i32 = parent_view_pid as i32;
+        if crate::syscall::copy_to_user(
+            clone_config.parent_set_tid as *mut u8,
+            &tid_i32.to_ne_bytes(),
+        )
+        .is_err()
+        {
+            let rolled_back_tracer_group =
+                crate::syscall::ptrace::rollback_child_ptrace_auto_attach(
+                    &child_process,
+                    ptrace_plan,
+                );
+            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                crate::event_fd::close_pidfd(pfd.id);
+            }
+            drop(child_mm_publish_guard);
+            drop(timens_vdso_guard);
+            drop(child_set_tid_plan);
+            drop(charge_guard);
+            drop(scheduler_permit);
+            cleanup_and_wake_parents(
+                actual_parent_pid,
+                Some(target_cgroup_id),
+                rolled_back_tracer_group,
+            );
+            return Err(ForkError::InvalidChildTid);
+        }
+    }
+    if let Some((_, ref fd_res, _, _)) = pidfd_staged {
+        let fd_num = fd_res.fd();
+        if crate::syscall::copy_to_user(
+            clone_config.pidfd_user_ptr as *mut u8,
+            &fd_num.to_ne_bytes(),
+        )
+        .is_err()
+        {
+            let rolled_back_tracer_group =
+                crate::syscall::ptrace::rollback_child_ptrace_auto_attach(
+                    &child_process,
+                    ptrace_plan,
+                );
+            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                crate::event_fd::close_pidfd(pfd.id);
+            }
+            drop(child_mm_publish_guard);
+            drop(timens_vdso_guard);
+            drop(child_set_tid_plan);
+            drop(charge_guard);
+            drop(scheduler_permit);
+            cleanup_and_wake_parents(
+                actual_parent_pid,
+                Some(target_cgroup_id),
+                rolled_back_tracer_group,
+            );
+            return Err(ForkError::InvalidChildTid);
+        }
+    }
+
+    // All fallible operations have succeeded. Commit child TID publication
+    // (while `child_mm_publish_guard` pins residency against swap/THP/shared-alias
+    // revocation), time-namespace freeze + vDSO swap, pidfd FD/cap, cgroup
+    // memory/FD ownership, cpuset membership, and scheduler runnability atomically.
+    apply_child_set_tid_plan(
+        child_memory_space,
+        child_user_memory_space,
+        child_view_pid,
+        &mut child_set_tid_plan,
+    );
+    drop(child_set_tid_plan);
+    drop(child_mm_publish_guard);
+    {
+        let child = child_process.lock();
+        // Freeze the child's time namespace only once rollback is impossible so
+        // an aborted first fork after `unshare(CLONE_NEWTIME)` never freezes
+        // offsets permanently.
+        child.time_ns.freeze();
+        if child.time_ns.has_nonzero_offsets() {
+            if let Some(frame) = timens_vdso_guard.take() {
+                let swapped = unsafe {
+                    crate::vdso::switch_vdso_to_timens_in_as(
+                        child_memory_space,
+                        child_vdso_va,
+                        frame,
+                    )
+                };
+                if !swapped {
+                    let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
+                }
+            }
+        }
+    }
+    drop(timens_vdso_guard);
     if let Some((descriptor, fd_res, cap_res, pfd)) = pidfd_staged {
         let cap_id = cap_res.cap_id();
         let cap_entry = cap::CapEntry::with_flags(
@@ -1163,9 +1309,6 @@ pub(crate) fn sys_fork_with_parent_and_clone_config_ex(
     child_process.lock().files.lock().fds_charged_count = child_fd_count;
     charge_guard.commit();
     crate::process::notify_cpuset_task_joined(child_cpuset_id);
-    if crate::cgroup::kill_committed_since(target_cgroup_id, cgroup_kill_token) {
-        let _ = crate::signal::post_deferred_sigkill(child_pid);
-    }
     scheduler_permit.commit();
     Ok((child_pid, parent_view_pid, ptrace_plan))
 }
@@ -1225,8 +1368,18 @@ fn prepare_fork_identity_or_cleanup(
         ))
     })();
     if result.is_err() {
-        parent_process.lock().remove_child(child_pid);
-        cleanup_partial_child(child_pid);
+        let parent_pid = parent_process.lock().pid;
+        let final_ppid = cleanup_partial_child(child_pid);
+        if final_ppid == 0 {
+            let retired = parent_process.lock().remove_child_defer_reclaim(child_pid);
+            drop(retired);
+        }
+        if final_ppid != 0 {
+            crate::process::wake_parent_for_restored_wait_event(final_ppid, child_pid);
+        }
+        if parent_pid != 0 && parent_pid != final_ppid {
+            crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+        }
     }
     result
 }
@@ -1525,6 +1678,24 @@ struct ChildSetTidPagePlan {
 /// Pre-validated, pre-allocated plan for `CLONE_CHILD_SETTID` on a non-`CLONE_VM`
 /// fork. All validation and frame allocations happen BEFORE the COW commit point;
 /// `Drop` releases any unconsumed frames on error paths.
+/// RAII guard pinning a newly forked child's `MmState` against swap-out,
+/// THP collapse, and shared-alias revocation from address-space publication
+/// until deferred `CLONE_CHILD_SETTID` completes (or fork rolls back).
+///
+/// Uses `swap_out_inhibit` (NOT `fork_in_progress`) so fork-owned
+/// `cleanup_uprobes_on_fork_child()` -> `patch_user_uprobe_byte_cow()` runs
+/// cleanly on bare metal without self-deadlocking on `RetryFork`.
+struct ChildMmPublishGuard {
+    mm: Arc<crate::process::MmLock>,
+}
+
+impl Drop for ChildMmPublishGuard {
+    fn drop(&mut self) {
+        let mut state = self.mm.lock();
+        state.swap_out_inhibit = state.swap_out_inhibit.saturating_sub(1);
+    }
+}
+
 struct ChildSetTidPlan {
     pages: [Option<ChildSetTidPagePlan>; 2],
     /// Extra kmem bytes (4096 per `split_pt_frame`) folded into the child's
@@ -1774,6 +1945,29 @@ fn apply_child_set_tid_plan(
             child_memory_space as u64,
             child_user_memory_space as u64,
             |mgr| {
+                // Pre-validate every prepared span is still present (guaranteed
+                // by `ChildMmPublishGuard`) before mutating either span.
+                for slot in plan.pages.iter() {
+                    let Some(page_plan) = slot.as_ref() else {
+                        continue;
+                    };
+                    let virt = VirtAddr::new(page_plan.page_va as u64);
+                    let page = Page::containing_address(virt);
+                    let present = mgr.lookup_present_leaf_mut(page).is_ok()
+                        || matches!(
+                            mgr.inspect_user_leaf(virt),
+                            Some(UserLeafEntry::Huge2M { flags, .. })
+                                if flags.contains(PageTableFlags::WRITABLE)
+                                    || flags.contains(cow_flag())
+                        );
+                    if !present {
+                        debug_assert!(
+                            false,
+                            "prepared CLONE_CHILD_SETTID destination evicted despite ChildMmPublishGuard"
+                        );
+                        return ((), false);
+                    }
+                }
                 for (idx, slot) in plan.pages.iter_mut().enumerate() {
                     let Some(page_plan) = slot.as_mut() else {
                         continue;
@@ -1858,6 +2052,11 @@ fn apply_child_set_tid_plan(
                                         + (page_plan.page_va & (mm::HUGE_PAGE_2M_SIZE - 1)) as u64;
                                     write_tid_slice_to_frame(sub_base, page_plan.page_off, slice);
                                 }
+                            } else {
+                                debug_assert!(
+                                    false,
+                                    "prepared CLONE_CHILD_SETTID page missing during apply"
+                                );
                             }
                         }
                     }
@@ -2993,6 +3192,13 @@ fn fork_inner(
         u64,
         u32,
         crate::probes::ForkUprobeSnapshot,
+        ChildSetTidPlan,
+        TimensVdsoGuard,
+        ChildMmPublishGuard,
+        usize,
+        usize,
+        usize,
+        ProcessId,
     ),
     ForkError,
 > {
@@ -3011,8 +3217,8 @@ fn fork_inner(
             charge_guard,
             child_cpuset_id,
             child_vdso_va,
-            mut timens_vdso_guard,
-            mut child_set_tid_plan,
+            timens_vdso_guard,
+            child_set_tid_plan,
         },
         displaced_fs_state,
     ) = fork_prepare_child_state(
@@ -3077,9 +3283,7 @@ fn fork_inner(
     };
     drop(table_pool);
     let mut child = child_process.lock();
-    child.memory_space = child_memory_space;
-    child.user_memory_space = child_user_memory_space;
-    {
+    let child_mm_publish_guard = {
         let mut child_mm = child.mm.lock();
         if skipped_lazy_bytes > 0 {
             child_mm.lazy_anon_resident_bytes = child_mm
@@ -3098,40 +3302,24 @@ fn fork_inner(
         }
         let init_rss = child_mm.sample_hiwater_rss();
         child.thread_group.record_exit_maxrss_kb(init_rss);
-    }
-    // Publish `CLONE_CHILD_SETTID` into the child's own address space using the
-    // child's namespace-local TID (never mutating the parent's private COW page).
+        // Pin the child's address space against swap-out, THP collapse, and
+        // shared-alias revocation BEFORE publishing `child.memory_space` so the
+        // deferred `CLONE_CHILD_SETTID` plan keeps its residency guarantee
+        // without setting `fork_in_progress` (which would block child uprobe
+        // restoration in `cleanup_uprobes_on_fork_child`).
+        child_mm.swap_out_inhibit = child_mm.swap_out_inhibit.saturating_add(1);
+        ChildMmPublishGuard {
+            mm: Arc::clone(&child.mm),
+        }
+    };
+    child.memory_space = child_memory_space;
+    child.user_memory_space = child_user_memory_space;
+    // Defer `apply_child_set_tid_plan`, `child.time_ns.freeze()` + vDSO swap,
+    // `charge_guard`, `fds_charged_count`, and `notify_cpuset_task_joined` to
+    // `sys_fork_with_parent_and_clone_config_ex` so no aborted fork ever writes
+    // to shared mappings or permanently freezes a time namespace.
     let child_view_pid =
         crate::pid_namespace::pid_in_owning_namespace(&child.pid_ns_chain).unwrap_or(child.pid);
-    apply_child_set_tid_plan(
-        child_memory_space,
-        child_user_memory_space,
-        child_view_pid,
-        &mut child_set_tid_plan,
-    );
-    drop(child_set_tid_plan);
-    // Freeze the child's time namespace FIRST at the exact fork commit point so
-    // any concurrent `/proc/<parent>/timens_offsets` writer either completes
-    // before we inspect `has_nonzero_offsets()` or fails with `EACCES`.
-    child.time_ns.freeze();
-    if child.time_ns.has_nonzero_offsets() {
-        if let Some(frame) = timens_vdso_guard.take() {
-            let swapped = unsafe {
-                crate::vdso::switch_vdso_to_timens_in_as(child_memory_space, child_vdso_va, frame)
-            };
-            if !swapped {
-                let _ = PAGE_REF_COUNT.release(frame.start_address().as_u64() as usize);
-            }
-        }
-    }
-    // Any unused `timens_vdso_guard` frame (zero offsets after freeze) is
-    // released automatically when `timens_vdso_guard` drops.
-    drop(timens_vdso_guard);
-
-    // Defer committing `charge_guard`, `fds_charged_count`, and
-    // `notify_cpuset_task_joined` to `sys_fork_with_parent_and_clone_config`
-    // so post-COW `CLONE_PARENT_SETTID` / `CLONE_PARENT` failures roll back
-    // cgroup memory, FD budget, and cpuset counts cleanly.
     let committed_child_pid = child.pid;
     drop(child);
     // Round-6 P0-1: Capture armed/disarming uprobes for `(parent.tgid, parent_root)`
@@ -3150,6 +3338,13 @@ fn fork_inner(
         child_fd_count,
         child_cpuset_id,
         fork_uprobe_snapshot,
+        child_set_tid_plan,
+        timens_vdso_guard,
+        child_mm_publish_guard,
+        child_vdso_va,
+        child_memory_space,
+        child_user_memory_space,
+        child_view_pid,
     ))
 }
 
@@ -3169,6 +3364,7 @@ fn cleanup_partial_child(child_pid: ProcessId) -> ProcessId {
         pid_ns_chain,
         fds_to_drop,
         process_to_drop,
+        retired_parent_children,
     ): (
         ProcessId,
         Option<(VirtAddr, PhysFrame<Size4KiB>, crate::rcu::RcuCallbackPermit)>,
@@ -3178,6 +3374,7 @@ fn cleanup_partial_child(child_pid: ProcessId) -> ProcessId {
         mm::AdmittedVec<crate::pid_namespace::PidNamespaceMembership>,
         AdmittedMap<i32, FileDescriptor>,
         Option<ProcessArc>,
+        Option<mm::RetiredAdmittedVecCapacity<ProcessId>>,
     ) = {
         let mut table = PROCESS_TABLE.lock();
         if let Some(slot) = table.get_mut(child_pid) {
@@ -3238,15 +3435,29 @@ fn cleanup_partial_child(child_pid: ProcessId) -> ProcessId {
                     )
                 };
                 // Atomically unlink `child_pid` from its final live parent while
-                // `PROCESS_TABLE.lock()` is still held: `slot.take()` prevents
-                // any further reparenting, and holding the table lock before
-                // namespace/PID release prevents PID recycling from colliding.
-                if extracted.0 != 0 {
-                    if let Some(parent_arc) = table.get(extracted.0).and_then(|s| s.as_ref()) {
-                        parent_arc.lock().remove_child(child_pid);
-                    }
-                }
-                extracted
+                // `PROCESS_TABLE.lock()` is still held without deallocating under
+                // either `PROCESS_TABLE` or the parent PCB lock.
+                let retired_parent_children = if extracted.0 != 0 {
+                    table
+                        .get(extracted.0)
+                        .and_then(|s| s.as_ref())
+                        .and_then(|parent_arc| {
+                            parent_arc.lock().remove_child_defer_reclaim(child_pid)
+                        })
+                } else {
+                    None
+                };
+                (
+                    extracted.0,
+                    extracted.1,
+                    extracted.2,
+                    extracted.3,
+                    extracted.4,
+                    extracted.5,
+                    extracted.6,
+                    extracted.7,
+                    retired_parent_children,
+                )
             } else {
                 (
                     0,
@@ -3256,6 +3467,7 @@ fn cleanup_partial_child(child_pid: ProcessId) -> ProcessId {
                     None,
                     mm::AdmittedVec::new(HeapClass::CoreProcess),
                     AdmittedMap::new(HeapClass::CoreProcess),
+                    None,
                     None,
                 )
             }
@@ -3269,9 +3481,11 @@ fn cleanup_partial_child(child_pid: ProcessId) -> ProcessId {
                 mm::AdmittedVec::new(HeapClass::CoreProcess),
                 AdmittedMap::new(HeapClass::CoreProcess),
                 None,
+                None,
             )
         }
     };
+    drop(retired_parent_children);
     let retired_process_table = {
         let mut table = PROCESS_TABLE.lock();
         crate::process::reclaim_empty_process_table(&mut table)
@@ -5343,6 +5557,7 @@ fn revoke_shared_alias(page: &Arc<mm::PageCacheEntry>, alias: &mm::RmapEntry) ->
         return false;
     };
     if mm.fork_in_progress
+        || mm.swap_out_inhibit > 0
         || !fr.shared
         || !pages.fault_on_access
         || va - base >= fr.len

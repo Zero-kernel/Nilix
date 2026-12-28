@@ -163,7 +163,7 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
             // low-level transaction has already published the runnable child;
             // deliver any parent-side `PTRACE_EVENT_FORK` stop outside all locks.
             if let Some(parent_pid) = current_pid() {
-                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan.clone());
             }
             Ok(parent_view_pid)
         }
@@ -171,6 +171,7 @@ pub(super) fn sys_fork(entry_proc: Option<&ProcessArc>) -> SyscallResult {
             // Map ForkError to appropriate syscall error
             use crate::fork::ForkError;
             match e {
+                ForkError::ParentKilled => Err(SyscallError::EINTR),
                 ForkError::CgroupPidsLimitExceeded
                 | ForkError::CgroupFilesLimitExceeded
                 | ForkError::CgroupKilled
@@ -1467,12 +1468,13 @@ fn sys_clone_with_extra(
             };
             match crate::fork::sys_fork_with_parent_and_tid_ex(parent_arc, tid_config, flags) {
                 Ok((_child_pid, parent_view_pid, ptrace_plan)) => {
-                    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+                    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan.clone());
                     return Ok(parent_view_pid);
                 }
                 Err(e) => {
                     use crate::fork::ForkError;
                     return Err(match e {
+                        ForkError::ParentKilled => SyscallError::EINTR,
                         ForkError::CgroupPidsLimitExceeded
                         | ForkError::CgroupFilesLimitExceeded
                         | ForkError::CgroupKilled
@@ -1751,12 +1753,13 @@ fn sys_clone_with_extra(
                     guard.commit();
                 }
                 drop(new_mount_fs_permit);
-                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+                super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan.clone());
                 return Ok(parent_view_pid);
             }
             Err(e) => {
                 use crate::fork::ForkError;
                 return Err(match e {
+                    ForkError::ParentKilled => SyscallError::EINTR,
                     ForkError::CgroupPidsLimitExceeded
                     | ForkError::CgroupFilesLimitExceeded
                     | ForkError::CgroupKilled
@@ -2166,6 +2169,7 @@ fn sys_clone_with_extra(
                 // to keep behavior consistent with the sys_fork() path.
                 use crate::fork::ForkError;
                 return Err(match e {
+                    ForkError::ParentKilled => SyscallError::EINTR,
                     ForkError::CgroupPidsLimitExceeded
                     | ForkError::CgroupFilesLimitExceeded
                     | ForkError::CgroupKilled
@@ -2609,11 +2613,8 @@ fn sys_clone_with_extra(
     if (is_shared_space && (parent_seccomp_installing || live_seccomp_installing))
         || ((flags & CLONE_THREAD) != 0 && (parent_seccomp_installing || live_seccomp_installing))
     {
-        // Never scheduled — drop Arc then cleanup (no child lock held).
+        // Never scheduled — drop Arc then cleanup (unlinks + wakes parent).
         drop(child_arc);
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
         cleanup_unscheduled_process(child_pid);
         kprintln!(
             "sys_clone: rejecting CLONE_VM/CLONE_THREAD during seccomp installation (pid={})",
@@ -2623,9 +2624,6 @@ fn sys_clone_with_extra(
     }
     if (flags & CLONE_THREAD) != 0 && live_group_exiting {
         drop(child_arc);
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
         cleanup_unscheduled_process(child_pid);
         return Err(SyscallError::EINTR);
     }
@@ -3373,9 +3371,6 @@ fn sys_clone_with_extra(
         let live_cg = parent_arc.lock().cgroup_id;
         if let Some(target_cg) = resolved_into_cgroup_id {
             if target_cg != live_cg {
-                if let Some(parent) = get_process(parent_pid) {
-                    parent.lock().remove_child(child_pid);
-                }
                 cleanup_unscheduled_process(child_pid);
                 return Err(SyscallError::EINVAL);
             }
@@ -3385,9 +3380,6 @@ fn sys_clone_with_extra(
         resolved_into_cgroup_id.unwrap_or(parent_cgroup_id)
     };
     if !crate::cgroup::check_fork_allowed(live_parent_cgroup_id) {
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
         cleanup_unscheduled_process(child_pid);
         return Err(SyscallError::EAGAIN);
     }
@@ -3397,46 +3389,53 @@ fn sys_clone_with_extra(
     }
     let parent_cgroup_id = live_parent_cgroup_id;
 
-    // Snapshot target cgroup ancestry kill state BEFORE attaching the child so any
-    // concurrent `cgroup.kill` touching this subtree is observed before
-    // scheduler publication (#440 kc-cgroup-ns-3).
-    let cgroup_kill_token = crate::cgroup::snapshot_kill_state(parent_cgroup_id);
-    if cgroup_kill_token.is_missing() && resolved_into_cgroup_id.is_some() {
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
-        cleanup_unscheduled_process(child_pid);
-        crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
-        return Err(SyscallError::ENOENT);
-    }
-    if parent_arc
-        .lock()
-        .pending_kill
-        .load(core::sync::atomic::Ordering::Acquire)
-        || cgroup_kill_token.is_active()
-        || cgroup_kill_token.is_missing()
-    {
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
-        cleanup_unscheduled_process(child_pid);
-        crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
-        return Err(SyscallError::EAGAIN);
-    }
+    // Centralized post-publication rollback helper: never frees parent child-list
+    // backing under the parent PCB lock and ALWAYS wakes parent + tracer-group
+    // waiters so no concurrent `wait*` caller can sleep indefinitely.
+    let cleanup_clone_child_and_wake =
+        |detach_cgroup: bool,
+         leave_cpuset: bool,
+         rolled_back_tracer_group: Option<Arc<crate::process::ThreadGroup>>| {
+            if detach_cgroup {
+                if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
+                    let _ = cg.detach_task(child_pid as u64);
+                }
+            }
+            if leave_cpuset {
+                crate::process::notify_cpuset_task_left(parent_cpuset_id);
+            }
+            let retired_parent_children = get_process(parent_pid)
+                .and_then(|p| p.lock().remove_child_defer_reclaim(child_pid));
+            drop(retired_parent_children);
+            cleanup_unscheduled_process(child_pid);
+            crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
+            if let Some(ref tracer_group) = rolled_back_tracer_group {
+                crate::process::wake_thread_group_for_restored_wait_event(tracer_group, child_pid);
+            }
+        };
 
-    let cg_attach_res = if resolved_into_cgroup_id.is_some() {
-        crate::cgroup::attach_task_strict(parent_cgroup_id, child_pid as u64)
-    } else {
-        crate::cgroup::attach_task_by_id(parent_cgroup_id, child_pid as u64)
-    };
-    if let Err(cg_err) = cg_attach_res {
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
-        cleanup_unscheduled_process(child_pid);
-        return Err(match cg_err {
-            crate::cgroup::CgroupError::NotFound => SyscallError::ENOENT,
-            _ => SyscallError::EAGAIN,
+    // Attach child to target cgroup serialized against any concurrent
+    // `cgroup.kill` covering the target subtree (#440 kc-cgroup-ns-3).
+    // Once this succeeds, `child_pid` is in `target_node.processes` ahead of
+    // every overlapping/future kill snapshot so any subsequent `kill_subtree()`
+    // delivers `SIGKILL` to `child_pid` exactly once.
+    if let Err(attach_err) = crate::cgroup::attach_task_serialized_against_kill(
+        parent_cgroup_id,
+        child_pid as u64,
+        resolved_into_cgroup_id.is_some(),
+        || {
+            parent_arc
+                .lock()
+                .pending_kill
+                .load(core::sync::atomic::Ordering::Acquire)
+        },
+    ) {
+        cleanup_clone_child_and_wake(false, false, None);
+        return Err(match attach_err {
+            crate::cgroup::KillSafeAttachError::ParentKilled => SyscallError::EINTR,
+            crate::cgroup::KillSafeAttachError::CgroupNotFound => SyscallError::ENOENT,
+            crate::cgroup::KillSafeAttachError::PidsLimitExceeded
+            | crate::cgroup::KillSafeAttachError::KillActive => SyscallError::EAGAIN,
         });
     }
 
@@ -3449,13 +3448,7 @@ fn sys_clone_with_extra(
     ) {
         Ok(permit) => permit,
         Err(_) => {
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
+            cleanup_clone_child_and_wake(true, false, None);
             return Err(SyscallError::EAGAIN);
         }
     };
@@ -3466,83 +3459,10 @@ fn sys_clone_with_extra(
     // Cpuset: update task count after successful cgroup attach.
     crate::process::notify_cpuset_task_joined(parent_cpuset_id);
 
-    // FD charge moved AFTER all error paths (see line 4644+ below).
-    // This prevents double-uncharge when copy_to_user fails.
-
-    // 写入 parent_tid (F.1: use parent's view of child's PID)
-    if flags & CLONE_PARENT_SETTID != 0 {
-        if let Err(e) = store_user_tid(parent_tid, parent_view_pid) {
-            drop(scheduler_permit);
-            // Clean up child process on copy_to_user failure to prevent
-            // PID / kernel-stack / address-space leak.
-            // Child is now attached to cgroup + cpuset; roll back
-            // those subsystems before cleanup_unscheduled_process().
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            crate::process::notify_cpuset_task_left(parent_cpuset_id);
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
-            return Err(e);
-        }
-    }
-
-    // 写入 child_tid（在共享地址空间中，子进程会看到此值）
-    // use child's own namespace-local PID (not parent's view)
-    //
-    // With CLONE_NEWPID, parent sees child as e.g. PID 5, but child sees itself as PID 1.
-    // The child uses this value for futex operations, robust_list, etc., so it must match
-    // what gettid() returns to the child.
-    if flags & CLONE_CHILD_SETTID != 0 {
-        if let Err(e) = store_user_tid(child_tid, child_view_pid) {
-            drop(scheduler_permit);
-            // Clean up child process on copy_to_user failure.
-            // Child is now attached to cgroup + cpuset; roll back
-            // those subsystems before cleanup_unscheduled_process().
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            crate::process::notify_cpuset_task_left(parent_cpuset_id);
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
-            return Err(e);
-        }
-    }
-
-    // Charge FDs AFTER all error paths (moved from line 4577-4600).
-    //
-    // RATIONALE: The FD charge is the LAST resource acquisition that can fail.
-    // All prior error paths (LSM denial, cgroup attach failure, copy_to_user
-    // failure) must NOT see a charged fds_charged_count, otherwise
-    // cleanup_unscheduled_process double-uncharges:
-    //   1. cleanup calls free_process_resources (process.rs:5119-5121)
-    //   2. free_process_resources uncharges fds_charged_count
-    //   3. BUT the parent still holds the FD references (child fd_table was
-    //      deep-copied at line 4390-4400, parent never lost those FDs)
-    //   4. When parent exits, it uncharges the SAME FDs again → double-uncharge
-    //      → fds_current underflow → delete-gate bypass
-    //
-    // By charging HERE (after copy_to_user), we guarantee:
-    // 1. All error paths before this point uncharge 0 FDs (idempotent)
-    // 2. After this point, only ONE error path remains (FD charge failure itself)
-    // 3. The charge/uncharge lifecycle is symmetric
-    //
-    // INVARIANT (FD-CHARGE-LAST):
-    //   fds_charged_count is set ONLY after all error paths that call
-    //   cleanup_unscheduled_process(). This ensures error-path uncharge is
-    //   idempotent (uncharges 0 when nothing was charged).
-    //
-    // per-cgroup FD budget — batch-charge the child's copied fds. Only
-    // CLONE_FILES populates the child fd_table (deep copy); otherwise it is empty
-    // (count 0, a no-op). Charge to the child's now-attached cgroup.
-    // A shared table is already charged to its owner cgroup.
-    // CLONE_PIDFD: stage parent O_CLOEXEC FD slot + capability + PidFdInstance
-    // and copy the FD number to userspace BEFORE charging child FDs and committing
-    // scheduler runnability, so any failure rolls back cleanly without leaks.
+    // Stage ALL non-usercopy fallible resources (pidfd reservations, ptrace
+    // auto-attach, and cgroup FD budget charge via RAII guard) BEFORE any
+    // user-visible TID/pidfd copyout so no resource/kill abort ever leaves
+    // stale TIDs or uninstalled FD numbers in user memory.
     let pidfd_cap_authority = if extra.pidfd_ptr != 0 {
         Some(parent_arc.lock().capability_table_authority())
     } else {
@@ -3562,25 +3482,13 @@ fn sys_clone_with_extra(
                 prepare_cap_allocation_authorized(&p, pidfd_cap_authority.as_ref().unwrap(), auth)?
             };
             let pfd = crate::event_fd::create_pidfd(child_pid, child_gen, false)?;
-            let fd_num = fd_res.fd();
-            if copy_to_user(extra.pidfd_ptr as *mut u8, &fd_num.to_ne_bytes()).is_err() {
-                crate::event_fd::close_pidfd(pfd.id);
-                return Err(SyscallError::EFAULT);
-            }
             Ok((descriptor, fd_res, cap_res, pfd))
         })();
         match stage_res {
             Ok(staged) => Some(staged),
             Err(e) => {
                 drop(scheduler_permit);
-                if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                    let _ = cg.detach_task(child_pid as u64);
-                }
-                crate::process::notify_cpuset_task_left(parent_cpuset_id);
-                if let Some(parent) = get_process(parent_pid) {
-                    parent.lock().remove_child(child_pid);
-                }
-                cleanup_unscheduled_process(child_pid);
+                cleanup_clone_child_and_wake(true, true, None);
                 return Err(e);
             }
         }
@@ -3600,52 +3508,31 @@ fn sys_clone_with_extra(
                 crate::event_fd::close_pidfd(pfd.id);
             }
             drop(scheduler_permit);
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            crate::process::notify_cpuset_task_left(parent_cpuset_id);
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
+            cleanup_clone_child_and_wake(true, true, None);
             return Err(e);
         }
     };
 
-    // Close the `cgroup.kill` vs `clone(CLONE_VM)` race (#440 kc-cgroup-ns-3):
-    // if a kill touched the target cgroup at any point since
-    // `cgroup_kill_token` was captured (or the parent already has a fatal kill
-    // pending), roll the child back cleanly before FD charge / publication.
-    let parent_pending_kill = parent_arc
-        .lock()
-        .pending_kill
-        .load(core::sync::atomic::Ordering::Acquire);
-    if parent_pending_kill
-        || crate::cgroup::kill_state_triggered(parent_cgroup_id, cgroup_kill_token)
-    {
-        let rolled_back_tracer =
-            super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
-        if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
-            crate::event_fd::close_pidfd(pfd.id);
+    // RAII guard for per-cgroup FD budget: charges before user-visible copyouts
+    // while keeping `fds_charged_count == 0` until the final infallible commit
+    // (preserving FD-CHARGE-LAST so `cleanup_unscheduled_process` never double-uncharges).
+    struct CloneFdChargeGuard {
+        cgroup_id: u64,
+        fd_count: u64,
+        committed: bool,
+    }
+    impl CloneFdChargeGuard {
+        fn commit(&mut self) {
+            self.committed = true;
         }
-        drop(scheduler_permit);
-        if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-            let _ = cg.detach_task(child_pid as u64);
-        }
-        crate::process::notify_cpuset_task_left(parent_cpuset_id);
-        if let Some(parent) = get_process(parent_pid) {
-            parent.lock().remove_child(child_pid);
-        }
-        cleanup_unscheduled_process(child_pid);
-        crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
-        if let Some(tracer_pid) = rolled_back_tracer {
-            if tracer_pid != 0 && tracer_pid != parent_pid {
-                crate::process::wake_parent_for_restored_wait_event(tracer_pid, child_pid);
+    }
+    impl Drop for CloneFdChargeGuard {
+        fn drop(&mut self) {
+            if !self.committed && self.fd_count > 0 {
+                crate::cgroup::uncharge_fds(self.cgroup_id, self.fd_count);
             }
         }
-        return Err(SyscallError::EAGAIN);
     }
-
     let child_fd_count = if share_files {
         0
     } else {
@@ -3653,36 +3540,97 @@ fn sys_clone_with_extra(
         let count = child.files.lock().fd_table.len() as u64;
         count
     };
+    let mut fd_charge_guard = CloneFdChargeGuard {
+        cgroup_id: parent_cgroup_id,
+        fd_count: 0,
+        committed: false,
+    };
     if child_fd_count > 0 {
-        // NOTE: This is the ONLY remaining error path after copy_to_user.
-        // On failure, we must manually rollback cgroup/cpuset/pidfd/ptrace/cleanup.
         if crate::cgroup::try_charge_fds(parent_cgroup_id, child_fd_count).is_err() {
-            let rolled_back_tracer =
+            let rolled_back_tracer_group =
                 super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
             if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
                 crate::event_fd::close_pidfd(pfd.id);
             }
             drop(scheduler_permit);
-            if let Some(cg) = crate::cgroup::lookup_cgroup(parent_cgroup_id) {
-                let _ = cg.detach_task(child_pid as u64);
-            }
-            crate::process::notify_cpuset_task_left(parent_cpuset_id);
-            if let Some(parent) = get_process(parent_pid) {
-                parent.lock().remove_child(child_pid);
-            }
-            cleanup_unscheduled_process(child_pid);
-            crate::process::wake_parent_for_restored_wait_event(parent_pid, child_pid);
-            if let Some(tracer_pid) = rolled_back_tracer {
-                if tracer_pid != 0 && tracer_pid != parent_pid {
-                    crate::process::wake_parent_for_restored_wait_event(tracer_pid, child_pid);
-                }
-            }
+            cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
             return Err(SyscallError::EAGAIN);
         }
-        child_arc.lock().files.lock().fds_charged_count = child_fd_count;
+        fd_charge_guard.fd_count = child_fd_count;
     }
 
-    // All fallible operations have succeeded; publish staged CLONE_PIDFD into parent.
+    // Mid-clone fatal-signal check BEFORE any user-visible TID/pidfd copyout:
+    // if the parent received a fatal kill while constructing the child, roll
+    // back cleanly and return `EINTR`. Any `cgroup.kill` starting after our
+    // serialized cgroup attachment above already snapshots `child_pid` directly
+    // and delivers `SIGKILL` exactly once.
+    if parent_arc
+        .lock()
+        .pending_kill
+        .load(core::sync::atomic::Ordering::Acquire)
+    {
+        let rolled_back_tracer_group =
+            super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+        if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+            crate::event_fd::close_pidfd(pfd.id);
+        }
+        drop(fd_charge_guard);
+        drop(scheduler_permit);
+        cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
+        return Err(SyscallError::EINTR);
+    }
+
+    // 写入 parent_tid (F.1: use parent's view of child's PID)
+    if flags & CLONE_PARENT_SETTID != 0 {
+        if let Err(e) = store_user_tid(parent_tid, parent_view_pid) {
+            let rolled_back_tracer_group =
+                super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                crate::event_fd::close_pidfd(pfd.id);
+            }
+            drop(fd_charge_guard);
+            drop(scheduler_permit);
+            cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
+            return Err(e);
+        }
+    }
+
+    // 写入 child_tid（在共享地址空间中，子进程会看到此值）
+    if flags & CLONE_CHILD_SETTID != 0 {
+        if let Err(e) = store_user_tid(child_tid, child_view_pid) {
+            let rolled_back_tracer_group =
+                super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                crate::event_fd::close_pidfd(pfd.id);
+            }
+            drop(fd_charge_guard);
+            drop(scheduler_permit);
+            cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
+            return Err(e);
+        }
+    }
+
+    if let Some((_, ref fd_res, _, _)) = pidfd_staged {
+        let fd_num = fd_res.fd();
+        if copy_to_user(extra.pidfd_ptr as *mut u8, &fd_num.to_ne_bytes()).is_err() {
+            let rolled_back_tracer_group =
+                super::ptrace::rollback_child_ptrace_auto_attach(&child_arc, ptrace_plan);
+            if let Some((_desc, _fd_res, _cap_res, pfd)) = pidfd_staged {
+                crate::event_fd::close_pidfd(pfd.id);
+            }
+            drop(fd_charge_guard);
+            drop(scheduler_permit);
+            cleanup_clone_child_and_wake(true, true, rolled_back_tracer_group);
+            return Err(SyscallError::EFAULT);
+        }
+    }
+
+    // All fallible operations have succeeded; commit FD charge and publish
+    // staged CLONE_PIDFD into parent.
+    fd_charge_guard.commit();
+    if child_fd_count > 0 {
+        child_arc.lock().files.lock().fds_charged_count = child_fd_count;
+    }
     if let Some((descriptor, fd_res, cap_res, pfd)) = pidfd_staged {
         let cap_id = cap_res.cap_id();
         let cap_entry = cap::CapEntry::with_flags(
@@ -3726,9 +3674,6 @@ fn sys_clone_with_extra(
     }
 
     // Allocation-free publication of the already-reserved queue entry.
-    if crate::cgroup::kill_committed_since(parent_cgroup_id, cgroup_kill_token) {
-        let _ = crate::signal::post_deferred_sigkill(child_pid);
-    }
     scheduler_permit.commit();
     if let Some(guard) = new_mount_table_guard.as_mut() {
         guard.commit();
@@ -3889,7 +3834,7 @@ fn sys_clone_with_extra(
 
     // Deliver parent-side `PTRACE_EVENT_{VFORK,CLONE,FORK}` stop after the child
     // is runnable and BEFORE the `CLONE_VFORK` wait loop (matching Linux).
-    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan);
+    super::ptrace::deliver_ptrace_clone_event(parent_pid, ptrace_plan.clone());
 
     // N4: For CLONE_VFORK, suspend the calling parent thread until the child
     // detaches via execve() or completes exit teardown (Linux TASK_KILLABLE).

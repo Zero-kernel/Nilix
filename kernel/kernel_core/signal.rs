@@ -2401,14 +2401,6 @@ pub fn send_signal_tgsigqueueinfo(
     )
 }
 
-/// Post a deferred fatal `SIGKILL` to `pid` without ever diverging inline.
-///
-/// Unlike `send_signal(..., Signal::SIGKILL)`, this helper NEVER calls
-/// `terminate_group_self_and_halt()` directly when `pid == current_pid()`.
-/// Instead it publishes `pending_kill` + `group_fatal = true` under the PCB lock
-/// and completes the scheduler kick after dropping the lock, so callers holding
-/// VFS/file locks (such as `cgroup.kill` inside `FileHandle::write`) unwind and
-/// release all locks/allocations cleanly before terminating at syscall return.
 /// Publish a deferred fatal `SIGKILL` under an already-held PCB lock.
 ///
 /// Caller MUST drop the PCB lock (and any cgroup/table locks) before passing
@@ -2443,6 +2435,14 @@ pub(crate) fn finish_deferred_sigkill(post: process::FatalExitPost) -> bool {
     process::finish_process_exit_request(post)
 }
 
+/// Post a deferred fatal `SIGKILL` to `pid` without ever diverging inline.
+///
+/// Unlike `send_signal(..., Signal::SIGKILL)`, this helper NEVER calls
+/// `terminate_group_self_and_halt()` directly when `pid == current_pid()`.
+/// Instead it publishes `pending_kill` + `group_fatal = true` under the PCB lock
+/// and completes the scheduler kick after dropping the lock, so callers holding
+/// VFS/file locks (such as `cgroup.kill` inside `FileHandle::write`) unwind and
+/// release all locks/allocations cleanly before terminating at syscall return.
 pub(crate) fn post_deferred_sigkill(pid: ProcessId) -> bool {
     if pid == 0 {
         return false;
