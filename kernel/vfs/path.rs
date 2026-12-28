@@ -280,13 +280,40 @@ pub(crate) fn current_finalizer_token() -> u64 {
         extern crate std;
         static NEXT_HOST_THREAD_TOKEN: AtomicU64 = AtomicU64::new(1);
         std::thread_local! {
-            static HOST_THREAD_TOKEN: u64 = {
-                // Hosted test-only thread identity token.
-                // lint-fetch-add: allow
-                NEXT_HOST_THREAD_TOKEN.fetch_add(1, Ordering::Relaxed)
-            };
+            static HOST_THREAD_TOKEN: u64 = NEXT_HOST_THREAD_TOKEN
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1))
+                .expect("hosted thread finalizer token counter exhausted");
         }
         HOST_THREAD_TOKEN.with(|&t| t)
+    }
+}
+
+/// Atomic single-load classification of [`FsLifecycle::state`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LifecyclePhaseSnapshot {
+    Active,
+    Pending,
+    Finalizing,
+    Finalized,
+}
+
+/// RAII guard registering [`current_finalizer_token`] as the active owner of
+/// an [`FsLifecycle`] during `shutdown_sync()` / `on_finalized()` so reentrant
+/// pending-shutdown drains or foreign-detach waits on the same task/thread bail
+/// out cleanly instead of self-deadlocking.
+pub(crate) struct FinalizerOwnerGuard<'a> {
+    lifecycle: &'a FsLifecycle,
+    token: u64,
+}
+
+impl Drop for FinalizerOwnerGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.lifecycle.finalizer_owner.compare_exchange(
+            self.token,
+            0,
+            Ordering::Release,
+            Ordering::Relaxed,
+        );
     }
 }
 
@@ -444,19 +471,38 @@ impl FsLifecycle {
     }
 
     #[inline]
+    pub(crate) fn current_pending_seq() -> u64 {
+        NEXT_PENDING_SHUTDOWN_SEQ.load(Ordering::Acquire)
+    }
+
+    /// Classify the lifecycle phase and `LIFECYCLE_REBOOT_BIT` from a single
+    /// `Acquire` load so concurrent drainers cannot miss a `PENDING -> FINALIZING`
+    /// transition between separate phase reads.
+    #[inline]
+    pub(crate) fn phase_snapshot(&self) -> (LifecyclePhaseSnapshot, bool) {
+        let raw = self.state.load(Ordering::Acquire);
+        let phase = match raw & LIFECYCLE_PHASE_MASK {
+            LIFECYCLE_PHASE_ACTIVE => LifecyclePhaseSnapshot::Active,
+            LIFECYCLE_PHASE_PENDING => LifecyclePhaseSnapshot::Pending,
+            LIFECYCLE_PHASE_FINALIZING => LifecyclePhaseSnapshot::Finalizing,
+            _ => LifecyclePhaseSnapshot::Finalized,
+        };
+        (phase, (raw & LIFECYCLE_REBOOT_BIT) != 0)
+    }
+
+    #[inline]
     pub(crate) fn pending_seq(&self) -> u64 {
         self.pending_seq.load(Ordering::Acquire)
     }
 
     #[inline]
-    pub(crate) fn set_finalizer_owner_current(&self) {
-        self.finalizer_owner
-            .store(current_finalizer_token(), Ordering::Release);
-    }
-
-    #[inline]
-    pub(crate) fn clear_finalizer_owner(&self) {
-        self.finalizer_owner.store(0, Ordering::Release);
+    pub(crate) fn enter_finalizer_owner(&self) -> FinalizerOwnerGuard<'_> {
+        let token = current_finalizer_token();
+        self.finalizer_owner.store(token, Ordering::Release);
+        FinalizerOwnerGuard {
+            lifecycle: self,
+            token,
+        }
     }
 
     #[inline]
@@ -484,7 +530,7 @@ impl FsLifecycle {
         counter.inc();
         // Order-only FIFO sequence for deferred shutdown draining, never an identity.
         // lint-fetch-add: allow
-        let seq = NEXT_PENDING_SHUTDOWN_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq = NEXT_PENDING_SHUTDOWN_SEQ.fetch_add(1, Ordering::AcqRel);
         self.pending_seq.store(seq, Ordering::Relaxed);
         let next = LIFECYCLE_PHASE_PENDING | LIFECYCLE_PUBLISHED_BIT | reboot_bit;
         match self
@@ -5539,10 +5585,17 @@ pub(crate) fn find_tracked_parent_and_leaf_in_mount_unlocked(
         };
         let mut offset = 0usize;
         let mut cycle = crate::traits::OpaqueCookieCycleDetector::new();
-        for _ in 0..4096 {
+        let mut dir_entries_scanned = 0usize;
+        loop {
+            if dir_entries_scanned >= 4096 {
+                hit_limit = true;
+                break;
+            }
+            dir_entries_scanned += 1;
             match scan_dir.readdir(offset) {
                 Ok(Some((next_off, entry))) => {
                     if !cycle.step(offset, next_off) {
+                        hit_limit = true;
                         break;
                     }
                     offset = next_off;

@@ -98,12 +98,14 @@ impl ExternalPtmxLeafTrack {
         Some((st.generation, st.leaf?))
     }
 
-    pub(crate) fn current_parent_and_leaf(&self) -> Option<(u64, crate::traits::PinnedLeafName)> {
+    /// Atomically snapshot `(parent_ino, leaf, generation)` while live; returns
+    /// `None` once invalidated by unlink or overwrite.
+    pub(crate) fn snapshot_location(&self) -> Option<(u64, crate::traits::PinnedLeafName, u64)> {
         let st = self.inner.state.as_ref()?.lock();
         if st.invalidated {
             return None;
         }
-        Some((st.parent_ino, st.leaf?))
+        Some((st.parent_ino, st.leaf?, st.generation))
     }
 
     pub(crate) fn is_invalidated(&self) -> bool {
@@ -116,7 +118,8 @@ impl ExternalPtmxLeafTrack {
 
 /// Verify that `track`'s live leaf still resolves to `ptmx` under `parent_inode`.
 /// Retries if a concurrent same-directory rename updated `track` between reading
-/// the leaf snapshot and running `fs.lookup()`.
+/// the leaf snapshot and running `fs.lookup()`. Fails closed with `NoSuchDevice`
+/// if `track` was invalidated or moved to a different parent directory.
 pub(crate) fn verify_tracked_ptmx_leaf(
     track: &ExternalPtmxLeafTrack,
     locks: &mut crate::path::ViewLock<'_>,
@@ -125,25 +128,31 @@ pub(crate) fn verify_tracked_ptmx_leaf(
     parent_inode: &Arc<dyn Inode>,
     ptmx: &Arc<dyn Inode>,
 ) -> Result<(), FsError> {
+    let expected_parent_ino = parent_inode.ino();
     for _ in 0..8 {
-        let Some((gen, leaf)) = track.current_leaf_with_gen() else {
+        let Some((cur_parent_ino, leaf, gen)) = track.snapshot_location() else {
             return Err(FsError::NoSuchDevice);
         };
+        if cur_parent_ino != expected_parent_ino {
+            return Err(FsError::NoSuchDevice);
+        }
         let Some(leaf_str) = leaf.as_str() else {
             return Err(FsError::NoSuchDevice);
         };
         match locks.with_released_if(blocking, || fs.lookup(parent_inode, leaf_str)) {
             Ok(cur) if cur.ino() == ptmx.ino() && cur.fs_id() == ptmx.fs_id() => {
-                match track.current_leaf_with_gen() {
-                    Some((gen2, _)) if gen2 == gen => return Ok(()),
-                    Some(_) => continue,
-                    None => return Err(FsError::NoSuchDevice),
+                match track.snapshot_location() {
+                    Some((parent2, _, gen2)) if parent2 == expected_parent_ino && gen2 == gen => {
+                        return Ok(());
+                    }
+                    Some((parent2, _, _)) if parent2 == expected_parent_ino => continue,
+                    _ => return Err(FsError::NoSuchDevice),
                 }
             }
             Ok(_) | Err(FsError::NotFound | FsError::NotDir) => {
                 if track
-                    .current_leaf_with_gen()
-                    .is_some_and(|(gen2, _)| gen2 != gen)
+                    .snapshot_location()
+                    .is_some_and(|(parent2, _, gen2)| parent2 == expected_parent_ino && gen2 != gen)
                 {
                     continue;
                 }
@@ -243,12 +252,23 @@ fn register_leaf_tracker_inner(
     Ok(ExternalPtmxLeafTrack { inner })
 }
 
-/// Update tracked external `ptmx` open descriptors when an entry is unlinked.
+#[inline]
+fn leaf_name_matches(stored: Option<&str>, target: &str, case_insensitive: bool) -> bool {
+    match stored {
+        Some(s) if case_insensitive => s.eq_ignore_ascii_case(target),
+        Some(s) => s == target,
+        None => false,
+    }
+}
+
+/// Update tracked external `ptmx` open descriptors and single-file mount/O_PATH
+/// trackers when an entry is unlinked.
 pub(crate) fn notify_external_ptmx_unlink(
     fs_id: u64,
     parent_ino: u64,
     name: &str,
     unlinked_ino: u64,
+    case_insensitive: bool,
 ) {
     if EXTERNAL_PTMX_ACTIVE.load(Ordering::Acquire) == 0 {
         return;
@@ -263,7 +283,11 @@ pub(crate) fn notify_external_ptmx_unlink(
             && st.fs_id == fs_id
             && st.parent_ino == parent_ino
             && st.ptmx_ino == unlinked_ino
-            && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(name)
+            && leaf_name_matches(
+                st.leaf.as_ref().and_then(|l| l.as_str()),
+                name,
+                case_insensitive,
+            )
         {
             st.invalidated = true;
             st.leaf = None;
@@ -272,8 +296,10 @@ pub(crate) fn notify_external_ptmx_unlink(
     });
 }
 
-/// Update tracked external `ptmx` open descriptors when an entry is renamed (and
-/// invalidate any tracked entry overwritten as the rename destination victim).
+/// Update tracked external `ptmx` open descriptors and single-file mount/O_PATH
+/// trackers when an entry is renamed (and invalidate any tracked entry
+/// overwritten as the rename destination victim).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn notify_external_ptmx_rename(
     fs_id: u64,
     old_parent_ino: u64,
@@ -282,6 +308,7 @@ pub(crate) fn notify_external_ptmx_rename(
     new_name: &str,
     moved_ino: u64,
     victim_ino: Option<u64>,
+    case_insensitive: bool,
 ) {
     if EXTERNAL_PTMX_ACTIVE.load(Ordering::Acquire) == 0 {
         return;
@@ -295,13 +322,21 @@ pub(crate) fn notify_external_ptmx_rename(
         if !st.invalidated && st.fs_id == fs_id {
             if victim_ino == Some(st.ptmx_ino)
                 && st.parent_ino == new_parent_ino
-                && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(new_name)
+                && leaf_name_matches(
+                    st.leaf.as_ref().and_then(|l| l.as_str()),
+                    new_name,
+                    case_insensitive,
+                )
             {
                 st.invalidated = true;
                 st.leaf = None;
             } else if st.parent_ino == old_parent_ino
                 && st.ptmx_ino == moved_ino
-                && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(old_name)
+                && leaf_name_matches(
+                    st.leaf.as_ref().and_then(|l| l.as_str()),
+                    old_name,
+                    case_insensitive,
+                )
             {
                 if old_parent_ino == new_parent_ino || st.follow_cross_dir {
                     st.parent_ino = new_parent_ino;
@@ -320,8 +355,9 @@ pub(crate) fn notify_external_ptmx_rename(
     });
 }
 
-/// Update tracked external `ptmx` open descriptors when two entries are atomically
-/// swapped via `RENAME_EXCHANGE`.
+/// Update tracked external `ptmx` open descriptors and single-file mount/O_PATH
+/// trackers when two entries are atomically swapped via `RENAME_EXCHANGE`.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn notify_external_ptmx_rename_exchange(
     fs_id: u64,
     parent_a: u64,
@@ -330,6 +366,7 @@ pub(crate) fn notify_external_ptmx_rename_exchange(
     parent_b: u64,
     name_b: &str,
     ino_b: u64,
+    case_insensitive: bool,
 ) {
     if EXTERNAL_PTMX_ACTIVE.load(Ordering::Acquire) == 0 {
         return;
@@ -343,7 +380,11 @@ pub(crate) fn notify_external_ptmx_rename_exchange(
         if !st.invalidated && st.fs_id == fs_id {
             if st.parent_ino == parent_a
                 && st.ptmx_ino == ino_a
-                && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(name_a)
+                && leaf_name_matches(
+                    st.leaf.as_ref().and_then(|l| l.as_str()),
+                    name_a,
+                    case_insensitive,
+                )
             {
                 if parent_a == parent_b || st.follow_cross_dir {
                     st.parent_ino = parent_b;
@@ -358,7 +399,11 @@ pub(crate) fn notify_external_ptmx_rename_exchange(
                 }
             } else if st.parent_ino == parent_b
                 && st.ptmx_ino == ino_b
-                && st.leaf.as_ref().and_then(|l| l.as_str()) == Some(name_b)
+                && leaf_name_matches(
+                    st.leaf.as_ref().and_then(|l| l.as_str()),
+                    name_b,
+                    case_insensitive,
+                )
             {
                 if parent_a == parent_b || st.follow_cross_dir {
                     st.parent_ino = parent_a;
