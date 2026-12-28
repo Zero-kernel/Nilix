@@ -2013,7 +2013,7 @@ impl CgroupCtrlInode {
                 }
 
                 let task_is_runnable =
-                    proc_guard.is_effectively_runnable_at(kernel_core::get_ticks());
+                    proc_guard.reconcile_runnable_for_migration_locked(kernel_core::get_ticks());
                 if let Err(error) = cgroup::migrate_task_with_runnable(
                     pid as u64,
                     from_id,

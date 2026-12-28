@@ -485,7 +485,7 @@ pub(super) fn sys_cgroup_attach(
         });
     }
 
-    let task_is_runnable = proc.is_effectively_runnable_at(crate::get_ticks());
+    let task_is_runnable = proc.reconcile_runnable_for_migration_locked(crate::get_ticks());
     if let Err(error) =
         cgroup::migrate_task_with_runnable(pid as u64, from_id, cgroup_id, Some(task_is_runnable))
     {

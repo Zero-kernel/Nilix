@@ -4094,7 +4094,9 @@ fn check_async_polls(state: &IoUringState) -> usize {
                         let mut reqs = state.async_reqs.lock();
                         if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) {
                             let ud = reqs.as_slice()[pos].user_data;
-                            if write_cqe_slot(state, ud, (revents as u16) as i32, 0).is_some() {
+                            if write_cqe_slot_inner(state, ud, (revents as u16) as i32, 0, false)
+                                .is_some()
+                            {
                                 reqs.remove(pos)
                             } else {
                                 if let AsyncReqKind::Poll {
@@ -4129,11 +4131,12 @@ fn check_async_polls(state: &IoUringState) -> usize {
                         if let Some(entry) =
                             reqs.as_mut_slice().iter_mut().find(|r| r.req_id == req_id)
                         {
-                            let ok = write_cqe_slot(
+                            let ok = write_cqe_slot_inner(
                                 state,
                                 entry.user_data,
                                 (revents as u16) as i32,
                                 IORING_CQE_F_MORE,
+                                false,
                             )
                             .is_some();
                             if !ok {
@@ -4165,7 +4168,9 @@ fn check_async_polls(state: &IoUringState) -> usize {
                     let mut reqs = state.async_reqs.lock();
                     if let Some(pos) = reqs.as_slice().iter().position(|r| r.req_id == req_id) {
                         let ud = reqs.as_slice()[pos].user_data;
-                        if write_cqe_slot(state, ud, (revents as u16) as i32, 0).is_some() {
+                        if write_cqe_slot_inner(state, ud, (revents as u16) as i32, 0, false)
+                            .is_some()
+                        {
                             reqs.remove(pos)
                         } else {
                             if let AsyncReqKind::Poll {
@@ -5779,10 +5784,10 @@ fn arm_async_poll_add(
         let revents = probed_bits & watch;
         if revents != 0 {
             let res = (revents as u16) as i32;
-            // Atomically check capacity and write CQE under `state.submit_lock`:
-            // if both CQ and overflow are full, fall through to arm async instead
-            // of risking a TOCTOU drop after releasing `submit_lock`.
-            if write_cqe_slot(state, sqe.user_data, res, 0).is_some() {
+            // Atomically check capacity and write CQE under `state.submit_lock`
+            // with `count_drop_on_full = false` (retained for async arming if full,
+            // so `RING_OFF_CQ_OVERFLOW` is never falsely incremented).
+            if write_cqe_slot_inner(state, sqe.user_data, res, 0, false).is_some() {
                 if (revents & crate::poll::POLLPRI) != 0 {
                     if let Some((cgid, psi_res, tid, gen)) = psi_consume {
                         if let Some(cg) = crate::cgroup::lookup_cgroup(cgid) {
@@ -5816,7 +5821,7 @@ fn arm_async_poll_add(
             let revents = super::poll::poll_probe(&kind_arc) & watch;
             if revents != 0 {
                 let res = (revents as u16) as i32;
-                if write_cqe_slot(state, sqe.user_data, res, 0).is_some() {
+                if write_cqe_slot_inner(state, sqe.user_data, res, 0, false).is_some() {
                     drop(g);
                     drop(file);
                     return Ok(PollAddOutcome::ImmediateAlreadyPosted(res));
@@ -31459,13 +31464,18 @@ mod uring_wave4_tests {
             wq.clear_test_pending_items();
         }
 
-        // 2b2. [B8-B1 / B8-M1 / C8-B1] Intrusive lock-free `release_ring_arc_nonblocking`:
-        //      releasing the FINAL strong `Arc<IoUringState>` (removed from `IO_URING_RINGS`,
-        //      strong_count == 1) with no ready worker MUST NOT execute `Drop` synchronously,
-        //      must link onto `DEFERRED_RING_DROP_HEAD` with `DEFERRED_RING_DROP_RETRY_PENDING`,
-        //      and task-context `drain_deferred_ring_drops()` drops it cleanly.
+        // 2b2. [B8-B1 / B8-M1 / C8-B1 / C9-m1] Intrusive lock-free `release_ring_arc_nonblocking`
+        //      + production softirq retry (`retry_deferred_ring_drop_drain_softirq`) + worker drain:
+        //      1) Explicitly remove the ephemeral ring from `IO_URING_RINGS` (simulating last-FD close).
+        //      2) Force scheduling failure (`virtual_worker_ready = false`), release final `Arc`:
+        //         MUST NOT drop synchronously, MUST link on `DEFERRED_RING_DROP_HEAD`, and MUST
+        //         latch `DEFERRED_RING_DROP_RETRY_PENDING = true`.
+        //      3) Restore worker availability, invoke `retry_deferred_ring_drop_drain_softirq()` ->
+        //         must return `false` (durably scheduled), then execute `io_uring_drain_deferred_drops_work(0)` ->
+        //         must release the final `Arc`, clear retry flag, and empty `DEFERRED_RING_DROP_HEAD`!
         {
             let ephemeral_ring = make_test_io_uring_state(99_449, 4, 4);
+            let _ = IO_URING_RINGS.lock().remove(&99_449);
             let ephemeral_weak = Arc::downgrade(&ephemeral_ring);
             if let Some(wq) = ctrl_wq {
                 wq.set_test_virtual_worker_ready(false);
@@ -31476,18 +31486,26 @@ mod uring_wave4_tests {
                 "release_ring_arc_nonblocking must NEVER drop the final IoUringState synchronously"
             );
             assert!(!DEFERRED_RING_DROP_HEAD.load(Ordering::Acquire).is_null());
-            if !scheduled {
-                assert!(DEFERRED_RING_DROP_RETRY_PENDING.load(Ordering::Acquire));
-            }
-            drain_deferred_ring_drops();
             assert!(
-                ephemeral_weak.upgrade().is_none(),
-                "task-context drain_deferred_ring_drops must release deferred IoUringState"
+                !scheduled && DEFERRED_RING_DROP_RETRY_PENDING.load(Ordering::Acquire),
+                "failed drain scheduling must latch DEFERRED_RING_DROP_RETRY_PENDING for softirq retry"
             );
             if let Some(wq) = ctrl_wq {
+                wq.try_preallocate_pending(32).expect("prealloc ctrl wq");
                 wq.set_test_virtual_worker_ready(true);
+                assert!(
+                    !retry_deferred_ring_drop_drain_softirq(),
+                    "production softirq retry must durably schedule drain once worker is ready"
+                );
                 wq.clear_test_pending_items();
             }
+            io_uring_drain_deferred_drops_work(0);
+            assert!(
+                ephemeral_weak.upgrade().is_none(),
+                "worker io_uring_drain_deferred_drops_work must release deferred IoUringState"
+            );
+            assert!(DEFERRED_RING_DROP_HEAD.load(Ordering::Acquire).is_null());
+            assert!(!DEFERRED_RING_DROP_RETRY_PENDING.load(Ordering::Acquire));
         }
 
         // 2c. Real threshold crossing + saturated CQ ring + saturated overflow queue:
@@ -31660,9 +31678,14 @@ mod uring_wave4_tests {
         )
         .expect("owner_proc");
         let owner_ctx = IoUringOwnerCtx::from_process(99_441, &owner_proc);
-        // Saturated CQ: production submission must park async (not drop CQE) & preserve gen3!
+        // Saturated CQ: production submission must park async (not drop CQE),
+        // preserve gen3, AND leave `RING_OFF_CQ_OVERFLOW` (dropped-CQE counter) unchanged!
         let gen3 = fire_psi(3);
         saturate_cq();
+        let drop_cnt_before = ring
+            .ring_pages
+            .load_u32_acquire(RING_OFF_CQ_OVERFLOW)
+            .unwrap_or(0);
         assert_eq!(
             submit_sqe_batch(&ring, &[fixed_poll_sqe], false, Some(&owner_ctx)),
             1
@@ -31671,6 +31694,18 @@ mod uring_wave4_tests {
             ring.async_reqs.lock().len(),
             1,
             "immediately ready POLL_ADD under saturated CQ must park in async_reqs instead of dropping CQE"
+        );
+        assert_eq!(
+            check_async_polls_and_timeouts(&ring),
+            0,
+            "rechecking parked one-shot POLL_ADD under saturated CQ must retain it"
+        );
+        assert_eq!(
+            ring.ring_pages
+                .load_u32_acquire(RING_OFF_CQ_OVERFLOW)
+                .unwrap_or(0),
+            drop_cnt_before,
+            "retained immediate and deferred POLL_ADD retries must NEVER increment RING_OFF_CQ_OVERFLOW"
         );
         assert_eq!(
             cg.probe_psi_trigger_gen(crate::cgroup::PsiResource::Io, open_id),

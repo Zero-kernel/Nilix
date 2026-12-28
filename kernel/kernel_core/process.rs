@@ -13933,6 +13933,25 @@ impl Process {
         }
     }
 
+    /// Reconcile an expired-but-not-yet-cleared sleep deadline under the PCB lock
+    /// prior to cgroup migration and return the exact PSI-accounted runnable state.
+    ///
+    /// If the task previously emitted a sleep departure (`SLEEP_MODE_PSI_SLEEPING_BIT`)
+    /// and its deadline has already elapsed (`active_sleep_deadline(now_tick).is_none()`),
+    /// this clears the expired deadline + sleeping bit and settles the paired arrival
+    /// on the source cgroup ONCE before migration transfers runnable ownership, so a
+    /// subsequent scheduler `clear_sleep_deadlines_locked()` cannot double-count an
+    /// arrival on the destination cgroup.
+    #[inline]
+    pub fn reconcile_runnable_for_migration_locked(&self, now_tick: u64) -> bool {
+        if self.active_sleep_deadline(now_tick).is_none()
+            && (self.sleep_mode.load(Ordering::Acquire) & Self::SLEEP_MODE_PSI_SLEEPING_BIT) != 0
+        {
+            self.clear_sleep_deadlines_locked(now_tick);
+        }
+        self.is_effectively_runnable_at(now_tick)
+    }
+
     /// Clear both `sleep_until_tick` and `sleep_until_ns` under the PCB lock
     /// and notify PSI if the task becomes effectively runnable (even after
     /// natural deadline expiration where `active_sleep_deadline` already returned `None`).
