@@ -5935,6 +5935,24 @@ pub(crate) struct VfsMmapBacking {
 }
 
 impl VfsMmapBacking {
+    #[cfg(all(test, feature = "host_harness"))]
+    pub(crate) fn new_for_test(
+        inode: Arc<dyn Inode>,
+        fs: Arc<dyn FileSystem>,
+        writable: bool,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            ima_path_hash: None,
+            inode,
+            _owner: FileLifetime::Filesystem(fs),
+            writable,
+            allow_exec: false,
+            cached_size: core::sync::atomic::AtomicU64::new(0),
+            mount_writer_refs: core::sync::atomic::AtomicUsize::new(0),
+            exec_write_denied: false,
+        })
+    }
+
     /// Construct a read-only executable backing anchor for demand-paged ELF
     /// loading (`execve` / `execveat`), pinning both the inode (via Linux
     /// `deny_write_access` / `i_writecount < 0`) and its mount.
@@ -6069,6 +6087,24 @@ impl kernel_core::process::MmapFileBacking for VfsMmapBacking {
 
     fn mmio_phys_range(&self) -> Option<(u64, u64)> {
         self.inode.mmap_mmio_phys_range()
+    }
+
+    fn allows_ro_demand_paging(&self) -> bool {
+        !crate::devfs::is_drm_shared_backing(self.inode.as_ref())
+    }
+
+    fn try_new_shared_pin_set(
+        &self,
+    ) -> Result<Option<Arc<dyn kernel_core::process::SharedFilePinSet>>, SyscallError> {
+        crate::devfs::DrmClientMmapPinSet::try_new_for_inode(self.inode.as_ref())
+    }
+
+    #[cfg(feature = "host_harness")]
+    fn zero_hosted_page_frame(&self, page: &mm::PageCacheEntry) -> Result<(), SyscallError> {
+        if crate::devfs::is_drm_shared_backing(self.inode.as_ref()) {
+            return crate::devfs::zero_drm_hosted_page_frame(page);
+        }
+        Ok(())
     }
 
     fn shared_fault_lock(&self) -> Option<&spin::Mutex<()>> {

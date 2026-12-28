@@ -236,6 +236,14 @@ pub struct PageCacheEntry {
     /// True when this entry backs a `MAP_SHARED` overflow page outside
     /// `PAGE_CACHE.index`/LRU (owned directly by `SharedFilePages`).
     detached: bool,
+
+    /// Set by `GlobalPageCache::retire_page_from_cache` on `PAGE_CACHE` when
+    /// an entry is forcibly unindexed while external `Arc`s (e.g. `reparent_cgroup`
+    /// or a concurrent shrinker candidate) may still hold it. `Drop` then
+    /// releases the reserved `allocated_slots` count once the last `Arc` dies,
+    /// preserving the hard metadata capacity bound with zero bytes of struct
+    /// growth (fits in existing field padding) and zero heap allocation.
+    deferred_slot_release: AtomicBool,
 }
 
 impl PageCacheEntry {
@@ -269,6 +277,7 @@ impl PageCacheEntry {
             cgroup_charge_bytes,
             uncharge_cgroup,
             detached: false,
+            deferred_slot_release: AtomicBool::new(false),
         }
     }
 
@@ -297,6 +306,7 @@ impl PageCacheEntry {
             cgroup_charge_bytes,
             uncharge_cgroup,
             detached: true,
+            deferred_slot_release: AtomicBool::new(false),
         }
     }
 
@@ -519,6 +529,13 @@ impl Drop for PageCacheEntry {
         // residency. A reader may retain an Arc after eviction; uncharging at
         // map removal would let that detached physical page bypass memory.max.
         (self.uncharge_cgroup)(self.owner_cgroup_id(), self.cgroup_charge_bytes);
+
+        // If forcibly unindexed via `retire_page_from_cache`, release the
+        // reserved metadata slot only now that the allocation and frame are
+        // actually being destroyed.
+        if *self.deferred_slot_release.get_mut() {
+            PAGE_CACHE.release_slot();
+        }
     }
 }
 
@@ -4628,6 +4645,21 @@ impl GlobalPageCache {
         debug_assert!(result.is_ok(), "page-cache slot accounting underflow");
     }
 
+    /// Return `true` iff a cache entry currently exists for `(inode_id, index)`
+    /// without cloning or dropping an `Arc<PageCacheEntry>` or touching LRU state.
+    pub fn contains_page(&self, inode_id: InodeId, index: PageIndex) -> bool {
+        let bucket = self.index.bucket_for((inode_id, index)).read();
+        bucket.contains_key(&(inode_id, index))
+    }
+
+    /// Current reserved metadata slot count (resident pages plus in-flight
+    /// admissions and forcibly retired entries whose external `Arc`s have not
+    /// yet dropped).
+    #[inline]
+    pub fn allocated_slots(&self) -> u64 {
+        self.allocated_slots.load(Ordering::Acquire)
+    }
+
     /// Find a page in the cache
     ///
     /// Removed redundant page.get() call. The Arc clone already
@@ -4831,6 +4863,76 @@ impl GlobalPageCache {
         drop(lru_page);
         drop(page);
         self.release_slot();
+
+        true
+    }
+
+    /// Force-retire `(inode_id, index)` after its backing object has been
+    /// permanently destroyed (e.g., final DRM PRIME teardown after atomic
+    /// last-owner election).
+    ///
+    /// Unlike [`Self::remove_from_cache`], which declines removal whenever a
+    /// transient external `Arc<PageCacheEntry>` (such as `reparent_cgroup` or
+    /// an in-flight shrinker candidate) is alive, this unindexes the page
+    /// immediately on the global [`PAGE_CACHE`] so stale pages cannot remain
+    /// resident, and defers releasing its `allocated_slots` metadata count to
+    /// [`PageCacheEntry::drop`] once the final `Arc` disappears — preserving
+    /// the hard metadata capacity bound with zero spinning and zero allocation.
+    pub fn retire_page_from_cache(&self, inode_id: InodeId, index: PageIndex) -> bool {
+        let is_global = core::ptr::eq(self, &*PAGE_CACHE);
+        let key = (inode_id, index);
+        let mut bucket = self.index.bucket_for(key).write();
+
+        let Some(indexed) = bucket.get(&key) else {
+            return false;
+        };
+        let mut lru = self.lru.lock();
+        let lru_idx = indexed.lru_index.load(Ordering::Acquire);
+        let lru_matches = lru_idx != u64::MAX
+            && lru
+                .entries
+                .get(lru_idx as usize)
+                .and_then(|entry| entry.entry.as_ref())
+                .is_some_and(|entry| Arc::ptr_eq(entry, indexed));
+
+        if !is_global && (!lru_matches || !PageCacheEntry::can_reclaim(indexed)) {
+            return false;
+        }
+
+        let page = match bucket.remove(&key) {
+            Some(page) => page,
+            None => return false,
+        };
+        self.index.total_len.fetch_sub(1, Ordering::AcqRel);
+        self.index.pfn_remove(page.pfn(), key);
+        let (removed_owner, removed_kind) = page.owner_and_track();
+        self.owner_lru.on_remove(removed_owner, removed_kind);
+        let lru_page = if lru_matches {
+            lru.remove(lru_idx)
+        } else {
+            None
+        };
+        self.workingset.lock().erase_page(inode_id, index);
+        self.sync_lru_counts(&lru);
+        drop(lru);
+        drop(bucket);
+
+        self.nr_pages.fetch_sub(1, Ordering::Relaxed);
+        self.clear_dirty(&page);
+
+        if is_global {
+            // Arm deferred slot release BEFORE dropping cache-owned Arcs so
+            // there is no TOCTOU race with concurrent external Arc drops:
+            // if no external Arc exists, `Drop` runs synchronously right here;
+            // otherwise the slot stays reserved until the last external Arc dies.
+            page.deferred_slot_release.store(true, Ordering::Release);
+            drop(lru_page);
+            drop(page);
+        } else {
+            drop(lru_page);
+            drop(page);
+            self.release_slot();
+        }
 
         true
     }
@@ -6261,11 +6363,15 @@ impl GlobalPageCache {
             if !still_indexed {
                 // A concurrent explicit removal won the race and performed all
                 // accounting. Never remove a newer same-key page by key alone.
+                // Recycle the detached LRU node BEFORE dropping `page` so any
+                // deferred slot release in `PageCacheEntry::drop` sees the
+                // recycled node back on `free_head`.
                 let mut lru = held_lru.take().unwrap_or_else(|| self.lru.lock());
                 lru.recycle_detached(detached_idx);
                 self.sync_lru_counts(&lru);
                 drop(lru);
                 drop(bucket);
+                drop(page);
                 continue;
             }
 
@@ -6736,6 +6842,8 @@ impl GlobalPageCache {
             let mut to_recycle: [u64; ISOLATE_BATCH_CAP] = [0; ISOLATE_BATCH_CAP];
             let mut to_recycle_len = 0usize;
             let mut to_recycle_stale: [u64; ISOLATE_BATCH_CAP] = [0; ISOLATE_BATCH_CAP];
+            let mut to_recycle_stale_pages: [Option<Arc<PageCacheEntry>>; ISOLATE_BATCH_CAP] =
+                [const { None }; ISOLATE_BATCH_CAP];
             let mut to_recycle_stale_len = 0usize;
             let mut evicted_from_active = false;
             let mut evicted_from_inactive = false;
@@ -6752,9 +6860,11 @@ impl GlobalPageCache {
                     .unwrap_or(false);
                 if !still_indexed {
                     drop(bucket);
-                    drop(page);
-                    in_flight.release(1);
                     to_recycle_stale[to_recycle_stale_len] = detached_idx;
+                    // Retain `page` and keep `isolated_in_flight` armed until
+                    // Phase 3 recycles `detached_idx` onto `lru.free_head` AND
+                    // drops `page` (completing any deferred slot release).
+                    to_recycle_stale_pages[to_recycle_stale_len] = Some(page);
                     to_recycle_stale_len += 1;
                     continue;
                 }
@@ -6878,6 +6988,17 @@ impl GlobalPageCache {
                     }
                 }
                 self.sync_lru_counts(&lru);
+            }
+
+            // Drop any stale detached Arcs strictly AFTER Phase 3 returned
+            // their LRU nodes to `free_head` and released `lru.lock()`, and
+            // signal `in_flight` completion only after deferred slot release
+            // has completed.
+            if to_recycle_stale_len > 0 {
+                for stale_page in to_recycle_stale_pages.iter_mut().take(to_recycle_stale_len) {
+                    drop(stale_page.take());
+                }
+                in_flight.release(to_recycle_stale_len);
             }
 
             // Phase 4: Release slot reservations and update statistics after

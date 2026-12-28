@@ -563,6 +563,9 @@ impl DrmPixelBuffer {
 struct DrmDumbBacking {
     backing_id: u64,
     meta: DrmDumbBuffer,
+    /// Outer serialization for multi-page coherent direct `read_at`/`write_at`
+    /// across all GEM and PRIME aliases (`io_lock` -> `page.lock_io()` -> `pixels`).
+    io_lock: Mutex<()>,
     pixels: Mutex<DrmPixelBuffer>,
     _quota: DrmBackingQuota,
 }
@@ -595,8 +598,18 @@ impl DrmPrimeBuffer {
         self.backing.meta
     }
 
-    pub fn strong_count(&self) -> usize {
-        Arc::strong_count(&self.backing)
+    /// Consume a PRIME reference outside the device lock. Like GEM and FB
+    /// teardown, atomically claim the eviction range only on the last release.
+    #[must_use]
+    pub fn release(self) -> Option<(u64, u64)> {
+        let range = (self.mmap_base_offset(), self.size());
+        Arc::into_inner(self.backing).map(|_| range)
+    }
+
+    /// Serialize multi-page direct I/O across all GEM/PRIME aliases of this
+    /// backing. Lock order: `prime.lock_io()` -> `page.lock_io()` -> `pixels`.
+    pub fn lock_io(&self) -> spin::MutexGuard<'_, ()> {
+        self.backing.io_lock.lock()
     }
 
     pub fn read_at(&self, rel: usize, dst: &mut [u8]) -> usize {
@@ -607,6 +620,22 @@ impl DrmPrimeBuffer {
     pub fn write_at(&self, rel: usize, src: &[u8]) -> usize {
         let mut pixels = self.backing.pixels.lock();
         pixels.write_at(rel, src)
+    }
+
+    /// Write `src` at `rel` while holding `backing.pixels` only if `allow()`
+    /// returns `true`. Used by direct DRM writes to recheck page-cache
+    /// residency under the pixel lock before committing a cache-miss write.
+    pub fn write_at_if<F: FnOnce() -> bool>(
+        &self,
+        rel: usize,
+        src: &[u8],
+        allow: F,
+    ) -> Option<usize> {
+        let mut pixels = self.backing.pixels.lock();
+        if !allow() {
+            return None;
+        }
+        Some(pixels.write_at(rel, src))
     }
 }
 
@@ -915,6 +944,7 @@ impl DrmKmsDevice {
             backing_id,
             meta: buf,
             _quota: quota,
+            io_lock: Mutex::new(()),
             pixels: Mutex::new(pixels),
         }) {
             Ok(b) => b,
@@ -1342,6 +1372,51 @@ impl DrmKmsDevice {
                 && s.owner_id == owner_id
                 && rel < s.backing.meta.size
         })
+    }
+
+    /// Atomically verify that `offset` falls within a live open dumb/PRIME handle owned by
+    /// `owner_id` and clone a [`DrmPrimeBuffer`] reference to its backing so card `mmap`
+    /// faults pin the backing without racing a concurrent handle close.
+    pub fn clone_mmap_prime_owned(&self, owner_id: u64, offset: u64) -> Option<DrmPrimeBuffer> {
+        let backing_id = offset / DRM_DUMB_MMAP_STRIDE;
+        let rel = offset % DRM_DUMB_MMAP_STRIDE;
+        let slot = self.buffers.iter().find(|s| {
+            s.backing.backing_id == backing_id
+                && s.owner_id == owner_id
+                && rel < s.backing.meta.size
+        })?;
+        Some(DrmPrimeBuffer {
+            backing: Arc::clone(&slot.backing),
+        })
+    }
+
+    /// Visit and clone all owned dumb-buffer backings whose mmap offset range
+    /// intersects `[start_offset, end_offset)` in a single scan over the handle
+    /// table, letting the caller store cloned handles directly into
+    /// whole-heap-admitted storage without an intermediate un-admitted `Vec`.
+    pub fn try_for_each_mmap_prime_in_range_owned<E>(
+        &self,
+        owner_id: u64,
+        start_offset: u64,
+        end_offset: u64,
+        mut on_prime: impl FnMut(DrmPrimeBuffer) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if start_offset >= end_offset {
+            return Ok(());
+        }
+        for slot in &self.buffers {
+            if slot.owner_id != owner_id {
+                continue;
+            }
+            let base = slot.backing.backing_id.saturating_mul(DRM_DUMB_MMAP_STRIDE);
+            let buf_end = base.saturating_add(slot.backing.meta.size);
+            if buf_end > start_offset && base < end_offset {
+                on_prime(DrmPrimeBuffer {
+                    backing: Arc::clone(&slot.backing),
+                })?;
+            }
+        }
+        Ok(())
     }
 
     /// Read bytes from a dumb/PRIME buffer (or surviving FB backing) mapped at
@@ -1945,6 +2020,7 @@ impl DrmKmsDevice {
     }
 
     fn execute_presentation_unlocked(prep: &PreparedPresentation) -> Result<bool, ()> {
+        let _io = prep.backing.io_lock.lock();
         let pixels = prep.backing.pixels.lock();
         let total_len = pixels.len();
         if prep.end_off > total_len {
@@ -2429,7 +2505,7 @@ pub fn rm_fb_owned_global(owner_id: u64, fb_id: u32) -> Result<Option<(u64, u64)
         let _present = DRM_PRESENT_LOCK.lock();
         with_drm_device(|drm| drm.rm_fb_owned_deferred(owner_id, fb_id))?
     };
-    if let Ok(backing) = Arc::try_unwrap(dropped) {
+    if let Some(backing) = Arc::into_inner(dropped) {
         drop(backing);
         Ok(Some(range))
     } else {
@@ -2843,8 +2919,7 @@ mod tests {
         assert_eq!(drm.destroy_dumb_owned(200, imp_h1).unwrap(), None);
         assert!(drm.owns_mmap_offset(200, off_p1));
         assert_eq!(drm.destroy_dumb_owned(200, imp_h1).unwrap(), None);
-        assert_eq!(prime.strong_count(), 1);
-        drop(prime);
+        assert_eq!(prime.release(), Some((off_p1, p1.size)));
 
         let blob_id = drm.create_prop_blob_owned(100, &[0x42u8; 68]).unwrap();
         assert_eq!(drm.get_prop_blob(blob_id).unwrap().len(), 68);
