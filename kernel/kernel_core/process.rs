@@ -9115,6 +9115,14 @@ pub struct UnresolvedWeightSeg {
     pub nice: i8,
     pub placed: bool,
     pub slice_applied: bool,
+    /// `true` iff this segment has already been pre-priced lock-free via
+    /// `calc_delta_fair()` (`start_ns` = exact virtual service, `end_ns` =
+    /// exact physical duration, optional `(post_scale, old_weight_gen)`
+    /// retained for replay without touching `WEIGHT_HIST`). Fits in existing
+    /// 1-byte alignment padding (`0` bytes added to `UnresolvedWeightSeg` or
+    /// `ExecAcctExt`) and avoids any sentinel collision with `target_gen ==
+    /// u64::MAX` (`A25-9 / B25-07`).
+    pub prepriced: bool,
 }
 
 impl UnresolvedWeightSeg {
@@ -9134,6 +9142,7 @@ impl UnresolvedWeightSeg {
             nice: 0,
             placed: false,
             slice_applied: false,
+            prepriced: false,
         }
     }
 }
