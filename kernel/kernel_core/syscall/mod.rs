@@ -1338,10 +1338,11 @@ fn try_dispatch_tier1_leaf(
         }
         204 if arg0 == 0 => {
             let allowed = slot.allowed_cpus();
+            let cgroup_id = slot.cgroup_id();
             if !slot.verify_seqlock() {
                 return None;
             }
-            sys_sched_getaffinity_self_fast(arg1 as usize, arg2 as *mut u8, allowed)
+            sys_sched_getaffinity_self_fast(arg1 as usize, arg2 as *mut u8, allowed, cgroup_id)
         }
         9 if arg0 == 0
             && arg1 == 0x1000

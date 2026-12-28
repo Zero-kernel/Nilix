@@ -505,6 +505,7 @@ pub(super) fn sys_sched_getaffinity_self_fast(
     cpusetsize: usize,
     mask: *mut u8,
     allowed_cpus: u64,
+    cgroup_id: u64,
 ) -> SyscallResult {
     use core::mem::size_of;
     if mask.is_null() {
@@ -520,8 +521,7 @@ pub(super) fn sys_sched_getaffinity_self_fast(
         allowed_cpus & usable
     };
     if crate::cgroup::has_active_cpuset_overrides() {
-        let cg_cpus =
-            crate::cgroup::effective_cpuset_cpus(crate::process::current_cgroup_id_fast(), usable);
+        let cg_cpus = crate::cgroup::effective_cpuset_cpus(cgroup_id, usable);
         if cg_cpus != 0 {
             let eff = affinity & cg_cpus;
             affinity = if eff != 0 { eff } else { cg_cpus };

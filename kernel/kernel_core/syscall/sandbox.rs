@@ -1064,7 +1064,8 @@ pub(super) fn sys_prctl(
             if let Some(e) = inner_err {
                 return Err(e);
             }
-            crate::process::bump_current_task_slow_event_seq();
+            // `SharedCredentials::mutate()` already calls `publish_mutation()`
+            // when credentials actually changed.
             Ok(0)
         }
         PR_SET_CHILD_SUBREAPER => {
@@ -1127,7 +1128,8 @@ pub(super) fn sys_prctl(
                     if let Some(e) = inner_err {
                         return Err(e);
                     }
-                    crate::process::bump_current_task_slow_event_seq();
+                    // `SharedCredentials::mutate()` already calls `publish_mutation()`
+                    // when credentials actually changed.
                     Ok(0)
                 }
                 _ => Err(SyscallError::EINVAL),

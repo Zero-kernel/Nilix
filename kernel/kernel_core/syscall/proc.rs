@@ -2778,20 +2778,11 @@ fn sys_clone_with_extra(
             mm::tlb_shootdown::clear_current_cpu_single_mm();
             child.memory_space = parent_space;
             child.user_memory_space = parent_user_memory_space;
-            if !Arc::ptr_eq(&child.mm, &parent.mm) {
-                let live_mm = Arc::clone(&parent.mm);
-                let displaced_mm = core::mem::replace(&mut child.mm, live_mm);
-                let freed = crate::process::drop_displaced(displaced_mm);
-                child.release_displaced_charge(freed);
-                // Sharing `parent.mm` with a separate thread group (`CLONE_VM`
-                // without `CLONE_THREAD`) transitions `Arc::strong_count(&mm)`
-                // past 1: invalidate `parent`'s cached private-MM `brk(0)` now
-                // so future child `brk()` bumps to the child's group cannot
-                // leave the parent returning a stale break.
-                if (flags & CLONE_THREAD) == 0 {
-                    parent.bump_task_slow_event_seq();
-                }
-            }
+            crate::process::share_parent_mm_locked(
+                &parent,
+                &mut child,
+                (flags & CLONE_THREAD) == 0,
+            );
             drop(parent);
             (overlay, forced_tf, child)
         } else {

@@ -906,6 +906,19 @@ pub struct PerCpuData {
 unsafe impl Send for PerCpuData {}
 unsafe impl Sync for PerCpuData {}
 
+#[cfg(target_arch = "x86_64")]
+const _: () = {
+    assert!(TG_SLOW_EVENT_SLOTS.is_power_of_two());
+    assert!(core::mem::size_of::<PerCpuData>() == 384);
+    assert!(core::mem::align_of::<PerCpuData>() == 64);
+    assert!(core::mem::offset_of!(PerCpuData, need_resched) == 32);
+    assert!(core::mem::offset_of!(PerCpuData, sched_pending_flags) == 33);
+    assert!(core::mem::offset_of!(PerCpuData, periodic_tick_pending) == 34);
+    assert!(core::mem::offset_of!(PerCpuData, syscall_iretq_pending) == 35);
+    assert!(core::mem::offset_of!(PerCpuData, tg_slow_event_slot) == 36);
+    assert!(core::mem::offset_of!(PerCpuData, current_task) == 40);
+};
+
 impl Default for PerCpuData {
     fn default() -> Self {
         Self::new()
@@ -1651,10 +1664,13 @@ pub const TG_SLOW_EVENT_SLOT_NONE: u16 = u16::MAX;
 
 /// Number of cache-line-isolated per-thread-group slow-event sequence buckets.
 /// Each thread group hashes `(tg_id & (TG_SLOW_EVENT_SLOTS - 1))` to one of
-/// 1024 64-byte cache lines so tenant-local mutations (`brk`, `sigprocmask`,
-/// `ppoll`, `setrlimit`, `ptrace`, signals) avoid invalidating foreign tenants
-/// except on rare modulo-1024 bucket collisions (which conservatively cause
-/// extra invalidations without losing correctness).
+/// 1024 64-byte cache lines so high-frequency tenant-local mutations (`brk`,
+/// `sigprocmask`, `ppoll`, `setrlimit`, signals, job control) avoid
+/// invalidating foreign tenants except on rare modulo-1024 bucket collisions
+/// (which conservatively cause extra invalidations without losing correctness).
+/// Less frequent global transitions (such as shared credential mutations,
+/// ptrace attach/detach, and namespace/policy updates) continue to advance
+/// `GLOBAL_SYSCALL_SLOW_EVENT_SEQ`.
 pub const TG_SLOW_EVENT_SLOTS: usize = 1024;
 
 #[cfg(not(feature = "host_harness"))]
@@ -2975,10 +2991,19 @@ mod host_harness_tests {
         let _ = super::claim_deferred_work_bits(TEST_BIT);
 
         let payload = Arc::new(AtomicUsize::new(0));
+        let producer_done = Arc::new(core::sync::atomic::AtomicBool::new(false));
         let iterations: usize = 20_000;
 
         let p_prod = Arc::clone(&payload);
+        let done_prod = Arc::clone(&producer_done);
         let prod = std::thread::spawn(move || {
+            struct DoneGuard(Arc<core::sync::atomic::AtomicBool>);
+            impl Drop for DoneGuard {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::Release);
+                }
+            }
+            let _done_guard = DoneGuard(done_prod);
             for i in 1..=iterations {
                 // Pre-arm `TEST_BIT` before publishing `i`, then re-publish
                 // with `set_syscall_fast_blocker`: if re-arming an already-set
@@ -2992,20 +3017,35 @@ mod host_harness_tests {
         });
 
         let mut observed = 0usize;
+        let mut idle_polls_after_done = 0usize;
         while observed < iterations {
             let claimed = super::claim_deferred_work_bits(TEST_BIT);
             if (claimed & TEST_BIT) != 0 {
+                idle_polls_after_done = 0;
                 let v = payload.load(Ordering::Acquire);
                 if v > observed {
                     observed = v;
                 }
+            } else if producer_done.load(Ordering::Acquire) || prod.is_finished() {
+                idle_polls_after_done += 1;
+                if idle_polls_after_done >= 64 {
+                    break;
+                }
+                std::thread::yield_now();
             } else {
                 std::thread::yield_now();
             }
         }
         prod.join().unwrap();
+        let trailing_blockers = super::syscall_fast_blockers();
         let _ = super::claim_deferred_work_bits(TEST_BIT);
-        assert_eq!(observed, iterations);
+        assert_eq!(
+            observed,
+            iterations,
+            "consumer stranded before final payload (payload={}, blockers={:#x})",
+            payload.load(Ordering::Acquire),
+            trailing_blockers,
+        );
     }
 
     #[test]

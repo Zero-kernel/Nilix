@@ -2772,6 +2772,11 @@ pub(super) fn sys_rt_sigreturn(
             Some(restored.rip),
         );
         proc.bump_task_slow_event_seq();
+        // Sample the post-mutation epoch BEFORE inspecting pending signals and
+        // restrict the clean-tail optimization to single-member thread groups
+        // (matching fast sigreturn) so a sibling thread publishing a shared
+        // signal cannot slip past the return-tail epoch check.
+        let post_seq = crate::process::syscall_slow_event_seq();
         let is_clean = !divergent_rcx_r11
             && proc.pending_bits() == 0
             && proc.ptrace_pending_bits() == 0
@@ -2780,8 +2785,9 @@ pub(super) fn sys_rt_sigreturn(
             && proc.tracer_pid.is_none()
             && proc.rseq_addr == 0
             && proc.poll_restore_blocked.is_none()
-            && !proc.ptrace_interrupt_restart;
-        is_clean.then(crate::process::syscall_slow_event_seq)
+            && !proc.ptrace_interrupt_restart
+            && proc.thread_group.members() == 1;
+        is_clean.then_some(post_seq)
     };
 
     // Return the interrupted syscall's saved RAX (the exit asm does NOT reload RAX
