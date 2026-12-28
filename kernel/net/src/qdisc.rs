@@ -225,44 +225,30 @@ enum HeapKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LinkDim {
     Sched,
-    NsIdle,
     NonRootIdle,
     InFlight,
 }
 
-#[derive(Debug, Clone, Copy)]
 struct NsFqState {
     net_ns_id: u64,
     packets: usize,
     flows: usize,
-    idle: ListHead,
-    /// Exact minimum `time_next_packet_ns` across `idle` (`u64::MAX` when empty;
-    /// when `min_idle_slot == LIST_NONE`, remains a valid lower bound on all
-    /// remaining idle slots in this namespace).
-    min_idle_expiry_ns: u64,
-    /// Slot index realizing `min_idle_expiry_ns`, or `LIST_NONE` when empty/invalidated.
-    min_idle_slot: u32,
-    /// Secondary O(1) candidate slot tracking the earliest idle bucket linked
-    /// since the last `min_idle_slot` invalidation so repeated tail replacements
-    /// behind cooling flows stay O(1) without rescanning `ns.idle`.
-    hint_idle_expiry_ns: u64,
-    hint_idle_slot: u32,
+    /// Per-namespace indexed binary min-heap of `(time_next_packet_ns, slot_idx)`
+    /// for all `Idle` flows in this namespace, providing O(1) earliest-expiry
+    /// lookup and O(log FQ_MAX_FLOWS_PER_NS) maintenance under any timestamp order.
+    idle_heap: mm::AdmittedVec<(u64, u32)>,
     /// Encoded (`0 = none`, `idx + 1`) doubly-linked hash chain links in `ns_buckets`.
     hash_prev: u32,
     hash_next: u32,
 }
 
 impl NsFqState {
-    const fn new(net_ns_id: u64) -> Self {
+    fn new(net_ns_id: u64, idle_heap: mm::AdmittedVec<(u64, u32)>) -> Self {
         Self {
             net_ns_id,
             packets: 0,
             flows: 0,
-            idle: ListHead::EMPTY,
-            min_idle_expiry_ns: u64::MAX,
-            min_idle_slot: LIST_NONE,
-            hint_idle_expiry_ns: u64::MAX,
-            hint_idle_slot: LIST_NONE,
+            idle_heap,
             hash_prev: HASH_NONE,
             hash_next: HASH_NONE,
         }
@@ -312,6 +298,14 @@ struct FqFlow<T> {
     /// Maximum `next_pkt_time_ns` among packets currently in flight for this flow
     /// so partial device purges of queued successors preserve in-flight pacing debt.
     inflight_time_next_packet_ns: u64,
+    /// Maximum `next_pkt_time_ns` among packets already transmitted and committed
+    /// for this flow so purging queued successors preserves committed pacing debt
+    /// while discarding uncommitted stale in-flight tokens does not retain phantom debt.
+    committed_time_next_packet_ns: u64,
+    /// Set when this flow's head packet was deferred by retryable TX backpressure
+    /// (`rollback_inflight` with `defer_ns > 0`), cleared when that head packet is
+    /// dequeued again or purged.
+    backpressure_deferred: bool,
     is_new_flow: bool,
     list_state: FlowListState,
     /// Encoded (`0 = none`, `idx + 1`) doubly-linked hash chain links in `flow_buckets`.
@@ -319,8 +313,6 @@ struct FqFlow<T> {
     hash_next: u32,
     /// Intrusive link in `new_active`, `old_active`, or `global_idle` (`NONE` when `Throttled`/`InFlight`).
     sched_links: ListLinks,
-    /// Intrusive link in `ns_slots[ns_slot].idle` (only when `Idle`).
-    ns_idle_links: ListLinks,
     /// Intrusive link in `non_root_idle` (only when `Idle` and `net_ns_id != 0`).
     non_root_idle_links: ListLinks,
     /// Intrusive link in `inflight_flows` (only while `in_flight > 0`) for O(k)
@@ -332,6 +324,8 @@ struct FqFlow<T> {
     /// Current position in `non_root_idle_heap` (when `Idle` and `net_ns_id != 0`),
     /// or `LIST_NONE` otherwise.
     non_root_idle_heap_pos: u32,
+    /// Current position in `ns_slots[ns_slot].idle_heap` (when `Idle`), or `LIST_NONE`.
+    ns_idle_heap_pos: u32,
     queue: mm::AdmittedDeque<FqPacket<T>>,
 }
 
@@ -352,7 +346,6 @@ impl<T> FqFlow<T> {
     fn links(&self, dim: LinkDim) -> ListLinks {
         match dim {
             LinkDim::Sched => self.sched_links,
-            LinkDim::NsIdle => self.ns_idle_links,
             LinkDim::NonRootIdle => self.non_root_idle_links,
             LinkDim::InFlight => self.inflight_links,
         }
@@ -362,7 +355,6 @@ impl<T> FqFlow<T> {
     fn links_mut(&mut self, dim: LinkDim) -> &mut ListLinks {
         match dim {
             LinkDim::Sched => &mut self.sched_links,
-            LinkDim::NsIdle => &mut self.ns_idle_links,
             LinkDim::NonRootIdle => &mut self.non_root_idle_links,
             LinkDim::InFlight => &mut self.inflight_links,
         }
@@ -505,6 +497,9 @@ pub struct FqPacingQdisc<T> {
     in_flight_empty_flows: usize,
     /// Intrusive list of flows with `in_flight > 0` for O(k) commit/unwind.
     inflight_flows: ListHead,
+    /// Count of live flows whose head packet is currently deferred due to retryable
+    /// NIC TX ring backpressure (`rollback_inflight` with `defer_ns > 0`).
+    backpressure_deferred_flows: usize,
     /// Monotonic counter incremented per `dequeue_inflight` call to separate
     /// same-call speculative refills from refills earned in earlier calls.
     dequeue_epoch: u64,
@@ -543,6 +538,7 @@ impl<T> FqPacingQdisc<T> {
             total_in_flight: 0,
             in_flight_empty_flows: 0,
             inflight_flows: ListHead::EMPTY,
+            backpressure_deferred_flows: 0,
             dequeue_epoch: 0,
             non_root_packets: 0,
             non_root_flows: 0,
@@ -606,6 +602,12 @@ impl<T> FqPacingQdisc<T> {
     #[inline]
     pub const fn idle_flow_count(&self) -> usize {
         self.global_idle.len
+    }
+
+    /// Returns `true` if at least one live flow is currently deferred by TX backpressure.
+    #[inline]
+    pub(crate) const fn has_backpressure_deferred(&self) -> bool {
+        self.backpressure_deferred_flows > 0
     }
 
     #[inline]
@@ -696,10 +698,14 @@ impl<T> FqPacingQdisc<T> {
     }
 
     /// Insert a new namespace record using pre-reserved capacity or free list.
-    fn ns_alloc_reserved(&mut self, net_ns_id: u64) -> Option<u32> {
+    fn ns_alloc_reserved(
+        &mut self,
+        net_ns_id: u64,
+        idle_heap: mm::AdmittedVec<(u64, u32)>,
+    ) -> Option<u32> {
         let bucket = hash_ns_bucket(net_ns_id);
         let old_head = self.ns_buckets[bucket];
-        let mut entry = NsFqState::new(net_ns_id);
+        let mut entry = NsFqState::new(net_ns_id, idle_heap);
         entry.hash_next = old_head;
 
         let idx = if self.ns_free_head != LIST_NONE {
@@ -1023,6 +1029,137 @@ impl<T> FqPacingQdisc<T> {
     }
 
     // ------------------------------------------------------------------------
+    // Per-Namespace Indexed Min-Heap (`ns_slots[ns_slot].idle_heap`)
+    // ------------------------------------------------------------------------
+
+    #[inline]
+    fn ns_idle_heap_swap(&mut self, ns_slot: u32, a: usize, b: usize) {
+        if a == b {
+            return;
+        }
+        let Some((slot_a, slot_b)) = ns_slot_mut(self.ns_slots.as_mut_slice(), ns_slot).map(|ns| {
+            let heap = ns.idle_heap.as_mut_slice();
+            heap.swap(a, b);
+            (heap[a].1, heap[b].1)
+        }) else {
+            return;
+        };
+        if let Some(f) = slot_mut(self.slots.as_mut_slice(), slot_a) {
+            f.ns_idle_heap_pos = a as u32;
+        }
+        if let Some(f) = slot_mut(self.slots.as_mut_slice(), slot_b) {
+            f.ns_idle_heap_pos = b as u32;
+        }
+    }
+
+    fn ns_idle_heap_sift_up(&mut self, ns_slot: u32, mut pos: usize) {
+        while pos > 0 {
+            #[cfg(test)]
+            self.record_visit();
+            let parent = (pos - 1) / 2;
+            let should_swap = ns_slot_ref(self.ns_slots.as_slice(), ns_slot).is_some_and(|ns| {
+                let heap = ns.idle_heap.as_slice();
+                heap[pos].0 < heap[parent].0
+            });
+            if should_swap {
+                self.ns_idle_heap_swap(ns_slot, pos, parent);
+                pos = parent;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn ns_idle_heap_sift_down(&mut self, ns_slot: u32, mut pos: usize) {
+        let len = match ns_slot_ref(self.ns_slots.as_slice(), ns_slot) {
+            Some(ns) => ns.idle_heap.len(),
+            None => return,
+        };
+        loop {
+            let left = 2 * pos + 1;
+            if left >= len {
+                break;
+            }
+            #[cfg(test)]
+            self.record_visit();
+            let right = left + 1;
+            let smallest = match ns_slot_ref(self.ns_slots.as_slice(), ns_slot) {
+                Some(ns) => {
+                    let heap = ns.idle_heap.as_slice();
+                    let best = if right < len && heap[right].0 < heap[left].0 {
+                        right
+                    } else {
+                        left
+                    };
+                    if heap[best].0 < heap[pos].0 {
+                        Some(best)
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            };
+            if let Some(child) = smallest {
+                self.ns_idle_heap_swap(ns_slot, pos, child);
+                pos = child;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn ns_idle_heap_insert_reserved(&mut self, ns_slot: u32, slot_idx: u32, key_ns: u64) -> bool {
+        let pos = match ns_slot_mut(self.ns_slots.as_mut_slice(), ns_slot) {
+            Some(ns) => {
+                let p = ns.idle_heap.len();
+                if ns.idle_heap.push_reserved((key_ns, slot_idx)).is_err() {
+                    return false;
+                }
+                p
+            }
+            None => return false,
+        };
+        if let Some(f) = slot_mut(self.slots.as_mut_slice(), slot_idx) {
+            f.ns_idle_heap_pos = pos as u32;
+        }
+        self.ns_idle_heap_sift_up(ns_slot, pos);
+        true
+    }
+
+    fn ns_idle_heap_remove_retaining_capacity(&mut self, ns_slot: u32, slot_idx: u32) {
+        let raw_pos = match slot_ref(self.slots.as_slice(), slot_idx) {
+            Some(f) => f.ns_idle_heap_pos,
+            None => return,
+        };
+        if raw_pos == LIST_NONE {
+            return;
+        }
+        let pos = raw_pos as usize;
+        let last = match ns_slot_ref(self.ns_slots.as_slice(), ns_slot)
+            .and_then(|ns| ns.idle_heap.len().checked_sub(1))
+        {
+            Some(l) if pos <= l => l,
+            _ => return,
+        };
+        if pos != last {
+            self.ns_idle_heap_swap(ns_slot, pos, last);
+        }
+        let new_len = if let Some(ns) = ns_slot_mut(self.ns_slots.as_mut_slice(), ns_slot) {
+            let _ = ns.idle_heap.remove_retaining_capacity(last);
+            ns.idle_heap.len()
+        } else {
+            0
+        };
+        if let Some(f) = slot_mut(self.slots.as_mut_slice(), slot_idx) {
+            f.ns_idle_heap_pos = LIST_NONE;
+        }
+        if pos < new_len {
+            self.ns_idle_heap_sift_up(ns_slot, pos);
+            self.ns_idle_heap_sift_down(ns_slot, pos);
+        }
+    }
+
+    // ------------------------------------------------------------------------
     // Intrusive Active / Throttled / Idle List Management
     // ------------------------------------------------------------------------
 
@@ -1037,36 +1174,6 @@ impl<T> FqPacingQdisc<T> {
             slot_idx,
             LinkDim::Sched,
         );
-        if let Some(ns) = ns_slot_mut(self.ns_slots.as_mut_slice(), ns_slot) {
-            let push_front = ns.idle.head != LIST_NONE
-                && slot_ref(self.slots.as_slice(), ns.idle.head)
-                    .is_some_and(|head_f| expiry_ns <= head_f.time_next_packet_ns);
-            if push_front {
-                list_push_front(
-                    self.slots.as_mut_slice(),
-                    &mut ns.idle,
-                    slot_idx,
-                    LinkDim::NsIdle,
-                );
-            } else {
-                list_push_back(
-                    self.slots.as_mut_slice(),
-                    &mut ns.idle,
-                    slot_idx,
-                    LinkDim::NsIdle,
-                );
-            }
-            if expiry_ns < ns.min_idle_expiry_ns
-                || (ns.min_idle_slot == LIST_NONE && ns.idle.len == 1)
-            {
-                ns.min_idle_expiry_ns = expiry_ns;
-                ns.min_idle_slot = slot_idx;
-            }
-            if ns.hint_idle_slot == LIST_NONE || expiry_ns < ns.hint_idle_expiry_ns {
-                ns.hint_idle_expiry_ns = expiry_ns;
-                ns.hint_idle_slot = slot_idx;
-            }
-        }
         if net_ns_id != 0 {
             list_push_back(
                 self.slots.as_mut_slice(),
@@ -1082,47 +1189,21 @@ impl<T> FqPacingQdisc<T> {
         if net_ns_id != 0 {
             let _ = self.heap_insert_reserved(HeapKind::NonRootIdle, slot_idx, expiry_ns);
         }
+        let _ = self.ns_idle_heap_insert_reserved(ns_slot, slot_idx, expiry_ns);
     }
 
     fn unlink_idle(&mut self, slot_idx: u32, ns_slot: u32, net_ns_id: u64) {
-        let expiry_ns = slot_ref(self.slots.as_slice(), slot_idx).map(|f| f.time_next_packet_ns);
         self.heap_remove_retaining_capacity(HeapKind::Idle, slot_idx);
         if net_ns_id != 0 {
             self.heap_remove_retaining_capacity(HeapKind::NonRootIdle, slot_idx);
         }
+        self.ns_idle_heap_remove_retaining_capacity(ns_slot, slot_idx);
         list_unlink(
             self.slots.as_mut_slice(),
             &mut self.global_idle,
             slot_idx,
             LinkDim::Sched,
         );
-        if let Some(ns) = ns_slot_mut(self.ns_slots.as_mut_slice(), ns_slot) {
-            list_unlink(
-                self.slots.as_mut_slice(),
-                &mut ns.idle,
-                slot_idx,
-                LinkDim::NsIdle,
-            );
-            if ns.idle.len == 0 {
-                ns.min_idle_expiry_ns = u64::MAX;
-                ns.min_idle_slot = LIST_NONE;
-                ns.hint_idle_expiry_ns = u64::MAX;
-                ns.hint_idle_slot = LIST_NONE;
-            } else {
-                if ns.min_idle_slot == slot_idx {
-                    // Keep `min_idle_expiry_ns` as a valid lower bound on all
-                    // remaining idle slots in `ns` while invalidating the slot.
-                    ns.min_idle_slot = LIST_NONE;
-                } else if expiry_ns.is_some_and(|t| t < ns.min_idle_expiry_ns) {
-                    ns.min_idle_expiry_ns = 0;
-                    ns.min_idle_slot = LIST_NONE;
-                }
-                if ns.hint_idle_slot == slot_idx {
-                    ns.hint_idle_expiry_ns = u64::MAX;
-                    ns.hint_idle_slot = LIST_NONE;
-                }
-            }
-        }
         if net_ns_id != 0 {
             list_unlink(
                 self.slots.as_mut_slice(),
@@ -1140,6 +1221,28 @@ impl<T> FqPacingQdisc<T> {
             &mut self.old_active
         };
         list_push_back(
+            self.slots.as_mut_slice(),
+            target_list,
+            slot_idx,
+            LinkDim::Sched,
+        );
+        if let Some(f) = slot_mut(self.slots.as_mut_slice(), slot_idx) {
+            f.is_new_flow = is_new;
+            f.list_state = if is_new {
+                FlowListState::NewActive
+            } else {
+                FlowListState::OldActive
+            };
+        }
+    }
+
+    fn link_active_front(&mut self, slot_idx: u32, is_new: bool) {
+        let target_list = if is_new {
+            &mut self.new_active
+        } else {
+            &mut self.old_active
+        };
+        list_push_front(
             self.slots.as_mut_slice(),
             target_list,
             slot_idx,
@@ -1214,18 +1317,23 @@ impl<T> FqPacingQdisc<T> {
         self.throttled_heap.clear();
         self.idle_heap.clear();
         self.non_root_idle_heap.clear();
+        self.backpressure_deferred_flows = 0;
         self.new_flow_streak = 0;
     }
 
     /// Remove an idle flow bucket without releasing slab backing (safe inside a
     /// replacement enqueue transaction).
     fn remove_idle_slot_retaining_backing(&mut self, slot_idx: u32) -> bool {
-        let (net_ns_id, ns_slot, flow_hash) = match slot_ref(self.slots.as_slice(), slot_idx) {
-            Some(f) if f.list_state == FlowListState::Idle && f.queue.is_empty() => {
-                (f.net_ns_id, f.ns_slot, f.flow_hash)
-            }
-            _ => return false,
-        };
+        let (net_ns_id, ns_slot, flow_hash, was_deferred) =
+            match slot_ref(self.slots.as_slice(), slot_idx) {
+                Some(f) if f.list_state == FlowListState::Idle && f.queue.is_empty() => {
+                    (f.net_ns_id, f.ns_slot, f.flow_hash, f.backpressure_deferred)
+                }
+                _ => return false,
+            };
+        if was_deferred {
+            self.backpressure_deferred_flows = self.backpressure_deferred_flows.saturating_sub(1);
+        }
         self.unlink_idle(slot_idx, ns_slot, net_ns_id);
         self.flow_hash_unlink(slot_idx, net_ns_id, flow_hash);
         let remove_ns = if let Some(ns) = ns_slot_mut(self.ns_slots.as_mut_slice(), ns_slot) {
@@ -1250,7 +1358,7 @@ impl<T> FqPacingQdisc<T> {
         true
     }
 
-    /// Completely remove an idle flow bucket in O(1), releasing empty slab/heap
+    /// Completely remove an idle flow bucket in O(log N), releasing empty slab/heap
     /// backing once the final live flow disappears.
     fn remove_idle_slot(&mut self, slot_idx: u32) -> bool {
         if !self.remove_idle_slot_retaining_backing(slot_idx) {
@@ -1260,115 +1368,16 @@ impl<T> FqPacingQdisc<T> {
         true
     }
 
-    /// Find an expired idle bucket in `ns_slot` in O(1) whenever the cached
-    /// `(min_idle_expiry_ns, min_idle_slot)` is valid, falling back to a single
-    /// bounded scan (<= `FQ_MAX_FLOWS_PER_NS`) only after the cached minimum
-    /// slot was removed and immediately repopulating the cache.
-    fn find_reclaimable_ns_idle(&mut self, ns_slot: u32, now_ns: u64) -> Option<u32> {
-        // Fast O(1) reject if no non-root idle flow anywhere has expired yet.
-        if self
-            .non_root_idle_heap
-            .as_slice()
-            .first()
-            .is_none_or(|&(expiry_ns, _)| expiry_ns > now_ns)
-        {
-            #[cfg(test)]
-            self.record_visit();
-            return None;
+    /// O(1) earliest-expiry lookup in `ns_slots[ns_slot].idle_heap`.
+    #[inline]
+    fn find_reclaimable_ns_idle(&self, ns_slot: u32, now_ns: u64) -> Option<u32> {
+        #[cfg(test)]
+        self.record_visit();
+        let ns = ns_slot_ref(self.ns_slots.as_slice(), ns_slot)?;
+        match ns.idle_heap.as_slice().first() {
+            Some(&(expiry_ns, slot_idx)) if expiry_ns <= now_ns => Some(slot_idx),
+            _ => None,
         }
-        let (head_idx, max_steps, cached_min, cached_slot, hint_expiry, hint_slot) =
-            match ns_slot_ref(self.ns_slots.as_slice(), ns_slot) {
-                Some(ns) => (
-                    ns.idle.head,
-                    ns.idle.len.min(FQ_MAX_FLOWS),
-                    ns.min_idle_expiry_ns,
-                    ns.min_idle_slot,
-                    ns.hint_idle_expiry_ns,
-                    ns.hint_idle_slot,
-                ),
-                None => return None,
-            };
-        if cached_slot != LIST_NONE {
-            #[cfg(test)]
-            self.record_visit();
-            if cached_min <= now_ns {
-                if let Some(f) = slot_ref(self.slots.as_slice(), cached_slot) {
-                    if f.list_state == FlowListState::Idle
-                        && f.queue.is_empty()
-                        && f.in_flight == 0
-                        && f.time_next_packet_ns <= now_ns
-                    {
-                        return Some(cached_slot);
-                    }
-                }
-            } else {
-                return None;
-            }
-        } else if cached_min > now_ns {
-            #[cfg(test)]
-            self.record_visit();
-            return None;
-        } else if hint_slot != LIST_NONE && hint_expiry <= now_ns {
-            #[cfg(test)]
-            self.record_visit();
-            if let Some(f) = slot_ref(self.slots.as_slice(), hint_slot) {
-                if f.list_state == FlowListState::Idle
-                    && f.queue.is_empty()
-                    && f.in_flight == 0
-                    && f.time_next_packet_ns <= now_ns
-                {
-                    return Some(hint_slot);
-                }
-            }
-        }
-        let mut cur = head_idx;
-        let mut steps = 0usize;
-        let mut min_expiry_seen = u64::MAX;
-        let mut min_slot_seen = LIST_NONE;
-        while cur != LIST_NONE && steps < max_steps {
-            steps += 1;
-            #[cfg(test)]
-            self.record_visit();
-            let (ready, expiry_ns, next) = match slot_ref(self.slots.as_slice(), cur) {
-                Some(f) => (
-                    f.list_state == FlowListState::Idle
-                        && f.queue.is_empty()
-                        && f.in_flight == 0
-                        && f.time_next_packet_ns <= now_ns,
-                    f.time_next_packet_ns,
-                    f.ns_idle_links.next,
-                ),
-                None => break,
-            };
-            if expiry_ns < min_expiry_seen {
-                min_expiry_seen = expiry_ns;
-                min_slot_seen = cur;
-            }
-            if ready {
-                if next != LIST_NONE {
-                    if let Some(next_expiry) =
-                        slot_ref(self.slots.as_slice(), next).map(|f| f.time_next_packet_ns)
-                    {
-                        if let Some(ns) = ns_slot_mut(self.ns_slots.as_mut_slice(), ns_slot) {
-                            if ns.hint_idle_slot == LIST_NONE
-                                || ns.hint_idle_slot == cur
-                                || next_expiry < ns.hint_idle_expiry_ns
-                            {
-                                ns.hint_idle_expiry_ns = next_expiry;
-                                ns.hint_idle_slot = next;
-                            }
-                        }
-                    }
-                }
-                return Some(cur);
-            }
-            cur = next;
-        }
-        if let Some(ns) = ns_slot_mut(self.ns_slots.as_mut_slice(), ns_slot) {
-            ns.min_idle_expiry_ns = min_expiry_seen;
-            ns.min_idle_slot = min_slot_seen;
-        }
-        None
     }
 
     /// O(1) earliest-expiry lookup in `idle_heap` or `non_root_idle_heap`.
@@ -1546,6 +1555,9 @@ impl<T> FqPacingQdisc<T> {
                 flow.credit = i64::from(self.cfg.initial_quantum);
                 flow.pending_refill_credit = 0;
             }
+            if flow.committed_time_next_packet_ns <= now_ns {
+                flow.committed_time_next_packet_ns = 0;
+            }
             flow.time_next_packet_ns = next_pkt_time;
             let become_new = if was_idle && past_cooldown {
                 true
@@ -1703,6 +1715,53 @@ impl<T> FqPacingQdisc<T> {
             None
         };
 
+        let victim_frees_same_ns = victim_frees_ns
+            && victim.is_some_and(|v| {
+                slot_ref(self.slots.as_slice(), v).is_some_and(|f| f.net_ns_id == net_ns_id)
+            });
+        let need_fresh_ns_idle = need_ns || victim_frees_same_ns;
+        let mut fresh_ns_idle = if need_fresh_ns_idle {
+            let mut v: mm::AdmittedVec<(u64, u32)> =
+                mm::AdmittedVec::new(mm::HeapClass::SocketPayload);
+            if v.try_reserve(1).is_err() {
+                self.stats.drops_nomem += 1;
+                let rejected = queue.pop_front_retaining_capacity().unwrap();
+                return Err((FqEnqueueError::NoMemory, rejected.payload));
+            }
+            Some(v)
+        } else {
+            None
+        };
+        let prep_ns_idle = if let Some(s) = existing_ns_slot.filter(|_| !need_fresh_ns_idle) {
+            let victim_in_same_ns = victim.is_some_and(|v| {
+                slot_ref(self.slots.as_slice(), v).is_some_and(|f| f.ns_slot == s)
+            });
+            match ns_slot_mut(self.ns_slots.as_mut_slice(), s) {
+                Some(ns) => {
+                    let target_ns_flows = ns
+                        .flows
+                        .saturating_sub(usize::from(victim_in_same_ns))
+                        .saturating_add(1);
+                    let need = target_ns_flows.saturating_sub(ns.idle_heap.len());
+                    if need > 0 {
+                        match ns.idle_heap.prepare_capacity_for(need) {
+                            Ok(p) => p,
+                            Err(_) => {
+                                self.stats.drops_nomem += 1;
+                                let rejected = queue.pop_front_retaining_capacity().unwrap();
+                                return Err((FqEnqueueError::NoMemory, rejected.payload));
+                            }
+                        }
+                    } else {
+                        None
+                    }
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
+
         let (prep_ready, prep_throttled, prep_idle, prep_nr_idle) =
             match self.prepare_heaps_for(target_active, target_live, target_non_root) {
                 Ok(quad) => quad,
@@ -1720,6 +1779,11 @@ impl<T> FqPacingQdisc<T> {
         if let Some(p) = prep_slots {
             let _ = self.slots.install_prepared(p);
         }
+        if let (Some(s), Some(p)) = (existing_ns_slot, prep_ns_idle) {
+            if let Some(ns) = ns_slot_mut(self.ns_slots.as_mut_slice(), s) {
+                let _ = ns.idle_heap.install_prepared(p);
+            }
+        }
         self.install_prepared_heaps(prep_ready, prep_throttled, prep_idle, prep_nr_idle);
 
         if let Some(v) = victim {
@@ -1730,7 +1794,12 @@ impl<T> FqPacingQdisc<T> {
         // sole flow in `net_ns_id`, which freed that ns slot onto `ns_free_head`).
         let ns_slot = match self.ns_lookup(net_ns_id) {
             Some(s) => s,
-            None => match self.ns_alloc_reserved(net_ns_id) {
+            None => match self.ns_alloc_reserved(
+                net_ns_id,
+                fresh_ns_idle
+                    .take()
+                    .unwrap_or_else(|| mm::AdmittedVec::new(mm::HeapClass::SocketPayload)),
+            ) {
                 Some(s) => s,
                 None => {
                     self.reclaim_backing_if_empty();
@@ -1752,16 +1821,18 @@ impl<T> FqPacingQdisc<T> {
             call_refill_credit: 0,
             in_flight: 0,
             inflight_time_next_packet_ns: 0,
+            committed_time_next_packet_ns: 0,
+            backpressure_deferred: false,
             is_new_flow: true,
             list_state: FlowListState::NewActive,
             hash_prev: HASH_NONE,
             hash_next: HASH_NONE,
             sched_links: ListLinks::NONE,
-            ns_idle_links: ListLinks::NONE,
             non_root_idle_links: ListLinks::NONE,
             inflight_links: ListLinks::NONE,
             heap_pos: LIST_NONE,
             non_root_idle_heap_pos: LIST_NONE,
+            ns_idle_heap_pos: LIST_NONE,
             queue,
         };
 
@@ -1813,7 +1884,7 @@ impl<T> FqPacingQdisc<T> {
     /// DRR scheduling and immediately commit its slot/quota release.
     pub fn dequeue(&mut self, now_ns: u64) -> Option<FqDequeueItem<T>> {
         let tok = self.dequeue_inflight(now_ns)?;
-        self.commit_inflight(tok.slot_idx, tok.net_ns_id, true);
+        self.commit_inflight(tok.slot_idx, tok.net_ns_id, true, tok.next_pkt_time_ns);
         Some(tok.item)
     }
 
@@ -2035,9 +2106,19 @@ impl<T> FqPacingQdisc<T> {
 
             // Pop the ready packet from `cur` while reserving its in-flight slot.
             let epoch = self.dequeue_epoch;
-            let (pkt, flow_hash, net_ns_id, new_head_edt, list_state, credit_delta, first_inflight) = {
+            let (
+                pkt,
+                flow_hash,
+                net_ns_id,
+                new_head_edt,
+                list_state,
+                credit_delta,
+                first_inflight,
+                was_bp_deferred,
+            ) = {
                 let flow = slot_mut(self.slots.as_mut_slice(), cur)?;
                 let pkt = flow.queue.pop_front_retaining_capacity()?;
+                let was_bp_deferred = core::mem::take(&mut flow.backpressure_deferred);
                 let same_call_refill = if flow.call_refill_epoch == epoch {
                     core::mem::take(&mut flow.call_refill_credit)
                 } else {
@@ -2060,8 +2141,13 @@ impl<T> FqPacingQdisc<T> {
                     flow.list_state,
                     credit_delta,
                     first_inflight,
+                    was_bp_deferred,
                 )
             };
+            if was_bp_deferred {
+                self.backpressure_deferred_flows =
+                    self.backpressure_deferred_flows.saturating_sub(1);
+            }
             if first_inflight {
                 list_push_back(
                     self.slots.as_mut_slice(),
@@ -2106,24 +2192,43 @@ impl<T> FqPacingQdisc<T> {
 
     /// Commit or drop a previously dequeued in-flight packet, releasing its
     /// reserved packet quota and transitioning an emptied flow into `Idle`.
-    pub(crate) fn commit_inflight(&mut self, slot_idx: u32, net_ns_id: u64, count_dequeued: bool) {
-        let (ns_slot, become_idle, last_inflight) =
+    /// When `count_dequeued` is `true`, advances `committed_time_next_packet_ns`
+    /// with `next_pkt_time_ns`; when `false` (stale discard / terminal drop /
+    /// unwind), strips any phantom uncommitted pacing debt once `in_flight`
+    /// reaches 0 and immediately reclaims the flow if no pacing debt remains.
+    pub(crate) fn commit_inflight(
+        &mut self,
+        slot_idx: u32,
+        net_ns_id: u64,
+        count_dequeued: bool,
+        next_pkt_time_ns: u64,
+    ) {
+        let (ns_slot, become_idle, last_inflight, immediate_reclaim) =
             match slot_mut(self.slots.as_mut_slice(), slot_idx) {
                 Some(flow) if flow.in_flight > 0 => {
+                    if count_dequeued {
+                        flow.committed_time_next_packet_ns =
+                            flow.committed_time_next_packet_ns.max(next_pkt_time_ns);
+                    }
                     flow.in_flight -= 1;
                     let last_inflight = flow.in_flight == 0;
                     if last_inflight {
                         flow.inflight_time_next_packet_ns = 0;
-                        // All in-flight packets for this flow committed cleanly:
-                        // any DRR refill earned while they were in flight is now
+                        // All in-flight packets for this flow settled: any DRR
+                        // refill earned while they were in flight is now
                         // committed credit and must not be canceled by a later drain.
                         flow.pending_refill_credit = 0;
+                        let tail_next = flow.queue.back().map_or(0, |p| p.next_pkt_time_ns);
+                        flow.time_next_packet_ns =
+                            tail_next.max(flow.committed_time_next_packet_ns);
                     }
                     let become_idle = last_inflight && flow.list_state == FlowListState::InFlight;
                     if become_idle {
                         flow.queue.reclaim_empty_capacity();
                     }
-                    (flow.ns_slot, become_idle, last_inflight)
+                    let immediate_reclaim =
+                        become_idle && !count_dequeued && flow.time_next_packet_ns == 0;
+                    (flow.ns_slot, become_idle, last_inflight, immediate_reclaim)
                 }
                 _ => return,
             };
@@ -2149,6 +2254,9 @@ impl<T> FqPacingQdisc<T> {
         if become_idle {
             self.in_flight_empty_flows = self.in_flight_empty_flows.saturating_sub(1);
             self.link_idle(slot_idx, ns_slot, net_ns_id);
+            if immediate_reclaim {
+                let _ = self.remove_idle_slot(slot_idx);
+            }
         }
     }
 
@@ -2174,7 +2282,7 @@ impl<T> FqPacingQdisc<T> {
                 .max(now_ns.saturating_add(defer_ns))
                 .min(u64::MAX - 1)
         };
-        let (old_state, ns_slot, was_new, pushed, last_inflight) =
+        let (old_state, ns_slot, was_new, pushed, last_inflight, newly_bp_deferred) =
             match slot_mut(self.slots.as_mut_slice(), slot_idx) {
                 Some(flow) if flow.in_flight > 0 => {
                     let pkt = FqPacket {
@@ -2189,6 +2297,7 @@ impl<T> FqPacingQdisc<T> {
                     if last_inflight {
                         flow.inflight_time_next_packet_ns = 0;
                     }
+                    let mut newly_bp_deferred = false;
                     if pushed {
                         // Cancel BOTH this token's own refill delta AND any
                         // subsequent speculative refill applied to `flow` while
@@ -2198,6 +2307,10 @@ impl<T> FqPacingQdisc<T> {
                             .credit
                             .saturating_sub(tok.credit_delta)
                             .saturating_sub(extra_refill);
+                        if defer_ns > 0 && !flow.backpressure_deferred {
+                            flow.backpressure_deferred = true;
+                            newly_bp_deferred = true;
+                        }
                     }
                     (
                         flow.list_state,
@@ -2205,6 +2318,7 @@ impl<T> FqPacingQdisc<T> {
                         flow.is_new_flow,
                         pushed,
                         last_inflight,
+                        newly_bp_deferred,
                     )
                 }
                 _ => {
@@ -2212,6 +2326,9 @@ impl<T> FqPacingQdisc<T> {
                     return false;
                 }
             };
+        if newly_bp_deferred {
+            self.backpressure_deferred_flows = self.backpressure_deferred_flows.saturating_add(1);
+        }
         if last_inflight {
             list_unlink(
                 self.slots.as_mut_slice(),
@@ -2249,7 +2366,13 @@ impl<T> FqPacingQdisc<T> {
                     }
                     let _ = self.heap_insert_reserved(HeapKind::Throttled, slot_idx, deferred_edt);
                 } else {
-                    self.link_active(slot_idx, was_new);
+                    if defer_ns == 0 {
+                        // Preserve exact head scheduling position for speculative
+                        // zero-delay sibling rollback so healthy flows cannot starve.
+                        self.link_active_front(slot_idx, was_new);
+                    } else {
+                        self.link_active(slot_idx, was_new);
+                    }
                     let _ = self.heap_insert_reserved(HeapKind::Ready, slot_idx, deferred_edt);
                 }
             }
@@ -2263,7 +2386,11 @@ impl<T> FqPacingQdisc<T> {
             FlowListState::Throttled => {
                 if deferred_edt <= now_ns {
                     self.heap_remove_retaining_capacity(HeapKind::Throttled, slot_idx);
-                    self.link_active(slot_idx, was_new);
+                    if defer_ns == 0 {
+                        self.link_active_front(slot_idx, was_new);
+                    } else {
+                        self.link_active(slot_idx, was_new);
+                    }
                     let _ = self.heap_insert_reserved(HeapKind::Ready, slot_idx, deferred_edt);
                 } else {
                     self.heap_update(HeapKind::Throttled, slot_idx, deferred_edt);
@@ -2277,9 +2404,11 @@ impl<T> FqPacingQdisc<T> {
         true
     }
 
-    /// Commit all remaining in-flight reservations in O(k) via `inflight_flows`
-    /// (used by `fq_drain_ready_tcp_v4_scoped` strictly AFTER `on_event(None)`
-    /// completes so per-flow ordering/GC protection holds through final flush).
+    /// Commit all remaining in-flight reservations by traversing `inflight_flows`
+    /// in O(k) (O(k + f log N) total settlement including idle heap insertions
+    /// for emptied flows; used by `fq_drain_ready_tcp_v4_scoped` strictly AFTER
+    /// `on_event(None)` completes so per-flow ordering/GC protection holds
+    /// through final flush).
     pub(crate) fn commit_all_inflight(&mut self) -> usize {
         if self.total_in_flight == 0 {
             return 0;
@@ -2287,8 +2416,11 @@ impl<T> FqPacingQdisc<T> {
         let mut committed = 0usize;
         while self.inflight_flows.head != LIST_NONE {
             let slot_idx = self.inflight_flows.head;
-            let (cnt, net_ns_id) = match slot_ref(self.slots.as_slice(), slot_idx) {
-                Some(f) if f.in_flight > 0 => (f.in_flight, f.net_ns_id),
+            let (cnt, net_ns_id, inflight_next_ns) = match slot_ref(self.slots.as_slice(), slot_idx)
+            {
+                Some(f) if f.in_flight > 0 => {
+                    (f.in_flight, f.net_ns_id, f.inflight_time_next_packet_ns)
+                }
                 _ => {
                     list_unlink(
                         self.slots.as_mut_slice(),
@@ -2300,15 +2432,16 @@ impl<T> FqPacingQdisc<T> {
                 }
             };
             for _ in 0..cnt {
-                self.commit_inflight(slot_idx, net_ns_id, true);
+                self.commit_inflight(slot_idx, net_ns_id, true, inflight_next_ns);
                 committed += 1;
             }
         }
         committed
     }
 
-    /// Release all remaining in-flight reservations in O(k) on panic unwind so
-    /// qdisc invariants and packet quotas remain coherent.
+    /// Release all remaining in-flight reservations on panic unwind by traversing
+    /// `inflight_flows` in O(k) (O(k + f log N) total settlement including idle
+    /// heap maintenance) so qdisc invariants and packet quotas remain coherent.
     pub(crate) fn release_all_inflight_on_unwind(&mut self) {
         if self.total_in_flight == 0 {
             return;
@@ -2328,7 +2461,7 @@ impl<T> FqPacingQdisc<T> {
                 }
             };
             for _ in 0..cnt {
-                self.commit_inflight(slot_idx, net_ns_id, false);
+                self.commit_inflight(slot_idx, net_ns_id, false, 0);
                 self.stats.drops_dispatch = self.stats.drops_dispatch.saturating_add(1);
             }
         }
@@ -2358,39 +2491,65 @@ impl<T> FqPacingQdisc<T> {
         let slot_count = self.slots.len();
         for idx in 0..slot_count {
             let slot_idx = idx as u32;
-            let (removed, new_head_edt, old_state, ns_slot, net_ns_id, has_inflight) =
-                match slot_mut(self.slots.as_mut_slice(), slot_idx) {
-                    Some(flow) if !flow.queue.is_empty() => {
-                        let before = flow.queue.len();
-                        let mut kept = 0usize;
-                        for _ in 0..before {
-                            if let Some(pkt) = flow.queue.pop_front_retaining_capacity() {
-                                if !pred(&pkt.payload) {
-                                    let _ = flow.queue.try_push_back(pkt);
-                                    kept += 1;
-                                }
+            let (
+                removed,
+                new_head_edt,
+                old_state,
+                ns_slot,
+                net_ns_id,
+                has_inflight,
+                remaining_next_ns,
+                cleared_bp_deferred,
+            ) = match slot_mut(self.slots.as_mut_slice(), slot_idx) {
+                Some(flow) if !flow.queue.is_empty() => {
+                    let before = flow.queue.len();
+                    let mut kept = 0usize;
+                    let mut head_purged = false;
+                    for i in 0..before {
+                        if let Some(pkt) = flow.queue.pop_front_retaining_capacity() {
+                            if !pred(&pkt.payload) {
+                                let _ = flow.queue.try_push_back(pkt);
+                                kept += 1;
+                            } else if i == 0 {
+                                head_purged = true;
                             }
                         }
-                        let removed = before.saturating_sub(kept);
-                        if removed > 0 {
-                            let tail_next = flow.queue.back().map_or(0, |p| p.next_pkt_time_ns);
-                            flow.time_next_packet_ns =
-                                tail_next.max(flow.inflight_time_next_packet_ns);
-                        }
-                        let new_head_edt = flow.queue.front().map(|p| p.edt_ns);
-                        (
-                            removed,
-                            new_head_edt,
-                            flow.list_state,
-                            flow.ns_slot,
-                            flow.net_ns_id,
-                            flow.in_flight > 0,
-                        )
                     }
-                    _ => continue,
-                };
+                    let removed = before.saturating_sub(kept);
+                    let mut cleared_bp_deferred = false;
+                    if removed > 0 {
+                        let tail_next = flow.queue.back().map_or(0, |p| p.next_pkt_time_ns);
+                        flow.time_next_packet_ns = tail_next
+                            .max(flow.inflight_time_next_packet_ns)
+                            .max(flow.committed_time_next_packet_ns);
+                        if head_purged && flow.backpressure_deferred {
+                            flow.backpressure_deferred = false;
+                            cleared_bp_deferred = true;
+                        }
+                        if flow.queue.is_empty() && flow.in_flight == 0 {
+                            flow.queue.reclaim_empty_capacity();
+                        }
+                    }
+                    let new_head_edt = flow.queue.front().map(|p| p.edt_ns);
+                    (
+                        removed,
+                        new_head_edt,
+                        flow.list_state,
+                        flow.ns_slot,
+                        flow.net_ns_id,
+                        flow.in_flight > 0,
+                        flow.time_next_packet_ns,
+                        cleared_bp_deferred,
+                    )
+                }
+                _ => continue,
+            };
             if removed == 0 {
                 continue;
+            }
+            if cleared_bp_deferred {
+                self.backpressure_deferred_flows =
+                    self.backpressure_deferred_flows.saturating_sub(1);
             }
             total_removed += removed;
             if let Some(ns) = ns_slot_mut(self.ns_slots.as_mut_slice(), ns_slot) {
@@ -2431,7 +2590,9 @@ impl<T> FqPacingQdisc<T> {
                         self.in_flight_empty_flows = self.in_flight_empty_flows.saturating_add(1);
                     } else {
                         self.link_idle(slot_idx, ns_slot, net_ns_id);
-                        let _ = self.remove_idle_slot_retaining_backing(slot_idx);
+                        if remaining_next_ns == 0 {
+                            let _ = self.remove_idle_slot_retaining_backing(slot_idx);
+                        }
                     }
                 }
             }
@@ -2528,9 +2689,6 @@ struct FqTxState {
     drain_pending: bool,
     /// Monotonically increasing timestamp published by concurrent drain callers.
     drain_pending_now_ns: u64,
-    /// Monotonic epoch bumped whenever `fq_purge_stale_device_tx` removes stale
-    /// packets so an in-progress drainer never republishes stale backpressure.
-    backpressure_epoch: u64,
 }
 
 impl FqTxState {
@@ -2540,7 +2698,6 @@ impl FqTxState {
             drain_active: false,
             drain_pending: false,
             drain_pending_now_ns: 0,
-            backpressure_epoch: 0,
         }
     }
 
@@ -2722,6 +2879,10 @@ impl Drop for FqDrainGuard {
             state.qdisc.release_all_inflight_on_unwind();
             state.drain_active = false;
             state.drain_pending = false;
+            FQ_TX_BACKPRESSURED.store(
+                state.qdisc.has_backpressure_deferred() && !state.qdisc.is_empty(),
+                core::sync::atomic::Ordering::Release,
+            );
             FQ_TX_DRAIN_ACTIVE.store(false, core::sync::atomic::Ordering::Release);
             state.publish_mirrors();
         }
@@ -2733,8 +2894,8 @@ impl Drop for FqDrainGuard {
 /// allocation and roll back retryable NIC ring backpressure (`TxError::QueueFull`).
 pub(crate) struct FqDrainStepOutcome {
     pub backpressured: bool,
-    /// Inline settled tokens: `(slot_idx, net_ns_id, ok_sent)`.
-    pub settled: [(u32, u64, bool); FQ_MAX_COALESCE_BATCH],
+    /// Inline settled tokens: `(slot_idx, net_ns_id, ok_sent, next_pkt_time_ns)`.
+    pub settled: [(u32, u64, bool, u64); FQ_MAX_COALESCE_BATCH],
     pub settled_len: usize,
     /// Ordered front-to-back unsent batch items to roll back with deferral.
     pub requeue: mm::AdmittedVec<FqInflightItem<FqTxTcpSegment>>,
@@ -2748,7 +2909,7 @@ impl FqDrainStepOutcome {
     pub(crate) fn ok() -> Self {
         Self {
             backpressured: false,
-            settled: [(0, 0, false); FQ_MAX_COALESCE_BATCH],
+            settled: [(0, 0, false, 0); FQ_MAX_COALESCE_BATCH],
             settled_len: 0,
             requeue: mm::AdmittedVec::new(mm::HeapClass::SocketObject),
             single_requeue: None,
@@ -2756,9 +2917,15 @@ impl FqDrainStepOutcome {
     }
 
     #[inline]
-    pub(crate) fn push_settled(&mut self, slot_idx: u32, net_ns_id: u64, ok_sent: bool) {
+    pub(crate) fn push_settled(
+        &mut self,
+        slot_idx: u32,
+        net_ns_id: u64,
+        ok_sent: bool,
+        next_pkt_time_ns: u64,
+    ) {
         if self.settled_len < FQ_MAX_COALESCE_BATCH {
-            self.settled[self.settled_len] = (slot_idx, net_ns_id, ok_sent);
+            self.settled[self.settled_len] = (slot_idx, net_ns_id, ok_sent, next_pkt_time_ns);
             self.settled_len += 1;
         }
     }
@@ -2766,14 +2933,14 @@ impl FqDrainStepOutcome {
     #[inline]
     pub(crate) fn settled_ok(tok: &FqInflightItem<FqTxTcpSegment>) -> Self {
         let mut out = Self::ok();
-        out.push_settled(tok.slot_idx, tok.net_ns_id, true);
+        out.push_settled(tok.slot_idx, tok.net_ns_id, true, tok.next_pkt_time_ns);
         out
     }
 
     #[inline]
     pub(crate) fn settled_drop(tok: &FqInflightItem<FqTxTcpSegment>) -> Self {
         let mut out = Self::ok();
-        out.push_settled(tok.slot_idx, tok.net_ns_id, false);
+        out.push_settled(tok.slot_idx, tok.net_ns_id, false, 0);
         out
     }
 
@@ -2787,12 +2954,13 @@ fn apply_drain_step(
     state: &mut FqTxState,
     step: &mut FqDrainStepOutcome,
     effective_now_ns: u64,
-) -> (usize, bool, usize) {
+) -> (usize, bool) {
     let mut settled_count = 0usize;
     let mut non_deferred_requeue = false;
-    let mut deferred_count = 0usize;
-    for &(slot_idx, net_ns_id, ok_sent) in &step.settled[..step.settled_len] {
-        state.qdisc.commit_inflight(slot_idx, net_ns_id, ok_sent);
+    for &(slot_idx, net_ns_id, ok_sent, next_pkt_time_ns) in &step.settled[..step.settled_len] {
+        state
+            .qdisc
+            .commit_inflight(slot_idx, net_ns_id, ok_sent, next_pkt_time_ns);
         if !ok_sent {
             state.qdisc.record_dispatch_drops(1);
         }
@@ -2809,38 +2977,31 @@ fn apply_drain_step(
             if !defer {
                 non_deferred_requeue = true;
             }
-            if state
+            let _ = state
                 .qdisc
-                .rollback_inflight(single, effective_now_ns, defer_ns)
-                && defer
-            {
-                deferred_count += 1;
-            }
+                .rollback_inflight(single, effective_now_ns, defer_ns);
         } else {
             state
                 .qdisc
-                .commit_inflight(single.slot_idx, single.net_ns_id, false);
+                .commit_inflight(single.slot_idx, single.net_ns_id, false, 0);
             state.qdisc.record_purged_drops(1);
             settled_count += 1;
         }
     }
     while let Some(rq) = step.requeue.pop() {
         if is_device_pin_current(&rq.item.payload) {
-            if state
+            let _ = state
                 .qdisc
-                .rollback_inflight(rq, effective_now_ns, FQ_BACKPRESSURE_DEFER_NS)
-            {
-                deferred_count += 1;
-            }
+                .rollback_inflight(rq, effective_now_ns, FQ_BACKPRESSURE_DEFER_NS);
         } else {
             state
                 .qdisc
-                .commit_inflight(rq.slot_idx, rq.net_ns_id, false);
+                .commit_inflight(rq.slot_idx, rq.net_ns_id, false, 0);
             state.qdisc.record_purged_drops(1);
             settled_count += 1;
         }
     }
-    (settled_count, non_deferred_requeue, deferred_count)
+    (settled_count, non_deferred_requeue)
 }
 
 /// Drain up to `budget` ready (`edt_ns <= now_ns`) segments from the global FQ
@@ -2894,7 +3055,6 @@ where
     let mut attempted = usize::from(first_item.is_some());
     let mut max_steps = budget.saturating_mul(2).max(budget);
     let mut next_item = first_item;
-    let mut last_defer_epoch: Option<u64> = None;
     let need_kick;
 
     loop {
@@ -2910,14 +3070,11 @@ where
                     effective_now_ns = effective_now_ns.max(mono);
                 }
                 if step.has_work() {
-                    let (n, non_deferred, deferred_n) =
+                    let (n, non_deferred) =
                         apply_drain_step(&mut state, &mut step, effective_now_ns);
                     sent += n;
                     if non_deferred {
                         attempted = attempted.saturating_sub(1);
-                    }
-                    if deferred_n > 0 {
-                        last_defer_epoch = Some(state.backpressure_epoch);
                     }
                 }
                 next_item = if attempted < budget && max_steps > 0 {
@@ -2946,12 +3103,8 @@ where
             effective_now_ns = effective_now_ns.max(mono);
         }
         if flush_step.has_work() {
-            let (n, _, deferred_n) =
-                apply_drain_step(&mut state, &mut flush_step, effective_now_ns);
+            let (n, _) = apply_drain_step(&mut state, &mut flush_step, effective_now_ns);
             sent += n;
-            if deferred_n > 0 {
-                last_defer_epoch = Some(state.backpressure_epoch);
-            }
         }
         if commit_remaining_on_flush {
             sent += state.qdisc.commit_all_inflight();
@@ -2974,13 +3127,12 @@ where
         // Backpressured flows were deferred to `now + FQ_BACKPRESSURE_DEFER_NS`,
         // so `still_due` is false when only backpressured flows remain (suppressing
         // immediate softirq spin), and true when independent healthy flows still
-        // have matured work waiting after budget exhaustion. Comparing
-        // `last_defer_epoch == Some(state.backpressure_epoch)` ensures neither a
-        // concurrent stale-device purge nor stale-token discard republishes true.
+        // have matured work waiting after budget exhaustion. Checking live
+        // `has_backpressure_deferred()` ensures neither concurrent stale-device
+        // purges, stale-token discards, nor same-pass retries leave stale true.
         let kick = still_due;
-        let active_backpressure = last_defer_epoch == Some(state.backpressure_epoch)
-            && !still_due
-            && !state.qdisc.is_empty();
+        let active_backpressure =
+            state.qdisc.has_backpressure_deferred() && !still_due && !state.qdisc.is_empty();
         FQ_TX_BACKPRESSURED.store(active_backpressure, core::sync::atomic::Ordering::Release);
         FQ_TX_RESCHED_PENDING.store(kick, core::sync::atomic::Ordering::Release);
         if state.qdisc.idle_flow_count() > 0 {
@@ -3032,12 +3184,14 @@ pub fn fq_purge_stale_device_tx(device_idx: u32, current_owner: Option<(u64, u64
         _ => false,
     });
     if purged > 0 {
-        // Bump backpressure epoch and clear backpressure whenever stale device
-        // packets are purged so neither this call nor a concurrent active drainer
-        // leaves a stale backpressure flag behind.
-        state.backpressure_epoch = state.backpressure_epoch.wrapping_add(1);
-        FQ_TX_BACKPRESSURED.store(false, core::sync::atomic::Ordering::Release);
         let next_wake = state.qdisc.next_wakeup_ns();
+        let still_due = match (next_wake, crate::socket::socket_wait_hooks_monotonic_ns()) {
+            (Some(wake), Some(now)) => wake <= now,
+            _ => false,
+        };
+        let active_backpressure =
+            state.qdisc.has_backpressure_deferred() && !still_due && !state.qdisc.is_empty();
+        FQ_TX_BACKPRESSURED.store(active_backpressure, core::sync::atomic::Ordering::Release);
         if next_wake.is_none() {
             FQ_TX_RESCHED_PENDING.store(false, core::sync::atomic::Ordering::Release);
         } else if let (Some(wake), Some(now)) =
@@ -3112,6 +3266,7 @@ mod tests {
         let mut in_flight_empty_scan = 0usize;
         let mut total_in_flight_scan = 0usize;
         let mut flows_with_inflight_scan = 0usize;
+        let mut bp_deferred_scan = 0usize;
         let mut non_root_idle_scan = 0usize;
         let mut total_pkts_scan = 0usize;
         let mut min_edt_scan: Option<u64> = None;
@@ -3144,6 +3299,13 @@ mod tests {
                     if f.in_flight > 0 {
                         flows_with_inflight_scan += 1;
                     }
+                    if f.backpressure_deferred {
+                        bp_deferred_scan += 1;
+                        assert!(
+                            !f.queue.is_empty(),
+                            "backpressure_deferred flow must have queued packets"
+                        );
+                    }
                     if f.net_ns_id != 0 {
                         non_root_flows_scan += 1;
                         non_root_pkts_scan += flow_total_pkts;
@@ -3157,6 +3319,7 @@ mod tests {
                             let hp = f.heap_pos as usize;
                             assert_eq!(q.ready_heap.as_slice()[hp], (head.edt_ns, i as u32));
                             assert_eq!(f.non_root_idle_heap_pos, LIST_NONE);
+                            assert_eq!(f.ns_idle_heap_pos, LIST_NONE);
                         }
                         FlowListState::Throttled => {
                             active_scan += 1;
@@ -3166,6 +3329,7 @@ mod tests {
                             let hp = f.heap_pos as usize;
                             assert_eq!(q.throttled_heap.as_slice()[hp], (head.edt_ns, i as u32));
                             assert_eq!(f.non_root_idle_heap_pos, LIST_NONE);
+                            assert_eq!(f.ns_idle_heap_pos, LIST_NONE);
                         }
                         FlowListState::InFlight => {
                             in_flight_empty_scan += 1;
@@ -3173,6 +3337,7 @@ mod tests {
                             assert!(f.in_flight > 0);
                             assert_eq!(f.heap_pos, LIST_NONE);
                             assert_eq!(f.non_root_idle_heap_pos, LIST_NONE);
+                            assert_eq!(f.ns_idle_heap_pos, LIST_NONE);
                         }
                         FlowListState::Idle => {
                             idle_scan += 1;
@@ -3193,11 +3358,12 @@ mod tests {
                             } else {
                                 assert_eq!(f.non_root_idle_heap_pos, LIST_NONE);
                             }
-                            assert!(f.queue.is_empty());
-                            assert!(
-                                ns.min_idle_expiry_ns <= f.time_next_packet_ns,
-                                "ns.min_idle_expiry_ns lower bound violated"
+                            let nshp = f.ns_idle_heap_pos as usize;
+                            assert_eq!(
+                                ns.idle_heap.as_slice()[nshp],
+                                (f.time_next_packet_ns, i as u32)
                             );
+                            assert!(f.queue.is_empty());
                         }
                     }
                 }
@@ -3250,23 +3416,19 @@ mod tests {
                     assert_eq!(q.ns_lookup(ns.net_ns_id), Some(i as u32));
                     assert_eq!(ns.flows, per_ns_flows[i]);
                     assert_eq!(ns.packets, per_ns_pkts[i]);
-                    assert_eq!(ns.idle.len, per_ns_idle[i]);
-                    if ns.idle.len == 0 {
-                        assert_eq!(ns.min_idle_slot, LIST_NONE);
-                        assert_eq!(ns.min_idle_expiry_ns, u64::MAX);
-                    } else if ns.min_idle_slot != LIST_NONE {
-                        let min_f = slot_ref(q.slots.as_slice(), ns.min_idle_slot)
-                            .expect("valid ns.min_idle_slot");
-                        assert_eq!(min_f.list_state, FlowListState::Idle);
-                        assert_eq!(min_f.ns_slot, i as u32);
-                        assert_eq!(min_f.time_next_packet_ns, ns.min_idle_expiry_ns);
-                    }
-                    verify_list(
-                        q.slots.as_slice(),
-                        ns.idle,
-                        LinkDim::NsIdle,
-                        FlowListState::Idle,
+                    assert_eq!(ns.idle_heap.len(), per_ns_idle[i]);
+                    assert!(
+                        ns.idle_heap.capacity() >= ns.flows,
+                        "per-ns idle_heap must retain capacity for all ns flows"
                     );
+                    let ns_heap = ns.idle_heap.as_slice();
+                    for idx in 1..ns_heap.len() {
+                        let parent = (idx - 1) / 2;
+                        assert!(
+                            ns_heap[parent].0 <= ns_heap[idx].0,
+                            "per-ns idle_heap min-heap order violated"
+                        );
+                    }
                 }
             }
         }
@@ -3333,6 +3495,7 @@ mod tests {
         assert_eq!(q.live_flows, active_scan + idle_scan + in_flight_empty_scan);
         assert_eq!(q.total_in_flight, total_in_flight_scan);
         assert_eq!(q.in_flight_empty_flows, in_flight_empty_scan);
+        assert_eq!(q.backpressure_deferred_flows, bp_deferred_scan);
         {
             let mut count = 0usize;
             let mut prev = LIST_NONE;
@@ -4981,7 +5144,7 @@ mod tests {
         q.enqueue(1, 10, 1000, 0, t0).expect("f1 pkt1");
         q.enqueue(1, 11, 1000, 0, t0).expect("f1 pkt2");
         let tok1 = q.dequeue_inflight(t0).expect("dequeue f1 pkt1");
-        q.commit_inflight(tok1.slot_idx, tok1.net_ns_id, true);
+        q.commit_inflight(tok1.slot_idx, tok1.net_ns_id, true, tok1.next_pkt_time_ns);
         let credit_before = match &q.slots.as_slice()[tok1.slot_idx as usize] {
             FqSlot::Occupied(f) => f.credit,
             _ => panic!("expected occupied flow"),
@@ -5020,7 +5183,12 @@ mod tests {
             .dequeue_inflight(t0)
             .expect("healthy flow 2 must not starve behind deferred flow 1");
         assert_eq!(tok_f2.item.payload, 20);
-        q.commit_inflight(tok_f2.slot_idx, tok_f2.net_ns_id, true);
+        q.commit_inflight(
+            tok_f2.slot_idx,
+            tok_f2.net_ns_id,
+            true,
+            tok_f2.next_pkt_time_ns,
+        );
 
         // Once deferral expires, Flow 1 delivers [11, 12] in exact FIFO order.
         let t_retry = t0 + FQ_BACKPRESSURE_DEFER_NS;
@@ -5066,8 +5234,8 @@ mod tests {
         q2.enqueue(20, 200, 1000, 0, t0).expect("B1");
         let t_a1 = q2.dequeue_inflight(t0).expect("drain1 A1");
         let t_b1 = q2.dequeue_inflight(t0).expect("drain1 B1 refills A");
-        q2.commit_inflight(t_a1.slot_idx, t_a1.net_ns_id, true);
-        q2.commit_inflight(t_b1.slot_idx, t_b1.net_ns_id, true);
+        q2.commit_inflight(t_a1.slot_idx, t_a1.net_ns_id, true, t_a1.next_pkt_time_ns);
+        q2.commit_inflight(t_b1.slot_idx, t_b1.net_ns_id, true, t_b1.next_pkt_time_ns);
         let t_a2 = q2.dequeue_inflight(t0).expect("drain2 A2");
         assert!(q2.rollback_inflight(t_a2, t0, FQ_BACKPRESSURE_DEFER_NS));
         let slot_a2 = q2.flow_lookup(0, 10).expect("slot A");
@@ -5099,7 +5267,12 @@ mod tests {
             t0 + 1_000_000,
             "partial purge must preserve surviving in-flight pacing debt"
         );
-        qp.commit_inflight(tok_h.slot_idx, tok_h.net_ns_id, true);
+        qp.commit_inflight(
+            tok_h.slot_idx,
+            tok_h.net_ns_id,
+            true,
+            tok_h.next_pkt_time_ns,
+        );
         assert_eq!(qp.dequeue(t0 + 1_000_000).expect("pkt 2").payload, 2);
 
         // Surviving queued head (1ms delay) + slow purged queued tail (1s delay):
@@ -5414,8 +5587,9 @@ mod tests {
             prev_tail = new_flow;
         }
 
-        // Also exercise 254 cooling flows + 2 expired flows replaced back-to-back
-        // before draining either replacement, repeated 10x (A-R4-MINOR 2):
+        // Also exercise 254 cooling flows + 2 expired flows with staggered
+        // timestamps (`t0 + 1us` and `t0 + 2us`) replaced back-to-back before
+        // draining either replacement, repeated 10x (A-R4-MINOR 2 / A-R5-MINOR 1):
         let mut q2: FqPacingQdisc<()> = FqPacingQdisc::new(FqConfig::default());
         let ns2 = 89u64;
         for f in 0..(FQ_MAX_FLOWS_PER_NS as u64 - 2) {
@@ -5425,34 +5599,329 @@ mod tests {
         }
         let mut exp_a = FQ_MAX_FLOWS_PER_NS as u64 - 2;
         let mut exp_b = FQ_MAX_FLOWS_PER_NS as u64 - 1;
-        q2.enqueue_for_ns(ns2, exp_a, (), 1000, 0, t0)
+        q2.enqueue_for_ns(ns2, exp_a, (), 1000, 0, t0 + 1_000)
             .expect("exp_a");
-        q2.dequeue(t0).expect("drain exp_a");
-        q2.enqueue_for_ns(ns2, exp_b, (), 1000, 0, t0)
+        q2.dequeue(t0 + 1_000).expect("drain exp_a");
+        q2.enqueue_for_ns(ns2, exp_b, (), 1000, 0, t0 + 2_000)
             .expect("exp_b");
-        q2.dequeue(t0).expect("drain exp_b");
+        q2.dequeue(t0 + 2_000).expect("drain exp_b");
         for rep in 1..=10u64 {
             let new_a = 60_000 + rep * 2;
             let new_b = 60_001 + rep * 2;
-            let now = t0 + rep * 1_000;
+            let now_a = t0 + rep * 10_000 + 1_000;
+            let now_b = t0 + rep * 10_000 + 2_000;
             q2.reset_visits();
-            q2.enqueue_for_ns(ns2, new_a, (), 1000, 0, now)
+            q2.enqueue_for_ns(ns2, new_a, (), 1000, 0, now_a)
                 .expect("replace exp 1");
             let v1 = q2.visits();
             q2.reset_visits();
-            q2.enqueue_for_ns(ns2, new_b, (), 1000, 0, now)
+            q2.enqueue_for_ns(ns2, new_b, (), 1000, 0, now_b)
                 .expect("replace exp 2");
             let v2 = q2.visits();
             assert!(
-                v1 <= 24 && v2 <= 24,
-                "multi-tail repeated replacement #{rep} must stay O(1), got ({v1}, {v2}) visits"
+                v1 <= 36 && v2 <= 36,
+                "staggered multi-tail repeated replacement #{rep} must stay O(log N), got ({v1}, {v2}) visits"
             );
-            assert!(q2.dequeue(now).is_some());
-            assert!(q2.dequeue(now).is_some());
+            assert!(q2.dequeue(now_a).is_some());
+            assert!(q2.dequeue(now_b).is_some());
             assert!(!q2.has_live_flow(ns2, exp_a) && !q2.has_live_flow(ns2, exp_b));
             assert_qdisc_invariants(&q2);
             exp_a = new_a;
             exp_b = new_b;
         }
+    }
+
+    #[test]
+    fn fq_purge_preserves_committed_pacing_debt_and_stale_discard_strips_phantom_debt() {
+        let _guard = GLOBAL_FQ_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let t0 = 5_000_000u64;
+
+        // 1. A-R5-MAJOR 1: Enqueue healthy A (1000B @ 1 MB/s -> 1ms debt) + revoked B
+        //    on the same flow; dequeue & commit A at t0; purge B at t0 + 100us.
+        //    Flow must stay cooling in Idle with committed debt `t0 + 1ms` so healthy C
+        //    enqueued at `t0 + 100us` gets `edt == t0 + 1ms` (not `t0 + 100us`)!
+        let mut q: FqPacingQdisc<u32> = FqPacingQdisc::new(FqConfig::default());
+        assert_eq!(q.enqueue(77, 1, 1000, 1_000_000, t0).expect("pkt A"), t0);
+        assert_eq!(
+            q.enqueue(77, 99, 1000, 1_000_000, t0).expect("pkt B"),
+            t0 + 1_000_000
+        );
+        let tok_a = q.dequeue_inflight(t0).expect("dequeue A");
+        q.commit_inflight(
+            tok_a.slot_idx,
+            tok_a.net_ns_id,
+            true,
+            tok_a.next_pkt_time_ns,
+        );
+        assert_eq!(q.purge_matching(|&tag| tag == 99), 1);
+        assert_eq!(q.len(), 0);
+        assert_eq!(
+            q.idle_flow_count(),
+            1,
+            "committed pacing debt must keep flow cooling in Idle across successor purge"
+        );
+        assert_qdisc_invariants(&q);
+
+        let edt_c = q
+            .enqueue(77, 2, 1000, 1_000_000, t0 + 100_000)
+            .expect("pkt C");
+        assert_eq!(
+            edt_c,
+            t0 + 1_000_000,
+            "purging queued successor must not erase committed pacing debt"
+        );
+        assert_eq!(q.dequeue(t0 + 1_000_000).expect("drain C").payload, 2);
+        q.gc_idle_flows(t0 + 5_000_000);
+        assert_eq!(q.live_flow_count(), 0);
+        assert_qdisc_invariants(&q);
+
+        // 2. A-R5-MAJOR 2: Stale in-flight discard (`count_dequeued == false`) of a
+        //    slowly-paced packet (1000B @ 10 B/s -> 100s debt) must strip its phantom
+        //    pacing debt and immediately reclaim the idle bucket so a subsequent healthy
+        //    packet enqueues cleanly without `HorizonExceeded` or 100s cooling stall.
+        let mut qd: FqPacingQdisc<u32> = FqPacingQdisc::new(FqConfig::default());
+        assert_eq!(
+            qd.enqueue(88, 10, 1000, 10, t0).expect("slow stale pkt"),
+            t0
+        );
+        let tok_stale = qd.dequeue_inflight(t0).expect("dequeue stale");
+        qd.commit_inflight(tok_stale.slot_idx, tok_stale.net_ns_id, false, 0);
+        assert_eq!(
+            qd.live_flow_count(),
+            0,
+            "uncommitted stale discard with zero committed debt must reclaim bucket immediately"
+        );
+        let edt_healthy = qd
+            .enqueue(88, 11, 1000, 1_000_000, t0 + 1_000)
+            .expect("healthy packet after stale discard must not hit HorizonExceeded");
+        assert_eq!(edt_healthy, t0 + 1_000);
+        assert_qdisc_invariants(&qd);
+    }
+
+    #[test]
+    fn fq_zero_delay_sibling_rollback_preserves_head_position_no_starvation() {
+        let _guard = GLOBAL_FQ_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let _ = fq_drain_ready_tcp_v4(u64::MAX - 1, FQ_DEFAULT_PLIMIT, |_| {});
+        let _ = fq_gc_idle_flows(u64::MAX - 1, FQ_MAX_FLOWS);
+
+        // Reproduce B5-M1: 64 ready single-packet new flows where 63 hit persistent
+        // `QueueFull` and flow #1 (2nd position) is healthy, plus a second check with
+        // the healthy flow at position #63 (tail) across budget=32 passes where
+        // deferred flows mature before each pass.
+        for &(healthy_idx, max_passes) in &[(1usize, 1usize), (63usize, 2usize)] {
+            let t0 = 80_000_000u64 + (healthy_idx as u64) * 10_000_000;
+            for i in 0..64usize {
+                let seg = WirePacket::try_copy_from_slice(&[i as u8; 40]).expect("seg");
+                fq_enqueue_tcp_v4(
+                    0x5100 + i as u64,
+                    FqTxTcpSegment {
+                        src_ip: Some(Ipv4Addr([10, 0, 0, 1])),
+                        dst_ip: Ipv4Addr([10, 0, 0, 2]),
+                        net_ns_id: 0,
+                        ttl: 64,
+                        mss: 1460,
+                        tx_device_pin: None,
+                        segment: seg,
+                    },
+                    0,
+                    t0,
+                )
+                .map_err(|(e, _)| e)
+                .expect("enqueue flow");
+            }
+
+            let mut healthy_sent_on_pass: Option<usize> = None;
+            for pass in 1..=max_passes {
+                // Advance time past `FQ_BACKPRESSURE_DEFER_NS` on every pass so all
+                // deferred failing flows mature before the next pass (worst case).
+                let pass_now = t0 + (pass as u64 - 1) * (FQ_BACKPRESSURE_DEFER_NS + 1_000);
+                let mut buffered: Option<FqInflightItem<FqTxTcpSegment>> = None;
+                let _ = fq_drain_ready_tcp_v4_with_backpressure(pass_now, 32, |ev| match ev {
+                    Some(tok) => {
+                        if let Some(prev) = buffered.take() {
+                            let prev_tag = prev.item.payload.segment.as_slice()[0] as usize;
+                            if prev_tag == healthy_idx {
+                                healthy_sent_on_pass = Some(pass);
+                                buffered = Some(tok);
+                                FqDrainStepOutcome::settled_ok(&prev)
+                            } else {
+                                let mut out = FqDrainStepOutcome::ok();
+                                out.backpressured = true;
+                                out.requeue
+                                    .try_push(prev)
+                                    .map_err(|(e, _)| e)
+                                    .expect("requeue failing prev");
+                                out.single_requeue = Some((tok, false));
+                                out
+                            }
+                        } else {
+                            buffered = Some(tok);
+                            FqDrainStepOutcome::ok()
+                        }
+                    }
+                    None => {
+                        if let Some(prev) = buffered.take() {
+                            let prev_tag = prev.item.payload.segment.as_slice()[0] as usize;
+                            if prev_tag == healthy_idx {
+                                healthy_sent_on_pass = Some(pass);
+                                FqDrainStepOutcome::settled_ok(&prev)
+                            } else {
+                                let mut out = FqDrainStepOutcome::ok();
+                                out.backpressured = true;
+                                out.requeue
+                                    .try_push(prev)
+                                    .map_err(|(e, _)| e)
+                                    .expect("requeue failing tail");
+                                out
+                            }
+                        } else {
+                            FqDrainStepOutcome::ok()
+                        }
+                    }
+                });
+                if healthy_sent_on_pass.is_some() {
+                    break;
+                }
+            }
+            assert_eq!(
+                healthy_sent_on_pass,
+                Some(max_passes),
+                "healthy flow at index {healthy_idx} must transmit without starvation"
+            );
+            let _ = fq_drain_ready_tcp_v4(u64::MAX - 1, FQ_DEFAULT_PLIMIT, |_| {});
+            let _ = fq_gc_idle_flows(u64::MAX - 1, FQ_MAX_FLOWS);
+        }
+    }
+
+    #[test]
+    fn fq_backpressure_flag_clears_on_concurrent_purge_during_drain_and_same_pass_retry() {
+        let _guard = GLOBAL_FQ_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let _ = fq_drain_ready_tcp_v4(u64::MAX - 1, FQ_DEFAULT_PLIMIT, |_| {});
+        let _ = fq_gc_idle_flows(u64::MAX - 1, FQ_MAX_FLOWS);
+
+        // 1. C-R5-m1: Concurrent stale-device purge during the active drainer's
+        //    unlocked final flush callback (after deferred rollback, before final
+        //    flag publication) with a future-dated healthy packet surviving must
+        //    NOT leave `FQ_TX_BACKPRESSURED == true`.
+        let dev_idx = 0u32;
+        let ns_id = 0u64;
+        let gen0 = (0u64..16)
+            .find(|&g| crate::socket::netns_device_ownership_matches(dev_idx, ns_id, g))
+            .unwrap_or(0);
+        let pin_a = if crate::socket::netns_device_ownership_matches(dev_idx, ns_id, gen0) {
+            Some((dev_idx, gen0))
+        } else {
+            None
+        };
+        let t0 = 90_000_000u64;
+        let mk_seg = |tag: u8, pin: Option<(u32, u64)>| FqTxTcpSegment {
+            src_ip: Some(Ipv4Addr([10, 0, 0, 1])),
+            dst_ip: Ipv4Addr([10, 0, 0, 2]),
+            net_ns_id: ns_id,
+            ttl: 64,
+            mss: 1460,
+            tx_device_pin: pin,
+            segment: WirePacket::try_copy_from_slice(&[tag; 40]).expect("seg"),
+        };
+        fq_enqueue_tcp_v4(0x6101, mk_seg(1, pin_a), 0, t0)
+            .map_err(|(e, _)| e)
+            .expect("backpressured A");
+        // Future-dated healthy flow B (`edt = t0 + 10_000_000`) survives the purge.
+        fq_enqueue_tcp_v4(0x6102, mk_seg(2, None), 0, t0 + 10_000_000)
+            .map_err(|(e, _)| e)
+            .expect("future B");
+
+        let mut purged_in_flush = 0usize;
+        let _ = fq_drain_ready_tcp_v4_with_backpressure(t0, 8, |ev| match ev {
+            Some(tok) => {
+                let mut out = FqDrainStepOutcome::ok();
+                out.backpressured = true;
+                out.requeue
+                    .try_push(tok)
+                    .map_err(|(e, _)| e)
+                    .expect("defer A");
+                out
+            }
+            None => {
+                // Active drainer is unlocked right before final flag publication:
+                // purge A via concurrent device-ownership change while B survives!
+                purged_in_flush = if pin_a.is_some() {
+                    fq_purge_stale_device_tx(dev_idx, Some((ns_id, gen0.wrapping_add(1))))
+                } else {
+                    FQ_TX_QDISC
+                        .lock()
+                        .qdisc
+                        .purge_matching(|seg| seg.segment.as_slice()[0] == 1)
+                };
+                FqDrainStepOutcome::ok()
+            }
+        });
+        assert_eq!(purged_in_flush, 1);
+        assert!(
+            !fq_tx_backpressured(),
+            "concurrent purge during active drain must not republish stale FQ_TX_BACKPRESSURED"
+        );
+        assert_eq!(
+            fq_drain_ready_tcp_v4(t0 + 10_000_000, 8, |_| {}),
+            1,
+            "surviving future-dated healthy flow B must remain queued"
+        );
+        let _ = fq_gc_idle_flows(u64::MAX - 1, FQ_MAX_FLOWS);
+
+        // 2. B5-m1: Flow A is deferred by QueueFull, then a concurrent handoff advances
+        //    `effective_now_ns` past `t1 + FQ_BACKPRESSURE_DEFER_NS` during flow C's
+        //    unlocked callback so A matures and succeeds in the SAME drain while an
+        //    unrelated future-dated flow B remains queued -> `FQ_TX_BACKPRESSURED == false`!
+        let t1 = 100_000_000u64;
+        fq_enqueue_tcp_v4(0x6201, mk_seg(11, None), 0, t1)
+            .map_err(|(e, _)| e)
+            .expect("A");
+        fq_enqueue_tcp_v4(0x6202, mk_seg(12, None), 0, t1)
+            .map_err(|(e, _)| e)
+            .expect("C");
+        fq_enqueue_tcp_v4(0x6203, mk_seg(13, None), 0, t1 + 10_000_000)
+            .map_err(|(e, _)| e)
+            .expect("future B");
+
+        let mut a_attempts = 0usize;
+        let mut a_succeeded = false;
+        let drained = fq_drain_ready_tcp_v4_with_backpressure(t1, 8, |ev| match ev {
+            Some(tok) => {
+                let tag = tok.item.payload.segment.as_slice()[0];
+                if tag == 11 {
+                    a_attempts += 1;
+                    if a_attempts == 1 {
+                        let mut out = FqDrainStepOutcome::ok();
+                        out.backpressured = true;
+                        out.requeue
+                            .try_push(tok)
+                            .map_err(|(e, _)| e)
+                            .expect("defer A once");
+                        out
+                    } else {
+                        a_succeeded = true;
+                        FqDrainStepOutcome::settled_ok(&tok)
+                    }
+                } else {
+                    // Concurrent drain call during C's unlocked dispatch advances
+                    // `drain_pending_now_ns` past A's deferral window so A retries
+                    // and settles inside this same drain pass.
+                    let _ = fq_drain_ready_tcp_v4(t1 + FQ_BACKPRESSURE_DEFER_NS + 1_000, 4, |_| {});
+                    FqDrainStepOutcome::settled_ok(&tok)
+                }
+            }
+            None => FqDrainStepOutcome::ok(),
+        });
+        assert_eq!(drained, 2);
+        assert!(a_succeeded, "flow A must succeed on same-pass retry");
+        assert!(
+            !fq_tx_backpressured(),
+            "same-pass settlement of deferred flow must not leave FQ_TX_BACKPRESSURED set"
+        );
+        let _ = fq_drain_ready_tcp_v4(u64::MAX - 1, FQ_DEFAULT_PLIMIT, |_| {});
+        let _ = fq_gc_idle_flows(u64::MAX - 1, FQ_MAX_FLOWS);
     }
 }

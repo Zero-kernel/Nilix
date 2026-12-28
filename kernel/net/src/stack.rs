@@ -13045,7 +13045,7 @@ where
         for i in 0..settled_count {
             let tok = &items.as_slice()[i];
             let ok = i < outcome.settled_len && outcome.settled_ok[i];
-            step.push_settled(tok.slot_idx, tok.net_ns_id, ok);
+            step.push_settled(tok.slot_idx, tok.net_ns_id, ok, tok.next_pkt_time_ns);
         }
         if let Some(first_unsent) = outcome.backpressured_from {
             step.backpressured = true;
@@ -13060,9 +13060,10 @@ where
         let first = &items.as_slice()[0];
         let slot_idx = first.slot_idx;
         let net_ns_id = first.net_ns_id;
+        let next_pkt_time_ns = first.next_pkt_time_ns;
         match send_single(batch_key, first) {
             Ok(()) => {
-                step.push_settled(slot_idx, net_ns_id, true);
+                step.push_settled(slot_idx, net_ns_id, true, next_pkt_time_ns);
                 items.clear();
             }
             Err(TxError::QueueFull) => {
@@ -13070,7 +13071,7 @@ where
                 core::mem::swap(&mut step.requeue, items);
             }
             Err(_) => {
-                step.push_settled(slot_idx, net_ns_id, false);
+                step.push_settled(slot_idx, net_ns_id, false, 0);
                 items.clear();
             }
         }
@@ -13166,9 +13167,10 @@ pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
                     flush_step.single_requeue = Some((item, defer));
                     return flush_step;
                 }
-                for &(slot_idx, net_ns_id, ok_sent) in &flush_step.settled[..flush_step.settled_len]
+                for &(slot_idx, net_ns_id, ok_sent, next_pkt_time_ns) in
+                    &flush_step.settled[..flush_step.settled_len]
                 {
-                    step.push_settled(slot_idx, net_ns_id, ok_sent);
+                    step.push_settled(slot_idx, net_ns_id, ok_sent, next_pkt_time_ns);
                 }
             }
             match transmit_tcp_segment_opts_pinned(
@@ -13179,12 +13181,14 @@ pub fn drain_paced_tx_queue(now_ns: u64, budget: usize) -> usize {
                 item.item.payload.ttl,
                 item.item.payload.tx_device_pin,
             ) {
-                Ok(()) => step.push_settled(item.slot_idx, item.net_ns_id, true),
+                Ok(()) => {
+                    step.push_settled(item.slot_idx, item.net_ns_id, true, item.next_pkt_time_ns)
+                }
                 Err(TxError::QueueFull) => {
                     step.backpressured = true;
                     step.single_requeue = Some((item, true));
                 }
-                Err(_) => step.push_settled(item.slot_idx, item.net_ns_id, false),
+                Err(_) => step.push_settled(item.slot_idx, item.net_ns_id, false, 0),
             }
             step
         }
@@ -22389,8 +22393,8 @@ mod tests {
         assert!(items.is_empty());
         assert!(step.backpressured);
         assert_eq!(step.settled_len, 2);
-        assert_eq!(step.settled[0], (0, 0, true));
-        assert_eq!(step.settled[1], (1, 0, false));
+        assert_eq!(step.settled[0], (0, 0, true, 1_000));
+        assert_eq!(step.settled[1], (1, 0, false, 1_000));
         assert_eq!(step.requeue.len(), 2);
         assert_eq!(
             step.requeue.as_slice()[0].item.payload.segment.as_slice()[0],
@@ -22434,7 +22438,7 @@ mod tests {
         );
         assert!(!drop_step.backpressured);
         assert_eq!(drop_step.settled_len, 1);
-        assert_eq!(drop_step.settled[0], (8, 0, false));
+        assert_eq!(drop_step.settled[0], (8, 0, false, 0));
         assert!(drop_step.requeue.is_empty());
 
         // 4. Production single-requeue defer predicate: defers ONLY same-flow
