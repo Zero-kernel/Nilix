@@ -262,6 +262,12 @@ pub trait FileSystem: Send + Sync {
         false
     }
 
+    /// Maximum representable regular-file byte length for accounting target
+    /// appendability preflight (defaults to `i64::MAX`).
+    fn max_acct_file_size(&self) -> u64 {
+        i64::MAX as u64
+    }
+
     /// Returns true if this filesystem is mounted on a loop block device (or a
     /// partition of a loop block device), used to reject recursive loop-on-loop
     /// attachment.
@@ -1196,10 +1202,12 @@ pub trait Inode: Send + Sync {
     }
 
     /// Non-mutating pre-check for BSD process accounting (`acct(2)`): rejects
-    /// deterministic append failures (such as immutable flags, unsupported
-    /// write layouts, or memfd write seals) before installing a new target or
+    /// deterministic append failures (immutable flags, unsupported write
+    /// layouts, memfd write/grow seals, or file-size limits that cannot fit
+    /// another `record_len`-byte record) before installing a new target or
     /// performing OverlayFS copy-up.
-    fn check_acct_appendable(&self) -> Result<(), FsError> {
+    fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {
+        let _ = record_len;
         Ok(())
     }
 

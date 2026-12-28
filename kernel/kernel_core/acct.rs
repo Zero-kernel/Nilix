@@ -4,13 +4,16 @@
 //! exit when enabled via `acct(const char *filename)`.
 //!
 //! # Performance, Context & Lock Discipline
-//! - `ACCT_ACTIVE` atomic fast-path keeps disabled accounting to a single
-//!   relaxed/acquire load and branch on process exit with no lock acquisition.
+//! - `ACCT_ACTIVE` atomic fast-path skips record construction, lock
+//!   acquisition, and worker wakeups on process exit when accounting is
+//!   disabled (lightweight atomic thread-group exit accumulators remain on
+//!   `ThreadGroup` so enabling accounting mid-process still has consistent
+//!   group metadata).
 //! - Accounting control is scoped to the initial user and PID namespaces
 //!   (per-child-PID-namespace sessions are not yet supported).
 //! - Process exit (`record_process_exit`) never performs VFS I/O, never
 //!   allocates, never spawns kernel threads, never sleeps, and never drops an
-//!   `Arc<FileDescriptor>` on overflow: it builds the 64-byte record up front,
+//!   `Arc<AcctTarget>` on overflow: it builds the 64-byte record up front,
 //!   checks active target and ring capacity under a single leaf spinlock
 //!   (`ACCT_STATE`), pushes the entry, drops `ACCT_STATE`, and wakes the
 //!   dedicated `kacctd` worker thread via a static `.bss` [`net::WaitQueue`].
@@ -19,12 +22,14 @@
 //!   kthread creation or workqueue deque growth on the Zombie exit path.
 //! - At most one drainer owns `drainer_active` at a time, serializing 64-byte
 //!   appends without holding any accounting spinlock across VFS I/O or
-//!   `FileDescriptor` drops.
+//!   `AcctTarget` drops.
 //! - Sequence-tracked completion (`completed_seq` advances strictly AFTER both
-//!   the VFS append and `drop(entry)` complete) lets `disable_acct()`,
-//!   `enable_acct()` file switches, and `shutdown_acct()` sleep uninterruptibly
-//!   on `ACCT_FLUSH_WAITQ` until every record admitted to the retired target has
-//!   finished writing and released its mount reference.
+//!   the VFS append and `drop(entry)` complete) and explicit target-retirement
+//!   tracking (`retiring_targets`) let `disable_acct()`, `enable_acct()` file
+//!   switches, and `shutdown_acct()` sleep uninterruptibly on
+//!   `ACCT_FLUSH_WAITQ` until every record admitted to the retired target has
+//!   finished writing and every retired target descriptor has released its
+//!   mount reference.
 //! - Lock order: `AcctCtrlGuard` (sleepable) -> `ACCT_WORKER_HANDLE` ->
 //!   `ACCT_STATE` (strict leaf spinlock). Candidate VFS `open` happens outside
 //!   `AcctCtrlGuard` so a slow open cannot stall `disable_acct()` or shutdown.
@@ -134,6 +139,34 @@ struct Pid1ShutdownRequest {
     teardown_completed: bool,
 }
 
+#[derive(Clone, Copy)]
+struct IdleShutdownRequest {
+    reboot: bool,
+    finish: fn(bool) -> !,
+}
+
+/// RAII tracker for an `Arc<AcctTarget>` that has been removed from
+/// `ACCT_STATE.target` and is being destroyed outside `ACCT_STATE`.
+///
+/// Ensures `ACCT_STATE.retiring_targets` remains non-zero until after
+/// `drop(target)` completes (releasing its `MountWriterGuard`), then wakes
+/// `ACCT_FLUSH_WAITQ` so synchronous `disable_acct()` / `shutdown_acct()` and
+/// `kacctd` shutdown sync cannot race descriptor destruction.
+struct RetiringTarget(Option<Arc<AcctTarget>>);
+
+impl Drop for RetiringTarget {
+    fn drop(&mut self) {
+        if let Some(target) = self.0.take() {
+            drop(target);
+            {
+                let mut state = ACCT_STATE.lock();
+                state.retiring_targets = state.retiring_targets.saturating_sub(1);
+            }
+            ACCT_FLUSH_WAITQ.wake_all();
+        }
+    }
+}
+
 struct AcctPendingEntry {
     seq: u64,
     session_id: u64,
@@ -143,6 +176,9 @@ struct AcctPendingEntry {
 
 struct AcctState {
     target: Option<Arc<AcctTarget>>,
+    /// Number of `Arc<AcctTarget>` handles removed from `self.target` whose
+    /// out-of-lock destruction has not yet finished.
+    retiring_targets: usize,
     session_id: u64,
     /// If an append to a session writes a partial/oversized record (`n != 64`),
     /// record that session ID so remaining queued entries for that session are
@@ -152,19 +188,20 @@ struct AcctState {
     /// session may be installed.
     shutdown: bool,
     /// Deferred PID 1 completion handoff executed by live sleepable `kacctd`
-    /// strictly after every admitted accounting record has drained.
+    /// (or startup-failure recovery) strictly after every admitted accounting
+    /// record has drained and every retired target descriptor has dropped.
     pid1_shutdown: Option<Pid1ShutdownRequest>,
-    /// Set by BSP idle-loop shutdown (ACPI power button / Ring-0 shell) so
-    /// `kacctd` performs VFS shutdown sync in live sleepable context after
-    /// draining all records and releasing the accounting target descriptor.
-    idle_vfs_sync_requested: bool,
-    idle_vfs_sync_done: bool,
+    /// Terminal BSP idle-loop shutdown handoff (ACPI power button / Ring-0
+    /// shell `reboot`/`poweroff`) executed directly by live sleepable `kacctd`
+    /// (including final hardware reboot/power-off) after draining all records,
+    /// releasing retired target descriptors, and syncing filesystems.
+    idle_shutdown: Option<IdleShutdownRequest>,
     entries: [Option<AcctPendingEntry>; ACCT_RING_CAP],
     head: usize,
     len: usize,
     /// Monotonic sequence number assigned to each accepted record.
     enqueued_seq: u64,
-    /// Highest sequence number whose append AND `FileDescriptor` drop have
+    /// Highest sequence number whose append AND `AcctTarget` drop have
     /// fully completed. Always satisfies `completed_seq <= enqueued_seq`.
     completed_seq: u64,
     /// Sequence number currently popped and being appended outside `ACCT_STATE`.
@@ -182,12 +219,12 @@ impl AcctState {
     const fn new() -> Self {
         Self {
             target: None,
+            retiring_targets: 0,
             session_id: 0,
             poisoned_session: None,
             shutdown: false,
             pid1_shutdown: None,
-            idle_vfs_sync_requested: false,
-            idle_vfs_sync_done: false,
+            idle_shutdown: None,
             entries: [const { None }; ACCT_RING_CAP],
             head: 0,
             len: 0,
@@ -206,9 +243,18 @@ impl AcctState {
         }
     }
 
+    /// Track an `Arc<AcctTarget>` removed from `self.target` until its
+    /// out-of-lock destruction completes.
+    fn retire_target(&mut self, old: Option<Arc<AcctTarget>>) -> RetiringTarget {
+        if old.is_some() {
+            self.retiring_targets = self.retiring_targets.saturating_add(1);
+        }
+        RetiringTarget(old)
+    }
+
     /// Atomically validate active target, ring capacity, and sequence space
-    /// before cloning the target `Arc<FileDescriptor>` and pushing into the
-    /// bounded ring. Never drops an `Arc<FileDescriptor>` on overflow.
+    /// before cloning the target `Arc<AcctTarget>` and pushing into the
+    /// bounded ring. Never drops an `Arc<AcctTarget>` on overflow.
     /// Returns `Some(need_wake)` when the record was admitted.
     fn try_admit_active(&mut self, record: [u8; 64]) -> Option<bool> {
         if self.shutdown {
@@ -323,6 +369,13 @@ pub fn stats() -> AcctStats {
     ACCT_STATE.lock().stats
 }
 
+/// Linux `include/linux/kdev_t.h::old_encode_dev` legacy 16-bit device number
+/// encoder used by `struct acct_v3.ac_tty` (`(major << 8) | minor`).
+#[inline]
+pub const fn encode_old_tty_dev(major: u16, minor: u32) -> u16 {
+    (major << 8) | (minor as u16)
+}
+
 /// Linux `kernel/acct.c::encode_float` IEEE 754 binary32 bit encoder with
 /// truncating mantissa shift, matching Linux `acct_v3.ac_etime` bit-for-bit.
 #[inline]
@@ -420,6 +473,61 @@ impl AcctV3 {
     }
 }
 
+fn complete_pid1_shutdown_request(req: Pid1ShutdownRequest) {
+    crate::syscall::invoke_vfs_shutdown_sync();
+    if req.teardown_completed {
+        klog_always!(
+            "CI-EXIT pid=1 code={} stage=teardown-complete",
+            req.exit_code
+        );
+    }
+    drivers::vga_buffer::flush_serial_sync();
+}
+
+/// Recover from a failed `kacctd` startup: transition matching `Starting`
+/// back to `Stopped` and take ownership of any pending PID 1 or idle shutdown
+/// handoff that arrived while `kthread_run()` was in flight so shutdown
+/// completion can never be stranded.
+fn handle_worker_startup_failure_with<F>(
+    generation: u64,
+    append_fn: F,
+    complete_pid1: fn(Pid1ShutdownRequest),
+) where
+    F: FnMut(&FileDescriptor, &[u8]) -> Result<usize, SyscallError>,
+{
+    let (retired, target_seq, idle_req, pid1_req) = {
+        let mut state = ACCT_STATE.lock();
+        if matches!(
+            state.worker,
+            WorkerState::Starting { generation: g } if g == generation
+        ) {
+            state.worker = WorkerState::Stopped;
+        }
+        let idle = state.idle_shutdown.take();
+        let pid1 = state.pid1_shutdown.take();
+        let retired = if idle.is_some() || pid1.is_some() {
+            let old = state.target.take();
+            state.retire_target(old)
+        } else {
+            RetiringTarget(None)
+        };
+        (retired, state.enqueued_seq, idle, pid1)
+    };
+    drop(retired);
+    ACCT_FLUSH_WAITQ.wake_all();
+
+    if idle_req.is_some() || pid1_req.is_some() {
+        flush_to_seq_with(target_seq, append_fn);
+        if let Some(req) = idle_req {
+            crate::syscall::invoke_vfs_shutdown_sync();
+            (req.finish)(req.reboot);
+        }
+        if let Some(req) = pid1_req {
+            complete_pid1(req);
+        }
+    }
+}
+
 /// Ensure the dedicated `kacctd` background worker is running before enabling
 /// process accounting on bare metal. Caller MUST hold `AcctCtrlGuard`.
 #[cfg(all(target_arch = "x86_64", not(feature = "host_harness")))]
@@ -463,16 +571,11 @@ fn ensure_worker_started() -> Result<(), SyscallError> {
             Ok(())
         }
         Err(_) => {
-            {
-                let mut state = ACCT_STATE.lock();
-                if matches!(
-                    state.worker,
-                    WorkerState::Starting { generation: g } if g == generation
-                ) {
-                    state.worker = WorkerState::Stopped;
-                }
-            }
-            ACCT_FLUSH_WAITQ.wake_all();
+            handle_worker_startup_failure_with(
+                generation,
+                default_append,
+                complete_pid1_shutdown_request,
+            );
             Err(SyscallError::ENOMEM)
         }
     }
@@ -533,45 +636,45 @@ fn acct_worker_main(gen_raw: usize) -> i32 {
 
     while !crate::kthread::kthread_should_stop() {
         let epoch = ACCT_WORKER_WAITQ.wake_epoch();
-        let (gen_still_current, retired_target, claimed, do_idle_sync, pid1_req) = {
+        let (gen_still_current, retired_target, claimed, idle_req, pid1_req) = {
             let mut state = ACCT_STATE.lock();
             let current = matches!(
                 state.worker,
                 WorkerState::Running { generation: g, .. } if g == generation
             );
             if !current {
-                (false, None, false, false, None)
-            } else {
-                let retired = if state.shutdown {
-                    state.target.take()
-                } else {
+                (false, RetiringTarget(None), false, None, None)
+            } else if state.shutdown && state.target.is_some() {
+                let old = state.target.take();
+                let retired = state.retire_target(old);
+                (true, retired, false, None, None)
+            } else if state.len > 0 && !state.drainer_active {
+                state.drainer_active = true;
+                (true, RetiringTarget(None), true, None, None)
+            } else if state.len == 0
+                && !state.drainer_active
+                && state.in_flight_seq.is_none()
+                && state.target.is_none()
+                && state.retiring_targets == 0
+            {
+                let idle = state.idle_shutdown.take();
+                let pid1 = if idle.is_some() {
                     None
-                };
-                if state.len > 0 && !state.drainer_active {
-                    state.drainer_active = true;
-                    (true, retired, true, false, None)
-                } else if state.len == 0
-                    && !state.drainer_active
-                    && state.in_flight_seq.is_none()
-                    && state.target.is_none()
-                {
-                    let idle_sync = state.idle_vfs_sync_requested && !state.idle_vfs_sync_done;
-                    let pid1 = if idle_sync {
-                        None
-                    } else {
-                        state.pid1_shutdown.take()
-                    };
-                    (true, retired, false, idle_sync, pid1)
                 } else {
-                    (true, retired, false, false, None)
-                }
+                    state.pid1_shutdown.take()
+                };
+                (true, RetiringTarget(None), false, idle, pid1)
+            } else {
+                (true, RetiringTarget(None), false, None, None)
             }
         };
 
-        if retired_target.is_some() {
-            // Release retired accounting FD strictly outside `ACCT_STATE`.
+        if retired_target.0.is_some() {
+            // Release retired accounting target strictly outside `ACCT_STATE`,
+            // decrementing `retiring_targets` and waking waiters on drop, then
+            // re-check state before running any terminal shutdown sync.
             drop(retired_target);
-            ACCT_FLUSH_WAITQ.wake_all();
+            continue;
         }
 
         if !gen_still_current {
@@ -584,25 +687,19 @@ fn acct_worker_main(gen_raw: usize) -> i32 {
             }
             continue;
         }
-        if do_idle_sync {
+        if let Some(req) = idle_req {
+            // Every admitted accounting record has drained and every retired
+            // target descriptor has released its mount reference. Run VFS
+            // shutdown sync and the terminal hardware action directly from
+            // live sleepable `kacctd` context (never returning to sleep on a
+            // single-CPU machine while the BSP idle stack waits).
             crate::syscall::invoke_vfs_shutdown_sync();
-            ACCT_STATE.lock().idle_vfs_sync_done = true;
-            ACCT_FLUSH_WAITQ.wake_all();
-            continue;
+            (req.finish)(req.reboot);
         }
         if let Some(req) = pid1_req {
-            // All admitted accounting records (including PID 1's own exit
-            // record) have finished appending and released their descriptors.
-            // Run VFS shutdown sync and emit CI-EXIT from live sleepable
-            // kthread context.
-            crate::syscall::invoke_vfs_shutdown_sync();
-            if req.teardown_completed {
-                klog_always!(
-                    "CI-EXIT pid=1 code={} stage=teardown-complete",
-                    req.exit_code
-                );
-            }
-            drivers::vga_buffer::flush_serial_sync();
+            // Every admitted accounting record (including thread group 1's own
+            // exit record) has drained and released its mount reference.
+            complete_pid1_shutdown_request(req);
             continue;
         }
 
@@ -651,26 +748,24 @@ where
     }
     ensure_worker_started()?;
 
-    let install_result: Result<(Option<Arc<AcctTarget>>, u64), (Arc<AcctTarget>, SyscallError)> = {
+    let install_result: Result<(RetiringTarget, u64, bool), (Arc<AcctTarget>, SyscallError)> = {
         let mut state = ACCT_STATE.lock();
         if state.shutdown {
             Err((arc_target, SyscallError::EACCES))
         } else if let Some(next_session) = state.session_id.checked_add(1) {
             state.session_id = next_session;
             let prev = state.target.replace(arc_target);
+            let had_prev = prev.is_some();
+            let retired = state.retire_target(prev);
             ACCT_ACTIVE.store(true, Ordering::Release);
-            let prev_seq = if prev.is_some() {
-                state.enqueued_seq
-            } else {
-                0
-            };
-            Ok((prev, prev_seq))
+            let prev_seq = if had_prev { state.enqueued_seq } else { 0 };
+            Ok((retired, prev_seq, had_prev))
         } else {
             Err((arc_target, SyscallError::EOVERFLOW))
         }
     };
 
-    let (old, prev_seq) = match install_result {
+    let (old, prev_seq, had_prev) = match install_result {
         Ok(ok) => ok,
         Err((rejected_fd, err)) => {
             // Release candidate descriptor strictly outside `ACCT_STATE`.
@@ -680,7 +775,7 @@ where
     };
 
     drop(old);
-    if prev_seq > 0 {
+    if had_prev || prev_seq > 0 {
         flush_to_seq_with(prev_seq, append_fn);
     }
     Ok(())
@@ -700,8 +795,9 @@ where
     let (old, target_seq) = {
         let mut state = ACCT_STATE.lock();
         ACCT_ACTIVE.store(false, Ordering::Release);
-        let old = state.target.take();
-        (old, state.enqueued_seq)
+        let prev = state.target.take();
+        let retired = state.retire_target(prev);
+        (retired, state.enqueued_seq)
     };
     drop(old);
     flush_to_seq_with(target_seq, append_fn);
@@ -726,24 +822,47 @@ where
         let mut state = ACCT_STATE.lock();
         state.shutdown = true;
         ACCT_ACTIVE.store(false, Ordering::Release);
-        let old = state.target.take();
-        (old, state.enqueued_seq)
+        let prev = state.target.take();
+        let retired = state.retire_target(prev);
+        (retired, state.enqueued_seq)
     };
     drop(old);
     flush_to_seq_with(target_seq, append_fn);
 }
 
+/// Atomically latch permanent accounting shutdown when no worker, target, or
+/// queued/in-flight/retiring work exists.
+///
+/// Called by thread group 1's last live member BEFORE `publish_zombie_locked()`
+/// so a system that never activated accounting can perform VFS shutdown sync
+/// while PID 1 is still a live, sleepable process (zero VFS I/O or heap
+/// allocation after Zombie publication).
+pub fn try_latch_shutdown_without_worker() -> bool {
+    let mut state = ACCT_STATE.lock();
+    if matches!(state.worker, WorkerState::Stopped)
+        && state.target.is_none()
+        && state.len == 0
+        && state.in_flight_seq.is_none()
+        && state.retiring_targets == 0
+    {
+        state.shutdown = true;
+        ACCT_ACTIVE.store(false, Ordering::Release);
+        true
+    } else {
+        false
+    }
+}
+
 /// Hand off PID 1 final accounting drain, VFS shutdown sync, and `CI-EXIT`
-/// emission to the live sleepable `kacctd` worker when accounting was ever
-/// activated.
+/// emission to the live sleepable `kacctd` worker (or startup-failure recovery
+/// if `kthread_run()` fails concurrently) when accounting was activated.
 ///
 /// Safe to call from PID 1's already-Zombie exit teardown: acquires only the
 /// leaf `ACCT_STATE` spinlock, performs zero heap allocation, zero VFS I/O,
-/// zero `FileDescriptor` drops, and never sleeps.
+/// zero `AcctTarget` drops, and never sleeps.
 ///
-/// Returns `true` when `kacctd` owns the final drain + VFS sync + `CI-EXIT`
-/// sequence, or `false` when no worker is running (caller proceeds with
-/// immediate fallback sync + `CI-EXIT`).
+/// Returns `true` when `kacctd` (or startup-failure recovery) owns the final
+/// drain + VFS sync + `CI-EXIT` sequence, or `false` when no worker is active.
 pub fn request_pid1_shutdown_handoff(exit_code: i32, teardown_completed: bool) -> bool {
     let handed_off = {
         let mut state = ACCT_STATE.lock();
@@ -768,17 +887,17 @@ pub fn request_pid1_shutdown_handoff(exit_code: i32, teardown_completed: bool) -
     handed_off
 }
 
-/// Orderly shutdown coordinator for non-process BSP idle-loop callers (ACPI
-/// power-button handlers and Ring-0 shell `reboot`/`poweroff` commands).
+/// Orderly terminal shutdown coordinator for non-process BSP idle-loop callers
+/// (ACPI power-button handlers and Ring-0 shell `reboot`/`poweroff` commands).
 ///
-/// Closes accounting admission immediately without sleeping via
-/// `wait_queue_uninterruptible_since`. When `kacctd` is active, wakes it to
-/// drop the accounting target FD, drain every admitted record, and execute
-/// `invoke_vfs_shutdown_sync()` in live sleepable kthread context while this
-/// idle caller yields cooperatively via `reschedule_if_needed()`. When no
-/// worker is active, drains any pending entries inline and synchronizes VFS
-/// directly.
-pub fn shutdown_acct_and_vfs_from_idle_context() {
+/// Closes accounting admission immediately without calling
+/// `wait_queue_uninterruptible_since`. When `kacctd` is active (`Starting` or
+/// `Running`), transfers ownership of the complete terminal shutdown (draining
+/// all records, releasing retired target descriptors, invoking VFS shutdown
+/// sync, and calling `finish(reboot) -> !`) directly to live sleepable
+/// `kacctd` (or startup-failure recovery) so a single-CPU machine can never
+/// hang with `kacctd` sleeping while the BSP idle stack stays suspended.
+pub fn execute_idle_shutdown_and_halt(reboot: bool, finish: fn(bool) -> !) -> ! {
     let (worker_active, target_seq, fallback_old) = {
         let mut state = ACCT_STATE.lock();
         state.shutdown = true;
@@ -787,11 +906,12 @@ pub fn shutdown_acct_and_vfs_from_idle_context() {
             state.worker,
             WorkerState::Starting { .. } | WorkerState::Running { .. }
         ) {
-            state.idle_vfs_sync_requested = true;
-            (true, state.enqueued_seq, None)
+            state.idle_shutdown = Some(IdleShutdownRequest { reboot, finish });
+            (true, state.enqueued_seq, RetiringTarget(None))
         } else {
-            let old = state.target.take();
-            (false, state.enqueued_seq, old)
+            let prev = state.target.take();
+            let retired = state.retire_target(prev);
+            (false, state.enqueued_seq, retired)
         }
     };
 
@@ -799,33 +919,29 @@ pub fn shutdown_acct_and_vfs_from_idle_context() {
         drop(fallback_old);
         flush_to_seq_with(target_seq, default_append);
         crate::syscall::invoke_vfs_shutdown_sync();
-        return;
+        finish(reboot);
     }
 
     loop {
-        let (done, worker_stopped, fallback_old) = {
+        let fallback_req = {
             let mut state = ACCT_STATE.lock();
-            if state.completed_seq >= target_seq
-                && state.target.is_none()
-                && state.in_flight_seq.is_none()
-                && state.idle_vfs_sync_done
-            {
-                (true, false, None)
-            } else if matches!(state.worker, WorkerState::Stopped) {
-                let old = state.target.take();
-                (false, true, old)
+            if matches!(state.worker, WorkerState::Stopped) {
+                if let Some(req) = state.idle_shutdown.take() {
+                    let prev = state.target.take();
+                    let retired = state.retire_target(prev);
+                    Some((req, retired, state.enqueued_seq))
+                } else {
+                    None
+                }
             } else {
-                (false, false, None)
+                None
             }
         };
-        if done {
-            return;
-        }
-        if worker_stopped {
-            drop(fallback_old);
-            flush_to_seq_with(target_seq, default_append);
+        if let Some((req, retired, seq)) = fallback_req {
+            drop(retired);
+            flush_to_seq_with(seq, default_append);
             crate::syscall::invoke_vfs_shutdown_sync();
-            return;
+            (req.finish)(req.reboot);
         }
         ACCT_WORKER_WAITQ.wake_one();
         crate::reschedule_if_needed();
@@ -886,7 +1002,7 @@ where
         let session_id = entry.session_id;
 
         // Strictly outside ACCT_STATE: perform VFS append and drop entry
-        // (releasing its `Arc<FileDescriptor>` and mount pin) BEFORE advancing
+        // (releasing its `Arc<AcctTarget>` and mount pin) BEFORE advancing
         // `completed_seq`.
         let outcome = if is_poisoned {
             AppendOutcome::PoisonedSkip
@@ -944,7 +1060,8 @@ where
 }
 
 /// Wait until every accounting record up to `target_seq` has completed its VFS
-/// append AND released its `Arc<FileDescriptor>`.
+/// append AND every retired `Arc<AcctTarget>` has finished releasing its
+/// descriptor and mount writer guard.
 ///
 /// When no background worker is active (e.g. `host_harness` unit tests or if
 /// `kacctd` has cleanly stopped with no in-flight record), drains inline while
@@ -953,17 +1070,17 @@ fn flush_to_seq_with<F>(target_seq: u64, mut append_fn: F)
 where
     F: FnMut(&FileDescriptor, &[u8]) -> Result<usize, SyscallError>,
 {
-    if target_seq == 0 {
-        return;
-    }
-
     loop {
         let epoch = ACCT_FLUSH_WAITQ.wake_epoch();
         let (done, claim_inline) = {
             let mut state = ACCT_STATE.lock();
-            if state.completed_seq >= target_seq {
+            if state.completed_seq >= target_seq
+                && state.in_flight_seq.is_none()
+                && state.retiring_targets == 0
+            {
                 (true, false)
-            } else if matches!(state.worker, WorkerState::Stopped)
+            } else if state.completed_seq < target_seq
+                && matches!(state.worker, WorkerState::Stopped)
                 && !state.drainer_active
                 && state.in_flight_seq.is_none()
             {
@@ -980,8 +1097,8 @@ where
         if claim_inline {
             let (drained, _) = drain_batch_as_owner_with(ACCT_RING_CAP, &mut append_fn);
             if drained == 0 {
-                // Defensive exit if queue became empty without advancing sequence.
-                return;
+                // Queue became empty; re-check retiring_targets in loop.
+                continue;
             }
             continue;
         }
@@ -1062,7 +1179,7 @@ pub fn build_acct_v3_record(
 
 /// Queue an `acct_v3` record for asynchronous `kacctd` writeback when
 /// accounting is enabled. Performs zero heap allocation, zero VFS I/O, zero
-/// sleeping, and never drops an `Arc<FileDescriptor>` on the Zombie exit path.
+/// sleeping, and never drops an `Arc<AcctTarget>` on the Zombie exit path.
 pub fn record_process_exit(info: &AcctExitInfo) {
     if !is_active() {
         return;
@@ -1154,12 +1271,12 @@ mod tests {
             while let Some(entry) = state.pop() {
                 drained.push(entry);
             }
+            state.retiring_targets = 0;
             state.session_id = 0;
             state.poisoned_session = None;
             state.shutdown = false;
             state.pid1_shutdown = None;
-            state.idle_vfs_sync_requested = false;
-            state.idle_vfs_sync_done = false;
+            state.idle_shutdown = None;
             state.head = 0;
             state.len = 0;
             state.enqueued_seq = 0;
@@ -1219,6 +1336,12 @@ mod tests {
         assert_eq!(encode_float(1), 1.0f32.to_bits());
         assert_eq!(encode_float(550), 550.0f32.to_bits());
         assert_eq!(encode_float(16_777_219), 16_777_218.0f32.to_bits());
+
+        // Linux `old_encode_dev` legacy 16-bit TTY device encoding: PTY major
+        // 136 (0x88) with minor 255 -> 0x88ff, minor 256 -> 0x8900 (no 8-bit wrap).
+        assert_eq!(encode_old_tty_dev(5, 1), 0x0501);
+        assert_eq!(encode_old_tty_dev(136, 255), 0x88ff);
+        assert_eq!(encode_old_tty_dev(136, 256), 0x8900);
 
         let mut comm = [0u8; 16];
         comm[..4].copy_from_slice(b"init");
@@ -1509,5 +1632,60 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn acct_starting_worker_failure_completes_pending_pid1_shutdown_and_tracks_retiring_targets() {
+        let _guard = AcctTestGuard::new();
+
+        // 1. No-worker pre-Zombie latch succeeds cleanly when idle.
+        assert!(try_latch_shutdown_without_worker());
+        assert!(ACCT_STATE.lock().shutdown);
+        reset_test_state();
+
+        // 2. Starting -> PID 1 handoff -> worker startup failure MUST consume
+        // and complete the pending PID 1 shutdown request rather than stranding it.
+        {
+            let mut st = ACCT_STATE.lock();
+            st.worker = WorkerState::Starting { generation: 7 };
+            st.worker_gen = 7;
+        }
+        assert!(!try_latch_shutdown_without_worker());
+        assert!(request_pid1_shutdown_handoff(42, true));
+
+        static COMPLETED_CODE: core::sync::atomic::AtomicI32 =
+            core::sync::atomic::AtomicI32::new(-1);
+        COMPLETED_CODE.store(-1, Ordering::Release);
+        handle_worker_startup_failure_with(
+            7,
+            |_, _| Ok(64),
+            |req| {
+                assert!(req.teardown_completed);
+                COMPLETED_CODE.store(req.exit_code, Ordering::Release);
+            },
+        );
+        assert_eq!(COMPLETED_CODE.load(Ordering::Acquire), 42);
+        {
+            let st = ACCT_STATE.lock();
+            assert_eq!(st.worker, WorkerState::Stopped);
+            assert_eq!(st.pid1_shutdown, None);
+            assert_eq!(st.retiring_targets, 0);
+        }
+
+        // 3. Target retirement accounting tracks out-of-lock destruction.
+        reset_test_state();
+        let drops = Arc::new(AtomicUsize::new(0));
+        let target = make_dummy_target(77, Some(Arc::clone(&drops)));
+        install_target_and_flush_previous(target, |_, _| Ok(64)).expect("enable");
+        let retired = {
+            let mut st = ACCT_STATE.lock();
+            let old = st.target.take();
+            st.retire_target(old)
+        };
+        assert_eq!(ACCT_STATE.lock().retiring_targets, 1);
+        assert_eq!(drops.load(Ordering::Acquire), 0);
+        drop(retired);
+        assert_eq!(ACCT_STATE.lock().retiring_targets, 0);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
     }
 }

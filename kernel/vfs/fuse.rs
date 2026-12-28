@@ -2970,6 +2970,26 @@ mod tests {
         assert_eq!(ram_file.stat().expect("stat after append").size, 64);
     }
 
+    mod acct_test_support {
+        extern crate std;
+        use core::sync::atomic::Ordering;
+
+        pub(super) struct AcctMutatorGuard {
+            pub(super) stop: std::sync::Arc<core::sync::atomic::AtomicBool>,
+            pub(super) handle: Option<std::thread::JoinHandle<()>>,
+        }
+
+        impl Drop for AcctMutatorGuard {
+            // lint-fallible-fn: INFALLIBLE-OK(hosted unit test unwind guard joining mutator thread)
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    let _ = h.join();
+                }
+            }
+        }
+    }
+
     #[test]
     // lint-fallible-fn: INFALLIBLE-OK(hosted unit test verifying non-blocking hung-FUSE rejection, zero-copyup OverlayFS validation, and atomic aligned append)
     fn test_acct_open_rejects_hung_fuse_avoids_overlay_copyup_and_appends_atomically() {
@@ -3111,9 +3131,46 @@ mod tests {
         );
         assert_eq!(ovl_handle.inode().stat().expect("ovl stat").size, 128);
 
-        // 3. Concurrent truncate/misalign vs atomic aligned append: whenever
-        // `append_write_aligned` succeeds, the record MUST land strictly on a
-        // 64-byte boundary (never at an unaligned offset).
+        // 3. Read-only mount/filesystem errno consistency: directories return
+        // `IsDir` (`EISDIR`) even on a read-only overlay/mount, and regular
+        // files on inherently read-only or read-only-mounted filesystems return
+        // `ReadOnly` (`EROFS`) rather than `PermDenied` (`EACCES`).
+        let _ = root_fs
+            .create(
+                &root_dir,
+                "ro_ovl",
+                FileMode::directory(0o755),
+                &crate::topology::write().setup(0, 0),
+            )
+            .expect("mkdir /ro_ovl");
+        let mut ro_lowers = mm::AdmittedVec::new(mm::HeapClass::Vfs);
+        ro_lowers
+            .try_push(crate::overlayfs::OverlayLayer::standalone(
+                Arc::clone(&lower_fs) as Arc<dyn FileSystem>,
+                lower_fs.root_inode(),
+            ))
+            .ok()
+            .expect("push ro lower");
+        let ro_ovl_fs =
+            crate::overlayfs::OverlayFs::try_new(ro_lowers, None, None).expect("ro overlayfs");
+        vfs.mount_in_namespace(root_ns, "/ro_ovl", ro_ovl_fs)
+            .expect("mount /ro_ovl");
+        let ctx_ro_dir = vfs.trusted_context(root_ns).expect("trusted ctx");
+        assert_eq!(
+            vfs.open_acct_target_with_context("/ro_ovl", ctx_ro_dir)
+                .err(),
+            Some(FsError::IsDir)
+        );
+        let ctx_ro_file = vfs.trusted_context(root_ns).expect("trusted ctx");
+        assert_eq!(
+            vfs.open_acct_target_with_context("/ro_ovl/aligned", ctx_ro_file)
+                .err(),
+            Some(FsError::ReadOnly)
+        );
+
+        // 4. Deterministic pre-phase + unwind-safe concurrent truncate vs
+        // atomic aligned append: verifies both aligned and misaligned outcomes
+        // occur and every successful append lands strictly on a 64-byte boundary.
         let race_inode = root_fs
             .create(
                 &root_dir,
@@ -3122,24 +3179,50 @@ mod tests {
                 &crate::topology::write().setup(0, 0),
             )
             .expect("race file");
+
+        // Deterministic pre-phase establishing both aligned and misaligned cases.
+        race_inode.truncate(64).expect("align truncate");
+        assert_eq!(
+            race_inode.append_write_aligned(&[0x99; 64], 64),
+            Ok((64, 128))
+        );
+        race_inode.truncate(33).expect("misalign truncate");
+        assert_eq!(
+            race_inode.append_write_aligned(&[0x99; 64], 64),
+            Err(FsError::Io)
+        );
+
         let stop = StdArc::new(core::sync::atomic::AtomicBool::new(false));
+        let mutator_ops = StdArc::new(core::sync::atomic::AtomicUsize::new(0));
+        let barrier = StdArc::new(std::sync::Barrier::new(2));
         let stop_t = StdArc::clone(&stop);
+        let ops_t = StdArc::clone(&mutator_ops);
+        let barrier_t = StdArc::clone(&barrier);
         let inode_t = Arc::clone(&race_inode);
-        let mutator = std::thread::spawn(move || {
-            let mut i = 0u32;
-            while !stop_t.load(Ordering::Acquire) {
-                if (i & 1) == 0 {
-                    let _ = inode_t.truncate(33);
-                } else {
-                    let _ = inode_t.truncate(64);
+        let mut guard = acct_test_support::AcctMutatorGuard {
+            stop: StdArc::clone(&stop),
+            handle: Some(std::thread::spawn(move || {
+                barrier_t.wait();
+                let mut i = 0u32;
+                while !stop_t.load(Ordering::Acquire) {
+                    let target = if (i & 1) == 0 { 33 } else { 64 };
+                    inode_t
+                        .truncate(target)
+                        .expect("concurrent truncate must succeed");
+                    i = i.wrapping_add(1);
+                    // lint-fetch-add: allow (test op counter)
+                    ops_t.fetch_add(1, Ordering::Release);
+                    std::thread::yield_now();
                 }
-                i = i.wrapping_add(1);
-                std::thread::yield_now();
-            }
-        });
+            })),
+        };
+        barrier.wait();
+
         let mut ok_count = 0usize;
         let mut eio_count = 0usize;
-        for _ in 0..400 {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut iter = 0usize;
+        while std::time::Instant::now() < deadline {
             match race_inode.append_write_aligned(&[0x99; 64], 64) {
                 Ok((n, end_off)) => {
                     assert_eq!(n, 64);
@@ -3156,11 +3239,39 @@ mod tests {
                 }
                 Err(other) => panic!("unexpected aligned append error: {:?}", other),
             }
-            std::thread::yield_now();
+            iter += 1;
+            if iter >= 200
+                && ok_count > 0
+                && eio_count > 0
+                && mutator_ops.load(Ordering::Acquire) >= 20
+            {
+                break;
+            }
+            if (iter & 31) == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            } else {
+                std::thread::yield_now();
+            }
         }
-        stop.store(true, Ordering::Release);
-        mutator.join().expect("mutator join");
-        assert!(ok_count + eio_count == 400);
+        guard.stop.store(true, Ordering::Release);
+        guard
+            .handle
+            .take()
+            .expect("mutator handle")
+            .join()
+            .expect("mutator join");
+        assert!(
+            mutator_ops.load(Ordering::Acquire) >= 20,
+            "mutator must complete meaningful concurrent truncations"
+        );
+        assert!(
+            ok_count > 0,
+            "expected at least one concurrent aligned append"
+        );
+        assert!(
+            eio_count > 0,
+            "expected at least one concurrent EIO rejection"
+        );
     }
 
     #[test]

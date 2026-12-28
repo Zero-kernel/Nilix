@@ -5867,12 +5867,20 @@ impl Inode for RamFsInode {
         self.append_write_inner(data, self.direct_io_align(), None)
     }
 
-    fn check_acct_appendable(&self) -> Result<(), FsError> {
+    fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {
         if let Some(ref seal_lock) = self.memfd_seals {
             let seals = seal_lock.lock().seals;
-            if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE) != 0 {
+            if seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_GROW) != 0 {
                 return Err(FsError::PermDenied);
             }
+        }
+        let NodeKind::File { state: state_lock } = &self.kind else {
+            return Err(FsError::PermDenied);
+        };
+        let cur_len = state_lock.read().len();
+        let required = cur_len.checked_add(record_len).ok_or(FsError::Invalid)?;
+        if required > i64::MAX as u64 {
+            return Err(FsError::Invalid);
         }
         Ok(())
     }

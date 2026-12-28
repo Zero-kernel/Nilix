@@ -7555,14 +7555,18 @@ impl Vfs {
                     Self::landlock_open_access(flags, resolved.inode.is_dir()),
                     false,
                 )?;
-                // Reject unsupported / userspace-blocking filesystems BEFORE
-                // any writable open or OverlayFS copy-up.
-                if !resolved.mount.fs.supports_acct_target()
-                    || resolved.mount.fs.is_userspace_blocking()
+                // 1. Reject userspace-blocking filesystems immediately BEFORE
+                // any metadata/open RPC or OverlayFS copy-up.
+                if resolved.mount.fs.is_userspace_blocking()
                     || crate::manager::is_userspace_backed_inode(resolved.inode.as_ref())
                 {
                     return Err(FsError::PermDenied);
                 }
+                // 2. For safe kernel-backed filesystems, check directory type
+                // (`EISDIR`), regular-file type (`EACCES`), and read-only
+                // mount/backing state (`EROFS`) before storage-capability
+                // policy (`EACCES`) so read-only mounts and directories return
+                // Linux-consistent errnos regardless of initial mount vs remount.
                 let stat = resolved.inode.stat()?;
                 if stat.mode.is_dir() {
                     return Err(FsError::IsDir);
@@ -7570,8 +7574,11 @@ impl Vfs {
                 if !stat.mode.is_file() {
                     return Err(FsError::PermDenied);
                 }
-                if resolved.mount.is_readonly() {
+                if resolved.mount.is_readonly() || resolved.mount.fs.is_inherently_readonly() {
                     return Err(FsError::ReadOnly);
+                }
+                if !resolved.mount.fs.supports_acct_target() {
+                    return Err(FsError::PermDenied);
                 }
                 if !context.permits_on_mount(&resolved.mount, &stat, false, true, false) {
                     return Err(FsError::PermDenied);
@@ -7588,7 +7595,7 @@ impl Vfs {
                 if crate::traits::inode_is_write_blocked(resolved.inode.as_ref()) {
                     return Err(FsError::Busy);
                 }
-                resolved.inode.check_acct_appendable()?;
+                resolved.inode.check_acct_appendable(64)?;
                 if !stat.size.is_multiple_of(64) {
                     return Err(FsError::Io);
                 }
@@ -7599,6 +7606,16 @@ impl Vfs {
             return Err(FsError::Again);
         };
 
+        let notify_info = if kernel_core::fs_notify::has_active_watches() {
+            Some((
+                resolved.inode.fs_id(),
+                resolved.mount.id,
+                resolved.inode.ino(),
+                crate::traits::make_fanotify_object(&resolved.mount, &resolved.inode),
+            ))
+        } else {
+            None
+        };
         let prepared = prepared
             .with_writer_guard(Some(writer_guard))
             .bind_mount_only_owned(resolved.mount);
@@ -7608,6 +7625,18 @@ impl Vfs {
             .downcast_ref::<FileHandle>()
             .ok_or(FsError::PermDenied)?;
         crate::manager::validate_acct_file_handle_fs_err(handle)?;
+        if let Some((fs_id, mount_id, ino, obj)) = notify_info {
+            kernel_core::fs_notify::emit_vfs_event_with_object(
+                fs_id,
+                mount_id,
+                ino,
+                None,
+                kernel_core::fs_notify::IN_OPEN,
+                0,
+                None,
+                obj,
+            );
+        }
         Ok(fd)
     }
     pub fn open_trusted(

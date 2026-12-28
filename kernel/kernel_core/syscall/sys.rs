@@ -778,7 +778,11 @@ fn caller_has_root_cap_any(caps: &[u32]) -> Result<bool, SyscallError> {
     }
     let creds_arc = proc.shared_credentials();
     let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-    Ok(caps.iter().any(|&c| creds.has_cap(c)))
+    let ok = caps.iter().any(|&c| creds.has_cap(c));
+    if ok {
+        proc.thread_group.mark_acct_su();
+    }
+    Ok(ok)
 }
 
 /// sys_uname - 获取系统信息

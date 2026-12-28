@@ -49,13 +49,12 @@ pub(crate) fn is_userspace_backed_inode(inode: &dyn Inode) -> bool {
 
 /// Validate that an already-opened [`crate::traits::FileHandle`] is a writable
 /// regular file on a kernel-backed (non-userspace-blocking) storage filesystem
-/// suitable for BSD process accounting (`acct(2)`), appendable, and aligned to
-/// 64-byte `struct acct_v3` record boundaries.
+/// suitable for BSD process accounting (`acct(2)`), appendable for another
+/// 64-byte record, and aligned to 64-byte `struct acct_v3` record boundaries.
 pub(crate) fn validate_acct_file_handle_fs_err(
     handle: &crate::traits::FileHandle,
 ) -> Result<(), FsError> {
-    if !handle.filesystem().supports_acct_target()
-        || handle.filesystem().is_userspace_blocking()
+    if handle.filesystem().is_userspace_blocking()
         || is_userspace_backed_inode(handle.inode().as_ref())
     {
         return Err(FsError::PermDenied);
@@ -67,17 +66,26 @@ pub(crate) fn validate_acct_file_handle_fs_err(
     if !st.mode.is_file() {
         return Err(FsError::PermDenied);
     }
+    if handle.filesystem().is_inherently_readonly()
+        || handle.pinned_mount().is_some_and(|m| m.is_readonly())
+    {
+        return Err(FsError::ReadOnly);
+    }
+    if !handle.filesystem().supports_acct_target() {
+        return Err(FsError::PermDenied);
+    }
     if crate::traits::inode_is_write_blocked(handle.inode().as_ref()) {
         return Err(FsError::Busy);
     }
-    handle.inode().check_acct_appendable()?;
+    handle.inode().check_acct_appendable(64)?;
     if !st.size.is_multiple_of(64) {
         return Err(FsError::Io);
     }
     Ok(())
 }
 
-/// Syscall-error wrapper around [`validate_acct_file_handle_fs_err`].
+/// Test helper wrapping [`validate_acct_file_handle_fs_err`] in `SyscallError`.
+#[cfg(test)]
 pub(crate) fn validate_acct_file_handle(
     handle: &crate::traits::FileHandle,
 ) -> Result<(), SyscallError> {

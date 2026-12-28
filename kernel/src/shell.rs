@@ -720,19 +720,24 @@ pub fn init_and_run() -> ! {
     }
 }
 
-/// Orderly shutdown coordinator invoked from the BSP idle/shell loop (ACPI
-/// power-button events and Ring-0 `reboot` / `poweroff` commands).
-///
-/// Closes BSD process-accounting admission, cooperatively waits for the live
-/// sleepable `kacctd` worker (when running) to drain all admitted records,
-/// release the accounting target FD, and synchronize mounted filesystems, then
-/// disables graphics mode and triggers hardware reboot or power-off.
-fn orderly_idle_shutdown(reboot: bool) -> ! {
-    kernel_core::acct::shutdown_acct_and_vfs_from_idle_context();
+/// Final hardware reboot / power-off action executed strictly after accounting
+/// drain and VFS shutdown synchronization complete.
+fn finish_hardware_shutdown(reboot: bool) -> ! {
     drivers::framebuffer::set_graphics_mode(false);
     if reboot {
         arch::reboot();
     } else {
         arch::shutdown();
     }
+}
+
+/// Orderly shutdown coordinator invoked from the BSP idle/shell loop (ACPI
+/// power-button events and Ring-0 `reboot` / `poweroff` commands).
+///
+/// Closes BSD process-accounting admission and transfers ownership of the full
+/// terminal shutdown (drain, descriptor release, VFS shutdown sync, and final
+/// hardware reboot/power-off) to the live sleepable `kacctd` worker when
+/// active, or executes inline when no worker was ever started.
+fn orderly_idle_shutdown(reboot: bool) -> ! {
+    kernel_core::acct::execute_idle_shutdown_and_halt(reboot, finish_hardware_shutdown);
 }

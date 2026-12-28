@@ -19398,6 +19398,17 @@ impl FileSystem for Ext2Fs {
         !self.dev.is_read_only()
     }
 
+    fn max_acct_file_size(&self) -> u64 {
+        let tree_max = self
+            .tree_block_limit()
+            .saturating_mul(u64::from(self.block_size));
+        if (self.superblock.read().feature_ro_compat & EXT2_FEATURE_RO_COMPAT_LARGE_FILE) == 0 {
+            tree_max.min(i32::MAX as u64)
+        } else {
+            tree_max.min(i64::MAX as u64)
+        }
+    }
+
     fn supports_file_handle_export(&self, _inode: &Arc<dyn Inode>) -> bool {
         true
     }
@@ -25546,19 +25557,25 @@ impl Inode for Ext2Inode {
         self.write_buffered_mutation(Ext2WriteMode::AppendAligned(align), data)
     }
 
-    fn check_acct_appendable(&self) -> Result<(), FsError> {
+    fn check_acct_appendable(&self, record_len: u64) -> Result<(), FsError> {
         let fs = self.fs.upgrade().ok_or(FsError::Io)?;
         fs.ensure_io_healthy()?;
         if fs.dev.is_read_only() {
             return Err(FsError::ReadOnly);
         }
-        let flags = self.raw.read().flags;
-        if (flags & EXT2_IMMUTABLE_FL) != 0 {
+        let raw = self.raw.read();
+        if (raw.flags & EXT2_IMMUTABLE_FL) != 0 {
             return Err(FsError::PermDenied);
         }
-        if (flags & EXT2_UNSUPPORTED_WRITE_LAYOUT_FL) != 0 {
+        if (raw.flags & EXT2_UNSUPPORTED_WRITE_LAYOUT_FL) != 0 {
             return Err(FsError::NotSupported);
         }
+        let end = self
+            .size
+            .load(Ordering::Acquire)
+            .checked_add(record_len)
+            .ok_or(FsError::Invalid)?;
+        fs.check_tree_size(&raw, end)?;
         Ok(())
     }
 
