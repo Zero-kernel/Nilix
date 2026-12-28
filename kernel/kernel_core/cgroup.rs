@@ -9397,7 +9397,7 @@ fn on_oom_kill_event_for_origin(origin: CgroupArc, victim_pid: usize, exit_code:
                                     &mut proc, exit_code, now_tick,
                                 );
                                 if p != crate::process::FatalExitPost::None {
-                                    proc.group_fatal = true;
+                                    crate::process::record_deferred_sigkill_locked(&mut proc);
                                 }
                                 p
                             }

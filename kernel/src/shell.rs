@@ -211,11 +211,9 @@ impl Shell {
         while self.running.load(Ordering::Acquire) {
             if arch::acpi::poll_acpi_power_button() {
                 klog_always!(
-                    "[ACPI] Power button pressed — syncing filesystems and powering off..."
+                    "[ACPI] Power button pressed — draining accounting, syncing filesystems and powering off..."
                 );
-                kernel_core::syscall::invoke_vfs_shutdown_sync();
-                drivers::framebuffer::set_graphics_mode(false);
-                arch::shutdown();
+                orderly_idle_shutdown(false);
             }
             // C3 repair 3 (#90): the BSP's wait sequence before the pass.
             let snapshot = kernel_core::wait_kick::snapshot();
@@ -446,12 +444,12 @@ impl Shell {
 
     fn cmd_reboot(&self) {
         klog_always!("Rebooting system...");
-        arch::reboot();
+        orderly_idle_shutdown(true);
     }
 
     fn cmd_poweroff(&self) {
         klog_always!("Powering off system...");
-        arch::shutdown();
+        orderly_idle_shutdown(false);
     }
 
     fn cmd_pwd(&self) {
@@ -699,10 +697,10 @@ pub fn init_and_run() -> ! {
     // If shell exits, return to idle loop
     loop {
         if arch::acpi::poll_acpi_power_button() {
-            klog_always!("[ACPI] Power button pressed — syncing filesystems and powering off...");
-            kernel_core::syscall::invoke_vfs_shutdown_sync();
-            drivers::framebuffer::set_graphics_mode(false);
-            arch::shutdown();
+            klog_always!(
+                "[ACPI] Power button pressed — draining accounting, syncing filesystems and powering off..."
+            );
+            orderly_idle_shutdown(false);
         }
         let snapshot = kernel_core::wait_kick::snapshot();
         kernel_core::reschedule_if_needed();
@@ -720,4 +718,26 @@ pub fn init_and_run() -> ! {
         );
         arch::smp::clear_cpu_idle_helper(this_cpu);
     }
+}
+
+/// Final hardware reboot / power-off action executed strictly after accounting
+/// drain and VFS shutdown synchronization complete.
+fn finish_hardware_shutdown(reboot: bool) -> ! {
+    drivers::framebuffer::set_graphics_mode(false);
+    if reboot {
+        arch::reboot();
+    } else {
+        arch::shutdown();
+    }
+}
+
+/// Orderly shutdown coordinator invoked from the BSP idle/shell loop (ACPI
+/// power-button events and Ring-0 `reboot` / `poweroff` commands).
+///
+/// Closes BSD process-accounting admission and transfers ownership of the full
+/// terminal shutdown (drain, descriptor release, VFS shutdown sync, and final
+/// hardware reboot/power-off) to the live sleepable `kacctd` worker when
+/// active, or executes inline when no worker was ever started.
+fn orderly_idle_shutdown(reboot: bool) -> ! {
+    kernel_core::acct::execute_idle_shutdown_and_halt(reboot, finish_hardware_shutdown);
 }

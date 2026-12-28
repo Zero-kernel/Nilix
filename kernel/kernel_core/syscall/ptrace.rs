@@ -2935,8 +2935,18 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
         PostWait::JobStop(gen, stop_sig, seq) => {
             let _ = crate::process::propagate_group_job_control(pid, false, Some(seq));
             crate::process::notify_parent_of_job_control_event(pid, true, stop_sig);
-            crate::process::wait_for_job_control_resume(pid, gen);
-            WaitPtraceAction::ContinueWait
+            // In-wait callers (e.g. `epoll_wait`, pipe/socket waits) own transient
+            // guards and admitted `HeapClass::BlockingIo` buffers on the syscall
+            // stack, so defer fatal termination back to syscall return instead of
+            // halting directly inside the stop barrier.
+            crate::process::wait_for_job_control_resume_opts(pid, gen, true);
+            if crate::process::has_pending_process_exit(pid)
+                || crate::process::wait_should_abort(pid)
+            {
+                WaitPtraceAction::AbortToSyscallExit
+            } else {
+                WaitPtraceAction::ContinueWait
+            }
         }
     }
 }
@@ -4294,11 +4304,8 @@ pub(crate) fn prepare_child_ptrace_auto_attach(
                     child.ptrace_siginfo_uid_pending = false;
                     dec_active_ptrace_count();
                     if (options as u64 & PTRACE_O_EXITKILL) != 0 {
-                        child.group_fatal = true;
-                        child.term_sig = Signal::SIGKILL.as_u8();
-                        let _ = crate::process::request_process_exit_locked(
+                        let _ = crate::process::request_deferred_sigkill_locked(
                             &mut child,
-                            128 + 9,
                             crate::get_ticks(),
                         );
                     }
@@ -4523,7 +4530,7 @@ pub fn handle_ptrace_first_user_entry_stop(
         }
     }
     if let Some(code) = fatal_kill {
-        crate::process::terminate_self_and_halt(pid, code);
+        crate::process::terminate_pending_exit_and_halt(pid, code);
     }
     if let Some(creds_arc) = refresh_creds {
         let ruid = creds_arc.begin_authorization().read().uid;
@@ -4538,7 +4545,7 @@ pub fn handle_ptrace_first_user_entry_stop(
 
     match park_ring3_interrupt_stop(frame, rip, rflags, Ring3TrapKind::TimerIrq, false) {
         PtraceTrapOutcome::Fatal(p, code) => {
-            crate::process::terminate_self_and_halt(p, code);
+            crate::process::terminate_pending_exit_and_halt(p, code);
         }
         PtraceTrapOutcome::ResumedWithHandler => {
             let mut fpu_state = if let Some(proc_arc) = get_process(pid) {
@@ -4588,7 +4595,7 @@ pub fn handle_ptrace_first_user_entry_stop(
         }
     });
     if let Some(code) = post_fatal {
-        crate::process::terminate_self_and_halt(pid, code);
+        crate::process::terminate_pending_exit_and_halt(pid, code);
     }
 }
 
@@ -6024,13 +6031,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     t.ptrace_injected_sig = None;
                     t.ptrace_injected_siginfo = None;
                     t.ptrace_deferred_sig = None;
-                    t.group_fatal = true;
-                    t.term_sig = Signal::SIGKILL.as_u8();
-                    fatal = crate::process::request_process_exit_locked(
-                        &mut t,
-                        128 + 9,
-                        crate::get_ticks(),
-                    );
+                    fatal =
+                        crate::process::request_deferred_sigkill_locked(&mut t, crate::get_ticks());
                 }
                 let mut queued_interrupt = false;
                 if is_detach {
@@ -6128,13 +6130,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_injected_sig = None;
                 t.ptrace_injected_siginfo = None;
                 t.ptrace_deferred_sig = None;
-                t.group_fatal = true;
-                t.term_sig = Signal::SIGKILL.as_u8();
-                let fatal = crate::process::request_process_exit_locked(
-                    &mut t,
-                    128 + 9,
-                    crate::get_ticks(),
-                );
+                let fatal =
+                    crate::process::request_deferred_sigkill_locked(&mut t, crate::get_ticks());
                 let kick = crate::process::resume_ptrace_stop_locked(&mut t, t_pid, t_gen);
                 (kick, fatal)
             };
@@ -9241,5 +9238,140 @@ mod ptrace_tests {
             !cpu_local::current_cpu().has_syscall_iretq_pending(),
             "Ok(None) must clear per-CPU syscall_iretq_pending"
         );
+    }
+
+    #[test]
+    fn in_wait_ptrace_job_stop_fatal_abort_unwinds_epoll_waiter_and_blocking_io_admission() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use mm::heap_admission::{set_current_owner, HeapOwner};
+        use mm::HeapClass;
+
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _epoll_lock = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct OwnerGuard;
+        impl Drop for OwnerGuard {
+            fn drop(&mut self) {
+                set_current_owner(None);
+            }
+        }
+        struct CurrentPidGuard(Option<ProcessId>);
+        impl Drop for CurrentPidGuard {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.0);
+            }
+        }
+        struct JobStopHookGuard(usize);
+        impl Drop for JobStopHookGuard {
+            fn drop(&mut self) {
+                let _ = crate::process::swap_job_stop_hook_for_test(self.0);
+            }
+        }
+        struct EmergencyPidGuard {
+            pid: ProcessId,
+            was_set: bool,
+        }
+        impl Drop for EmergencyPidGuard {
+            fn drop(&mut self) {
+                if !self.was_set {
+                    crate::process::unregister_emergency_alloc_pid(self.pid);
+                }
+            }
+        }
+        struct OwnedSlotGuard(ProcessId);
+        impl Drop for OwnedSlotGuard {
+            fn drop(&mut self) {
+                let taken = {
+                    let mut table = crate::process::PROCESS_TABLE.lock();
+                    table.get_mut(self.0).and_then(Option::take)
+                };
+                drop(taken);
+            }
+        }
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        // Install slot and emergency-bitmap cleanup guards IMMEDIATELY so any
+        // subsequent allocation failure cannot strand the reserved slot.
+        let _slot_guard = OwnedSlotGuard(pid);
+        let _emerg_guard = EmergencyPidGuard {
+            pid,
+            was_set: crate::process::is_emergency_alloc_pid(pid),
+        };
+        let task = remote_vm_task(pid);
+        {
+            let mut p = task.lock();
+            p.ptrace_injected_sig = Some(Signal::SIGSTOP);
+        }
+        let prev_placeholder = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[pid].replace(Arc::clone(&task))
+        };
+        drop(prev_placeholder);
+        let _pid_guard = CurrentPidGuard(current_pid());
+        crate::process::set_current_pid(Some(pid));
+
+        // Hook `notify_job_stopped` to inject a fatal SIGKILL when the task
+        // enters the job-control stop barrier inside `finish_wait_after_ptrace_resume`.
+        static TARGET_PID: AtomicUsize = AtomicUsize::new(0);
+        static FIRED: AtomicBool = AtomicBool::new(false);
+        fn inject_sigkill_on_job_stop(stopped_pid: ProcessId) {
+            if stopped_pid == TARGET_PID.load(Ordering::Acquire)
+                && !FIRED.swap(true, Ordering::AcqRel)
+            {
+                if let Some(proc_arc) = get_process(stopped_pid) {
+                    let mut p = proc_arc.lock();
+                    let _ = crate::process::request_deferred_sigkill_locked(&mut p, 1);
+                }
+            }
+        }
+        TARGET_PID.store(pid, Ordering::Release);
+        FIRED.store(false, Ordering::Release);
+        let prev_hook = crate::process::swap_job_stop_hook_for_test(
+            inject_sigkill_on_job_stop as *const () as usize,
+        );
+        let _hook_guard = JobStopHookGuard(prev_hook);
+
+        let owner = HeapOwner::try_new().expect("private heap owner");
+        set_current_owner(Some(Arc::clone(&owner)));
+        let _owner_guard = OwnerGuard;
+        assert!(owner.is_empty());
+
+        let waiters_before = crate::wait_key::active_epoll_waiters_for_test();
+        let action = {
+            let _buf = crate::syscall::helpers::try_admitted_vec::<u64>(HeapClass::BlockingIo, 64)
+                .expect("admitted BlockingIo buffer");
+            let _waiter_guard = crate::wait_key::enter_epoll_wait();
+            assert!(!owner.is_empty(), "BlockingIo admission must be active");
+            assert_eq!(
+                crate::wait_key::active_epoll_waiters_for_test(),
+                waiters_before + 1
+            );
+            finish_wait_after_ptrace_resume(pid)
+        };
+
+        assert!(
+            matches!(action, WaitPtraceAction::AbortToSyscallExit),
+            "fatal SIGKILL during in-wait ptrace job-control stop must unwind to syscall exit"
+        );
+        assert!(FIRED.load(Ordering::Acquire));
+        assert_eq!(
+            crate::wait_key::active_epoll_waiters_for_test(),
+            waiters_before,
+            "EpollWaiterGuard must drop and restore ACTIVE_EPOLL_WAITERS"
+        );
+        assert!(
+            owner.is_empty(),
+            "admitted HeapClass::BlockingIo buffer must drop and release admission"
+        );
+        assert!(
+            crate::process::has_pending_process_exit(pid),
+            "pending fatal exit must remain queued for syscall-return consumption"
+        );
+        assert_eq!(
+            crate::process::take_pending_process_exit(pid),
+            Some(128 + 9)
+        );
+        assert_eq!(task.lock().thread_group.coredump_outcome(), (9, false));
     }
 }

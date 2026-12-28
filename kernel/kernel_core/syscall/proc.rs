@@ -17,10 +17,16 @@ pub(super) fn sys_exit(exit_code: i32) -> SyscallResult {
         // Removed duplicate hook_task_exit() call.
         // terminate_process() is the sole call site for the LSM exit hook,
         // preventing double-fire in audit logs.
-        // Keep PID 1 completion oracles and abnormal exits always
-        // logged; downgrade routine non-init clean exits to Debug to eliminate
-        // IRQ-masked global serial spinlock contention on thread-churn bursts.
-        if crate::process::should_klog_process_exit_always(pid, exit_code) {
+        // Keep abnormal exits always logged; downgrade routine non-init clean
+        // exits to Debug to eliminate IRQ-masked global serial spinlock
+        // contention on thread-churn bursts.
+        // For PID 1, always use a non-canonical diagnostic here so
+        // `terminate_process()`'s last-live `is_pid1_group_exit` branch is the
+        // sole emitter of `Process 1 terminated with exit code <N>` matching
+        // `CI-EXIT pid=1 code=<N>` regardless of multithreaded SMP exit order.
+        if pid == 1 {
+            klog!(Debug, "Thread group 1 leader called exit({})", exit_code);
+        } else if crate::process::should_klog_process_exit_always(pid, exit_code) {
             klog_always!("Process {} exited with code {}", pid, exit_code);
         } else {
             klog!(Debug, "Process {} exited with code {}", pid, exit_code);
@@ -4293,17 +4299,20 @@ impl WaitEventKind {
 /// `claim_group_exit_report_locked`).
 #[inline]
 fn zombie_wait_event_locked(child: &crate::process::Process) -> WaitEventKind {
-    if child.term_sig != 0 {
-        return WaitEventKind::Signaled {
-            sig: child.term_sig,
-            dumped: child.core_dumped,
-        };
-    }
+    // Prefer an established group-fatal outcome (from any member's fatal signal
+    // or core dump) over an earlier non-group-fatal thread-only leader signal
+    // (e.g. `SECCOMP_RET_KILL_THREAD` followed by a sibling's group-fatal SIGSEGV).
     let (grp_sig, grp_dumped) = child.thread_group.coredump_outcome();
     if grp_sig != 0 {
         return WaitEventKind::Signaled {
             sig: grp_sig as u8,
             dumped: grp_dumped,
+        };
+    }
+    if child.term_sig != 0 {
+        return WaitEventKind::Signaled {
+            sig: child.term_sig,
+            dumped: child.core_dumped,
         };
     }
     WaitEventKind::Exited(child.exit_code.unwrap_or(0))
@@ -7848,8 +7857,10 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
     let mut inner_err = None;
     let mut aborted_plan = None;
     let mut changed = false;
+    let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
+        let had_cap = creds.has_cap(crate::process::CAP_SETUID);
         match apply_accounted_uid(
             creds,
             &user_ns,
@@ -7860,13 +7871,17 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
         ) {
             Ok((true, displaced)) => {
                 changed = true;
+                used_priv = had_cap;
                 let new = creds.local_uids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(displaced))
             }
-            Ok((false, displaced)) => Ok(crate::process::CredentialMutation::Unchanged(displaced)),
+            Ok((false, displaced)) => {
+                used_priv = had_cap;
+                Ok(crate::process::CredentialMutation::Unchanged(displaced))
+            }
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
@@ -7877,6 +7892,9 @@ pub(super) fn sys_setuid(uid: u32) -> SyscallResult {
     match res {
         Ok(displaced) => {
             drop(displaced);
+            if used_priv {
+                crate::process::mark_current_acct_su();
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -7899,18 +7917,24 @@ pub(super) fn sys_setgid(gid: u32) -> SyscallResult {
     validate_mapped_gid(&user_ns, gid)?;
     let mut inner_err = None;
     let mut changed = false;
+    let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_gids(&user_ns);
+        let had_cap = creds.has_cap(crate::process::CAP_SETGID);
         match apply_setgid_locked(creds, &user_ns, gid) {
             Ok(true) => {
                 changed = true;
+                used_priv = had_cap;
                 let new = creds.local_gids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(()))
             }
-            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+            Ok(false) => {
+                used_priv = had_cap;
+                Ok(crate::process::CredentialMutation::Unchanged(()))
+            }
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
@@ -7919,6 +7943,9 @@ pub(super) fn sys_setgid(gid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
+            if used_priv {
+                crate::process::mark_current_acct_su();
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -7940,8 +7967,12 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
     let mut inner_err = None;
     let mut aborted_plan = None;
     let mut changed = false;
+    let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
+        let unpriv_ok = (ruid == u32::MAX || ruid == old[0] || ruid == old[1])
+            && (euid == u32::MAX || euid == old[0] || euid == old[1] || euid == old[2]);
+        let needs_priv = !unpriv_ok && creds.has_cap(crate::process::CAP_SETUID);
         match apply_accounted_uid(
             creds,
             &user_ns,
@@ -7952,13 +7983,17 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
         ) {
             Ok((true, displaced)) => {
                 changed = true;
+                used_priv = needs_priv;
                 let new = creds.local_uids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(displaced))
             }
-            Ok((false, displaced)) => Ok(crate::process::CredentialMutation::Unchanged(displaced)),
+            Ok((false, displaced)) => {
+                used_priv = needs_priv;
+                Ok(crate::process::CredentialMutation::Unchanged(displaced))
+            }
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
@@ -7969,6 +8004,9 @@ pub(super) fn sys_setreuid(ruid: u32, euid: u32) -> SyscallResult {
     match res {
         Ok(displaced) => {
             drop(displaced);
+            if used_priv {
+                crate::process::mark_current_acct_su();
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -7989,18 +8027,26 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
     validate_mapped_gid(&user_ns, egid)?;
     let mut inner_err = None;
     let mut changed = false;
+    let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_gids(&user_ns);
+        let unpriv_ok = (rgid == u32::MAX || rgid == old[0] || rgid == old[1])
+            && (egid == u32::MAX || egid == old[0] || egid == old[1] || egid == old[2]);
+        let needs_priv = !unpriv_ok && creds.has_cap(crate::process::CAP_SETGID);
         match apply_setregid_locked(creds, &user_ns, rgid, egid) {
             Ok(true) => {
                 changed = true;
+                used_priv = needs_priv;
                 let new = creds.local_gids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(()))
             }
-            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+            Ok(false) => {
+                used_priv = needs_priv;
+                Ok(crate::process::CredentialMutation::Unchanged(()))
+            }
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
@@ -8009,6 +8055,9 @@ pub(super) fn sys_setregid(rgid: u32, egid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
+            if used_priv {
+                crate::process::mark_current_acct_su();
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -8034,8 +8083,13 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
     let mut inner_err = None;
     let mut aborted_plan = None;
     let mut changed = false;
+    let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_uids(&user_ns);
+        let unpriv_ok = [ruid, euid, suid]
+            .iter()
+            .all(|&v| v == u32::MAX || v == old[0] || v == old[1] || v == old[2]);
+        let needs_priv = !unpriv_ok && creds.has_cap(crate::process::CAP_SETUID);
         match apply_accounted_uid(
             creds,
             &user_ns,
@@ -8046,13 +8100,17 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
         ) {
             Ok((true, displaced)) => {
                 changed = true;
+                used_priv = needs_priv;
                 let new = creds.local_uids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(displaced))
             }
-            Ok((false, displaced)) => Ok(crate::process::CredentialMutation::Unchanged(displaced)),
+            Ok((false, displaced)) => {
+                used_priv = needs_priv;
+                Ok(crate::process::CredentialMutation::Unchanged(displaced))
+            }
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
@@ -8063,6 +8121,9 @@ pub(super) fn sys_setresuid(ruid: u32, euid: u32, suid: u32) -> SyscallResult {
     match res {
         Ok(displaced) => {
             drop(displaced);
+            if used_priv {
+                crate::process::mark_current_acct_su();
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -8110,18 +8171,27 @@ pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
     validate_mapped_gid(&user_ns, sgid)?;
     let mut inner_err = None;
     let mut changed = false;
+    let mut used_priv = false;
     let res = shared.mutate(|creds| {
         let old = creds.local_gids(&user_ns);
+        let unpriv_ok = [rgid, egid, sgid]
+            .iter()
+            .all(|&v| v == u32::MAX || v == old[0] || v == old[1] || v == old[2]);
+        let needs_priv = !unpriv_ok && creds.has_cap(crate::process::CAP_SETGID);
         match apply_setresgid_locked(creds, &user_ns, rgid, egid, sgid) {
             Ok(true) => {
                 changed = true;
+                used_priv = needs_priv;
                 let new = creds.local_gids(&user_ns);
                 if (new[1], new[3]) != (old[1], old[3]) {
                     mm_arc.lock().dumpable = false;
                 }
                 Ok(crate::process::CredentialMutation::Changed(()))
             }
-            Ok(false) => Ok(crate::process::CredentialMutation::Unchanged(())),
+            Ok(false) => {
+                used_priv = needs_priv;
+                Ok(crate::process::CredentialMutation::Unchanged(()))
+            }
             Err(e) => {
                 inner_err = Some(e);
                 Err(crate::process::CredentialsError::PermissionDenied)
@@ -8130,6 +8200,9 @@ pub(super) fn sys_setresgid(rgid: u32, egid: u32, sgid: u32) -> SyscallResult {
     });
     match res {
         Ok(()) => {
+            if used_priv {
+                crate::process::mark_current_acct_su();
+            }
             if changed {
                 crate::process::bump_syscall_slow_event_seq();
             }
@@ -8184,11 +8257,14 @@ pub(super) fn sys_setfsuid(fsuid: u32) -> SyscallResult {
     let (shared, mm_arc, user_ns, _) = current_creds_and_mm()?;
     let effective_allowed = lsm_allowed && user_ns.map_uid_from_ns(fsuid).is_some();
     let mut did_change = false;
+    let mut used_priv = false;
     let prev = shared
         .mutate(|creds| {
+            let had_cap = effective_allowed && creds.has_cap(crate::process::CAP_SETUID);
             let (old, changed) = apply_setfsuid_locked(creds, &user_ns, fsuid, effective_allowed);
             if changed {
                 did_change = true;
+                used_priv = had_cap;
                 mm_arc.lock().dumpable = false;
             }
             Ok(if changed {
@@ -8198,6 +8274,9 @@ pub(super) fn sys_setfsuid(fsuid: u32) -> SyscallResult {
             })
         })
         .map_err(creds_err_to_syscall)?;
+    if used_priv {
+        crate::process::mark_current_acct_su();
+    }
     if did_change {
         crate::process::bump_syscall_slow_event_seq();
     }
@@ -8226,11 +8305,14 @@ pub(super) fn sys_setfsgid(fsgid: u32) -> SyscallResult {
     let (shared, mm_arc, user_ns, _) = current_creds_and_mm()?;
     let effective_allowed = lsm_allowed && user_ns.map_gid_from_ns(fsgid).is_some();
     let mut did_change = false;
+    let mut used_priv = false;
     let prev = shared
         .mutate(|creds| {
+            let had_cap = effective_allowed && creds.has_cap(crate::process::CAP_SETGID);
             let (old, changed) = apply_setfsgid_locked(creds, &user_ns, fsgid, effective_allowed);
             if changed {
                 did_change = true;
+                used_priv = had_cap;
                 mm_arc.lock().dumpable = false;
             }
             Ok(if changed {
@@ -8240,6 +8322,9 @@ pub(super) fn sys_setfsgid(fsgid: u32) -> SyscallResult {
             })
         })
         .map_err(creds_err_to_syscall)?;
+    if used_priv {
+        crate::process::mark_current_acct_su();
+    }
     if did_change {
         crate::process::bump_syscall_slow_event_seq();
     }
@@ -8415,6 +8500,7 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
                         && has_cap_setgid
                         && c.supplementary_groups.is_empty()
                     {
+                        proc.thread_group.mark_acct_su();
                         return Some(Ok(0));
                     }
                 }
@@ -8427,6 +8513,7 @@ pub(super) fn sys_setgroups(size: usize, list: *const u32) -> SyscallResult {
         }
     }
     crate::process::set_current_supplementary_groups(gids_slice).map_err(creds_err_to_syscall)?;
+    crate::process::mark_current_acct_su();
     crate::process::bump_syscall_slow_event_seq();
     Ok(0)
 }

@@ -3445,13 +3445,13 @@ pub(super) fn finish_signal_tail_step(
             SignalTailStep::Done | SignalTailStep::ExecHandoff => return false,
             SignalTailStep::Exit(exit_code) => {
                 drop(proc_arc);
-                terminate_self_and_halt(pid, exit_code);
+                crate::process::terminate_pending_exit_and_halt(pid, exit_code);
             }
             SignalTailStep::PendingKill => {
                 // The PCB reference must not outlive the abandoned stack.
                 drop(proc_arc);
                 if let Some(code) = crate::process::take_pending_process_exit(pid) {
-                    terminate_self_and_halt(pid, code);
+                    crate::process::terminate_pending_exit_and_halt(pid, code);
                 }
                 poll_restore_sigmask_tail(pid);
                 return false;
@@ -3525,7 +3525,7 @@ pub(super) fn finish_signal_tail_step(
                         return false;
                     }
                     super::ptrace::PtraceSignalDecision::Fatal(exit_code) => {
-                        terminate_self_and_halt(pid, exit_code);
+                        crate::process::terminate_pending_exit_and_halt(pid, exit_code);
                     }
                     super::ptrace::PtraceSignalDecision::Deliver(_deliver_sig) => {
                         // Apply the tracer-selected signal on THIS exact thread
@@ -3655,7 +3655,7 @@ fn finish_signal_handler(
             }
             Err(_) => {
                 drop(proc_arc);
-                crate::signal::terminate_rseq_fault_self(pid);
+                crate::process::terminate_group_with_signal_and_halt(pid, 11);
             }
         }
     }
@@ -3822,7 +3822,7 @@ fn finish_signal_handler(
     drop(proc_arc);
     if has_pending_kill {
         if let Some(code) = crate::process::take_pending_process_exit(pid) {
-            terminate_self_and_halt(pid, code);
+            crate::process::terminate_pending_exit_and_halt(pid, code);
         }
     }
     true
@@ -3850,7 +3850,7 @@ pub(super) fn deliver_seccomp_trap_signal(
     syscall_num: u64,
 ) -> i64 {
     let Some(proc_arc) = entry_proc.or_else(|| get_process(pid)) else {
-        crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+        crate::process::terminate_group_with_signal_and_halt(pid, 31);
     };
 
     let mut is_traced = false;
@@ -3860,15 +3860,14 @@ pub(super) fn deliver_seccomp_trap_signal(
             drop(proc);
             drop(proc_arc);
             if let Some(code) = crate::process::take_pending_process_exit(pid) {
-                terminate_self_and_halt(pid, code);
+                crate::process::terminate_pending_exit_and_halt(pid, code);
             }
-            crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+            crate::process::terminate_group_with_signal_and_halt(pid, 31);
         }
         if proc.exec_in_progress {
             drop(proc);
             drop(proc_arc);
-            let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
-            crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+            crate::process::terminate_group_with_signal_and_halt(pid, 31);
         }
 
         let (live_fp, live_owner) = current_syscall_frame_binding();
@@ -3879,8 +3878,7 @@ pub(super) fn deliver_seccomp_trap_signal(
         if !is_valid_frame_binding(proc.saved_frame_ptr, proc.saved_frame_owner, pid) {
             drop(proc);
             drop(proc_arc);
-            let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
-            crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+            crate::process::terminate_group_with_signal_and_halt(pid, 31);
         }
         publish_syscall_frame_binding(proc.saved_frame_ptr, proc.saved_frame_owner);
         let saved_frame_ptr = proc.saved_frame_ptr;
@@ -3946,8 +3944,7 @@ pub(super) fn deliver_seccomp_trap_signal(
                     // terminates the process with SIGSYS (never bypassing seccomp).
                     drop(proc);
                     drop(proc_arc);
-                    let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
-                    crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+                    crate::process::terminate_group_with_signal_and_halt(pid, 31);
                 }
             }
         }
@@ -3959,8 +3956,7 @@ pub(super) fn deliver_seccomp_trap_signal(
     let mut no_restart = None;
     let installed = finish_signal_tail_step(pid, &mut result, &mut no_restart, proc_arc, step);
     if !installed && !is_traced {
-        let _ = crate::coredump::maybe_write_coredump(pid, 128 + 31);
-        crate::process::terminate_group_self_and_halt(pid, 128 + 31);
+        crate::process::terminate_group_with_signal_and_halt(pid, 31);
     }
 
     if !crate::scheduler_hook::syscall_return_is_idle_gs_fast() {
@@ -4814,6 +4810,9 @@ fn deliver_exception_signal_on_return_inner(
                             };
                         let stop_gen = proc_guard.generation;
                         drop(proc_guard);
+                        // Drop `proc_arc` before parking so a fatal interruption inside
+                        // `wait_for_job_control_resume` cannot leak an `Arc<Process>` ref.
+                        drop(proc_arc);
                         if let Some(seq) = stop_seq {
                             let _ = crate::process::propagate_group_job_control(
                                 pid as ProcessId,

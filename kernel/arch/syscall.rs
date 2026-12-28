@@ -2181,8 +2181,9 @@ pub(crate) extern "C" fn syscall_bad_return(user_rip: u64, user_rsp: u64) -> ! {
         // Do NOT call cleanup_zombie() on self — it frees
         // the active CR3 page tables and kernel stack while we are still
         // executing on them. Parent will reap via waitpid.
-        // Use centralized terminate_self_and_halt().
-        kernel_core::process::terminate_self_and_halt(pid, 139);
+        // Terminate the whole thread group with explicit SIGSEGV (11 / 139) so
+        // accounting (`AXSIG` / `ac_exitcode`) and wait status match signal death.
+        kernel_core::process::terminate_group_with_signal_and_halt(pid, 11);
     }
 
     // No current PID — should not happen. Force halt as fallback.

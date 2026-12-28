@@ -541,7 +541,7 @@ fn rseq_on_syscall_return_with_frame(pid: ProcessId, fallback_frame_ptr: u64) {
         }
         Err(_) => {
             drop(proc_arc);
-            crate::signal::terminate_rseq_fault_self(pid);
+            crate::process::terminate_group_with_signal_and_halt(pid, 11);
         }
     }
 }
