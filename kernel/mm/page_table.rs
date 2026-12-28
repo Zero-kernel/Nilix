@@ -2245,6 +2245,53 @@ impl PageTableManager {
         })
     }
 
+    /// Atomically set `PageTableFlags::DIRTY` on an already-present 4 KiB or
+    /// 2 MiB user leaf covering `page_va` after writing to its physical frame
+    /// through the kernel direct map (preserving `msync`/unmap writeback
+    /// dirty-tracking without disturbing hardware `ACCESSED` updates).
+    pub fn mark_present_leaf_dirty(&mut self, page_va: VirtAddr) -> bool {
+        let addr = page_va.as_u64();
+        if addr >= USER_HALF_END {
+            return false;
+        }
+        let phys_offset = self.mapper.phys_offset().as_u64();
+        let mut table = self.mapper.level_4_table_mut();
+        for (level, index) in [
+            (4u8, page_va.p4_index()),
+            (3u8, page_va.p3_index()),
+            (2u8, page_va.p2_index()),
+        ] {
+            let entry = &mut table[index];
+            let flags = entry.flags();
+            if !flags.contains(PageTableFlags::PRESENT) {
+                return false;
+            }
+            if flags.contains(PageTableFlags::HUGE_PAGE) {
+                if level == 2 && flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+                    let slot = unsafe { &*(entry as *mut PageTableEntry).cast::<AtomicU64>() };
+                    slot.fetch_or(PageTableFlags::DIRTY.bits(), Ordering::Release);
+                    return true;
+                }
+                return false;
+            }
+            if !page_table_frame_address_valid(entry.addr().as_u64()) {
+                return false;
+            }
+            // SAFETY: AS PT lock protects this present, offset-mapped table.
+            table = unsafe {
+                &mut *(phys_offset.wrapping_add(entry.addr().as_u64()) as *mut PageTable)
+            };
+        }
+        let entry = &mut table[page_va.p1_index()];
+        let flags = entry.flags();
+        if !flags.contains(PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE) {
+            return false;
+        }
+        let slot = unsafe { &*(entry as *mut PageTableEntry).cast::<AtomicU64>() };
+        slot.fetch_or(PageTableFlags::DIRTY.bits(), Ordering::Release);
+        true
+    }
+
     /// Return whether the exact 4 KiB leaf slot is structurally unused.
     ///
     /// Unlike `translate_addr`, this treats a non-present PTE that still
@@ -9589,6 +9636,20 @@ mod tests {
             mgr.lookup_present_leaf_mut(kernel_low_page).err(),
             Some(ReplacePageError::KernelOwned)
         );
+
+        // `mark_present_leaf_dirty` marks BOTH 4 KiB and 2 MiB present user leaves
+        // dirty while rejecting absent and supervisor-only leaves.
+        assert!(mgr.mark_present_leaf_dirty(VirtAddr::new(0x40_3000)));
+        assert_eq!(
+            mgr.translate_with_flags(VirtAddr::new(0x40_3000)),
+            Some((PhysAddr::new(0x12_0000), user_rw | PageTableFlags::DIRTY))
+        );
+        assert!(mgr.mark_present_leaf_dirty(VirtAddr::new(0x80_0000)));
+        assert!(arena.tables[3][4]
+            .flags()
+            .contains(PageTableFlags::DIRTY | PageTableFlags::HUGE_PAGE));
+        assert!(!mgr.mark_present_leaf_dirty(VirtAddr::new(0x40_4000)));
+        assert!(!mgr.mark_present_leaf_dirty(VirtAddr::new(0xa0_0000)));
     }
 
     #[test]
