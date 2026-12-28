@@ -1754,6 +1754,7 @@ mod tests {
 
     #[test]
     fn partition_rejects_nested_partition_and_dm_parents() {
+        let _serial = crate::tests::BIO_TEST_LOCK.lock();
         let disk = MemBlockDevice::new("vdz", 256);
         let desc = PartitionDescriptor {
             scheme: PartitionScheme::Mbr,
@@ -1802,8 +1803,9 @@ mod tests {
 
     #[test]
     fn partition_async_submit_bio_blocks_retire_until_complete_or_irq_overflow_release() {
+        let _serial = crate::tests::BIO_TEST_LOCK.lock();
         struct DeferredBioDisk {
-            pending: spin::Mutex<Option<Bio>>,
+            pending: spin::Mutex<Vec<Bio>>,
         }
         impl BlockDevice for DeferredBioDisk {
             fn name(&self) -> &str {
@@ -1816,7 +1818,7 @@ mod tests {
                 256
             }
             fn submit_bio(&self, bio: Bio) -> Result<(), BlockError> {
-                *self.pending.lock() = Some(bio);
+                self.pending.lock().push(bio);
                 Ok(())
             }
             fn read_sync(&self, _sector: u64, _buf: &mut [u8]) -> Result<usize, BlockError> {
@@ -1831,7 +1833,7 @@ mod tests {
         }
 
         let parent = Arc::new(DeferredBioDisk {
-            pending: spin::Mutex::new(None),
+            pending: spin::Mutex::new(Vec::new()),
         });
         let desc = PartitionDescriptor {
             scheme: PartitionScheme::Mbr,
@@ -1855,25 +1857,46 @@ mod tests {
             }));
         assert_eq!(part.submit_bio(bio), Ok(()));
         assert_eq!(part.try_begin_retire(), Err(BlockError::Busy));
-        let deferred = parent.pending.lock().take().expect("queued async bio");
+        let deferred = parent.pending.lock().pop().expect("queued async bio");
         deferred.complete(Ok(0));
         assert!(completed.load(Ordering::Acquire));
         assert_eq!(part.try_begin_retire(), Ok(()));
         part.cancel_retire();
 
         // 2. Hard-IRQ double-ring overflow path (`release_without_drop` before
-        //    `core::mem::forget`): retirement still unblocks without leaking
-        //    `inflight_io` or dropping heap storage.
+        //    `core::mem::forget`): submit two BIOs so we verify BOTH:
+        //    (a) dropping `spilled2` after `release_without_drop()` is an
+        //        idempotent no-op and NEVER double-decrements `bio3`'s pin, AND
+        //    (b) `release_without_drop()` on `spilled3` unblocks retirement
+        //        STRICTLY BEFORE `drop(spilled3)`.
         let bio2 = Bio::new(crate::BioOp::Flush, 0).expect("bio2");
+        let bio3 = Bio::new(crate::BioOp::Flush, 0).expect("bio3");
         assert_eq!(part.submit_bio(bio2), Ok(()));
+        assert_eq!(part.submit_bio(bio3), Ok(()));
         assert_eq!(part.try_begin_retire(), Err(BlockError::Busy));
-        let mut spilled = parent.pending.lock().take().expect("queued bio2");
-        if let Some(guard) = spilled.part_io_guard.as_mut() {
+
+        let mut spilled3 = parent.pending.lock().pop().expect("queued bio3");
+        let mut spilled2 = parent.pending.lock().pop().expect("queued bio2");
+        if let Some(guard) = spilled2.part_io_guard.as_mut() {
             guard.release_without_drop();
         }
-        // Dropping `spilled` after `release_without_drop()` must also be an
-        // idempotent no-op (no double-decrement).
-        drop(spilled);
-        assert_eq!(part.try_begin_retire(), Ok(()));
+        assert_eq!(part.try_begin_retire(), Err(BlockError::Busy));
+        drop(spilled2);
+        assert_eq!(
+            part.try_begin_retire(),
+            Err(BlockError::Busy),
+            "dropping an already-released guard must not double-decrement bio3's inflight_io"
+        );
+
+        if let Some(guard) = spilled3.part_io_guard.as_mut() {
+            guard.release_without_drop();
+        }
+        assert_eq!(
+            part.try_begin_retire(),
+            Ok(()),
+            "release_without_drop must unblock retirement BEFORE BIO drop (mem::forget path)"
+        );
+        part.cancel_retire();
+        drop(spilled3);
     }
 }

@@ -3906,13 +3906,24 @@ impl RamFsInode {
             return Ok(());
         };
         let mut again_retries = 0u32;
-        while self.swapped_pages.load(Ordering::Acquire) > 0 {
+        let mut next_cursor: Option<u64> = Some(0);
+        while let Some(lo) = next_cursor {
+            if self.swapped_pages.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            Self::check_fatal_signal()?;
             let next_idx = {
                 let state = state_lock.read();
-                let found = state
-                    .pages
-                    .iter()
-                    .find_map(|(&idx, page)| page.swapped_info().map(|_| idx));
+                let mut found = None;
+                let mut last_seen = None;
+                for (&idx, page) in state.pages.range(lo..) {
+                    last_seen = Some(idx);
+                    if page.swapped_info().is_some() {
+                        found = Some(idx);
+                        break;
+                    }
+                }
+                next_cursor = last_seen.and_then(|k| k.checked_add(1));
                 found
             };
             let Some(idx) = next_idx else {
@@ -3921,13 +3932,17 @@ impl RamFsInode {
             match self.swap_in_single_page(idx) {
                 Ok(()) => {
                     again_retries = 0;
+                    kernel_core::scheduler_hook::cond_resched();
                 }
                 Err(FsError::Again) => {
                     again_retries = again_retries.saturating_add(1);
                     if again_retries > 64 {
                         return Err(FsError::Again);
                     }
+                    // Retry the same page index after yielding and checking signals.
+                    next_cursor = Some(idx);
                     kernel_core::scheduler_hook::cond_resched();
+                    Self::check_fatal_signal()?;
                 }
                 Err(err) => return Err(err),
             }

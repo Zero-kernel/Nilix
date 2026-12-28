@@ -160,13 +160,15 @@ impl Drop for LoopSwapPin {
     }
 }
 
+type PinnedLoopBacking = (Arc<dyn crate::traits::Inode>, Option<Arc<LoopSwapPin>>);
+
 /// Resolve any stacked wrapper inode (e.g. OverlayFS) to its concrete regular
 /// backing inode and pin swap-capable storage resident in RAM strictly outside
 /// all loop/DM/rescan locks.
 fn resolve_and_pin_loop_backing(
     mut inode: Arc<dyn crate::traits::Inode>,
     writable: bool,
-) -> Result<(Arc<dyn crate::traits::Inode>, Option<LoopSwapPin>), FsError> {
+) -> Result<PinnedLoopBacking, FsError> {
     const MAX_RESOLVE_DEPTH: usize = 8;
     for _ in 0..MAX_RESOLVE_DEPTH {
         match inode.resolve_loop_backing_inode(writable)? {
@@ -183,9 +185,10 @@ fn resolve_and_pin_loop_backing(
         return Err(FsError::Invalid);
     }
     let pin = if inode.pin_resident_for_loop()? {
-        Some(LoopSwapPin {
+        let guard = LoopSwapPin {
             inode: Arc::clone(&inode),
-        })
+        };
+        Some(Arc::try_new(guard).map_err(|_| FsError::NoMem)?)
     } else {
         None
     };
@@ -199,9 +202,10 @@ struct LoopBacking {
     /// so `umount` and `mount -o remount,ro` fail with `EBUSY` while attached,
     /// and routing raw loop `flush()` through `FileHandle::fsync()`.
     backing_handle: Option<Arc<FileHandle>>,
-    /// Residency pin keeping swap-capable backing inodes (`tmpfs`) in RAM for
-    /// the lifetime of this binding so loop I/O never triggers swap-in recursion.
-    _swap_pin: Option<LoopSwapPin>,
+    /// Shared residency pin keeping swap-capable backing inodes (`tmpfs`) in RAM
+    /// across both the committed binding and every active request snapshot so
+    /// concurrent `LOOP_CLR_FD` can never drop the pin beneath in-flight I/O.
+    swap_pin: Option<Arc<LoopSwapPin>>,
     backing_writable: bool,
     lo_device: u64,
     lo_inode: u64,
@@ -736,22 +740,20 @@ impl LoopBlockDevice {
             }
         }
 
-        // Perform filesystem metadata I/O, backing-inode resolution/residency
-        // pinning (for `tmpfs`/OverlayFS), and any prospective partition scan
-        // strictly BEFORE acquiring `BLOCK_RESCAN_LOCK` and `ctl_lock` so no
-        // spinlock is ever held across potentially scheduling backing I/O.
+        // Enforce write-permission consistency across both ioctl and direct Rust
+        // callers: a non-writable backing must always bind read-only so lower
+        // OverlayFS layers or read-only descriptors can never be written to.
+        let readonly = readonly || !backing_writable;
+
+        // Perform inexpensive metadata and argument validation strictly BEFORE
+        // backing resolution, tmpfs residency recall, or partition scanning so
+        // invalid or already-bound configurations fail fast without side effects.
         let initial_st = backing_inode.stat()?;
         if initial_st.mode.file_type != FileType::Regular {
             return Err(FsError::Invalid);
         }
         if self_arc.removed.load(Ordering::Acquire) {
             return Err(FsError::NoDevice);
-        }
-        let (backing_inode, swap_pin) =
-            resolve_and_pin_loop_backing(backing_inode, backing_writable)?;
-        let st = backing_inode.stat()?;
-        if st.mode.file_type != FileType::Regular {
-            return Err(FsError::Invalid);
         }
 
         let used_default_bs = matches!(requested_block_size, Some(0) | None);
@@ -789,9 +791,9 @@ impl LoopBlockDevice {
         }
 
         // Fast-reject already-bound loops and capture `binding_gen` BEFORE
-        // scanning partitions so an intervening bind/write/detach cycle during
-        // the unlocked scan is rejected with `FsError::Again` instead of
-        // publishing stale staged partitions.
+        // residency recall and partition scanning so an intervening
+        // bind/write/detach cycle during unlocked preparation is rejected with
+        // `FsError::Again` instead of publishing stale staged partitions.
         let snap_gen = {
             let guard = self_arc.state.read();
             if guard.is_some() {
@@ -799,6 +801,17 @@ impl LoopBlockDevice {
             }
             self_arc.binding_gen.load(Ordering::Acquire)
         };
+
+        // Resolve stacked wrapper inodes (e.g. OverlayFS) and pin swap-capable
+        // storage (`tmpfs`) resident in RAM strictly outside all loop/DM/rescan
+        // locks. Preserve `initial_st` identity for `LOOP_GET_STATUS64` while
+        // sizing and serving I/O against the resolved concrete backing inode.
+        let (backing_inode, swap_pin) =
+            resolve_and_pin_loop_backing(backing_inode, backing_writable)?;
+        let st = backing_inode.stat()?;
+        if st.mode.file_type != FileType::Regular {
+            return Err(FsError::Invalid);
+        }
 
         let capacity_sectors = LoopBacking::compute_sectors(st.size, offset, sizelimit, block_size);
 
@@ -832,11 +845,11 @@ impl LoopBlockDevice {
         let mut backing = LoopBacking {
             inode: backing_inode,
             backing_handle: backing_handle_arc,
-            _swap_pin: swap_pin,
+            swap_pin,
             backing_writable,
-            lo_device: st.dev,
-            lo_inode: st.ino,
-            lo_rdevice: u64::from(st.rdev),
+            lo_device: initial_st.dev,
+            lo_inode: initial_st.ino,
+            lo_rdevice: u64::from(initial_st.rdev),
             offset,
             sizelimit,
             flags,
@@ -1811,6 +1824,7 @@ impl LoopBlockDevice {
         Ok(LoopIoSnapshot {
             inode: backing.inode.clone(),
             _backing_handle: backing.backing_handle.clone(),
+            _swap_pin: backing.swap_pin.clone(),
             block_size: backing.block_size,
             capacity_sectors: backing.capacity_sectors,
             lo_offset: backing.offset,
@@ -1833,12 +1847,14 @@ enum AutoclearOutcome {
     RetryLater,
 }
 
-/// Request-scoped pinned snapshot of one committed loop binding, geometry, and
-/// backing mount lifetime so multi-vector BIOs and direct byte-range writes
-/// never split across concurrent loop reconfiguration or rebinding.
+/// Request-scoped pinned snapshot of one committed loop binding, geometry,
+/// swap-residency pin, and backing mount lifetime so multi-vector BIOs and
+/// direct byte-range writes never split across concurrent loop reconfiguration
+/// or lose their tmpfs residency pin across concurrent `LOOP_CLR_FD`.
 struct LoopIoSnapshot {
     inode: Arc<dyn crate::traits::Inode>,
     _backing_handle: Option<Arc<FileHandle>>,
+    _swap_pin: Option<Arc<LoopSwapPin>>,
     block_size: u32,
     capacity_sectors: u64,
     lo_offset: u64,
@@ -2441,10 +2457,14 @@ impl BlockDevice for LoopBlockDevice {
     }
 
     fn flush(&self) -> Result<(), BlockError> {
-        let (inode, backing_handle) = {
+        let (inode, backing_handle, _swap_pin) = {
             let guard = self.state.read();
             let backing = guard.as_ref().ok_or(BlockError::Offline)?;
-            (backing.inode.clone(), backing.backing_handle.clone())
+            (
+                backing.inode.clone(),
+                backing.backing_handle.clone(),
+                backing.swap_pin.clone(),
+            )
         };
         let res = {
             let _preempt = kernel_core::scheduler_hook::PreemptDisableGuard::new();
@@ -6200,6 +6220,16 @@ mod tests {
         let mut t_a_join = Defer(Some(move || {
             let _ = t_a_handle.join();
         }));
+        // Declare `t_b_join` BEFORE `_release_guard` so on panic/watchdog
+        // `_release_guard` ALWAYS unblocks Thread A first before joining
+        // either Thread B or Thread A, preventing unwind deadlocks.
+        let t_b_slot: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+        let t_b_slot_drop = Arc::clone(&t_b_slot);
+        let mut t_b_join = Defer(Some(move || {
+            if let Some(h) = t_b_slot_drop.lock().take() {
+                let _ = h.join();
+            }
+        }));
         let _release_guard = GoReleaseGuard(&inode.release);
         lo_guard.set_skip_clear_on_panic(true);
 
@@ -6216,7 +6246,7 @@ mod tests {
         let lo_b = Arc::clone(&lo);
         let ino_b: Arc<dyn crate::traits::Inode> = inode.clone();
         let (tx_b, rx_b) = std::sync::mpsc::channel();
-        let t_b_handle = std::thread::spawn(move || {
+        *t_b_slot.lock() = Some(std::thread::spawn(move || {
             let bind_res = LoopBlockDevice::set_backing(&lo_b, ino_b, false, None, Some(512));
             let mut new_mbr = [0u8; 512];
             new_mbr[446 + 4] = 0x83;
@@ -6227,9 +6257,6 @@ mod tests {
             let write_res = lo_b.write_sync(0, &new_mbr);
             let clear_res = LoopBlockDevice::clear_backing(&lo_b);
             let _ = tx_b.send((bind_res, write_res, clear_res));
-        });
-        let mut t_b_join = Defer(Some(move || {
-            let _ = t_b_handle.join();
         }));
         let (bind_res, write_res, clear_res) = rx_b
             .recv_timeout(std::time::Duration::from_secs(5))
@@ -6800,5 +6827,143 @@ mod tests {
 
         LoopBlockDevice::clear_backing(&lo).expect("clear loop13");
         assert_eq!(ram_inode.loop_backing_pin_count(), 0);
+    }
+
+    struct StallingPinnedRamInode {
+        inner: Arc<dyn crate::traits::Inode>,
+        entered: AtomicBool,
+        release: AtomicBool,
+    }
+
+    impl crate::traits::Inode for StallingPinnedRamInode {
+        fn ino(&self) -> u64 {
+            self.inner.ino()
+        }
+        fn fs_id(&self) -> u64 {
+            self.inner.fs_id()
+        }
+        fn stat(&self) -> Result<crate::types::Stat, FsError> {
+            self.inner.stat()
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+            extern crate std;
+            self.entered.store(true, Ordering::Release);
+            while !self.release.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            self.inner.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, data: &[u8]) -> Result<usize, FsError> {
+            self.inner.write_at(offset, data)
+        }
+        fn open(
+            self: Arc<Self>,
+            flags: crate::OpenFlags,
+            prepared: crate::traits::PreparedFileHandle,
+        ) -> Result<kernel_core::FileDescriptor, FsError> {
+            self.inner.clone().open(flags, prepared)
+        }
+        fn pin_resident_for_loop(&self) -> Result<bool, FsError> {
+            self.inner.pin_resident_for_loop()
+        }
+        fn unpin_resident_for_loop(&self) {
+            self.inner.unpin_resident_for_loop();
+        }
+        fn as_any(&self) -> &dyn core::any::Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn core::any::Any {
+            self
+        }
+    }
+
+    #[test]
+    // lint-fallible-fn: INFALLIBLE-OK(hosted unit test)
+    fn loop_swap_pin_survives_concurrent_detach_until_inflight_io_completes() {
+        extern crate std;
+        let _lock = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        let ram = RamFs::try_new().expect("ramfs");
+        let root = ram.root_inode();
+        let img = {
+            let guard = topology::write();
+            let ctx = guard.setup(0, 0);
+            let f = ram
+                .create(
+                    &root,
+                    "loop-swap-detach-race.img",
+                    FileMode::regular(0o600),
+                    &ctx,
+                )
+                .expect("create img");
+            assert_eq!(f.truncate(16 * 512), Ok(()));
+            assert_eq!(f.write_at(0, &[0xABu8; 512]), Ok(512));
+            f
+        };
+        let ram_inode = img
+            .as_any()
+            .downcast_ref::<crate::ramfs::RamFsInode>()
+            .expect("RamFsInode");
+        let wrapper = Arc::new(StallingPinnedRamInode {
+            inner: img.clone(),
+            entered: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+        });
+
+        let lo_guard = LoopSlotGuard::install(14);
+        let lo = Arc::clone(&lo_guard.dev);
+        LoopBlockDevice::set_backing(&lo, wrapper.clone(), false, None, Some(512))
+            .expect("bind loop14");
+        assert_eq!(ram_inode.loop_backing_pin_count(), 1);
+
+        let lo_t = Arc::clone(&lo);
+        let (tx_r, rx_r) = std::sync::mpsc::channel();
+        let t_r_handle = std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let res = lo_t.read_sync(0, &mut buf).map(|n| (n, buf[0]));
+            let _ = tx_r.send(res);
+        });
+        let mut t_r_join = Defer(Some(move || {
+            let _ = t_r_handle.join();
+        }));
+        let _release_guard = GoReleaseGuard(&wrapper.release);
+        lo_guard.set_skip_clear_on_panic(true);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while !wrapper.entered.load(Ordering::Acquire) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "stalled whole-loop read_sync did not enter"
+            );
+            std::thread::yield_now();
+        }
+
+        // Detach the whole loop while `read_sync` holds `LoopIoSnapshot`:
+        // `clear_backing` succeeds, yet `LoopIoSnapshot`'s `Arc<LoopSwapPin>`
+        // MUST keep `loop_backing_pin_count() == 1` until `read_sync` finishes!
+        LoopBlockDevice::clear_backing(&lo).expect("detach loop14 during inflight I/O");
+        assert!(!lo.is_bound());
+        assert_eq!(
+            ram_inode.loop_backing_pin_count(),
+            1,
+            "inflight whole-loop snapshot must retain tmpfs swap pin across concurrent detach"
+        );
+
+        drop(_release_guard);
+        assert_eq!(
+            rx_r.recv_timeout(std::time::Duration::from_secs(5))
+                .expect("read_sync completion timeout"),
+            Ok((512, 0xAB))
+        );
+        if let Some(join_fn) = t_r_join.0.take() {
+            join_fn();
+        }
+        lo_guard.set_skip_clear_on_panic(false);
+        assert_eq!(
+            ram_inode.loop_backing_pin_count(),
+            0,
+            "tmpfs swap pin must release once the final inflight snapshot drops"
+        );
     }
 }
