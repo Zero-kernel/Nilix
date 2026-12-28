@@ -86,6 +86,7 @@ pub enum PacketSockKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PacketSockError {
     NotFound,
+    NoDevice,
     InvalidArg,
     WouldBlock,
     TableFull,
@@ -292,28 +293,77 @@ pub fn packet_sock_drain_ns(ns_id: u64) {
     }
 }
 
+/// Sentinel `bound_ifindex` value assigned when a bound interface is deleted or
+/// moved out of the socket's network namespace. Never matches any live
+/// interface (unlike `0`, which matches any interface), ensuring a recycled
+/// `ifindex` cannot silently inherit an old `AF_PACKET` socket binding.
+pub const DEAD_IFINDEX: u32 = u32::MAX;
+
 /// Bind an `AF_PACKET` socket to `(ifindex, protocol_host)` (0 keeps/matches any).
+///
+/// When binding to a virtual `ifindex`, serializes validation and publication
+/// under `VIRTUAL_IFACE_ADMIN_LOCK` so a concurrent delete/move cannot race
+/// between interface lookup and binding commit.
 pub fn bind_packet_ll(
     sock_id: u64,
     ifindex: u32,
     protocol_host: u16,
 ) -> Result<(), PacketSockError> {
-    let mut reg = PACKET_SOCK_REGISTRY.write();
-    let entry = reg
-        .sockets
-        .get_mut(&sock_id)
-        .ok_or(PacketSockError::NotFound)?;
-    if !matches!(
-        entry.kind,
-        PacketSockKind::PacketRaw | PacketSockKind::PacketDgram
-    ) {
+    if ifindex == DEAD_IFINDEX {
         return Err(PacketSockError::InvalidArg);
     }
-    entry.bound_ifindex = ifindex;
-    if protocol_host != 0 {
-        entry.eth_protocol = protocol_host;
+    let commit = || {
+        let mut reg = PACKET_SOCK_REGISTRY.write();
+        let entry = reg
+            .sockets
+            .get_mut(&sock_id)
+            .ok_or(PacketSockError::NotFound)?;
+        if !matches!(
+            entry.kind,
+            PacketSockKind::PacketRaw | PacketSockKind::PacketDgram
+        ) {
+            return Err(PacketSockError::InvalidArg);
+        }
+        entry.bound_ifindex = ifindex;
+        if protocol_host != 0 {
+            entry.eth_protocol = protocol_host;
+        }
+        Ok(())
+    };
+    if ifindex != 0 && crate::is_virtual_ifindex(ifindex) {
+        let _admin = crate::VIRTUAL_IFACE_ADMIN_LOCK.lock();
+        let ns_id = {
+            let reg = PACKET_SOCK_REGISTRY.read();
+            let entry = reg.sockets.get(&sock_id).ok_or(PacketSockError::NotFound)?;
+            if !matches!(
+                entry.kind,
+                PacketSockKind::PacketRaw | PacketSockKind::PacketDgram
+            ) {
+                return Err(PacketSockError::InvalidArg);
+            }
+            entry.net_ns_id
+        };
+        if !crate::virtual_ifindex_exists_in_ns(ns_id, ifindex) {
+            return Err(PacketSockError::NoDevice);
+        }
+        commit()
+    } else {
+        commit()
     }
-    Ok(())
+}
+
+/// Invalidate any `AF_PACKET` socket bound to `(net_ns_id, ifindex)` when that
+/// interface is deleted or leaves `net_ns_id`.
+pub fn purge_ifindex(net_ns_id: u64, ifindex: u32) {
+    if ifindex == 0 || ifindex == DEAD_IFINDEX {
+        return;
+    }
+    let mut reg = PACKET_SOCK_REGISTRY.write();
+    for entry in reg.sockets.values_mut() {
+        if entry.net_ns_id == net_ns_id && entry.bound_ifindex == ifindex {
+            entry.bound_ifindex = DEAD_IFINDEX;
+        }
+    }
 }
 
 /// Bind an `AF_INET` `SOCK_RAW` socket to a local IPv4 address.

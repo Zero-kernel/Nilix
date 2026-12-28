@@ -375,7 +375,11 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
     use crate::poll::*;
     match kind {
         FdKind::ConsoleDevice { readable, writable } => {
-            let output = if *writable { POLLOUT | POLLWRNORM } else { 0 };
+            let output = if *writable && drivers::vga_buffer::serial_tx_user_space_available() {
+                POLLOUT | POLLWRNORM
+            } else {
+                0
+            };
             output
                 | if *readable {
                     poll_probe(&FdKind::Stdin)
@@ -392,7 +396,13 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
                 0
             }
         }
-        FdKind::ConsoleOut => POLLOUT | POLLWRNORM,
+        FdKind::ConsoleOut => {
+            if drivers::vga_buffer::serial_tx_user_space_available() {
+                POLLOUT | POLLWRNORM
+            } else {
+                0
+            }
+        }
         FdKind::Dyn {
             probe, write_end, ..
         } => {
@@ -529,15 +539,36 @@ fn collect_poll_wait_keys(
     out: &mut [crate::wait_key::WaitKey; crate::wait_key::POLL_SLOT_MAX_KEYS + 1],
 ) -> usize {
     let mut n = 0usize;
+    let max_len = out.len();
     for e in entries {
-        if let Some(k) = e.kind.wait_key() {
-            if !out[..n].contains(&k) {
-                out[n] = k;
-                n += 1;
-                if n == out.len() {
-                    break;
+        match e.kind {
+            FdKind::ConsoleDevice { readable, writable } => {
+                if readable {
+                    let k = crate::wait_key::WaitKey::ConsoleStdin;
+                    if n < max_len && !out[..n].contains(&k) {
+                        out[n] = k;
+                        n += 1;
+                    }
+                }
+                if writable {
+                    let k = crate::wait_key::WaitKey::ConsoleOut;
+                    if n < max_len && !out[..n].contains(&k) {
+                        out[n] = k;
+                        n += 1;
+                    }
                 }
             }
+            _ => {
+                if let Some(k) = e.kind.wait_key() {
+                    if n < max_len && !out[..n].contains(&k) {
+                        out[n] = k;
+                        n += 1;
+                    }
+                }
+            }
+        }
+        if n == max_len {
+            break;
         }
     }
     n
@@ -1025,7 +1056,7 @@ pub(super) fn poll_restore_sigmask_tail(pid: ProcessId) {
         let mut p = proc_arc.lock();
         if let Some(old) = p.poll_restore_blocked.take() {
             p.blocked = old & !crate::signal::uncatchable_mask();
-            crate::process::bump_syscall_slow_event_seq();
+            p.bump_task_slow_event_seq();
         }
     }
 }
@@ -1343,7 +1374,7 @@ pub(super) fn sys_ppoll(
             let mut p = proc_arc.lock();
             let old = p.blocked;
             p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, m);
-            crate::process::bump_syscall_slow_event_seq();
+            p.bump_task_slow_event_seq();
             let released = p.recalc_shared_signals_mask(true);
             let retarget = (released != 0).then(|| (Arc::clone(&p.thread_group), released));
             (old, retarget)
@@ -1373,11 +1404,11 @@ pub(super) fn sys_ppoll(
                 && crate::signal::has_deliverable_signal_locked(&p)
             {
                 p.poll_restore_blocked = Some(old);
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 None
             } else {
                 p.blocked = old;
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 let released = p.recalc_shared_signals_mask(false);
                 (released != 0).then(|| (Arc::clone(&p.thread_group), released))
             }
@@ -1970,7 +2001,7 @@ pub(super) fn sys_pselect6(
             let mut p = proc_arc.lock();
             let old = p.blocked;
             p.blocked = crate::signal::apply_sigprocmask(old, SIG_SETMASK, m);
-            crate::process::bump_syscall_slow_event_seq();
+            p.bump_task_slow_event_seq();
             let released = p.recalc_shared_signals_mask(true);
             let retarget = (released != 0).then(|| (Arc::clone(&p.thread_group), released));
             (old, retarget)
@@ -2004,11 +2035,11 @@ pub(super) fn sys_pselect6(
                 && crate::signal::has_deliverable_signal_locked(&p)
             {
                 p.poll_restore_blocked = Some(old);
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 None
             } else {
                 p.blocked = old;
-                crate::process::bump_syscall_slow_event_seq();
+                p.bump_task_slow_event_seq();
                 let released = p.recalc_shared_signals_mask(false);
                 (released != 0).then(|| (Arc::clone(&p.thread_group), released))
             }

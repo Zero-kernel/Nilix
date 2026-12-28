@@ -31,7 +31,8 @@
 extern crate alloc;
 
 use crate::mount_namespace::namespace_accounting::{
-    NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError, NamespaceCreateStage,
+    NamespaceChargeSet, NamespaceCountPermit, NamespaceCreateContext, NamespaceCreateError,
+    NamespaceCreateStage, NamespaceKind,
 };
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -165,7 +166,33 @@ impl IpcNamespace {
     pub fn new_child(parent: Arc<IpcNamespace>) -> Result<Arc<Self>, IpcNsError> {
         Self::new_child_with_context(
             parent,
-            &NamespaceCreateContext::new(&IPC_NS_COUNT, &NEXT_IPC_NS_ID, MAX_IPC_NS_COUNT),
+            &NamespaceCreateContext::with_quota(
+                &IPC_NS_COUNT,
+                &NEXT_IPC_NS_ID,
+                MAX_IPC_NS_COUNT,
+                NamespaceKind::Ipc,
+                NamespaceChargeSet::for_current_task(),
+            ),
+        )
+    }
+
+    /// Create a child IPC namespace charged against `creator_host_uid`,
+    /// `owner_user_ns`, and its ancestor user-namespace creators.
+    pub fn new_child_in_user_ns(
+        parent: Arc<IpcNamespace>,
+        owner_user_ns: &crate::user_namespace::UserNamespace,
+        creator_host_uid: u32,
+    ) -> Result<Arc<Self>, IpcNsError> {
+        let charge_set = NamespaceChargeSet::from_user_ns(owner_user_ns, creator_host_uid);
+        Self::new_child_with_context(
+            parent,
+            &NamespaceCreateContext::with_quota(
+                &IPC_NS_COUNT,
+                &NEXT_IPC_NS_ID,
+                MAX_IPC_NS_COUNT,
+                NamespaceKind::Ipc,
+                charge_set,
+            ),
         )
     }
 
@@ -180,6 +207,7 @@ impl IpcNamespace {
         let (count_permit, id) = context.reserve_id().map_err(|error| match error {
             NamespaceCreateError::MaxCount => IpcNsError::MaxNamespaces,
             NamespaceCreateError::IdOverflow => IpcNsError::NamespaceIdOverflow,
+            NamespaceCreateError::OutOfMemory => IpcNsError::OutOfMemory,
         })?;
 
         context
@@ -409,6 +437,14 @@ pub fn init() -> Arc<IpcNamespace> {
 /// * `MaxDepthExceeded` - Maximum nesting depth reached
 pub fn clone_ipc_namespace(parent: Arc<IpcNamespace>) -> Result<Arc<IpcNamespace>, IpcNsError> {
     IpcNamespace::new_child(parent)
+}
+
+pub fn clone_ipc_namespace_in_user_ns(
+    parent: Arc<IpcNamespace>,
+    owner_user_ns: &crate::user_namespace::UserNamespace,
+    creator_host_uid: u32,
+) -> Result<Arc<IpcNamespace>, IpcNsError> {
+    IpcNamespace::new_child_in_user_ns(parent, owner_user_ns, creator_host_uid)
 }
 
 /// Print namespace information for debugging.

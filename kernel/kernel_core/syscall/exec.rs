@@ -546,6 +546,7 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
     let Some(taken) = crate::process::take_exec_handoff(&process) else {
         return Err(SyscallError::EINTR);
     };
+    let invoking_subject = get_audit_subject();
     let peak = taken.peak;
     let result = exec_from_bytes(
         process,
@@ -569,7 +570,7 @@ pub(super) fn run_exec_handoff() -> SyscallResult {
     let _ = audit::emit(
         AuditKind::Syscall,
         outcome,
-        get_audit_subject(),
+        invoking_subject,
         AuditObject::None,
         &[59, 0, 0, 0, 0, 0, 0],
         errno,
@@ -1196,7 +1197,7 @@ pub(super) fn exec_from_bytes(
         // This arm is also the mutual-exclusion edge against concurrent
         // sys_clone(CLONE_VM) attach (clone rechecks exec_in_progress).
         proc.exec_in_progress = true;
-        crate::process::bump_syscall_slow_event_seq();
+        proc.bump_task_slow_event_seq();
         if !detaching_vfork_vm {
             proc.mm.lock().exec_pending_bytes = 0; // Clear any stale value
         }
@@ -1359,8 +1360,12 @@ pub(super) fn exec_from_bytes(
         min_initial_stack_bytes,
     )
     .map_err(|e| {
-        klog!(Error, "exec_from_bytes: ELF load failed: {:?}", e);
-        SyscallError::ENOEXEC
+        klog_ratelimited!(Error, "exec_from_bytes: ELF load failed: {:?}", e);
+        match e {
+            crate::elf_loader::ElfLoadError::OutOfMemory
+            | crate::elf_loader::ElfLoadError::CgroupLimitExceeded => SyscallError::ENOMEM,
+            _ => SyscallError::ENOEXEC,
+        }
     })?;
     // load_elf has consumed every byte it needs. Release the image
     // allocations before building argv/envp/auxv staging so the admitted peak is
@@ -1549,6 +1554,7 @@ pub(super) fn exec_from_bytes(
             return Err(SyscallError::ENOMEM);
         }
     }
+    let new_elf_unfaulted_pages = load_result.demand_virtual_pages();
     let new_elf_segments = if load_result.loaded_segments.is_empty() {
         None
     } else {
@@ -1571,6 +1577,7 @@ pub(super) fn exec_from_bytes(
             mm.pt_ledger_authoritative = true;
             mm.apply_exec_access(stack_creds.at_secure, &exec_user_ns);
             mm.elf_charged_bytes = load_result.charged_bytes;
+            mm.elf_unfaulted_pages = new_elf_unfaulted_pages;
             let _ = mm.sample_hiwater_rss();
             mm.elf_segments = new_elf_segments.clone();
             mm.elf_demand_segments = new_elf_demand_segments.clone();
@@ -1728,6 +1735,7 @@ pub(super) fn exec_from_bytes(
                     cgroup::uncharge_memory(cgroup_id, old_mm.elf_charged_bytes);
                     old_mm.elf_charged_bytes = 0;
                 }
+                old_mm.elf_unfaulted_pages = 0;
                 if old_mm.pt_charged_bytes > 0 {
                     cgroup::uncharge_memory(cgroup_id, old_mm.pt_charged_bytes);
                     old_mm.pt_charged_bytes = 0;
@@ -1833,6 +1841,7 @@ pub(super) fn exec_from_bytes(
             mm.fork_in_progress = false;
             mm.fork_inhibit = 0;
             mm.fork_waiters = 0;
+            mm.uffd_inhibit = 0;
             mm.brk_grow_resv_lo = 0;
             mm.brk_grow_resv_hi = 0;
             mm.stack_grow_pending_bytes = 0;
@@ -1842,6 +1851,7 @@ pub(super) fn exec_from_bytes(
             mm.mremap_lazy_uncharged_reserve_bytes = 0;
             mm.exec_pending_bytes = 0;
             mm.elf_charged_bytes = load_result.charged_bytes;
+            mm.elf_unfaulted_pages = new_elf_unfaulted_pages;
             mm.elf_segments = new_elf_segments;
             old_elf_demand_segments =
                 core::mem::replace(&mut mm.elf_demand_segments, new_elf_demand_segments);
@@ -1983,6 +1993,7 @@ pub(super) fn exec_from_bytes(
         proc.ptrace_single_step = false;
         proc.ptrace_forced_tf = false;
         proc.ptrace_irq_rip_rflags.clear();
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
         if proc.tracer_pid.is_some() {
             let trace_exec = (proc.ptrace_options as u64 & super::ptrace::PTRACE_O_TRACEEXEC) != 0;
             // Queue PTRACE_EVENT_EXEC on the explicit request-stop path
@@ -2023,6 +2034,7 @@ pub(super) fn exec_from_bytes(
                     let _ = proc.rt_sigqueue.push(si);
                 }
                 proc.pending_signals.set(trap);
+                proc.bump_task_slow_event_seq();
             }
             // Otherwise (e.g. seized tracee without PTRACE_O_TRACEEXEC), leave
             // any outstanding PTRACE_INTERRUPT / request stop intact so the
@@ -2042,7 +2054,7 @@ pub(super) fn exec_from_bytes(
         }
         // POSIX/Linux execve(2) disables any established alternate signal stack.
         proc.sigaltstack = crate::signal::SigAltStack::disabled();
-        crate::process::bump_syscall_slow_event_seq();
+        proc.bump_task_slow_event_seq();
         // Mark process as having executed a new image (POSIX setpgid EACCES rule).
         proc.thread_group.mark_execed();
         let exec_tgid = proc.tgid;
@@ -3439,6 +3451,7 @@ mod exec_exe_path_tests {
 
     #[test]
     fn resolve_exec_chain_carries_canonical_vfs_leaf_path_across_shebangs() {
+        let _serial = crate::HOSTED_IMA_MODE_TEST_LOCK.lock();
         let read = |p: &str| -> Result<ExecReadResult, SyscallError> {
             match p {
                 "/usr/bin/script" => Ok(ExecReadResult {
