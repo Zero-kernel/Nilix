@@ -287,6 +287,20 @@ pub(crate) struct DetachOrderHoldGuard {
     lifecycle: Arc<FsLifecycle>,
 }
 
+impl DetachOrderHoldGuard {
+    /// Release this ancestor ordering barrier without waking waiters when
+    /// protection has already been handed off atomically to `FINALIZING(0)`
+    /// under `topology::write()` (avoiding premature waiter wakeup under lock:
+    /// A-R27-2).
+    #[inline]
+    pub(crate) fn transfer_to_finalizing(self) {
+        self.lifecycle
+            .detach_defer_count
+            .fetch_sub(1, Ordering::AcqRel);
+        core::mem::forget(self);
+    }
+}
+
 impl Drop for DetachOrderHoldGuard {
     fn drop(&mut self) {
         let prev = self
@@ -504,6 +518,45 @@ impl FsLifecycle {
             {
                 Ok(_) => {
                     let guard = FsOwnerGuard::new(Arc::clone(self));
+                    if self.detach_defer_count.load(Ordering::SeqCst) != 0 {
+                        drop(guard);
+                        return Err(FsError::Busy);
+                    }
+                    return Ok(guard);
+                }
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    /// Acquire one additional logical owner in detached state (for synthetic
+    /// non-attachable mounts synthesized by `fd_file_handle()` on `open_tree` /
+    /// `fsmount` descriptors) without transiently incrementing
+    /// `attached_owners` (B-R27-1).
+    pub(crate) fn try_acquire_detached_owner(self: &Arc<Self>) -> Result<FsOwnerGuard, FsError> {
+        if self.detach_defer_count.load(Ordering::Acquire) != 0 {
+            return Err(FsError::Busy);
+        }
+        let mut cur = self.state.load(Ordering::Acquire);
+        loop {
+            let phase = cur & LIFECYCLE_PHASE_MASK;
+            let published_bit = cur & LIFECYCLE_PUBLISHED_BIT;
+            if phase != LIFECYCLE_PHASE_ACTIVE || published_bit == 0 {
+                return Err(FsError::Busy);
+            }
+            let reboot_bit = cur & LIFECYCLE_REBOOT_BIT;
+            let owners = cur & LIFECYCLE_OWNER_MASK;
+            let next_owners = owners.checked_add(1).ok_or(FsError::NoMem)?;
+            if (next_owners & !LIFECYCLE_OWNER_MASK) != 0 {
+                return Err(FsError::NoMem);
+            }
+            let next = LIFECYCLE_PHASE_ACTIVE | reboot_bit | published_bit | next_owners;
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => {
+                    let guard = FsOwnerGuard::new_detached(Arc::clone(self));
                     if self.detach_defer_count.load(Ordering::SeqCst) != 0 {
                         drop(guard);
                         return Err(FsError::Busy);
@@ -981,6 +1034,14 @@ impl FsOwnerGuard {
         Self {
             lifecycle,
             state: core::sync::atomic::AtomicU8::new(OWNER_GUARD_ATTACHED),
+        }
+    }
+
+    #[inline]
+    fn new_detached(lifecycle: Arc<FsLifecycle>) -> Self {
+        Self {
+            lifecycle,
+            state: core::sync::atomic::AtomicU8::new(OWNER_GUARD_DETACHED),
         }
     }
 

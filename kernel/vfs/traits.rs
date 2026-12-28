@@ -648,7 +648,7 @@ pub trait FileSystem: Send + Sync {
 
     /// Terminal finalization teardown hook invoked strictly OUTSIDE all VFS
     /// locks (topology, mount-view, and `fs_registry`), after `shutdown_sync()`
-    /// completes and strictly BEFORE transitioning `FINALIZING(0) ->
+    /// completes and strictly BEFORE transitioning `FINALIZING(_) ->
     /// FINALIZED(0)` and waking waiters.
     ///
     /// Stackable filesystems (such as OverlayFS) override this to mark
