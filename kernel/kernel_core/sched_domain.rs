@@ -11,6 +11,8 @@
 //! - All per-CPU topology entries are stored in a fixed 64-entry atomic table
 //!   (`CPU_TOPOLOGY`) — zero heap allocation, zero locks on tick/wakeup/selection
 //!   paths, and 100% safe to read from IRQ or scheduler contexts.
+//! - Topology writers serialize changes during bring-up or from process
+//!   context. Never register or reconfigure a CPU from an interrupt handler.
 //! - Placement prefers idle physical cores (all SMT siblings idle) within the
 //!   local LLC before falling back to idle SMT siblings, remote LLCs, or remote
 //!   NUMA nodes, while honoring task + system `util_clamp` (`uclamp_min` / `uclamp_max`).
@@ -117,17 +119,63 @@ impl CpuTopology {
 static CPU_TOPOLOGY: [AtomicU64; MAX_TOPOLOGY_CPUS] =
     [const { AtomicU64::new(0) }; MAX_TOPOLOGY_CPUS];
 
+// Serialize moves between cores so concurrent registrations cannot lose peers.
+// Readers take no locks. Each row describes a complete core, with an implicit
+// self bit so an unregistered CPU defaults to a singleton. Online state and
+// task affinity can change independently and do not belong in this table.
+static TOPOLOGY_WRITER: spin::Mutex<()> = spin::Mutex::new(());
+static SMT_SIBLINGS: [AtomicU64; MAX_TOPOLOGY_CPUS] =
+    [const { AtomicU64::new(0) }; MAX_TOPOLOGY_CPUS];
+
+fn publish_siblings(mask: u64) {
+    let mut rem = mask;
+    while rem != 0 {
+        let cpu = rem.trailing_zeros() as usize;
+        rem &= rem - 1;
+        SMT_SIBLINGS[cpu].store(mask, Ordering::Release);
+    }
+}
+
+fn update_cpu_topology(cpu: usize, update: impl FnOnce(CpuTopology) -> CpuTopology) {
+    if cpu >= MAX_TOPOLOGY_CPUS {
+        return;
+    }
+    let _writer = TOPOLOGY_WRITER.lock();
+    let old = cpu_topology(cpu);
+    let raw = update(old).pack();
+    // Compare the canonical 12-bit identities that readers actually observe.
+    let new = CpuTopology::unpack(raw, cpu);
+    let core = |t: CpuTopology| (t.numa_node, t.llc_id, t.core_id);
+    if core(old) != core(new) {
+        let mut joined = bit(cpu);
+        for other in 0..MAX_TOPOLOGY_CPUS {
+            if other != cpu && core(cpu_topology(other)) == core(new) {
+                joined |= bit(other);
+            }
+        }
+        // A reader racing a move may see different generations across rows.
+        // Publish both groups before making the new topology entry visible.
+        publish_siblings(smt_sibling_mask(cpu, !bit(cpu)));
+        publish_siblings(joined);
+    }
+    CPU_TOPOLOGY[cpu].store(raw, Ordering::Release);
+}
+
 /// Register or update topology metadata for `cpu_id`.
 #[inline]
 pub fn register_cpu_topology(cpu_id: usize, topo: CpuTopology) {
-    if cpu_id < MAX_TOPOLOGY_CPUS {
-        CPU_TOPOLOGY[cpu_id].store(topo.pack(), Ordering::Release);
-    }
+    update_cpu_topology(cpu_id, |_| topo);
 }
+
+#[cfg(test)]
+static TOPOLOGY_READS: AtomicU64 = AtomicU64::new(0);
 
 /// Read the topology entry for `cpu_id` (falls back to flat single-LLC core-per-CPU).
 #[inline]
 pub fn cpu_topology(cpu_id: usize) -> CpuTopology {
+    #[cfg(test)]
+    TOPOLOGY_READS.fetch_add(1, Ordering::Relaxed);
+
     if cpu_id < MAX_TOPOLOGY_CPUS {
         CpuTopology::unpack(CPU_TOPOLOGY[cpu_id].load(Ordering::Acquire), cpu_id)
     } else {
@@ -138,28 +186,26 @@ pub fn cpu_topology(cpu_id: usize) -> CpuTopology {
 /// Update only the NUMA node assignment for `cpu_id` (e.g., from ACPI SRAT parsing)
 /// while preserving previously discovered SMT/Core/LLC/capacity fields.
 pub fn set_cpu_numa_node(cpu_id: usize, numa_node: u16) {
-    if cpu_id >= MAX_TOPOLOGY_CPUS {
-        return;
-    }
-    let mut topo = cpu_topology(cpu_id);
-    topo.numa_node = numa_node & 0x0fff;
-    register_cpu_topology(cpu_id, topo);
+    update_cpu_topology(cpu_id, |topo| CpuTopology {
+        numa_node: numa_node & 0x0fff,
+        ..topo
+    });
 }
 
 /// Update only the relative compute capacity for `cpu_id` (`1..=1024`).
 pub fn set_cpu_capacity(cpu_id: usize, capacity: u16) {
-    if cpu_id >= MAX_TOPOLOGY_CPUS {
-        return;
-    }
-    let mut topo = cpu_topology(cpu_id);
-    topo.capacity = capacity.clamp(1, SCHED_CAPACITY_SCALE);
-    register_cpu_topology(cpu_id, topo);
+    update_cpu_topology(cpu_id, |topo| CpuTopology {
+        capacity: capacity.clamp(1, SCHED_CAPACITY_SCALE),
+        ..topo
+    });
 }
 
 /// Reset all topology entries back to defaults (for hosted tests).
 #[cfg(test)]
 pub fn reset_topology_for_test() {
-    for slot in &CPU_TOPOLOGY {
+    let _writer = TOPOLOGY_WRITER.lock();
+    for (slot, siblings) in CPU_TOPOLOGY.iter().zip(&SMT_SIBLINGS) {
+        siblings.store(0, Ordering::Release);
         slot.store(0, Ordering::Release);
     }
 }
@@ -223,17 +269,12 @@ pub fn detect_and_register_current_cpu_topology(cpu_id: usize, fallback_apic_id:
             (core_raw & ((1u32 << core_bits) - 1)) as u16
         };
         let llc_id = ((x2apic_id >> core_shift.min(31)) & 0x0fff) as u16;
-        let prev = cpu_topology(cpu_id);
-        register_cpu_topology(
-            cpu_id,
-            CpuTopology {
-                smt_id,
-                core_id,
-                llc_id,
-                numa_node: prev.numa_node,
-                capacity: prev.capacity,
-            },
-        );
+        update_cpu_topology(cpu_id, |prev| CpuTopology {
+            smt_id,
+            core_id,
+            llc_id,
+            ..prev
+        });
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
@@ -256,18 +297,7 @@ pub fn smt_sibling_mask(cpu: usize, online_mask: u64) -> u64 {
     if cpu >= MAX_TOPOLOGY_CPUS {
         return 0;
     }
-    let me = cpu_topology(cpu);
-    let mut mask = 0u64;
-    let mut rem = online_mask;
-    while rem != 0 {
-        let other = rem.trailing_zeros() as usize;
-        rem &= rem - 1;
-        let t = cpu_topology(other);
-        if t.numa_node == me.numa_node && t.llc_id == me.llc_id && t.core_id == me.core_id {
-            mask |= bit(other);
-        }
-    }
-    mask
+    (SMT_SIBLINGS[cpu].load(Ordering::Acquire) | bit(cpu)) & online_mask
 }
 
 /// Bitmask of online CPUs sharing the same Last-Level Cache (L3 / LLC) as `cpu`.
@@ -360,6 +390,30 @@ fn for_each_staggered_in_mask(mask: u64, start_cpu: usize, mut f: impl FnMut(usi
     }
 }
 
+/// Lazily sample each online CPU at most once per placement, including peers
+/// outside the task's affinity. Reuse the advisory hints across domains and
+/// capacity passes, even when a core has many idle siblings.
+fn idle_probe(is_idle: impl Fn(usize) -> bool) -> impl FnMut(u64) -> bool {
+    let mut idle = 0u64;
+    let mut busy = 0u64;
+    move |mask| {
+        if mask & busy != 0 {
+            return false;
+        }
+        let mut rem = mask & !idle;
+        while rem != 0 {
+            let cpu = rem.trailing_zeros() as usize;
+            rem &= rem - 1;
+            if !is_idle(cpu) {
+                busy |= bit(cpu);
+                return false;
+            }
+            idle |= bit(cpu);
+        }
+        true
+    }
+}
+
 /// Search `domain_mask` for the best idle/halted CPU respecting:
 /// 1. `uclamp_min` capacity fitness (`cpu.capacity >= eff_uclamp_min`)
 /// 2. Idle physical core (all SMT siblings idle) over idle hyperthread sibling
@@ -372,7 +426,7 @@ fn pick_idle_in_domain(
     exclude_cpu: Option<usize>,
     eff_uclamp_min: u32,
     require_fit: bool,
-    is_idle: &impl Fn(usize) -> bool,
+    all_idle: &mut impl FnMut(u64) -> bool,
     is_halted: &impl Fn(usize) -> bool,
     is_polling: &impl Fn(usize) -> bool,
     queue_len: &impl Fn(usize) -> usize,
@@ -390,7 +444,7 @@ fn pick_idle_in_domain(
         if exclude_cpu == Some(cpu) {
             return;
         }
-        let idle = is_idle(cpu);
+        let idle = all_idle(bit(cpu));
         let halted = !idle && is_halted(cpu);
         if !idle && !halted {
             return;
@@ -400,7 +454,7 @@ fn pick_idle_in_domain(
         if require_fit && !fits_uclamp {
             return;
         }
-        let core_idle = idle && is_physical_core_idle(cpu, online_mask, is_idle);
+        let core_idle = idle && all_idle(smt_sibling_mask(cpu, online_mask));
         let len = queue_len(cpu);
         let polling = is_polling(cpu);
 
@@ -489,8 +543,9 @@ pub fn select_topology_target_cpu(
     let (eff_min, eff_max) =
         crate::sched_policy::effective_uclamp(task_uclamp_min, task_uclamp_max);
     let preferred_allowed = preferred_cpu < 64 && (eligible & bit(preferred_cpu)) != 0;
+    let mut all_idle = idle_probe(is_idle);
     if preferred_allowed
-        && is_physical_core_idle(preferred_cpu, online_mask, &is_idle)
+        && all_idle(smt_sibling_mask(preferred_cpu, online_mask))
         && (cpu_topology(preferred_cpu).capacity as u32) >= eff_min
     {
         return Some(preferred_cpu);
@@ -518,7 +573,7 @@ pub fn select_topology_target_cpu(
             Some(preferred_cpu),
             eff_min,
             require_fit,
-            &is_idle,
+            &mut all_idle,
             &is_halted,
             &is_polling,
             &queue_len,
@@ -527,7 +582,7 @@ pub fn select_topology_target_cpu(
         }
         // If preferred itself is idle (even on a shared SMT sibling), keep it before leaving LLC.
         if preferred_allowed
-            && is_idle(preferred_cpu)
+            && all_idle(bit(preferred_cpu))
             && (!require_fit || (cpu_topology(preferred_cpu).capacity as u32) >= eff_min)
         {
             return Some(preferred_cpu);
@@ -541,7 +596,7 @@ pub fn select_topology_target_cpu(
                 Some(preferred_cpu),
                 eff_min,
                 require_fit,
-                &is_idle,
+                &mut all_idle,
                 &is_halted,
                 &is_polling,
                 &queue_len,
@@ -556,7 +611,7 @@ pub fn select_topology_target_cpu(
                 Some(preferred_cpu),
                 eff_min,
                 require_fit,
-                &is_idle,
+                &mut all_idle,
                 &is_halted,
                 &is_polling,
                 &queue_len,
@@ -628,8 +683,9 @@ pub fn select_topology_wake_affine_cpu(
     let (eff_min, _eff_max) =
         crate::sched_policy::effective_uclamp(task_uclamp_min, task_uclamp_max);
     let home_allowed = home_cpu < 64 && (eligible & bit(home_cpu)) != 0;
+    let mut all_idle = idle_probe(is_idle);
     if home_allowed
-        && (is_idle(home_cpu) || is_halted(home_cpu))
+        && (all_idle(bit(home_cpu)) || is_halted(home_cpu))
         && (cpu_topology(home_cpu).capacity as u32) >= eff_min
     {
         return Some(home_cpu);
@@ -652,7 +708,7 @@ pub fn select_topology_wake_affine_cpu(
             Some(home_cpu),
             eff_min,
             require_fit,
-            &is_idle,
+            &mut all_idle,
             &is_halted,
             &no_poll,
             &queue_len,
@@ -666,7 +722,7 @@ pub fn select_topology_wake_affine_cpu(
             Some(home_cpu),
             eff_min,
             require_fit,
-            &is_idle,
+            &mut all_idle,
             &is_halted,
             &no_poll,
             &queue_len,
@@ -680,7 +736,7 @@ pub fn select_topology_wake_affine_cpu(
             Some(home_cpu),
             eff_min,
             require_fit,
-            &is_idle,
+            &mut all_idle,
             &is_halted,
             &no_poll,
             &queue_len,
@@ -773,6 +829,109 @@ mod tests {
     use spin::Mutex;
 
     static TOPO_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn place(
+        wake: bool,
+        online: u64,
+        home: usize,
+        allowed: u64,
+        idle: impl Fn(usize) -> bool,
+    ) -> Option<usize> {
+        let never = |_| false;
+        let empty = |_| 0;
+        if wake {
+            select_topology_wake_affine_cpu(online, home, allowed, 0, 1024, idle, never, empty)
+        } else {
+            select_topology_target_cpu(online, home, allowed, 2, 0, 1024, idle, never, never, empty)
+        }
+    }
+
+    #[test]
+    fn sibling_masks_follow_topology_online_state_and_affinity() {
+        let _guard = TOPO_TEST_LOCK.lock();
+        reset_topology_for_test();
+        let select = |online, allowed| {
+            [false, true].map(|wake| place(wake, online, 3, allowed, |cpu| matches!(cpu, 1 | 2)))
+        };
+
+        // CPU 0 is busy and outside affinity. It still makes CPU 1 a shared
+        // core candidate, unless it goes offline. CPU 2 has a private core.
+        register_cpu_topology(
+            1,
+            CpuTopology {
+                core_id: 0x1000, // Canonicalizes to CPU 0's core.
+                smt_id: 1,
+                ..CpuTopology::default_for_cpu(1)
+            },
+        );
+        assert_eq!(select(0b1111, 0b0110), [Some(2); 2]);
+        assert_eq!(select(0b1110, 0b0110), [Some(1); 2]);
+        assert_eq!(select(0b1111, 0b0010), [Some(1); 2]);
+        assert_eq!(select(0b1101, 0b0010), [None; 2]);
+
+        set_cpu_capacity(1, 512);
+        assert_eq!(smt_sibling_mask(0, u64::MAX), 0b0011);
+        set_cpu_numa_node(1, 1);
+        assert_eq!(smt_sibling_mask(0, u64::MAX), 0b0001);
+        assert_eq!(smt_sibling_mask(1, u64::MAX), 0b0010);
+        set_cpu_numa_node(1, 0);
+        assert_eq!(smt_sibling_mask(1, u64::MAX), 0b0011);
+        assert_eq!(cpu_topology(1).capacity, 512);
+
+        let original = cpu_topology(1);
+        register_cpu_topology(
+            1,
+            CpuTopology {
+                llc_id: 1,
+                ..original
+            },
+        );
+        assert_eq!(smt_sibling_mask(0, u64::MAX), 0b0001);
+        register_cpu_topology(1, original);
+        assert_eq!(smt_sibling_mask(0, u64::MAX), 0b0011);
+
+        register_cpu_topology(0, CpuTopology::default_for_cpu(2));
+        assert_eq!(smt_sibling_mask(1, u64::MAX), 0b0010);
+        assert_eq!(smt_sibling_mask(2, u64::MAX), 0b0101);
+        assert_eq!(smt_sibling_mask(0, 0b1110), 0b0100);
+        reset_topology_for_test();
+        assert_eq!(smt_sibling_mask(2, u64::MAX), 0b0100);
+    }
+
+    #[test]
+    fn placement_bounds_topology_and_idle_reads_for_64_cpus() {
+        let _guard = TOPO_TEST_LOCK.lock();
+        reset_topology_for_test();
+        for shared_core in [false, true] {
+            if shared_core {
+                for cpu in 1..MAX_TOPOLOGY_CPUS {
+                    register_cpu_topology(cpu, CpuTopology::default_for_cpu(0));
+                }
+                assert_eq!(smt_sibling_mask(63, u64::MAX), u64::MAX);
+            }
+
+            // Busy preferred CPU, 63 idle candidates in the same LLC. Test
+            // both the topology scan bound and the widest possible SMT group.
+            for wake in [false, true] {
+                let seen = core::cell::Cell::new(0u64);
+                let idle = |cpu| {
+                    assert_eq!(seen.get() & bit(cpu), 0, "repeated idle probe on CPU {cpu}");
+                    seen.set(seen.get() | bit(cpu));
+                    cpu != 63
+                };
+                TOPOLOGY_READS.store(0, Ordering::Relaxed);
+                let picked = place(wake, u64::MAX, 63, 0, idle);
+                assert_eq!(picked, Some(0));
+                assert_eq!(seen.get(), u64::MAX);
+                let reads = TOPOLOGY_READS.load(Ordering::Relaxed);
+                assert!(
+                    reads <= 4 * MAX_TOPOLOGY_CPUS as u64,
+                    "{reads} topology reads"
+                );
+            }
+        }
+        reset_topology_for_test();
+    }
 
     #[test]
     fn sched_domain_smt_llc_numa_placement_and_uclamp() {
