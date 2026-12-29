@@ -783,6 +783,7 @@ dependencies = [
  "lazy_static",
  "lsm",
  "mm",
+ "net",
  "security",
  "spin 0.9.9",
  "trace",
