@@ -2489,7 +2489,9 @@ impl Fat32Fs {
     fn free_chain_slice(&self, st: &mut Fat32State, clusters: &[u32]) -> Result<(), FsError> {
         let mut first_err: Option<FsError> = None;
         for &c in clusters {
-            match self.free_cluster_and_reconcile_locked(st, c, ExpectedOldFatEntry::Any, false) {
+            let outcome =
+                self.free_cluster_and_reconcile_locked(st, c, ExpectedOldFatEntry::Any, false);
+            match outcome {
                 ClusterFreeOutcome::FreedClean => {}
                 ClusterFreeOutcome::FreedRepaired(e) => {
                     if first_err.is_none() {
@@ -2497,6 +2499,9 @@ impl Fat32Fs {
                     }
                 }
                 ClusterFreeOutcome::Intact(e) | ClusterFreeOutcome::Faulted(e) => {
+                    if matches!(outcome, ClusterFreeOutcome::Intact(_)) {
+                        self.pending_reclaim_err.store(true, Ordering::Release);
+                    }
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -2626,14 +2631,18 @@ impl Fat32Fs {
                 }
                 break;
             };
-            match self.free_cluster_and_reconcile_locked(
+            let outcome = self.free_cluster_and_reconcile_locked(
                 st,
                 cur,
                 ExpectedOldFatEntry::Exact(next_raw),
                 allow_lfn_fault_reclaim,
-            ) {
+            );
+            match outcome {
                 ClusterFreeOutcome::FreedClean | ClusterFreeOutcome::FreedRepaired(_) => {}
                 ClusterFreeOutcome::Intact(e) | ClusterFreeOutcome::Faulted(e) => {
+                    if matches!(outcome, ClusterFreeOutcome::Intact(_)) {
+                        self.pending_reclaim_err.store(true, Ordering::Release);
+                    }
                     if first_err.is_none() {
                         first_err = Some(e);
                     }
@@ -3695,8 +3704,18 @@ impl Fat32Fs {
                         && self
                             .read_fat_entry(chain[idx - 1])
                             .is_ok_and(|v| v == chain[idx]);
-                    if !prev_still_linked {
-                        let _ = self.write_fat_entry(chain[idx - 1], chain[idx]);
+                    if !prev_still_linked
+                        && self.write_fat_entry(chain[idx - 1], chain[idx]).is_err()
+                    {
+                        match self.read_fat_entry_noalloc(chain[idx - 1]) {
+                            Ok(v) if v == chain[idx] => {}
+                            Ok(v) if v >= FAT32_EOC_MIN => {
+                                self.pending_reclaim_err.store(true, Ordering::Release);
+                            }
+                            _ => {
+                                self.mark_io_faulted();
+                            }
+                        }
                     }
                     return Err(e);
                 }
@@ -3709,8 +3728,16 @@ impl Fat32Fs {
             ) {
                 ClusterFreeOutcome::FreedClean | ClusterFreeOutcome::FreedRepaired(_) => {}
                 ClusterFreeOutcome::Intact(e) => {
-                    if idx > 0 {
-                        let _ = self.write_fat_entry(chain[idx - 1], chain[idx]);
+                    if idx > 0 && self.write_fat_entry(chain[idx - 1], chain[idx]).is_err() {
+                        match self.read_fat_entry_noalloc(chain[idx - 1]) {
+                            Ok(v) if v == chain[idx] => {}
+                            Ok(v) if v >= FAT32_EOC_MIN => {
+                                self.pending_reclaim_err.store(true, Ordering::Release);
+                            }
+                            _ => {
+                                self.mark_io_faulted();
+                            }
+                        }
                     }
                     return Err(e);
                 }
@@ -3830,7 +3857,19 @@ impl Fat32Fs {
                             ClusterFreeOutcome::Intact(e) => {
                                 if let Some(meta) = st.metas.get_mut(&ino) {
                                     meta.first_cluster = first_cluster;
-                                    let _ = self.write_back_dir_entry(meta);
+                                    let (disk_touched, restore_res) =
+                                        self.write_back_dir_entry_report_disk(meta);
+                                    if restore_res.is_err() {
+                                        if !disk_touched {
+                                            // On-disk directory entry still records 0 while
+                                            // `chain[0]` remains intact on FAT0; keep cache
+                                            // aligned with disk and block clean shutdown.
+                                            meta.first_cluster = 0;
+                                            self.pending_reclaim_err.store(true, Ordering::Release);
+                                        } else {
+                                            self.mark_io_faulted();
+                                        }
+                                    }
                                 }
                                 return Err(e);
                             }
@@ -4739,6 +4778,7 @@ impl FileSystem for Fat32Fs {
                 .unwrap_or(entry.first_cluster);
             if cluster_to_free != 0 {
                 if let Err(e) = self.free_chain_noalloc(&mut st, cluster_to_free) {
+                    self.pending_reclaim_err.store(true, Ordering::Release);
                     if post_err.is_none() {
                         post_err = Some(e);
                     }
@@ -5241,6 +5281,7 @@ impl FileSystem for Fat32Fs {
                         .unwrap_or(dst_first_cluster);
                     if to_free != 0 {
                         if let Err(e) = self.free_chain_noalloc(&mut st, to_free) {
+                            self.pending_reclaim_err.store(true, Ordering::Release);
                             if post_commit_err.is_none() {
                                 post_commit_err = Some(e);
                             }
@@ -5323,15 +5364,16 @@ impl FileSystem for Fat32Fs {
             let mut st = self.state.lock();
             self.flush_fsinfo_locked(&mut st)
         };
-        if self.opts.readonly || self.dev.is_read_only() {
-            return fsinfo_res;
-        }
-        // Always issue the device durability barrier even if FSInfo
-        // reconciliation failed so committed metadata/data still flushes.
-        let dev_res = match self.dev.durability() {
-            DurabilityGuarantee::WriteThrough => Ok(()),
-            DurabilityGuarantee::FlushBarrier => self.dev.flush().map_err(map_block_error),
-            DurabilityGuarantee::Unsupported => Err(FsError::NotSupported),
+        let dev_res = if self.opts.readonly || self.dev.is_read_only() {
+            Ok(())
+        } else {
+            // Always issue the device durability barrier even if FSInfo
+            // reconciliation failed so committed metadata/data still flushes.
+            match self.dev.durability() {
+                DurabilityGuarantee::WriteThrough => Ok(()),
+                DurabilityGuarantee::FlushBarrier => self.dev.flush().map_err(map_block_error),
+                DurabilityGuarantee::Unsupported => Err(FsError::NotSupported),
+            }
         };
         let res = fsinfo_res.and(dev_res);
         if self.indeterminate_disk_fault.load(Ordering::Acquire)
@@ -7762,6 +7804,7 @@ pub(crate) mod tests {
         {
             struct FatReadWriteFaultDisk {
                 inner: Arc<MemBlockDevice>,
+                read_only: AtomicBool,
                 fail_write_sector: AtomicU64,
                 fail_write_once: AtomicBool,
                 fail_read_sector: AtomicU64,
@@ -7778,7 +7821,7 @@ pub(crate) mod tests {
                     self.inner.capacity_sectors()
                 }
                 fn is_read_only(&self) -> bool {
-                    false
+                    self.read_only.load(Ordering::Acquire)
                 }
                 fn submit_bio(&self, bio: Bio) -> Result<(), BlockError> {
                     bio.complete(Err(BlockError::NotSupported));
@@ -7824,6 +7867,7 @@ pub(crate) mod tests {
             let mem = MemBlockDevice::test_new("fat32-indet-mem", img);
             let disk = Arc::try_new(FatReadWriteFaultDisk {
                 inner: mem,
+                read_only: AtomicBool::new(false),
                 fail_write_sector: AtomicU64::new(u64::MAX),
                 fail_write_once: AtomicBool::new(false),
                 fail_read_sector: AtomicU64::new(u64::MAX),
@@ -7896,6 +7940,17 @@ pub(crate) mod tests {
                 Err(FsError::Io),
                 "shutdown_sync must fail closed while detached clusters remain unreclaimed"
             );
+            // Even if the underlying device transitions read-only after
+            // `pending_reclaim_err` is recorded and FSInfo is clean,
+            // `shutdown_sync()` MUST still fail closed with Err(Io).
+            fs.state.lock().fsinfo_dirty = false;
+            disk.read_only.store(true, Ordering::Release);
+            assert_eq!(
+                fs.shutdown_sync(),
+                Err(FsError::Io),
+                "read-only device transition must NOT bypass pending_reclaim_err on shutdown_sync"
+            );
+            disk.read_only.store(false, Ordering::Release);
 
             // (b) Allow initial RMW read, fail FAT0 `write_sync`, then fail
             //     verification `read_sync`: MUST escalate `indeterminate_disk_fault`!
@@ -7945,6 +8000,7 @@ pub(crate) mod tests {
             let mem_m = MemBlockDevice::test_new("fat32-mirror-mem", img_m);
             let disk_m = Arc::try_new(FatReadWriteFaultDisk {
                 inner: mem_m,
+                read_only: AtomicBool::new(false),
                 fail_write_sector: AtomicU64::new(u64::MAX),
                 fail_write_once: AtomicBool::new(false),
                 fail_read_sector: AtomicU64::new(u64::MAX),

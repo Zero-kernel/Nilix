@@ -8953,7 +8953,9 @@ fn reserve_softnet_slot_for_reactivating_reply(cpu: usize) -> Option<SoftnetSlot
             false
         }
     });
-    ok.then_some(SoftnetSlotReservation { cpu, active: true })
+    // Construct lazily so a failed reservation NEVER instantiates and drops a
+    // temporary `SoftnetSlotReservation` (which would decrement `reserved`).
+    ok.then(|| SoftnetSlotReservation { cpu, active: true })
 }
 
 /// Reserve one capacity slot on CPU `cpu`'s `NET_RX_SOFTIRQ` backlog without
@@ -9670,7 +9672,7 @@ pub fn mark_cpu_net_rx_online(cpu: usize) {
         let _ = drain_softnet_cpu_inner(cpu, NET_RX_SOFTIRQ_BUDGET, true, false, true);
     }
     let need_kick = with_softnet_lock(cpu, |backlog| {
-        if try_complete_reactivation_locked(cpu, backlog) {
+        if !backlog.offline || try_complete_reactivation_locked(cpu, backlog) {
             false
         } else {
             if cpu < 64 {
@@ -23323,6 +23325,31 @@ mod tests {
                     reserve_softnet_slot(local).is_ok(),
                     "local CPU must finish online after self-reactivation drain completes"
                 );
+                assert_eq!(
+                    OFFLINE_TEARDOWN_MASK.load(Ordering::Acquire) & (1u64 << local),
+                    0,
+                    "successful opportunistic reactivation must clear OFFLINE_TEARDOWN_MASK"
+                );
+                rps_set_cpu_mask(1u64 << local);
+                let (chosen_after, steered_after) = rps_select_cpu_with_provenance(0x1234, local);
+                assert!(
+                    steered_after && chosen_after == local,
+                    "RPS eligibility must be restored immediately once reactivation completes"
+                );
+                rps_set_cpu_mask(0);
+
+                // Failed `reserve_softnet_slot_for_reactivating_reply` (e.g.
+                // while `local` is online or offline without `reactivate_pending`)
+                // must NOT decrement an existing outstanding reservation.
+                let existing_res = reserve_softnet_slot(local).expect("existing reservation");
+                let reserved_before = with_softnet_lock(local, |b| b.reserved);
+                assert!(reserve_softnet_slot_for_reactivating_reply(local).is_none());
+                assert_eq!(
+                    with_softnet_lock(local, |b| b.reserved),
+                    reserved_before,
+                    "failed reactivating reply reservation must leave backlog.reserved intact"
+                );
+                drop(existing_res);
 
                 // Deferred reactivation RPS exclusion: while an in-flight
                 // reservation keeps `local` closed, RPS targeting `local` must
