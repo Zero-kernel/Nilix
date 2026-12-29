@@ -5427,13 +5427,6 @@ fn absorb_blocked_finished_scalar_prefix_into_active_stage(
         old_info,
         Some((_, seq, true)) if old_ps == 0 || seq == old_ps
     );
-    let old_pub_mono = if old_committed {
-        old_info.unwrap().0
-    } else {
-        0
-    };
-    let old_resolved_seq = old_info.map_or(0, |(_, s, _)| s);
-    let old_eff_seq = effective_seg_pub_seq(old_ps, old_resolved_seq);
     let proc_cgid = proc.cgroup_id;
 
     let (
@@ -5475,14 +5468,11 @@ fn absorb_blocked_finished_scalar_prefix_into_active_stage(
     let mut g2_post_scale: u64 = 0;
     let mut g2_max_end_ns: u64 = 0;
 
-    let seg_matches = |s: crate::process::UnresolvedWeightSeg| -> bool {
-        s.dequeue_epoch == cur_epoch
-            && (s.prepriced
-                || s.target_gen == 0
-                || (s.target_gen == old_pg
-                    && effective_seg_pub_seq(s.pub_seq, old_resolved_seq) == old_eff_seq))
-    };
     let mut fold_one = |seg: crate::process::UnresolvedWeightSeg| -> Result<(), ()> {
+        // Never partially absorb across dequeue-epoch boundaries (`A43-01`).
+        if seg.dequeue_epoch != cur_epoch {
+            return Err(());
+        }
         let counts_as_placed = seg.slice_applied;
         if seg.prepriced {
             let v = seg.start_ns;
@@ -5511,19 +5501,72 @@ fn absorb_blocked_finished_scalar_prefix_into_active_stage(
         if phys == 0 {
             return Ok(());
         }
-        if seg.target_gen == old_pg {
+        if seg.target_gen != 0 {
+            let is_active_stage =
+                seg.target_gen == commit_stage && (seg.pub_seq == 0 || seg.pub_seq == staged_seq);
+            if is_active_stage {
+                let calc = compute_staged_commit_and_abort_vdeltas_with_mode(
+                    seg.cgroup_id,
+                    seg.old_weight_gen,
+                    com_gen,
+                    seg.start_ns,
+                    seg.end_ns,
+                    seg.pre_zero_ns,
+                    pub_mono_ns,
+                    seg.pre_weight,
+                    seg.post_weight,
+                    seg.policy,
+                    seg.nice,
+                    false,
+                    true,
+                )
+                .map_err(|_| ())?;
+                if counts_as_placed {
+                    placed_commit = placed_commit.saturating_add(calc.v_commit);
+                    placed_abort = placed_abort.saturating_add(calc.v_abort);
+                } else {
+                    unplaced_phys = unplaced_phys.saturating_add(phys);
+                    unplaced_commit = unplaced_commit.saturating_add(calc.v_commit);
+                    unplaced_abort = unplaced_abort.saturating_add(calc.v_abort);
+                }
+                if seg.end_ns > g2_max_end_ns {
+                    g2_max_end_ns = seg.end_ns;
+                }
+                if seg.cgroup_id == proc_cgid {
+                    if seg.post_scale != 0 {
+                        g2_post_scale = seg.post_scale;
+                    }
+                    if let Some((ps, pg)) = calc.prior_committed {
+                        if best_prior.is_none_or(|(_, g)| pg > g) {
+                            best_prior = Some((ps, pg));
+                        }
+                    }
+                }
+                return Ok(());
+            }
+            // Any finished publication (`old_pg` OR any intervening finished
+            // publication in `cur_epoch` — `A43-01`): resolve exact outcome and
+            // fold its single deterministic vdelta into BOTH commit & abort!
+            let seg_info = crate::cgroup::try_weight_gen_committed_or_archived_pub_info_blocking(
+                seg.target_gen,
+            )?;
+            let seg_committed = matches!(
+                seg_info,
+                Some((_, seq, true)) if seg.pub_seq == 0 || seq == seg.pub_seq
+            );
+            let seg_pub_mono = if seg_committed {
+                seg_info.unwrap().0
+            } else {
+                seg.end_ns
+            };
             let calc = compute_staged_commit_and_abort_vdeltas_with_mode(
                 seg.cgroup_id,
                 seg.old_weight_gen,
-                com_gen.min(old_pg.saturating_sub(1)),
+                com_gen.min(seg.target_gen.saturating_sub(1)),
                 seg.start_ns,
                 seg.end_ns,
                 seg.pre_zero_ns,
-                if old_committed {
-                    old_pub_mono
-                } else {
-                    seg.end_ns
-                },
+                seg_pub_mono,
                 seg.pre_weight,
                 seg.post_weight,
                 seg.policy,
@@ -5532,7 +5575,7 @@ fn absorb_blocked_finished_scalar_prefix_into_active_stage(
                 true,
             )
             .map_err(|_| ())?;
-            let v = if old_committed {
+            let v = if seg_committed {
                 calc.v_commit
             } else {
                 calc.v_abort
@@ -5546,12 +5589,12 @@ fn absorb_blocked_finished_scalar_prefix_into_active_stage(
                 unplaced_abort = unplaced_abort.saturating_add(v);
             }
             if seg.cgroup_id == proc_cgid {
-                if old_committed
-                    && seg.end_ns >= old_pub_mono
+                if seg_committed
+                    && seg.end_ns >= seg_pub_mono
                     && seg.post_scale != 0
-                    && best_prior.is_none_or(|(_, g)| old_pg > g)
+                    && best_prior.is_none_or(|(_, g)| seg.target_gen > g)
                 {
-                    best_prior = Some((seg.post_scale, old_pg));
+                    best_prior = Some((seg.post_scale, seg.target_gen));
                 }
                 if let Some((ps, pg)) = calc.prior_committed {
                     if best_prior.is_none_or(|(_, g)| pg > g) {
@@ -5561,9 +5604,18 @@ fn absorb_blocked_finished_scalar_prefix_into_active_stage(
             }
             return Ok(());
         }
-        // `seg.target_gen == 0`: price against active `(commit_stage, pub_mono_ns)`
-        // if affected, otherwise single committed pricing!
-        match crate::cgroup::weight_transition_scale_at_gen(seg.cgroup_id, commit_stage)? {
+        // `seg.target_gen == 0`: resolve via lock-free slot with registry
+        // fallback under forced `WEIGHT_HIST_INDEX_SEQ` contention (`B43-02`),
+        // then price against active `(commit_stage, pub_mono_ns)` if affected!
+        let g2_scale_opt =
+            match crate::cgroup::weight_transition_scale_at_gen(seg.cgroup_id, commit_stage) {
+                Ok(v) => v,
+                Err(()) => crate::cgroup::weight_transition_scale_at_gen_via_registry(
+                    seg.cgroup_id,
+                    commit_stage,
+                )?,
+            };
+        match g2_scale_opt {
             Some(g2_s) => {
                 let g2_post_w = effective_fair_weight(seg.policy, seg.nice, g2_s).max(1);
                 let calc = compute_staged_commit_and_abort_vdeltas_with_mode(
@@ -5651,24 +5703,14 @@ fn absorb_blocked_finished_scalar_prefix_into_active_stage(
     };
     let mut inline_consumed = 0usize;
     for &seg in &inline_copy[..seg_len] {
-        if !seg_matches(seg) {
-            break;
-        }
         if fold_one(seg).is_err() {
             return false;
         }
         inline_consumed += 1;
     }
     let mut overflow_consumed = 0usize;
-    let mut cur_node = if inline_consumed == seg_len {
-        overflow_head_1
-    } else {
-        0
-    };
+    let mut cur_node = overflow_head_1;
     while let Some((seg, next_node)) = peek_unresolved_overflow_node(cur_node) {
-        if !seg_matches(seg) {
-            break;
-        }
         if fold_one(seg).is_err() {
             return false;
         }
@@ -5678,10 +5720,7 @@ fn absorb_blocked_finished_scalar_prefix_into_active_stage(
     #[cfg(any(test, feature = "host_harness"))]
     let mut hosted_spill_consumed = 0usize;
     #[cfg(any(test, feature = "host_harness"))]
-    if proc.exec_ext().hosted_spill_nonempty
-        && inline_consumed == seg_len
-        && (overflow_head_1 == 0 || cur_node == 0)
-    {
+    if proc.exec_ext().hosted_spill_nonempty {
         let ext_key = proc.exec_ext() as *const crate::process::ExecAcctExt as usize;
         let mut spill_idx = 0usize;
         loop {
@@ -5694,9 +5733,6 @@ fn absorb_blocked_finished_scalar_prefix_into_active_stage(
             let Some(seg) = seg_opt else {
                 break;
             };
-            if !seg_matches(seg) {
-                break;
-            }
             if fold_one(seg).is_err() {
                 return false;
             }
@@ -5705,7 +5741,7 @@ fn absorb_blocked_finished_scalar_prefix_into_active_stage(
         }
     }
 
-    // All segments succeeded: commit transaction atomically!
+    // All segments in `cur_epoch` succeeded: commit transaction atomically!
     #[cfg(any(test, feature = "host_harness"))]
     if hosted_spill_consumed > 0 {
         let ext_key = proc.exec_ext() as *const crate::process::ExecAcctExt as usize;
@@ -5763,14 +5799,24 @@ fn absorb_blocked_finished_scalar_prefix_into_active_stage(
     true
 }
 
-/// Strict publication-attempt precedence: generation is monotonic and
-/// `CGROUP_WEIGHT_ACTIVE_PUB_SEQ` strictly increases across every attempt
-/// (including aborted-generation reuse — `A41-01 / B41-01`).
+/// Strict wrap-safe publication-attempt precedence: both
+/// `CGROUP_WEIGHT_GENERATION` and `CGROUP_WEIGHT_ACTIVE_PUB_SEQ` advance by
+/// wrapping non-zero increments (skipping `0`), so half-space signed
+/// `wrapping_sub` preserves exact causal order even across 64-bit rollover
+/// (`A41-01 / B41-01 / B43-03`).
 #[inline]
 fn pub_attempt_is_strictly_older(g_old: u64, s_old: u64, g_new: u64, s_new: u64) -> bool {
-    g_old != 0
-        && g_new != 0
-        && (g_old < g_new || (g_old == g_new && s_old != 0 && s_new != 0 && s_old < s_new))
+    if g_old == 0 || g_new == 0 {
+        return false;
+    }
+    let dg = g_new.wrapping_sub(g_old) as i64;
+    if dg > 0 {
+        true
+    } else if dg == 0 {
+        s_old != 0 && s_new != 0 && (s_new.wrapping_sub(s_old) as i64) > 0
+    } else {
+        false
+    }
 }
 
 /// Find the first non-zero publication `(target_gen, pub_seq)` in the FIFO
@@ -8593,6 +8639,45 @@ fn flush_unresolved_fair_weight_exec_bounded_with_mode(
         // newer scalar folded behind an older B24-05 queue prefix never
         // preempts the older queued publication, in strictly O(N) total time.
         let first_is_pub = !first.prepriced && first.target_gen != 0;
+        // Re-evaluate intermediate scalar precedence after each drained
+        // publication group (`B43-01`): if `pending_commit_*` holds a
+        // publication STRICTLY OLDER than `first`, finalize `pending_commit_*`
+        // BEFORE processing the newer queued publication (holding if still in
+        // flight or contended)!
+        if first_is_pub
+            && pending_g != 0
+            && pub_attempt_is_strictly_older(pending_g, pending_s, first.target_gen, first.pub_seq)
+        {
+            if commit_stage == pending_g && active_seq == pending_s {
+                return slice_expired;
+            }
+            match lookup_pub_info(pending_g) {
+                Ok(resolved_info) => match replay_unresolved_weight_batch(
+                    proc,
+                    &[],
+                    0,
+                    pending_g,
+                    pending_s,
+                    pending_s,
+                    false,
+                    None,
+                    false,
+                    resolved_info,
+                    true,
+                    tick_ns,
+                    vdelta_budget,
+                    use_registry_collector,
+                ) {
+                    Ok((exp, _)) => {
+                        slice_expired |= exp;
+                        finalize_deferred_dequeue_lag_if_drained(proc);
+                        continue;
+                    }
+                    Err(()) => return slice_expired,
+                },
+                Err(()) => return slice_expired,
+            }
+        }
         let mut lookahead = LeadingLookahead::None;
         let mut pending_behind_older = false;
         if !first_is_pub {
@@ -8672,14 +8757,39 @@ fn flush_unresolved_fair_weight_exec_bounded_with_mode(
                 // Fall through to the unified finished-batch path with
                 // `batch_pub_gen = pending_g` (or `lookahead_finished`)!
             } else {
-                match crate::cgroup::weight_transition_scale_at_gen(first.cgroup_id, commit_stage) {
-                    Ok(Some(post_scale)) => {
-                        if !can_fold_into_pending_commit(
-                            proc,
+                let g2_scale_res = match crate::cgroup::weight_transition_scale_at_gen(
+                    first.cgroup_id,
+                    commit_stage,
+                ) {
+                    Ok(v) => Ok(v),
+                    Err(()) if use_registry_collector => {
+                        crate::cgroup::weight_transition_scale_at_gen_via_registry(
+                            first.cgroup_id,
                             commit_stage,
-                            staged_seq,
-                            first.dequeue_epoch,
-                        ) {
+                        )
+                    }
+                    Err(()) => Err(()),
+                };
+                match g2_scale_res {
+                    Ok(Some(post_scale)) => {
+                        let is_open_epoch =
+                            first.dequeue_epoch == proc.exec_ext().cur_dequeue_epoch;
+                        let can_fold_closed = !is_open_epoch
+                            && first.placed
+                            && can_fold_into_closed_deferred_epoch(
+                                proc,
+                                commit_stage,
+                                staged_seq,
+                                first.dequeue_epoch,
+                            );
+                        if !can_fold_closed
+                            && !can_fold_into_pending_commit(
+                                proc,
+                                commit_stage,
+                                staged_seq,
+                                first.dequeue_epoch,
+                            )
+                        {
                             return slice_expired;
                         }
                         let first_post_weight =
@@ -8707,22 +8817,40 @@ fn flush_unresolved_fair_weight_exec_bounded_with_mode(
                         };
                         // Fold BEFORE removing `unresolved_segs[0]` so
                         // `has_unresolved_weight_work()` stays `true` continuously
-                        // (`B23-04 / C23-m2`).
-                        fold_into_pending_commit_totals(
-                            proc,
-                            commit_stage,
-                            staged_seq,
-                            first.dequeue_epoch,
-                            first.cgroup_id,
-                            post_scale,
-                            staged_pub_mono,
-                            first.end_ns,
-                            first.placed,
-                            phys,
-                            calc.v_commit,
-                            calc.v_abort,
-                            calc.prior_committed,
-                        );
+                        // (`B23-04 / C23-m2`), routing closed-epoch segments into
+                        // their closed `DeferredDequeueEpoch` so `pending_commit_*`
+                        // remains free for `cur_dequeue_epoch` (`A43-02`).
+                        if can_fold_closed {
+                            fold_into_closed_deferred_epoch(
+                                proc,
+                                commit_stage,
+                                staged_seq,
+                                first.dequeue_epoch,
+                                first.cgroup_id,
+                                post_scale,
+                                staged_pub_mono,
+                                first.end_ns,
+                                calc.v_commit,
+                                calc.v_abort,
+                                calc.prior_committed,
+                            );
+                        } else {
+                            fold_into_pending_commit_totals(
+                                proc,
+                                commit_stage,
+                                staged_seq,
+                                first.dequeue_epoch,
+                                first.cgroup_id,
+                                post_scale,
+                                staged_pub_mono,
+                                first.end_ns,
+                                first.placed,
+                                phys,
+                                calc.v_commit,
+                                calc.v_abort,
+                                calc.prior_committed,
+                            );
+                        }
                         let ext = proc.exec_ext_mut();
                         let remain_inline = seg_len - 1;
                         ext.unresolved_segs.copy_within(1..seg_len, 0);
@@ -27831,10 +27959,16 @@ mod tests {
                                     ];
                                     ext.unresolved_weight_len = 4;
                                     inc_unresolved_weight_pending();
+                                    // C43-m2: Use UNEQUAL commit vs abort vdeltas on the older G1
+                                    // scalar (`[10.4ms, 10.6ms)` crossing `G1@10.5ms`: 300_000 on
+                                    // commit vs 200_000 on abort) so selecting the wrong branch in
+                                    // `absorb_blocked_finished_scalar_prefix_into_active_stage`
+                                    // immediately fails numerical assertions for placed, unplaced,
+                                    // and saved-lag!
                                     if with_old_pending_scalar {
                                         fold_into_pending_commit_totals(
-                                            &mut p, g1, s1, 0, b41_id, 50, 10_500_000, 9_000_000,
-                                            true, 100_000, 100_000, 100_000, None,
+                                            &mut p, g1, s1, 0, b41_id, 50, 10_500_000, 10_600_000,
+                                            true, 200_000, 300_000, 200_000, None,
                                         );
                                     }
                                     let mut u = pcb_u.lock();
@@ -27850,8 +27984,8 @@ mod tests {
                                     inc_unresolved_weight_pending();
                                     if with_old_pending_scalar {
                                         fold_into_pending_commit_totals(
-                                            &mut u, g1, s1, 0, b41_id, 50, 10_500_000, 9_000_000,
-                                            false, 100_000, 100_000, 100_000, None,
+                                            &mut u, g1, s1, 0, b41_id, 50, 10_500_000, 10_600_000,
+                                            false, 200_000, 300_000, 200_000, None,
                                         );
                                     }
                                     let mut l = pcb_lag.lock();
@@ -27866,8 +28000,8 @@ mod tests {
                                     inc_unresolved_weight_pending();
                                     if with_old_pending_scalar {
                                         fold_into_pending_commit_totals(
-                                            &mut l, g1, s1, 0, b41_id, 50, 10_500_000, 9_000_000,
-                                            true, 100_000, 100_000, 100_000, None,
+                                            &mut l, g1, s1, 0, b41_id, 50, 10_500_000, 10_600_000,
+                                            true, 200_000, 300_000, 200_000, None,
                                         );
                                     }
                                 }
@@ -27891,6 +28025,7 @@ mod tests {
                                 let p_c = pcb_p.clone();
                                 let u_c = pcb_u.clone();
                                 let l_c = pcb_lag.clone();
+                                let g2_b41_atom = AtomicU64::new(0);
                                 let run_b41 = std::panic::catch_unwind(
                                     std::panic::AssertUnwindSafe(|| {
                                         cg_b41
@@ -27899,7 +28034,13 @@ mod tests {
                                                     cpu_weight: Some(200),
                                                     ..Default::default()
                                                 },
-                                                || (11_000_000, 11_000_000),
+                                                || {
+                                                    g2_b41_atom.store(
+                                                        cgroup::cpu_weight_commit_stage(),
+                                                        AtomicOrdering::Release,
+                                                    );
+                                                    (11_000_000, 11_000_000)
+                                                },
                                                 || {},
                                                 || {
                                                     struct SpillOffB41;
@@ -27918,20 +28059,26 @@ mod tests {
                                                         if with_old_pending_scalar { 0 } else { 4 };
                                                     {
                                                         let mut p = p_c.lock();
-                                                        // `[11.5ms, 12.5ms)`: 1ms strictly after
-                                                        // `G2@11.0ms` (500_000 @ 2048 on commit vs
-                                                        // 2_000_000 @ 512 on abort)!
-                                                        let _ = account_fair_slice_update_at(
-                                                            &mut p,
-                                                            1_000_000,
-                                                            12_500_000,
-                                                            TICK_NS,
-                                                        );
+                                                        // B43-02: Under occupied scalar, ALSO
+                                                        // force `WEIGHT_HIST_INDEX_SEQ` odd to
+                                                        // verify registry fallback succeeds!
+                                                        let run_p = |p: &mut Process| {
+                                                            let _ = account_fair_slice_update_at(
+                                                                p, 1_000_000, 12_500_000, TICK_NS,
+                                                            );
+                                                        };
+                                                        if with_old_pending_scalar {
+                                                            cgroup::with_weight_hist_index_odd_seq_already_locked(|| {
+                                                                run_p(&mut p);
+                                                            });
+                                                        } else {
+                                                            run_p(&mut p);
+                                                        }
                                                         assert!(!p.exec_ext().hosted_spill_nonempty);
                                                         assert_eq!(
                                                             p.exec_ext().unresolved_weight_len,
                                                             exp_inline_after,
-                                                            "B24-05 prefix must stay intact (empty scalar) or absorb atomically (occupied scalar) during G2 (A41-01 / A42-02)"
+                                                            "B24-05 prefix must stay intact (empty scalar) or absorb atomically (occupied scalar) during G2 (A41-01 / A42-02 / B43-02)"
                                                         );
                                                         assert_eq!(
                                                             p.exec_ext().pending_commit_gen,
@@ -27986,8 +28133,9 @@ mod tests {
                                 } else {
                                     assert!(run_b41.is_ok());
                                 }
+                                let g2_b41 = g2_b41_atom.load(AtomicOrdering::Acquire);
                                 let old_scalar_v: u64 =
-                                    if with_old_pending_scalar { 100_000 } else { 0 };
+                                    if with_old_pending_scalar { 300_000 } else { 0 };
                                 // 3 x 200us @ 1024 = 600_000
                                 // `[10.0, 11.5)`:
                                 //   commit: 0.5ms@1024 (500k) + 0.5ms@512 (1000k) + 0.5ms@2048 (250k) = 1_750_000
@@ -28005,6 +28153,27 @@ mod tests {
                                 let exp_w_b41 = if is_abort_b41 { 512 } else { 2048 };
                                 {
                                     let mut p = pcb_p.lock();
+                                    // B43-04 / C43-m1: Distinct-generation discriminating FIFO
+                                    // check — contend ONLY `g1`'s timestamp slot while `g2`'s
+                                    // slot remains readable (`(g1 & 255) != (g2 & 255)`) and
+                                    // verify `g2` scalar CANNOT overtake `g1`!
+                                    if !with_old_pending_scalar && (g1 & 255) != (g2_b41 & 255) {
+                                        cgroup::with_weight_gen_pub_mono_odd_seq(g1, || {
+                                            assert!(
+                                                cgroup::try_weight_gen_staged_pub_info(g2_b41)
+                                                    .is_ok(),
+                                                "g2 pub-mono slot must remain readable while g1 slot is contended (B43-04 / C43-m1)"
+                                            );
+                                            let _ =
+                                                flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                                            assert_eq!(
+                                                p.exec_ext().pending_commit_gen,
+                                                g2_b41,
+                                                "readable newer g2 scalar must NOT overtake contended older g1 queue prefix (B43-04 / C43-m1)"
+                                            );
+                                            assert_eq!(p.exec_ext().unresolved_weight_len, 4);
+                                        });
+                                    }
                                     let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
                                     assert!(!p.exec_ext().has_unresolved_weight_work());
                                     assert_eq!(
@@ -28037,13 +28206,13 @@ mod tests {
                                     assert!(!l.exec_ext().has_unresolved_weight_work());
                                     if is_abort_b41 {
                                         let exp_lag = if with_old_pending_scalar {
-                                            -7_200_000i64
+                                            -7_400_000i64
                                         } else {
                                             -7_100_000i64
                                         };
                                         assert_eq!(
                                             l.eevdf.vlag, exp_lag,
-                                            "A42-02/C42-m1 atomic saved-lag clamp (old_scalar={}) must equal {} without premature weight-1024 clamping",
+                                            "A42-02/C42-m1/C43-m2 atomic saved-lag clamp (old_scalar={}) must equal {} without premature weight-1024 clamping or wrong commit/abort scalar pricing",
                                             with_old_pending_scalar, exp_lag
                                         );
                                         assert_eq!(
@@ -28369,6 +28538,510 @@ mod tests {
                                 a42_verified,
                                 "A42-01/C42-M1 reused-gen regression (abort={}) must verify within bounded retries",
                                 is_abort_a42
+                            );
+                        }
+                        // A43-01: Full `cur_epoch` absorption with an intervening aborted
+                        // attempt behind `[G1 scalar, G1 seg, blocked target_gen==0]` must
+                        // match non-exhausted replay bit-for-bit (`-6_250_000`, NEVER
+                        // reordered `-4_050_000`!).
+                        {
+                            let mut a4301_verified = false;
+                            for attempt in 0..8usize {
+                                let cg_a43 = cgroup::create_cgroup(0, CgroupControllers::CPU)
+                                    .expect("A43-01 cg");
+                                let a43_id = cg_a43.id();
+                                cleanup.cgs.push(a43_id);
+                                let g0_a43 = cgroup::cpu_weight_generation();
+                                let g1_a43_atom = AtomicU64::new(0);
+                                let s1_a43_atom = AtomicU64::new(0);
+                                cg_a43
+                                    .set_limit_with_clock_and_hooks(
+                                        CgroupLimits {
+                                            cpu_weight: Some(200),
+                                            ..Default::default()
+                                        },
+                                        || {
+                                            g1_a43_atom.store(
+                                                cgroup::cpu_weight_commit_stage(),
+                                                AtomicOrdering::Release,
+                                            );
+                                            s1_a43_atom.store(
+                                                cgroup::weight_active_pub_seq(),
+                                                AtomicOrdering::Release,
+                                            );
+                                            (10_500_000, 10_500_000)
+                                        },
+                                        || {},
+                                        || {},
+                                    )
+                                    .expect("A43-01 G1=200@10.5ms");
+                                let g1_a43 = g1_a43_atom.load(AtomicOrdering::Acquire);
+                                let s1_a43 = s1_a43_atom.load(AtomicOrdering::Acquire);
+                                // Abort intervening attempt `S_ab` (to be reused by `G2`):
+                                let g_ab_atom = AtomicU64::new(0);
+                                let s_ab_atom = AtomicU64::new(0);
+                                let ab_mid =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        cg_a43
+                                            .set_limit_with_clock_and_hooks(
+                                                CgroupLimits {
+                                                    cpu_weight: Some(50),
+                                                    ..Default::default()
+                                                },
+                                                || {
+                                                    g_ab_atom.store(
+                                                        cgroup::cpu_weight_commit_stage(),
+                                                        AtomicOrdering::Release,
+                                                    );
+                                                    s_ab_atom.store(
+                                                        cgroup::weight_active_pub_seq(),
+                                                        AtomicOrdering::Release,
+                                                    );
+                                                    (10_800_000, 10_800_000)
+                                                },
+                                                || {},
+                                                || panic!("intentional A43-01 intervening abort"),
+                                            )
+                                            .expect("A43-01 mid abort");
+                                    }));
+                                assert_expected_panic(
+                                    ab_mid,
+                                    "intentional A43-01 intervening abort",
+                                );
+                                let g_ab = g_ab_atom.load(AtomicOrdering::Acquire);
+                                let s_ab = s_ab_atom.load(AtomicOrdering::Acquire);
+                                let mk_a43_pcb = |pid: usize| {
+                                    let pcb = Process::try_new_pcb(
+                                        pid,
+                                        0,
+                                        ProcessNameSnapshot::from_parts("a43_01", ""),
+                                        120,
+                                    )
+                                    .expect("a43_01");
+                                    let mut p = pcb.lock();
+                                    p.cgroup_id = a43_id;
+                                    p.sched_policy = SCHED_OTHER;
+                                    p.eevdf.short_burst = false;
+                                    p.eevdf.slice_ns = 4_000_000;
+                                    p.apply_eevdf_weight_scale(100, g0_a43);
+                                    p.eevdf.place(10_000_000, false);
+                                    p.eevdf
+                                        .save_lag_for_reason(6_000_000, DequeueReason::Throttle);
+                                    assert_eq!(p.eevdf.vlag, -4_000_000);
+                                    // Unequal G1 scalar: 100_000 commit vs 200_000 abort!
+                                    fold_into_pending_commit_totals(
+                                        &mut p, g1_a43, s1_a43, 0, a43_id, 200, 10_500_000,
+                                        10_600_000, true, 200_000, 100_000, 200_000, None,
+                                    );
+                                    let ext = p.exec_ext_mut();
+                                    ext.unresolved_segs = [
+                                        // 200k pre-boundary G1 seg (200us@1024 = 200k)
+                                        crate::process::UnresolvedWeightSeg {
+                                            cgroup_id: a43_id,
+                                            target_gen: g1_a43,
+                                            pub_seq: s1_a43,
+                                            old_weight_gen: g0_a43,
+                                            start_ns: 9_000_000,
+                                            end_ns: 9_200_000,
+                                            pre_zero_ns: 0,
+                                            pre_weight: 1024,
+                                            post_weight: 2048,
+                                            post_scale: 200,
+                                            policy: SCHED_OTHER,
+                                            nice: 0,
+                                            placed: true,
+                                            slice_applied: true,
+                                            prepriced: false,
+                                            dequeue_epoch: 0,
+                                        },
+                                        // Blocked [10.0, 11.5): 0.5ms@1024 (500k) + 0.5ms@2048 (250k)
+                                        // + 0.5ms@512 (1000k) = 1_750_000 on G2 commit!
+                                        crate::process::UnresolvedWeightSeg {
+                                            cgroup_id: a43_id,
+                                            target_gen: 0,
+                                            pub_seq: 0,
+                                            old_weight_gen: g0_a43,
+                                            start_ns: 10_000_000,
+                                            end_ns: 11_500_000,
+                                            pre_zero_ns: 0,
+                                            pre_weight: 1024,
+                                            post_weight: 1024,
+                                            post_scale: 0,
+                                            policy: SCHED_OTHER,
+                                            nice: 0,
+                                            placed: true,
+                                            slice_applied: true,
+                                            prepriced: false,
+                                            dequeue_epoch: 0,
+                                        },
+                                        // 2 x 200us aborted intervening segs [10.6, 10.8) &
+                                        // [10.8, 11.0) @ 2048 = 100k + 100k = 200k!
+                                        crate::process::UnresolvedWeightSeg {
+                                            cgroup_id: a43_id,
+                                            target_gen: g_ab,
+                                            pub_seq: s_ab,
+                                            old_weight_gen: g1_a43,
+                                            start_ns: 10_600_000,
+                                            end_ns: 10_800_000,
+                                            pre_zero_ns: 0,
+                                            pre_weight: 2048,
+                                            post_weight: 512,
+                                            post_scale: 50,
+                                            policy: SCHED_OTHER,
+                                            nice: 0,
+                                            placed: true,
+                                            slice_applied: true,
+                                            prepriced: false,
+                                            dequeue_epoch: 0,
+                                        },
+                                        crate::process::UnresolvedWeightSeg {
+                                            cgroup_id: a43_id,
+                                            target_gen: g_ab,
+                                            pub_seq: s_ab,
+                                            old_weight_gen: g1_a43,
+                                            start_ns: 10_800_000,
+                                            end_ns: 11_000_000,
+                                            pre_zero_ns: 0,
+                                            pre_weight: 2048,
+                                            post_weight: 512,
+                                            post_scale: 50,
+                                            policy: SCHED_OTHER,
+                                            nice: 0,
+                                            placed: true,
+                                            slice_applied: true,
+                                            prepriced: false,
+                                            dequeue_epoch: 0,
+                                        },
+                                    ];
+                                    ext.unresolved_weight_len = 4;
+                                    drop(p);
+                                    pcb
+                                };
+                                let pcb_exh = mk_a43_pcb(911_100 + attempt * 2);
+                                let pcb_ref = mk_a43_pcb(911_101 + attempt * 2);
+                                let g2_a43_atom = AtomicU64::new(0);
+                                let p_exh_c = pcb_exh.clone();
+                                let p_ref_c = pcb_ref.clone();
+                                cg_a43
+                                    .set_limit_with_clock_and_hooks(
+                                        CgroupLimits {
+                                            cpu_weight: Some(50),
+                                            ..Default::default()
+                                        },
+                                        || {
+                                            g2_a43_atom.store(
+                                                cgroup::cpu_weight_commit_stage(),
+                                                AtomicOrdering::Release,
+                                            );
+                                            (11_000_000, 11_000_000)
+                                        },
+                                        || {},
+                                        || {
+                                            // Non-exhausted reference records unplaced `[11.5, 12.5)`
+                                            // into overflow while overflow is FREE:
+                                            {
+                                                let mut r = p_ref_c.lock();
+                                                record_unplaced_fair_exec_at(
+                                                    &mut r, 1_000_000, 12_500_000,
+                                                );
+                                            }
+                                            // Now exhaust General + DeferredReserve and disable
+                                            // hosted spill for `pcb_exh`:
+                                            {
+                                                let mut h = hog_a01.lock();
+                                                h.cgroup_id = a43_id;
+                                                h.sched_policy = SCHED_OTHER;
+                                                let seg = p_exh_c.lock().exec_ext().unresolved_segs
+                                                    [1];
+                                                while push_unresolved_overflow_back_tiered(
+                                                    h.exec_ext_mut(),
+                                                    seg,
+                                                    OverflowStoreTier::General,
+                                                ) {}
+                                                while push_unresolved_overflow_back_tiered(
+                                                    h.exec_ext_mut(),
+                                                    seg,
+                                                    OverflowStoreTier::DeferredReserve,
+                                                ) {}
+                                                inc_unresolved_weight_pending();
+                                            }
+                                            struct SpillOffA43;
+                                            impl Drop for SpillOffA43 {
+                                                fn drop(&mut self) {
+                                                    DISABLE_HOSTED_PRESAMPLE_SPILL
+                                                        .store(false, AtomicOrdering::Release);
+                                                }
+                                            }
+                                            DISABLE_HOSTED_PRESAMPLE_SPILL
+                                                .store(true, AtomicOrdering::Release);
+                                            let _no_spill = SpillOffA43;
+                                            let mut e = p_exh_c.lock();
+                                            record_unplaced_fair_exec_at(
+                                                &mut e, 1_000_000, 12_500_000,
+                                            );
+                                            assert!(!e.exec_ext().hosted_spill_nonempty);
+                                            assert_eq!(
+                                                e.exec_ext().unresolved_weight_len,
+                                                0,
+                                                "full cur_epoch absorption must leave zero intervening publications behind (A43-01)"
+                                            );
+                                        },
+                                    )
+                                    .expect("A43-01 G2=50@11.0ms");
+                                let g2_a43 = g2_a43_atom.load(AtomicOrdering::Acquire);
+                                {
+                                    let mut e = pcb_exh.lock();
+                                    let mut r = pcb_ref.lock();
+                                    let _ = flush_unresolved_fair_weight_exec(&mut e, TICK_NS);
+                                    let _ = flush_unresolved_fair_weight_exec(&mut r, TICK_NS);
+                                    assert!(!e.exec_ext().has_unresolved_weight_work());
+                                    assert!(!r.exec_ext().has_unresolved_weight_work());
+                                    if g2_a43 == g_ab {
+                                        // `-4_000_000 - (100_000 + 200_000 + 1_750_000 + 200_000)
+                                        // = -6_250_000` (NOT reordered `-4_050_000`)!
+                                        assert_eq!(
+                                            e.eevdf.vlag, -6_250_000,
+                                            "exhausted full-cur_epoch absorption must match chronological -6_250_000, NEVER reordered -4_050_000 (A43-01)"
+                                        );
+                                        assert_eq!(
+                                            e.eevdf.vlag, r.eevdf.vlag,
+                                            "exhausted and non-exhausted replay must agree bit-for-bit on saved lag (A43-01)"
+                                        );
+                                        assert_eq!(
+                                            e.exec_ext().unplaced_fair_vruntime_ns,
+                                            2_000_000
+                                        );
+                                        assert_eq!(
+                                            e.exec_ext().unplaced_fair_vruntime_ns,
+                                            r.exec_ext().unplaced_fair_vruntime_ns
+                                        );
+                                        assert_eq!(e.eevdf.weight, 512);
+                                        a4301_verified = true;
+                                    }
+                                }
+                                {
+                                    let mut h = hog_a01.lock();
+                                    h.exec_ext_mut().reset();
+                                }
+                                drop(cg_a43);
+                                assert_eq!(cgroup::delete_cgroup(a43_id), Ok(()));
+                                if a4301_verified {
+                                    break;
+                                }
+                                std::thread::yield_now();
+                            }
+                            assert!(
+                                a4301_verified,
+                                "A43-01 mixed-attempt full absorption regression must verify within bounded retries"
+                            );
+                        }
+                        // B43-01: Intermediate scalar precedence re-evaluation inside Step 1!
+                        // Queue `[G1 (512@10.5ms), blocked-zero, (G2, S3) unplaced (256@12ms)]`
+                        // + intermediate aborted `(G2, S2)` placed scalar (`2_000_000`) starting
+                        // from `vlag = -4_000_000` (4ms slice, weight 1024):
+                        // Correct FIFO order `G1+zero (-7_100_000 @ 512) -> (G2, S2) (-8_000_000
+                        // clamped @ 512) -> (G2, S3) (unplaced @ 256)` yields `-8_000_000`,
+                        // NEVER `-9_100_000` from `(G2, S3)` overtaking `(G2, S2)`!
+                        {
+                            let mut b4301_verified = false;
+                            for attempt in 0..8usize {
+                                let cg_b43 = cgroup::create_cgroup(0, CgroupControllers::CPU)
+                                    .expect("B43-01 cg");
+                                let b43_id = cg_b43.id();
+                                cleanup.cgs.push(b43_id);
+                                let g0_b43 = cgroup::cpu_weight_generation();
+                                let g1_b43_atom = AtomicU64::new(0);
+                                let s1_b43_atom = AtomicU64::new(0);
+                                cg_b43
+                                    .set_limit_with_clock_and_hooks(
+                                        CgroupLimits {
+                                            cpu_weight: Some(50),
+                                            ..Default::default()
+                                        },
+                                        || {
+                                            g1_b43_atom.store(
+                                                cgroup::cpu_weight_commit_stage(),
+                                                AtomicOrdering::Release,
+                                            );
+                                            s1_b43_atom.store(
+                                                cgroup::weight_active_pub_seq(),
+                                                AtomicOrdering::Release,
+                                            );
+                                            (10_500_000, 10_500_000)
+                                        },
+                                        || {},
+                                        || {},
+                                    )
+                                    .expect("B43-01 G1=50@10.5ms");
+                                let g1_b43 = g1_b43_atom.load(AtomicOrdering::Acquire);
+                                let s1_b43 = s1_b43_atom.load(AtomicOrdering::Acquire);
+                                // Abort `(G2, S2)`:
+                                let g2_s2_atom = AtomicU64::new(0);
+                                let s2_b43_atom = AtomicU64::new(0);
+                                let ab_s2 =
+                                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                        cg_b43
+                                            .set_limit_with_clock_and_hooks(
+                                                CgroupLimits {
+                                                    cpu_weight: Some(200),
+                                                    ..Default::default()
+                                                },
+                                                || {
+                                                    g2_s2_atom.store(
+                                                        cgroup::cpu_weight_commit_stage(),
+                                                        AtomicOrdering::Release,
+                                                    );
+                                                    s2_b43_atom.store(
+                                                        cgroup::weight_active_pub_seq(),
+                                                        AtomicOrdering::Release,
+                                                    );
+                                                    (11_000_000, 11_000_000)
+                                                },
+                                                || {},
+                                                || panic!("intentional B43-01 S2 abort"),
+                                            )
+                                            .expect("B43-01 S2");
+                                    }));
+                                assert_expected_panic(ab_s2, "intentional B43-01 S2 abort");
+                                let g2_s2 = g2_s2_atom.load(AtomicOrdering::Acquire);
+                                let s2_b43 = s2_b43_atom.load(AtomicOrdering::Acquire);
+                                // Commit retry `(G2, S3)` at weight 25 (`256`) @ 12ms:
+                                let g2_s3_atom = AtomicU64::new(0);
+                                let s3_b43_atom = AtomicU64::new(0);
+                                cg_b43
+                                    .set_limit_with_clock_and_hooks(
+                                        CgroupLimits {
+                                            cpu_weight: Some(25),
+                                            ..Default::default()
+                                        },
+                                        || {
+                                            g2_s3_atom.store(
+                                                cgroup::cpu_weight_commit_stage(),
+                                                AtomicOrdering::Release,
+                                            );
+                                            s3_b43_atom.store(
+                                                cgroup::weight_active_pub_seq(),
+                                                AtomicOrdering::Release,
+                                            );
+                                            (12_000_000, 12_000_000)
+                                        },
+                                        || {},
+                                        || {},
+                                    )
+                                    .expect("B43-01 S3=25@12ms");
+                                let g2_s3 = g2_s3_atom.load(AtomicOrdering::Acquire);
+                                let s3_b43 = s3_b43_atom.load(AtomicOrdering::Acquire);
+                                let pcb_b43 = Process::try_new_pcb(
+                                    911_140 + attempt,
+                                    0,
+                                    ProcessNameSnapshot::from_parts("b43_01", ""),
+                                    120,
+                                )
+                                .expect("b43_01");
+                                {
+                                    let mut p = pcb_b43.lock();
+                                    p.cgroup_id = b43_id;
+                                    p.sched_policy = SCHED_OTHER;
+                                    p.eevdf.short_burst = false;
+                                    p.eevdf.slice_ns = 4_000_000;
+                                    p.apply_eevdf_weight_scale(100, g0_b43);
+                                    p.eevdf.place(10_000_000, false);
+                                    p.eevdf
+                                        .save_lag_for_reason(6_000_000, DequeueReason::Throttle);
+                                    assert_eq!(p.eevdf.vlag, -4_000_000);
+                                    // Intermediate aborted `(G2, S2)` placed scalar = 2_000_000:
+                                    fold_into_pending_commit_totals(
+                                        &mut p, g2_s2, s2_b43, 0, b43_id, 200, 11_000_000,
+                                        12_500_000, true, 1_000_000, 500_000, 2_000_000, None,
+                                    );
+                                    let ext = p.exec_ext_mut();
+                                    ext.unresolved_segs = [
+                                        crate::process::UnresolvedWeightSeg {
+                                            cgroup_id: b43_id,
+                                            target_gen: g1_b43,
+                                            pub_seq: s1_b43,
+                                            old_weight_gen: g0_b43,
+                                            start_ns: 9_000_000,
+                                            end_ns: 9_600_000,
+                                            pre_zero_ns: 0,
+                                            pre_weight: 1024,
+                                            post_weight: 512,
+                                            post_scale: 50,
+                                            policy: SCHED_OTHER,
+                                            nice: 0,
+                                            placed: true,
+                                            slice_applied: true,
+                                            prepriced: false,
+                                            dequeue_epoch: 0,
+                                        },
+                                        crate::process::UnresolvedWeightSeg {
+                                            cgroup_id: b43_id,
+                                            target_gen: 0,
+                                            pub_seq: 0,
+                                            old_weight_gen: g0_b43,
+                                            start_ns: 10_000_000,
+                                            end_ns: 11_500_000,
+                                            pre_zero_ns: 0,
+                                            pre_weight: 1024,
+                                            post_weight: 1024,
+                                            post_scale: 0,
+                                            policy: SCHED_OTHER,
+                                            nice: 0,
+                                            placed: true,
+                                            slice_applied: true,
+                                            prepriced: false,
+                                            dequeue_epoch: 0,
+                                        },
+                                        // Newer `(G2, S3)` unplaced seg `[12.0, 12.5)` -> 2_000_000
+                                        // @ 256, installing weight 256 (max lag 16ms)!
+                                        crate::process::UnresolvedWeightSeg {
+                                            cgroup_id: b43_id,
+                                            target_gen: g2_s3,
+                                            pub_seq: s3_b43,
+                                            old_weight_gen: g1_b43,
+                                            start_ns: 12_000_000,
+                                            end_ns: 12_500_000,
+                                            pre_zero_ns: 0,
+                                            pre_weight: 512,
+                                            post_weight: 256,
+                                            post_scale: 25,
+                                            policy: SCHED_OTHER,
+                                            nice: 0,
+                                            placed: false,
+                                            slice_applied: false,
+                                            prepriced: false,
+                                            dequeue_epoch: 0,
+                                        },
+                                        crate::process::UnresolvedWeightSeg::zeroed(),
+                                    ];
+                                    ext.unresolved_weight_len = 3;
+                                    ext.has_unplaced_unresolved = true;
+                                    let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                                    assert!(!p.exec_ext().has_unresolved_weight_work());
+                                    if g2_s3 == g2_s2 {
+                                        assert!(s3_b43 > s2_b43);
+                                        assert_eq!(
+                                            p.eevdf.vlag, -8_000_000,
+                                            "intermediate (G2, S2) scalar must replay BEFORE newer queued (G2, S3) so lag clamps at weight 512 (-8_000_000, NOT -9_100_000 @ 256) (B43-01)"
+                                        );
+                                        assert_eq!(p.eevdf.weight, 256);
+                                        assert_eq!(
+                                            p.exec_ext().unplaced_fair_vruntime_ns,
+                                            2_000_000
+                                        );
+                                        b4301_verified = true;
+                                    }
+                                }
+                                drop(cg_b43);
+                                assert_eq!(cgroup::delete_cgroup(b43_id), Ok(()));
+                                if b4301_verified {
+                                    break;
+                                }
+                                std::thread::yield_now();
+                            }
+                            assert!(
+                                b4301_verified,
+                                "B43-01 intermediate scalar precedence regression must verify within bounded retries"
                             );
                         }
                         // B38-04: Extended contention (> 16 flush retries) while older raw
@@ -34717,6 +35390,168 @@ mod tests {
                             p.eevdf.vruntime, 14_000_000,
                             "Epoch 1 post-sample [4ms,6ms)@512 must replay exact 4ms (10ms -> 14ms), NOT cached 2ms (B32-03)"
                         );
+                        // A43-02: Same closed-epoch scenario with an untagged raw
+                        // (`prepriced == false`, `target_gen == 0`) segment surviving
+                        // dequeue+early-wake from Epoch 0 into Epoch 1, followed by 5
+                        // non-contiguous post-sample Epoch 1 intervals (`200_000ns` each)
+                        // under General+Deferred exhaustion and hosted spill disabled:
+                        // closed-epoch zero-target MUST route to
+                        // `fold_into_closed_deferred_epoch` so `pending_commit_*` stays
+                        // free for Epoch 1 -> exact `12_000_000` (5 x 400k @ 512), NOT
+                        // cached `11_800_000`!
+                        let cg_a4302 =
+                            cgroup::create_cgroup(0, CgroupControllers::CPU).expect("A43-02 cg");
+                        let a4302_id = cg_a4302.id();
+                        cleanup.cgs.push(a4302_id);
+                        cg_a4302
+                            .set_limit_with_clock(
+                                CgroupLimits {
+                                    cpu_weight: Some(200),
+                                    ..Default::default()
+                                },
+                                || (500_000, 500_000),
+                            )
+                            .expect("A43-02 init weight 200");
+                        let g0_a4302 = cgroup::cpu_weight_generation();
+                        cg_a4302
+                            .set_limit_with_clock(
+                                CgroupLimits {
+                                    cpu_weight: Some(100),
+                                    ..Default::default()
+                                },
+                                || (1_500_000, 1_500_000),
+                            )
+                            .expect("A43-02 mid weight 100");
+                        let g_mid_a4302 = cgroup::cpu_weight_generation();
+                        let pcb_a4302 = Process::try_new_pcb(
+                            911_160,
+                            0,
+                            ProcessNameSnapshot::from_parts("a43_02", ""),
+                            120,
+                        )
+                        .expect("a43_02");
+                        {
+                            let mut q = pcb_a4302.lock();
+                            q.cgroup_id = a4302_id;
+                            q.sched_policy = SCHED_OTHER;
+                            q.eevdf.short_burst = false;
+                            q.apply_eevdf_weight_scale(200, g0_a4302);
+                            q.eevdf.place(10_000_000, false);
+                            // Queue a genuine raw (`prepriced == false`, `target_gen == 0`)
+                            // segment in Epoch 0 under contended `WEIGHT_GEN_PUB_MONO`,
+                            // then block & early-wake into Epoch 1 while contention keeps
+                            // the Epoch 0 raw segment in the FIFO!
+                            let mut b0 = (i64::MAX / 4) as u64;
+                            cgroup::with_weight_gen_pub_mono_odd_seq(g_mid_a4302, || {
+                                let _ = buffer_contended_committed_fair_exec(
+                                    &mut q, 1_000_000, 2_000_000, true, TICK_NS, &mut b0,
+                                )
+                                .expect("A43-02 raw target_gen==0 in Epoch 0");
+                                assert!(!q.exec_ext().unresolved_segs[0].prepriced);
+                                assert_eq!(q.exec_ext().unresolved_segs[0].target_gen, 0);
+                                assert_eq!(q.exec_ext().unresolved_segs[0].dequeue_epoch, 0);
+                                q.eevdf
+                                    .save_lag_for_reason(10_000_000, DequeueReason::VoluntaryBlock);
+                                record_deferred_dequeue_lag_locked(
+                                    &mut q,
+                                    0,
+                                    0,
+                                    DequeueReason::VoluntaryBlock,
+                                );
+                                let _ = place_eevdf_and_apply_unplaced(
+                                    &mut q, 10_000_000, false, TICK_NS,
+                                );
+                            });
+                            assert_eq!(q.exec_ext().unresolved_weight_len, 1);
+                            assert!(!q.exec_ext().unresolved_segs[0].prepriced);
+                            assert_eq!(q.exec_ext().unresolved_segs[0].target_gen, 0);
+                            assert_eq!(q.exec_ext().unresolved_segs[0].dequeue_epoch, 0);
+                            assert_eq!(q.exec_ext().cur_dequeue_epoch, 2);
+                        }
+                        cg_a4302
+                            .set_limit_with_clock_and_hooks(
+                                CgroupLimits {
+                                    cpu_weight: Some(50),
+                                    ..Default::default()
+                                },
+                                || (2_500_000, 2_500_000),
+                                || {},
+                                || {
+                                    {
+                                        let mut h = pcb_hog_all.lock();
+                                        let seg = crate::process::UnresolvedWeightSeg {
+                                            cgroup_id: a4302_id,
+                                            target_gen: 0,
+                                            pub_seq: 0,
+                                            old_weight_gen: g0_a4302,
+                                            start_ns: 0,
+                                            end_ns: 1_000,
+                                            pre_zero_ns: 0,
+                                            pre_weight: 1024,
+                                            post_weight: 1024,
+                                            post_scale: 0,
+                                            policy: SCHED_OTHER,
+                                            nice: 0,
+                                            placed: true,
+                                            slice_applied: true,
+                                            prepriced: false,
+                                            dequeue_epoch: 0,
+                                        };
+                                        while push_unresolved_overflow_back_tiered(
+                                            h.exec_ext_mut(),
+                                            seg,
+                                            OverflowStoreTier::General,
+                                        ) {}
+                                        while push_unresolved_overflow_back_tiered(
+                                            h.exec_ext_mut(),
+                                            seg,
+                                            OverflowStoreTier::DeferredReserve,
+                                        ) {}
+                                        inc_unresolved_weight_pending();
+                                    }
+                                    struct SpillOffA4302;
+                                    impl Drop for SpillOffA4302 {
+                                        fn drop(&mut self) {
+                                            DISABLE_HOSTED_PRESAMPLE_SPILL
+                                                .store(false, AtomicOrdering::Release);
+                                        }
+                                    }
+                                    DISABLE_HOSTED_PRESAMPLE_SPILL
+                                        .store(true, AtomicOrdering::Release);
+                                    let _no_spill = SpillOffA4302;
+                                    let mut q = pcb_a4302.lock();
+                                    for step in 0..5u64 {
+                                        let end_ns = 4_200_000 + step * 300_000;
+                                        let _ = account_fair_slice_update_at(
+                                            &mut q, 200_000, end_ns, TICK_NS,
+                                        );
+                                    }
+                                    assert!(!q.exec_ext().hosted_spill_nonempty);
+                                    assert_eq!(q.exec_ext().deferred_pending_commit_count, 1);
+                                    assert_eq!(
+                                        q.exec_ext().pending_commit_epoch,
+                                        q.exec_ext().cur_dequeue_epoch,
+                                        "closed-epoch target_gen==0 must fold into closed deferred epoch, leaving pending_commit_* free for Epoch 1 (A43-02)"
+                                    );
+                                },
+                            )
+                            .expect("A43-02 commit");
+                        {
+                            let mut h = pcb_hog_all.lock();
+                            h.exec_ext_mut().reset();
+                        }
+                        {
+                            let mut q = pcb_a4302.lock();
+                            let _ = flush_unresolved_fair_weight_exec(&mut q, TICK_NS);
+                            assert!(!q.exec_ext().has_unresolved_weight_work());
+                            assert_eq!(q.eevdf.weight, 512);
+                            assert_eq!(
+                                q.eevdf.vruntime, 12_000_000,
+                                "5 x 200us post-sample Epoch 1 intervals @ 512 must charge exact 2_000_000 vns (12_000_000, NOT cached 11_800_000) (A43-02)"
+                            );
+                        }
+                        drop(cg_a4302);
+                        assert_eq!(cgroup::delete_cgroup(a4302_id), Ok(()));
                     }
 
                     // (n) B32-08: Same-cgroup early placement MUST clamp using
