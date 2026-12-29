@@ -2168,8 +2168,8 @@ struct TcpListenState {
     syn_queue: AdmittedMap<TcpLookupKey, PendingSyn>,
     /// Half-open IPv6 connections indexed by 4-tuple
     syn_queue_v6: AdmittedMap<TcpV6ConnKey, PendingSynV6>,
-    /// Fully established connections awaiting accept()
-    accept_queue: AdmittedVec<SocketArc>,
+    /// FIFO with O(1) front removal, including skipped retired children.
+    accept_queue: mm::AdmittedDeque<SocketArc>,
     /// Wait queue for blocking accept()
     accept_waiters: WaitQueueArc,
 }
@@ -2187,7 +2187,7 @@ impl TcpListenState {
             listener_id: 0,
             syn_queue: AdmittedMap::new(HeapClass::SocketObject),
             syn_queue_v6: AdmittedMap::new(HeapClass::SocketObject),
-            accept_queue: AdmittedVec::new(HeapClass::SocketObject),
+            accept_queue: mm::AdmittedDeque::new(HeapClass::SocketObject),
             accept_waiters: WaitQueue::try_new_arc()?,
         })
     }
@@ -2394,17 +2394,21 @@ impl TcpListenState {
         self.take_syn_v6(key, table)
     }
 
-    /// Enqueue a fully established connection for accept().
-    ///
-    /// Returns false if accept queue is full.
-    fn try_reserve_accept_slot(&mut self) -> bool {
-        if self.accept_queue.len() >= self.accept_backlog {
-            return false;
-        }
+    /// A detached listener's half-opens have no FIFO order. Removing the
+    /// greatest key takes the ordered map's O(1) tail path in both families.
+    fn pop_last_syn<K: Ord + Copy, V>(queue: &mut AdmittedMap<K, V>) -> Option<V> {
+        let key = queue.keys().next_back().copied()?;
+        queue.remove(&key)
+    }
 
-        // No allocator call is permitted after the active-conn
-        // side effect. Prepare the retained Arc slot first.
-        if self.accept_queue.ensure_capacity_for(1).is_err() {
+    fn prepare_accept_slot(&mut self) -> bool {
+        self.accept_queue.len() < self.accept_backlog && self.accept_queue.try_reserve(1).is_ok()
+    }
+
+    /// Reserve backing before charging the active connection. Publication
+    /// must not allocate after the counter changes.
+    fn try_reserve_accept_slot(&mut self) -> bool {
+        if !self.prepare_accept_slot() {
             return false;
         }
 
@@ -2427,7 +2431,7 @@ impl TcpListenState {
         sock.counted_in_active.store(true, Ordering::Release);
         sock.set_accept_queue_listener(self.listener_id);
 
-        if let Err(sock) = self.accept_queue.push_reserved(sock) {
+        if let Err(sock) = self.accept_queue.push_back_reserved(sock) {
             sock.clear_accept_queue_listener();
             sock.counted_in_active.store(false, Ordering::Release);
             dec_active_conn();
@@ -2444,7 +2448,7 @@ impl TcpListenState {
             .iter()
             .rposition(|queued| Arc::ptr_eq(queued, child))
         {
-            if let Some(removed) = self.accept_queue.remove(pos) {
+            if let Some(removed) = self.accept_queue.remove_retaining_capacity(pos) {
                 removed.clear_accept_queue_listener();
                 if removed.counted_in_active.swap(false, Ordering::AcqRel) {
                     dec_active_conn();
@@ -2464,7 +2468,7 @@ impl TcpListenState {
 
     /// Dequeue an established connection for accept().
     fn pop_accept(&mut self) -> Option<SocketArc> {
-        let sock = self.accept_queue.pop_front()?;
+        let sock = self.accept_queue.pop_front_retaining_capacity()?;
         sock.clear_accept_queue_listener();
         Some(sock)
     }
@@ -10638,8 +10642,7 @@ impl SocketTable {
         if conns.get(&key).and_then(|weak| weak.upgrade()).is_some() {
             return PublishCookieOutcome::Duplicate;
         }
-        if listen_state.accept_queue.len() >= listen_state.accept_backlog
-            || listen_state.accept_queue.ensure_capacity_for(1).is_err()
+        if !listen_state.prepare_accept_slot()
             || sockets.ensure_capacity_for(1).is_err()
             || conns.len() >= TCP_MAX_ACTIVE_CONNECTIONS
             || conns.ensure_capacity_for(1).is_err()
@@ -15167,31 +15170,25 @@ impl SocketTable {
             // Detached listen state permits allocation-free,
             // one-at-a-time child teardown with no listen lock held.
             if let Some(mut listen_state) = detached_listen.take() {
-                loop {
-                    let key = listen_state.syn_queue.keys().next().copied();
-                    let Some(key) = key else { break };
-                    if let Some(pending) = listen_state.syn_queue.remove(&key) {
-                        pending.sock.mark_closed();
-                        dec_half_open();
-                        drained_syn_count = drained_syn_count.saturating_add(1);
-                        self.cleanup_tcp_connection(&pending.sock);
+                while let Some(pending) = TcpListenState::pop_last_syn(&mut listen_state.syn_queue)
+                {
+                    pending.sock.mark_closed();
+                    dec_half_open();
+                    drained_syn_count = drained_syn_count.saturating_add(1);
+                    self.cleanup_tcp_connection(&pending.sock);
+                }
+                while let Some(pending) =
+                    TcpListenState::pop_last_syn(&mut listen_state.syn_queue_v6)
+                {
+                    pending.sock.mark_closed();
+                    dec_half_open();
+                    drained_syn_count = drained_syn_count.saturating_add(1);
+                    self.cleanup_tcp_connection(&pending.sock);
+                    if self.sockets.write().remove(&pending.sock.id).is_some() {
+                        self.dec_ns_count(pending.sock.net_ns_id);
                     }
                 }
-                loop {
-                    let key = listen_state.syn_queue_v6.keys().next().copied();
-                    let Some(key) = key else { break };
-                    if let Some(pending) = listen_state.syn_queue_v6.remove(&key) {
-                        pending.sock.mark_closed();
-                        dec_half_open();
-                        drained_syn_count = drained_syn_count.saturating_add(1);
-                        self.cleanup_tcp_connection(&pending.sock);
-                        if self.sockets.write().remove(&pending.sock.id).is_some() {
-                            self.dec_ns_count(pending.sock.net_ns_id);
-                        }
-                    }
-                }
-                while let Some(child) = listen_state.accept_queue.pop_front() {
-                    child.clear_accept_queue_listener();
+                while let Some(child) = listen_state.pop_accept() {
                     #[cfg(feature = "conntrack")]
                     let ct_close = self.capture_ipv4_ct_close_token(&child);
                     child.mark_closed();
@@ -17462,9 +17459,7 @@ impl SocketTable {
                 {
                     let mut listen_guard = listener.listen.lock();
                     if let Some(listen_state) = listen_guard.as_mut() {
-                        if listen_state.accept_queue.len() >= listen_state.accept_backlog
-                            || listen_state.accept_queue.ensure_capacity_for(1).is_err()
-                        {
+                        if !listen_state.prepare_accept_slot() {
                             drop(listen_guard);
                             return if has_live_v4_conn() {
                                 None
@@ -23061,7 +23056,7 @@ impl SocketTable {
                                 .iter()
                                 .position(|c| c.id == pending.sock.id)
                             {
-                                let _ = listen_state.accept_queue.remove(pos);
+                                let _ = listen_state.accept_queue.remove_retaining_capacity(pos);
                             }
                             let rst_seg = {
                                 let mut tcb_guard = pending.sock.tcp.lock();
@@ -23158,7 +23153,7 @@ impl SocketTable {
                                     .iter()
                                     .position(|c| Arc::ptr_eq(c, &sock))
                                 {
-                                    let _ = lstate.accept_queue.remove(pos);
+                                    let _ = lstate.accept_queue.remove_retaining_capacity(pos);
                                     sock.clear_accept_queue_listener();
                                     sock.mark_closed();
                                 }
@@ -25635,7 +25630,7 @@ impl SocketTable {
                                         .iter()
                                         .position(|c| Arc::ptr_eq(c, &sock))
                                     {
-                                        let _ = lstate.accept_queue.remove(pos);
+                                        let _ = lstate.accept_queue.remove_retaining_capacity(pos);
                                         should_mark_closed = true;
                                     }
                                 }
@@ -27161,6 +27156,207 @@ mod tests {
         }
         assert!(table.tcp_conns.lock().is_empty());
         assert!(!table.per_ns_conn_counts.lock().contains_key(&namespace));
+    }
+
+    #[test]
+    fn tcp_accept_fifo_skips_retired_children_and_reuses_freed_slots() {
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        let table = SocketTable::new();
+        let listener = test_socket(99, SocketType::Stream, SocketProtocol::Tcp);
+        listener
+            .attach_tcp(TcpControlBlock::new_listen(Ipv4Addr::LOCALHOST, 8080))
+            .unwrap();
+        listener.install_listen_state(TcpListenState::try_new(8).unwrap());
+
+        let enqueue = |id: u64| {
+            let child = test_socket(id, SocketType::Stream, SocketProtocol::Tcp);
+            let mut tcb = TcpControlBlock::new_server(
+                Ipv4Addr::LOCALHOST,
+                8080,
+                Ipv4Addr::LOCALHOST,
+                40_000 + id as u16,
+                1,
+                2,
+            );
+            tcb.state = if id == 3 {
+                TcpState::Closed
+            } else {
+                TcpState::Established
+            };
+            child.attach_tcp(tcb).unwrap();
+            assert!(listener.push_accept_ready(child.clone()));
+            assert_eq!(child.accept_queue_listener_id(), listener.id);
+            if id == 1 {
+                child.mark_closed();
+            }
+        };
+        for id in 1..=8 {
+            enqueue(id);
+        }
+        let extra = test_socket(20, SocketType::Stream, SocketProtocol::Tcp);
+        assert!(!listener.push_accept_ready(extra.clone()));
+        assert_eq!(extra.accept_queue_listener_id(), 0);
+        assert_eq!(test_get_active_conn_count(), 8);
+
+        let accept = |id| {
+            let child = table.poll_accept_ready(&listener).unwrap().unwrap();
+            assert_eq!(child.id, id);
+            assert_eq!(child.accept_queue_listener_id(), 0);
+        };
+        accept(2);
+        accept(4);
+        assert_eq!(test_get_active_conn_count(), 4);
+        for id in 9..=11 {
+            enqueue(id);
+        }
+        // The ring now wraps. Roll back a tail publication and reuse its slot.
+        assert!(listener.push_accept_ready(extra.clone()));
+        assert!(listener
+            .listen
+            .lock()
+            .as_mut()
+            .unwrap()
+            .rollback_accept_published(&extra));
+        assert_eq!(extra.accept_queue_listener_id(), 0);
+        assert!(!extra.counted_in_active.load(Ordering::Acquire));
+        enqueue(12);
+        for id in 5..=12 {
+            accept(id);
+        }
+        assert!(table.poll_accept_ready(&listener).unwrap().is_none());
+        assert_eq!(test_get_active_conn_count(), 0);
+    }
+
+    #[test]
+    fn tcp_listener_drain_does_not_shift_survivors() {
+        let child = test_socket(101, SocketType::Stream, SocketProtocol::Tcp);
+        for depth in [8, 64, 512] {
+            let mut listen = TcpListenState::try_new(depth).unwrap();
+            let mut syn = AdmittedMap::new(HeapClass::SocketObject);
+            listen.accept_queue.try_reserve(depth).unwrap();
+            syn.ensure_capacity_for(depth).unwrap();
+            // Exercise the storage directly so the test uses only one socket.
+            for key in 0..depth {
+                listen
+                    .accept_queue
+                    .push_back_reserved(child.clone())
+                    .unwrap();
+                syn.insert_unique_reserved(key, key).unwrap();
+            }
+            let capacity = listen.accept_queue.capacity();
+            for key in (0..depth).rev() {
+                // Compare the Arc slots, not their pointees. A vector head
+                // removal would move the next slot on every non-final pop.
+                let next = listen.accept_queue.get(1).map(core::ptr::from_ref);
+                assert!(listen.pop_accept().is_some());
+                assert_eq!(listen.accept_queue.front().map(core::ptr::from_ref), next);
+                assert_eq!(TcpListenState::pop_last_syn(&mut syn), Some(key));
+            }
+            assert_eq!(listen.accept_queue.capacity(), capacity);
+            assert!(listen.pop_accept().is_none());
+            assert!(TcpListenState::pop_last_syn(&mut syn).is_none());
+        }
+    }
+
+    #[test]
+    fn tcp_listener_close_drains_dual_stack_queues_after_partial_accept() {
+        #[cfg(feature = "conntrack")]
+        let _ct_guard = crate::conntrack::GLOBAL_CONNTRACK_TEST_LOCK.lock();
+        let _counter_guard = lock_test_tcp_counters();
+        test_reset_counters();
+        mm::publish_heap_budgets();
+        let table = SocketTable::new();
+        let ns = NamespaceId(7612);
+        let ctx = test_label().creator;
+        let listener = table
+            .create_tcp_socket_in_domain(SocketDomain::Inet6, test_label(), ns)
+            .unwrap();
+        listener.set_ipv6_v6only(false);
+        let port = table
+            .bind_tcp_v6(
+                &listener,
+                &ctx,
+                CapId::INVALID,
+                crate::ipv6::Ipv6Addr::UNSPECIFIED,
+                Some(18_012),
+                true,
+            )
+            .unwrap();
+        table
+            .listen(&listener, &ctx, CapId::INVALID, 8, true)
+            .unwrap();
+        let waiters = listener.listen_waiters().unwrap();
+        let local = crate::ipv6::Ipv6Addr::LOOPBACK;
+        let remote = crate::ipv6::Ipv6Addr([1; 16]);
+        for peer in 40_000..40_006 {
+            let syn = TcpHeader::new(peer, port, 100, 0, TCP_FLAG_SYN, TCP_DEFAULT_WINDOW);
+            let (_, _, reply) = table
+                .handle_tcp_v6_segment(ns, remote, local, &syn, &[])
+                .unwrap();
+            if peer < 40_003 {
+                let isn = crate::tcp::parse_tcp_header(&reply).unwrap().seq_num;
+                let ack = TcpHeader::new(
+                    peer,
+                    port,
+                    101,
+                    isn.wrapping_add(1),
+                    TCP_FLAG_ACK,
+                    TCP_DEFAULT_WINDOW,
+                );
+                table.handle_tcp_v6_segment(ns, remote, local, &ack, &[]);
+            } else {
+                // Leave a half-open child in each address family.
+                table
+                    .process_tcp_segment(
+                        ns,
+                        Ipv4Addr([10, 0, 0, 2]),
+                        Ipv4Addr::LOCALHOST,
+                        &syn,
+                        &[],
+                        &TcpOptions::default(),
+                        &mut None,
+                        &mut false,
+                        &mut None,
+                    )
+                    .expect("IPv4 SYN-ACK");
+            }
+        }
+        assert_eq!(test_get_half_open_count(), 6);
+        assert_eq!(test_get_active_conn_count(), 3);
+        let accepted = table.poll_accept_ready(&listener).unwrap().unwrap();
+        assert_eq!(accepted.remote_port(), Some(40_000));
+        let queued = listener
+            .listen
+            .lock()
+            .as_ref()
+            .unwrap()
+            .accept_queue
+            .front()
+            .unwrap()
+            .clone();
+        assert_eq!(queued.accept_queue_listener_id(), listener.id);
+
+        table.close(listener.id);
+        assert!(waiters.is_closed());
+        assert!(listener.listen.lock().is_none());
+        assert!(queued.is_closed());
+        assert_eq!(queued.accept_queue_listener_id(), 0);
+        assert!(!accepted.is_closed());
+        assert_eq!(accepted.tcp_state(), Some(TcpState::Established));
+        assert_eq!(test_get_half_open_count(), 0);
+        assert_eq!(test_get_active_conn_count(), 1);
+        assert!(table.per_ns_syn_counts.lock().is_empty());
+        assert!(table.tcp_conns.lock().is_empty());
+        assert_eq!(table.v6_tcp_conns.lock().len(), 1);
+        assert_eq!(table.sockets.read().len(), 1);
+        assert_eq!(table.per_ns_conn_counts.lock().get(&ns).copied(), Some(1));
+
+        accepted.mark_closed();
+        table.cleanup_tcp_connection(&accepted);
+        assert_eq!(test_get_active_conn_count(), 0);
+        assert!(table.per_ns_counts.lock().is_empty());
+        assert!(table.per_ns_conn_counts.lock().is_empty());
     }
 
     #[test]
@@ -31777,12 +31973,7 @@ mod tests {
         };
         let _ = table.handle_tcp_v6_segment(ns, peer_ip, server_ip, &valid_ack, b"hello");
         let accepted = listener
-            .listen
-            .lock()
-            .as_mut()
-            .unwrap()
-            .accept_queue
-            .pop_front()
+            .pop_accept_ready()
             .expect("valid ACK must complete v6 handshake");
         assert_eq!(accepted.tcp_state(), Some(TcpState::Established));
         assert_eq!(
@@ -32105,14 +32296,7 @@ mod tests {
         );
         // Listener accept_queue must not hand out the reset child.
         assert!(
-            listener
-                .listen
-                .lock()
-                .as_mut()
-                .unwrap()
-                .accept_queue
-                .pop_front()
-                .is_none(),
+            listener.pop_accept_ready().is_none(),
             "N-7: reset unaccepted IPv6 child must not remain in accept_queue"
         );
 
@@ -32934,8 +33118,7 @@ mod tests {
                 .as_ref()
                 .expect("listen state")
                 .accept_queue
-                .as_slice()
-                .last()
+                .back()
                 .expect("queued child")
                 .id
         };
