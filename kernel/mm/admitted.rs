@@ -1278,6 +1278,15 @@ impl<K: Ord, V> AdmittedMap<K, V> {
         self.map.iter_mut()
     }
 
+    /// Return the entry at a zero-based position in key order in O(1).
+    #[inline]
+    pub fn get_index(&self, index: usize) -> Option<(&K, &V)> {
+        self.map
+            .as_slice()
+            .get(index)
+            .map(|(key, value)| (key, value))
+    }
+
     #[inline]
     pub fn keys(&self) -> impl DoubleEndedIterator<Item = &K> {
         self.map.keys()
@@ -1736,6 +1745,12 @@ impl<K: Ord> AdmittedSet<K> {
         self.map.contains_key(key)
     }
 
+    /// Return the key at a zero-based position in sorted order in O(1).
+    #[inline]
+    pub fn get_index(&self, index: usize) -> Option<&K> {
+        self.map.get_index(index).map(|(key, ())| key)
+    }
+
     #[inline]
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &K> {
         self.map.keys()
@@ -2014,6 +2029,26 @@ impl fmt::Debug for AdmittedString {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admitted_set_index_follows_live_key_order() {
+        let _guard = crate::heap_admission::TEST_LEDGER_LOCK.lock();
+        crate::heap_admission::publish();
+        let mut set = AdmittedSet::new(HeapClass::Cgroup);
+        assert_eq!(set.get_index(0), None);
+        for id in 1..=4095u64 {
+            assert_eq!(set.try_insert(id), Ok(true));
+        }
+        for (index, key) in set.iter().enumerate() {
+            assert_eq!(set.get_index(index), Some(key));
+        }
+        assert_eq!(set.get_index(set.len()), None);
+        assert_eq!(set.get_index(usize::MAX), None);
+        assert!(set.remove(&2));
+        assert_eq!(set.get_index(1), Some(&3));
+        assert_eq!(set.try_insert(2), Ok(true));
+        assert_eq!(set.get_index(1), Some(&2));
+    }
 
     #[test]
     fn admitted_containers_reclaim_empty_backing() {
