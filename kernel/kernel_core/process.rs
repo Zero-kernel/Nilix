@@ -9251,6 +9251,23 @@ pub struct DeferredDequeueEpoch {
     pub place_slice_ns: u64,
     /// Destination `weight` active at early `place()` (`B30-07`).
     pub place_weight: u64,
+    /// Resolved committed cgroup scale for `cgid` (carried chronologically
+    /// into subsequent zero-execution same-cgroup epochs — `A31-08 / B31-08 / C31-M3`).
+    pub resolved_scale: u64,
+    /// Snapshotted per-epoch `pending_commit_*` scalars moved here when this
+    /// dequeue closes its epoch so subsequent epochs can keep folding in O(1)
+    /// without exhausting overflow nodes (`A31-01 / B31-05 / C31-M1`).
+    pub pending_commit_gen: u64,
+    pub pending_commit_seq: u64,
+    pub pending_commit_cgid: u64,
+    pub pending_commit_post_scale: u64,
+    pub pending_commit_pub_mono_ns: u64,
+    pub pending_commit_max_end_ns: u64,
+    pub pending_placed_commit_vdelta_ns: u64,
+    pub pending_placed_abort_vdelta_ns: u64,
+    pub pending_prior_cgid: u64,
+    pub pending_prior_gen: u64,
+    pub pending_prior_scale: u64,
 }
 
 impl DeferredDequeueEpoch {
@@ -9272,6 +9289,18 @@ impl DeferredDequeueEpoch {
             place_applied_vlag: 0,
             place_slice_ns: 0,
             place_weight: 0,
+            resolved_scale: 0,
+            pending_commit_gen: 0,
+            pending_commit_seq: 0,
+            pending_commit_cgid: 0,
+            pending_commit_post_scale: 0,
+            pending_commit_pub_mono_ns: 0,
+            pending_commit_max_end_ns: 0,
+            pending_placed_commit_vdelta_ns: 0,
+            pending_placed_abort_vdelta_ns: 0,
+            pending_prior_cgid: 0,
+            pending_prior_gen: 0,
+            pending_prior_scale: 0,
         }
     }
 }
@@ -9430,18 +9459,25 @@ pub struct ExecAcctExt {
     /// (`B-02 / A-05 / A-06 / A30-04..06 / B30-07..09 / C30-M3`).
     pub deferred_lag_epochs: [DeferredDequeueEpoch; MAX_DEFERRED_LAG_EPOCHS],
     pub deferred_lag_len: u8,
+    /// Intrusive FIFO head/tail (1-based index into `sched_policy::DEFERRED_EPOCH_OVERFLOW_POOL`,
+    /// `0` = empty) preserving >8 consecutive unresolved dequeue epochs losslessly
+    /// (`A31-07 / B31-06 / C31-M2`).
+    pub deferred_epoch_overflow_head: u16,
+    pub deferred_epoch_overflow_tail: u16,
+    /// Number of closed `DeferredDequeueEpoch` records carrying a non-zero
+    /// snapshotted `pending_commit_gen` awaiting flush (`A31-01 / B31-05`).
+    pub deferred_pending_commit_count: u16,
     /// Monotonic per-task epoch counter tagging newly queued segments and
     /// `pending_commit_*` scalars so coalescing/compaction/folding never cross
     /// dequeue or early-placement boundaries (`A30-05 / B30-09 / B30-15`).
     pub cur_dequeue_epoch: u16,
     /// `dequeue_epoch` of the active `pending_commit_*` scalar accumulator.
     pub pending_commit_epoch: u16,
-    /// Any unplaced segment (`!slice_applied`) with `epoch < unplaced_placed_before_epoch`
-    /// (when `unplaced_placed_before_valid` is set) already crossed an early
-    /// `place_eevdf_and_apply_unplaced()` boundary and must be charged to that
-    /// placement epoch rather than deferred to the next wakeup (`A30-06`).
-    pub unplaced_placed_before_epoch: u16,
-    pub unplaced_placed_before_valid: bool,
+    /// True if any queued unresolved segment or `pending_unplaced_*` still has
+    /// `!slice_applied` so `place_eevdf_and_apply_unplaced()` can consume its
+    /// exact physical slice at placement time in O(1) fast path when false
+    /// (`A31-10 / B31-09 / A31-11 / B31-10`).
+    pub has_unplaced_unresolved: bool,
     /// Hosted-only flag mirror of `sched_policy::HOSTED_PRESAMPLE_SPILL` so
     /// `has_unresolved_weight_work()` never overlooks spilled segments
     /// (`A-10 / B29-11`; zero bytes in bare-metal builds).
@@ -9491,10 +9527,12 @@ impl ExecAcctExt {
             pending_prior_scale: 0,
             deferred_lag_epochs: [DeferredDequeueEpoch::zeroed(); MAX_DEFERRED_LAG_EPOCHS],
             deferred_lag_len: 0,
+            deferred_epoch_overflow_head: 0,
+            deferred_epoch_overflow_tail: 0,
+            deferred_pending_commit_count: 0,
             cur_dequeue_epoch: 0,
             pending_commit_epoch: 0,
-            unplaced_placed_before_epoch: 0,
-            unplaced_placed_before_valid: false,
+            has_unplaced_unresolved: false,
             #[cfg(any(test, feature = "host_harness"))]
             hosted_spill_nonempty: false,
         }
@@ -9509,6 +9547,7 @@ impl ExecAcctExt {
         self.unresolved_weight_len > 0
             || self.unresolved_overflow_head != 0
             || self.pending_commit_gen != 0
+            || self.deferred_pending_commit_count > 0
             || has_spill
     }
 
@@ -9528,6 +9567,9 @@ impl ExecAcctExt {
         }
         if self.unresolved_overflow_head != 0 {
             crate::sched_policy::release_unresolved_weight_overflow(self.unresolved_overflow_head);
+        }
+        if self.deferred_epoch_overflow_head != 0 {
+            crate::sched_policy::release_deferred_epoch_overflow(self.deferred_epoch_overflow_head);
         }
         #[cfg(any(test, feature = "host_harness"))]
         crate::sched_policy::clear_hosted_presample_spill_for_ext(

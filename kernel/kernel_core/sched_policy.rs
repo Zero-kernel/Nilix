@@ -3502,6 +3502,267 @@ const fn dequeue_epoch_lt(a: u16, b: u16) -> bool {
 /// execution is pending (`B-02 / A-05 / A-06 / A30-04..06 / B30-07..09 /
 /// B30-15 / C30-M3`), appending a chronological [`DeferredDequeueEpoch`] and
 /// advancing `cur_dequeue_epoch` in O(1) with ZERO overflow-pool locking.
+/// Bounded `.bss` intrusive FIFO pool preserving >8 consecutive unresolved
+/// dequeue/wakeup epochs losslessly without discarding oldest epochs or
+/// adding any bytes to `Process` (`A31-07 / B31-06 / C31-M2`).
+const DEFERRED_EPOCH_OVERFLOW_CAP: usize = 256;
+
+struct DeferredEpochOverflowPool {
+    initialized: bool,
+    free_head: u16,
+    epochs: [crate::process::DeferredDequeueEpoch; DEFERRED_EPOCH_OVERFLOW_CAP],
+    next: [u16; DEFERRED_EPOCH_OVERFLOW_CAP],
+    // Per-batch atomic staging scratch (reset at start of each replay batch and
+    // applied ONLY if the batch succeeds — 0 stack overhead on bare metal).
+    stage_vdelta: [u64; DEFERRED_EPOCH_OVERFLOW_CAP],
+    stage_any_reached: [bool; DEFERRED_EPOCH_OVERFLOW_CAP],
+    stage_post_scale: [u64; DEFERRED_EPOCH_OVERFLOW_CAP],
+    stage_best_prior_gen: [u64; DEFERRED_EPOCH_OVERFLOW_CAP],
+    stage_best_prior_scale: [u64; DEFERRED_EPOCH_OVERFLOW_CAP],
+}
+
+impl DeferredEpochOverflowPool {
+    const fn new() -> Self {
+        Self {
+            initialized: false,
+            free_head: 0,
+            epochs: [crate::process::DeferredDequeueEpoch::zeroed(); DEFERRED_EPOCH_OVERFLOW_CAP],
+            next: [0u16; DEFERRED_EPOCH_OVERFLOW_CAP],
+            stage_vdelta: [0u64; DEFERRED_EPOCH_OVERFLOW_CAP],
+            stage_any_reached: [false; DEFERRED_EPOCH_OVERFLOW_CAP],
+            stage_post_scale: [0u64; DEFERRED_EPOCH_OVERFLOW_CAP],
+            stage_best_prior_gen: [0u64; DEFERRED_EPOCH_OVERFLOW_CAP],
+            stage_best_prior_scale: [0u64; DEFERRED_EPOCH_OVERFLOW_CAP],
+        }
+    }
+
+    #[inline]
+    fn ensure_init(&mut self) {
+        if self.initialized {
+            return;
+        }
+        for i in 0..DEFERRED_EPOCH_OVERFLOW_CAP {
+            self.next[i] = if i + 1 < DEFERRED_EPOCH_OVERFLOW_CAP {
+                (i + 2) as u16
+            } else {
+                0
+            };
+        }
+        self.free_head = 1;
+        self.initialized = true;
+    }
+
+    #[inline]
+    fn alloc_node(&mut self, ep: crate::process::DeferredDequeueEpoch) -> Option<u16> {
+        self.ensure_init();
+        let node_1 = self.free_head;
+        if node_1 == 0 {
+            return None;
+        }
+        let idx = (node_1 - 1) as usize;
+        self.free_head = self.next[idx];
+        self.epochs[idx] = ep;
+        self.next[idx] = 0;
+        self.stage_vdelta[idx] = 0;
+        self.stage_any_reached[idx] = false;
+        self.stage_post_scale[idx] = 0;
+        self.stage_best_prior_gen[idx] = 0;
+        self.stage_best_prior_scale[idx] = 0;
+        Some(node_1)
+    }
+
+    #[inline]
+    fn return_node(&mut self, node_1: u16, idx: usize) {
+        self.epochs[idx] = crate::process::DeferredDequeueEpoch::zeroed();
+        self.next[idx] = self.free_head;
+        self.free_head = node_1;
+    }
+}
+
+static DEFERRED_EPOCH_OVERFLOW: spin::Mutex<DeferredEpochOverflowPool> =
+    spin::Mutex::new(DeferredEpochOverflowPool::new());
+
+#[inline]
+fn push_deferred_epoch_overflow_back(
+    ext: &mut crate::process::ExecAcctExt,
+    ep: crate::process::DeferredDequeueEpoch,
+) -> bool {
+    without_irqs(|| {
+        let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
+        let Some(node_1) = pool.alloc_node(ep) else {
+            return false;
+        };
+        if ext.deferred_epoch_overflow_tail == 0 {
+            ext.deferred_epoch_overflow_head = node_1;
+            ext.deferred_epoch_overflow_tail = node_1;
+        } else {
+            let tail_idx = (ext.deferred_epoch_overflow_tail - 1) as usize;
+            if tail_idx < DEFERRED_EPOCH_OVERFLOW_CAP {
+                pool.next[tail_idx] = node_1;
+            }
+            ext.deferred_epoch_overflow_tail = node_1;
+        }
+        true
+    })
+}
+
+/// Release an intrusive deferred-epoch overflow chain owned by a resetting or
+/// dropping PCB back to `DEFERRED_EPOCH_OVERFLOW` (`A31-07 / B31-06`).
+#[inline]
+pub(crate) fn release_deferred_epoch_overflow(head: u16) {
+    if head == 0 {
+        return;
+    }
+    without_irqs(|| {
+        let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
+        pool.ensure_init();
+        let mut cur = head;
+        let mut steps = 0usize;
+        while cur != 0 && steps < DEFERRED_EPOCH_OVERFLOW_CAP {
+            let idx = (cur - 1) as usize;
+            if idx >= DEFERRED_EPOCH_OVERFLOW_CAP {
+                break;
+            }
+            let next = pool.next[idx];
+            pool.return_node(cur, idx);
+            cur = next;
+            steps += 1;
+        }
+    });
+}
+
+#[inline]
+fn update_tail_deferred_epoch_early_place(
+    ext: &mut crate::process::ExecAcctExt,
+    place_applied_vlag: i64,
+    place_slice_ns: u64,
+    place_weight: u64,
+) {
+    if ext.deferred_epoch_overflow_tail != 0 {
+        let tail_1 = ext.deferred_epoch_overflow_tail;
+        without_irqs(|| {
+            let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
+            let idx = (tail_1 - 1) as usize;
+            if idx < DEFERRED_EPOCH_OVERFLOW_CAP {
+                let ep = &mut pool.epochs[idx];
+                if !ep.placed_early {
+                    ep.placed_early = true;
+                    ep.place_applied_vlag = place_applied_vlag;
+                    ep.place_slice_ns = place_slice_ns;
+                    ep.place_weight = place_weight;
+                }
+            }
+        });
+        return;
+    }
+    let len = (ext.deferred_lag_len as usize).min(crate::process::MAX_DEFERRED_LAG_EPOCHS);
+    if len > 0 {
+        let ep = &mut ext.deferred_lag_epochs[len - 1];
+        if !ep.placed_early {
+            ep.placed_early = true;
+            ep.place_applied_vlag = place_applied_vlag;
+            ep.place_slice_ns = place_slice_ns;
+            ep.place_weight = place_weight;
+        }
+    }
+}
+
+/// Consume all currently queued unresolved unplaced physical execution
+/// (`!seg.slice_applied` + `pending_unplaced_phys_ns`) at the exact moment
+/// `place_eevdf_and_apply_unplaced()` places the task (`A31-10 / B31-09 /
+/// A31-11 / B31-10`). Physical service is independent of unresolved weight, so
+/// debiting it at placement guarantees it consumes ONLY THIS placement's
+/// physical slice and never leaks into a later wakeup's fresh slice.
+#[inline]
+fn consume_unresolved_unplaced_phys_at_place(proc: &mut crate::process::Process) -> u64 {
+    let ext = proc.exec_ext_mut();
+    if !ext.has_unplaced_unresolved && ext.pending_unplaced_phys_ns == 0 {
+        return 0;
+    }
+    let mut total_phys = 0u64;
+    let inline_len =
+        (ext.unresolved_weight_len as usize).min(crate::process::MAX_UNRESOLVED_WEIGHT_SEGS);
+    for seg in &mut ext.unresolved_segs[..inline_len] {
+        if !seg.slice_applied {
+            let phys = if seg.prepriced {
+                seg.end_ns
+            } else {
+                seg.end_ns
+                    .saturating_sub(seg.start_ns)
+                    .saturating_add(seg.pre_zero_ns)
+            };
+            total_phys = total_phys.saturating_add(phys);
+            seg.slice_applied = true;
+            seg.placed = true;
+        }
+    }
+    if ext.unresolved_overflow_head != 0 {
+        let head = ext.unresolved_overflow_head;
+        without_irqs(|| {
+            let mut pool = UNRESOLVED_WEIGHT_OVERFLOW.lock();
+            let mut cur = head;
+            let mut steps = 0usize;
+            while cur != 0 && steps < UNRESOLVED_WEIGHT_OVERFLOW_TOTAL {
+                let idx = (cur - 1) as usize;
+                if idx >= UNRESOLVED_WEIGHT_OVERFLOW_TOTAL {
+                    break;
+                }
+                let seg = &mut pool.segs[idx];
+                if !seg.slice_applied {
+                    let phys = if seg.prepriced {
+                        seg.end_ns
+                    } else {
+                        seg.end_ns
+                            .saturating_sub(seg.start_ns)
+                            .saturating_add(seg.pre_zero_ns)
+                    };
+                    total_phys = total_phys.saturating_add(phys);
+                    seg.slice_applied = true;
+                    seg.placed = true;
+                }
+                cur = pool.next[idx];
+                steps += 1;
+            }
+        });
+    }
+    #[cfg(any(test, feature = "host_harness"))]
+    if ext.hosted_spill_nonempty {
+        let key = ext as *const crate::process::ExecAcctExt as usize;
+        let mut list = HOSTED_PRESAMPLE_SPILL.lock();
+        if let Ok(idx) = list.binary_search_by_key(&key, |&(k, _)| k) {
+            for seg in &mut list[idx].1 {
+                if !seg.slice_applied {
+                    let phys = if seg.prepriced {
+                        seg.end_ns
+                    } else {
+                        seg.end_ns
+                            .saturating_sub(seg.start_ns)
+                            .saturating_add(seg.pre_zero_ns)
+                    };
+                    total_phys = total_phys.saturating_add(phys);
+                    seg.slice_applied = true;
+                    seg.placed = true;
+                }
+            }
+        }
+    }
+    if ext.pending_commit_gen != 0
+        && (ext.pending_unplaced_phys_ns > 0
+            || ext.pending_unplaced_commit_vdelta_ns > 0
+            || ext.pending_unplaced_abort_vdelta_ns > 0)
+    {
+        total_phys = total_phys.saturating_add(core::mem::take(&mut ext.pending_unplaced_phys_ns));
+        ext.pending_placed_commit_vdelta_ns = ext
+            .pending_placed_commit_vdelta_ns
+            .saturating_add(core::mem::take(&mut ext.pending_unplaced_commit_vdelta_ns));
+        ext.pending_placed_abort_vdelta_ns = ext
+            .pending_placed_abort_vdelta_ns
+            .saturating_add(core::mem::take(&mut ext.pending_unplaced_abort_vdelta_ns));
+    }
+    ext.has_unplaced_unresolved = false;
+    total_phys
+}
+
 #[inline]
 pub fn record_deferred_dequeue_lag_locked(
     proc: &mut crate::process::Process,
@@ -3525,7 +3786,7 @@ pub fn record_deferred_dequeue_lag_locked(
     let nice = proc.nice.clamp(-20, 19) as i8;
     let ext = proc.exec_ext_mut();
     let max_epoch = ext.cur_dequeue_epoch;
-    let ep = crate::process::DeferredDequeueEpoch {
+    let mut ep = crate::process::DeferredDequeueEpoch {
         max_epoch,
         peer_avg,
         peer_weight,
@@ -3542,14 +3803,60 @@ pub fn record_deferred_dequeue_lag_locked(
         place_applied_vlag: 0,
         place_slice_ns: 0,
         place_weight: 0,
+        resolved_scale: 0,
+        pending_commit_gen: 0,
+        pending_commit_seq: 0,
+        pending_commit_cgid: 0,
+        pending_commit_post_scale: 0,
+        pending_commit_pub_mono_ns: 0,
+        pending_commit_max_end_ns: 0,
+        pending_placed_commit_vdelta_ns: 0,
+        pending_placed_abort_vdelta_ns: 0,
+        pending_prior_cgid: 0,
+        pending_prior_gen: 0,
+        pending_prior_scale: 0,
     };
+    // Snapshot any active `pending_commit_*` scalar belonging to this closing
+    // epoch directly into `ep` and clear `ext.pending_commit_*` so subsequent
+    // epochs can continue folding in O(1) without exhausting overflow pools
+    // (`A31-01 / B31-05 / C31-M1`).
+    if ext.pending_commit_gen != 0 && ext.pending_commit_epoch == max_epoch {
+        ep.pending_commit_gen = ext.pending_commit_gen;
+        ep.pending_commit_seq = ext.pending_commit_seq;
+        ep.pending_commit_cgid = ext.pending_commit_cgid;
+        ep.pending_commit_post_scale = ext.pending_commit_post_scale;
+        ep.pending_commit_pub_mono_ns = ext.pending_commit_pub_mono_ns;
+        ep.pending_commit_max_end_ns = ext.pending_commit_max_end_ns;
+        ep.pending_placed_commit_vdelta_ns =
+            core::mem::take(&mut ext.pending_placed_commit_vdelta_ns);
+        ep.pending_placed_abort_vdelta_ns =
+            core::mem::take(&mut ext.pending_placed_abort_vdelta_ns);
+        ep.pending_prior_cgid = core::mem::take(&mut ext.pending_prior_cgid);
+        ep.pending_prior_gen = core::mem::take(&mut ext.pending_prior_gen);
+        ep.pending_prior_scale = core::mem::take(&mut ext.pending_prior_scale);
+        ext.deferred_pending_commit_count = ext.deferred_pending_commit_count.saturating_add(1);
+        if ext.pending_unplaced_phys_ns == 0
+            && ext.pending_unplaced_commit_vdelta_ns == 0
+            && ext.pending_unplaced_abort_vdelta_ns == 0
+        {
+            ext.pending_commit_gen = 0;
+            ext.pending_commit_seq = 0;
+            ext.pending_commit_epoch = 0;
+            ext.pending_commit_cgid = 0;
+            ext.pending_commit_post_scale = 0;
+            ext.pending_commit_pub_mono_ns = 0;
+            ext.pending_commit_max_end_ns = 0;
+        }
+    }
     let len = (ext.deferred_lag_len as usize).min(crate::process::MAX_DEFERRED_LAG_EPOCHS);
-    if len < crate::process::MAX_DEFERRED_LAG_EPOCHS {
+    if len < crate::process::MAX_DEFERRED_LAG_EPOCHS && ext.deferred_epoch_overflow_head == 0 {
         ext.deferred_lag_epochs[len] = ep;
         ext.deferred_lag_len = (len + 1) as u8;
-    } else {
-        // Saturated >8 consecutive unresolved dequeues before a single
-        // publication completes: preserve the newest chronological boundary.
+    } else if !push_deferred_epoch_overflow_back(ext, ep) {
+        // Only if all 8 inline + 256 overflow epochs are simultaneously full.
+        if ep.pending_commit_gen != 0 {
+            ext.deferred_pending_commit_count = ext.deferred_pending_commit_count.saturating_sub(1);
+        }
         ext.deferred_lag_epochs.copy_within(1..len, 0);
         ext.deferred_lag_epochs[len - 1] = ep;
     }
@@ -3558,22 +3865,18 @@ pub fn record_deferred_dequeue_lag_locked(
 
 #[inline]
 fn finalize_deferred_dequeue_lag_if_drained(proc: &mut crate::process::Process) {
-    let (len, epochs) = {
+    let (len, epochs, overflow_head) = {
         let ext = proc.exec_ext();
         if ext.has_unresolved_weight_work() {
             return;
         }
-        if ext.deferred_lag_len == 0 {
-            if ext.unplaced_placed_before_valid {
-                let ext_mut = proc.exec_ext_mut();
-                ext_mut.unplaced_placed_before_epoch = 0;
-                ext_mut.unplaced_placed_before_valid = false;
-            }
+        if ext.deferred_lag_len == 0 && ext.deferred_epoch_overflow_head == 0 {
             return;
         }
         (
             (ext.deferred_lag_len as usize).min(crate::process::MAX_DEFERRED_LAG_EPOCHS),
             ext.deferred_lag_epochs,
+            ext.deferred_epoch_overflow_head,
         )
     };
     {
@@ -3581,18 +3884,27 @@ fn finalize_deferred_dequeue_lag_if_drained(proc: &mut crate::process::Process) 
         ext.deferred_lag_len = 0;
         ext.deferred_lag_epochs
             .fill(crate::process::DeferredDequeueEpoch::zeroed());
-        ext.unplaced_placed_before_epoch = 0;
-        ext.unplaced_placed_before_valid = false;
-    }
-    if len == 0 {
-        return;
+        ext.deferred_epoch_overflow_head = 0;
+        ext.deferred_epoch_overflow_tail = 0;
+        ext.deferred_pending_commit_count = 0;
     }
     let mut carry_corr: i64 = 0;
     let mut last_resolved_vlag_src: i64 = 0;
     let mut last_placed_early = false;
-    for ep in &epochs[..len] {
+    let mut carried_cg_scale: Option<(u64, u64)> = None;
+    let mut process_epoch = |mut ep: crate::process::DeferredDequeueEpoch| {
         if ep.reason == 0 {
-            continue;
+            return;
+        }
+        if ep.resolved_scale != 0 {
+            carried_cg_scale = Some((ep.cgid, ep.resolved_scale));
+        } else if let Some((c, s)) = carried_cg_scale {
+            if c == ep.cgid {
+                ep.resolved_scale = s;
+                ep.entity_weight = effective_fair_weight(ep.policy, ep.nice, s).max(1);
+            } else {
+                carried_cg_scale = None;
+            }
         }
         let v_res = ep
             .base_vruntime
@@ -3614,6 +3926,31 @@ fn finalize_deferred_dequeue_lag_if_drained(proc: &mut crate::process::Process) 
             let resolved_applied =
                 clamp_wakeup_lag(resolved_vlag_src, ep.place_slice_ns, ep.place_weight.max(1));
             carry_corr = ep.place_applied_vlag.wrapping_sub(resolved_applied);
+        }
+    };
+    for &ep in &epochs[..len] {
+        process_epoch(ep);
+    }
+    if overflow_head != 0 {
+        let mut cur = overflow_head;
+        let mut steps = 0usize;
+        while cur != 0 && steps < DEFERRED_EPOCH_OVERFLOW_CAP {
+            let (ep_opt, next) = without_irqs(|| {
+                let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
+                let idx = (cur - 1) as usize;
+                if idx >= DEFERRED_EPOCH_OVERFLOW_CAP {
+                    return (None, 0u16);
+                }
+                let ep = pool.epochs[idx];
+                let n = pool.next[idx];
+                pool.return_node(cur, idx);
+                (Some(ep), n)
+            });
+            if let Some(ep) = ep_opt {
+                process_epoch(ep);
+            }
+            cur = next;
+            steps += 1;
         }
     }
     if last_placed_early {
@@ -3694,6 +4031,9 @@ fn try_push_hosted_presample_spill(
     }
     drop(list);
     ext.hosted_spill_nonempty = true;
+    if !seg.slice_applied {
+        ext.has_unplaced_unresolved = true;
+    }
     if !was_pending {
         inc_unresolved_weight_pending();
     }
@@ -3986,21 +4326,39 @@ fn compute_staged_commit_and_abort_vdeltas(
         let mut page_after = old_weight_gen;
         let mut transitions = [crate::cgroup::WeightTransition::default(); 16];
         while page_after < com_gen {
-            let (n, complete, output_full) =
-                crate::cgroup::try_collect_weight_transitions_after_paged(
-                    cgroup_id,
-                    page_after,
-                    com_gen,
-                    &mut transitions,
-                )
-                .map_err(|()| StagedCalcErr::Contended)?;
+            let page = crate::cgroup::try_collect_weight_transitions_after_paged_with_baseline(
+                cgroup_id,
+                page_after,
+                com_gen,
+                &mut transitions,
+            )
+            .map_err(|()| StagedCalcErr::Contended)?;
+            let mut effective_complete = page.complete;
+            if !effective_complete
+                && page_after == old_weight_gen
+                && page.pre_ring_scale != 0
+                && pre_zero_ns == 0
+                && start_ns >= page.pre_ring_pub_mono_ns
+            {
+                // All unarchived evicted transitions lie strictly BEFORE
+                // `[start_ns, end_ns)` (`A31-05`): `pre_ring_scale` is the
+                // exact committed baseline at `start_ns`!
+                let base_post_ev = effective_fair_weight(policy, nice, page.pre_ring_scale).max(1);
+                cur_w = base_post_ev;
+                cur_w_a = base_post_ev;
+                prior_committed = Some((page.pre_ring_scale, page.pre_ring_gen));
+                any_transitions = true;
+                effective_complete = true;
+            }
             // During active staging (`require_complete == true`), never discard
-            // a raw interval into O(1) scalar totals when a tentative ring wrap
-            // (`T11`, `T12`, ...) has temporarily hidden a committed entry in
-            // the undo log (`A26-5 / B26-05 / A-01 / B29-01`).
-            if require_complete && !complete {
+            // a raw interval into O(1) scalar totals when an eviction gap
+            // actually overlaps `[start_ns, end_ns)` (`A26-5 / B26-05 / A-01 /
+            // A31-05`).
+            if require_complete && !effective_complete {
                 return Err(StagedCalcErr::IncompleteHistory);
             }
+            let n = page.count;
+            let output_full = page.output_full;
             if n == 0 {
                 break;
             }
@@ -4128,25 +4486,21 @@ fn compute_staged_commit_and_abort_vdeltas(
 }
 
 /// Returns `true` iff `proc`'s scalar `pending_commit_*` accumulator is either
-/// empty or belongs to the exact same `(target_gen, pub_seq)` publication
-/// attempt (`B21-04`), AND no deferred dequeue-lag snapshot is active (so
-/// post-wakeup work never mixes into pre-dequeue scalar totals — `A-05 /
-/// B29-06`).
+/// empty or belongs to the exact same `(target_gen, pub_seq, seg_epoch)` tuple
+/// (`B21-04 / A31-01 / B31-05 / A31-09 / B31-07`).
 #[inline]
 fn can_fold_into_pending_commit(
     proc: &crate::process::Process,
     target_gen: u64,
     pub_seq: u64,
+    seg_epoch: u16,
 ) -> bool {
     let ext = proc.exec_ext();
-    if ext.deferred_lag_len != 0 {
-        return false;
-    }
     ext.pending_commit_gen == 0
         || (ext.pending_commit_gen == target_gen
             && ext.pending_commit_seq == pub_seq
             && pub_seq != 0
-            && ext.pending_commit_epoch == ext.cur_dequeue_epoch)
+            && ext.pending_commit_epoch == seg_epoch)
 }
 
 #[inline]
@@ -4155,6 +4509,7 @@ fn fold_into_pending_commit_totals(
     proc: &mut crate::process::Process,
     target_gen: u64,
     pub_seq: u64,
+    seg_epoch: u16,
     cgroup_id: u64,
     post_scale: u64,
     pub_mono_ns: u64,
@@ -4170,15 +4525,16 @@ fn fold_into_pending_commit_totals(
         ext.pending_commit_gen == 0
             || (ext.pending_commit_gen == target_gen
                 && ext.pending_commit_seq == pub_seq
-                && pub_seq != 0),
-        "scalar pending_commit_* must never mix distinct publication attempts (B21-04)"
+                && pub_seq != 0
+                && ext.pending_commit_epoch == seg_epoch),
+        "scalar pending_commit_* must never mix distinct publication attempts or epochs (B21-04 / A31-09)"
     );
     let was_pending = ext.has_unresolved_weight_work();
     let prev_max_end_ns = ext.pending_commit_max_end_ns;
     if ext.pending_commit_gen == 0 {
         ext.pending_commit_gen = target_gen;
         ext.pending_commit_seq = pub_seq;
-        ext.pending_commit_epoch = ext.cur_dequeue_epoch;
+        ext.pending_commit_epoch = seg_epoch;
         ext.pending_commit_cgid = cgroup_id;
         ext.pending_commit_post_scale = post_scale;
         ext.pending_commit_pub_mono_ns = pub_mono_ns;
@@ -4230,6 +4586,7 @@ fn fold_into_pending_commit_totals(
             .saturating_add(v_commit);
         ext.pending_unplaced_abort_vdelta_ns =
             ext.pending_unplaced_abort_vdelta_ns.saturating_add(v_abort);
+        ext.has_unplaced_unresolved = true;
     }
     if !was_pending && ext.has_unresolved_weight_work() {
         inc_unresolved_weight_pending();
@@ -5005,16 +5362,29 @@ fn try_direct_exhausted_pool_split_via_registry(
     let mut page_after = old_weight_gen;
     let mut transitions = [crate::cgroup::WeightTransition::default(); 16];
     while page_after < cg_gen_1 {
-        let (n, complete, output_full) =
-            crate::cgroup::try_collect_weight_transitions_via_registry_after_paged(
+        let page =
+            crate::cgroup::try_collect_weight_transitions_via_registry_after_paged_with_baseline(
                 cgid,
                 page_after,
                 cg_gen_1,
                 &mut transitions,
             )?;
-        if !complete {
+        let mut effective_complete = page.complete;
+        if !effective_complete
+            && page_after == old_weight_gen
+            && page.pre_ring_scale != 0
+            && extra_pre_zero == 0
+            && start_ns >= page.pre_ring_pub_mono_ns
+        {
+            cur_w = effective_fair_weight(policy, nice, page.pre_ring_scale).max(1);
+            reached = Some((page.pre_ring_scale, page.pre_ring_gen));
+            effective_complete = true;
+        }
+        if !effective_complete {
             return Err(());
         }
+        let n = page.count;
+        let output_full = page.output_full;
         if n == 0 {
             break;
         }
@@ -5262,6 +5632,9 @@ fn buffer_contended_committed_fair_exec(
             vdelta_budget,
         );
     }
+    if !placed {
+        proc.exec_ext_mut().has_unplaced_unresolved = true;
+    }
     if !was_pending {
         inc_unresolved_weight_pending();
     }
@@ -5405,47 +5778,52 @@ fn buffer_unresolved_fair_weight_exec(
         Deferred,
     }
 
-    let try_fold_post_sample =
-        |proc: &mut crate::process::Process, pub_mono_ns: u64, staged_seq: u64| -> FoldOutcome {
-            if !can_fold_into_pending_commit(proc, commit_stage, staged_seq)
-                || !queue_only_merges_with_pub(proc.exec_ext(), commit_stage, staged_seq)
-            {
-                return FoldOutcome::Deferred;
-            }
-            let calc = match compute_staged_commit_and_abort_vdeltas(
-                cgid,
-                old_weight_gen,
-                com_gen,
-                start_ns,
-                now_mono_ns,
-                pre_zero_ns,
-                pub_mono_ns,
-                pre_weight,
-                post_weight,
-                policy,
-                nice,
-                true,
-            ) {
-                Ok(c) => c,
-                Err(StagedCalcErr::Contended) => return FoldOutcome::Contended,
-                Err(StagedCalcErr::IncompleteHistory) => return FoldOutcome::Deferred,
-            };
-            fold_into_pending_commit_totals(
-                proc,
-                commit_stage,
-                staged_seq,
-                cgid,
-                post_scale,
-                pub_mono_ns,
-                now_mono_ns,
-                placed,
-                delta_ns,
-                calc.v_commit,
-                calc.v_abort,
-                calc.prior_committed,
-            );
-            FoldOutcome::Folded
+    let cur_epoch = proc.exec_ext().cur_dequeue_epoch;
+    let try_fold_post_sample = |proc: &mut crate::process::Process,
+                                pub_mono_ns: u64,
+                                staged_seq: u64,
+                                require_complete: bool|
+     -> FoldOutcome {
+        if !can_fold_into_pending_commit(proc, commit_stage, staged_seq, cur_epoch)
+            || !queue_only_merges_with_pub(proc.exec_ext(), commit_stage, staged_seq)
+        {
+            return FoldOutcome::Deferred;
+        }
+        let calc = match compute_staged_commit_and_abort_vdeltas(
+            cgid,
+            old_weight_gen,
+            com_gen,
+            start_ns,
+            now_mono_ns,
+            pre_zero_ns,
+            pub_mono_ns,
+            pre_weight,
+            post_weight,
+            policy,
+            nice,
+            require_complete,
+        ) {
+            Ok(c) => c,
+            Err(StagedCalcErr::Contended) => return FoldOutcome::Contended,
+            Err(StagedCalcErr::IncompleteHistory) => return FoldOutcome::Deferred,
         };
+        fold_into_pending_commit_totals(
+            proc,
+            commit_stage,
+            staged_seq,
+            cur_epoch,
+            cgid,
+            post_scale,
+            pub_mono_ns,
+            now_mono_ns,
+            placed,
+            delta_ns,
+            calc.v_commit,
+            calc.v_abort,
+            calc.prior_committed,
+        );
+        FoldOutcome::Folded
+    };
 
     // Fast & primary path: staged `pub_mono_ns` for THIS EXACT attempt is
     // already published! Fold exact `(v_commit, v_abort)` directly into O(1)
@@ -5457,7 +5835,7 @@ fn buffer_unresolved_fair_weight_exec(
     let staged_pub_seq_opt = match initial_state {
         StagedPubState::PostSample(pub_mono_ns, pub_seq) => {
             saw_post_sample = true;
-            match try_fold_post_sample(proc, pub_mono_ns, pub_seq) {
+            match try_fold_post_sample(proc, pub_mono_ns, pub_seq, true) {
                 FoldOutcome::Folded => {
                     let slice_expired = consume_placed_once(proc);
                     return BufferStageOutcome::Handled(slice_expired);
@@ -5483,7 +5861,6 @@ fn buffer_unresolved_fair_weight_exec(
     } else {
         crate::cgroup::weight_active_pub_seq()
     };
-    let cur_epoch = proc.exec_ext().cur_dequeue_epoch;
     let new_seg = crate::process::UnresolvedWeightSeg {
         start_ns,
         end_ns: now_mono_ns,
@@ -5507,7 +5884,11 @@ fn buffer_unresolved_fair_weight_exec(
         let ext = proc.exec_ext_mut();
         #[cfg(any(test, feature = "host_harness"))]
         if ext.hosted_spill_nonempty {
-            return try_push_hosted_presample_spill(ext, new_seg);
+            let ok = try_push_hosted_presample_spill(ext, new_seg);
+            if ok && !new_seg.slice_applied {
+                ext.has_unplaced_unresolved = true;
+            }
+            return ok;
         }
         let was_pending = ext.has_unresolved_weight_work();
         let len =
@@ -5523,15 +5904,25 @@ fn buffer_unresolved_fair_weight_exec(
         } else {
             push_unresolved_overflow_back_tiered(ext, new_seg, tier)
         };
-        if ok && !was_pending {
-            inc_unresolved_weight_pending();
+        if ok {
+            if !new_seg.slice_applied {
+                ext.has_unplaced_unresolved = true;
+            }
+            if !was_pending {
+                inc_unresolved_weight_pending();
+            }
         }
         ok
     };
 
+    // Attempt `DeferredReserve` IMMEDIATELY on `MetadataContended` (when
+    // `General` is full) before entering any publisher-dependent retry loop
+    // (`A31-13`).
     let initial_tier =
         if !saw_post_sample && matches!(initial_state, StagedPubState::ConfirmedPreSample) {
             OverflowStoreTier::PresampleReserve
+        } else if matches!(initial_state, StagedPubState::MetadataContended) {
+            OverflowStoreTier::DeferredReserve
         } else {
             OverflowStoreTier::General
         };
@@ -5550,15 +5941,15 @@ fn buffer_unresolved_fair_weight_exec(
                 saw_post_sample = true;
                 slice_expired |=
                     flush_unresolved_fair_weight_exec_bounded(proc, tick_ns, vdelta_budget);
-                match try_fold_post_sample(proc, pub_mono_ns, staged_seq) {
+                match try_fold_post_sample(proc, pub_mono_ns, staged_seq, true) {
                     FoldOutcome::Folded => {
                         slice_expired |= consume_placed_once(proc);
                         return BufferStageOutcome::Handled(slice_expired);
                     }
                     // ONLY retry on transient seqlock contention (`Contended`)
                     // from a remote SMP caller (`can_spin_pub`). NEVER spin on
-                    // `IncompleteHistory` / `deferred_lag` (`Deferred`) or on
-                    // the publisher's own execution context (`A-01 / B29-01`)!
+                    // `IncompleteHistory` (`Deferred`) or on the publisher's
+                    // own execution context (`A-01 / B29-01`)!
                     FoldOutcome::Contended if can_spin_pub => {
                         spins = spins.saturating_add(1);
                         core::hint::spin_loop();
@@ -5590,6 +5981,10 @@ fn buffer_unresolved_fair_weight_exec(
                 core::hint::spin_loop();
             }
             StagedPubState::MetadataContended => {
+                if try_store_seg(proc, OverflowStoreTier::DeferredReserve) {
+                    slice_expired |= consume_placed_once(proc);
+                    return BufferStageOutcome::Handled(slice_expired);
+                }
                 if !can_spin_pub && spins >= 32 {
                     break;
                 }
@@ -5625,6 +6020,7 @@ fn buffer_unresolved_fair_weight_exec(
                         proc,
                         commit_stage,
                         staged_seq,
+                        head.dequeue_epoch,
                         head.cgroup_id,
                         0,
                         pub_mono_ns,
@@ -5665,6 +6061,7 @@ fn buffer_unresolved_fair_weight_exec(
                                 proc,
                                 commit_stage,
                                 staged_seq,
+                                head.dequeue_epoch,
                                 head.cgroup_id,
                                 0,
                                 pub_mono_ns,
@@ -5704,12 +6101,15 @@ fn buffer_unresolved_fair_weight_exec(
     //    (NEVER admitting post-sample or contended metadata to the pre-sample
     //    reserve — `A27-6 / B27-06`), or production-safe `DeferredReserve`
     //    storage for deferred/contended active-stage segments (`A30-01 /
-    //    A30-02 / B30-01`).
+    //    A30-02 / B30-01`). If even all 4 inline + 512 general + 256 deferred
+    //    nodes are exhausted while post-sample, fold exact commit/abort totals
+    //    into `pending_commit_*` rather than ever falling through to stale
+    //    cached-weight accounting (`A31-01 / B31-05 / C31-M1`).
     let final_state = classify_staged_pub();
     match final_state {
         StagedPubState::PostSample(pub_mono_ns, staged_seq) => {
             saw_post_sample = true;
-            match try_fold_post_sample(proc, pub_mono_ns, staged_seq) {
+            match try_fold_post_sample(proc, pub_mono_ns, staged_seq, true) {
                 FoldOutcome::Folded => {
                     slice_expired |= consume_placed_once(proc);
                     return BufferStageOutcome::Handled(slice_expired);
@@ -5734,6 +6134,19 @@ fn buffer_unresolved_fair_weight_exec(
         return BufferStageOutcome::Handled(slice_expired);
     }
 
+    // Lossless exhausted-reserve scalar fallback: NEVER retire a post-sample
+    // active-stage interval through cached-weight accounting (`A31-01 /
+    // B31-05 / C31-M1`).
+    if let StagedPubState::PostSample(pub_mono_ns, staged_seq) = final_state {
+        if matches!(
+            try_fold_post_sample(proc, pub_mono_ns, staged_seq, false),
+            FoldOutcome::Folded
+        ) {
+            slice_expired |= consume_placed_once(proc);
+            return BufferStageOutcome::Handled(slice_expired);
+        }
+    }
+
     // Hosted-only fallible FIFO spill when even the 256-node pre-sample or
     // deferred reserve is exhausted under a same-thread test hook (`B-05 /
     // A-09 / A-10 / B30-13`).
@@ -5741,6 +6154,9 @@ fn buffer_unresolved_fair_weight_exec(
     if (!can_spin_pub || test_odd_seq)
         && try_push_hosted_presample_spill(proc.exec_ext_mut(), new_seg)
     {
+        if !new_seg.slice_applied {
+            proc.exec_ext_mut().has_unplaced_unresolved = true;
+        }
         slice_expired |= consume_placed_once(proc);
         return BufferStageOutcome::Handled(slice_expired);
     }
@@ -5796,7 +6212,11 @@ fn replay_unresolved_weight_batch(
     tick_ns: u64,
     vdelta_budget: &mut u64,
 ) -> Result<(bool, usize), ()> {
-    if batch.is_empty() && overflow_head_1 == 0 && !merge_pending {
+    if batch.is_empty()
+        && overflow_head_1 == 0
+        && !merge_pending
+        && (batch_pub_gen == 0 || proc.exec_ext().deferred_pending_commit_count == 0)
+    {
         return Ok((false, 0));
     }
     let target_gen = if batch_pub_gen != 0 {
@@ -5815,13 +6235,12 @@ fn replay_unresolved_weight_batch(
     let mut best_prior: Option<(u64, u64)> = None;
 
     let proc_cgid = proc.cgroup_id;
-    let (def_len, def_epochs, unplaced_cutoff, unplaced_cutoff_valid) = {
+    let (def_len, def_epochs, def_overflow_head) = {
         let ext = proc.exec_ext();
         (
             (ext.deferred_lag_len as usize).min(crate::process::MAX_DEFERRED_LAG_EPOCHS),
             ext.deferred_lag_epochs,
-            ext.unplaced_placed_before_epoch,
-            ext.unplaced_placed_before_valid,
+            ext.deferred_epoch_overflow_head,
         )
     };
     let mut epoch_vdeltas = [0u64; crate::process::MAX_DEFERRED_LAG_EPOCHS];
@@ -5830,20 +6249,93 @@ fn replay_unresolved_weight_batch(
         [None; crate::process::MAX_DEFERRED_LAG_EPOCHS];
     let mut epoch_best_prior: [Option<(u64, u64)>; crate::process::MAX_DEFERRED_LAG_EPOCHS] =
         [None; crate::process::MAX_DEFERRED_LAG_EPOCHS];
-    let mut early_placed_unplaced_phys: u64 = 0;
 
-    let find_epoch_idx = |seg_epoch: u16| -> Option<usize> {
-        (0..def_len).find(|&i| {
+    // Reset per-batch atomic staging scratch on any overflow deferred epochs.
+    if def_overflow_head != 0 {
+        without_irqs(|| {
+            let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
+            let mut cur = def_overflow_head;
+            let mut steps = 0usize;
+            while cur != 0 && steps < DEFERRED_EPOCH_OVERFLOW_CAP {
+                let idx = (cur - 1) as usize;
+                if idx >= DEFERRED_EPOCH_OVERFLOW_CAP {
+                    break;
+                }
+                pool.stage_vdelta[idx] = 0;
+                pool.stage_any_reached[idx] = false;
+                pool.stage_post_scale[idx] = 0;
+                pool.stage_best_prior_gen[idx] = 0;
+                pool.stage_best_prior_scale[idx] = 0;
+                cur = pool.next[idx];
+                steps += 1;
+            }
+        });
+    }
+
+    #[derive(Clone, Copy)]
+    enum EpochSlot {
+        Inline(usize),
+        Overflow(u16, u64, bool), // (node_1, cgid, placed_early)
+    }
+
+    let find_epoch_slot = |seg_epoch: u16| -> Option<EpochSlot> {
+        if let Some(i) = (0..def_len).find(|&i| {
             def_epochs[i].reason != 0 && dequeue_epoch_le(seg_epoch, def_epochs[i].max_epoch)
-        })
+        }) {
+            return Some(EpochSlot::Inline(i));
+        }
+        if def_overflow_head != 0 {
+            return without_irqs(|| {
+                let pool = DEFERRED_EPOCH_OVERFLOW.lock();
+                let mut cur = def_overflow_head;
+                let mut steps = 0usize;
+                while cur != 0 && steps < DEFERRED_EPOCH_OVERFLOW_CAP {
+                    let idx = (cur - 1) as usize;
+                    if idx >= DEFERRED_EPOCH_OVERFLOW_CAP {
+                        break;
+                    }
+                    let ep = &pool.epochs[idx];
+                    if ep.reason != 0 && dequeue_epoch_le(seg_epoch, ep.max_epoch) {
+                        return Some(EpochSlot::Overflow(cur, ep.cgid, ep.placed_early));
+                    }
+                    cur = pool.next[idx];
+                    steps += 1;
+                }
+                None
+            });
+        }
+        None
     };
 
+    let stage_overflow_credit =
+        |node_1: u16, vdelta: u64, reached: bool, post_scale: u64, prior: Option<(u64, u64)>| {
+            without_irqs(|| {
+                let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
+                let idx = (node_1 - 1) as usize;
+                if idx < DEFERRED_EPOCH_OVERFLOW_CAP {
+                    pool.stage_vdelta[idx] = pool.stage_vdelta[idx].saturating_add(vdelta);
+                    if reached {
+                        pool.stage_any_reached[idx] = true;
+                        if post_scale != 0 {
+                            pool.stage_post_scale[idx] = post_scale;
+                        }
+                    }
+                    if let Some((ps, pg)) = prior {
+                        if pg > pool.stage_best_prior_gen[idx] {
+                            pool.stage_best_prior_gen[idx] = pg;
+                            pool.stage_best_prior_scale[idx] = ps;
+                        }
+                    }
+                }
+            });
+        };
+
     let mut fold_one_seg = |seg: crate::process::UnresolvedWeightSeg| -> Result<(), ()> {
-        let ep_idx = find_epoch_idx(seg.dequeue_epoch);
-        let seg_crossed_place = !seg.slice_applied
-            && unplaced_cutoff_valid
-            && dequeue_epoch_lt(seg.dequeue_epoch, unplaced_cutoff);
-        let counts_as_placed = seg.slice_applied || seg_crossed_place;
+        let ep_slot = find_epoch_slot(seg.dequeue_epoch);
+        // Any unplaced segment that crossed `place_eevdf_and_apply_unplaced()`
+        // ALREADY had its physical slice consumed at placement and `slice_applied`
+        // flipped to `true` (`A31-10 / B31-09 / A31-11 / B31-10`).
+        let counts_as_placed = seg.slice_applied;
         // Lock-free pre-priced segment (`seg.prepriced`): replay exact
         // individually rounded `vdelta` (`start_ns`) and `phys_ns` (`end_ns`)
         // with ZERO `WEIGHT_HIST` lookup while retaining `(post_scale,
@@ -5856,31 +6348,52 @@ fn replay_unresolved_weight_batch(
                     best_prior = Some((seg.post_scale, seg.old_weight_gen));
                 }
             }
-            if let Some(i) = ep_idx {
-                if seg.cgroup_id == def_epochs[i].cgid
-                    && seg.post_scale != 0
-                    && seg.old_weight_gen != 0
-                {
-                    if epoch_best_prior[i].is_none_or(|(_, cur_g)| seg.old_weight_gen > cur_g) {
-                        epoch_best_prior[i] = Some((seg.post_scale, seg.old_weight_gen));
+            match ep_slot {
+                Some(EpochSlot::Inline(i)) => {
+                    if seg.cgroup_id == def_epochs[i].cgid
+                        && seg.post_scale != 0
+                        && seg.old_weight_gen != 0
+                    {
+                        if epoch_best_prior[i].is_none_or(|(_, cur_g)| seg.old_weight_gen > cur_g) {
+                            epoch_best_prior[i] = Some((seg.post_scale, seg.old_weight_gen));
+                        }
+                    }
+                    if counts_as_placed {
+                        epoch_vdeltas[i] = epoch_vdeltas[i].saturating_add(vdelta);
+                        if !def_epochs[i].placed_early {
+                            placed_v = placed_v.saturating_add(vdelta);
+                        }
+                    } else {
+                        unplaced_phys = unplaced_phys.saturating_add(phys_ns);
+                        unplaced_v = unplaced_v.saturating_add(vdelta);
                     }
                 }
-            }
-            if counts_as_placed {
-                if seg_crossed_place {
-                    early_placed_unplaced_phys = early_placed_unplaced_phys.saturating_add(phys_ns);
+                Some(EpochSlot::Overflow(node_1, ep_cgid, ep_placed_early)) => {
+                    let prior = (seg.cgroup_id == ep_cgid
+                        && seg.post_scale != 0
+                        && seg.old_weight_gen != 0)
+                        .then_some((seg.post_scale, seg.old_weight_gen));
+                    if counts_as_placed {
+                        stage_overflow_credit(node_1, vdelta, false, 0, prior);
+                        if !ep_placed_early {
+                            placed_v = placed_v.saturating_add(vdelta);
+                        }
+                    } else {
+                        if prior.is_some() {
+                            stage_overflow_credit(node_1, 0, false, 0, prior);
+                        }
+                        unplaced_phys = unplaced_phys.saturating_add(phys_ns);
+                        unplaced_v = unplaced_v.saturating_add(vdelta);
+                    }
                 }
-                if let Some(i) = ep_idx {
-                    epoch_vdeltas[i] = epoch_vdeltas[i].saturating_add(vdelta);
-                    if !def_epochs[i].placed_early {
+                None => {
+                    if counts_as_placed {
                         placed_v = placed_v.saturating_add(vdelta);
+                    } else {
+                        unplaced_phys = unplaced_phys.saturating_add(phys_ns);
+                        unplaced_v = unplaced_v.saturating_add(vdelta);
                     }
-                } else {
-                    placed_v = placed_v.saturating_add(vdelta);
                 }
-            } else {
-                unplaced_phys = unplaced_phys.saturating_add(phys_ns);
-                unplaced_v = unplaced_v.saturating_add(vdelta);
             }
             return Ok(());
         }
@@ -5931,12 +6444,6 @@ fn replay_unresolved_weight_batch(
             if seg.cgroup_id == proc_cgid && seg.post_scale != 0 {
                 direct_post_scale = Some(seg.post_scale);
             }
-            if let Some(i) = ep_idx {
-                epoch_any_reached[i] = true;
-                if seg.cgroup_id == def_epochs[i].cgid && seg.post_scale != 0 {
-                    epoch_post_scale[i] = Some(seg.post_scale);
-                }
-            }
         }
         if seg.cgroup_id == proc_cgid {
             if let Some((p_scale, p_gen)) = calc.prior_committed {
@@ -5945,30 +6452,61 @@ fn replay_unresolved_weight_batch(
                 }
             }
         }
-        if let Some(i) = ep_idx {
-            if seg.cgroup_id == def_epochs[i].cgid {
-                if let Some((p_scale, p_gen)) = calc.prior_committed {
-                    if epoch_best_prior[i].is_none_or(|(_, cur_g)| p_gen > cur_g) {
-                        epoch_best_prior[i] = Some((p_scale, p_gen));
+        match ep_slot {
+            Some(EpochSlot::Inline(i)) => {
+                if reached_boundary {
+                    epoch_any_reached[i] = true;
+                    if seg.cgroup_id == def_epochs[i].cgid && seg.post_scale != 0 {
+                        epoch_post_scale[i] = Some(seg.post_scale);
                     }
                 }
-            }
-        }
-        if counts_as_placed {
-            if seg_crossed_place {
-                early_placed_unplaced_phys = early_placed_unplaced_phys.saturating_add(phys_ns);
-            }
-            if let Some(i) = ep_idx {
-                epoch_vdeltas[i] = epoch_vdeltas[i].saturating_add(vdelta);
-                if !def_epochs[i].placed_early {
-                    placed_v = placed_v.saturating_add(vdelta);
+                if seg.cgroup_id == def_epochs[i].cgid {
+                    if let Some((p_scale, p_gen)) = calc.prior_committed {
+                        if epoch_best_prior[i].is_none_or(|(_, cur_g)| p_gen > cur_g) {
+                            epoch_best_prior[i] = Some((p_scale, p_gen));
+                        }
+                    }
                 }
-            } else {
-                placed_v = placed_v.saturating_add(vdelta);
+                if counts_as_placed {
+                    epoch_vdeltas[i] = epoch_vdeltas[i].saturating_add(vdelta);
+                    if !def_epochs[i].placed_early {
+                        placed_v = placed_v.saturating_add(vdelta);
+                    }
+                } else {
+                    unplaced_phys = unplaced_phys.saturating_add(phys_ns);
+                    unplaced_v = unplaced_v.saturating_add(vdelta);
+                }
             }
-        } else {
-            unplaced_phys = unplaced_phys.saturating_add(phys_ns);
-            unplaced_v = unplaced_v.saturating_add(vdelta);
+            Some(EpochSlot::Overflow(node_1, ep_cgid, ep_placed_early)) => {
+                let ps = if reached_boundary && seg.cgroup_id == ep_cgid {
+                    seg.post_scale
+                } else {
+                    0
+                };
+                let prior = (seg.cgroup_id == ep_cgid)
+                    .then_some(calc.prior_committed)
+                    .flatten();
+                if counts_as_placed {
+                    stage_overflow_credit(node_1, vdelta, reached_boundary, ps, prior);
+                    if !ep_placed_early {
+                        placed_v = placed_v.saturating_add(vdelta);
+                    }
+                } else {
+                    if reached_boundary || prior.is_some() {
+                        stage_overflow_credit(node_1, 0, reached_boundary, ps, prior);
+                    }
+                    unplaced_phys = unplaced_phys.saturating_add(phys_ns);
+                    unplaced_v = unplaced_v.saturating_add(vdelta);
+                }
+            }
+            None => {
+                if counts_as_placed {
+                    placed_v = placed_v.saturating_add(vdelta);
+                } else {
+                    unplaced_phys = unplaced_phys.saturating_add(phys_ns);
+                    unplaced_v = unplaced_v.saturating_add(vdelta);
+                }
+            }
         }
         Ok(())
     };
@@ -6054,9 +6592,7 @@ fn replay_unresolved_weight_batch(
 
     if merge_pending {
         let ext = proc.exec_ext();
-        let pending_ep = find_epoch_idx(ext.pending_commit_epoch);
-        let pending_unplaced_crossed =
-            unplaced_cutoff_valid && dequeue_epoch_lt(ext.pending_commit_epoch, unplaced_cutoff);
+        let pending_ep = find_epoch_slot(ext.pending_commit_epoch);
         let pending_committed = matches!(
             staged_info,
             Some((_, seq, true)) if seq == ext.pending_commit_seq
@@ -6071,41 +6607,12 @@ fn replay_unresolved_weight_batch(
         } else {
             ext.pending_unplaced_abort_vdelta_ns
         };
-        if let Some(i) = pending_ep {
-            epoch_vdeltas[i] = epoch_vdeltas[i].saturating_add(p_placed);
-            if !def_epochs[i].placed_early {
-                placed_v = placed_v.saturating_add(p_placed);
-            }
-        } else {
-            placed_v = placed_v.saturating_add(p_placed);
-        }
-        if pending_unplaced_crossed {
-            early_placed_unplaced_phys =
-                early_placed_unplaced_phys.saturating_add(ext.pending_unplaced_phys_ns);
-            if let Some(i) = pending_ep {
-                epoch_vdeltas[i] = epoch_vdeltas[i].saturating_add(p_unplaced_v);
-                if !def_epochs[i].placed_early {
-                    placed_v = placed_v.saturating_add(p_unplaced_v);
-                }
-            } else {
-                placed_v = placed_v.saturating_add(p_unplaced_v);
-            }
-        } else {
-            unplaced_phys = unplaced_phys.saturating_add(ext.pending_unplaced_phys_ns);
-            unplaced_v = unplaced_v.saturating_add(p_unplaced_v);
-        }
-        if pending_committed && ext.pending_commit_max_end_ns >= ext.pending_commit_pub_mono_ns {
+        let p_reached =
+            pending_committed && ext.pending_commit_max_end_ns >= ext.pending_commit_pub_mono_ns;
+        if p_reached {
             any_reached_boundary = true;
             if ext.pending_commit_cgid == proc.cgroup_id && ext.pending_commit_post_scale != 0 {
                 direct_post_scale = Some(ext.pending_commit_post_scale);
-            }
-            if let Some(i) = pending_ep {
-                epoch_any_reached[i] = true;
-                if ext.pending_commit_cgid == def_epochs[i].cgid
-                    && ext.pending_commit_post_scale != 0
-                {
-                    epoch_post_scale[i] = Some(ext.pending_commit_post_scale);
-                }
             }
         }
         if ext.pending_prior_gen != 0 && ext.pending_prior_cgid == proc.cgroup_id {
@@ -6113,12 +6620,167 @@ fn replay_unresolved_weight_batch(
                 best_prior = Some((ext.pending_prior_scale, ext.pending_prior_gen));
             }
         }
-        if let Some(i) = pending_ep {
-            if ext.pending_prior_gen != 0 && ext.pending_prior_cgid == def_epochs[i].cgid {
-                if epoch_best_prior[i].is_none_or(|(_, cur_g)| ext.pending_prior_gen > cur_g) {
-                    epoch_best_prior[i] = Some((ext.pending_prior_scale, ext.pending_prior_gen));
+        match pending_ep {
+            Some(EpochSlot::Inline(i)) => {
+                epoch_vdeltas[i] = epoch_vdeltas[i].saturating_add(p_placed);
+                if !def_epochs[i].placed_early {
+                    placed_v = placed_v.saturating_add(p_placed);
+                }
+                if p_reached {
+                    epoch_any_reached[i] = true;
+                    if ext.pending_commit_cgid == def_epochs[i].cgid
+                        && ext.pending_commit_post_scale != 0
+                    {
+                        epoch_post_scale[i] = Some(ext.pending_commit_post_scale);
+                    }
+                }
+                if ext.pending_prior_gen != 0 && ext.pending_prior_cgid == def_epochs[i].cgid {
+                    if epoch_best_prior[i].is_none_or(|(_, cur_g)| ext.pending_prior_gen > cur_g) {
+                        epoch_best_prior[i] =
+                            Some((ext.pending_prior_scale, ext.pending_prior_gen));
+                    }
                 }
             }
+            Some(EpochSlot::Overflow(node_1, ep_cgid, ep_placed_early)) => {
+                let ps = if p_reached && ext.pending_commit_cgid == ep_cgid {
+                    ext.pending_commit_post_scale
+                } else {
+                    0
+                };
+                let prior = (ext.pending_prior_gen != 0 && ext.pending_prior_cgid == ep_cgid)
+                    .then_some((ext.pending_prior_scale, ext.pending_prior_gen));
+                stage_overflow_credit(node_1, p_placed, p_reached, ps, prior);
+                if !ep_placed_early {
+                    placed_v = placed_v.saturating_add(p_placed);
+                }
+            }
+            None => {
+                placed_v = placed_v.saturating_add(p_placed);
+            }
+        }
+        unplaced_phys = unplaced_phys.saturating_add(ext.pending_unplaced_phys_ns);
+        unplaced_v = unplaced_v.saturating_add(p_unplaced_v);
+    }
+
+    // Merge any closed deferred epochs carrying snapshotted `pending_commit_*`
+    // scalars for this exact `(target_gen, overflow_group_eff_seq)` publication
+    // (`A31-01 / B31-05 / C31-M1`).
+    let mut inline_merged_pending = [false; crate::process::MAX_DEFERRED_LAG_EPOCHS];
+    let mut overflow_merged_pending_count = 0u16;
+    if target_gen != 0 && proc.exec_ext().deferred_pending_commit_count > 0 {
+        for i in 0..def_len {
+            let ep = def_epochs[i];
+            if ep.reason != 0
+                && ep.pending_commit_gen == target_gen
+                && (ep.pending_commit_seq == 0
+                    || overflow_group_eff_seq == 0
+                    || ep.pending_commit_seq == overflow_group_eff_seq)
+            {
+                let ep_committed = matches!(
+                    staged_info,
+                    Some((_, seq, true)) if ep.pending_commit_seq == 0 || seq == ep.pending_commit_seq
+                );
+                let p_placed = if ep_committed {
+                    ep.pending_placed_commit_vdelta_ns
+                } else {
+                    ep.pending_placed_abort_vdelta_ns
+                };
+                epoch_vdeltas[i] = epoch_vdeltas[i].saturating_add(p_placed);
+                if !ep.placed_early {
+                    placed_v = placed_v.saturating_add(p_placed);
+                }
+                if ep_committed && ep.pending_commit_max_end_ns >= ep.pending_commit_pub_mono_ns {
+                    any_reached_boundary = true;
+                    epoch_any_reached[i] = true;
+                    if ep.pending_commit_cgid == proc_cgid && ep.pending_commit_post_scale != 0 {
+                        direct_post_scale = Some(ep.pending_commit_post_scale);
+                    }
+                    if ep.pending_commit_cgid == ep.cgid && ep.pending_commit_post_scale != 0 {
+                        epoch_post_scale[i] = Some(ep.pending_commit_post_scale);
+                    }
+                }
+                if ep.pending_prior_gen != 0 {
+                    if ep.pending_prior_cgid == proc_cgid
+                        && best_prior.is_none_or(|(_, cur_g)| ep.pending_prior_gen > cur_g)
+                    {
+                        best_prior = Some((ep.pending_prior_scale, ep.pending_prior_gen));
+                    }
+                    if ep.pending_prior_cgid == ep.cgid
+                        && epoch_best_prior[i].is_none_or(|(_, cur_g)| ep.pending_prior_gen > cur_g)
+                    {
+                        epoch_best_prior[i] = Some((ep.pending_prior_scale, ep.pending_prior_gen));
+                    }
+                }
+                inline_merged_pending[i] = true;
+            }
+        }
+        if def_overflow_head != 0 {
+            without_irqs(|| {
+                let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
+                let mut cur = def_overflow_head;
+                let mut steps = 0usize;
+                while cur != 0 && steps < DEFERRED_EPOCH_OVERFLOW_CAP {
+                    let idx = (cur - 1) as usize;
+                    if idx >= DEFERRED_EPOCH_OVERFLOW_CAP {
+                        break;
+                    }
+                    let ep = pool.epochs[idx];
+                    if ep.reason != 0
+                        && ep.pending_commit_gen == target_gen
+                        && (ep.pending_commit_seq == 0
+                            || overflow_group_eff_seq == 0
+                            || ep.pending_commit_seq == overflow_group_eff_seq)
+                    {
+                        let ep_committed = matches!(
+                            staged_info,
+                            Some((_, seq, true))
+                                if ep.pending_commit_seq == 0 || seq == ep.pending_commit_seq
+                        );
+                        let p_placed = if ep_committed {
+                            ep.pending_placed_commit_vdelta_ns
+                        } else {
+                            ep.pending_placed_abort_vdelta_ns
+                        };
+                        pool.stage_vdelta[idx] = pool.stage_vdelta[idx].saturating_add(p_placed);
+                        if !ep.placed_early {
+                            placed_v = placed_v.saturating_add(p_placed);
+                        }
+                        if ep_committed
+                            && ep.pending_commit_max_end_ns >= ep.pending_commit_pub_mono_ns
+                        {
+                            any_reached_boundary = true;
+                            pool.stage_any_reached[idx] = true;
+                            if ep.pending_commit_cgid == proc_cgid
+                                && ep.pending_commit_post_scale != 0
+                            {
+                                direct_post_scale = Some(ep.pending_commit_post_scale);
+                            }
+                            if ep.pending_commit_cgid == ep.cgid
+                                && ep.pending_commit_post_scale != 0
+                            {
+                                pool.stage_post_scale[idx] = ep.pending_commit_post_scale;
+                            }
+                        }
+                        if ep.pending_prior_gen != 0 {
+                            if ep.pending_prior_cgid == proc_cgid
+                                && best_prior.is_none_or(|(_, cur_g)| ep.pending_prior_gen > cur_g)
+                            {
+                                best_prior = Some((ep.pending_prior_scale, ep.pending_prior_gen));
+                            }
+                            if ep.pending_prior_cgid == ep.cgid
+                                && ep.pending_prior_gen > pool.stage_best_prior_gen[idx]
+                            {
+                                pool.stage_best_prior_gen[idx] = ep.pending_prior_gen;
+                                pool.stage_best_prior_scale[idx] = ep.pending_prior_scale;
+                            }
+                        }
+                        overflow_merged_pending_count =
+                            overflow_merged_pending_count.saturating_add(1);
+                    }
+                    cur = pool.next[idx];
+                    steps += 1;
+                }
+            });
         }
     }
 
@@ -6158,6 +6820,43 @@ fn replay_unresolved_weight_batch(
         };
     }
 
+    // Resolve any overflow epoch scales before mutating state (fallible lookup
+    // outside `DEFERRED_EPOCH_OVERFLOW` lock).
+    if def_overflow_head != 0 && target_gen != 0 {
+        let mut cur = def_overflow_head;
+        let mut steps = 0usize;
+        while cur != 0 && steps < DEFERRED_EPOCH_OVERFLOW_CAP {
+            let (need_lookup_cgid, next_1) = without_irqs(|| {
+                let pool = DEFERRED_EPOCH_OVERFLOW.lock();
+                let idx = (cur - 1) as usize;
+                if idx >= DEFERRED_EPOCH_OVERFLOW_CAP {
+                    return (0u64, 0u16);
+                }
+                let need = if pool.stage_any_reached[idx] && pool.stage_post_scale[idx] == 0 {
+                    pool.epochs[idx].cgid
+                } else {
+                    0
+                };
+                (need, pool.next[idx])
+            });
+            if need_lookup_cgid != 0 {
+                if let Some(scale) =
+                    lookup_weight_transition_scale_retry(need_lookup_cgid, target_gen)?
+                {
+                    without_irqs(|| {
+                        let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
+                        let idx = (cur - 1) as usize;
+                        if idx < DEFERRED_EPOCH_OVERFLOW_CAP {
+                            pool.stage_post_scale[idx] = scale;
+                        }
+                    });
+                }
+            }
+            cur = next_1;
+            steps += 1;
+        }
+    }
+
     // Drain any hosted-only spilled segments BEFORE checking
     // `!ext.has_unresolved_weight_work()` when clearing `pending_commit_*` so
     // `hosted_spill_nonempty` and `UNRESOLVED_WEIGHT_PENDING_TASKS` stay
@@ -6185,28 +6884,114 @@ fn replay_unresolved_weight_batch(
         }
     }
 
-    if def_len > 0 {
+    let was_pending_before_clear = proc.exec_ext().has_unresolved_weight_work();
+    let mut carried_cg_scale: Option<(u64, u64)> = None;
+    if def_len > 0 || def_overflow_head != 0 {
         let ext = proc.exec_ext_mut();
         for i in 0..def_len {
+            let ep = &mut ext.deferred_lag_epochs[i];
             if let Some(s) = epoch_resolved_scales[i] {
-                let ep = &mut ext.deferred_lag_epochs[i];
+                ep.resolved_scale = s;
                 ep.entity_weight = effective_fair_weight(ep.policy, ep.nice, s).max(1);
+                carried_cg_scale = Some((ep.cgid, s));
+            } else if ep.resolved_scale != 0 {
+                carried_cg_scale = Some((ep.cgid, ep.resolved_scale));
+            } else if let Some((c, s)) = carried_cg_scale {
+                if c == ep.cgid {
+                    ep.resolved_scale = s;
+                    ep.entity_weight = effective_fair_weight(ep.policy, ep.nice, s).max(1);
+                } else {
+                    carried_cg_scale = None;
+                }
             }
             if epoch_vdeltas[i] > 0 {
                 let cap = epoch_vdeltas[i].min(*vdelta_budget);
-                if ext.deferred_lag_epochs[i].placed_early {
+                if ep.placed_early {
                     *vdelta_budget -= cap;
                 }
-                ext.deferred_lag_epochs[i].replayed_vdelta = ext.deferred_lag_epochs[i]
-                    .replayed_vdelta
-                    .saturating_add(cap);
+                ep.replayed_vdelta = ep.replayed_vdelta.saturating_add(cap);
             }
+            if inline_merged_pending[i] {
+                ep.pending_commit_gen = 0;
+                ep.pending_commit_seq = 0;
+                ep.pending_placed_commit_vdelta_ns = 0;
+                ep.pending_placed_abort_vdelta_ns = 0;
+                ep.pending_prior_gen = 0;
+                ext.deferred_pending_commit_count =
+                    ext.deferred_pending_commit_count.saturating_sub(1);
+            }
+        }
+        if def_overflow_head != 0 {
+            without_irqs(|| {
+                let mut pool = DEFERRED_EPOCH_OVERFLOW.lock();
+                let mut cur = def_overflow_head;
+                let mut steps = 0usize;
+                while cur != 0 && steps < DEFERRED_EPOCH_OVERFLOW_CAP {
+                    let idx = (cur - 1) as usize;
+                    if idx >= DEFERRED_EPOCH_OVERFLOW_CAP {
+                        break;
+                    }
+                    let st_v = pool.stage_vdelta[idx];
+                    let st_ps = pool.stage_post_scale[idx];
+                    let st_pg = pool.stage_best_prior_gen[idx];
+                    let st_prs = pool.stage_best_prior_scale[idx];
+                    let resolved = if st_ps != 0 {
+                        if st_pg > target_gen && st_prs != 0 {
+                            Some(st_prs)
+                        } else {
+                            Some(st_ps)
+                        }
+                    } else if st_pg != 0 && st_prs != 0 {
+                        Some(st_prs)
+                    } else {
+                        None
+                    };
+                    let ep = &mut pool.epochs[idx];
+                    if let Some(s) = resolved {
+                        ep.resolved_scale = s;
+                        ep.entity_weight = effective_fair_weight(ep.policy, ep.nice, s).max(1);
+                        carried_cg_scale = Some((ep.cgid, s));
+                    } else if ep.resolved_scale != 0 {
+                        carried_cg_scale = Some((ep.cgid, ep.resolved_scale));
+                    } else if let Some((c, s)) = carried_cg_scale {
+                        if c == ep.cgid {
+                            ep.resolved_scale = s;
+                            ep.entity_weight = effective_fair_weight(ep.policy, ep.nice, s).max(1);
+                        } else {
+                            carried_cg_scale = None;
+                        }
+                    }
+                    if st_v > 0 {
+                        let cap = st_v.min(*vdelta_budget);
+                        if ep.placed_early {
+                            *vdelta_budget -= cap;
+                        }
+                        ep.replayed_vdelta = ep.replayed_vdelta.saturating_add(cap);
+                    }
+                    if overflow_merged_pending_count > 0
+                        && target_gen != 0
+                        && ep.pending_commit_gen == target_gen
+                        && (ep.pending_commit_seq == 0
+                            || overflow_group_eff_seq == 0
+                            || ep.pending_commit_seq == overflow_group_eff_seq)
+                    {
+                        ep.pending_commit_gen = 0;
+                        ep.pending_commit_seq = 0;
+                        ep.pending_placed_commit_vdelta_ns = 0;
+                        ep.pending_placed_abort_vdelta_ns = 0;
+                        ep.pending_prior_gen = 0;
+                        ext.deferred_pending_commit_count =
+                            ext.deferred_pending_commit_count.saturating_sub(1);
+                    }
+                    cur = pool.next[idx];
+                    steps += 1;
+                }
+            });
         }
     }
 
     if merge_pending {
         let ext = proc.exec_ext_mut();
-        let was_pending = ext.has_unresolved_weight_work();
         ext.pending_commit_gen = 0;
         ext.pending_commit_seq = 0;
         ext.pending_commit_epoch = 0;
@@ -6222,9 +7007,10 @@ fn replay_unresolved_weight_batch(
         ext.pending_prior_cgid = 0;
         ext.pending_prior_gen = 0;
         ext.pending_prior_scale = 0;
-        if was_pending && !ext.has_unresolved_weight_work() {
-            dec_unresolved_weight_pending();
-        }
+    }
+    if was_pending_before_clear && !proc.exec_ext().has_unresolved_weight_work() {
+        proc.exec_ext_mut().has_unplaced_unresolved = false;
+        dec_unresolved_weight_pending();
     }
 
     if let Some(scale) = target_scale {
@@ -6247,16 +7033,6 @@ fn replay_unresolved_weight_batch(
     let mut expired = false;
     if placed_v > 0 {
         let _ = apply_replayed_fair_vdelta(proc, true, 0, placed_v, tick_ns, vdelta_budget);
-    }
-    if early_placed_unplaced_phys > 0
-        && matches!(
-            classify_task(proc.sched_policy, false),
-            SchedClass::Fair | SchedClass::Idle
-        )
-    {
-        expired |= consume_fair_physical_slice_with_overshoot(proc, early_placed_unplaced_phys);
-        let ticks_div = tick_ns.max(1);
-        proc.time_slice = (proc.eevdf.slice_remaining_ns / ticks_div).max(1) as u32;
     }
     if unplaced_phys > 0 || unplaced_v > 0 {
         expired |= apply_replayed_fair_vdelta(
@@ -6477,7 +7253,12 @@ fn flush_unresolved_fair_weight_exec_bounded(
             } else {
                 match crate::cgroup::weight_transition_scale_at_gen(first.cgroup_id, commit_stage) {
                     Ok(Some(post_scale)) => {
-                        if !can_fold_into_pending_commit(proc, commit_stage, staged_seq) {
+                        if !can_fold_into_pending_commit(
+                            proc,
+                            commit_stage,
+                            staged_seq,
+                            first.dequeue_epoch,
+                        ) {
                             return slice_expired;
                         }
                         let first_post_weight =
@@ -6509,6 +7290,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
                             proc,
                             commit_stage,
                             staged_seq,
+                            first.dequeue_epoch,
                             first.cgroup_id,
                             post_scale,
                             staged_pub_mono,
@@ -6634,7 +7416,12 @@ fn flush_unresolved_fair_weight_exec_bounded(
             None
         };
         if let Some((pub_mono_ns, staged_seq)) = staged_active_match {
-            if !can_fold_into_pending_commit(proc, first.target_gen, staged_seq) {
+            if !can_fold_into_pending_commit(
+                proc,
+                first.target_gen,
+                staged_seq,
+                first.dequeue_epoch,
+            ) {
                 return slice_expired;
             }
             let inline_g_end = {
@@ -6643,6 +7430,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
                 while g_end < seg_len
                     && !ext.unresolved_segs[g_end].prepriced
                     && ext.unresolved_segs[g_end].target_gen == first.target_gen
+                    && ext.unresolved_segs[g_end].dequeue_epoch == first.dequeue_epoch
                     && effective_seg_pub_seq(ext.unresolved_segs[g_end].pub_seq, resolved_seq)
                         == batch_eff_seq
                 {
@@ -6691,6 +7479,7 @@ fn flush_unresolved_fair_weight_exec_bounded(
                     proc,
                     seg.target_gen,
                     staged_seq,
+                    seg.dequeue_epoch,
                     seg.cgroup_id,
                     seg.post_scale,
                     pub_mono_ns,
@@ -6840,6 +7629,79 @@ fn flush_unresolved_fair_weight_exec_bounded(
                 }
             }
         }
+    }
+
+    // 2b. Finalize any closed deferred epochs carrying snapshotted
+    //     `pending_commit_*` scalars once their publication finishes (`A31-01 /
+    //     B31-05 / C31-M1`).
+    while proc.exec_ext().deferred_pending_commit_count > 0 {
+        let next_ep_pub: Option<(u64, u64)> = {
+            let ext = proc.exec_ext();
+            let def_len =
+                (ext.deferred_lag_len as usize).min(crate::process::MAX_DEFERRED_LAG_EPOCHS);
+            let mut found = (0..def_len).find_map(|i| {
+                let ep = ext.deferred_lag_epochs[i];
+                (ep.reason != 0 && ep.pending_commit_gen != 0)
+                    .then_some((ep.pending_commit_gen, ep.pending_commit_seq))
+            });
+            if found.is_none() && ext.deferred_epoch_overflow_head != 0 {
+                let head = ext.deferred_epoch_overflow_head;
+                found = without_irqs(|| {
+                    let pool = DEFERRED_EPOCH_OVERFLOW.lock();
+                    let mut cur = head;
+                    let mut steps = 0usize;
+                    while cur != 0 && steps < DEFERRED_EPOCH_OVERFLOW_CAP {
+                        let idx = (cur - 1) as usize;
+                        if idx >= DEFERRED_EPOCH_OVERFLOW_CAP {
+                            break;
+                        }
+                        let ep = pool.epochs[idx];
+                        if ep.reason != 0 && ep.pending_commit_gen != 0 {
+                            return Some((ep.pending_commit_gen, ep.pending_commit_seq));
+                        }
+                        cur = pool.next[idx];
+                        steps += 1;
+                    }
+                    None
+                });
+            }
+            found
+        };
+        let Some((ep_gen, ep_seq)) = next_ep_pub else {
+            let ext = proc.exec_ext_mut();
+            let was_pending = ext.has_unresolved_weight_work();
+            ext.deferred_pending_commit_count = 0;
+            if was_pending && !ext.has_unresolved_weight_work() {
+                dec_unresolved_weight_pending();
+            }
+            break;
+        };
+        if commit_stage == ep_gen && (ep_seq == 0 || active_seq == ep_seq) {
+            break;
+        }
+        let Ok(resolved_info) =
+            crate::cgroup::try_weight_gen_committed_or_archived_pub_info(ep_gen)
+        else {
+            break;
+        };
+        let Ok((exp, _)) = replay_unresolved_weight_batch(
+            proc,
+            &[],
+            0,
+            ep_gen,
+            ep_seq,
+            ep_seq,
+            false,
+            None,
+            false,
+            resolved_info,
+            false,
+            tick_ns,
+            vdelta_budget,
+        ) else {
+            break;
+        };
+        slice_expired |= exp;
     }
 
     finalize_deferred_dequeue_lag_if_drained(proc);
@@ -7026,16 +7888,30 @@ fn account_fair_slice_update_inner(
         let mut page_after = old_weight_gen;
         let mut transitions = [crate::cgroup::WeightTransition::default(); 16];
         while page_after < cg_gen {
-            match crate::cgroup::try_collect_weight_transitions_after_paged(
+            match crate::cgroup::try_collect_weight_transitions_after_paged_with_baseline(
                 proc.cgroup_id,
                 page_after,
                 cg_gen,
                 &mut transitions,
             ) {
-                Ok((n, complete, output_full)) => {
-                    if !complete {
+                Ok(page) => {
+                    let mut effective_complete = page.complete;
+                    if !effective_complete
+                        && page_after == old_weight_gen
+                        && page.pre_ring_scale != 0
+                        && extra_pre_zero == 0
+                        && start_ns >= page.pre_ring_pub_mono_ns
+                    {
+                        cur_w = effective_fair_weight(policy, nice, page.pre_ring_scale).max(1);
+                        reached = Some((page.pre_ring_scale, page.pre_ring_gen));
+                        any_transitions = true;
+                        effective_complete = true;
+                    }
+                    if !effective_complete {
                         complete_all = false;
                     }
+                    let n = page.count;
+                    let output_full = page.output_full;
                     if n == 0 {
                         break;
                     }
@@ -7120,7 +7996,7 @@ fn account_fair_slice_update_inner(
                 tick_ns,
                 vdelta_budget,
             ) {
-                return exp;
+                return prior_slice_expired || exp;
             }
         } else if any_transitions {
             let rem = now_mono_ns
@@ -7347,16 +8223,30 @@ fn record_unplaced_fair_exec_inner(
         let mut page_after = old_weight_gen;
         let mut transitions = [crate::cgroup::WeightTransition::default(); 16];
         while page_after < cg_gen {
-            match crate::cgroup::try_collect_weight_transitions_after_paged(
+            match crate::cgroup::try_collect_weight_transitions_after_paged_with_baseline(
                 proc.cgroup_id,
                 page_after,
                 cg_gen,
                 &mut transitions,
             ) {
-                Ok((n, complete, output_full)) => {
-                    if !complete {
+                Ok(page) => {
+                    let mut effective_complete = page.complete;
+                    if !effective_complete
+                        && page_after == old_weight_gen
+                        && page.pre_ring_scale != 0
+                        && extra_pre_zero == 0
+                        && start_ns >= page.pre_ring_pub_mono_ns
+                    {
+                        cur_w = effective_fair_weight(policy, nice, page.pre_ring_scale).max(1);
+                        reached = Some((page.pre_ring_scale, page.pre_ring_gen));
+                        any_transitions = true;
+                        effective_complete = true;
+                    }
+                    if !effective_complete {
                         complete_all = false;
                     }
+                    let n = page.count;
+                    let output_full = page.output_full;
                     if n == 0 {
                         break;
                     }
@@ -8176,45 +9066,58 @@ pub fn place_eevdf_and_apply_unplaced(
     let place_weight = proc.eevdf.weight.max(1);
     proc.eevdf.place(avg_vruntime, is_new_task);
     let place_applied_vlag = avg_vruntime.wrapping_sub(proc.eevdf.vruntime);
-    {
-        let ext = proc.exec_ext_mut();
-        if !is_new_task && ext.has_unresolved_weight_work() {
+    let early_unplaced_phys = {
+        let has_unresolved = proc.exec_ext().has_unresolved_weight_work();
+        if !is_new_task && has_unresolved {
             // Task woke up BEFORE unresolved weight work finished (`A-05 /
-            // B29-06 / A30-04..06 / B30-07..09`):
-            // - Record the exact destination placement clamp parameters &
-            //   actual applied lag on the latest unresolved dequeue epoch.
-            // - Advance `cur_dequeue_epoch` and record `unplaced_placed_before_epoch`
-            //   so any unplaced segments queued before this placement are
-            //   attributed to THIS placement epoch (consuming physical slice
-            //   once) rather than leaking to a future wakeup!
-            let len = (ext.deferred_lag_len as usize).min(crate::process::MAX_DEFERRED_LAG_EPOCHS);
-            if len > 0 {
-                let ep = &mut ext.deferred_lag_epochs[len - 1];
-                if !ep.placed_early {
-                    ep.placed_early = true;
-                    ep.place_applied_vlag = place_applied_vlag;
-                    ep.place_slice_ns = place_slice_ns;
-                    ep.place_weight = place_weight;
+            // B29-06 / A30-04..06 / B30-07..09 / A31-07..11 / B31-06..10`):
+            // - Record exact destination placement clamp parameters & applied
+            //   lag on the tail unresolved dequeue epoch (inline or overflow).
+            // - Advance `cur_dequeue_epoch` to separate subsequent post-place
+            //   work from earlier epochs.
+            // - Consume all queued unresolved unplaced physical execution on
+            //   THIS placement's physical slice right now so it NEVER debits a
+            //   later wakeup's fresh slice and `vdeadline` stays exact!
+            {
+                let ext = proc.exec_ext_mut();
+                update_tail_deferred_epoch_early_place(
+                    ext,
+                    place_applied_vlag,
+                    place_slice_ns,
+                    place_weight,
+                );
+                ext.cur_dequeue_epoch = ext.cur_dequeue_epoch.wrapping_add(1);
+                if ext.deferred_lag_len == 0
+                    && ext.deferred_epoch_overflow_head == 0
+                    && ext.pending_commit_gen != 0
+                {
+                    ext.pending_commit_epoch = ext.cur_dequeue_epoch;
                 }
             }
-            ext.cur_dequeue_epoch = ext.cur_dequeue_epoch.wrapping_add(1);
-            ext.unplaced_placed_before_epoch = ext.cur_dequeue_epoch;
-            ext.unplaced_placed_before_valid = true;
+            consume_unresolved_unplaced_phys_at_place(proc)
         } else {
+            let ext = proc.exec_ext_mut();
+            let overflow_head = core::mem::take(&mut ext.deferred_epoch_overflow_head);
+            ext.deferred_epoch_overflow_tail = 0;
             ext.deferred_lag_len = 0;
             ext.deferred_lag_epochs
                 .fill(crate::process::DeferredDequeueEpoch::zeroed());
-            ext.unplaced_placed_before_epoch = 0;
-            ext.unplaced_placed_before_valid = false;
+            ext.deferred_pending_commit_count = 0;
+            ext.has_unplaced_unresolved = false;
+            if overflow_head != 0 {
+                release_deferred_epoch_overflow(overflow_head);
+            }
+            0
         }
-    }
-    let (pending_phys, pending_vruntime) = {
+    };
+    let (mut pending_phys, pending_vruntime) = {
         let ext = proc.exec_ext_mut();
         (
             core::mem::take(&mut ext.unplaced_fair_exec_ns),
             core::mem::take(&mut ext.unplaced_fair_vruntime_ns),
         )
     };
+    pending_phys = pending_phys.saturating_add(early_unplaced_phys);
     if pending_phys > 0 || pending_vruntime > 0 {
         let vdelta_clamped = pending_vruntime.min((i64::MAX / 4) as u64);
         let renewed = graduated_fair_slice_ns(proc);
@@ -22658,12 +23561,12 @@ mod tests {
                             assert_eq!(unresolved_weight_overflow_free_count(), 0);
                         }
                         // Exercise BOTH local publisher-thread AND remote-thread
-                        // submission of the 5th interval while
-                        // `IncompleteHistory` prevents scalar folding and all
-                        // 512 general overflow nodes are exhausted (`A30-01 /
-                        // C30-m2`) -> ZERO spin/deadlock, 0 pre-sample reserve
-                        // nodes consumed, 5th interval lands in `DeferredReserve`,
-                        // and replay produces exact `2_000_000` vns (5x1ms @ 2560)!
+                        // submission across `IncompleteHistory` (overlapping
+                        // `start_ns < pre_ring_pub_mono_ns`) AND 261-interval
+                        // `DeferredReserve` exhaustion (placed + unplaced,
+                        // commit + abort) with bounded synchronization so a
+                        // regression can never hang (`A30-01 / A31-01 / B31-05 /
+                        // C31-M1 / C31-m1`)!
                         for is_remote_a01 in [false, true] {
                             let pcb_cur = if is_remote_a01 {
                                 Process::try_new_pcb(
@@ -22687,18 +23590,16 @@ mod tests {
                             };
                             let pre_free_a01 = unresolved_weight_presample_free_count();
                             let def_free_a01 = unresolved_weight_deferred_free_count();
-                            let target_scale = if is_remote_a01 { 250u32 } else { 250u32 };
-                            // Alternate 240 -> 250 on remote iteration so `cpu_weight != prev`.
                             let scale_w = if is_remote_a01 { 250u32 } else { 240u32 };
                             let eff_w = effective_fair_weight(SCHED_OTHER, 0, scale_w as u64);
                             let expected_v = 5 * calc_delta_fair(1_000_000, eff_w);
-                            let _ = target_scale;
                             let ts_pub = if is_remote_a01 {
                                 25_000_000
                             } else {
                                 20_000_000
                             };
                             let pcb_clone = pcb_cur.clone();
+                            let remote_timed_out = AtomicBool::new(false);
                             cg_a01
                                 .set_limit_with_clock_and_hooks(
                                     CgroupLimits {
@@ -22716,42 +23617,36 @@ mod tests {
                                                     &mut p, 1_000_000, end_ns, TICK_NS,
                                                 );
                                             }
-                                            assert_eq!(
-                                                p.exec_ext().pending_commit_gen,
-                                                0,
-                                                "IncompleteHistory must defer scalar folding (C30-m2)"
-                                            );
-                                            assert_eq!(
-                                                p.exec_ext().unresolved_weight_len,
-                                                4,
-                                                "first 4 intervals must occupy inline slots (C30-m2)"
-                                            );
-                                            assert_ne!(
-                                                p.exec_ext().unresolved_overflow_head,
-                                                0,
-                                                "5th interval must land in DeferredReserve overflow (A30-01 / C30-m2)"
-                                            );
                                         };
                                         if is_remote_a01 {
-                                            std::thread::spawn(submit_five)
-                                                .join()
-                                                .expect("remote A30-01 thread must complete without deadlock");
+                                            let (tx, rx) = std::sync::mpsc::channel();
+                                            let h = std::thread::spawn(move || {
+                                                submit_five();
+                                                let _ = tx.send(());
+                                            });
+                                            if rx
+                                                .recv_timeout(std::time::Duration::from_secs(5))
+                                                .is_err()
+                                            {
+                                                remote_timed_out.store(true, AtomicOrdering::Release);
+                                            } else {
+                                                let _ = h.join();
+                                            }
                                         } else {
                                             submit_five();
                                         }
                                         assert_eq!(
                                             unresolved_weight_presample_free_count(),
                                             pre_free_a01,
-                                            "IncompleteHistory must NEVER touch pre-sample reserve (A-01 / B29-01)"
-                                        );
-                                        assert_eq!(
-                                            unresolved_weight_deferred_free_count(),
-                                            def_free_a01 - 1,
-                                            "5th interval must occupy exactly 1 DeferredReserve node (A30-01 / C30-m2)"
+                                            "post-eviction intervals must NEVER touch pre-sample reserve (A-01 / B29-01)"
                                         );
                                     },
                                 )
                                 .expect("A-01 T12 commit without hang");
+                            assert!(
+                                !remote_timed_out.load(AtomicOrdering::Acquire),
+                                "remote worker must complete within timeout without spinning (C31-m1)"
+                            );
                             let mut p = pcb_cur.lock();
                             let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
                             assert!(!p.exec_ext().has_unresolved_weight_work());
@@ -22759,7 +23654,7 @@ mod tests {
                             assert_eq!(
                                 p.eevdf.vruntime - vr0_a01,
                                 expected_v as i64,
-                                "all 5 intervals across IncompleteHistory (remote={}) must replay exact {} vns (A30-01 / C30-m2)",
+                                "all 5 post-eviction intervals (remote={}) must replay exact {} vns (A30-01 / A31-05)",
                                 is_remote_a01,
                                 expected_v
                             );
@@ -22768,6 +23663,208 @@ mod tests {
                         {
                             let mut h = hog_a01.lock();
                             h.exec_ext_mut().reset();
+                        }
+                        // C31-M1 / A31-01 / B31-05: Remote placed & unplaced
+                        // 261-interval DeferredReserve exhaustion (commit AND
+                        // abort) with all 512 general nodes occupied and
+                        // intervals overlapping `pre_ring_pub_mono_ns` ->
+                        // 4 inline + 256 DeferredReserve + lossless 261st
+                        // scalar fallback, 0 stale-weight charging, exact
+                        // vruntime & physical slice, full reserve reclamation!
+                        for is_abort_261 in [false, true] {
+                            let cg_261 = cgroup::create_cgroup(0, CgroupControllers::CPU)
+                                .expect("C31-M1 cg");
+                            cleanup.cgs.push(cg_261.id());
+                            let g0_261 = cgroup::cpu_weight_generation();
+                            // Commit 11 transitions at 10ms..110ms with ZERO pending tasks
+                            // so T1@10ms is genuinely evicted unarchived (`pre_ring_pub_mono_ns == 10ms`).
+                            assert_eq!(unresolved_weight_pending_count(), 0);
+                            for k in 0..11u64 {
+                                let w = if k == 10 { 100 } else { 110 + (k as u32) * 5 };
+                                let ts = (k + 1) * 10_000_000;
+                                cg_261
+                                    .set_limit_with_clock(
+                                        CgroupLimits {
+                                            cpu_weight: Some(w),
+                                            ..Default::default()
+                                        },
+                                        || (ts, ts),
+                                    )
+                                    .expect("C31-M1 T1..T11");
+                            }
+                            // Now exhaust all 512 general overflow nodes.
+                            {
+                                let mut h = hog_a01.lock();
+                                h.cgroup_id = cg_261.id();
+                                h.sched_policy = SCHED_OTHER;
+                                h.eevdf.short_burst = false;
+                                h.apply_eevdf_weight_scale(100, g0_261);
+                                let free_before_hog = unresolved_weight_overflow_free_count();
+                                for k in 0..free_before_hog {
+                                    let seg = crate::process::UnresolvedWeightSeg {
+                                        cgroup_id: cg_261.id(),
+                                        target_gen: 0,
+                                        pub_seq: 0,
+                                        old_weight_gen: g0_261,
+                                        start_ns: k as u64 * 1_000,
+                                        end_ns: (k as u64 + 1) * 1_000,
+                                        pre_zero_ns: 0,
+                                        pre_weight: 1024,
+                                        post_weight: 1024,
+                                        post_scale: 0,
+                                        policy: SCHED_OTHER,
+                                        nice: 0,
+                                        placed: true,
+                                        slice_applied: true,
+                                        prepriced: false,
+                                        dequeue_epoch: 0,
+                                    };
+                                    assert!(push_unresolved_overflow_back(
+                                        h.exec_ext_mut(),
+                                        seg,
+                                        false
+                                    ));
+                                }
+                                inc_unresolved_weight_pending();
+                                assert_eq!(unresolved_weight_overflow_free_count(), 0);
+                            }
+                            let pcb_261_pl = Process::try_new_pcb(
+                                if is_abort_261 { 910_790 } else { 910_791 },
+                                0,
+                                ProcessNameSnapshot::from_parts("c31_m1_p", ""),
+                                120,
+                            )
+                            .expect("c31_m1_p");
+                            let pcb_261_un = Process::try_new_pcb(
+                                if is_abort_261 { 910_792 } else { 910_793 },
+                                0,
+                                ProcessNameSnapshot::from_parts("c31_m1_u", ""),
+                                120,
+                            )
+                            .expect("c31_m1_u");
+                            let vr0_pl = {
+                                let mut p = pcb_261_pl.lock();
+                                p.cgroup_id = cg_261.id();
+                                p.sched_policy = SCHED_OTHER;
+                                p.eevdf.short_burst = false;
+                                p.apply_eevdf_weight_scale(100, g0_261);
+                                p.eevdf.place(10_000_000, false);
+                                p.eevdf.vruntime
+                            };
+                            {
+                                let mut u = pcb_261_un.lock();
+                                u.cgroup_id = cg_261.id();
+                                u.sched_policy = SCHED_OTHER;
+                                u.eevdf.short_burst = false;
+                                u.apply_eevdf_weight_scale(100, g0_261);
+                                u.eevdf.needs_vruntime_place = true;
+                            }
+                            let pre_free_261 = unresolved_weight_presample_free_count();
+                            let def_free_261 = unresolved_weight_deferred_free_count();
+                            let pl_c = pcb_261_pl.clone();
+                            let un_c = pcb_261_un.clone();
+                            let timed_out_261 = AtomicBool::new(false);
+                            // T12: 100 -> 50 @ 120ms. Submit 261 placed intervals
+                            // `[5ms, 121ms)` (overlapping `pre_ring_pub_mono_ns = 10ms`
+                            // -> 4 inline + 256 DeferredReserve + 1 lossless scalar!)
+                            // PLUS 1 unplaced `[5ms, 121ms)` interval while reserve == 0!
+                            let run_pub = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || {
+                                    cg_261
+                                    .set_limit_with_clock_and_hooks(
+                                        CgroupLimits {
+                                            cpu_weight: Some(50),
+                                            ..Default::default()
+                                        },
+                                        || (120_000_000, 120_000_000),
+                                        || {},
+                                        || {
+                                            let (tx, rx) = std::sync::mpsc::channel();
+                                            let h = std::thread::spawn(move || {
+                                                {
+                                                    let mut p = pl_c.lock();
+                                                    for _ in 0..261u64 {
+                                                        // start_ns = 5ms (< 10ms pre_ring_pub_mono_ns),
+                                                        // end_ns = 121ms (> 120ms T12 boundary).
+                                                        let _ = account_fair_slice_update_at(
+                                                            &mut p,
+                                                            116_000_000,
+                                                            121_000_000,
+                                                            TICK_NS,
+                                                        );
+                                                    }
+                                                }
+                                                {
+                                                    let mut u = un_c.lock();
+                                                    record_unplaced_fair_exec_at(
+                                                        &mut u,
+                                                        116_000_000,
+                                                        121_000_000,
+                                                    );
+                                                }
+                                                let _ = tx.send(());
+                                            });
+                                            if rx
+                                                .recv_timeout(std::time::Duration::from_secs(5))
+                                                .is_err()
+                                            {
+                                                timed_out_261
+                                                    .store(true, AtomicOrdering::Release);
+                                            } else {
+                                                let _ = h.join();
+                                            }
+                                            assert_eq!(
+                                                unresolved_weight_presample_free_count(),
+                                                pre_free_261,
+                                                "261-interval DeferredReserve exhaustion must NEVER touch pre-sample reserve"
+                                            );
+                                            assert_eq!(
+                                                unresolved_weight_deferred_free_count(),
+                                                0,
+                                                "261 intervals must saturate all 256 DeferredReserve nodes"
+                                            );
+                                            if is_abort_261 {
+                                                panic!("intentional C31-M1 abort");
+                                            }
+                                        },
+                                    )
+                                    .expect("C31-M1 commit");
+                                },
+                            ));
+                            assert_eq!(run_pub.is_err(), is_abort_261);
+                            assert!(!timed_out_261.load(AtomicOrdering::Acquire));
+                            let mut pl = pcb_261_pl.lock();
+                            let _ = flush_unresolved_fair_weight_exec(&mut pl, TICK_NS);
+                            assert!(!pl.exec_ext().has_unresolved_weight_work());
+                            let mut un = pcb_261_un.lock();
+                            let _ = flush_unresolved_fair_weight_exec(&mut un, TICK_NS);
+                            assert!(!un.exec_ext().has_unresolved_weight_work());
+                            assert_eq!(
+                                un.exec_ext().unplaced_fair_exec_ns,
+                                116_000_000,
+                                "unplaced 262nd interval under exhausted DeferredReserve must retain exact physical exec"
+                            );
+                            let one_v = un.exec_ext().unplaced_fair_vruntime_ns;
+                            assert_eq!(
+                                pl.eevdf.vruntime - vr0_pl,
+                                (261 * one_v) as i64,
+                                "all 261 placed intervals (abort={}) must match 261x exact vdelta (0 stale fallback — C31-M1)",
+                                is_abort_261
+                            );
+                            if !is_abort_261 {
+                                assert_eq!(pl.eevdf.weight, 512);
+                            } else {
+                                assert_eq!(pl.eevdf.weight, 1024);
+                            }
+                            assert_eq!(
+                                unresolved_weight_deferred_free_count(),
+                                def_free_261,
+                                "all 256 DeferredReserve nodes must be reclaimed cleanly (C31-M1)"
+                            );
+                            {
+                                let mut h = hog_a01.lock();
+                                h.exec_ext_mut().reset();
+                            }
                         }
                     }
 
@@ -25707,6 +26804,7 @@ mod tests {
                         &mut p,
                         u64::MAX,
                         1,
+                        0,
                         1,
                         50,
                         u64::MAX,
@@ -26442,6 +27540,7 @@ mod tests {
                             cgroup::create_cgroup(0, CgroupControllers::CPU).expect("B30-06 cg_A");
                         let cg_del_b =
                             cgroup::create_cgroup(0, CgroupControllers::CPU).expect("B30-06 cg_B");
+                        cleanup.cgs.push(cg_del_a.id());
                         cleanup.cgs.push(cg_del_b.id());
                         let g0_del = cgroup::cpu_weight_generation();
                         cg_del_a
@@ -26579,6 +27678,490 @@ mod tests {
                             ps.eevdf.vruntime - vr0_s,
                             pd.eevdf.vruntime - vr0_d,
                             "staged and committed direct accounting must match bit-for-bit under regressed clock (B30-10)"
+                        );
+                    }
+
+                    // (f) C31-M3 / A31-08 / B31-08: Zero-execution 2nd dequeue with
+                    //     peer `(10ms, 1024)` on BOTH dequeues must inherit resolved
+                    //     weight 512 -> exact `vlag == -1_777_778` (NOT `-1_333_334`)!
+                    {
+                        let cg_m3 =
+                            cgroup::create_cgroup(0, CgroupControllers::CPU).expect("C31-M3 cg");
+                        cleanup.cgs.push(cg_m3.id());
+                        let g0_m3 = cgroup::cpu_weight_generation();
+                        let pcb_m3 = Process::try_new_pcb(
+                            910_794,
+                            0,
+                            ProcessNameSnapshot::from_parts("c31_m3", ""),
+                            120,
+                        )
+                        .expect("c31_m3");
+                        {
+                            let mut p = pcb_m3.lock();
+                            p.cgroup_id = cg_m3.id();
+                            p.sched_policy = SCHED_OTHER;
+                            p.eevdf.short_burst = false;
+                            p.apply_eevdf_weight_scale(100, g0_m3);
+                            p.eevdf.place(10_000_000, false);
+                        }
+                        cg_m3
+                            .set_limit_with_clock_and_hooks(
+                                CgroupLimits {
+                                    cpu_weight: Some(50),
+                                    ..Default::default()
+                                },
+                                || (1_000_000, 1_000_000),
+                                || {},
+                                || {
+                                    let mut p = pcb_m3.lock();
+                                    let _ = account_fair_slice_update_at(
+                                        &mut p, 2_000_000, 3_000_000, TICK_NS,
+                                    );
+                                    p.eevdf.save_lag_for_reason(
+                                        10_000_000,
+                                        DequeueReason::VoluntaryBlock,
+                                    );
+                                    record_deferred_dequeue_lag_locked(
+                                        &mut p,
+                                        10_000_000,
+                                        1024,
+                                        DequeueReason::VoluntaryBlock,
+                                    );
+                                    let _ = place_eevdf_and_apply_unplaced(
+                                        &mut p, 10_000_000, false, TICK_NS,
+                                    );
+                                    // Zero execution after early placement, then 2nd block with peer (10ms, 1024)!
+                                    p.eevdf.save_lag_for_reason(
+                                        10_000_000,
+                                        DequeueReason::VoluntaryBlock,
+                                    );
+                                    record_deferred_dequeue_lag_locked(
+                                        &mut p,
+                                        10_000_000,
+                                        1024,
+                                        DequeueReason::VoluntaryBlock,
+                                    );
+                                },
+                            )
+                            .expect("C31-M3 commit");
+                        let mut p = pcb_m3.lock();
+                        let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                        assert!(!p.exec_ext().has_unresolved_weight_work());
+                        assert_eq!(
+                            p.eevdf.vlag, -1_777_778,
+                            "zero-service 2nd dequeue must inherit resolved weight 512 -> vlag -1_777_778, NOT -1_333_334 (C31-M3)"
+                        );
+                    }
+
+                    // (g) C31-M2 / A31-07 / B31-06: 9 consecutive unresolved
+                    //     dequeues (overflowing 8 inline slots into `.bss`
+                    //     `DEFERRED_EPOCH_OVERFLOW`) must preserve Epoch 0
+                    //     (0-peer) losslessly without attributing Epoch 0's
+                    //     execution to Epoch 1's weighted peer!
+                    {
+                        let cg_9dq =
+                            cgroup::create_cgroup(0, CgroupControllers::CPU).expect("C31-M2 cg");
+                        cleanup.cgs.push(cg_9dq.id());
+                        let g0_9dq = cgroup::cpu_weight_generation();
+                        let pcb_9dq = Process::try_new_pcb(
+                            910_795,
+                            0,
+                            ProcessNameSnapshot::from_parts("c31_m2", ""),
+                            120,
+                        )
+                        .expect("c31_m2");
+                        {
+                            let mut p = pcb_9dq.lock();
+                            p.cgroup_id = cg_9dq.id();
+                            p.sched_policy = SCHED_OTHER;
+                            p.eevdf.short_burst = false;
+                            p.apply_eevdf_weight_scale(100, g0_9dq);
+                            p.eevdf.place(10_000_000, false);
+                        }
+                        cg_9dq
+                            .set_limit_with_clock_and_hooks(
+                                CgroupLimits {
+                                    cpu_weight: Some(50),
+                                    ..Default::default()
+                                },
+                                || (1_000_000, 1_000_000),
+                                || {},
+                                || {
+                                    let mut p = pcb_9dq.lock();
+                                    // Epoch 0: 2ms @ 512 (4ms vns), sole-runnable (0 peers) -> 0 lag!
+                                    let _ = account_fair_slice_update_at(
+                                        &mut p, 2_000_000, 3_000_000, TICK_NS,
+                                    );
+                                    p.eevdf.save_lag_for_reason(
+                                        10_000_000,
+                                        DequeueReason::VoluntaryBlock,
+                                    );
+                                    record_deferred_dequeue_lag_locked(
+                                        &mut p,
+                                        0,
+                                        0,
+                                        DequeueReason::VoluntaryBlock,
+                                    );
+                                    // Epochs 1..=8 (total 9 dequeues!): each wakes at 10ms, runs 0ms,
+                                    // blocks with peer (10ms, 1024). If Epoch 0 were discarded, its 4ms
+                                    // would be misattributed to Epoch 1 and propagate nonzero lag!
+                                    for _ in 1..9usize {
+                                        let _ = place_eevdf_and_apply_unplaced(
+                                            &mut p, 10_000_000, false, TICK_NS,
+                                        );
+                                        p.eevdf.save_lag_for_reason(
+                                            10_000_000,
+                                            DequeueReason::VoluntaryBlock,
+                                        );
+                                        record_deferred_dequeue_lag_locked(
+                                            &mut p,
+                                            10_000_000,
+                                            1024,
+                                            DequeueReason::VoluntaryBlock,
+                                        );
+                                    }
+                                    assert_eq!(p.exec_ext().deferred_lag_len, 8);
+                                    assert_ne!(
+                                        p.exec_ext().deferred_epoch_overflow_head,
+                                        0,
+                                        "9th unresolved dequeue must overflow losslessly into DEFERRED_EPOCH_OVERFLOW (C31-M2)"
+                                    );
+                                },
+                            )
+                            .expect("C31-M2 commit");
+                        let mut p = pcb_9dq.lock();
+                        let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                        assert!(!p.exec_ext().has_unresolved_weight_work());
+                        assert_eq!(p.exec_ext().deferred_lag_len, 0);
+                        assert_eq!(p.exec_ext().deferred_epoch_overflow_head, 0);
+                        assert_eq!(
+                            p.eevdf.vlag, 0,
+                            "preserving Epoch 0 (0-peer) across 9 dequeues must keep final vlag == 0 (C31-M2)"
+                        );
+                    }
+
+                    // (h) A31-10 / B31-09 & A31-11 / B31-10: Crossed-placement
+                    //     unplaced service debits ONLY its own placement's
+                    //     physical slice AND leaves exact `vdeadline == 18ms`!
+                    {
+                        let cg_up =
+                            cgroup::create_cgroup(0, CgroupControllers::CPU).expect("A31-10 cg");
+                        cleanup.cgs.push(cg_up.id());
+                        let g0_up = cgroup::cpu_weight_generation();
+                        // (h1) B31-10: non-expiring crossed-placement replay -> vdeadline == 18ms.
+                        let pcb_dl = Process::try_new_pcb(
+                            910_796,
+                            0,
+                            ProcessNameSnapshot::from_parts("b31_10", ""),
+                            120,
+                        )
+                        .expect("b31_10");
+                        {
+                            let mut p = pcb_dl.lock();
+                            p.cgroup_id = cg_up.id();
+                            p.sched_policy = SCHED_OTHER;
+                            p.eevdf.short_burst = false;
+                            p.eevdf.slice_ns = 4_000_000;
+                            p.apply_eevdf_weight_scale(100, g0_up);
+                            p.eevdf.needs_vruntime_place = true;
+                        }
+                        // (h2) B31-09: place #1 -> block -> place #2 (fresh 4ms slice) -> commit
+                        //      must NOT debit place #2's fresh 4ms slice!
+                        let pcb_sl = Process::try_new_pcb(
+                            910_797,
+                            0,
+                            ProcessNameSnapshot::from_parts("b31_09", ""),
+                            120,
+                        )
+                        .expect("b31_09");
+                        {
+                            let mut p = pcb_sl.lock();
+                            p.cgroup_id = cg_up.id();
+                            p.sched_policy = SCHED_OTHER;
+                            p.eevdf.short_burst = false;
+                            p.eevdf.slice_ns = 4_000_000;
+                            p.apply_eevdf_weight_scale(100, g0_up);
+                            p.eevdf.needs_vruntime_place = true;
+                        }
+                        cg_up
+                            .set_limit_with_clock_and_hooks(
+                                CgroupLimits {
+                                    cpu_weight: Some(50),
+                                    ..Default::default()
+                                },
+                                || (1_000_000, 1_000_000),
+                                || {},
+                                || {
+                                    {
+                                        let mut p = pcb_dl.lock();
+                                        record_unplaced_fair_exec_at(&mut p, 2_000_000, 3_000_000);
+                                        let _ = place_eevdf_and_apply_unplaced(
+                                            &mut p, 10_000_000, false, TICK_NS,
+                                        );
+                                        assert_eq!(p.eevdf.slice_remaining_ns, 2_000_000);
+                                    }
+                                    {
+                                        let mut p = pcb_sl.lock();
+                                        record_unplaced_fair_exec_at(&mut p, 2_000_000, 3_000_000);
+                                        let _ = place_eevdf_and_apply_unplaced(
+                                            &mut p, 10_000_000, false, TICK_NS,
+                                        );
+                                        p.eevdf.save_lag_for_reason(
+                                            10_000_000,
+                                            DequeueReason::Migration,
+                                        );
+                                        record_deferred_dequeue_lag_locked(
+                                            &mut p,
+                                            0,
+                                            0,
+                                            DequeueReason::Migration,
+                                        );
+                                        let _ = place_eevdf_and_apply_unplaced(
+                                            &mut p, 10_000_000, false, TICK_NS,
+                                        );
+                                        assert_eq!(p.eevdf.slice_remaining_ns, 4_000_000);
+                                    }
+                                },
+                            )
+                            .expect("A31-10/11 commit");
+                        {
+                            let mut p = pcb_dl.lock();
+                            let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                            assert_eq!(p.eevdf.vruntime, 14_000_000);
+                            assert_eq!(p.eevdf.slice_remaining_ns, 2_000_000);
+                            assert_eq!(
+                                p.eevdf.vdeadline, 18_000_000,
+                                "non-expiring crossed-placement replay must recompute exact vdeadline 18ms, NOT 22ms (B31-10 / A31-11)"
+                            );
+                        }
+                        {
+                            let mut p = pcb_sl.lock();
+                            let expired = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                            assert!(!expired);
+                            assert_eq!(
+                                p.eevdf.slice_remaining_ns, 4_000_000,
+                                "earlier unplaced service must NEVER debit a later placement's fresh 4ms slice (B31-09 / A31-10)"
+                            );
+                        }
+                    }
+
+                    // (i) C31-M4 / A31-15 / B31-13: Combined finite `cpu.max` +
+                    //     changed `cpu.weight` OOM during archive preflight MUST
+                    //     leave limits, committed generation, active quota count,
+                    //     and descendant lock-free `quota_active` mirrors intact!
+                    {
+                        let cg_oom_p =
+                            cgroup::create_cgroup(0, CgroupControllers::CPU).expect("C31-M4 p");
+                        let cg_oom_c = cgroup::create_cgroup(cg_oom_p.id(), CgroupControllers::CPU)
+                            .expect("C31-M4 c");
+                        cleanup.cgs.push(cg_oom_c.id());
+                        cleanup.cgs.push(cg_oom_p.id());
+                        // Fill parent + child rings to capacity (`len=8, prev!=0, prev2!=0`)
+                        // so the next weight change triggers archive pre-reservation!
+                        for k in 0..10u64 {
+                            let w = 105 + (k as u32) * 5;
+                            let ts = (k + 1) * 1_000_000;
+                            cg_oom_p
+                                .set_limit_with_clock(
+                                    CgroupLimits {
+                                        cpu_weight: Some(w),
+                                        ..Default::default()
+                                    },
+                                    || (ts, ts),
+                                )
+                                .expect("C31-M4 fill ring");
+                        }
+                        let gen_before = cgroup::cpu_weight_generation();
+                        let active_q_before = cgroup::active_cpu_quota_count_for_test();
+                        let lim_before = cg_oom_p.limits();
+                        let err = cgroup::with_weight_archive_alloc_oom(|| {
+                            cg_oom_p.set_limit_with_clock(
+                                CgroupLimits {
+                                    cpu_max: Some((10_000, 100_000)),
+                                    cpu_weight: Some(50),
+                                    ..Default::default()
+                                },
+                                || (20_000_000, 20_000_000),
+                            )
+                        });
+                        assert_eq!(
+                            err,
+                            Err(cgroup::CgroupError::OutOfMemory),
+                            "combined finite cpu.max + cpu.weight must abort with OutOfMemory on archive OOM (C31-M4)"
+                        );
+                        assert_eq!(cgroup::cpu_weight_generation(), gen_before);
+                        assert_eq!(cgroup::active_cpu_quota_count_for_test(), active_q_before);
+                        assert_eq!(cg_oom_p.limits().cpu_max, lim_before.cpu_max);
+                        assert_eq!(cg_oom_p.limits().cpu_weight, lim_before.cpu_weight);
+                        assert_eq!(
+                            cgroup::cgroup_has_active_quota_or_frozen_lockfree(cg_oom_p.id()),
+                            Ok(false),
+                            "failed archive preflight must NOT leave parent quota mirror active (C31-M4)"
+                        );
+                        assert_eq!(
+                            cgroup::cgroup_has_active_quota_or_frozen_lockfree(cg_oom_c.id()),
+                            Ok(false),
+                            "failed archive preflight must NOT leave descendant quota mirror active (C31-M4)"
+                        );
+                    }
+
+                    // (j) B31-11: Subtree clock regression MUST NOT fabricate
+                    //     physical execution on sibling child B!
+                    {
+                        let cg_par =
+                            cgroup::create_cgroup(0, CgroupControllers::CPU).expect("B31-11 p");
+                        let cg_ch_a = cgroup::create_cgroup(cg_par.id(), CgroupControllers::CPU)
+                            .expect("B31-11 a");
+                        let cg_ch_b = cgroup::create_cgroup(cg_par.id(), CgroupControllers::CPU)
+                            .expect("B31-11 b");
+                        cleanup.cgs.push(cg_ch_a.id());
+                        cleanup.cgs.push(cg_ch_b.id());
+                        cleanup.cgs.push(cg_par.id());
+                        // Child A publishes at 10ms.
+                        cg_ch_a
+                            .set_limit_with_clock(
+                                CgroupLimits {
+                                    cpu_weight: Some(80),
+                                    ..Default::default()
+                                },
+                                || (10_000_000, 10_000_000),
+                            )
+                            .expect("B31-11 A @ 10ms");
+                        let g_before_par = cgroup::cpu_weight_generation();
+                        // Register a running task on Child B anchored at 4ms.
+                        let b_pid = 3usize;
+                        let pcb_b = Process::try_new_pcb(
+                            b_pid,
+                            0,
+                            ProcessNameSnapshot::from_parts("b31_11_b", ""),
+                            120,
+                        )
+                        .expect("b31_11_b");
+                        {
+                            let mut p = pcb_b.lock();
+                            p.cgroup_id = cg_ch_b.id();
+                            p.sched_policy = SCHED_OTHER;
+                            p.eevdf.short_burst = false;
+                            p.apply_eevdf_weight_scale(100, g_before_par);
+                            p.eevdf.place(10_000_000, false);
+                            p.on_cpu.store(true, AtomicOrdering::Release);
+                            p.eevdf.arm_exec(4_000_000);
+                        }
+                        cg_ch_b.attach_task(b_pid as u64).expect("attach B");
+                        let prev_slot = {
+                            let mut table = crate::process::PROCESS_TABLE.lock();
+                            table[b_pid].replace(pcb_b.clone())
+                        };
+                        struct PidRestore(usize, Option<crate::process::ProcessArc>, u64);
+                        impl Drop for PidRestore {
+                            fn drop(&mut self) {
+                                if let Some(cg) = cgroup::lookup_cgroup(self.2) {
+                                    let _ = cg.detach_task(self.0 as u64);
+                                }
+                                let prev = {
+                                    let mut table = crate::process::PROCESS_TABLE.lock();
+                                    let old = table[self.0].take();
+                                    table[self.0] = self.1.take();
+                                    old
+                                };
+                                drop(prev);
+                            }
+                        }
+                        let _restore_b = PidRestore(b_pid, prev_slot, cg_ch_b.id());
+                        // Parent publishes 50 with regressed clock sample 5ms (< Child A's 10ms).
+                        // Canonical transition boundary clamps to 10ms, but physical settlement
+                        // MUST ONLY settle [4ms, 5ms) = 1ms (NEVER fabricating 6ms up to 10ms)!
+                        cg_par
+                            .set_limit_with_clock(
+                                CgroupLimits {
+                                    cpu_weight: Some(50),
+                                    ..Default::default()
+                                },
+                                || (5_000_000, 5_000_000),
+                            )
+                            .expect("B31-11 parent regressed 5ms");
+                        {
+                            let p = pcb_b.lock();
+                            assert_eq!(
+                                p.eevdf.exec_start_ns, 5_000_000,
+                                "Phase-2 settlement must stop at observed raw 5ms, NOT fabricated 10ms (B31-11)"
+                            );
+                            assert_eq!(
+                                p.eevdf.vruntime, 11_000_000,
+                                "only 1ms [4ms,5ms) @ 1024 must be charged during regressed-clock Phase 2 (B31-11)"
+                            );
+                            assert_eq!(
+                                p.eevdf.weight, 1024,
+                                "weight must stay 1024 until execution clock reaches canonical boundary 10ms (B31-11)"
+                            );
+                        }
+                        // Once execution advances [5ms, 12ms), [5ms, 10ms)@1024 = 5ms + [10ms, 12ms)@512 = 4ms -> +9ms!
+                        {
+                            let mut p = pcb_b.lock();
+                            let _ = account_fair_slice_update_at(
+                                &mut p, 7_000_000, 12_000_000, TICK_NS,
+                            );
+                            assert_eq!(p.eevdf.vruntime, 20_000_000);
+                            assert_eq!(p.eevdf.weight, 512);
+                        }
+                    }
+
+                    // (k) A31-02 / B31-01: Per-bucket pub-mono archive stays
+                    //     strictly sorted even when same-weight writes skip
+                    //     generations across `WEIGHT_GEN_PUB_MONO` evictions!
+                    {
+                        let cg_skip =
+                            cgroup::create_cgroup(0, CgroupControllers::CPU).expect("B31-01 cg");
+                        cleanup.cgs.push(cg_skip.id());
+                        // Pin `unresolved_weight_pending_count() > 0` across >768
+                        // commits with a same-weight skipped gen at `G0 + 256`!
+                        inc_unresolved_weight_pending();
+                        struct PendingDecGuard;
+                        impl Drop for PendingDecGuard {
+                            fn drop(&mut self) {
+                                dec_unresolved_weight_pending();
+                            }
+                        }
+                        let _pend = PendingDecGuard;
+                        let mut first_gen = 0u64;
+                        let mut first_ts = 0u64;
+                        let mut cur_w = 100u32;
+                        for step in 0..800u64 {
+                            let ts = (step + 1) * 1_000_000;
+                            // Step 256 writes the SAME weight -> advances gen WITHOUT
+                            // inserting into `WEIGHT_GEN_PUB_MONO`, permuting eviction
+                            // order across buckets (`A31-02 / B31-01`)!
+                            let next_w = if step == 256 {
+                                cur_w
+                            } else if cur_w == 100 {
+                                120
+                            } else {
+                                100
+                            };
+                            cg_skip
+                                .set_limit_with_clock(
+                                    CgroupLimits {
+                                        cpu_weight: Some(next_w),
+                                        ..Default::default()
+                                    },
+                                    || (ts, ts),
+                                )
+                                .expect("B31-01 commit");
+                            cur_w = next_w;
+                            if step == 0 {
+                                first_gen = cgroup::cpu_weight_generation();
+                                first_ts = ts;
+                            }
+                        }
+                        let archived_info =
+                            cgroup::try_weight_gen_committed_or_archived_pub_info(first_gen)
+                                .expect("archived lookup must not contend");
+                        assert!(
+                            matches!(archived_info, Some((mono, _, true)) if mono == first_ts),
+                            "skipped-gen pub-mono eviction must still resolve exact archived (gen={}, ts={}) (A31-02 / B31-01), got {:?}",
+                            first_gen,
+                            first_ts,
+                            archived_info
                         );
                     }
                 }

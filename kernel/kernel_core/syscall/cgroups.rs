@@ -244,6 +244,7 @@ pub(super) fn sys_cgroup_destroy(cgroup_id: u64) -> Result<usize, SyscallError> 
             );
             Ok(0)
         }
+        Err(cgroup::CgroupError::OutOfMemory) => Err(SyscallError::ENOMEM),
         Err(cgroup::CgroupError::NotFound) => Err(SyscallError::ENOENT),
         Err(cgroup::CgroupError::NotEmpty) => Err(SyscallError::EBUSY),
         Err(cgroup::CgroupError::PermissionDenied) => Err(SyscallError::EPERM),
@@ -795,6 +796,7 @@ pub(super) fn sys_cgroup_set_limit(
             );
             Ok(0)
         }
+        Err(cgroup::CgroupError::OutOfMemory) => Err(SyscallError::ENOMEM),
         Err(cgroup::CgroupError::ControllerDisabled) => Err(SyscallError::ENOENT),
         Err(cgroup::CgroupError::InvalidLimit) => Err(SyscallError::EINVAL),
         Err(_) => Err(SyscallError::EINVAL),
