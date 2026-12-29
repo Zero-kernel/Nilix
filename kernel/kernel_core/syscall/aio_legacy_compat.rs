@@ -101,7 +101,6 @@ pub struct AioContext {
     inner: spin::Mutex<AioContextInner>,
     wait_q: net::WaitQueue,
     destroy_wait_q: net::WaitQueue,
-    notify_seq: AtomicU64,
 }
 
 impl core::fmt::Debug for AioContext {
@@ -129,7 +128,6 @@ impl AioContext {
             }),
             wait_q: net::WaitQueue::new(mm::HeapClass::CoreProcess),
             destroy_wait_q: net::WaitQueue::new(mm::HeapClass::CoreProcess),
-            notify_seq: AtomicU64::new(0),
         })
     }
 
@@ -167,11 +165,9 @@ impl AioContext {
             (pushed, g.destroyed && g.inflight == 0)
         };
         if wake_waiters {
-            // lint-fetch-add: allow (monotonic wake sequence counter)
-            self.notify_seq.fetch_add(1, Ordering::SeqCst);
-            if self.wait_q.has_waiters() {
-                self.wait_q.wake_all();
-            }
+            // RF20261229-3 FIX: publish the epoch even before a reader registers.
+            // The scheduler checks for active waiters after wake_all advances it.
+            self.wait_q.wake_all();
         }
         if wake_destroy && self.destroy_wait_q.has_waiters() {
             self.destroy_wait_q.wake_all();
@@ -216,8 +212,6 @@ impl AioContext {
             }
         };
         if pushed {
-            // lint-fetch-add: allow (monotonic wake sequence counter)
-            self.notify_seq.fetch_add(1, Ordering::SeqCst);
             self.wait_q.wake_all();
         }
     }
@@ -227,9 +221,9 @@ impl AioContext {
             let mut g = self.inner.lock();
             g.destroyed = true;
         }
-        // lint-fetch-add: allow (monotonic wake sequence counter)
-        self.notify_seq.fetch_add(1, Ordering::SeqCst);
         self.wait_q.close();
+        // close() rejects new waits. Publish teardown to readers already arming or parked.
+        self.wait_q.wake_all();
     }
 
     pub(super) fn wait_inflight_drained(&self) {
@@ -909,7 +903,7 @@ pub(super) fn sys_io_getevents(
         deadline_ns,
         |index, ev| copy_io_event_to_user(events_ptr, index, ev),
         crate::time::monotonic_ns,
-        net::WaitQueue::wait_with_timeout,
+        net::WaitQueue::wait_since,
     )
 }
 
@@ -922,10 +916,14 @@ fn wait_for_io_events(
     deadline_ns: Option<u64>,
     mut copy_event: impl FnMut(usize, &IoEvent) -> Result<(), SyscallError>,
     now_ns: impl Fn() -> u64,
-    mut wait: impl FnMut(&net::WaitQueue, Option<u64>) -> net::WaitOutcome,
+    mut wait: impl FnMut(&net::WaitQueue, u64, Option<u64>) -> net::WaitOutcome,
 ) -> SyscallResult {
     let mut copied = 0usize;
+    let mut final_drain = false;
     loop {
+        // Snapshot before checking the ring. wait_since rechecks this same
+        // epoch after registration, even for waits without a deadline.
+        let epoch = ctx.wait_q.wake_epoch();
         // Incrementally drain available completions so queue slots free up immediately
         // even when `min_nr > max_events` (single-slot producer/consumer progress).
         while copied < max_nr {
@@ -939,7 +937,7 @@ fn wait_for_io_events(
             copied += 1;
         }
 
-        if copied >= min_want {
+        if copied >= min_want || final_drain {
             return Ok(copied);
         }
         if ctx.is_destroyed() {
@@ -952,7 +950,10 @@ fn wait_for_io_events(
         let remaining_ns = if let Some(deadline) = deadline_ns {
             let now = now_ns();
             if now >= deadline {
-                return Ok(copied);
+                // A completion can arrive between the empty pop and the clock
+                // read. Make one final bounded drain without waiting again.
+                final_drain = true;
+                continue;
             }
             Some(deadline.saturating_sub(now))
         } else {
@@ -969,21 +970,11 @@ fn wait_for_io_events(
             }
         }
 
-        let seq = ctx.notify_seq.load(Ordering::SeqCst);
-        // Re-check queue under notify_seq before sleeping to prevent lost wakeups.
-        if ctx.inner.lock().len > 0 || ctx.is_destroyed() {
-            continue;
-        }
-        if ctx.notify_seq.load(Ordering::SeqCst) != seq {
-            continue;
-        }
-        match wait(&ctx.wait_q, remaining_ns) {
+        match wait(&ctx.wait_q, epoch, remaining_ns) {
             net::WaitOutcome::Woken => continue,
             net::WaitOutcome::TimedOut => {
-                if deadline_ns.is_some_and(|d| now_ns() >= d) {
-                    return Ok(copied);
-                }
-                continue;
+                // The timer may win a race with an already queued completion.
+                final_drain = deadline_ns.is_some_and(|d| now_ns() >= d);
             }
             net::WaitOutcome::Interrupted => {
                 return if copied > 0 {
@@ -1012,7 +1003,11 @@ fn aio_getevents_waits_for_second_completion_or_returns_partial_at_deadline() {
         data,
         ..IoEvent::default()
     });
-    for deliver_second in [true, false] {
+    for (deliver_second, outcome) in [
+        (true, net::WaitOutcome::Woken),
+        (true, net::WaitOutcome::TimedOut),
+        (false, net::WaitOutcome::TimedOut),
+    ] {
         // A single slot forces the waiter to drain the first event before
         // the producer can publish the second.
         let ctx = AioContext::try_new(1).unwrap();
@@ -1032,7 +1027,7 @@ fn aio_getevents_waits_for_second_completion_or_returns_partial_at_deadline() {
                         Ok(())
                     },
                     || now.get(),
-                    |queue, remaining| {
+                    |queue, _, remaining| {
                         assert!(core::ptr::eq(queue, &ctx.wait_q));
                         assert_eq!(remaining, Some(90));
                         waits += 1;
@@ -1040,11 +1035,11 @@ fn aio_getevents_waits_for_second_completion_or_returns_partial_at_deadline() {
                         if deliver_second {
                             now.set(99);
                             ctx.try_push_event(second).unwrap();
-                            net::WaitOutcome::Woken
-                        } else {
-                            now.set(100);
-                            net::WaitOutcome::TimedOut
                         }
+                        if outcome == net::WaitOutcome::TimedOut {
+                            now.set(100);
+                        }
+                        outcome
                     },
                 )
             });
@@ -1058,6 +1053,124 @@ fn aio_getevents_waits_for_second_completion_or_returns_partial_at_deadline() {
         }
         assert_eq!(ctx.pop_front(), None);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn aio_getevents_observes_completion_before_wait_registration() {
+    let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    let [first, second] = [1, 2].map(|data| IoEvent {
+        data,
+        ..IoEvent::default()
+    });
+    for deadline in [Some(100), None] {
+        let ctx = AioContext::try_new(1).unwrap();
+        ctx.try_push_event(first).unwrap();
+        let mut output = [IoEvent::default(); 2];
+        let mut waits = 0;
+        let result = wait_for_io_events(
+            &ctx,
+            2,
+            2,
+            deadline,
+            |index, ev| {
+                output[index] = *ev;
+                Ok(())
+            },
+            || 10,
+            |queue, epoch, remaining| {
+                waits += 1;
+                assert_eq!(waits, 1);
+                assert_eq!(remaining, deadline.map(|d| d - 10));
+                assert!(!queue.has_waiters());
+                assert_eq!(queue.wake_epoch(), epoch);
+                ctx.try_push_event(second).unwrap();
+                assert_ne!(queue.wake_epoch(), epoch);
+                // A sibling can consume a legacy wake token. The reader's
+                // own epoch must still make the real wait return immediately.
+                queue.drain_wakeups();
+                let outcome = queue.wait_since(epoch, remaining);
+                assert_eq!(outcome, net::WaitOutcome::Woken);
+                outcome
+            },
+        );
+        assert_eq!(waits, 1);
+        assert_eq!(result, Ok(2));
+        assert_eq!(output, [first, second]);
+        assert_eq!(ctx.pop_front(), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn aio_getevents_teardown_publishes_to_arming_readers() {
+    let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    for ready in [false, true] {
+        let ctx = AioContext::try_new(1).unwrap();
+        if ready {
+            ctx.try_push_event(IoEvent::default()).unwrap();
+        }
+        let result = wait_for_io_events(
+            &ctx,
+            2,
+            2,
+            None,
+            |_, _| Ok(()),
+            || panic!("no deadline"),
+            |queue, epoch, remaining| {
+                ctx.mark_destroyed();
+                assert_ne!(queue.wake_epoch(), epoch);
+                queue.wait_since(epoch, remaining)
+            },
+        );
+        let expected = if ready {
+            Ok(1)
+        } else {
+            Err(SyscallError::EINVAL)
+        };
+        assert_eq!(result, expected);
+        assert_eq!(ctx.pop_front(), None);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn aio_getevents_deadline_rechecks_ring_and_rolls_back_copy_fault() {
+    let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+    let ctx = AioContext::try_new(1).unwrap();
+    let [first, second] = [1, 2].map(|data| IoEvent {
+        data,
+        ..IoEvent::default()
+    });
+    ctx.try_push_event(first).unwrap();
+    let mut attempts = 0;
+    let result = wait_for_io_events(
+        &ctx,
+        2,
+        2,
+        Some(100),
+        |index, ev| {
+            assert_eq!(index, attempts);
+            attempts += 1;
+            if index == 0 {
+                assert_eq!(*ev, first);
+                Ok(())
+            } else {
+                assert_eq!(*ev, second);
+                Err(SyscallError::EFAULT)
+            }
+        },
+        || {
+            // The ring was empty at the last pop, just before expiry.
+            ctx.try_push_event(second).unwrap();
+            100
+        },
+        |_, _, _| panic!("waited past deadline"),
+    );
+    assert_eq!(attempts, 2);
+    assert_eq!(result, Ok(1));
+    assert_eq!(ctx.pop_front(), Some(second));
+    assert_eq!(ctx.pop_front(), None);
 }
 
 /// io_pgetevents(333) - `io_getevents` with an atomic temporary signal mask.
