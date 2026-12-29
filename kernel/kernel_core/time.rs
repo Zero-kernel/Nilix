@@ -353,6 +353,24 @@ static LAST_MONOTONIC_NS: AtomicU64 = AtomicU64::new(0);
 /// for `CLOCK_REALTIME` / `gettimeofday` (seeded from CMOS RTC at boot).
 static WALL_CLOCK_OFFSET_NS: AtomicU64 = AtomicU64::new(0);
 
+/// Serialize offset/revision snapshots for absolute realtime timerfds. Ordinary
+/// clock reads and IRQ handlers continue to use the lock-free offset alone.
+static WALL_CLOCK_REVISION: Mutex<u64> = Mutex::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WallClockSnapshot {
+    pub offset_ns: u64,
+    revision: u64,
+}
+
+pub(crate) fn wall_clock_snapshot() -> WallClockSnapshot {
+    let revision = WALL_CLOCK_REVISION.lock();
+    WallClockSnapshot {
+        offset_ns: wall_clock_offset_ns(),
+        revision: *revision,
+    }
+}
+
 /// Earliest armed process timer (ITIMER_REAL or POSIX timer) expiry in
 /// monotonic nanoseconds (`u64::MAX` when no timers are armed).
 static NEXT_TIMER_EXPIRY_NS: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -427,8 +445,7 @@ pub fn set_wall_clock_epoch_secs(unix_secs: u64) {
     let epoch_ns = unix_secs.saturating_mul(1_000_000_000);
     let mono = monotonic_ns();
     let wall_off = epoch_ns.saturating_sub(mono);
-    WALL_CLOCK_OFFSET_NS.store(wall_off, Ordering::Release);
-    crate::vdso::update_vvar_time(mono, wall_off, read_tsc());
+    publish_wall_clock(mono, wall_off);
 }
 
 /// Set the `CLOCK_REALTIME` wall-clock time to `target_ns` (nanoseconds
@@ -439,9 +456,27 @@ pub fn set_wall_clock_epoch_secs(unix_secs: u64) {
 pub fn set_wall_clock_ns(target_ns: u64) -> Result<(), ()> {
     let mono = monotonic_ns();
     let wall_off = target_ns.checked_sub(mono).ok_or(())?;
-    WALL_CLOCK_OFFSET_NS.store(wall_off, Ordering::Release);
-    crate::vdso::update_vvar_time(mono, wall_off, read_tsc());
+    publish_wall_clock(mono, wall_off);
     Ok(())
+}
+
+fn publish_wall_clock(mono: u64, wall_off: u64) {
+    let changed = {
+        let mut revision = WALL_CLOCK_REVISION.lock();
+        let changed = wall_off != wall_clock_offset_ns();
+        if changed {
+            WALL_CLOCK_OFFSET_NS.store(wall_off, Ordering::Release);
+            // Two concurrent steps can restore the original offset before the
+            // first timerfd is visited. Cancellation still observes a step.
+            *revision = revision.wrapping_add(1);
+        }
+        crate::vdso::update_vvar_time(mono, wall_off, read_tsc());
+        changed
+    };
+    // Never nest a timerfd lock or a wake callback under the clock writer.
+    if changed {
+        crate::event_fd::timerfd_clock_was_set();
+    }
 }
 
 /// Current wall-clock offset (`realtime_ns - monotonic_ns`).

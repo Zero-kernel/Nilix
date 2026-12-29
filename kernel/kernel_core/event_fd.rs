@@ -944,9 +944,27 @@ pub fn close_eventfd(id: u64) {
 // 2. TimerFd Engine
 // ============================================================================
 
+#[derive(Default, PartialEq, Eq)]
+enum ClockWake {
+    #[default]
+    None,
+    RefreshTimeout,
+    Readable,
+}
+
+#[derive(Default)]
 struct TimerFdInner {
-    /// Armed monotonic-clock expiry deadline in nanoseconds (`None` = disarmed).
-    expiry_mono_ns: Option<u64>,
+    /// The original clock domain is retained for absolute CLOCK_REALTIME arms.
+    /// Every other arm uses host monotonic time, including relative realtime.
+    expiry_ns: Option<u64>,
+    realtime: Option<crate::time::WallClockSnapshot>,
+    cancel_on_set: bool,
+    canceled: bool,
+    /// A racing lazy observation may rebase before the clock setter visits us.
+    /// Leave its wake for the setter, especially when observed inside poll.
+    clock_wake: ClockWake,
+    /// Invalidate an in-flight read's EFAULT rollback on replacement/cancel.
+    arm_seq: u64,
     /// Periodic reload interval in nanoseconds (`0` = one-shot).
     interval_ns: u64,
     /// Accumulated unread expiration count.
@@ -955,26 +973,77 @@ struct TimerFdInner {
 }
 
 impl TimerFdInner {
-    /// Advance expiration state against `now_mono`. Returns `true` iff at least
-    /// one new expiration occurred.
-    fn advance(&mut self, now_mono: u64) -> bool {
-        let Some(exp) = self.expiry_mono_ns else {
+    fn expiry_mono_ns(&self) -> Option<u64> {
+        let offset = self.realtime.map_or(0, |wall| wall.offset_ns);
+        self.expiry_ns.map(|exp| exp.saturating_sub(offset))
+    }
+
+    fn observe_wall_clock(&mut self, wall: crate::time::WallClockSnapshot) {
+        if self.expiry_ns.is_some() && self.realtime.is_some_and(|prev| prev != wall) {
+            self.realtime = Some(wall);
+            if self.cancel_on_set {
+                self.canceled = true;
+                self.arm_seq = self.arm_seq.wrapping_add(1);
+                self.clock_wake = ClockWake::Readable;
+            } else if self.clock_wake == ClockWake::None {
+                self.clock_wake = ClockWake::RefreshTimeout;
+            }
+        }
+    }
+
+    /// Run in the deadline's own domain so a forward step past multiple periods
+    /// counts every tick, including deadlines earlier than monotonic boot time.
+    fn expire_at(&mut self, now: u64) -> bool {
+        let Some(exp) = self.expiry_ns else {
             return false;
         };
-        if now_mono < exp {
+        if now < exp {
             return false;
         }
         if self.interval_ns == 0 {
             self.expirations = self.expirations.saturating_add(1);
-            self.expiry_mono_ns = None;
+            self.expiry_ns = None;
         } else {
-            let overdue = now_mono.saturating_sub(exp);
-            let extra = overdue / self.interval_ns;
-            let ticks = extra.saturating_add(1);
+            let overdue = now.saturating_sub(exp);
+            let ticks = (overdue / self.interval_ns).saturating_add(1);
             self.expirations = self.expirations.saturating_add(ticks);
-            self.expiry_mono_ns = Some(exp.saturating_add(ticks.saturating_mul(self.interval_ns)));
+            let remaining = self.interval_ns - (overdue % self.interval_ns);
+            self.expiry_ns = if self.realtime.is_some() {
+                // There is no further wall-clock tick beyond u64::MAX.
+                now.checked_add(remaining)
+            } else {
+                Some(now.saturating_add(remaining))
+            };
         }
         true
+    }
+
+    fn advance(&mut self, now_mono: u64) -> bool {
+        if self.realtime.is_some() && self.expiry_ns.is_some() {
+            self.observe_wall_clock(crate::time::wall_clock_snapshot());
+        }
+        let offset = self.realtime.map_or(0, |wall| wall.offset_ns);
+        let fired = self.expire_at(now_mono.saturating_add(offset));
+        if fired && self.clock_wake == ClockWake::RefreshTimeout {
+            self.clock_wake = ClockWake::Readable;
+        }
+        fired
+    }
+
+    /// Lazy readers may win the race with the clock-change walk. Publish a
+    /// moved deadline even if the timer did not fire (notably a backward step).
+    fn refresh_deadline(&mut self, id: u64, now_mono: u64) -> bool {
+        let old = self.expiry_mono_ns();
+        let fired = self.advance(now_mono);
+        let new = self.expiry_mono_ns();
+        if old != new {
+            sync_timerfd_deadline(id, new);
+        }
+        fired
+    }
+
+    fn readable(&self) -> bool {
+        self.canceled || self.expirations != 0
     }
 }
 
@@ -1010,12 +1079,7 @@ impl TimerFdInstance {
             refcount: AtomicUsize::new(1),
             notify_seq: AtomicU64::new(0),
             wait_q: net::WaitQueue::new(HeapClass::SocketObject),
-            inner: Mutex::new(TimerFdInner {
-                expiry_mono_ns: None,
-                interval_ns: 0,
-                expirations: 0,
-                closed: false,
-            }),
+            inner: Mutex::new(TimerFdInner::default()),
             _arc_charge: charge,
         })
         .map_err(|_| SyscallError::ENOMEM)
@@ -1071,7 +1135,9 @@ impl TimerFdInstance {
     }
 
     /// Arm or disarm this timerfd (`timerfd_settime(2)`).
-    /// Returns the previous `(interval_ns, remaining_ns)`.
+    /// Returns the previous `(interval_ns, remaining_ns)`. When a cancelable
+    /// arm replaces an unread cancellation, ECANCELED reports the old event
+    /// after the new timer has been installed.
     pub fn settime(
         &self,
         flags: u32,
@@ -1082,135 +1148,133 @@ impl TimerFdInstance {
             return Err(SyscallError::EINVAL);
         }
         let abstime = (flags & TFD_TIMER_ABSTIME) != 0;
-        let now_mono = crate::time::monotonic_ns();
-        let now_real = crate::time::wall_clock_offset_ns().saturating_add(now_mono);
         // Snapshot the caller's time namespace BEFORE acquiring `self.inner.lock()`
-        // so we never nest PCB locks underneath the timerfd spinlock.
-        let caller_time_ns = if abstime
+        // so neither PCB nor namespace locks nest under the timerfd spinlock.
+        let namespace_sample = if abstime
             && self.clockid != CLOCK_REALTIME
             && crate::time_namespace::any_nonzero_timens_offsets()
         {
-            crate::process::current_time_ns()
+            crate::process::current_time_ns().map(|ns| {
+                let mono = crate::time::monotonic_ns();
+                let clock = if self.clockid == CLOCK_BOOTTIME {
+                    ns.apply_boottime_ns(mono)
+                } else {
+                    ns.apply_monotonic_ns(mono)
+                };
+                (mono, clock)
+            })
         } else {
             None
         };
-        let now_clock = match self.clockid {
-            CLOCK_REALTIME => now_real,
-            CLOCK_BOOTTIME => caller_time_ns
-                .as_ref()
-                .map_or(now_mono, |tns| tns.apply_boottime_ns(now_mono)),
-            _ => caller_time_ns
-                .as_ref()
-                .map_or(now_mono, |tns| tns.apply_monotonic_ns(now_mono)),
-        };
-
-        let (old_interval, old_remaining, expired_now) = {
+        let (old_interval, old_remaining, expired_now, report_cancel) = {
             let mut g = self.inner.lock();
             if g.closed {
                 return Err(SyscallError::EBADF);
             }
-            let _ = g.advance(now_mono);
-            let old_int = g.interval_ns;
-            let old_rem = match g.expiry_mono_ns {
-                Some(exp) => exp.saturating_sub(now_mono),
-                None => 0,
-            };
-
-            // Linux timerfd_settime always clears prior unread expirations.
-            g.expirations = 0;
-
-            if new_value_ns == 0 {
-                // Disarm timer.
-                g.expiry_mono_ns = None;
-                g.interval_ns = 0;
-                sync_timerfd_deadline(self.id, None);
-                (old_int, old_rem, false)
-            } else {
-                // Clamp non-zero periodic intervals to MIN_TIMERFD_INTERVAL_NS (10 us)
-                // to prevent 1 ns periodic timer storms (#442).
-                let effective_interval = if new_interval_ns == 0 {
-                    0
-                } else {
-                    new_interval_ns.max(MIN_TIMERFD_INTERVAL_NS)
-                };
-                g.interval_ns = effective_interval;
-                let fired = if abstime && new_value_ns <= now_clock {
-                    // Exact past-deadline math in the timer's clock domain (including
-                    // CLOCK_REALTIME and positive-offset TimeNamespace clocks), never
-                    // clamping at boot-time 0 in monotonic space.
-                    let overdue = now_clock.saturating_sub(new_value_ns);
-                    if effective_interval == 0 {
-                        g.expirations = 1;
-                        g.expiry_mono_ns = None;
-                    } else {
-                        let ticks = (overdue / effective_interval).saturating_add(1);
-                        let rem_to_next = effective_interval - (overdue % effective_interval);
-                        g.expirations = ticks;
-                        g.expiry_mono_ns = Some(now_mono.saturating_add(rem_to_next));
-                    }
-                    true
-                } else {
-                    let target_mono = if abstime {
-                        now_mono.saturating_add(new_value_ns.saturating_sub(now_clock))
-                    } else {
-                        now_mono.saturating_add(new_value_ns)
-                    };
-                    g.expiry_mono_ns = Some(target_mono);
-                    g.advance(now_mono)
-                };
-                sync_timerfd_deadline(self.id, g.expiry_mono_ns);
-                (old_int, old_rem, fired)
+            // One locked observation covers both the previous and new arms.
+            // A setter publishing after this snapshot will visit the new arm.
+            let wall = (self.clockid == CLOCK_REALTIME && (abstime || g.realtime.is_some()))
+                .then(crate::time::wall_clock_snapshot);
+            if let Some(wall) = wall {
+                g.observe_wall_clock(wall);
             }
+            let (now_mono, now_namespace) = namespace_sample.unwrap_or_else(|| {
+                let mono = crate::time::monotonic_ns();
+                (mono, mono)
+            });
+            let old_offset = g.realtime.map_or(0, |w| w.offset_ns);
+            g.expire_at(now_mono.saturating_add(old_offset));
+            let old_int = g.interval_ns;
+            let old_rem = g
+                .expiry_mono_ns()
+                .map_or(0, |exp| exp.saturating_sub(now_mono));
+            let realtime = wall.filter(|_| abstime && new_value_ns != 0);
+            let cancel_on_set = realtime.is_some() && flags & TFD_TIMER_CANCEL_ON_SET != 0;
+            // Linux reports an unread cancellation when rearming a cancelable
+            // timer, but installs the new arm even when returning ECANCELED.
+            let report_cancel = g.canceled && cancel_on_set;
+            *g = TimerFdInner {
+                realtime,
+                cancel_on_set,
+                arm_seq: g.arm_seq.wrapping_add(1),
+                ..TimerFdInner::default()
+            };
+            let fired = if new_value_ns == 0 {
+                false
+            } else {
+                if new_interval_ns != 0 {
+                    g.interval_ns = new_interval_ns.max(MIN_TIMERFD_INTERVAL_NS);
+                }
+                if abstime {
+                    let now_clock = realtime.map_or(now_namespace, |wall| {
+                        now_mono.saturating_add(wall.offset_ns)
+                    });
+                    g.expiry_ns = Some(new_value_ns);
+                    let fired = g.expire_at(now_clock);
+                    // Time namespaces affect the initial absolute conversion
+                    // only. Realtime instead keeps its absolute target.
+                    if realtime.is_none() {
+                        g.expiry_ns = g
+                            .expiry_ns
+                            .map(|exp| now_mono.saturating_add(exp.saturating_sub(now_clock)));
+                    }
+                    fired
+                } else {
+                    g.expiry_ns = Some(now_mono.saturating_add(new_value_ns));
+                    g.expire_at(now_mono)
+                }
+            };
+            sync_timerfd_deadline(self.id, g.expiry_mono_ns());
+            (old_int, old_rem, fired, report_cancel)
         };
 
         if expired_now {
-            self.bump_notify_seq();
-            self.wait_q.wake_all();
-            wait_key::notify_wait_key(WaitKey::TimerFd(self.id));
+            self.notify_readable();
         }
-
+        if report_cancel {
+            return Err(SyscallError::ECANCELED);
+        }
         Ok((old_interval, old_remaining))
+    }
+
+    fn notify_readable(&self) {
+        self.bump_notify_seq();
+        self.wait_q.wake_all();
+        wait_key::notify_wait_key(WaitKey::TimerFd(self.id));
     }
 
     /// Query current `(interval_ns, remaining_ns)` (`timerfd_gettime(2)`).
     pub fn gettime(&self) -> Result<(u64, u64), SyscallError> {
-        let now_mono = crate::time::monotonic_ns();
         let (interval, remaining, fired) = {
             let mut g = self.inner.lock();
             if g.closed {
                 return Err(SyscallError::EBADF);
             }
-            let fired = g.advance(now_mono);
+            let now_mono = crate::time::monotonic_ns();
+            let fired = g.refresh_deadline(self.id, now_mono);
             if fired {
-                sync_timerfd_deadline(self.id, g.expiry_mono_ns);
+                g.clock_wake = ClockWake::None;
             }
-            let rem = match g.expiry_mono_ns {
-                Some(exp) => exp.saturating_sub(now_mono),
-                None => 0,
-            };
+            let rem = g
+                .expiry_mono_ns()
+                .map_or(0, |exp| exp.saturating_sub(now_mono));
             (g.interval_ns, rem, fired)
         };
         if fired {
-            self.bump_notify_seq();
-            self.wait_q.wake_all();
-            wait_key::notify_wait_key(WaitKey::TimerFd(self.id));
+            self.notify_readable();
         }
         Ok((interval, remaining))
     }
 
     /// Compute readiness for `poll`/`select`/`epoll`.
     pub fn poll_readiness(&self) -> PollStatus {
-        let now_mono = crate::time::monotonic_ns();
         let (closed, readable, fired) = {
             let mut g = self.inner.lock();
             if g.closed {
                 (true, true, false)
             } else {
-                let fired = g.advance(now_mono);
-                if fired {
-                    sync_timerfd_deadline(self.id, g.expiry_mono_ns);
-                }
-                (false, g.expirations > 0, fired)
+                let fired = g.refresh_deadline(self.id, crate::time::monotonic_ns());
+                (false, g.readable(), fired)
             }
         };
         if fired {
@@ -1238,8 +1302,8 @@ impl TimerFdInstance {
         }
     }
 
-    /// Linux `read(2)` on a `timerfd`: reads an 8-byte `u64` expiration count,
-    /// rolling back on `EFAULT` so expirations are never lost.
+    /// Read an 8-byte expiration count or consume a pending ECANCELED.
+    /// On EFAULT restore the count only to the arm that supplied it.
     pub fn read_with_commit(
         &self,
         buf_len: usize,
@@ -1251,40 +1315,42 @@ impl TimerFdInstance {
 
         loop {
             let seq = self.notify_seq.load(Ordering::SeqCst);
-            let now_mono = crate::time::monotonic_ns();
+            let wait_epoch = self.wait_q.wake_epoch();
             let (claimed, remaining_ns) = {
                 let mut g = self.inner.lock();
                 if g.closed {
                     return Err(SyscallError::EBADF);
                 }
-                let fired = g.advance(now_mono);
-                if fired {
-                    sync_timerfd_deadline(self.id, g.expiry_mono_ns);
+                let now_mono = crate::time::monotonic_ns();
+                g.refresh_deadline(self.id, now_mono);
+                if core::mem::take(&mut g.canceled) {
+                    // Cancellation takes precedence over accumulated ticks,
+                    // and is consumed exactly once, without calling copyout.
+                    g.expirations = 0;
+                    return Err(SyscallError::ECANCELED);
                 }
                 if g.expirations > 0 {
-                    let count = g.expirations;
-                    g.expirations = 0;
-                    (Some(count), None)
+                    let count = core::mem::take(&mut g.expirations);
+                    (Some((count, g.arm_seq)), None)
                 } else {
                     let rem = g
-                        .expiry_mono_ns
+                        .expiry_mono_ns()
                         .map(|exp| exp.saturating_sub(now_mono).max(1_000_000));
                     (None, rem)
                 }
             };
 
-            if let Some(count) = claimed {
+            if let Some((count, arm_seq)) = claimed {
                 let bytes = count.to_ne_bytes();
                 if let Err(err) = copyout(&bytes) {
                     {
                         let mut g = self.inner.lock();
-                        if !g.closed {
-                            g.expirations = g.expirations.saturating_add(count);
+                        if g.closed || g.arm_seq != arm_seq {
+                            return Err(err);
                         }
+                        g.expirations = g.expirations.saturating_add(count);
                     }
-                    self.bump_notify_seq();
-                    self.wait_q.wake_all();
-                    wait_key::notify_wait_key(WaitKey::TimerFd(self.id));
+                    self.notify_readable();
                     return Err(err);
                 }
                 return Ok(8);
@@ -1307,7 +1373,7 @@ impl TimerFdInstance {
             if self.notify_seq.load(Ordering::SeqCst) != seq {
                 continue;
             }
-            match self.wait_q.wait_with_timeout(remaining_ns) {
+            match self.wait_q.wait_since(wait_epoch, remaining_ns) {
                 net::WaitOutcome::Woken => continue,
                 net::WaitOutcome::TimedOut => {
                     // Check if timer actually expired or if no hooks are installed.
@@ -1338,6 +1404,56 @@ pub fn get_timerfd(id: u64) -> Option<Arc<TimerFdInstance>> {
         .instances
         .get(&id)
         .map(|e| Arc::clone(&e.inst))
+}
+
+/// Called only after a discontinuous wall-clock update in process context.
+/// Pin bounded batches without allocating or nesting the table and inner
+/// locks. Each timer samples the latest revision under its own lock, so a
+/// stale walk cannot rewind a newer arm or a concurrent clock change.
+pub(crate) fn timerfd_clock_was_set() {
+    const CHUNK: usize = 32;
+    let Some(last) = TIMERFD_TABLE.read().instances.keys().next_back().copied() else {
+        return;
+    };
+    let mut cursor = 0;
+    while cursor <= last {
+        let mut batch = [const { None }; CHUNK];
+        {
+            let table = TIMERFD_TABLE.read();
+            let mut entries = table.instances.range(cursor..=last).take(CHUNK).peekable();
+            if entries.peek().is_none() {
+                break;
+            }
+            for (slot, (&id, entry)) in batch.iter_mut().zip(entries) {
+                // IDs are allocated by checked increment, so MAX is never issued.
+                cursor = id.saturating_add(1);
+                if entry.inst.clockid == CLOCK_REALTIME {
+                    *slot = Some(Arc::clone(&entry.inst));
+                }
+            }
+        }
+        for tfd in batch.into_iter().flatten() {
+            let (ready, moved) = {
+                let mut g = tfd.inner.lock();
+                if g.closed || g.realtime.is_none() {
+                    continue;
+                }
+                let fired = g.refresh_deadline(tfd.id, crate::time::monotonic_ns());
+                let wake = core::mem::take(&mut g.clock_wake);
+                // Moving a future deadline must not manufacture a new
+                // EPOLLET edge for an older, unread periodic expiration.
+                let ready = fired || (wake == ClockWake::Readable && g.readable());
+                (ready, wake != ClockWake::None)
+            };
+            if ready {
+                tfd.notify_readable();
+            } else if moved {
+                // A blocking reader may be asleep using the old relative timeout.
+                tfd.bump_notify_seq();
+                tfd.wait_q.wake_all();
+            }
+        }
+    }
 }
 
 pub fn create_timerfd(clockid: i32, nonblock: bool) -> Result<Arc<TimerFdInstance>, SyscallError> {
@@ -1384,11 +1500,7 @@ fn create_timerfd_for_principal(
             *inst.nonblock.get_mut() = nonblock;
             *inst.refcount.get_mut() = 1;
             *inst.notify_seq.get_mut() = 0;
-            let inner = inst.inner.get_mut();
-            inner.expiry_mono_ns = None;
-            inner.interval_ns = 0;
-            inner.expirations = 0;
-            inner.closed = false;
+            *inst.inner.get_mut() = TimerFdInner::default();
             reused
         } else {
             drop(reused);
@@ -1418,9 +1530,11 @@ pub fn close_timerfd(id: u64) {
     };
     {
         let mut g = tfd.inner.lock();
-        let armed = g.expiry_mono_ns.is_some();
-        g.closed = true;
-        g.expiry_mono_ns = None;
+        let armed = g.expiry_ns.is_some();
+        *g = TimerFdInner {
+            closed: true,
+            ..TimerFdInner::default()
+        };
         if armed {
             sync_timerfd_deadline(id, None);
         }
@@ -1617,7 +1731,10 @@ fn drain_unindexed_timerfds_fallback(now_mono: u64) {
                         false
                     } else {
                         let fired = g.advance(now_mono);
-                        if let Some(exp) = g.expiry_mono_ns {
+                        if fired {
+                            g.clock_wake = ClockWake::None;
+                        }
+                        if let Some(exp) = g.expiry_mono_ns() {
                             if !TIMERFD_DEADLINES
                                 .lock()
                                 .try_ensure_indexed_during_recovery(id, exp)
@@ -1625,14 +1742,14 @@ fn drain_unindexed_timerfds_fallback(now_mono: u64) {
                                 any_still_unindexed = true;
                                 fallback_min = fallback_min.min(exp);
                             }
+                        } else if fired {
+                            sync_timerfd_deadline(id, None);
                         }
                         fired
                     }
                 };
                 if fired {
-                    tfd.bump_notify_seq();
-                    tfd.wait_q.wake_all();
-                    wait_key::notify_wait_key(WaitKey::TimerFd(id));
+                    tfd.notify_readable();
                 }
             }
             batches += 1;
@@ -1736,16 +1853,15 @@ pub fn drain_deferred_timerfds() {
                     false
                 } else {
                     let fired = g.advance(now_mono);
-                    if let Some(next_exp) = g.expiry_mono_ns {
-                        sync_timerfd_deadline(id, Some(next_exp));
+                    if fired {
+                        g.clock_wake = ClockWake::None;
                     }
+                    sync_timerfd_deadline(id, g.expiry_mono_ns());
                     fired
                 }
             };
             if fired {
-                tfd.bump_notify_seq();
-                tfd.wait_q.wake_all();
-                wait_key::notify_wait_key(WaitKey::TimerFd(id));
+                tfd.notify_readable();
             }
         }
         if !more_due {
@@ -2750,6 +2866,7 @@ mod tests {
     #[test]
     fn timerfd_oneshot_periodic_overrun_disarm_and_abstime() {
         mm::publish_heap_budgets();
+        let _drain_test_guard = TIMERFD_DRAIN_TEST_LOCK.lock();
 
         // Invalid clock rejected with EINVAL.
         assert!(create_timerfd(99, true).is_err());
@@ -2844,9 +2961,9 @@ mod tests {
     #[test]
     fn timerfd_realtime_past_abstime_and_lazy_poll_wake() {
         mm::publish_heap_budgets();
+        let _drain_test_guard = TIMERFD_DRAIN_TEST_LOCK.lock();
 
-        // Advance monotonic clock to >= 5ms and seed a wall-clock offset of 100s
-        // so a CLOCK_REALTIME deadline 50s in the past precedes boot time (0 mono).
+        // Advance monotonic time so a nonzero past deadline is available.
         for _ in 0..5 {
             crate::time::on_timer_tick();
         }
@@ -2935,9 +3052,8 @@ mod tests {
         close_signalfd(sfd.id);
     }
 
-    /// Serializes host tests that mutate `TIMERFD_DEADLINES.unindexed_fallback`
-    /// or hold an unrelated `TimerFdInstance::inner` lock across
-    /// `drain_deferred_timerfds()`.
+    /// Serialize tests that move the wall clock, inspect the deadline index,
+    /// or hold an unrelated timer's lock across a deferred drain.
     pub(super) static TIMERFD_DRAIN_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     #[test]
