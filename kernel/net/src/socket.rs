@@ -1552,6 +1552,11 @@ const COOKIE_PER_LISTENER: u32 = 2048;
 const COOKIE_PER_NAMESPACE: u32 = 8192;
 const COOKIE_WINDOW_MS: u64 = 1000;
 
+/// All namespaces use SYN cookies as an admission fallback. Both configured
+/// quotas must allow a reply. A temporarily exhausted window leaves this
+/// policy unchanged.
+pub const TCP_SYN_COOKIES_ON_PRESSURE: bool = COOKIE_PER_LISTENER > 0 && COOKIE_PER_NAMESPACE > 0;
+
 #[derive(Default)]
 struct CookieWindow {
     start_ms: u64,
@@ -35123,6 +35128,8 @@ mod tests {
             .expect("passive SYN must emit SYN-ACK");
         let syn_ack1 = crate::tcp::parse_tcp_header(&syn_ack1_raw).expect("parse SYN-ACK");
         let binding1 = reply_binding1.expect("passive SYN-ACK must bind reply token");
+        let cookie_usage = || listener.listen.lock().as_ref().unwrap().cookies.used;
+        assert_eq!(cookie_usage(), 0, "normal admission uses a stateful child");
 
         // Finalize conntrack SYN-ACK (`queue()` succeeded), and inside
         // `commit_owner()` deliver the peer's final ACK BEFORE `op.commit()`.
@@ -35432,6 +35439,8 @@ mod tests {
                 CtIngressBinding::Tracked(Some(inc2)),
             )
             .expect("cookie SYN-ACK");
+        assert!(rb2.is_none(), "pressure fallback is stateless");
+        assert_eq!(cookie_usage(), u32::from(TCP_SYN_COOKIES_ON_PRESSURE));
         let cookie_syn_ack =
             crate::tcp::parse_tcp_header(&cookie_syn_ack_raw).expect("parse cookie SYN-ACK");
         let cookie_ack = TcpHeader {

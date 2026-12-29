@@ -5726,6 +5726,7 @@ impl Inode for ProcSysNetDirInode {
 }
 
 const PROC_SYS_NET_IPV4_IP_LOCAL_PORT_RANGE_INO: u64 = 96;
+const PROC_SYS_NET_IPV4_TCP_SYNCOOKIES_INO: u64 = 98;
 
 struct ProcSysNetIpv4DirInode {
     fs_id: u64,
@@ -5748,6 +5749,11 @@ impl ProcSysNetIpv4DirInode {
             "ip_local_port_range" => Ok(try_new_procfs_arc(|charge| ProcNetInfoInode {
                 fs_id: self.fs_id,
                 kind: ProcNetInfoKind::IpLocalPortRange,
+                _heap_charge: Some(charge),
+            })?),
+            "tcp_syncookies" => Ok(try_new_procfs_arc(|charge| ProcNetInfoInode {
+                fs_id: self.fs_id,
+                kind: ProcNetInfoKind::TcpSyncookies,
                 _heap_charge: Some(charge),
             })?),
             _ => Err(FsError::NotFound),
@@ -5821,6 +5827,14 @@ impl Inode for ProcSysNetIpv4DirInode {
                 DirEntry {
                     name: crate::types::try_dirent_name("ip_local_port_range")?,
                     ino: PROC_SYS_NET_IPV4_IP_LOCAL_PORT_RANGE_INO,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            3 => Ok(Some((
+                4,
+                DirEntry {
+                    name: crate::types::try_dirent_name("tcp_syncookies")?,
+                    ino: PROC_SYS_NET_IPV4_TCP_SYNCOOKIES_INO,
                     file_type: FileType::Regular,
                 },
             ))),
@@ -6005,6 +6019,7 @@ enum ProcNetInfoKind {
     IfInet6,
     Ipv6Route,
     IpLocalPortRange,
+    TcpSyncookies,
 }
 
 struct ProcNetInfoInode {
@@ -6024,6 +6039,7 @@ impl Inode for ProcNetInfoInode {
             ProcNetInfoKind::IfInet6 => 65,
             ProcNetInfoKind::Ipv6Route => 66,
             ProcNetInfoKind::IpLocalPortRange => PROC_SYS_NET_IPV4_IP_LOCAL_PORT_RANGE_INO,
+            ProcNetInfoKind::TcpSyncookies => PROC_SYS_NET_IPV4_TCP_SYNCOOKIES_INO,
         }
     }
 
@@ -6054,7 +6070,11 @@ impl Inode for ProcNetInfoInode {
         flags: OpenFlags,
         prepared: PreparedFileHandle,
     ) -> Result<FileDescriptor, FsError> {
-        if matches!(self.kind, ProcNetInfoKind::IpLocalPortRange) && flags.is_writable() {
+        if matches!(
+            self.kind,
+            ProcNetInfoKind::IpLocalPortRange | ProcNetInfoKind::TcpSyncookies
+        ) && flags.is_writable()
+        {
             return Err(FsError::PermDenied);
         }
         let inode: Arc<dyn Inode> = self;
@@ -6069,6 +6089,14 @@ impl Inode for ProcNetInfoInode {
                     "{EPHEMERAL_PORT_START}\t{EPHEMERAL_PORT_END}\n"
                 ))?;
                 read_from_content(&content, offset, buf)
+            }
+            ProcNetInfoKind::TcpSyncookies => {
+                let mode = if kernel_core::net_namespace::TCP_SYN_COOKIES_ON_PRESSURE {
+                    "1\n"
+                } else {
+                    "0\n"
+                };
+                read_from_content(mode, offset, buf)
             }
             ProcNetInfoKind::Dev => {
                 let s = kernel_core::net_namespace::format_current_net_dev()
@@ -14966,6 +14994,7 @@ mod thread_listing_tests {
             (0, "ip_forward", 55, 0o644),
             (1, "ip_unprivileged_port_start", 56, 0o444),
             (2, "ip_local_port_range", 96, 0o444),
+            (3, "tcp_syncookies", 98, 0o444),
         ] {
             let (next, entry) = ipv4.readdir(offset).expect("readdir").expect("entry");
             assert_eq!(next, offset + 1);
@@ -14978,7 +15007,7 @@ mod thread_listing_tests {
             assert_eq!((stat.dev, stat.ino), (ipv4.fs_id(), ino));
             assert_eq!(stat.mode, FileMode::regular(mode));
         }
-        assert!(ipv4.readdir(3).expect("directory EOF").is_none());
+        assert!(ipv4.readdir(4).expect("directory EOF").is_none());
 
         let range = fs.lookup(&ipv4, "ip_local_port_range").expect("port range");
         let text = read_all(&range);
@@ -15012,6 +15041,50 @@ mod thread_listing_tests {
         }
         assert_eq!(file.read(&mut buf), Ok(0));
         assert_eq!(range.read_at(u64::MAX, &mut buf), Ok(0));
+    }
+
+    #[test]
+    fn proc_sys_ipv4_tcp_syncookies_reports_read_only_pressure_mode() {
+        let _serial = TEST_LOCK.lock();
+        let fs = ProcFs::try_new().expect("procfs");
+        let sys = fs.lookup(&fs.root_inode(), "sys").unwrap();
+        let net = fs.lookup(&sys, "net").unwrap();
+        let ipv4 = fs.lookup(&net, "ipv4").unwrap();
+        let cookies = fs.lookup(&ipv4, "tcp_syncookies").unwrap();
+        assert_eq!(read_all(&cookies), "1\n");
+        assert_eq!(cookies.read_at(0, &mut []), Ok(0));
+
+        let prepare = || {
+            PreparedFileHandle::try_new()
+                .unwrap()
+                .bind_filesystem(fs.clone())
+        };
+        for flags in [
+            OpenFlags::O_WRONLY,
+            OpenFlags::O_RDWR,
+            OpenFlags::O_WRONLY | OpenFlags::O_TRUNC,
+        ] {
+            assert!(matches!(
+                cookies.clone().open(OpenFlags(flags), prepare()),
+                Err(FsError::PermDenied)
+            ));
+        }
+        let fd = cookies
+            .clone()
+            .open(OpenFlags(OpenFlags::O_RDONLY), prepare())
+            .unwrap();
+        let file = fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .unwrap();
+        assert_eq!(file.write(b"0\n"), Err(FsError::BadFd));
+        let mut byte = [0; 1];
+        for expected in b"1\n" {
+            assert_eq!(file.read(&mut byte), Ok(1));
+            assert_eq!(byte[0], *expected);
+        }
+        assert_eq!(file.read(&mut byte), Ok(0));
+        assert_eq!(cookies.read_at(u64::MAX, &mut byte), Ok(0));
     }
 
     #[test]
