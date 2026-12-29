@@ -114,7 +114,13 @@ def qualifying_keys(strict: bool) -> tuple[str, ...]:
     return QUALIFIED_KEYS if strict else QUALIFIED_KEYS + SCOPE_KEYS
 
 
-def outcome_evidence(lines, legacy_counts, strict, strict_scope=None):
+def _pid1_exit_candidates(lines):
+    """Keep malformed candidates for uniqueness checks, even when the suffix does not match."""
+    return [(position, PID1_EXIT.search(line)) for position, line in enumerate(lines)
+            if "Process 1 exited" in line]
+
+
+def outcome_evidence(lines, legacy_counts, strict, strict_scope=None, *, exit_candidates=None):
     """Reconcile final counters with unique, owned per-test observations."""
     errors, cases, suites = [], [], {}
     for position, line in enumerate(lines):
@@ -144,7 +150,9 @@ def outcome_evidence(lines, legacy_counts, strict, strict_scope=None):
                                   scope=match[4], owner=match[5], reason=reason))
             except (ValueError, TypeError):
                 errors.append("malformed test case or missing reason/owner")
-    completion = next((pos for pos, line in enumerate(lines) if PID1_EXIT.fullmatch(line)), len(lines))
+    if exit_candidates is None:  # Stress gates also validate this evidence independently.
+        exit_candidates = _pid1_exit_candidates(lines)
+    completion = next((pos for pos, match in exit_candidates if match), len(lines))
     summary = next((pos for pos, line in enumerate(lines) if SUMMARY.fullmatch(line)), len(lines))
     for suite, (position, counts) in suites.items():
         if position >= completion:
@@ -285,11 +293,8 @@ def evaluate(
         incomplete.append("expected exactly one complete, well-formed runtime Test Summary")
 
     exits = []
-    exit_candidates = []
-    for line_number, line in enumerate(lines):
-        if "Process 1 exited" in line:
-            exit_candidates.append(line_number)
-        match = PID1_EXIT.search(line)
+    exit_candidates = _pid1_exit_candidates(lines)
+    for line_number, match in exit_candidates:
         if match:
             exit_status = int(match[1])
             exits.append((line_number, exit_status))
@@ -309,7 +314,9 @@ def evaluate(
         elif active[0] >= enabled[0] or (counts is not None and enabled[0] >= summaries[0][0]):
             failures.append("IOMMU activation and enabled state must precede runtime completion")
 
-    details, evidence_errors = outcome_evidence(lines, counts, strict, effective_strict_scope)
+    details, evidence_errors = outcome_evidence(
+        lines, counts, strict, effective_strict_scope, exit_candidates=exit_candidates
+    )
     if strict_scope_error is not None:
         incomplete.append(strict_scope_error)
     incomplete.extend(evidence_errors)

@@ -91,12 +91,34 @@ class OutcomePolicyTests(unittest.TestCase):
         self.assertEqual(check(original).status, 3)
         self.assertEqual(check(original, strict=True).status, 1)
 
-    def test_counts_after_pid1_cannot_pass(self):
-        original = serial()
-        for prefix in ("RUNTIME-COUNTS", "SECURITY-COUNTS"):
-            line = next(line for line in original.splitlines() if line.startswith(prefix))
-            broken = original.replace(line + "\n", "") + line + "\n"
-            self.assertEqual(check(broken, strict=True).status, 2)
+    def test_counts_must_precede_bare_or_prompt_prefixed_pid1(self):
+        for prompt in ("", "nilix# "):
+            original = serial().replace(PID1, prompt + PID1)
+            for strict in (False, True):
+                with self.subTest(prompt=prompt, strict=strict):
+                    self.assertEqual(check(original, strict=strict).status, 0)
+                for suite in ("RUNTIME", "SECURITY"):
+                    with self.subTest(prompt=prompt, strict=strict, late=suite):
+                        line = next(line for line in original.splitlines() if line.startswith(suite + "-COUNTS "))
+                        late = original.replace(line + "\n", "") + line + "\n"
+                        result = check(late, strict=strict)
+                        self.assertEqual(result.status, 2, result.reasons)
+                        self.assertIn("structured counts must precede PID 1 completion", result.reasons)
+
+    def test_prompt_does_not_excuse_malformed_or_duplicate_pid1(self):
+        for marker in (PID1 + "0", PID1 + " trailing", PID1 + "\n" + PID1, "Process 1 exited\n" + PID1):
+            with self.subTest(marker=marker):
+                self.assertEqual(check(serial().replace(PID1, "nilix# " + marker)).status, 2)
+
+    def test_stress_rejects_counts_after_prompt_prefixed_pid1(self):
+        from scripts.gates.stress.stress_protocol import StressProtocolError, validate_runtime_evidence
+        original = serial().replace(PID1, "nilix# " + PID1)
+        counts = next(line for line in original.splitlines() if line.startswith("RUNTIME-COUNTS "))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "serial.log"
+            path.write_text(original.replace(counts + "\n", "") + counts + "\n", encoding="utf-8")
+            with self.assertRaisesRegex(StressProtocolError, "structured counts must precede PID 1 completion"):
+                validate_runtime_evidence(path)
 
     def test_security_cases_reconcile_and_keep_reasons(self):
         original = serial(security_warning=1)
