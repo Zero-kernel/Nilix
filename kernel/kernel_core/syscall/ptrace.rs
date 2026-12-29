@@ -9195,14 +9195,8 @@ mod ptrace_tests {
             saved_iretq,
         };
 
-        let pid = {
-            let mut table = PROCESS_TABLE.lock();
-            let idx = table.len().max(128);
-            while table.len() <= idx {
-                table.try_push(None).expect("reserve table slot");
-            }
-            idx
-        };
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        fixture.pid = Some(pid);
         let pcb = Process::try_new_pcb(
             pid,
             0,
@@ -9215,11 +9209,11 @@ mod ptrace_tests {
             rflags: 0x202,
             frame_ptr: 0x7fff_0000,
         };
-        {
+        let prev_placeholder = {
             let mut table = PROCESS_TABLE.lock();
-            table[pid] = Some(pcb);
-        }
-        fixture.pid = Some(pid);
+            table[pid].replace(pcb)
+        };
+        drop(prev_placeholder);
 
         set_current_pid(Some(pid));
         cpu_local::current_cpu().set_syscall_iretq_pending(true);

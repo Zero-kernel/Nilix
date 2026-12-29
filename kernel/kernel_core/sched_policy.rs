@@ -4771,6 +4771,40 @@ fn compute_staged_commit_and_abort_vdeltas(
     nice: i8,
     require_complete: bool,
 ) -> Result<StagedVdeltaCalc, StagedCalcErr> {
+    compute_staged_commit_and_abort_vdeltas_with_mode(
+        cgroup_id,
+        old_weight_gen,
+        com_gen,
+        start_ns,
+        end_ns,
+        pre_zero_ns,
+        pub_mono_ns,
+        pre_weight,
+        post_weight,
+        policy,
+        nice,
+        require_complete,
+        false,
+    )
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn compute_staged_commit_and_abort_vdeltas_with_mode(
+    cgroup_id: u64,
+    old_weight_gen: u64,
+    com_gen: u64,
+    start_ns: u64,
+    end_ns: u64,
+    pre_zero_ns: u64,
+    pub_mono_ns: u64,
+    pre_weight: u64,
+    post_weight: u64,
+    policy: u32,
+    nice: i8,
+    require_complete: bool,
+    use_registry_collector: bool,
+) -> Result<StagedVdeltaCalc, StagedCalcErr> {
     let repr_ns = end_ns.saturating_sub(start_ns);
     let total_phys_ns = repr_ns.saturating_add(pre_zero_ns);
     if total_phys_ns == 0 {
@@ -4797,12 +4831,21 @@ fn compute_staged_commit_and_abort_vdeltas(
         let mut page_after = old_weight_gen;
         let mut transitions = [crate::cgroup::WeightTransition::default(); 16];
         while page_after < com_gen {
-            let page = crate::cgroup::try_collect_weight_transitions_after_paged_with_baseline(
-                cgroup_id,
-                page_after,
-                com_gen,
-                &mut transitions,
-            )
+            let page = if use_registry_collector {
+                crate::cgroup::try_collect_weight_transitions_via_registry_after_paged_with_baseline(
+                    cgroup_id,
+                    page_after,
+                    com_gen,
+                    &mut transitions,
+                )
+            } else {
+                crate::cgroup::try_collect_weight_transitions_after_paged_with_baseline(
+                    cgroup_id,
+                    page_after,
+                    com_gen,
+                    &mut transitions,
+                )
+            }
             .map_err(|()| StagedCalcErr::Contended)?;
             let mut effective_complete = page.complete;
             let mut overlapping_pre_ring_floor = None;
@@ -6560,14 +6603,15 @@ fn buffer_unresolved_fair_weight_exec(
     let try_fold_post_sample = |proc: &mut crate::process::Process,
                                 pub_mono_ns: u64,
                                 staged_seq: u64,
-                                require_complete: bool|
+                                require_complete: bool,
+                                use_registry_collector: bool|
      -> FoldOutcome {
         if !can_fold_into_pending_commit(proc, commit_stage, staged_seq, cur_epoch)
             || !queue_only_merges_with_pub(proc.exec_ext(), commit_stage, staged_seq)
         {
             return FoldOutcome::Deferred;
         }
-        let calc = match compute_staged_commit_and_abort_vdeltas(
+        let calc = match compute_staged_commit_and_abort_vdeltas_with_mode(
             cgid,
             old_weight_gen,
             com_gen,
@@ -6580,6 +6624,7 @@ fn buffer_unresolved_fair_weight_exec(
             policy,
             nice,
             require_complete,
+            use_registry_collector,
         ) {
             Ok(c) => c,
             Err(StagedCalcErr::Contended) => return FoldOutcome::Contended,
@@ -6613,7 +6658,7 @@ fn buffer_unresolved_fair_weight_exec(
     let staged_pub_seq_opt = match initial_state {
         StagedPubState::PostSample(pub_mono_ns, pub_seq) => {
             saw_post_sample = true;
-            match try_fold_post_sample(proc, pub_mono_ns, pub_seq, true) {
+            match try_fold_post_sample(proc, pub_mono_ns, pub_seq, true, false) {
                 FoldOutcome::Folded => {
                     let slice_expired = consume_placed_once(proc);
                     return BufferStageOutcome::Handled(slice_expired);
@@ -6719,7 +6764,7 @@ fn buffer_unresolved_fair_weight_exec(
                 saw_post_sample = true;
                 slice_expired |=
                     flush_unresolved_fair_weight_exec_bounded(proc, tick_ns, vdelta_budget);
-                match try_fold_post_sample(proc, pub_mono_ns, staged_seq, true) {
+                match try_fold_post_sample(proc, pub_mono_ns, staged_seq, true, false) {
                     FoldOutcome::Folded => {
                         slice_expired |= consume_placed_once(proc);
                         return BufferStageOutcome::Handled(slice_expired);
@@ -6887,7 +6932,7 @@ fn buffer_unresolved_fair_weight_exec(
     match final_state {
         StagedPubState::PostSample(pub_mono_ns, staged_seq) => {
             saw_post_sample = true;
-            match try_fold_post_sample(proc, pub_mono_ns, staged_seq, true) {
+            match try_fold_post_sample(proc, pub_mono_ns, staged_seq, true, false) {
                 FoldOutcome::Folded => {
                     slice_expired |= consume_placed_once(proc);
                     return BufferStageOutcome::Handled(slice_expired);
@@ -6933,15 +6978,18 @@ fn buffer_unresolved_fair_weight_exec(
         }
     }
 
-    // Last-resort non-spinning publisher-context fallback (`B38-03 / C38-M1`):
-    // when all inline + general + 256 deferred nodes are exhausted and spinning
-    // is prohibited (`!can_spin_pub`), fold exact permissive `(v_commit,
-    // v_abort)` into O(1) `pending_commit_*` rather than falling through to
-    // preceding-generation accounting and dropping the active commit split.
+    // Last-resort non-spinning publisher-context fallback (`B38-03 / C38-M1 /
+    // B39-03`): when all inline + general + 256 deferred nodes are exhausted
+    // and spinning on the active stage is prohibited (`!can_spin_pub`), use the
+    // blocking leaf-archive collector (`use_registry_collector = true`) so
+    // transient `WEIGHT_HIST_EVICTED_ARCHIVE` / `WEIGHT_HIST_INDEX_SEQ`
+    // contention cannot return `Contended` and lose the active commit split,
+    // recovering 100% of archived transitions when pending > 0 or clamped and
+    // folding exact `(v_commit, v_abort)` into O(1) `pending_commit_*`.
     if !can_spin_pub {
         if let StagedPubState::PostSample(pub_mono_ns, staged_seq) = final_state {
             if matches!(
-                try_fold_post_sample(proc, pub_mono_ns, staged_seq, false),
+                try_fold_post_sample(proc, pub_mono_ns, staged_seq, false, true),
                 FoldOutcome::Folded
             ) {
                 slice_expired |= consume_placed_once(proc);
@@ -26188,6 +26236,295 @@ mod tests {
                                 );
                             }
                         }
+                        // B39-03 / A39-03 / C39-M2: Publisher-context exhaustion with ALL
+                        // General + DeferredReserve nodes full, hosted raw spill disabled, AND
+                        // active `WEIGHT_HIST_EVICTED_ARCHIVE` lock contention from a background
+                        // thread! When a task legitimately lags across 14+ transitions
+                        // (`pending > 0`, archiving `T_c39m2 = 200 @ 0.25ms` and optionally
+                        // `T_a3903 = 50 @ 0.75ms` before `T_pre@1ms=95`), the blocking
+                        // leaf-archive fallback recovers 100% of archived transitions and
+                        // preserves exact commit vs abort pricing for BOTH placed & unplaced:
+                        // - 14-transition (`C39-M2`): 5x `[0.5ms, 121ms)` = `509_593_470` commit
+                        //   / `504_593_470` abort!
+                        // - 15-transition (`A39-03`): adds `50 @ 0.75ms` -> `[0.5ms, 0.75ms)@2048`
+                        //   + `[0.75ms, 1ms)@512` + `[1ms, 6ms)@972` + tail!
+                        for include_075ms in [false, true] {
+                            let w_95 = effective_fair_weight(SCHED_OTHER, 0, 95);
+                            let tail_after_6ms_c = {
+                                let mut v = calc_delta_fair(4_000_000, 512);
+                                for k in 0..10u64 {
+                                    let s = 110 + k * 5;
+                                    let w = effective_fair_weight(SCHED_OTHER, 0, s);
+                                    v += calc_delta_fair(10_000_000, w);
+                                }
+                                v += calc_delta_fair(10_000_000, 1024);
+                                v += calc_delta_fair(1_000_000, 512);
+                                v
+                            };
+                            let prefix_05_to_1 = if include_075ms {
+                                calc_delta_fair(250_000, 2048) + calc_delta_fair(250_000, 512)
+                            } else {
+                                calc_delta_fair(500_000, 2048)
+                            };
+                            let one_commit = prefix_05_to_1
+                                + calc_delta_fair(5_000_000, w_95)
+                                + tail_after_6ms_c;
+                            let one_abort = one_commit - 1_000_000;
+                            if !include_075ms {
+                                assert_eq!(5 * one_commit, 509_593_470);
+                                assert_eq!(5 * one_abort, 504_593_470);
+                            }
+                            for is_abort_arch in [false, true] {
+                                struct PendGuard39;
+                                impl Drop for PendGuard39 {
+                                    fn drop(&mut self) {
+                                        dec_unresolved_weight_pending();
+                                    }
+                                }
+                                let cg_a39 = cgroup::create_cgroup(0, CgroupControllers::CPU)
+                                    .expect("B39-03 cg");
+                                cleanup.cgs.push(cg_a39.id());
+                                let g0_a39 = cgroup::cpu_weight_generation();
+                                // Hold pending > 0 across all 14-15 transitions so `T_c39m2`,
+                                // `T_a3903`, and `T_pre` are genuinely archived!
+                                inc_unresolved_weight_pending();
+                                let _pend39 = PendGuard39;
+                                cg_a39
+                                    .set_limit_with_clock(
+                                        CgroupLimits {
+                                            cpu_weight: Some(200),
+                                            ..Default::default()
+                                        },
+                                        || (250_000, 250_000),
+                                    )
+                                    .expect("C39-M2 200@0.25ms");
+                                if include_075ms {
+                                    cg_a39
+                                        .set_limit_with_clock(
+                                            CgroupLimits {
+                                                cpu_weight: Some(50),
+                                                ..Default::default()
+                                            },
+                                            || (750_000, 750_000),
+                                        )
+                                        .expect("A39-03 50@0.75ms");
+                                }
+                                cg_a39
+                                    .set_limit_with_clock(
+                                        CgroupLimits {
+                                            cpu_weight: Some(95),
+                                            ..Default::default()
+                                        },
+                                        || (1_000_000, 1_000_000),
+                                    )
+                                    .expect("B39-03 95@1ms");
+                                cg_a39
+                                    .set_limit_with_clock(
+                                        CgroupLimits {
+                                            cpu_weight: Some(50),
+                                            ..Default::default()
+                                        },
+                                        || (6_000_000, 6_000_000),
+                                    )
+                                    .expect("B39-03 50@6ms");
+                                for k in 0..11u64 {
+                                    let w = if k == 10 { 100 } else { 110 + (k as u32) * 5 };
+                                    let ts = (k + 1) * 10_000_000;
+                                    cg_a39
+                                        .set_limit_with_clock(
+                                            CgroupLimits {
+                                                cpu_weight: Some(w),
+                                                ..Default::default()
+                                            },
+                                            || (ts, ts),
+                                        )
+                                        .expect("B39-03 T1..T11");
+                                }
+                                // Exhaust ALL General AND DeferredReserve nodes via `hog_a01`:
+                                {
+                                    let mut h = hog_a01.lock();
+                                    h.cgroup_id = cg_a39.id();
+                                    h.sched_policy = SCHED_OTHER;
+                                    h.apply_eevdf_weight_scale(100, g0_a39);
+                                    let seg = crate::process::UnresolvedWeightSeg {
+                                        cgroup_id: cg_a39.id(),
+                                        target_gen: 0,
+                                        pub_seq: 0,
+                                        old_weight_gen: g0_a39,
+                                        start_ns: 0,
+                                        end_ns: 1_000,
+                                        pre_zero_ns: 0,
+                                        pre_weight: 1024,
+                                        post_weight: 1024,
+                                        post_scale: 0,
+                                        policy: SCHED_OTHER,
+                                        nice: 0,
+                                        placed: true,
+                                        slice_applied: true,
+                                        prepriced: false,
+                                        dequeue_epoch: 0,
+                                    };
+                                    while push_unresolved_overflow_back_tiered(
+                                        h.exec_ext_mut(),
+                                        seg,
+                                        OverflowStoreTier::General,
+                                    ) {}
+                                    while push_unresolved_overflow_back_tiered(
+                                        h.exec_ext_mut(),
+                                        seg,
+                                        OverflowStoreTier::DeferredReserve,
+                                    ) {}
+                                    inc_unresolved_weight_pending();
+                                    assert_eq!(unresolved_weight_overflow_free_count(), 0);
+                                    assert_eq!(unresolved_weight_deferred_free_count(), 0);
+                                }
+                                let pid_base = 910_880
+                                    + (include_075ms as usize) * 4
+                                    + (is_abort_arch as usize) * 2;
+                                let pcb_p = Process::try_new_pcb(
+                                    pid_base,
+                                    0,
+                                    ProcessNameSnapshot::from_parts("b39_03p", ""),
+                                    120,
+                                )
+                                .expect("b39_03p");
+                                let pcb_u = Process::try_new_pcb(
+                                    pid_base + 1,
+                                    0,
+                                    ProcessNameSnapshot::from_parts("b39_03u", ""),
+                                    120,
+                                )
+                                .expect("b39_03u");
+                                let vr0_p = {
+                                    let mut p = pcb_p.lock();
+                                    p.cgroup_id = cg_a39.id();
+                                    p.sched_policy = SCHED_OTHER;
+                                    p.eevdf.short_burst = false;
+                                    p.eevdf.slice_ns = 4_000_000;
+                                    p.apply_eevdf_weight_scale(100, g0_a39);
+                                    p.eevdf.place(10_000_000, false);
+                                    let mut u = pcb_u.lock();
+                                    u.cgroup_id = cg_a39.id();
+                                    u.sched_policy = SCHED_OTHER;
+                                    u.eevdf.short_burst = false;
+                                    u.eevdf.slice_ns = 4_000_000;
+                                    u.apply_eevdf_weight_scale(100, g0_a39);
+                                    u.eevdf.needs_vruntime_place = true;
+                                    p.eevdf.vruntime
+                                };
+                                let p_c = pcb_p.clone();
+                                let u_c = pcb_u.clone();
+                                let run_a39 = std::panic::catch_unwind(
+                                    std::panic::AssertUnwindSafe(|| {
+                                        cg_a39
+                                            .set_limit_with_clock_and_hooks(
+                                                CgroupLimits {
+                                                    cpu_weight: Some(50),
+                                                    ..Default::default()
+                                                },
+                                                || (120_000_000, 120_000_000),
+                                                || {},
+                                                || {
+                                                    struct SpillOff39;
+                                                    impl Drop for SpillOff39 {
+                                                        fn drop(&mut self) {
+                                                            DISABLE_HOSTED_PRESAMPLE_SPILL.store(
+                                                                false,
+                                                                AtomicOrdering::Release,
+                                                            );
+                                                        }
+                                                    }
+                                                    DISABLE_HOSTED_PRESAMPLE_SPILL
+                                                        .store(true, AtomicOrdering::Release);
+                                                    let _no_spill = SpillOff39;
+                                                    // Force transient `WEIGHT_HIST_EVICTED_ARCHIVE`
+                                                    // lock contention from a background thread
+                                                    // across BOTH placed and unplaced publisher-
+                                                    // context exhausted accounting (`B39-03`)!
+                                                    cgroup::with_brief_hist_archive_lock_contention_for_test(
+                                                        3,
+                                                        || {
+                                                            let mut p = p_c.lock();
+                                                            let mut u = u_c.lock();
+                                                            for _ in 0..5u64 {
+                                                                let _ = account_fair_slice_update_at(
+                                                                    &mut p,
+                                                                    120_500_000,
+                                                                    121_000_000,
+                                                                    TICK_NS,
+                                                                );
+                                                                record_unplaced_fair_exec_at(
+                                                                    &mut u,
+                                                                    120_500_000,
+                                                                    121_000_000,
+                                                                );
+                                                            }
+                                                            assert!(
+                                                                !p.exec_ext().hosted_spill_nonempty
+                                                                    && !u
+                                                                        .exec_ext()
+                                                                        .hosted_spill_nonempty
+                                                            );
+                                                        },
+                                                    );
+                                                    if is_abort_arch {
+                                                        panic!("intentional B39-03 abort");
+                                                    }
+                                                },
+                                            )
+                                            .expect("B39-03 commit");
+                                    }),
+                                );
+                                if is_abort_arch {
+                                    assert_expected_panic(run_a39, "intentional B39-03 abort");
+                                } else {
+                                    assert!(run_a39.is_ok());
+                                }
+                                let exp_5 = if is_abort_arch {
+                                    5 * one_abort
+                                } else {
+                                    5 * one_commit
+                                };
+                                {
+                                    let mut p = pcb_p.lock();
+                                    let _ = flush_unresolved_fair_weight_exec(&mut p, TICK_NS);
+                                    assert!(!p.exec_ext().has_unresolved_weight_work());
+                                    assert_eq!(
+                                        p.eevdf.vruntime - vr0_p,
+                                        exp_5 as i64,
+                                        "publisher exhaustion under archive contention (include_075ms={}, abort={}) placed must match exact {} (B39-03 / A39-03 / C39-M2)",
+                                        include_075ms,
+                                        is_abort_arch,
+                                        exp_5
+                                    );
+                                    assert_eq!(
+                                        p.eevdf.weight,
+                                        if is_abort_arch { 1024 } else { 512 }
+                                    );
+                                }
+                                {
+                                    let mut u = pcb_u.lock();
+                                    let _ = flush_unresolved_fair_weight_exec(&mut u, TICK_NS);
+                                    assert!(!u.exec_ext().has_unresolved_weight_work());
+                                    assert_eq!(
+                                        u.exec_ext().unplaced_fair_vruntime_ns,
+                                        exp_5,
+                                        "publisher exhaustion under archive contention (include_075ms={}, abort={}) unplaced must match exact {} (B39-03 / A39-03 / C39-M2)",
+                                        include_075ms,
+                                        is_abort_arch,
+                                        exp_5
+                                    );
+                                    assert_eq!(
+                                        u.eevdf.weight,
+                                        if is_abort_arch { 1024 } else { 512 }
+                                    );
+                                }
+                                {
+                                    let mut h = hog_a01.lock();
+                                    h.exec_ext_mut().reset();
+                                }
+                            }
+                        }
                         // B38-04: Extended contention (> 16 flush retries) while older raw
                         // segments are queued and all inline + general overflow storage is
                         // exhausted MUST NOT allow `buffer_contended_committed_fair_exec`'s
@@ -31785,16 +32122,29 @@ mod tests {
                                     }
                                 }
                                 assert_eq!(unresolved_weight_pending_count(), 0);
-                                // Pending == 0: 12th transition evicts T2 (scale=50) unarchived!
-                                cg_b3801
-                                    .set_limit_with_clock(
-                                        CgroupLimits {
-                                            cpu_weight: Some(150),
-                                            ..Default::default()
-                                        },
-                                        || (15_000_000, 15_000_000),
-                                    )
-                                    .expect("B38-01 evict T2 unarchived");
+                                assert!(
+                                    cgroup::hist_archive_has_active_for_test(b3801_id),
+                                    "unclamped archive must have active T1 entry before T2 eviction (C39-m1)"
+                                );
+                                // Hold a reservation pin across T2 so pre-reservation cannot
+                                // prune `cg_b3801` ahead of `note_unarchived_cg_hist_eviction`
+                                // (`C39-m1`), deterministically exercising in-place stale reset!
+                                cgroup::with_weight_archive_reservation_pin_for_test(|| {
+                                    // Pending == 0: 12th transition evicts T2 (scale=50) unarchived!
+                                    cg_b3801
+                                        .set_limit_with_clock(
+                                            CgroupLimits {
+                                                cpu_weight: Some(150),
+                                                ..Default::default()
+                                            },
+                                            || (15_000_000, 15_000_000),
+                                        )
+                                        .expect("B38-01 evict T2 unarchived");
+                                    assert!(
+                                        !cgroup::hist_archive_has_active_for_test(b3801_id),
+                                        "skipped T2 eviction must deterministically reset active stale T1 archive in place (C39-m1)"
+                                    );
+                                });
                                 // Pending resumes > 0: 13th transition archives T3 (scale=120)!
                                 {
                                     inc_unresolved_weight_pending();
@@ -31828,7 +32178,7 @@ mod tests {
                                     );
                                     assert_eq!(
                                         q.eevdf.vruntime, 12_000_000,
-                                        "skipped T2 eviction under surviving sibling clamp must NOT report falsely complete T1-only archive (2_000_000 @ 512, NOT 500_000 @ 2048) (A38-01 / B38-01)"
+                                        "skipped T2 eviction under surviving sibling clamp must NOT report falsely complete T1-only archive (2_000_000 @ 512, NOT 500_000 @ 2048) (A38-01 / B38-01 / C39-m1)"
                                     );
                                     assert_eq!(q.eevdf.weight, 512);
                                 }
@@ -31836,16 +32186,23 @@ mod tests {
                                 assert_eq!(cgroup::delete_cgroup(b3801_id), Ok(()));
                             }
 
-                            // A38-02 / B38-02: Repeatedly create -> set weight -> delete 20
-                            // unrelated cgroups while `cg_ch_b` stays clamped and pending == 0.
-                            // Retired/unclamped archive entries & pub-mono archive MUST be pruned
-                            // immediately (bounded by live clamped cgroups, zero leak)!
+                            // A38-02 / B38-02 / A39-02 / B39-01 / C39-m2 / C39-m3:
+                            // 1) Repeatedly create -> set weight -> delete 20 unrelated cgroups
+                            //    (all registered in `cleanup.cgs` immediately for unwind safety —
+                            //    `C39-m3`) while `cg_ch_b` stays clamped and pending == 0.
+                            // 2) Verify EXACT surviving clamped entry (`== 1`, NOT `<= 1`) AND
+                            //    pub-mono archive empty, AND verify fresh migration into `cg_ch_b`
+                            //    AFTER pruning still replays `[10.5ms, 11.5ms)` @ 1024 and
+                            //    `[12.5ms, 13.5ms)` split (`C39-m2`)!
+                            // 3) Force index contention between pruning passes 1 and 2 (`B39-01`):
+                            //    verify pruning aborts cleanly without discarding `cg_ch_b`!
                             {
                                 assert_eq!(unresolved_weight_pending_count(), 0);
                                 for iter in 0..20u64 {
                                     let cg_tmp = cgroup::create_cgroup(0, CgroupControllers::CPU)
                                         .expect("B38-02 tmp");
                                     let tmp_id = cg_tmp.id();
+                                    cleanup.cgs.push(tmp_id);
                                     cg_tmp
                                         .set_limit_with_clock(
                                             CgroupLimits {
@@ -31858,14 +32215,92 @@ mod tests {
                                     drop(cg_tmp);
                                     assert_eq!(cgroup::delete_cgroup(tmp_id), Ok(()));
                                 }
-                                assert!(
-                                    cgroup::hist_archive_entry_count_for_test() <= 1,
-                                    "deleted unrelated cgroups must be pruned from hist archive even while a sibling clamp survives (A38-02 / B38-02)"
+                                assert_eq!(
+                                    cgroup::hist_archive_entry_count_for_test(),
+                                    1,
+                                    "surviving clamped cgroup must remain as the exact single entry in hist archive after pruning unrelated deletions (A38-02 / B38-02 / C39-m2)"
                                 );
+                                assert!(cgroup::hist_archive_has_active_for_test(ch_b_id));
                                 assert!(
                                     cgroup::pub_mono_archive_empty_for_test(),
                                     "pub-mono archive must be reclaimed when pending == 0 even while a sibling clamp survives (A38-02 / B38-02)"
                                 );
+                                // B39-01: Put an unclamped entry alongside `cg_ch_b` in the
+                                // archive, force `WEIGHT_HIST_INDEX_SEQ` odd between pass 1 and
+                                // pass 2, and assert pruning aborts without discarding `cg_ch_b`!
+                                {
+                                    let cg_uncl = cgroup::create_cgroup(0, CgroupControllers::CPU)
+                                        .expect("B39-01 unclamped");
+                                    let uncl_id = cg_uncl.id();
+                                    cleanup.cgs.push(uncl_id);
+                                    inc_unresolved_weight_pending();
+                                    struct PendGuard39b;
+                                    impl Drop for PendGuard39b {
+                                        fn drop(&mut self) {
+                                            dec_unresolved_weight_pending();
+                                        }
+                                    }
+                                    let pend39b = PendGuard39b;
+                                    for s in 0..11u64 {
+                                        cg_uncl
+                                            .set_limit_with_clock(
+                                                CgroupLimits {
+                                                    cpu_weight: Some(if (s & 1) == 0 {
+                                                        120
+                                                    } else {
+                                                        140
+                                                    }),
+                                                    ..Default::default()
+                                                },
+                                                || ((60 + s) * 1_000_000, (60 + s) * 1_000_000),
+                                            )
+                                            .expect("B39-01 archive unclamped");
+                                    }
+                                    drop(pend39b);
+                                    assert!(cgroup::hist_archive_has_active_for_test(uncl_id));
+                                    assert!(cgroup::hist_archive_has_active_for_test(ch_b_id));
+                                    cgroup::prune_non_clamped_archives_with_pass2_odd_seq_for_test(
+                                    );
+                                    assert!(
+                                        cgroup::hist_archive_has_active_for_test(ch_b_id),
+                                        "pass-2 index contention must abort pruning rather than discarding live clamped archive (A39-02 / B39-01)"
+                                    );
+                                    drop(cg_uncl);
+                                    assert_eq!(cgroup::delete_cgroup(uncl_id), Ok(()));
+                                    assert_eq!(cgroup::hist_archive_entry_count_for_test(), 1);
+                                }
+                                // C39-m2: Fresh migration into `cg_ch_b` AFTER pruning + pass-2
+                                // abort must still replay `[10.5ms, 11.5ms)` @ 1024 and
+                                // `[12.5ms, 13.5ms)` split cleanly!
+                                {
+                                    let pcb_after_prune = Process::try_new_pcb(
+                                        910_867,
+                                        0,
+                                        ProcessNameSnapshot::from_parts("c39_m2", ""),
+                                        120,
+                                    )
+                                    .expect("c39_m2");
+                                    let mut ap = pcb_after_prune.lock();
+                                    ap.sched_policy = SCHED_OTHER;
+                                    ap.eevdf.short_burst = false;
+                                    ap.eevdf.place(10_000_000, false);
+                                    ap.set_cgroup_id(ch_b_id);
+                                    assert_eq!(ap.eevdf.weight, 2048);
+                                    assert_eq!(ap.exec_ext().weight_gen, g_before_par);
+                                    let _ = account_fair_slice_update_at(
+                                        &mut ap, 1_000_000, 11_500_000, TICK_NS,
+                                    );
+                                    assert_eq!(ap.eevdf.vruntime, 11_000_000);
+                                    assert_eq!(ap.eevdf.weight, 1024);
+                                    let _ = account_fair_slice_update_at(
+                                        &mut ap, 1_000_000, 13_500_000, TICK_NS,
+                                    );
+                                    assert_eq!(
+                                        ap.eevdf.vruntime,
+                                        11_000_000 + cross_125_135 as i64
+                                    );
+                                    assert_eq!(ap.eevdf.weight, w_64);
+                                }
                             }
                         }
                         drop(restore_off);
@@ -31876,6 +32311,129 @@ mod tests {
                         assert_eq!(cgroup::delete_cgroup(ch_a_id), Ok(()));
                         assert_eq!(cgroup::delete_cgroup(ch_b_id), Ok(()));
                         assert_eq!(cgroup::delete_cgroup(par_id), Ok(()));
+
+                        // A39-01 / B39-02: Zero-clamp pinned skipped-eviction regression!
+                        // With ZERO live clamped cgroups (`cg_ch_b` already deleted) and an
+                        // unrelated reservation pin keeping the archive alive across pending==0,
+                        // skipped T2 eviction MUST still reset stale T1 archive in place so
+                        // `[3ms, 4ms)` charges `2_000_000` @ 512, NEVER `500_000` @ 2048!
+                        {
+                            struct PendGuard39z;
+                            impl Drop for PendGuard39z {
+                                fn drop(&mut self) {
+                                    dec_unresolved_weight_pending();
+                                }
+                            }
+                            let cg_pin = cgroup::create_cgroup(0, CgroupControllers::CPU)
+                                .expect("B39-02 zero-clamp");
+                            let pin_id = cg_pin.id();
+                            cleanup.cgs.push(pin_id);
+                            let g_t1_z_atom = AtomicU64::new(0);
+                            cg_pin
+                                .set_limit_with_clock_and_hooks(
+                                    CgroupLimits {
+                                        cpu_weight: Some(200),
+                                        ..Default::default()
+                                    },
+                                    || {
+                                        g_t1_z_atom.store(
+                                            cgroup::cpu_weight_commit_stage(),
+                                            AtomicOrdering::Release,
+                                        );
+                                        (1_000_000, 1_000_000)
+                                    },
+                                    || {},
+                                    || {},
+                                )
+                                .expect("B39-02 T1=200");
+                            let g_t1_z = g_t1_z_atom.load(AtomicOrdering::Acquire);
+                            cg_pin
+                                .set_limit_with_clock(
+                                    CgroupLimits {
+                                        cpu_weight: Some(50),
+                                        ..Default::default()
+                                    },
+                                    || (2_000_000, 2_000_000),
+                                )
+                                .expect("B39-02 T2=50");
+                            cg_pin
+                                .set_limit_with_clock(
+                                    CgroupLimits {
+                                        cpu_weight: Some(120),
+                                        ..Default::default()
+                                    },
+                                    || (5_000_000, 5_000_000),
+                                )
+                                .expect("B39-02 T3=120");
+                            {
+                                inc_unresolved_weight_pending();
+                                let _pz1 = PendGuard39z;
+                                for step in 0..8u64 {
+                                    let ts = (6 + step) * 1_000_000;
+                                    let w = if (step & 1) == 0 { 130 } else { 140 };
+                                    cg_pin
+                                        .set_limit_with_clock(
+                                            CgroupLimits {
+                                                cpu_weight: Some(w),
+                                                ..Default::default()
+                                            },
+                                            || (ts, ts),
+                                        )
+                                        .expect("B39-02 archive T1");
+                                }
+                            }
+                            cgroup::with_weight_archive_reservation_pin_for_test(|| {
+                                assert_eq!(unresolved_weight_pending_count(), 0);
+                                assert!(cgroup::hist_archive_has_active_for_test(pin_id));
+                                cg_pin
+                                    .set_limit_with_clock(
+                                        CgroupLimits {
+                                            cpu_weight: Some(150),
+                                            ..Default::default()
+                                        },
+                                        || (15_000_000, 15_000_000),
+                                    )
+                                    .expect("B39-02 evict T2 unarchived under pin");
+                                assert!(
+                                    !cgroup::hist_archive_has_active_for_test(pin_id),
+                                    "zero-clamp pinned skipped T2 eviction must reset stale T1 archive in place (A39-01 / B39-02)"
+                                );
+                                inc_unresolved_weight_pending();
+                                let _pz2 = PendGuard39z;
+                                cg_pin
+                                    .set_limit_with_clock(
+                                        CgroupLimits {
+                                            cpu_weight: Some(160),
+                                            ..Default::default()
+                                        },
+                                        || (16_000_000, 16_000_000),
+                                    )
+                                    .expect("B39-02 archive T3");
+                                let pcb_z = Process::try_new_pcb(
+                                    910_868,
+                                    0,
+                                    ProcessNameSnapshot::from_parts("b39_02", ""),
+                                    120,
+                                )
+                                .expect("b39_02");
+                                let mut q = pcb_z.lock();
+                                q.cgroup_id = pin_id;
+                                q.sched_policy = SCHED_OTHER;
+                                q.eevdf.short_burst = false;
+                                q.apply_eevdf_weight_scale(200, g_t1_z);
+                                q.eevdf.place(10_000_000, false);
+                                let _ = account_fair_slice_update_at(
+                                    &mut q, 1_000_000, 4_000_000, TICK_NS,
+                                );
+                                assert_eq!(
+                                    q.eevdf.vruntime, 12_000_000,
+                                    "zero-clamp pinned skipped T2 eviction must charge 2_000_000 @ 512, NOT 500_000 @ 2048 (A39-01 / B39-02)"
+                                );
+                                assert_eq!(q.eevdf.weight, 512);
+                            });
+                            drop(cg_pin);
+                            assert_eq!(cgroup::delete_cgroup(pin_id), Ok(()));
+                        }
 
                         // B36-05 / B37-04 / C37-M2 / C37-m1: Verify full-64-bit write-once
                         // future clamp works cleanly past 2^48 on BOTH the `CgroupNode`

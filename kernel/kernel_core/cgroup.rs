@@ -2130,16 +2130,16 @@ fn note_unarchived_weight_hist_eviction(gen: u64) {
         });
 }
 
-/// Record an unarchived eviction on an unclamped cgroup (`A38-01 / B38-01`):
-/// always advances `WEIGHT_HIST_UNARCHIVED_MAX_GEN`, and when a surviving
-/// clamped cgroup kept `WEIGHT_HIST_EVICTED_ARCHIVE` alive past a pending==0
-/// drain, resets any stale archived entries for `cgroup_id` in place and
-/// advances `cg_unarchived_max_gen` so a subsequent query can NEVER report
-/// `complete = true` across the skipped eviction.
+/// Record an unarchived eviction on an unclamped cgroup (`A38-01 / B38-01 /
+/// A39-01 / B39-02`): always advances `WEIGHT_HIST_UNARCHIVED_MAX_GEN` AND
+/// resets any existing stale archive entry for `cgroup_id` in place (regardless
+/// of whether a surviving clamp OR an unrelated reservation pin kept the
+/// archive epoch alive across a pending==0 drain), so a subsequent query can
+/// NEVER report `complete = true` across the skipped eviction.
 #[inline]
 fn note_unarchived_cg_hist_eviction(cgroup_id: CgroupId, gen: u64) {
     note_unarchived_weight_hist_eviction(gen);
-    if cgroup_id == 0 || gen == 0 || FUTURE_CLAMP_CGROUP_COUNT.load(Ordering::Acquire) == 0 {
+    if cgroup_id == 0 || gen == 0 {
         return;
     }
     without_irqs_cgroup(|| {
@@ -2848,6 +2848,10 @@ fn is_live_clamped_cgroup_lockfree(cgroup_id: CgroupId) -> bool {
 /// long-lived clamp never retains unrelated deleted-cgroup allocations or stale
 /// unclamped histories (`A38-01 / A38-02 / B38-01 / B38-02`).
 fn prune_non_clamped_archives_provision_locked() {
+    prune_non_clamped_archives_provision_locked_with_hook(|| {});
+}
+
+fn prune_non_clamped_archives_provision_locked_with_hook(on_after_pass1: impl FnOnce()) {
     sync_archive_epochs_provision_locked();
     let old_pub_buckets = without_irqs_cgroup(|| {
         if archive_state_pin(WEIGHT_ARCHIVE_STATE.load(Ordering::Acquire)) != 0
@@ -2899,10 +2903,13 @@ fn prune_non_clamped_archives_provision_locked() {
         return;
     }
 
+    on_after_pass1();
+
     let mut new_by_cg: alloc::vec::Vec<(CgroupId, Arc<CgroupHistArchive>)> = alloc::vec::Vec::new();
     if keep_count > 0 && new_by_cg.try_reserve_exact(keep_count).is_err() {
         return;
     }
+    let mut retained_max_g = 0u64;
     let mut copy_off = 0usize;
     while copy_off < existing_len {
         let mut batch: [Option<(CgroupId, Arc<CgroupHistArchive>)>; 16] = [const { None }; 16];
@@ -2920,7 +2927,20 @@ fn prune_non_clamped_archives_provision_locked() {
         }
         for item in batch.iter_mut().take(taken) {
             if let Some((cid, cg)) = item.take() {
-                if is_live_clamped_cgroup_lockfree(cid) && new_by_cg.len() < new_by_cg.capacity() {
+                if is_live_clamped_cgroup_lockfree(cid) {
+                    // Never discard a live clamped archive if concurrent index
+                    // contention made pass 2 retain more entries than pass 1
+                    // reserved: abort this pruning pass cleanly (`A39-02 / B39-01`).
+                    if new_by_cg.len() >= new_by_cg.capacity() {
+                        drop(cg);
+                        drop(batch);
+                        drop(new_by_cg);
+                        return;
+                    }
+                    let g = cg.max_gen.load(Ordering::Relaxed);
+                    if g > retained_max_g {
+                        retained_max_g = g;
+                    }
                     new_by_cg.push((cid, cg));
                 } else {
                     let cg_max = cg.max_gen.load(Ordering::Relaxed);
@@ -2942,14 +2962,8 @@ fn prune_non_clamped_archives_provision_locked() {
         }
         let mut arch = WEIGHT_HIST_EVICTED_ARCHIVE.lock();
         let old = core::mem::replace(&mut arch.by_cg, new_by_cg);
-        let mut new_max = 0u64;
-        for (_, cg) in &arch.by_cg {
-            let g = cg.max_gen.load(Ordering::Relaxed);
-            if g > new_max {
-                new_max = g;
-            }
-        }
-        arch.max_gen = new_max;
+        // O(1) scalar assignment (`A39-04 / B39-04`), zero loop with IRQs off.
+        arch.max_gen = retained_max_g;
         if dropped_max_g != 0 {
             note_unarchived_weight_hist_eviction(dropped_max_g);
         }
@@ -2964,8 +2978,71 @@ pub fn hist_archive_entry_count_for_test() -> usize {
 }
 
 #[cfg(test)]
+pub fn hist_archive_has_active_for_test(cgroup_id: CgroupId) -> bool {
+    without_irqs_cgroup(|| {
+        let arch = WEIGHT_HIST_EVICTED_ARCHIVE.lock();
+        arch.by_cg
+            .binary_search_by_key(&cgroup_id, |&(id, _)| id)
+            .ok()
+            .is_some_and(|idx| arch.by_cg[idx].1.active_chunks.load(Ordering::Relaxed) > 0)
+    })
+}
+
+#[cfg(test)]
 pub fn pub_mono_archive_empty_for_test() -> bool {
     without_irqs_cgroup(|| WEIGHT_PUB_MONO_EVICTED_ARCHIVE.lock().buckets.is_none())
+}
+
+#[cfg(test)]
+pub fn with_weight_archive_reservation_pin_for_test<R>(f: impl FnOnce() -> R) -> R {
+    let _pin = WeightArchiveReservationGuard::acquire();
+    f()
+}
+
+#[cfg(test)]
+pub fn prune_non_clamped_archives_with_pass2_odd_seq_for_test() {
+    extern crate std;
+    let _prov = WEIGHT_ARCHIVE_PROVISION_LOCK.lock();
+    struct Pass2OddGuard(Option<u64>);
+    impl Drop for Pass2OddGuard {
+        fn drop(&mut self) {
+            if let Some(s) = self.0.take() {
+                WEIGHT_HIST_INDEX_SEQ.store(s.wrapping_add(2), Ordering::Release);
+            }
+        }
+    }
+    let mut odd_guard = Pass2OddGuard(None);
+    prune_non_clamped_archives_provision_locked_with_hook(|| {
+        let s = WEIGHT_HIST_INDEX_SEQ.load(Ordering::Acquire);
+        WEIGHT_HIST_INDEX_SEQ.store(s.wrapping_add(1), Ordering::Release);
+        core::sync::atomic::fence(Ordering::Release);
+        odd_guard.0 = Some(s);
+    });
+    drop(odd_guard);
+}
+
+#[cfg(test)]
+pub fn with_brief_hist_archive_lock_contention_for_test<R>(
+    hold_ms: u64,
+    f: impl FnOnce() -> R,
+) -> R {
+    extern crate std;
+    let (tx, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _guard = WEIGHT_HIST_EVICTED_ARCHIVE.lock();
+        let _ = tx.send(());
+        std::thread::sleep(std::time::Duration::from_millis(hold_ms));
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("bg hist archive locker ready");
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    handle
+        .join()
+        .expect("bg hist archive locker must not panic");
+    match res {
+        Ok(v) => v,
+        Err(p) => std::panic::resume_unwind(p),
+    }
 }
 
 /// Reclaim backing storage from cleared/stale archives in process context (IRQs
@@ -5096,6 +5173,12 @@ fn collect_weight_transitions_from_slot(
         if max_slot_retries != 0 && attempts >= max_slot_retries {
             return Err(());
         }
+        if max_slot_retries == 0
+            && is_test_artificial_odd_seq_held_on_current_thread()
+            && attempts >= 16
+        {
+            return Err(());
+        }
         attempts += 1;
         let s1 = slot.seq.load(Ordering::Acquire);
         if (s1 & 1) != 0 {
@@ -5482,6 +5565,12 @@ fn read_weight_transition_scale_from_slot(
     let mut attempts = 0usize;
     loop {
         if max_slot_retries != 0 && attempts >= max_slot_retries {
+            return Err(());
+        }
+        if max_slot_retries == 0
+            && is_test_artificial_odd_seq_held_on_current_thread()
+            && attempts >= 16
+        {
             return Err(());
         }
         attempts += 1;

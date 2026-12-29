@@ -960,14 +960,8 @@ mod modern_syscall_tests {
             saved_any,
         };
 
-        let pid = {
-            let mut table = PROCESS_TABLE.lock();
-            let idx = table.len().max(129);
-            while table.len() <= idx {
-                table.try_push(None).expect("reserve table slot");
-            }
-            idx
-        };
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        fixture.pid = Some(pid);
         let pcb = Process::try_new_pcb(
             pid,
             0,
@@ -985,11 +979,11 @@ mod modern_syscall_tests {
             proc.rseq_preempt_seq = 1;
             proc.rseq_handled_preempt_seq = 1;
         }
-        {
+        let prev_placeholder = {
             let mut table = PROCESS_TABLE.lock();
-            table[pid] = Some(pcb);
-        }
-        fixture.pid = Some(pid);
+            table[pid].replace(pcb)
+        };
+        drop(prev_placeholder);
 
         let run_uncontended = |rip: u64| {
             crate::retry_hosted_contention(|| match try_rseq_on_irq_return_detailed(pid, rip) {
