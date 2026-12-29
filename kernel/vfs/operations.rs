@@ -28069,7 +28069,7 @@ impl Vfs {
         match fs_type {
             "ramfs" => 0x8584_58f6,
             "tmpfs" => 0x0102_1994,
-            "hugetlbfs" => 0x9584_58f6,
+            "hugetlbfs" => u64::from(crate::hugetlbfs::HUGETLBFS_MAGIC),
             "ext2" | "ext4" => 0xef53,
             "vfat" | "fat32" | "msdos" => 0x4d44,
             "squashfs" => u64::from(crate::squashfs::SQUASHFS_MAGIC),
@@ -37878,6 +37878,90 @@ mod tests {
             .expect("umount /rec_src/nested");
         vfs.umount2_syscall_with_context("/rec_src", 0, true, Some(root_ctx()))
             .expect("umount /rec_src");
+    }
+
+    #[cfg(feature = "host_harness")]
+    #[test]
+    fn hugetlbfs_statfs_fstatfs_and_statmount_agree() {
+        use kernel_core::process::{self, Process, ProcessArc, ProcessNameSnapshot, ProcessState};
+
+        struct Caller {
+            pid: kernel_core::ProcessId,
+            previous: Option<kernel_core::ProcessId>,
+            task: ProcessArc,
+        }
+        impl Drop for Caller {
+            fn drop(&mut self) {
+                process::set_current_pid(self.previous);
+                process::remove_process_for_test(self.pid, &self.task);
+            }
+        }
+
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        let vfs = fixture();
+        let [pid] = process::reserve_test_pids();
+        let name = ProcessNameSnapshot::from_parts("hugetlb-stat", "");
+        let task = Process::try_new_pcb(pid, 1, name, 120).unwrap();
+        let root = vfs.trusted_context(&ROOT_MNT_NAMESPACE).unwrap().fs;
+        {
+            let mut pcb = task.lock();
+            pcb.state = ProcessState::Running;
+            pcb.fs.replace(root);
+        }
+        let caller = Caller {
+            pid,
+            previous: kernel_core::current_pid(),
+            task,
+        };
+        process::insert_process_for_test(pid, Arc::clone(&caller.task));
+        process::set_current_pid(Some(pid));
+
+        const MS_NOSUID: u64 = 2;
+        const STATMOUNT_SB_BASIC: u64 = 1;
+        let mut previous_id = None;
+        for (path, option, bytes) in [
+            ("/huge2m", "pagesize=2M", 1 << 21),
+            ("/huge1g", "pagesize=1G", 1 << 30),
+        ] {
+            vfs.create_trusted(path, FileMode::directory(0o755))
+                .unwrap();
+            vfs.mount_syscall_with_context(
+                Some("none"),
+                path,
+                Some("hugetlbfs"),
+                MS_NOSUID,
+                Some(option),
+                true,
+                Some(context_at(&vfs, "/", "/", 0)),
+            )
+            .unwrap();
+            let mount = lookup(&vfs, path, &context_at(&vfs, "/", "/", 0))
+                .unwrap()
+                .mount;
+            let id = mount.fs.fs_id();
+            assert_ne!(previous_id, Some(id));
+            previous_id = Some(id);
+
+            // A directory descriptor exercises fstatfs without allocating a huge page.
+            let dir = vfs
+                .open_trusted(path, OpenFlags::new(OpenFlags::O_RDONLY), 0)
+                .unwrap();
+            let fd = caller.task.lock().allocate_fd(dir).unwrap();
+            let mut header = [0u8; 512];
+            vfs.statmount_ns(mount.id, STATMOUNT_SB_BASIC, &mut header)
+                .unwrap();
+            let magic = u64::from_ne_bytes(header[24..32].try_into().unwrap());
+            assert_eq!(magic, 0x9584_58f6);
+            for stats in [vfs.statfs_path(path).unwrap(), vfs.fstatfs(fd).unwrap()] {
+                assert_eq!(stats.f_type, magic as i64);
+                assert_eq!((stats.f_bsize, stats.f_frsize), (bytes, bytes));
+                assert_eq!(stats.f_fsid, [id as i32, (id >> 32) as i32]);
+                assert_eq!(stats.f_flags, mount.statfs_flags());
+                assert_eq!(stats.f_namelen, 255);
+                assert_eq!((stats.f_blocks, stats.f_bfree, stats.f_bavail), (0, 0, 0));
+                assert_eq!((stats.f_files, stats.f_ffree), (0, 0));
+            }
+        }
     }
 
     #[test]
