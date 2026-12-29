@@ -9811,15 +9811,33 @@ static EXEC_ACCT_SLOTS: [ExecAcctStorage; PROCESS_ARC_CHARGE_SLOTS] =
 /// Out-of-line per-task KCOV coverage storage in `.bss`, indexed by the same
 /// uniquely owned `ExecAcctSlot(u16)` index as `EXEC_ACCT_SLOTS` so
 /// `size_of::<Process>() <= 3776` holds even under `--features kcov`
-/// (`build-syz-kcov`). Kept in a separate array from `EXEC_ACCT_SLOTS` so
-/// `&mut ExecAcctExt` accounting mutations NEVER alias a live lock-free
+/// (`build-syz-kcov`). Uses an all-zeros `installed: false` +
+/// `MaybeUninit::zeroed()` representation so the array lives strictly in `.bss`
+/// (0 bytes in `.data`), and lives in a separate array from `EXEC_ACCT_SLOTS`
+/// so `&mut ExecAcctExt` accounting mutations NEVER alias a live lock-free
 /// `try_with_current_kcov` pointer into `TaskKcovState::buffer`.
 #[cfg(feature = "kcov")]
-struct KcovSlotStorage(core::cell::UnsafeCell<Option<TaskKcovState>>);
+struct KcovSlotInner {
+    installed: bool,
+    state: core::mem::MaybeUninit<TaskKcovState>,
+}
+
+#[cfg(feature = "kcov")]
+impl KcovSlotInner {
+    const fn empty() -> Self {
+        Self {
+            installed: false,
+            state: core::mem::MaybeUninit::zeroed(),
+        }
+    }
+}
+
+#[cfg(feature = "kcov")]
+struct KcovSlotStorage(core::cell::UnsafeCell<KcovSlotInner>);
 
 // SAFETY: Each slot `i` whose bit is set in `EXEC_ACCT_BANKS[i / 64]` is
-// uniquely owned by one live `ExecAcctSlot(i)`. Once installed (`None -> Some`),
-// the slot is immutable and accessed only via shared `&Mutex<CoverageBuffer>`
+// uniquely owned by one live `ExecAcctSlot(i)`. Once installed (`false -> true`),
+// `state` is immutable and accessed only via shared `&Mutex<CoverageBuffer>`
 // pointers until recycle or drop (when `on_cpu == false` and no CPU holds its
 // switch token).
 #[cfg(feature = "kcov")]
@@ -9827,7 +9845,20 @@ unsafe impl Sync for KcovSlotStorage {}
 
 #[cfg(feature = "kcov")]
 static KCOV_TASK_SLOTS: [KcovSlotStorage; PROCESS_ARC_CHARGE_SLOTS] =
-    [const { KcovSlotStorage(core::cell::UnsafeCell::new(None)) }; PROCESS_ARC_CHARGE_SLOTS];
+    [const { KcovSlotStorage(core::cell::UnsafeCell::new(KcovSlotInner::empty())) };
+        PROCESS_ARC_CHARGE_SLOTS];
+
+#[cfg(feature = "kcov")]
+#[inline]
+unsafe fn clear_kcov_slot_at(index: usize) {
+    let inner = unsafe { &mut *KCOV_TASK_SLOTS[index].0.get() };
+    if inner.installed {
+        inner.installed = false;
+        unsafe {
+            inner.state.assume_init_drop();
+        }
+    }
+}
 
 /// Uniquely owned 2-byte handle to an out-of-line [`ExecAcctExt`] slot in `.bss`.
 #[derive(Debug)]
@@ -9853,7 +9884,7 @@ impl ExecAcctSlot {
                     *EXEC_ACCT_SLOTS[index].0.get() = ExecAcctExt::zeroed();
                     #[cfg(feature = "kcov")]
                     {
-                        *KCOV_TASK_SLOTS[index].0.get() = None;
+                        clear_kcov_slot_at(index);
                     }
                 }
                 return Ok(Self(index as u16));
@@ -9887,7 +9918,7 @@ impl Drop for ExecAcctSlot {
             slot.reset();
             #[cfg(feature = "kcov")]
             {
-                *KCOV_TASK_SLOTS[index].0.get() = None;
+                clear_kcov_slot_at(index);
             }
         }
         with_irq_safe_lock(&EXEC_ACCT_BANKS[index / 64], |occupied| {
@@ -14136,11 +14167,16 @@ impl Process {
     #[inline]
     pub(crate) fn task_kcov_ref(&self) -> Option<&TaskKcovState> {
         // SAFETY: `self.exec_ext_slot` uniquely owns this index in
-        // `KCOV_TASK_SLOTS`. Once installed (`None -> Some`), the slot is never
-        // mutated again until recycle/drop (when `on_cpu == false` and no CPU
-        // holds its switch token), so reading a shared reference never aliases
-        // any `&mut`.
-        unsafe { (&*KCOV_TASK_SLOTS[self.exec_ext_slot.0 as usize].0.get()).as_ref() }
+        // `KCOV_TASK_SLOTS`. Once installed (`installed == true`), `state` is
+        // never mutated again until recycle/drop (when `on_cpu == false` and no
+        // CPU holds its switch token), so reading a shared reference never
+        // aliases any `&mut`.
+        let inner = unsafe { &*KCOV_TASK_SLOTS[self.exec_ext_slot.0 as usize].0.get() };
+        if inner.installed {
+            Some(unsafe { inner.state.assume_init_ref() })
+        } else {
+            None
+        }
     }
 
     #[cfg(feature = "kcov")]
@@ -14164,11 +14200,13 @@ impl Process {
             return Err(state);
         }
         let idx = self.exec_ext_slot.0 as usize;
-        // SAFETY: `&mut self` holds exclusive PCB ownership, the slot is
-        // currently `None` (so no live KCOV token points into it), and
+        // SAFETY: `&mut self` holds exclusive PCB ownership, `installed` is
+        // currently `false` (so no live KCOV token points into it), and
         // `KCOV_TASK_SLOTS` is disjoint from `EXEC_ACCT_SLOTS`.
         unsafe {
-            *KCOV_TASK_SLOTS[idx].0.get() = Some(state);
+            let inner = &mut *KCOV_TASK_SLOTS[idx].0.get();
+            inner.state.write(state);
+            inner.installed = true;
         }
         Ok(task_kcov_switch_token(self))
     }
@@ -14180,7 +14218,7 @@ impl Process {
         // SAFETY: Called only while recycling a reaped Zombie (`on_cpu == false`)
         // when no CPU holds a KCOV switch token for this task.
         unsafe {
-            *KCOV_TASK_SLOTS[idx].0.get() = None;
+            clear_kcov_slot_at(idx);
         }
     }
 
@@ -19992,10 +20030,9 @@ fn try_pin_kcov_publication_context() -> Option<cpu_local::CurrentCpuPin> {
 pub fn task_kcov_switch_token(proc: &Process) -> usize {
     #[cfg(feature = "kcov")]
     {
-        return proc
-            .task_kcov_ref()
+        proc.task_kcov_ref()
             .map(|state| &state.buffer as *const Mutex<coverage::CoverageBuffer> as usize)
-            .unwrap_or(0);
+            .unwrap_or(0)
     }
 
     #[cfg(not(feature = "kcov"))]
@@ -20079,8 +20116,10 @@ pub fn record_kcov_edge_for_current(edge_id: u32) {
 mod kcov_task_tests {
     use super::*;
 
-    fn class_snapshots() -> [mm::HeapAdmissionSnapshot; mm::HEAP_CLASS_COUNT] {
-        core::array::from_fn(|index| mm::heap_class_snapshot(HeapClass::ALL[index]))
+    fn owner_class_snapshots(
+        owner: &mm::heap_admission::HeapOwner,
+    ) -> [usize; mm::HEAP_CLASS_COUNT] {
+        core::array::from_fn(|index| owner.class_used_bytes(HeapClass::ALL[index]))
     }
 
     #[test]
@@ -20095,6 +20134,20 @@ mod kcov_task_tests {
         // baseline rather than mistaking one-time global setup for a leak.
         let root_mount_namespace = crate::mount_namespace::ROOT_MNT_NAMESPACE.clone();
         drop(root_mount_namespace);
+        // Bind a thread-private `HeapOwner` so parallel hosted tests allocating
+        // unrelated classes (e.g. `CoreProcess`) cannot perturb per-class KCOV
+        // accounting and teardown leak assertions (`C55-M1`).
+        let kcov_owner =
+            mm::heap_admission::HeapOwner::try_new_for_uid(0x4b43_4f56).expect("kcov heap owner");
+        struct KcovOwnerGuard;
+        impl Drop for KcovOwnerGuard {
+            fn drop(&mut self) {
+                mm::heap_admission::set_current_owner(None);
+            }
+        }
+        mm::heap_admission::set_current_owner(Some(Arc::clone(&kcov_owner)));
+        let _kcov_owner_guard = KcovOwnerGuard;
+
         // static token storage is capacity-bounded even if a future
         // topology admission bug presents an invalid logical CPU ID.
         assert!(current_kcov_slot(0).is_some());
@@ -20102,7 +20155,8 @@ mod kcov_task_tests {
         assert!(current_kcov_slot(cpu_local::MAX_CPUS).is_none());
         assert!(current_kcov_slot(usize::MAX).is_none());
 
-        let baseline = class_snapshots();
+        let baseline = owner_class_snapshots(&kcov_owner);
+        let global_cov_baseline = mm::heap_class_snapshot(HeapClass::Coverage);
         let parent = Mutex::new(Process::new(
             0x4b43_4f56,
             1,
@@ -20112,7 +20166,8 @@ mod kcov_task_tests {
         // Process construction owns normal process/name allocations.  Capture
         // the KCOV-installation baseline only after those are established so
         // the following class-isolation assertion measures the bitmap alone.
-        let pre_kcov_install = class_snapshots();
+        let pre_kcov_install = owner_class_snapshots(&kcov_owner);
+        let pre_kcov_global_cov = mm::heap_class_snapshot(HeapClass::Coverage);
         let parent_state = TaskKcovState::try_new(17).expect("parent KCOV allocation");
         let parent_charge = parent_state._bitmap_charge.bytes();
         let parent_token = parent
@@ -20120,17 +20175,19 @@ mod kcov_task_tests {
             .install_task_kcov(parent_state)
             .expect("first parent KCOV install");
 
-        let installed = class_snapshots();
+        let installed = owner_class_snapshots(&kcov_owner);
+        let installed_global_cov = mm::heap_class_snapshot(HeapClass::Coverage);
+        assert_eq!(
+            installed_global_cov.committed_bytes,
+            pre_kcov_global_cov.committed_bytes + parent_charge
+        );
+        assert_eq!(
+            installed_global_cov.reserved_bytes,
+            pre_kcov_global_cov.reserved_bytes
+        );
         for (index, class) in HeapClass::ALL.into_iter().enumerate() {
             if class == HeapClass::Coverage {
-                assert_eq!(
-                    installed[index].committed_bytes,
-                    pre_kcov_install[index].committed_bytes + parent_charge
-                );
-                assert_eq!(
-                    installed[index].reserved_bytes,
-                    pre_kcov_install[index].reserved_bytes
-                );
+                assert_eq!(installed[index], pre_kcov_install[index] + parent_charge);
             } else {
                 assert_eq!(
                     installed[index], pre_kcov_install[index],
@@ -20378,10 +20435,17 @@ mod kcov_task_tests {
         drop(child);
         drop(parent);
         assert_eq!(
-            class_snapshots(),
+            owner_class_snapshots(&kcov_owner),
             baseline,
             "KCOV teardown leaked admission"
         );
+        assert_eq!(
+            mm::heap_class_snapshot(HeapClass::Coverage),
+            global_cov_baseline,
+            "KCOV teardown leaked global Coverage admission"
+        );
+        drop(_kcov_owner_guard);
+        drop(kcov_owner);
 
         // Exhaust only the dedicated Coverage class. Failure must neither
         // allocate/publish state nor perturb the already-full snapshot.
@@ -48275,8 +48339,32 @@ mod cap_clone_reconcile_tests {
         drop(rel);
         assert_eq!(nproc_count_for((ns_id, 454_002)), 0);
 
+        #[cfg(feature = "kcov")]
+        let kcov_owner_cov_before = {
+            let before = parent_owner.class_used_bytes(HeapClass::Coverage);
+            let kstate = TaskKcovState::try_new(17).expect("recycle src KCOV");
+            let kcharge = kstate._bitmap_charge.bytes();
+            let ktok = pcb
+                .lock()
+                .install_task_kcov(kstate)
+                .expect("install KCOV on recycle src");
+            assert_ne!(ktok, 0);
+            assert!(pcb.lock().task_kcov_initialized());
+            assert_eq!(
+                parent_owner.class_used_bytes(HeapClass::Coverage),
+                before + kcharge
+            );
+            before
+        };
+
         let empty_fds = AdmittedMap::new(HeapClass::CoreProcess);
         try_recycle_reaped_pcb(pcb, empty_fds);
+        #[cfg(feature = "kcov")]
+        assert_eq!(
+            parent_owner.class_used_bytes(HeapClass::Coverage),
+            kcov_owner_cov_before,
+            "C55-m2: try_recycle_reaped_pcb must clear out-of-line KCOV slot and release its Coverage charge"
+        );
         let popped = try_pop_recycled_pcb_for_fork(
             9975,
             1,
@@ -48291,6 +48379,18 @@ mod cap_clone_reconcile_tests {
         );
         {
             let p = popped.lock();
+            #[cfg(feature = "kcov")]
+            {
+                assert!(
+                    !p.task_kcov_initialized(),
+                    "C55-m2: reused recycled PCB must start with empty KCOV slot"
+                );
+                assert_eq!(
+                    task_kcov_switch_token(&p),
+                    0,
+                    "C55-m2: reused recycled PCB must expose a zero KCOV switch token"
+                );
+            }
             assert_eq!(p.nproc_kind(), NPROC_KIND_UNCHARGED);
             assert_eq!(p.nproc_data, 0);
             assert!(!p.nproc_exceeded());
@@ -48302,6 +48402,21 @@ mod cap_clone_reconcile_tests {
             assert_eq!(state.live_tasks, 0);
             assert_eq!(state.pending_tasks, 0);
             assert!(state.last_uid_transition().is_none());
+        }
+        #[cfg(feature = "kcov")]
+        {
+            let fresh_kcov = TaskKcovState::try_new(17).expect("fresh KCOV on recycled PCB");
+            let fresh_charge = fresh_kcov._bitmap_charge.bytes();
+            let fresh_tok = popped
+                .lock()
+                .install_task_kcov(fresh_kcov)
+                .expect("C55-m2: fresh KCOV install must succeed on reused recycled PCB");
+            assert_ne!(fresh_tok, 0);
+            assert!(popped.lock().task_kcov_initialized());
+            assert_eq!(
+                parent_owner.class_used_bytes(HeapClass::Coverage),
+                kcov_owner_cov_before + fresh_charge
+            );
         }
         let r_fresh = NprocReservation::try_acquire_standalone(
             NprocIdentity::new(Arc::clone(&iso_ns), 454_003),
@@ -48319,6 +48434,12 @@ mod cap_clone_reconcile_tests {
         assert_eq!(nproc_committed_for((ns_id, 454_003)), 1);
         drop(popped);
         assert_eq!(nproc_count_for((ns_id, 454_003)), 0);
+        #[cfg(feature = "kcov")]
+        assert_eq!(
+            parent_owner.class_used_bytes(HeapClass::Coverage),
+            kcov_owner_cov_before,
+            "C55-m2: dropping reused PCB must release fresh out-of-line KCOV Coverage charge"
+        );
     }
 }
 
