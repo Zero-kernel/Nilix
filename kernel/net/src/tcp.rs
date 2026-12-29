@@ -1416,6 +1416,9 @@ pub struct TcpControlBlock {
     rx_ts_tracking: bool,
     /// Out-of-order receive queue (sorted by sequence number)
     pub(crate) ooo_queue: AdmittedVec<OooSegment>,
+    /// Left edge of the merged range containing the last accepted OOO arrival.
+    /// A hint only: draining or purging the queue can remove the range.
+    ooo_recent_start: Option<u32>,
 
     // === Flags ===
     /// FIN has been sent
@@ -2158,6 +2161,7 @@ impl TcpControlBlock {
             rx_ts_head: 0,
             rx_ts_tracking: false,
             ooo_queue: AdmittedVec::new(HeapClass::SocketPayload),
+            ooo_recent_start: None,
             fin_sent: false,
             fin_sent_time: 0,
             fin_retries: 0,
@@ -2815,6 +2819,7 @@ impl TcpControlBlock {
                     existing.fin = true;
                 }
                 self.ooo_bytes = self.ooo_bytes.saturating_add(data.len() as u32);
+                self.ooo_recent_start = Some(existing.seq);
                 return new_total as u32;
             }
         }
@@ -2989,6 +2994,12 @@ impl TcpControlBlock {
             .insert_reserved(pos, new_seg)
             .expect("R180-11 OOO merge lost reserved queue capacity");
 
+        // A duplicate within a buffered range also triggers an ACK. Only
+        // promote it after publication, and ignore data cut off by an earlier FIN.
+        if seq_lt(seq, merged_data_end) || (data.is_empty() && merged_fin_pos == Some(seq)) {
+            self.ooo_recent_start = Some(merged_start);
+        }
+
         // Correct ooo_bytes: subtract all removed segments, add the final merged one.
         // This prevents ooo_bytes from drifting upward on successive overlapping inserts,
         // which would shrink the advertised receive window to zero (DoS vector).
@@ -3117,15 +3128,10 @@ impl TcpControlBlock {
 
     /// Generate SACK blocks from the current OOO queue.
     ///
-    /// Returns up to `TCP_SACK_MAX_BLOCKS` blocks describing the contiguous
-    /// ranges in the OOO queue. The most recently inserted range is placed
-    /// first (RFC 2018 Section 3 recommendation), followed by earlier ranges.
-    ///
-    /// Reserve SACK block storage fallibly before the loop so
-    /// the OOO receive path returns an empty block list instead of panicking
-    /// on OOM. TCP_SACK_MAX_BLOCKS is always 4, so this is a bounded heap
-    /// reservation. Callers already handle the empty-blocks case as a plain
-    /// ACK, making silent degradation correct protocol behaviour.
+    /// RFC 2018 section 4 requires the block containing the triggering segment
+    /// first unless the cumulative ACK advanced. Resolve the hint against the
+    /// live queue so a drained range is never reported. Apply the option budget
+    /// only after promoting the range, without reordering the queue or allocating.
     pub fn generate_sack_blocks(&self) -> SackBlocks {
         let max_blocks = if self.ts_enabled {
             TCP_SACK_MAX_BLOCKS_WITH_TS
@@ -3133,7 +3139,21 @@ impl TcpControlBlock {
             TCP_SACK_MAX_BLOCKS
         };
         let mut blocks = SackBlocks::new();
-        for seg in self.ooo_queue.iter().rev().take(max_blocks) {
+        let recent = self
+            .ooo_queue
+            .iter()
+            .find(|seg| Some(seg.seq) == self.ooo_recent_start);
+        let remaining = self
+            .ooo_queue
+            .iter()
+            .rev()
+            .filter(|seg| Some(seg.seq) != self.ooo_recent_start);
+        for seg in recent
+            .into_iter()
+            .chain(remaining)
+            .filter(|seg| seq_gt(seg.seq, self.rcv_nxt))
+            .take(max_blocks)
+        {
             // FIN occupies one sequence number after the data
             // payload.  Include it in right_edge so the peer doesn't
             // unnecessarily retransmit the FIN position.
@@ -6469,6 +6489,114 @@ mod tests {
             !passive.active_open_needs_timeout(),
             "listener SYN queue is the passive child's sole timeout owner"
         );
+    }
+
+    fn sack_receiver() -> TcpControlBlock {
+        mm::publish_heap_budgets();
+        TcpControlBlock::new_client(
+            Ipv4Addr::new(10, 0, 0, 1),
+            1000,
+            Ipv4Addr::new(10, 0, 0, 2),
+            2000,
+            1,
+        )
+    }
+
+    fn sack_range(left_edge: u32, right_edge: u32) -> SackBlock {
+        SackBlock {
+            left_edge,
+            right_edge,
+        }
+    }
+
+    #[test]
+    fn sack_first_block_precedes_both_option_limits() {
+        for (ts, limit) in [(false, 4), (true, 3)] {
+            for starts in [[500, 400, 300, 200, 100], [100, 200, 400, 500, 300]] {
+                let mut tcb = sack_receiver();
+                tcb.ts_enabled = ts;
+                for (idx, seq) in starts.into_iter().enumerate() {
+                    assert_eq!(tcb.ooo_insert(seq, &[0; 4], false), 4);
+                    let blocks = tcb.generate_sack_blocks();
+                    assert_eq!(blocks.len(), (idx + 1).min(limit));
+                    assert_eq!(blocks[0], sack_range(seq, seq + 4));
+                    for (i, block) in blocks.iter().enumerate() {
+                        assert!(!blocks[..i].contains(block));
+                    }
+                    let mut wire = [0; 40];
+                    let len = write_tcp_option(&TcpOptionKind::Sack(blocks), &mut wire);
+                    assert_eq!(len, 2 + 8 * blocks.len());
+                    assert_eq!(&wire[2..6], &seq.to_be_bytes());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sack_promotes_appends_bridges_and_accepted_duplicates() {
+        let mut tcb = sack_receiver();
+        for seq in [100, 112, 300] {
+            assert_eq!(tcb.ooo_insert(seq, &[0; 4], false), 4);
+        }
+        assert_eq!(tcb.ooo_insert(104, &[0; 4], false), 8);
+        assert_eq!(tcb.generate_sack_blocks()[0], sack_range(100, 108));
+        assert_eq!(tcb.ooo_insert(300, &[0; 4], false), 4);
+        assert_eq!(tcb.generate_sack_blocks()[0], sack_range(300, 304));
+        assert_eq!(tcb.ooo_insert(108, &[0; 4], false), 16);
+        let merged = [sack_range(100, 116), sack_range(300, 304)];
+        assert_eq!(tcb.generate_sack_blocks().as_slice(), &merged);
+        assert_eq!(tcb.ooo_insert(300, &[0; 4], false), 4);
+        assert_eq!(tcb.ooo_insert(105, &[0; 2], false), 16);
+        assert_eq!(tcb.generate_sack_blocks().as_slice(), &merged);
+        assert_eq!(tcb.ooo_bytes, 20);
+    }
+
+    #[test]
+    fn sack_wraparound_preserves_priority_on_failed_insert() {
+        let mut tcb = sack_receiver();
+        tcb.rcv_nxt = u32::MAX - 32;
+        assert_eq!(tcb.ooo_insert(100, &[0; 4], false), 4);
+        assert_eq!(tcb.ooo_insert(u32::MAX - 3, &[0; 8], true), 8);
+        let expected = [sack_range(u32::MAX - 3, 5), sack_range(100, 104)];
+        assert_eq!(tcb.generate_sack_blocks().as_slice(), &expected);
+        tcb.ooo_queue.fail_next_growth_for_test();
+        assert_eq!(tcb.ooo_insert(50, &[0; 4], false), 0);
+        tcb.ooo_queue[1].data.fail_next_growth_for_test();
+        assert_eq!(tcb.ooo_insert(104, &[0; 4], false), 0);
+        assert_eq!(tcb.generate_sack_blocks().as_slice(), &expected);
+
+        // Bytes beyond the earlier FIN are discarded, but a duplicate of
+        // the FIN itself still belongs to the wrapped block.
+        assert_eq!(tcb.ooo_insert(100, &[0; 4], false), 4);
+        assert_eq!(tcb.ooo_insert(4, &[0; 4], false), 8);
+        assert_eq!(tcb.generate_sack_blocks()[0], sack_range(100, 104));
+        assert_eq!(tcb.ooo_insert(4, &[], true), 8);
+        assert_eq!(tcb.generate_sack_blocks().as_slice(), &expected);
+    }
+
+    #[test]
+    fn sack_advancing_ack_omits_drained_and_purged_ranges() {
+        let mut tcb = sack_receiver();
+        assert_eq!(tcb.ooo_insert(300, &[0; 4], false), 4);
+        assert_eq!(tcb.ooo_insert(200, &[0; 4], true), 4);
+        assert_eq!(tcb.ooo_insert(100, &[0; 4], false), 4);
+        // Even if reassembly stalls, never report a block covering the ACK.
+        tcb.rcv_nxt = 101;
+        tcb.recv_buffer.fail_next_growth_for_test();
+        assert_eq!(tcb.ooo_drain_contiguous(), 0);
+        let stalled = tcb.generate_sack_blocks();
+        assert_eq!(stalled.len(), 2);
+        assert!(!stalled.contains(&sack_range(100, 104)));
+        assert_eq!(tcb.ooo_drain_contiguous(), 3);
+        assert_eq!(tcb.rcv_nxt, 104);
+        let blocks = tcb.generate_sack_blocks();
+        assert_eq!(blocks.len(), 2);
+        assert!(blocks.contains(&sack_range(200, 205)));
+        assert!(blocks.contains(&sack_range(300, 304)));
+        tcb.rcv_nxt = 200;
+        assert_eq!(tcb.ooo_drain_contiguous(), 4);
+        assert_eq!(tcb.rcv_nxt, 205);
+        assert!(tcb.generate_sack_blocks().is_empty());
     }
 
     #[test]
