@@ -4292,7 +4292,11 @@ pub fn record_deferred_dequeue_lag_locked(
         //   folds `oldest` losslessly into O(1) `dual_carry_*`!
         if can_spin_pub {
             #[cfg(test)]
-            SMP_EPOCH_EXHAUST_SPIN_OBSERVED.fetch_add(1, AtomicOrdering::Release);
+            let _ = SMP_EPOCH_EXHAUST_SPIN_OBSERVED.fetch_update(
+                AtomicOrdering::AcqRel,
+                AtomicOrdering::Relaxed,
+                |v| Some(v.saturating_add(1)),
+            );
             let _ = flush_unresolved_fair_weight_exec(proc, 1_000_000);
             if !proc.exec_ext().has_unresolved_weight_work() {
                 let v_res = proc.eevdf.vruntime;
