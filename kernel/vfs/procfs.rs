@@ -9162,6 +9162,8 @@ impl Inode for ProcSysVmDirtyInode {
     }
 }
 
+const PROC_SYS_VM_MMAP_MIN_ADDR_INO: u64 = 97;
+
 /// `/proc/sys/vm` directory inode (inode 27).
 struct ProcSysVmDirInode {
     fs_id: u64,
@@ -9211,6 +9213,12 @@ impl ProcSysVmDirInode {
             "dirty_expire_centisecs" => Ok(try_new_procfs_arc(|charge| ProcSysVmDirtyInode {
                 fs_id: self.fs_id,
                 kind: DirtySysctlKind::ExpireCentisecs,
+                _heap_charge: Some(charge),
+            })?),
+            "mmap_min_addr" => Ok(try_new_procfs_arc(|charge| ProcReadOnlyUsizeInode {
+                fs_id: self.fs_id,
+                ino: PROC_SYS_VM_MMAP_MIN_ADDR_INO,
+                getter: || kernel_core::usercopy::MMAP_MIN_ADDR,
                 _heap_charge: Some(charge),
             })?),
             _ => Err(FsError::NotFound),
@@ -9332,6 +9340,14 @@ impl Inode for ProcSysVmDirInode {
                 DirEntry {
                     name: crate::types::try_dirent_name("dirty_expire_centisecs")?,
                     ino: 78,
+                    file_type: FileType::Regular,
+                },
+            ))),
+            9 => Ok(Some((
+                10,
+                DirEntry {
+                    name: crate::types::try_dirent_name("mmap_min_addr")?,
+                    ino: PROC_SYS_VM_MMAP_MIN_ADDR_INO,
                     file_type: FileType::Regular,
                 },
             ))),
@@ -13594,6 +13610,92 @@ mod thread_listing_tests {
             assert_eq!(&buf, b"65534\n\0\0");
             assert_eq!(file.read(&mut buf), Ok(0));
         }
+    }
+
+    #[test]
+    fn proc_sys_vm_mmap_min_addr_lookup_and_readdir() {
+        let _serial = TEST_LOCK.lock();
+        let fs: Arc<dyn FileSystem> = ProcFs::try_new().expect("procfs");
+        let sys = fs.lookup(&fs.root_inode(), "sys").expect("sys");
+        let vm = fs.lookup(&sys, "vm").expect("sys/vm");
+        let inode = fs.lookup(&vm, "mmap_min_addr").expect("mmap_min_addr");
+        let stat = inode.stat().expect("stat mmap_min_addr");
+        assert_eq!(inode.ino(), 97);
+        assert_eq!((stat.dev, stat.ino), (fs.fs_id(), inode.ino()));
+        assert!(stat.mode.is_file());
+        assert_eq!((stat.mode.perm, stat.uid, stat.gid), (0o444, 0, 0));
+
+        // The component cache bypasses dynamic filesystems like procfs.
+        let again = crate::cache::lookup_cached(&fs, &vm, "mmap_min_addr").expect("lookup again");
+        assert_eq!((again.fs_id(), again.ino()), (stat.dev, stat.ino));
+        assert!(matches!(
+            fs.lookup(&vm, "mmap_min_addr_extra"),
+            Err(FsError::NotFound)
+        ));
+
+        let mut offset = 0;
+        let mut found = 0;
+        while let Some((next, entry)) = vm.readdir(offset).expect("readdir sys/vm") {
+            assert_eq!(next, offset + 1);
+            if entry.name == "mmap_min_addr" {
+                assert_eq!(offset, 9);
+                assert_eq!(entry.ino, stat.ino);
+                assert_eq!(entry.file_type, FileType::Regular);
+                found += 1;
+            } else {
+                assert_ne!(entry.ino, stat.ino);
+            }
+            offset = next;
+        }
+        assert_eq!(found, 1);
+    }
+
+    #[test]
+    fn proc_sys_vm_mmap_min_addr_is_read_only_and_tracks_the_mapping_floor() {
+        let _serial = TEST_LOCK.lock();
+        let fs: Arc<dyn FileSystem> = ProcFs::try_new().expect("procfs");
+        let sys = fs.lookup(&fs.root_inode(), "sys").expect("sys");
+        let vm = fs.lookup(&sys, "vm").expect("sys/vm");
+        let inode = fs.lookup(&vm, "mmap_min_addr").expect("mmap_min_addr");
+        let expected = alloc::format!("{}\n", kernel_core::usercopy::MMAP_MIN_ADDR);
+        let prepare = || {
+            PreparedFileHandle::try_new()
+                .expect("prepare file handle")
+                .bind_filesystem(fs.clone())
+        };
+        for flags in [
+            OpenFlags::O_WRONLY,
+            OpenFlags::O_RDWR,
+            OpenFlags::O_WRONLY | OpenFlags::O_TRUNC,
+        ] {
+            assert!(matches!(
+                inode.clone().open(OpenFlags(flags), prepare()),
+                Err(FsError::PermDenied)
+            ));
+        }
+        assert!(inode.write_at(0, b"0\n").is_err());
+        assert!(inode.truncate(0).is_err());
+        assert_eq!(read_all(&inode), expected);
+
+        let fd = inode
+            .clone()
+            .open(OpenFlags(OpenFlags::O_RDONLY), prepare())
+            .expect("open mmap_min_addr");
+        let file = fd
+            .as_any()
+            .downcast_ref::<crate::traits::FileHandle>()
+            .expect("vfs file handle");
+        assert_eq!(file.write(b"0\n"), Err(FsError::BadFd));
+        let mut buf = [0u8; 2];
+        for chunk in expected.as_bytes().chunks(buf.len()) {
+            assert_eq!(file.read(&mut buf), Ok(chunk.len()));
+            assert_eq!(&buf[..chunk.len()], chunk);
+        }
+        assert_eq!(file.read(&mut buf), Ok(0));
+        assert_eq!(inode.read_at(1, &mut buf[..1]), Ok(1));
+        assert_eq!(buf[0], expected.as_bytes()[1]);
+        assert_eq!(inode.read_at(expected.len() as u64, &mut buf), Ok(0));
+        assert_eq!(inode.read_at(u64::MAX, &mut buf), Ok(0));
     }
 
     #[test]
