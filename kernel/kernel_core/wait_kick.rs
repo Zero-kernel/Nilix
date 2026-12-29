@@ -48,6 +48,9 @@
 
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
+/// BSP runtime probe and its hosted timing model.
+pub mod probe;
+
 /// Minimum non-zero adaptive pre-halt poll window in TSC cycles (~8–10 us).
 pub const HALT_POLL_MIN_CYCLES: u64 = 24_000;
 /// Maximum adaptive pre-halt poll window in TSC cycles (~250–300 us, matching
@@ -389,6 +392,15 @@ impl<const CPUS: usize> WaitKicks<CPUS> {
             // Statistics only; wrap is harmless. lint-fetch-add: allow
             pick(&counters.0).fetch_add(1, Ordering::Relaxed);
         }
+    }
+
+    /// Halted-CPU IPIs sent by this sender's pending flushes. Like `stats`,
+    /// this is a wrapping statistic, never a synchronization primitive.
+    #[inline]
+    pub fn flush_kicks_from(&self, sender: usize) -> u64 {
+        self.counters
+            .get(sender)
+            .map_or(0, |line| line.0.kicks.load(Ordering::Relaxed))
     }
 
     pub fn stats(&self) -> WaitStats {
@@ -1483,6 +1495,20 @@ mod tests {
 
     use super::*;
     use std::vec::Vec;
+
+    #[test]
+    fn wait_kick_probe_counts_only_the_senders_halted_flushes() {
+        let kicks = WaitKicks::<4>::new();
+        kicks.count(0, |c| &c.kicks);
+        let before = kicks.flush_kicks_from(0);
+        kicks.count(1, |c| &c.kicks);
+        kicks.count(0, |c| &c.targeted);
+        assert_eq!(kicks.flush_kicks_from(0), before);
+        kicks.count(0, |c| &c.kicks);
+        assert_eq!(kicks.flush_kicks_from(0).wrapping_sub(before), 1);
+        assert_eq!(kicks.stats().kicks, 3);
+        assert_eq!(kicks.flush_kicks_from(4), 0);
+    }
 
     #[test]
     fn wait_kick_publish_moves_sequence_and_records_halted_queues_only() {

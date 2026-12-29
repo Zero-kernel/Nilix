@@ -2056,21 +2056,37 @@ impl WaitKickHaltedCpuTest {
     /// slow without saying anything about the kick.
     const ATTEMPTS: usize = 3;
 
-    fn wait_for(what: &str, mut done: impl FnMut() -> bool) -> Result<u64, String> {
-        let start = kernel_core::time::read_tsc();
+    #[inline]
+    fn timestamp() -> u64 {
+        // The ordered clock fences prior loads in hardware. Keep the compiler
+        // from moving probe loads across its `nomem` assembly as well.
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        let at = kernel_core::time::read_tsc_ordered();
+        core::sync::atomic::compiler_fence(Ordering::SeqCst);
+        at
+    }
+
+    fn wait_until(mut done: impl FnMut() -> bool) -> Option<u64> {
+        let start = Self::timestamp();
         loop {
             if done() {
-                return Ok(kernel_core::time::read_tsc());
+                return Some(Self::timestamp());
             }
             if kernel_core::time::read_tsc().saturating_sub(start) > Self::WAIT_TSC {
-                return Err(alloc::format!("{} within the wait", what));
+                return None;
             }
             spin_loop();
         }
     }
 
+    fn wait_for(what: &str, done: impl FnMut() -> bool) -> Result<u64, String> {
+        Self::wait_until(done).ok_or_else(|| alloc::format!("{} within the wait", what))
+    }
+
     fn probe(this: usize, target: usize) -> Result<(), String> {
-        use kernel_core::wait_kick::{flush_wake_kicks, kicks, note_ready_on, stats};
+        use kernel_core::process::cpu_ipi_counters;
+        use kernel_core::wait_kick::probe::{measure, Sample};
+        use kernel_core::wait_kick::{flush_wake_kicks, kicks, note_ready_on};
         let kicks = kicks();
         // Kicks this CPU recorded during boot are not part of the probe.
         flush_wake_kicks();
@@ -2091,46 +2107,41 @@ impl WaitKickHaltedCpuTest {
             last = at;
         }
 
-        let mut slowest = 0u64;
-        for _ in 0..Self::ATTEMPTS {
-            Self::wait_for("the other CPU did not halt again", || {
-                kicks.is_halted(target)
-            })?;
-            let before = stats();
-            let handled = kernel_core::process::cpu_ipi_counters(target).1;
+        let mut samples = [Sample::HaltTimeout; Self::ATTEMPTS];
+        let mut attempted = 0;
+        for sample in &mut samples {
+            attempted += 1;
+            if Self::wait_until(|| kicks.is_halted(target)).is_none() {
+                break;
+            }
+            // With BSP interrupts masked and no tasks admitted, only this
+            // flush can advance the BSP's counter. Other CPUs are irrelevant.
+            let before = kicks.flush_kicks_from(this);
+            let handled = cpu_ipi_counters(target).1;
             let exits = kicks.halt_exits(target);
+            let exited = || kicks.halt_exits(target) > exits;
             note_ready_on(target);
-            let start = kernel_core::time::read_tsc();
-            flush_wake_kicks();
-            let kicked = stats().kicks.saturating_sub(before.kicks);
-            if kicked == 0 && kicks.halt_exits(target) != exits {
-                // A tick ended the halt before the wake or the flush.
-                continue;
-            }
-            if kicked != 1 {
-                return Err(alloc::format!(
-                    "{} kicks sent for one wake, expected 1",
-                    kicked
-                ));
-            }
-            let woke = Self::wait_for("the kick did not end the halt", || {
-                kicks.halt_exits(target) > exits
-            })?;
-            Self::wait_for("the other CPU handled no IPI", || {
-                kernel_core::process::cpu_ipi_counters(target).1 > handled
-            })?;
-            let latency = woke.saturating_sub(start);
-            if latency.saturating_mul(2) < tick {
+            *sample = measure(
+                Self::timestamp,
+                flush_wake_kicks,
+                exited,
+                || Self::wait_until(exited),
+                || kicks.flush_kicks_from(this).wrapping_sub(before),
+                || Self::wait_until(|| cpu_ipi_counters(target).1 > handled).is_some(),
+            );
+            if sample.within_half_tick(tick) {
                 return Ok(());
             }
-            slowest = slowest.max(latency);
+            if !matches!(sample, Sample::Latency(_) | Sample::NoKickAfterExit) {
+                break;
+            }
         }
         Err(alloc::format!(
-            "CPU {} woke {} TSC cycles after the kick from CPU {}; its idle interval is {}",
-            target,
-            slowest,
+            "CPU {} -> CPU {}: idle tick {} TSC cycles, wake attempts {:?}",
             this,
-            tick
+            target,
+            tick,
+            &samples[..attempted]
         ))
     }
 }
