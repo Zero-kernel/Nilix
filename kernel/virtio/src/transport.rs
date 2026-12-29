@@ -376,6 +376,24 @@ impl VirtioTransport {
         }
     }
 
+    /// Read the transport configuration generation counter (VirtIO 1.2 §2.5.1).
+    ///
+    /// Callers reading multi-field or >32-bit device configuration values must
+    /// sample this before and after reading the fields and retry if it changed.
+    ///
+    /// # Safety
+    /// Caller must ensure the transport is initialized and its registers are mapped.
+    pub unsafe fn config_generation(&self) -> u8 {
+        match self {
+            VirtioTransport::Mmio(t) => {
+                (read_volatile(t.base.add(mmio::CONFIG_GENERATION) as *const u32) & 0xFF) as u8
+            }
+            VirtioTransport::Pci(t) => {
+                read_volatile(core::ptr::addr_of!((*t.common_cfg).config_generation))
+            }
+        }
+    }
+
     /// Read raw bytes from the device-specific configuration region.
     ///
     /// Bounded against the validated device-config window. Previously this

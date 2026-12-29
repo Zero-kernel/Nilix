@@ -1174,9 +1174,9 @@ impl Inode for ProcThreadSelfSymlink {
         if validate_proc_identity(&self.identity).is_none() {
             return Err(FsError::PermDenied);
         }
-        pid_dir_readdir(
+        task_dir_readdir(
             task_tid_dir_ino(self.group_display, self.identity.display_pid),
-            &TASK_TID_DIR_ENTRIES,
+            self.identity.display_pid,
             offset,
         )
     }
@@ -1276,6 +1276,23 @@ fn pid_dir_readdir(
             file_type,
         },
     )))
+}
+
+/// One fixed entry of a per-task directory (`/proc/<pid>/task/<tid>` and
+/// `/proc/thread-self`), ensuring `stat` advertises the same `task_stat_ino`
+/// returned by child lookup.
+fn task_dir_readdir(
+    dir_ino: u64,
+    tid_display: u32,
+    offset: usize,
+) -> Result<Option<(usize, DirEntry)>, FsError> {
+    let Some((next, mut entry)) = pid_dir_readdir(dir_ino, &TASK_TID_DIR_ENTRIES, offset)? else {
+        return Ok(None);
+    };
+    if entry.name == "stat" {
+        entry.ino = task_stat_ino(tid_display);
+    }
+    Ok(Some((next, entry)))
 }
 
 struct ProcPidDirInode {
@@ -4170,14 +4187,7 @@ impl Inode for ProcTaskTidDirInode {
         if validate_proc_identity_for_id_map(&self.task).is_none() {
             return Err(FsError::PermDenied);
         }
-        let Some((next, mut entry)) = pid_dir_readdir(self.ino(), &TASK_TID_DIR_ENTRIES, offset)?
-        else {
-            return Ok(None);
-        };
-        if entry.name == "stat" {
-            entry.ino = task_stat_ino(self.task.display_pid);
-        }
-        Ok(Some((next, entry)))
+        task_dir_readdir(self.ino(), self.task.display_pid, offset)
     }
 
     fn as_any(&self) -> &dyn Any {

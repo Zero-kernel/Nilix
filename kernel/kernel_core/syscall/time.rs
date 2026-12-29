@@ -1690,7 +1690,7 @@ mod timer_tests {
         let _cpu_guard = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
         let (pid, proc_arc) = {
             let mut table = crate::process::PROCESS_TABLE.lock();
-            let slot = (6400..6500)
+            let slot = (20..256)
                 .find(|&p| table.get(p).is_none_or(Option::is_none))
                 .expect("unused process slot");
             let p = crate::process::Process::try_new_pcb(

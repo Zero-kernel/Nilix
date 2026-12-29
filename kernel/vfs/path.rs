@@ -1538,12 +1538,18 @@ pub(crate) struct CoveredEntry {
     pub parent_ino: u64,
     pub name: ExecEntryName,
     pub case_insensitive: bool,
+    /// True on single-link filesystems with multiple alias spellings per
+    /// directory entry (e.g. FAT32 8.3 short alias + LFN), so once `(fs_id,
+    /// covered_ino, parent_ino)` match, any alias spelling refers to the same
+    /// covered directory entry.
+    pub single_link_aliases: bool,
 }
 
 impl CoveredEntry {
     #[inline]
     pub(crate) fn matches_name(&self, name: &str) -> bool {
-        entry_name_matches(self.name.as_str(), name, self.case_insensitive)
+        self.single_link_aliases
+            || entry_name_matches(self.name.as_str(), name, self.case_insensitive)
     }
 }
 
@@ -4019,11 +4025,13 @@ impl ExecFileHandle {
             }
         }
         let ci = parent.mount.fs.is_case_insensitive();
+        let alias_match =
+            expected_ino.is_some() && parent.mount.fs.uses_single_link_entry_aliases();
         let mut guard = self.location.write();
         if let Some(loc) = guard.as_mut() {
             if !loc.unlinked
                 && loc.parent.same_inode(parent)
-                && entry_name_matches(loc.name.as_str(), name, ci)
+                && (entry_name_matches(loc.name.as_str(), name, ci) || alias_match)
             {
                 loc.unlinked = true;
             }

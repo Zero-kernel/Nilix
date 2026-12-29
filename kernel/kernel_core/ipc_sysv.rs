@@ -353,18 +353,30 @@ struct SysvEntry<T> {
     object: Arc<T>,
 }
 
+struct PreparedSysvInsert<T> {
+    entries: Option<mm::PreparedAdmittedMapCapacity<i32, SysvEntry<T>>>,
+    slot_index: Option<mm::PreparedAdmittedMapCapacity<(u64, usize), i32>>,
+    occupied_words: Option<mm::PreparedAdmittedMapCapacity<(u64, usize), u64>>,
+    ns_free_hint: Option<mm::PreparedAdmittedMapCapacity<u64, usize>>,
+}
+
 struct SysvTable<T, const WORDS: usize> {
     entries: AdmittedMap<i32, SysvEntry<T>>,
-    // Scratch space under the registry write lock, never a second source of
-    // truth. Keep the largest bitmap (4 KiB) off the kernel stack.
-    occupied: [u64; WORDS],
+    /// Namespace-local `(ns, slot) -> id` index for O(log N) `id_at` and `max_index`.
+    slot_index: AdmittedMap<(u64, usize), i32>,
+    /// Non-zero 64-bit slot occupancy masks per `(ns, word_idx)`.
+    occupied_words: AdmittedMap<(u64, usize), u64>,
+    /// Lower-bound word index for the first free slot in each namespace.
+    ns_free_hint: AdmittedMap<u64, usize>,
 }
 
 impl<T, const WORDS: usize> SysvTable<T, WORDS> {
     const fn new() -> Self {
         Self {
             entries: AdmittedMap::new(HeapClass::CoreProcess),
-            occupied: [0; WORDS],
+            slot_index: AdmittedMap::new(HeapClass::CoreProcess),
+            occupied_words: AdmittedMap::new(HeapClass::CoreProcess),
+            ns_free_hint: AdmittedMap::new(HeapClass::CoreProcess),
         }
     }
 
@@ -373,63 +385,183 @@ impl<T, const WORDS: usize> SysvTable<T, WORDS> {
     }
 
     // Choose a slot before committing the quota or publishing a key.
-    // The same write lock protects the table until insert_reserved.
-    fn free_slot(&mut self, ns: u64) -> Result<usize, SyscallError> {
-        // The caller enforces the family limit. Among N + 1 slots at least
-        // one is free, even after removals leave a sparse set of high slots.
-        let words = (self.entries.len() / 64 + 1).min(WORDS);
-        let used = &mut self.occupied[..words];
-        used.fill(0);
-        for entry in self.entries.values().filter(|entry| entry.ns == ns) {
-            if let Some(word) = used.get_mut(entry.slot / 64) {
-                *word |= 1 << (entry.slot % 64);
+    // The same write lock protects the table until install_and_insert_reserved.
+    fn free_slot(&self, ns: u64) -> Result<usize, SyscallError> {
+        let start_word = self.ns_free_hint.get(&ns).copied().unwrap_or(0).min(WORDS);
+        for word_idx in start_word..WORDS {
+            let mask = self
+                .occupied_words
+                .get(&(ns, word_idx))
+                .copied()
+                .unwrap_or(0);
+            if mask != u64::MAX {
+                return Ok(word_idx * 64 + mask.trailing_ones() as usize);
             }
         }
-        used.iter()
-            .enumerate()
-            .find(|(_, word)| **word != u64::MAX)
-            .map(|(i, word)| i * 64 + word.trailing_ones() as usize)
-            .ok_or(SyscallError::ENOSPC)
+        Err(SyscallError::ENOSPC)
     }
 
-    fn insert_reserved(&mut self, ns: u64, slot: usize, id: i32, object: Arc<T>) {
+    fn prepare_insert(&self, ns: u64, slot: usize) -> Result<PreparedSysvInsert<T>, SyscallError> {
+        let word_idx = slot / 64;
+        let entries = self
+            .entries
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let slot_index = self
+            .slot_index
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let occupied_words = if self.occupied_words.contains_key(&(ns, word_idx)) {
+            None
+        } else {
+            self.occupied_words
+                .prepare_capacity_for(1)
+                .map_err(|_| SyscallError::ENOMEM)?
+        };
+        let ns_free_hint = if self.ns_free_hint.contains_key(&ns) {
+            None
+        } else {
+            self.ns_free_hint
+                .prepare_capacity_for(1)
+                .map_err(|_| SyscallError::ENOMEM)?
+        };
+        Ok(PreparedSysvInsert {
+            entries,
+            slot_index,
+            occupied_words,
+            ns_free_hint,
+        })
+    }
+
+    fn install_and_insert_reserved(
+        &mut self,
+        prepared: PreparedSysvInsert<T>,
+        ns: u64,
+        slot: usize,
+        id: i32,
+        object: Arc<T>,
+    ) {
+        if let Some(p) = prepared.entries {
+            let _ = self.entries.install_prepared_deferred(p);
+        }
+        if let Some(p) = prepared.slot_index {
+            let _ = self.slot_index.install_prepared_deferred(p);
+        }
+        if let Some(p) = prepared.occupied_words {
+            let _ = self.occupied_words.install_prepared_deferred(p);
+        }
+        if let Some(p) = prepared.ns_free_hint {
+            let _ = self.ns_free_hint.install_prepared_deferred(p);
+        }
         let _ = self
             .entries
             .insert_unique_reserved(id, SysvEntry { ns, slot, object });
+        let _ = self.slot_index.insert_unique_reserved((ns, slot), id);
+        let word_idx = slot / 64;
+        let bit = 1u64 << (slot % 64);
+        let next_mask = if let Some(mask) = self.occupied_words.get_mut(&(ns, word_idx)) {
+            *mask |= bit;
+            *mask
+        } else {
+            let _ = self
+                .occupied_words
+                .insert_unique_reserved((ns, word_idx), bit);
+            bit
+        };
+        let mut next_hint = self.ns_free_hint.get(&ns).copied().unwrap_or(0);
+        if word_idx == next_hint && next_mask == u64::MAX {
+            while next_hint < WORDS
+                && self
+                    .occupied_words
+                    .get(&(ns, next_hint))
+                    .copied()
+                    .unwrap_or(0)
+                    == u64::MAX
+            {
+                next_hint += 1;
+            }
+        }
+        if let Some(hint) = self.ns_free_hint.get_mut(&ns) {
+            *hint = next_hint;
+        } else {
+            let _ = self.ns_free_hint.insert_unique_reserved(ns, next_hint);
+        }
+    }
+
+    fn detach_slot_bookkeeping(&mut self, ns: u64, slot: usize, retain_capacity: bool) {
+        if retain_capacity {
+            let _ = self.slot_index.remove_retaining_capacity(&(ns, slot));
+        } else {
+            let _ = self.slot_index.remove(&(ns, slot));
+        }
+        let word_idx = slot / 64;
+        let bit = 1u64 << (slot % 64);
+        let mut clear_word = false;
+        if let Some(mask) = self.occupied_words.get_mut(&(ns, word_idx)) {
+            *mask &= !bit;
+            clear_word = *mask == 0;
+        }
+        if clear_word {
+            if retain_capacity {
+                let _ = self
+                    .occupied_words
+                    .remove_retaining_capacity(&(ns, word_idx));
+            } else {
+                let _ = self.occupied_words.remove(&(ns, word_idx));
+            }
+        }
+        let ns_empty = self
+            .slot_index
+            .range((ns, 0)..=(ns, usize::MAX))
+            .next()
+            .is_none();
+        if ns_empty {
+            if retain_capacity {
+                let _ = self.ns_free_hint.remove_retaining_capacity(&ns);
+            } else {
+                let _ = self.ns_free_hint.remove(&ns);
+            }
+        } else if let Some(hint) = self.ns_free_hint.get_mut(&ns) {
+            if word_idx < *hint {
+                *hint = word_idx;
+            }
+        }
     }
 
     fn remove(&mut self, id: &i32) -> Option<Arc<T>> {
-        self.entries.remove(id).map(|entry| entry.object)
+        let entry = self.entries.remove(id)?;
+        self.detach_slot_bookkeeping(entry.ns, entry.slot, false);
+        Some(entry.object)
+    }
+
+    fn remove_retaining_capacity(&mut self, id: &i32) -> Option<Arc<T>> {
+        let entry = self.entries.remove_retaining_capacity(id)?;
+        self.detach_slot_bookkeeping(entry.ns, entry.slot, true);
+        Some(entry.object)
     }
 
     fn in_namespace(&self, ns: u64) -> impl Iterator<Item = &SysvEntry<T>> {
-        self.entries.values().filter(move |entry| entry.ns == ns)
+        self.slot_index
+            .range((ns, 0)..=(ns, usize::MAX))
+            .filter_map(|(_, id)| self.entries.get(id))
     }
 
     fn max_index(&self, ns: u64) -> usize {
-        self.in_namespace(ns)
-            .map(|entry| entry.slot)
-            .max()
+        self.slot_index
+            .range((ns, 0)..=(ns, usize::MAX))
+            .next_back()
+            .map(|(&(_, slot), _)| slot)
             .unwrap_or(0)
     }
 
     fn id_at(&self, ns: u64, index: i32) -> Result<i32, SyscallError> {
-        let slot = index as usize;
+        let slot = usize::try_from(index).map_err(|_| SyscallError::EINVAL)?;
         if slot >= WORDS * 64 {
             return Err(SyscallError::EINVAL);
         }
-        // In a dense single namespace the ID-ordered map already has the
-        // right entry at this offset. Validate it before falling back to a
-        // scan for holes, concurrent publication or interleaved namespaces.
-        if let Some((&id, entry)) = self.entries.iter().nth(slot) {
-            if entry.ns == ns && entry.slot == slot {
-                return Ok(id);
-            }
-        }
-        self.entries
-            .iter()
-            .find(|(_, entry)| entry.ns == ns && entry.slot == slot)
-            .map(|(&id, _)| id)
+        self.slot_index
+            .get(&(ns, slot))
+            .copied()
             .ok_or(SyscallError::EINVAL)
     }
 }
@@ -696,13 +828,13 @@ pub fn shm_get(
         .map_err(map_ipc_ns_ledger_err)?;
     let slot = table.free_slot(ipc_ns_id)?;
     let id = alloc_sysv_id(&NEXT_SHM_ID, &table.entries)?;
-    let prepared_table = match table.entries.prepare_capacity_for(1) {
+    let prepared_table = match table.prepare_insert(ipc_ns_id, slot) {
         Ok(p) => p,
-        Err(_) => {
+        Err(err) => {
             drop(keys);
             drop(table);
             drop(seg);
-            return Err(SyscallError::ENOMEM);
+            return Err(err);
         }
     };
     let prepared_keys = if key != IPC_PRIVATE {
@@ -722,9 +854,6 @@ pub fn shm_get(
     let ns_quota = SHM_NS_LEDGER
         .try_reserve(ns_principal, 1, ns_policy)
         .map_err(map_ipc_ns_ledger_err)?;
-    if let Some(p) = prepared_table {
-        let _ = table.entries.install_prepared_deferred(p);
-    }
     if let Some(p) = prepared_keys {
         let _ = keys.install_prepared_deferred(p);
     }
@@ -737,7 +866,7 @@ pub fn shm_get(
         inner.perm.seq = id as u16;
         inner.ns_quota = Some(ns_quota);
     }
-    table.insert_reserved(ipc_ns_id, slot, id, seg);
+    table.install_and_insert_reserved(prepared_table, ipc_ns_id, slot, id, seg);
     Ok(id)
 }
 
@@ -1326,16 +1455,10 @@ pub fn sem_get(
         let generation = NEXT_SEM_GEN
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| SyscallError::ENOSPC)?;
-        let prepared_table = table
-            .entries
-            .prepare_capacity_for(1)
-            .map_err(|_| SyscallError::ENOMEM)?;
+        let prepared_table = table.prepare_insert(ipc_ns_id, slot)?;
         let ns_quota = SEM_NS_LEDGER
             .try_reserve(ns_principal, 1, ns_policy)
             .map_err(map_ipc_ns_ledger_err)?;
-        if let Some(p) = prepared_table {
-            let _ = table.entries.install_prepared_deferred(p);
-        }
         if let Some(inst) = Arc::get_mut(&mut arr) {
             inst.id = id;
             let inner = inst.inner.get_mut();
@@ -1343,7 +1466,7 @@ pub fn sem_get(
             inner.perm.seq = id as u16;
             inner.ns_quota = Some(ns_quota);
         }
-        table.insert_reserved(ipc_ns_id, slot, id, arr);
+        table.install_and_insert_reserved(prepared_table, ipc_ns_id, slot, id, arr);
         return Ok(id);
     }
 
@@ -1384,10 +1507,7 @@ pub fn sem_get(
     let generation = NEXT_SEM_GEN
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
         .map_err(|_| SyscallError::ENOSPC)?;
-    let prepared_table = table
-        .entries
-        .prepare_capacity_for(1)
-        .map_err(|_| SyscallError::ENOMEM)?;
+    let prepared_table = table.prepare_insert(ipc_ns_id, slot)?;
     let prepared_keys = if key != IPC_PRIVATE {
         keys.prepare_capacity_for(1)
             .map_err(|_| SyscallError::ENOMEM)?
@@ -1397,9 +1517,6 @@ pub fn sem_get(
     let ns_quota = SEM_NS_LEDGER
         .try_reserve(ns_principal, 1, ns_policy)
         .map_err(map_ipc_ns_ledger_err)?;
-    if let Some(p) = prepared_table {
-        let _ = table.entries.install_prepared_deferred(p);
-    }
     if let Some(p) = prepared_keys {
         let _ = keys.install_prepared_deferred(p);
     }
@@ -1413,7 +1530,7 @@ pub fn sem_get(
         inner.perm.seq = id as u16;
         inner.ns_quota = Some(ns_quota);
     }
-    table.insert_reserved(ipc_ns_id, slot, id, arr);
+    table.install_and_insert_reserved(prepared_table, ipc_ns_id, slot, id, arr);
     Ok(id)
 }
 
@@ -2036,10 +2153,8 @@ pub fn sem_ctl_rmid(
             }
         }
         let arr = table
-            .entries
             .remove_retaining_capacity(&semid)
-            .ok_or(SyscallError::EINVAL)?
-            .object;
+            .ok_or(SyscallError::EINVAL)?;
         let _ = arr.inner.lock().ns_quota.take();
         (arr, arr_gen, cap_ok)
     };
@@ -2503,23 +2618,17 @@ pub fn msg_get(
             .map_err(map_ipc_ns_ledger_err)?;
         let slot = table.free_slot(ipc_ns_id)?;
         let id = alloc_sysv_id(&NEXT_MSG_ID, &table.entries)?;
-        let prepared_table = table
-            .entries
-            .prepare_capacity_for(1)
-            .map_err(|_| SyscallError::ENOMEM)?;
+        let prepared_table = table.prepare_insert(ipc_ns_id, slot)?;
         let ns_quota = MSG_NS_LEDGER
             .try_reserve(ns_principal, 1, ns_policy)
             .map_err(map_ipc_ns_ledger_err)?;
-        if let Some(p) = prepared_table {
-            let _ = table.entries.install_prepared_deferred(p);
-        }
         if let Some(inst) = Arc::get_mut(&mut q) {
             inst.id = id;
             let inner = inst.inner.get_mut();
             inner.perm.seq = id as u16;
             inner.ns_quota = Some(ns_quota);
         }
-        table.insert_reserved(ipc_ns_id, slot, id, q);
+        table.install_and_insert_reserved(prepared_table, ipc_ns_id, slot, id, q);
         return Ok(id);
     }
 
@@ -2554,10 +2663,7 @@ pub fn msg_get(
         .map_err(map_ipc_ns_ledger_err)?;
     let slot = table.free_slot(ipc_ns_id)?;
     let id = alloc_sysv_id(&NEXT_MSG_ID, &table.entries)?;
-    let prepared_table = table
-        .entries
-        .prepare_capacity_for(1)
-        .map_err(|_| SyscallError::ENOMEM)?;
+    let prepared_table = table.prepare_insert(ipc_ns_id, slot)?;
     let prepared_keys = if key != IPC_PRIVATE {
         keys.prepare_capacity_for(1)
             .map_err(|_| SyscallError::ENOMEM)?
@@ -2567,9 +2673,6 @@ pub fn msg_get(
     let ns_quota = MSG_NS_LEDGER
         .try_reserve(ns_principal, 1, ns_policy)
         .map_err(map_ipc_ns_ledger_err)?;
-    if let Some(p) = prepared_table {
-        let _ = table.entries.install_prepared_deferred(p);
-    }
     if let Some(p) = prepared_keys {
         let _ = keys.install_prepared_deferred(p);
     }
@@ -2582,7 +2685,7 @@ pub fn msg_get(
         inner.perm.seq = id as u16;
         inner.ns_quota = Some(ns_quota);
     }
-    table.insert_reserved(ipc_ns_id, slot, id, q);
+    table.install_and_insert_reserved(prepared_table, ipc_ns_id, slot, id, q);
     Ok(id)
 }
 
@@ -3171,10 +3274,8 @@ pub fn msg_ctl_rmid(
             }
         }
         let q = table
-            .entries
             .remove_retaining_capacity(&msqid)
-            .ok_or(SyscallError::EINVAL)?
-            .object;
+            .ok_or(SyscallError::EINVAL)?;
         let _ = q.inner.lock().ns_quota.take();
         (q, empty_ok)
     };
@@ -4628,8 +4729,8 @@ mod tests {
         let object = Arc::try_new(()).unwrap();
         let insert = |table: &mut SysvTable<(), 2>, id| {
             let slot = table.free_slot(7).unwrap();
-            table.entries.try_reserve(1).unwrap();
-            table.insert_reserved(7, slot, id, Arc::clone(&object));
+            let prepared = table.prepare_insert(7, slot).unwrap();
+            table.install_and_insert_reserved(prepared, 7, slot, id, Arc::clone(&object));
         };
         for index in 0..=64 {
             insert(&mut table, i32::MAX - index);

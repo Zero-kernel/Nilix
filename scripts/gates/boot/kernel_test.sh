@@ -165,25 +165,35 @@ if [[ "${KERNEL_TEST_CPU_MODEL:-}" == x86-64-v3 ]] &&
     echo "KERNEL-TEST FAIL: x86-64-v3 requires XCR0=0x7 in the guest"
     rc=1
 fi
-if [[ -n "${KERNEL_TEST_DISK:-}" ]] && ! grep -Fq 'R180-6 production JBD2 write path passed' "$ser"; then
-    echo "KERNEL-TEST FAIL: missing production JBD2 write probe"
-    rc=1
-fi
-if [[ -n "${KERNEL_TEST_DISK:-}" ]] && ! grep -Fq 'EXT2-MUT production truncate path passed' "$ser"; then
-    echo "KERNEL-TEST FAIL: missing production truncate probe"
-    rc=1
-fi
-if [[ -n "${KERNEL_TEST_DISK:-}" ]] && ! grep -Fq 'EXT2-MUT production indirect path passed' "$ser"; then
-    echo "KERNEL-TEST FAIL: missing production indirect probe"
-    rc=1
-fi
-if [[ -n "${KERNEL_TEST_DISK:-}" ]] && ! grep -Fq 'EXT2-MUT production namespace path passed' "$ser"; then
-    echo "KERNEL-TEST FAIL: missing Ext2 namespace/cache lifecycle evidence"
-    rc=1
-fi
-if [[ -n "${KERNEL_TEST_DISK:-}" ]] && ! grep -Eq "^KSA-019-BLOCK PASS sector_bytes=$logical_block_size sector=[0-9]+ capacity_sectors=[0-9]+ restored=exact$" "$ser"; then
-    echo "KERNEL-TEST FAIL: missing actual logical-sector round-trip/restoration evidence"
-    rc=1
+if [[ -n "${KERNEL_TEST_DISK:-}" && "$rc" -ne 2 ]]; then
+    ser_clean="$(tr -d '\r' < "$ser")"
+    if ! printf '%s\n' "$ser_clean" | grep -Eq '(^|\] )R180-6 production JBD2 write path passed$'; then
+        echo "KERNEL-TEST FAIL: missing production JBD2 write probe"
+        rc=1
+    fi
+    if ! printf '%s\n' "$ser_clean" | grep -Eq '(^|\] )EXT2-MUT production truncate path passed$'; then
+        echo "KERNEL-TEST FAIL: missing production truncate probe"
+        rc=1
+    fi
+    if ! printf '%s\n' "$ser_clean" | grep -Eq '(^|\] )EXT2-MUT production indirect path passed$'; then
+        echo "KERNEL-TEST FAIL: missing production indirect probe"
+        rc=1
+    fi
+    if ! printf '%s\n' "$ser_clean" | grep -Eq '(^|\] )EXT2-MUT production namespace path passed$'; then
+        echo "KERNEL-TEST FAIL: missing Ext2 namespace/cache lifecycle evidence"
+        rc=1
+    fi
+    if ! printf '%s\n' "$ser_clean" | awk -v expected_bytes="$logical_block_size" '
+        match($0, /^KSA-019-BLOCK PASS sector_bytes=([0-9]+) sector=([0-9]+) capacity_sectors=([0-9]+) restored=exact$/, m) {
+            if (m[1] + 0 == expected_bytes + 0 && m[3] + 0 > 0 && m[2] + 0 < m[3] + 0) {
+                found = 1
+            }
+        }
+        END { exit(found ? 0 : 1) }
+    '; then
+        echo "KERNEL-TEST FAIL: missing actual logical-sector round-trip/restoration evidence"
+        rc=1
+    fi
 fi
 if [[ -n "$REQUIRE_CPU_ID" ]]; then
     identity_lines="$(tr -d '\r' < "$ser" | grep -E '^CPU identity lookup: ' || true)"

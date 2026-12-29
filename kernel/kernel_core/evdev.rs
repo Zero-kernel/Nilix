@@ -882,9 +882,20 @@ pub fn push_ps2_scancode_irq(scancode: u8) {
     push_key_event_irq(keycode, value != 0);
 }
 
+/// Single source of truth for Linux `KEY_*` codes admitted by the keyboard
+/// evdev device (`/dev/input/event0`), advertised by `EVIOCGBIT(EV_KEY)`, and
+/// tracked in `KEY_STATE_BITS` (`0..256`).
+#[inline]
+pub(crate) const fn is_supported_key_code(code: u16) -> bool {
+    matches!(code, 1..=0x58 | 96..=100 | 102..=111 | 125..=127)
+}
+
 /// IRQ-safe entry point for direct Linux `KEY_*` events (e.g. USB HID keyboards)
 /// without mutating the PS/2 `0xE0`/`0xE1` prefix state machine.
 pub fn push_key_event_irq(keycode: u16, pressed: bool) {
+    if !is_supported_key_code(keycode) {
+        return;
+    }
     let value = if pressed { 1 } else { 0 };
     let now_ns = crate::time::realtime_ns();
     let tv_sec = (now_ns / 1_000_000_000) as i64;
@@ -938,19 +949,14 @@ pub fn drain_deferred_evdev_wakes() {
 
 /// Populate the supported `KEY_*` bitmask into `out` (zero-initialized by caller).
 fn fill_supported_key_bits(out: &mut [u8]) {
-    let set_bit = |buf: &mut [u8], code: usize| {
-        let byte = code / 8;
-        if byte < buf.len() {
-            buf[byte] |= 1u8 << (code % 8);
+    for code in 0u16..256 {
+        if is_supported_key_code(code) {
+            let idx = code as usize;
+            let byte = idx / 8;
+            if byte < out.len() {
+                out[byte] |= 1u8 << (idx % 8);
+            }
         }
-    };
-    for code in 1..=0x58usize {
-        set_bit(out, code);
-    }
-    for &code in &[
-        96usize, 97, 98, 99, 100, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 125, 126, 127,
-    ] {
-        set_bit(out, code);
     }
 }
 
@@ -3082,6 +3088,37 @@ mod tests {
         drain_pending_mouse_disconnects();
         assert_eq!(mouse.read(&mut buf, true), Err(SyscallError::EAGAIN));
         disconnect_mouse_slot_irq(1);
+    }
+
+    #[test]
+    fn direct_key_event_admission_matches_supported_capabilities() {
+        let _lock = EVDEV_TEST_LOCK.lock();
+        let _cpu = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let kbd = EvdevEndpoint::open_new().unwrap();
+        let mut bits = [0u8; 32];
+        fill_supported_key_bits(&mut bits);
+        for code in 0u16..256 {
+            let advertised = (bits[(code as usize) / 8] & (1u8 << (code % 8))) != 0;
+            assert_eq!(is_supported_key_code(code), advertised, "code={}", code);
+        }
+        assert!(!is_supported_key_code(0));
+        assert!(!is_supported_key_code(256));
+        assert!(!is_supported_key_code(u16::MAX));
+
+        // Unsupported / out-of-range direct events must be rejected cleanly.
+        push_key_event_irq(0, true);
+        push_key_event_irq(120, true);
+        push_key_event_irq(300, true);
+        let mut buf = [0u8; INPUT_EVENT_SIZE * 2];
+        assert_eq!(kbd.read(&mut buf, true), Err(SyscallError::EAGAIN));
+
+        // Supported non-PS/2-extended direct key (KEY_LEFTMETA = 125) is admitted.
+        push_key_event_irq(125, true);
+        assert_eq!(kbd.read(&mut buf, true), Ok(buf.len()));
+        let ev = InputEvent::from_le_bytes(buf[..INPUT_EVENT_SIZE].try_into().unwrap());
+        assert_eq!((ev.type_, ev.code, ev.value), (EV_KEY, 125, 1));
+        push_key_event_irq(125, false);
+        assert_eq!(kbd.read(&mut buf, true), Ok(buf.len()));
     }
 }
 

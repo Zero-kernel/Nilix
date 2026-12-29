@@ -708,16 +708,22 @@ pub fn dispatch_hid_keyboard_report_for(
     }
 
     // Emit key-down (and console ASCII) for newly pressed usages on this endpoint.
+    // USB HID 1.11 Appendix C states keyboard array order has no significance:
+    // detect any newly pressed Caps Lock transition once BEFORE translating
+    // printable keys, and deduplicate repeated usages within the same report.
     let shift = (new_agg_mods & 0x22) != 0;
     let ctrl = (new_agg_mods & 0x11) != 0;
-    for &usage in &parsed.keycodes {
-        if usage == 0 || prev_ep_keys.contains(&usage) {
+    if parsed.keycodes.contains(&0x39) && !prev_ep_keys.contains(&0x39) {
+        crate::keyboard::toggle_usb_caps_lock();
+    }
+    for (idx, &usage) in parsed.keycodes.iter().enumerate() {
+        if usage == 0 || prev_ep_keys.contains(&usage) || parsed.keycodes[..idx].contains(&usage) {
             continue;
         }
-        if usage == 0x39 {
-            crate::keyboard::toggle_usb_caps_lock();
-        } else if let Some(scancode) = hid_console_scancode(usage) {
-            crate::keyboard::push_usb_key(scancode, shift, ctrl);
+        if usage != 0x39 {
+            if let Some(scancode) = hid_console_scancode(usage) {
+                crate::keyboard::push_usb_key(scancode, shift, ctrl);
+            }
         }
         if !prev_agg_keys[..prev_agg_len].contains(&usage) {
             if let Some(fwd) = key_fwd {
@@ -1003,6 +1009,23 @@ mod tests {
             dispatch_hid_keyboard_report_for(ep, &[0; 8]).unwrap();
             dispatch_hid_keyboard_report_for(ep, &[0, 0, 0x04, 0, 0, 0, 0, 0]).unwrap();
             assert_eq!(keyboard::read_char(), Some(b'a'));
+            dispatch_hid_keyboard_report_for(ep, &[0; 8]).unwrap();
+
+            // USB HID 1.11 Appendix C: simultaneous Caps Lock + 'a' must produce
+            // identical uppercase 'A' regardless of array order or duplicate 0x39.
+            dispatch_hid_keyboard_report_for(ep, &[0, 0, 0x39, 0x04, 0, 0, 0, 0]).unwrap();
+            assert_eq!(keyboard::read_char(), Some(b'A'));
+            dispatch_hid_keyboard_report_for(ep, &[0; 8]).unwrap();
+            // Toggle Caps Lock back off.
+            dispatch_hid_keyboard_report_for(ep, &[0, 0, 0x39, 0, 0, 0, 0, 0]).unwrap();
+            dispatch_hid_keyboard_report_for(ep, &[0; 8]).unwrap();
+            dispatch_hid_keyboard_report_for(ep, &[0, 0, 0x04, 0x39, 0, 0, 0, 0]).unwrap();
+            assert_eq!(keyboard::read_char(), Some(b'A'));
+            dispatch_hid_keyboard_report_for(ep, &[0; 8]).unwrap();
+            // Duplicate Caps Lock entries in one report must toggle only once (back off).
+            dispatch_hid_keyboard_report_for(ep, &[0, 0, 0x39, 0x39, 0x04, 0, 0, 0]).unwrap();
+            assert_eq!(keyboard::read_char(), Some(b'a'));
+            dispatch_hid_keyboard_report_for(ep, &[0; 8]).unwrap();
             disconnect_hid_keyboard_slot(7);
 
             // Production evdev mapping covers punctuation, Caps Lock, and right Ctrl/Alt.

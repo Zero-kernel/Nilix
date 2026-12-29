@@ -217,18 +217,58 @@ class OtherCallerOutcomeTests(unittest.TestCase):
         )
         disk = self.fixture.work / "attached disk.img"
         disk.write_bytes(b"synthetic disk fixture")
-        environment = {"ZERO_OS_STRICT_TESTS": "1", "KERNEL_TEST_DISK": self.fixture.shell_path(disk)}
-        with mock.patch.dict(os.environ, environment):
-            for iommu, disk_probes, expected in ((True, True, 0), (False, True, 1), (True, False, 1)):
-                with self.subTest(iommu=iommu, disk_probes=disk_probes):
-                    serial = (gate_fixture.IOMMU if iommu else "") + STRICT_SERIAL
-                    if disk_probes:
-                        serial += self.DISK_PROBES
-                    result = self.fixture.run_gate("kernel_test.sh", serial)
-                    self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
-                    args = (self.fixture.work / "qemu.arguments").read_text().splitlines()
-                    self.assertIn("q35", args)
-                    self.assertIn("intel-iommu,intremap=on", args)
+        base_env = {"ZERO_OS_STRICT_TESTS": "1", "KERNEL_TEST_DISK": self.fixture.shell_path(disk)}
+        probe_lines = self.DISK_PROBES.splitlines(keepends=True)
+        cases = [
+            ("complete_valid", True, self.DISK_PROBES, {}, 0),
+            ("missing_iommu", False, self.DISK_PROBES, {}, 1),
+            ("missing_all_probes", True, "", {}, 1),
+            (
+                "malformed_jbd2_suffix",
+                True,
+                self.DISK_PROBES.replace("write path passed", "write path passed=false"),
+                {},
+                1,
+            ),
+            (
+                "sector_out_of_bounds",
+                True,
+                self.DISK_PROBES.replace("sector=126", "sector=128"),
+                {},
+                1,
+            ),
+            (
+                "crlf_sector_evidence",
+                True,
+                self.DISK_PROBES.replace("\n", "\r\n"),
+                {},
+                0,
+            ),
+            (
+                "logical_4096_sector",
+                True,
+                self.DISK_PROBES.replace("sector_bytes=512", "sector_bytes=4096"),
+                {"KERNEL_TEST_BLOCK_SIZE": "4096"},
+                0,
+            ),
+        ]
+        for idx in range(len(probe_lines)):
+            omitted = "".join(line for j, line in enumerate(probe_lines) if j != idx)
+            cases.append((f"missing_probe_{idx}", True, omitted, {}, 1))
+        for name, iommu, probes, extra_env, expected in cases:
+            with self.subTest(case=name), mock.patch.dict(os.environ, {**base_env, **extra_env}):
+                serial = (gate_fixture.IOMMU if iommu else "") + STRICT_SERIAL + probes
+                result = self.fixture.run_gate("kernel_test.sh", serial)
+                self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
+                args = (self.fixture.work / "qemu.arguments").read_text().splitlines()
+                self.assertIn("q35", args)
+                self.assertIn("intel-iommu,intremap=on", args)
+        with self.subTest(case="incomplete_boot_preserves_rc_2"), mock.patch.dict(
+            os.environ, base_env
+        ):
+            incomplete_serial = gate_fixture.IOMMU + STRICT_SERIAL.split("Process 1", 1)[0]
+            result = self.fixture.run_gate("kernel_test.sh", incomplete_serial)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
 
     def test_final_caller_status_disambiguates_parser_json(self):
         disk = self.fixture.work / "attached disk.img"

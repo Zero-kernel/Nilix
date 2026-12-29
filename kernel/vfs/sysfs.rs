@@ -701,8 +701,11 @@ impl SysFsInode {
             }
             SysFsKind::CpuAttrFile(attr) => {
                 match attr {
-                    CpuAttr::Online | CpuAttr::Present => {
+                    CpuAttr::Online => {
                         format_cpu_mask(kernel_core::online_cpu_mask(), out);
+                    }
+                    CpuAttr::Present => {
+                        format_cpu_mask(kernel_core::present_cpu_mask(), out);
                     }
                     CpuAttr::Possible => {
                         let max_cpus = kernel_core::MAX_CPUS.min(64);
@@ -2089,7 +2092,7 @@ impl FileSystem for SysFs {
                 if let Some(num_str) = name.strip_prefix("cpu") {
                     if let Ok(cpu_id) = num_str.parse::<usize>() {
                         if cpu_id < kernel_core::MAX_CPUS
-                            && kernel_core::online_cpu_mask() & (1u64 << cpu_id) != 0
+                            && kernel_core::present_cpu_mask() & (1u64 << cpu_id) != 0
                             && num_str.as_bytes()[0].is_ascii_digit()
                             && (num_str.len() == 1 || !num_str.starts_with('0'))
                         {
@@ -3144,11 +3147,13 @@ impl Inode for SysFsInode {
                 }
 
                 // Use CPU IDs as directory cookies so gaps in the mask are stable.
+                // Enumerate present (not merely online) CPUs so offline CPUs keep
+                // their `/sys/devices/system/cpu/cpuN/online` hotplug control.
                 let first = offset - ATTRS.len();
                 if first >= kernel_core::MAX_CPUS {
                     return Ok(None);
                 }
-                let remaining = kernel_core::online_cpu_mask() & (u64::MAX << first);
+                let remaining = kernel_core::present_cpu_mask() & (u64::MAX << first);
                 if remaining == 0 {
                     return Ok(None);
                 }
@@ -3158,7 +3163,7 @@ impl Inode for SysFsInode {
                 let name = core::str::from_utf8(buf.as_slice()).map_err(|_| FsError::Invalid)?;
                 Ok(Some((
                     ATTRS.len() + cpu + 1,
-                    dir_entry(name, dynamic_ino(11, "cpu", name), FileType::Directory)?,
+                    dir_entry(name, cpu_unit_ino(cpu)?, FileType::Directory)?,
                 )))
             }
             SysFsKind::CpuUnitDir(cpu_id) => {

@@ -574,6 +574,7 @@ enum UnlockedMutationKind {
         source: Arc<dyn Inode>,
         dest: Option<Arc<dyn Inode>>,
         dest_last_link: bool,
+        case_only_rename: bool,
         same_inode_noop: bool,
         emit_fs_notify: bool,
     },
@@ -7713,11 +7714,13 @@ impl Vfs {
                 (None, None) => true,
                 (Some(ea), Some(eb)) => {
                     ea.parent_ino == eb.parent_ino
-                        && if ea.case_insensitive || eb.case_insensitive {
-                            ea.name.as_str().eq_ignore_ascii_case(eb.name.as_str())
-                        } else {
-                            ea.name.as_str() == eb.name.as_str()
-                        }
+                        && (ea.single_link_aliases
+                            || eb.single_link_aliases
+                            || if ea.case_insensitive || eb.case_insensitive {
+                                ea.name.as_str().eq_ignore_ascii_case(eb.name.as_str())
+                            } else {
+                                ea.name.as_str() == eb.name.as_str()
+                            })
                 }
                 _ => false,
             }
@@ -9385,6 +9388,7 @@ impl Vfs {
                             name: crate::path::ExecEntryName::try_new(leaf_s)
                                 .map_err(crate::manager::fs_error_to_syscall)?,
                             case_insensitive: parent.mount.fs.is_case_insensitive(),
+                            single_link_aliases: parent.mount.fs.uses_single_link_entry_aliases(),
                         })
                     } else {
                         None
@@ -9561,6 +9565,7 @@ impl Vfs {
                             name: crate::path::ExecEntryName::try_new(leaf_s)
                                 .map_err(crate::manager::fs_error_to_syscall)?,
                             case_insensitive: parent.mount.fs.is_case_insensitive(),
+                            single_link_aliases: parent.mount.fs.uses_single_link_entry_aliases(),
                         })
                     } else {
                         bind_src_entry
@@ -16251,13 +16256,8 @@ impl Vfs {
         }
         let effective_noop = same_inode_noop
             || (case_only_rename
-                && !old_name.eq_ignore_ascii_case(new_name)
-                && (!old_parent.mount.fs.uses_single_link_entry_aliases()
-                    || old_parent
-                        .mount
-                        .fs
-                        .lookup(&old_parent.inode, old_name)
-                        .is_ok()));
+                && old_parent.mount.fs.uses_single_link_entry_aliases()
+                && !mutation.rename_committed());
         if !effective_noop {
             if let Some((_, dest_ino, dest_is_dir)) = overwritten_dest {
                 crate::manager::evict_exported_file_handle_on_unlink(
@@ -19930,21 +19930,11 @@ impl Vfs {
                 source,
                 dest,
                 dest_last_link,
+                case_only_rename: _,
                 same_inode_noop,
                 emit_fs_notify,
             } => {
-                let effective_noop = same_inode_noop
-                    || (dest.is_none()
-                        && fs.is_case_insensitive()
-                        && fs.uses_single_link_entry_aliases()
-                        && old_name.as_str() != new_name.as_str()
-                        && !old_name.as_str().eq_ignore_ascii_case(new_name.as_str())
-                        && fs
-                            .lookup(&old_parent.inode, old_name.as_str())
-                            .is_ok_and(|inode| {
-                                inode.fs_id() == source.fs_id() && inode.ino() == source.ino()
-                            }));
-                if !effective_noop {
+                if !same_inode_noop {
                     if let Some(ref dest_inode) = dest {
                         crate::manager::evict_exported_file_handle_on_unlink(
                             &fs,
@@ -19953,7 +19943,7 @@ impl Vfs {
                         );
                     }
                 }
-                let detach_target = if !effective_noop {
+                let detach_target = if !same_inode_noop {
                     dest.as_ref().map(|d| {
                         (
                             d.fs_id(),
@@ -19965,7 +19955,7 @@ impl Vfs {
                 } else {
                     None
                 };
-                if !effective_noop {
+                if !same_inode_noop {
                     crate::devpts::notify_external_ptmx_rename(
                         source.fs_id(),
                         old_parent.inode.ino(),
@@ -20279,6 +20269,19 @@ impl Vfs {
                         }
                         if created_nodeid.is_none() {
                             *created_nodeid = mutation.created_nodeid();
+                        }
+                    } else if let UnlockedMutationKind::Rename {
+                        ref fs,
+                        case_only_rename,
+                        ref mut same_inode_noop,
+                        ..
+                    } = p.kind
+                    {
+                        if case_only_rename
+                            && fs.uses_single_link_entry_aliases()
+                            && !mutation.rename_committed()
+                        {
+                            *same_inode_noop = true;
                         }
                     }
                     Self::commit_unlocked_plan(p);
@@ -21031,6 +21034,7 @@ impl Vfs {
                             source: cur_source.clone(),
                             dest: overwritten_dest_inode,
                             dest_last_link,
+                            case_only_rename,
                             same_inode_noop,
                             emit_fs_notify: true,
                         },
@@ -21367,14 +21371,7 @@ impl Vfs {
             let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
             let single_link_aliases = current_old.mount.fs.uses_single_link_entry_aliases();
             let effective_noop = same_inode_noop
-                || (case_only_rename
-                    && !current_old_name.eq_ignore_ascii_case(&current_new_name)
-                    && (!single_link_aliases
-                        || current_old
-                            .mount
-                            .fs
-                            .lookup(&current_old.inode, &current_old_name)
-                            .is_ok()));
+                || (case_only_rename && single_link_aliases && !mutation.rename_committed());
             if !effective_noop {
                 if let Some((_, dest_ino, dest_is_dir)) = overwritten_dest {
                     crate::manager::evict_exported_file_handle_on_unlink(
@@ -23161,6 +23158,7 @@ impl Vfs {
                 parent_ino: p.inode.ino(),
                 name: crate::path::ExecEntryName::try_new(leaf_s)?,
                 case_insensitive: p.mount.fs.is_case_insensitive(),
+                single_link_aliases: p.mount.fs.uses_single_link_entry_aliases(),
             };
             return Ok((Some(entry), None));
         }
@@ -23192,6 +23190,7 @@ impl Vfs {
                 parent_ino: p.inode.ino(),
                 name: crate::path::ExecEntryName::try_new(leaf_s)?,
                 case_insensitive: p.mount.fs.is_case_insensitive(),
+                single_link_aliases: p.mount.fs.uses_single_link_entry_aliases(),
             };
             return Ok((None, Some(dir_entry)));
         }
@@ -26125,6 +26124,7 @@ impl Vfs {
                             source: cur_source.clone(),
                             dest: overwritten_dest_inode,
                             dest_last_link,
+                            case_only_rename,
                             same_inode_noop,
                             emit_fs_notify: true,
                         },
@@ -26507,14 +26507,7 @@ impl Vfs {
             let obj = crate::traits::make_fanotify_object(&current_new.mount, &current_source);
             let single_link_aliases = current_old.mount.fs.uses_single_link_entry_aliases();
             let effective_noop = same_inode_noop
-                || (case_only_rename
-                    && !current_old_name.eq_ignore_ascii_case(&current_new_name)
-                    && (!single_link_aliases
-                        || current_old
-                            .mount
-                            .fs
-                            .lookup(&current_old.inode, &current_old_name)
-                            .is_ok()));
+                || (case_only_rename && single_link_aliases && !mutation.rename_committed());
             if !effective_noop {
                 if let Some((_, dest_ino, dest_is_dir)) = overwritten_dest {
                     crate::manager::evict_exported_file_handle_on_unlink(
@@ -45707,19 +45700,104 @@ mod tests {
         );
 
         // Deleted FAT32 directory preserves its last pathname component under
-        // `/proc/<pid>/cwd` rendering instead of collapsing to `/fat (deleted)`.
-        vfs.create_trusted("/fat/work", FileMode::directory(0o755))
+        // `/proc/<pid>/cwd` rendering even after its parent is removed and the
+        // parent's cluster is reused by a newly created directory.
+        vfs.create_trusted("/fat/parent_a", FileMode::directory(0o755))
             .unwrap();
-        let fat_work_ctx = context_at(&vfs, "/", "/fat/work", 0);
-        vfs.unlink_trusted("/fat/work", Some(true)).unwrap();
+        vfs.create_trusted("/fat/parent_a/work", FileMode::directory(0o755))
+            .unwrap();
+        let fat_work_ctx = context_at(&vfs, "/", "/fat/parent_a/work", 0);
+        vfs.unlink_trusted("/fat/parent_a/work", Some(true))
+            .unwrap();
+        vfs.unlink_trusted("/fat/parent_a", Some(true)).unwrap();
+        vfs.create_trusted("/fat/reused_dir", FileMode::directory(0o755))
+            .unwrap();
         let table = vfs.ensure_namespace_table(&ROOT_MNT_NAMESPACE).unwrap();
         let mut locks = crate::path::ViewLock::new_releasable(&table);
         let root_p = crate::path::handle_path(&fat_work_ctx.fs.root, locks.view()).unwrap();
         let cwd_p = crate::path::handle_path(&fat_work_ctx.fs.cwd, locks.view()).unwrap();
         assert_eq!(
             crate::path::render_directory_proc_locks(&cwd_p, &root_p, &mut locks).unwrap(),
-            "/fat/work (deleted)"
+            "/fat/parent_a/work (deleted)"
         );
+        drop(locks);
+
+        // Surviving-alias case rename (`LONGPR~1.EXE` -> `LONGPROGRAM.EXE`) must
+        // publish the updated display spelling, whereas an alias-to-alias no-op
+        // (`LONGPR~1.EXE` -> `longpr~1.exe`) must NOT overwrite the LFN spelling.
+        vfs.create_trusted("/fat/CaseAliasLong.exe", FileMode::regular(0o755))
+            .unwrap();
+        let case_prog = vfs
+            .lookup_using(
+                "/fat/CaseAliasLong.exe",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap();
+        let case_dir = vfs
+            .lookup_using(
+                "/fat",
+                ResolveFlags::empty(),
+                FinalLink::Follow,
+                &root_ctx(),
+            )
+            .unwrap();
+        let case_handle = crate::path::ExecFileHandle::try_new(
+            case_prog,
+            Some((
+                case_dir,
+                crate::path::ExecEntryName::try_new("CaseAliasLong.exe").unwrap(),
+            )),
+        )
+        .unwrap();
+        vfs.register_exec_handle(&case_handle).unwrap();
+        vfs.rename_trusted("/fat/CASEAL~1.EXE", "/fat/caseal~1.exe", false)
+            .expect("alias-to-alias no-op rename");
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&case_handle, "/fat/CaseAliasLong.exe", &root_ctx())
+                .unwrap(),
+            "/fat/CaseAliasLong.exe"
+        );
+        vfs.rename_trusted("/fat/CASEAL~1.EXE", "/fat/CASEALIASLONG.EXE", false)
+            .expect("alias-to-LFN case rename");
+        assert_eq!(
+            vfs.render_exec_handle_path_using(&case_handle, "/fat/CaseAliasLong.exe", &root_ctx())
+                .unwrap(),
+            "/fat/CASEALIASLONG.EXE"
+        );
+
+        // Unlinking via short alias must mark the LFN-tracked exec handle unlinked.
+        vfs.unlink_trusted("/fat/CASEAL~1.EXE", Some(false))
+            .expect("unlink via short alias");
+        assert!(
+            case_handle.location().unwrap().unlinked,
+            "alias unlink must mark LFN-tracked ExecFileHandle unlinked"
+        );
+
+        // File bind mount recorded under LFN must return EBUSY when addressed
+        // through its 8.3 short alias.
+        vfs.create_trusted("/fat/BoundLongFile.txt", FileMode::regular(0o644))
+            .unwrap();
+        vfs.create_trusted("/fat/BindSource.txt", FileMode::regular(0o644))
+            .unwrap();
+        vfs.mount_syscall_with_context(
+            Some("/fat/BindSource.txt"),
+            "/fat/BoundLongFile.txt",
+            None,
+            4096, // MS_BIND
+            None,
+            true,
+            Some(root_ctx()),
+        )
+        .expect("file bind mount over FAT32 LFN");
+        assert_eq!(
+            vfs.unlink_trusted("/fat/BOUNDL~1.TXT", Some(false)).err(),
+            Some(FsError::Busy),
+            "unlink via 8.3 short alias must observe EBUSY on LFN-covered mount"
+        );
+        vfs.umount_in_namespace(&ROOT_MNT_NAMESPACE, "/fat/BoundLongFile.txt")
+            .expect("unmount FAT32 file bind mount");
     }
 
     #[test]

@@ -9008,7 +9008,7 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
         .get(target_global)
         .and_then(Option::as_ref)
         .ok_or(SyscallError::ESRCH)?;
-    let (target_tgid, target_ppid, target_sid, target_execed, target_group, target_self_identity) = {
+    let (target_tgid, target_ppid, target_sid, target_execed, target_group) = {
         let t = target_arc.lock();
         if matches!(t.state, ProcessState::Zombie | ProcessState::Terminated) {
             return Err(SyscallError::ESRCH);
@@ -9019,51 +9019,72 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
             t.thread_group.sid(),
             t.thread_group.has_execed(),
             Arc::clone(&t.thread_group),
-            t.try_capture_pid_ns_identity()?,
         )
     };
-    // When a non-leader thread invokes `setpgid(0, 0)`, the new process group's
-    // ID is `target_tgid` (the thread-group leader), so capture the leader's
-    // namespace identity (live chain or preserved exit identity), never the worker TID.
-    let target_identity = if target_global != target_tgid {
-        match table.get(target_tgid).and_then(Option::as_ref) {
-            Some(leader_arc) => leader_arc.lock().try_capture_pid_ns_identity()?,
-            None => crate::pid_namespace::PgidNsIdentity::empty(),
-        }
-    } else {
-        target_self_identity
-    };
 
+    let (current, current_identity) = target_group.job_and_pgid_ns_identity();
+    let mut existing = None;
     let new_pgid = if pgid == 0 {
         target_tgid
     } else {
         match &owning_ns {
             Some(ns) if ns.is_root() => pgid as ProcessId,
-            Some(ns) => crate::pid_namespace::resolve_pid_in_namespace(ns, pgid as ProcessId)
-                .ok_or(SyscallError::EPERM)?,
+            Some(ns) => {
+                if let Some(resolved) =
+                    crate::pid_namespace::resolve_pid_in_namespace(ns, pgid as ProcessId)
+                {
+                    resolved
+                } else if current_identity.pid_in(ns.id().raw()) == Some(pgid as ProcessId)
+                    && current.same_session(caller_job)
+                {
+                    existing = Some((current, current_identity.clone()));
+                    current.pgid
+                } else {
+                    // In a nested PID namespace, a surviving process group's leader
+                    // may already have exited and been reaped, removing its live
+                    // namespace PID mapping while surviving members in the same
+                    // session still retain its preserved `PgidNsIdentity`.
+                    let mut found_pgid = None;
+                    for arc in table.iter().flatten() {
+                        let p = arc.lock();
+                        if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
+                            continue;
+                        }
+                        let (job, id) = p.thread_group.job_and_pgid_ns_identity();
+                        if job.same_session(caller_job)
+                            && id.pid_in(ns.id().raw()) == Some(pgid as ProcessId)
+                        {
+                            found_pgid = Some(job.pgid);
+                            existing = Some((job, id));
+                            break;
+                        }
+                    }
+                    found_pgid.ok_or(SyscallError::EPERM)?
+                }
+            }
             None => pgid as ProcessId,
         }
     };
 
-    let (current, current_identity) = target_group.job_and_pgid_ns_identity();
-    let mut existing = None;
-    if current.pgid == new_pgid {
-        existing = Some((current, current_identity));
-    } else {
-        for arc in table.iter().flatten() {
-            let p = arc.lock();
-            if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
-                continue;
-            }
-            let (job, id) = p.thread_group.job_and_pgid_ns_identity();
-            if job.pgid == new_pgid && job.same_session(caller_job) {
-                let id = if p.tgid == new_pgid && p.pid == p.tgid && id.is_empty() {
-                    p.try_capture_pid_ns_identity()?
-                } else {
-                    id
-                };
-                existing = Some((job, id));
-                break;
+    if existing.is_none() {
+        if current.pgid == new_pgid {
+            existing = Some((current, current_identity));
+        } else {
+            for arc in table.iter().flatten() {
+                let p = arc.lock();
+                if matches!(p.state, ProcessState::Zombie | ProcessState::Terminated) {
+                    continue;
+                }
+                let (job, id) = p.thread_group.job_and_pgid_ns_identity();
+                if job.pgid == new_pgid && job.same_session(caller_job) {
+                    let id = if p.tgid == new_pgid && p.pid == p.tgid && id.is_empty() {
+                        p.try_capture_pid_ns_identity()?
+                    } else {
+                        id
+                    };
+                    existing = Some((job, id));
+                    break;
+                }
             }
         }
     }
@@ -9084,8 +9105,24 @@ fn setpgid_for_caller(caller: ProcessId, pid: i32, pgid: i32) -> SyscallResult {
     if !current.same_session(caller_job) {
         return Err(SyscallError::EPERM);
     }
-    let (next_job, next_identity) =
-        existing.unwrap_or_else(|| (current.new_group(new_pgid), target_identity));
+    let (next_job, next_identity) = match existing {
+        Some(found) => found,
+        None => {
+            // When a non-leader thread invokes `setpgid(0, 0)`, the new process
+            // group's ID is `target_tgid` (the thread-group leader), so capture
+            // the leader's namespace identity only now that all validation
+            // succeeded and a new group actually requires it.
+            let target_identity = if target_global != target_tgid {
+                match table.get(target_tgid).and_then(Option::as_ref) {
+                    Some(leader_arc) => leader_arc.lock().try_capture_pid_ns_identity()?,
+                    None => crate::pid_namespace::PgidNsIdentity::empty(),
+                }
+            } else {
+                target_arc.lock().try_capture_pid_ns_identity()?
+            };
+            (current.new_group(new_pgid), target_identity)
+        }
+    };
     target_group.set_job_with_pgid_identity(next_job, next_identity);
     Ok(0)
 }
@@ -11058,7 +11095,7 @@ mod waitid_oracle_tests {
 
         let (leader_pid, thread_pid, child_pid, leader, child) = {
             let mut table = crate::process::PROCESS_TABLE.lock();
-            let base = (6500..6700)
+            let base = (256..512)
                 .step_by(4)
                 .find(|&b| (b..b + 3).all(|p| table.get(p).is_none_or(Option::is_none)))
                 .expect("unused console ctty fixture slots");
@@ -11181,7 +11218,7 @@ mod waitid_oracle_tests {
         let total_slots = 40usize;
         let base = {
             let mut table = crate::process::PROCESS_TABLE.lock();
-            let b = (6800..7500)
+            let b = (512..900)
                 .step_by(total_slots)
                 .find(|&start| {
                     (start..start + total_slots).all(|p| table.get(p).is_none_or(Option::is_none))
@@ -11442,5 +11479,53 @@ mod waitid_oracle_tests {
         .expect("sibling wait outcome");
         assert_eq!(out_sib.global_pid, reaped_member_pid);
         assert_eq!(out_sib.view_pid, 51);
+
+        // B5: joining a surviving process group by namespace-local PGID after
+        // its leader exited and was reaped MUST succeed via preserved identity.
+        let survivor_pid = filler_start + 30;
+        let joiner_pid = filler_start + 31;
+        let survivor = crate::process::Process::try_new_pcb(
+            survivor_pid,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("pg-survivor", ""),
+            120,
+        )
+        .expect("survivor");
+        let joiner = crate::process::Process::try_new_pcb(
+            joiner_pid,
+            parent_pid,
+            crate::process::ProcessNameSnapshot::from_parts("pg-joiner", ""),
+            120,
+        )
+        .expect("joiner");
+        attach_ns(&survivor, survivor_pid, 61, false);
+        attach_ns(&joiner, joiner_pid, 62, false);
+        let reaped60_global = base + 99;
+        let reaped60_id = crate::pid_namespace::PgidNsIdentity::from_exit_identity(
+            crate::pid_namespace::ExitPidIdentity::capture([(0, reaped60_global), (ns_id, 60)]),
+        );
+        {
+            let mut s = survivor.lock();
+            s.state = ProcessState::Ready;
+            s.thread_group
+                .set_job_with_pgid_identity(parent_session.new_group(reaped60_global), reaped60_id);
+        }
+        {
+            let mut j = joiner.lock();
+            j.state = ProcessState::Ready;
+            j.thread_group.inherit_job_control(&parent_tg);
+        }
+        {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[survivor_pid] = Some(survivor.clone());
+            table[joiner_pid] = Some(joiner.clone());
+        }
+        assert_eq!(
+            setpgid_for_caller(joiner_pid, 0, 60),
+            Ok(0),
+            "setpgid must join surviving group in nested PID ns after leader reap"
+        );
+        assert_eq!(joiner.lock().thread_group.pgid(), reaped60_global);
+        assert_eq!(joiner.lock().thread_group.pgid_in_namespace(&ns), Some(60));
     }
 }

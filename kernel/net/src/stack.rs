@@ -1692,12 +1692,12 @@ fn xdp_execute_redirect_pinned_gen(
                 ingress_pin,
                 frame: wire_frame,
             };
-            if enqueue_loopback_item(target_cpu, item) {
+            if enqueue_loopback_item_directed(target_cpu, item, true) {
                 // lint-fetch-add: allow (monotonic XDP cpumap redirect telemetry counter)
                 XDP_REDIRECT_STATS.cpu_ok.fetch_add(1, Ordering::Relaxed);
                 // Explicit CPUMAP steering must wake `target_cpu` rather than
                 // draining its backlog inline on the originating CPU.
-                kick_net_rx_softirq(target_cpu, false);
+                kick_net_rx_softirq(target_cpu, true);
                 true
             } else {
                 // lint-fetch-add: allow (monotonic XDP redirect drop telemetry counter)
@@ -8324,15 +8324,15 @@ enum LoopbackBacklogItem {
 #[repr(u8)]
 enum LoopbackBacklogSlot {
     Empty = 0,
-    Occupied(LoopbackBacklogItem) = 1,
+    Occupied(LoopbackBacklogItem, bool) = 1,
 }
 
 impl LoopbackBacklogSlot {
     #[inline]
-    fn take(&mut self) -> Option<LoopbackBacklogItem> {
+    fn take(&mut self) -> Option<(LoopbackBacklogItem, bool)> {
         match core::mem::replace(self, Self::Empty) {
             Self::Empty => None,
-            Self::Occupied(item) => Some(item),
+            Self::Occupied(item, cpu_directed) => Some((item, cpu_directed)),
         }
     }
 }
@@ -8344,6 +8344,9 @@ struct SoftnetBacklog {
     len: usize,
     /// Slots reserved via `SoftnetSlotReservation` awaiting post-commit publish.
     reserved: usize,
+    /// Number of queued entries explicitly steered to this CPU (XDP CPUMAP or
+    /// active RPS). Remote CPUs must never drain a queue while this is non-zero.
+    directed_count: usize,
 }
 
 impl SoftnetBacklog {
@@ -8354,17 +8357,25 @@ impl SoftnetBacklog {
             tail: 0,
             len: 0,
             reserved: 0,
+            directed_count: 0,
         }
     }
 
     #[inline]
-    fn push(&mut self, item: LoopbackBacklogItem) -> Result<(), LoopbackBacklogItem> {
+    fn push(
+        &mut self,
+        item: LoopbackBacklogItem,
+        cpu_directed: bool,
+    ) -> Result<(), LoopbackBacklogItem> {
         if self.len.saturating_add(self.reserved) >= NET_RX_BACKLOG_CAPACITY {
             return Err(item);
         }
-        self.ring[self.tail] = LoopbackBacklogSlot::Occupied(item);
+        self.ring[self.tail] = LoopbackBacklogSlot::Occupied(item, cpu_directed);
         self.tail = (self.tail + 1) % NET_RX_BACKLOG_CAPACITY;
         self.len += 1;
+        if cpu_directed {
+            self.directed_count += 1;
+        }
         Ok(())
     }
 
@@ -8384,23 +8395,29 @@ impl SoftnetBacklog {
     }
 
     #[inline]
-    fn publish_reserved(&mut self, item: LoopbackBacklogItem) {
+    fn publish_reserved(&mut self, item: LoopbackBacklogItem, cpu_directed: bool) {
         debug_assert!(self.reserved > 0 && self.len < NET_RX_BACKLOG_CAPACITY);
         self.reserved = self.reserved.saturating_sub(1);
-        self.ring[self.tail] = LoopbackBacklogSlot::Occupied(item);
+        self.ring[self.tail] = LoopbackBacklogSlot::Occupied(item, cpu_directed);
         self.tail = (self.tail + 1) % NET_RX_BACKLOG_CAPACITY;
         self.len += 1;
+        if cpu_directed {
+            self.directed_count += 1;
+        }
     }
 
     #[inline]
-    fn pop(&mut self) -> Option<LoopbackBacklogItem> {
-        if self.len == 0 {
+    fn pop(&mut self, allow_directed: bool) -> Option<(LoopbackBacklogItem, bool)> {
+        if self.len == 0 || (!allow_directed && self.directed_count > 0) {
             return None;
         }
-        let item = self.ring[self.head].take();
+        let popped = self.ring[self.head].take();
         self.head = (self.head + 1) % NET_RX_BACKLOG_CAPACITY;
         self.len -= 1;
-        item
+        if let Some((_, true)) = popped {
+            self.directed_count = self.directed_count.saturating_sub(1);
+        }
+        popped
     }
 
     #[inline]
@@ -8419,6 +8436,10 @@ struct SoftnetData {
     /// Per-executing-CPU depth of active `drain_softnet_cpu` frames so cross-CPU
     /// draining cannot recurse back into `drain_softnet_cpu` on the same CPU.
     softirq_depth: AtomicUsize,
+    /// Number of explicitly CPU-directed items (XDP CPUMAP or RPS-steered)
+    /// currently queued in `backlog`. Mirrors `backlog.directed_count` for
+    /// lock-free checks in remote drain/kick paths.
+    directed_pending: AtomicUsize,
 }
 
 impl SoftnetData {
@@ -8428,6 +8449,7 @@ impl SoftnetData {
             pending: AtomicBool::new(false),
             draining: AtomicBool::new(false),
             softirq_depth: AtomicUsize::new(0),
+            directed_pending: AtomicUsize::new(0),
         }
     }
 }
@@ -8679,13 +8701,14 @@ pub fn rps_select_cpu_with_mask(flow_hash: u32, cpu_mask: u64, fallback_cpu: usi
     fallback_cpu % cpu_local::MAX_CPUS
 }
 
-/// Select the target `SOFTNET_DATA` CPU for an incoming flow hash using the
-/// active global RPS CPU mask, falling back to `fallback_cpu` when RPS is off.
-pub fn rps_select_cpu(flow_hash: u32, fallback_cpu: usize) -> usize {
+/// Select the target `SOFTNET_DATA` CPU together with steering provenance
+/// (`true` when RPS actively steered the packet via a non-zero `RPS_CPU_MASK`,
+/// `false` when RPS was disabled and the local fallback CPU was selected).
+fn rps_select_cpu_with_provenance(flow_hash: u32, fallback_cpu: usize) -> (usize, bool) {
     let fallback = fallback_cpu % cpu_local::MAX_CPUS;
     let mask = rps_cpu_mask();
     if mask == 0 {
-        return fallback;
+        return (fallback, false);
     }
     let chosen = rps_select_cpu_with_mask(flow_hash, mask, fallback);
     // lint-fetch-add: allow (monotonic RPS steering telemetry counter)
@@ -8694,7 +8717,13 @@ pub fn rps_select_cpu(flow_hash: u32, fallback_cpu: usize) -> usize {
         // lint-fetch-add: allow (monotonic RPS remote-steering telemetry counter)
         RPS_REMOTE_STEERED.fetch_add(1, Ordering::Relaxed);
     }
-    chosen
+    (chosen, true)
+}
+
+/// Select the target `SOFTNET_DATA` CPU for an incoming flow hash using the
+/// active global RPS CPU mask, falling back to `fallback_cpu` when RPS is off.
+pub fn rps_select_cpu(flow_hash: u32, fallback_cpu: usize) -> usize {
+    rps_select_cpu_with_provenance(flow_hash, fallback_cpu).0
 }
 
 /// Bind `cpu` to a preferred transmit queue (`Some(q)`) or clear its XPS pin (`None`).
@@ -8785,11 +8814,20 @@ struct SoftnetSlotReservation {
 }
 
 impl SoftnetSlotReservation {
-    fn publish(mut self, item: LoopbackBacklogItem) {
+    fn publish(self, item: LoopbackBacklogItem) {
+        self.publish_directed(item, false);
+    }
+
+    fn publish_directed(mut self, item: LoopbackBacklogItem, cpu_directed: bool) {
         debug_assert!(self.active);
         self.active = false;
         with_softnet_lock(self.cpu, |backlog| {
-            backlog.publish_reserved(item);
+            backlog.publish_reserved(item, cpu_directed);
+            if cpu_directed {
+                SOFTNET_DATA[self.cpu]
+                    .directed_pending
+                    .store(backlog.directed_count, Ordering::Release);
+            }
             GLOBAL_NET_RX_PENDING.fetch_add(1, Ordering::AcqRel);
             SOFTNET_DATA[self.cpu].pending.store(true, Ordering::SeqCst);
         });
@@ -8825,8 +8863,21 @@ fn reserve_softnet_slot(cpu: usize) -> Result<SoftnetSlotReservation, TxError> {
 /// (mirrors Linux `enqueue_to_backlog`). Drops any rejected item strictly
 /// outside `SOFTNET_DATA[cpu].backlog` and with interrupts restored.
 fn enqueue_loopback_item(cpu: usize, item: LoopbackBacklogItem) -> bool {
-    let push_res = with_softnet_lock(cpu, |backlog| match backlog.push(item) {
+    enqueue_loopback_item_directed(cpu, item, false)
+}
+
+fn enqueue_loopback_item_directed(
+    cpu: usize,
+    item: LoopbackBacklogItem,
+    cpu_directed: bool,
+) -> bool {
+    let push_res = with_softnet_lock(cpu, |backlog| match backlog.push(item, cpu_directed) {
         Ok(()) => {
+            if cpu_directed {
+                SOFTNET_DATA[cpu]
+                    .directed_pending
+                    .store(backlog.directed_count, Ordering::Release);
+            }
             GLOBAL_NET_RX_PENDING.fetch_add(1, Ordering::AcqRel);
             SOFTNET_DATA[cpu].pending.store(true, Ordering::SeqCst);
             Ok(())
@@ -8848,16 +8899,31 @@ fn enqueue_loopback_item(cpu: usize, item: LoopbackBacklogItem) -> bool {
     }
 }
 
+#[cfg(test)]
 fn pop_loopback_item(cpu: usize) -> Option<LoopbackBacklogItem> {
+    pop_loopback_item_checked(cpu, true)
+}
+
+fn pop_loopback_item_checked(cpu: usize, allow_directed: bool) -> Option<LoopbackBacklogItem> {
     with_softnet_lock(cpu, |backlog| {
-        let item = backlog.pop();
-        if item.is_some() {
+        let popped = backlog.pop(allow_directed);
+        if let Some((item, was_directed)) = popped {
+            if was_directed {
+                SOFTNET_DATA[cpu]
+                    .directed_pending
+                    .store(backlog.directed_count, Ordering::Release);
+            }
             GLOBAL_NET_RX_PENDING.fetch_sub(1, Ordering::AcqRel);
+            if backlog.is_empty() {
+                SOFTNET_DATA[cpu].pending.store(false, Ordering::Release);
+            }
+            Some(item)
+        } else {
+            if backlog.is_empty() {
+                SOFTNET_DATA[cpu].pending.store(false, Ordering::Release);
+            }
+            None
         }
-        if backlog.is_empty() {
-            SOFTNET_DATA[cpu].pending.store(false, Ordering::Release);
-        }
-        item
     })
 }
 
@@ -9231,8 +9297,18 @@ fn process_softirq_item(item: LoopbackBacklogItem, cpu: usize, stats: &NetStats)
 /// Drain up to `budget` queued loopback packets from `SOFTNET_DATA[cpu]`
 /// (mirrors Linux `net_rx_action` -> `process_backlog`). Non-reentrant per CPU.
 #[inline(never)]
+#[cfg(test)]
 fn drain_softnet_cpu(cpu: usize, budget: usize) -> usize {
+    drain_softnet_cpu_inner(cpu, budget, true)
+}
+
+#[inline(never)]
+fn drain_softnet_cpu_inner(cpu: usize, budget: usize, allow_directed: bool) -> usize {
     if budget == 0 || !SOFTNET_DATA[cpu].pending.load(Ordering::Acquire) {
+        return 0;
+    }
+    if !allow_directed && SOFTNET_DATA[cpu].directed_pending.load(Ordering::Acquire) > 0 {
+        raise_net_rx_softirq_on_cpu(cpu);
         return 0;
     }
     if SOFTNET_DATA[cpu]
@@ -9266,7 +9342,7 @@ fn drain_softnet_cpu(cpu: usize, budget: usize) -> usize {
     let stats = rx_ingress_net_stats();
     let mut processed = 0usize;
     while processed < budget {
-        let Some(item) = pop_loopback_item(cpu) else {
+        let Some(item) = pop_loopback_item_checked(cpu, allow_directed) else {
             break;
         };
         process_softirq_item(item, cpu, stats);
@@ -9278,14 +9354,14 @@ fn drain_softnet_cpu(cpu: usize, budget: usize) -> usize {
             .fetch_add(processed as u64, Ordering::Relaxed);
     }
     // Release `draining` BEFORE checking `pending` so any remote CPU woken by
-    // `raise_net_rx_softirq()` (or any late concurrent enqueuer) observes
+    // `raise_net_rx_softirq_on_cpu()` (or any late concurrent enqueuer) observes
     // `draining == false` and cannot drop the wakeup on contention.
     drop(guard);
     if SOFTNET_DATA[cpu].pending.load(Ordering::SeqCst) {
         NET_RX_SOFTIRQ_STATS
             .deferred
             .fetch_add(1, Ordering::Relaxed);
-        raise_net_rx_softirq();
+        raise_net_rx_softirq_on_cpu(cpu);
     }
     processed
 }
@@ -9295,13 +9371,13 @@ fn drain_softnet_cpu(cpu: usize, budget: usize) -> usize {
 /// or hard-IRQ callers return immediately without recursing, deferring delivery
 /// to the enclosing softirq drain or kernel `soft_progress` loop.
 ///
-/// `allow_migration_inline_without_rps` permits draining `cpu` inline when
-/// `cpu != exec_cpu` and RPS is disabled (`rps_cpu_mask() == 0`), which occurs
-/// for local loopback TX if the sender migrated between `rps_select_cpu` and
-/// here. Explicitly CPU-directed callers (such as XDP CPUMAP redirects) pass
-/// `false` so remote steering is never defeated by inline draining.
+/// `cpu_directed` carries the enqueue-time steering provenance (`true` for
+/// explicit XDP CPUMAP redirects or active RPS steering; `false` for unsteered
+/// local loopback). Remote inline draining is permitted only when `cpu_directed`
+/// is `false` AND `SOFTNET_DATA[cpu]` holds zero CPU-directed entries, so an
+/// ordinary migrated loopback sender can never steal explicitly steered frames.
 #[inline(never)]
-fn kick_net_rx_softirq(cpu: usize, allow_migration_inline_without_rps: bool) {
+fn kick_net_rx_softirq(cpu: usize, cpu_directed: bool) {
     let exec_cpu = current_softnet_cpu();
     if cpu_local::current_cpu().in_irq()
         || !interrupts_enabled()
@@ -9314,14 +9390,16 @@ fn kick_net_rx_softirq(cpu: usize, allow_migration_inline_without_rps: bool) {
         raise_net_rx_softirq_on_cpu(cpu);
         return;
     }
-    if cpu != exec_cpu && (!allow_migration_inline_without_rps || rps_cpu_mask() != 0) {
+    if cpu != exec_cpu
+        && (cpu_directed || SOFTNET_DATA[cpu].directed_pending.load(Ordering::Acquire) > 0)
+    {
         // Remote steering (explicit XDP CPUMAP or active RPS): wake the target
         // CPU's NET_RX softirq / ksoftirqd instead of draining its backlog
         // inline on the originating CPU.
         raise_net_rx_softirq_on_cpu(cpu);
         return;
     }
-    let _ = drain_softnet_cpu(cpu, NET_RX_SOFTIRQ_BUDGET);
+    let _ = drain_softnet_cpu_inner(cpu, NET_RX_SOFTIRQ_BUDGET, cpu == exec_cpu);
 }
 
 /// Return `true` if the current CPU's `SOFTNET_DATA` loopback backlog still has
@@ -9335,15 +9413,16 @@ pub fn has_local_net_rx_backlog_pending() -> bool {
 
 /// Process-context `NET_RX_SOFTIRQ` deferred drain registered with
 /// `kernel_core::register_soft_progress_callback`. Drains the local CPU's
-/// backlog first and falls back to any other CPU with pending packets so
-/// cross-CPU task migration can never strand queued loopback traffic.
+/// backlog first and falls back to any other CPU with unsteered pending packets
+/// so cross-CPU task migration cannot strand ordinary loopback traffic while
+/// preserving explicit XDP CPUMAP / RPS steering on remote CPUs.
 pub fn drain_net_rx_softirq() {
     if GLOBAL_NET_RX_PENDING.load(Ordering::Acquire) == 0 {
         return;
     }
     let cur = current_softnet_cpu();
     let mut remaining = NET_RX_SOFTIRQ_BUDGET;
-    remaining = remaining.saturating_sub(drain_softnet_cpu(cur, remaining));
+    remaining = remaining.saturating_sub(drain_softnet_cpu_inner(cur, remaining, true));
     if remaining > 0 && GLOBAL_NET_RX_PENDING.load(Ordering::Acquire) > 0 {
         for cpu in 0..cpu_local::MAX_CPUS {
             if cpu == cur {
@@ -9353,15 +9432,25 @@ pub fn drain_net_rx_softirq() {
                 break;
             }
             if SOFTNET_DATA[cpu].pending.load(Ordering::Acquire) {
-                remaining = remaining.saturating_sub(drain_softnet_cpu(cpu, remaining));
+                if SOFTNET_DATA[cpu].directed_pending.load(Ordering::Acquire) > 0 {
+                    raise_net_rx_softirq_on_cpu(cpu);
+                } else {
+                    remaining =
+                        remaining.saturating_sub(drain_softnet_cpu_inner(cpu, remaining, false));
+                }
             }
         }
     }
-    // Always re-arm soft progress if any CPU still has queued packets (for
-    // example after exact-budget exhaustion on `cur` while remote CPUs hold
-    // pending items).
+    // Re-arm the appropriate CPU(s) if any backlog still has queued packets.
     if GLOBAL_NET_RX_PENDING.load(Ordering::SeqCst) > 0 {
-        raise_net_rx_softirq();
+        if SOFTNET_DATA[cur].pending.load(Ordering::SeqCst) {
+            raise_net_rx_softirq();
+        }
+        for (cpu, slot) in SOFTNET_DATA.iter().enumerate() {
+            if cpu != cur && slot.pending.load(Ordering::SeqCst) {
+                raise_net_rx_softirq_on_cpu(cpu);
+            }
+        }
     }
 }
 
@@ -9620,8 +9709,8 @@ fn deliver_loopback_v6_chain_on_if_inner(
         return Err(TxError::LinkDown);
     };
     let flow_hash = compute_l3_flow_hash_v6(src, dst, next_header, sport, dport);
-    let cpu = rps_select_cpu(flow_hash, current_softnet_cpu());
-    if !enqueue_loopback_item(
+    let (cpu, cpu_directed) = rps_select_cpu_with_provenance(flow_hash, current_softnet_cpu());
+    if !enqueue_loopback_item_directed(
         cpu,
         LoopbackBacklogItem::Ipv6Packet {
             net_ns_id,
@@ -9631,10 +9720,11 @@ fn deliver_loopback_v6_chain_on_if_inner(
             hop: 0,
             pkt: initial_pkt,
         },
+        cpu_directed,
     ) {
         return Err(TxError::QueueFull);
     }
-    kick_net_rx_softirq(cpu, true);
+    kick_net_rx_softirq(cpu, cpu_directed);
 
     Ok(0)
 }
@@ -10082,7 +10172,7 @@ fn transmit_loopback(
         (0, 0)
     };
     let flow_hash = compute_l3_flow_hash_v4(src_ip, dst_ip, proto as u8, sport, dport);
-    let cpu = rps_select_cpu(flow_hash, current_softnet_cpu());
+    let (cpu, cpu_directed) = rps_select_cpu_with_provenance(flow_hash, current_softnet_cpu());
     let pending_item = prepare_loopback_direct_item(
         src_ip, dst_ip, proto, eff_ttl, dscp_ecn, payload, net_ns_id, now_ms,
     )?;
@@ -10168,8 +10258,8 @@ fn transmit_loopback(
             }
             _ => {
                 let reservation = reserve_softnet_slot(cpu)?;
-                reservation.publish(pending_item);
-                kick_net_rx_softirq(cpu, true);
+                reservation.publish_directed(pending_item, cpu_directed);
+                kick_net_rx_softirq(cpu, cpu_directed);
                 return Ok(());
             }
         };
@@ -10179,11 +10269,11 @@ fn transmit_loopback(
                 // Conntrack finalization and TCP owner commit have completed
                 // and all outer locks are dropped; publish visibly now.
                 if let Some(reservation) = slot.take() {
-                    reservation.publish(pending_item);
-                } else if !enqueue_loopback_item(cpu, pending_item) {
+                    reservation.publish_directed(pending_item, cpu_directed);
+                } else if !enqueue_loopback_item_directed(cpu, pending_item, cpu_directed) {
                     return Err(TxError::QueueFull);
                 }
-                kick_net_rx_softirq(cpu, true);
+                kick_net_rx_softirq(cpu, cpu_directed);
                 return Ok(());
             }
             CtEgressResult::Rejected(res) if res.resource_exhausted => {
@@ -10217,12 +10307,12 @@ fn transmit_loopback(
                 drop(pending_item);
                 return Err(TxError::InvalidBuffer);
             }
-            reservation.publish(pending_item);
+            reservation.publish_directed(pending_item, cpu_directed);
         } else {
             let reservation = reserve_softnet_slot(cpu)?;
-            reservation.publish(pending_item);
+            reservation.publish_directed(pending_item, cpu_directed);
         }
-        kick_net_rx_softirq(cpu, true);
+        kick_net_rx_softirq(cpu, cpu_directed);
         Ok(())
     }
 }
@@ -22046,7 +22136,7 @@ mod tests {
                 pkt,
             },
         ));
-        kick_net_rx_softirq(test_cpu, true);
+        kick_net_rx_softirq(test_cpu, false);
 
         // Nested kick must NOT recurse or consume the queued item.
         assert!(
@@ -22549,7 +22639,35 @@ mod tests {
                 SOFTNET_DATA[target_cpu].pending.load(Ordering::Acquire),
                 "remote XDP CPUMAP redirect must remain queued on target CPU when RPS is disabled"
             );
-            assert!(drain_softnet_cpu(target_cpu, 8) >= 1);
+            // A migrated unsteered loopback sender kicking `target_cpu` or
+            // running `drain_net_rx_softirq()` on CPU 0 must NOT drain the
+            // remote CPU's explicitly directed XDP CPUMAP frame.
+            assert!(enqueue_loopback_item(
+                target_cpu,
+                LoopbackBacklogItem::Ipv4Packet {
+                    net_ns_id: 1,
+                    now_ms: 100,
+                    hop: 0,
+                    pkt: WirePacket::try_copy_from_slice(&[0u8; 20]).unwrap(),
+                },
+            ));
+            kick_net_rx_softirq(target_cpu, false);
+            drain_net_rx_softirq();
+            assert!(
+                SOFTNET_DATA[target_cpu].pending.load(Ordering::Acquire)
+                    && SOFTNET_DATA[target_cpu]
+                        .directed_pending
+                        .load(Ordering::Acquire)
+                        == 1,
+                "migrated loopback kick/fallback drain must not steal remote CPUMAP frames"
+            );
+            assert_eq!(drain_softnet_cpu(target_cpu, 8), 2);
+            assert_eq!(
+                SOFTNET_DATA[target_cpu]
+                    .directed_pending
+                    .load(Ordering::Acquire),
+                0
+            );
         } else {
             let _ = drain_softnet_cpu(target_cpu, 8);
         }

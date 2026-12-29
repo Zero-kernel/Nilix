@@ -7379,7 +7379,9 @@ fn recv_socket_into_iovecs_with_control(
         return Err(SyscallError::EINVAL);
     }
 
-    if total_cap != 0 {
+    let is_peek = (flag_bits & MSG_PEEK) != 0;
+    let is_trunc = (flag_bits & MSG_TRUNC) != 0;
+    if total_cap != 0 && !(is_tcp && is_trunc) {
         validate_iovecs_writable(iovs, total_cap)?;
     }
 
@@ -7393,11 +7395,7 @@ fn recv_socket_into_iovecs_with_control(
         net::RecvTransactionError::Commit(error) => error,
     };
 
-    let is_peek = (flag_bits & MSG_PEEK) != 0;
     if is_tcp {
-        if flag_bits & MSG_TRUNC != 0 {
-            return Err(SyscallError::EINVAL);
-        }
         let mut wrote_msghdr = false;
         let copied = net::socket_table()
             .tcp_recv_with_commit_peek_ts(
@@ -7408,7 +7406,7 @@ fn recv_socket_into_iovecs_with_control(
                 timeout,
                 is_peek,
                 |data, rx_ts| {
-                    if !data.is_empty() {
+                    if !is_trunc && !data.is_empty() {
                         copy_slice_to_iovecs(iovs, data)?;
                     }
                     if let Some(user_msg) = msg_hdr_user {

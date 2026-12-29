@@ -101,19 +101,29 @@ impl ExitPidIdentity {
     }
 }
 
+/// Heap-admitted overflow storage for deeply nested (`depth >= 2`) PID
+/// namespace PGID identities. Sharing one `Arc` across forked/inherited
+/// members charges `HeapClass::CoreProcess` once and releases it automatically
+/// on final drop.
+#[derive(Debug)]
+struct AdmittedExitPidIdentity {
+    identity: ExitPidIdentity,
+    _charge: HeapCharge,
+}
+
 /// Compact preserved PGID identity for `ThreadGroup`.
 ///
 /// Stores a single non-root nested PID namespace `(ns_id, local_pgid)` inline
 /// (24 bytes total, zero heap allocation for both root and depth-1 nested
-/// namespaces) and spills to a shared `Arc<ExitPidIdentity>` only for
-/// multi-level nesting (depth >= 2). This keeps `ThreadGroup` compact under
-/// `HeapClass::CoreProcess` admission budgets while preserving `wait4(-pgid)` /
-/// `waitid(P_PGID, pgid)` resolution after group-leader exit and reap.
+/// namespaces) and spills to a shared, `HeapClass::CoreProcess`-admitted
+/// `Arc<AdmittedExitPidIdentity>` only for multi-level nesting (depth >= 2).
+/// This preserves `wait4(-pgid)` / `waitid(P_PGID, pgid)` / `setpgid`
+/// resolution after group-leader exit and reap without bypassing heap admission.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct PgidNsIdentity {
     inline_ns_id: u64,
     inline_pgid: u32,
-    extra: Option<Arc<ExitPidIdentity>>,
+    extra: Option<Arc<AdmittedExitPidIdentity>>,
 }
 
 impl PgidNsIdentity {
@@ -146,10 +156,18 @@ impl PgidNsIdentity {
                 extra: None,
             });
         }
+        let arc_bytes = arc_charge_bytes::<AdmittedExitPidIdentity>().map_err(|_| AllocError)?;
+        let arc_reservation =
+            try_reserve_heap(HeapClass::CoreProcess, arc_bytes).map_err(|_| AllocError)?;
+        let charge = arc_reservation.commit().map_err(|_| AllocError)?;
+        let extra = Arc::try_new(AdmittedExitPidIdentity {
+            identity,
+            _charge: charge,
+        })?;
         Ok(Self {
             inline_ns_id: last_ns_id,
             inline_pgid: last_pgid,
-            extra: Some(Arc::try_new(identity)?),
+            extra: Some(extra),
         })
     }
 
@@ -173,7 +191,7 @@ impl PgidNsIdentity {
         }
         self.extra
             .as_ref()
-            .and_then(|full| full.pid_in(namespace_id))
+            .and_then(|full| full.identity.pid_in(namespace_id))
     }
 }
 
