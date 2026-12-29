@@ -13631,8 +13631,16 @@ mod thread_listing_tests {
             single.contains("\nCpus_allowed:\t80000000,00000000\nCpus_allowed_list:\t63\n"),
             "{single}"
         );
-        worker.lock().is_kthread = true;
         process::set_test_online_cpu_mask_override(1);
+        // With the requested CPU offline, only an explicit kernel-thread
+        // pin prevents migration to the remaining root CPU.
+        worker.lock().is_kthread = false;
+        let migratable = read_all(&file);
+        assert!(
+            migratable.contains("\nCpus_allowed:\t00000000,00000001\nCpus_allowed_list:\t0\n"),
+            "{migratable}"
+        );
+        worker.lock().is_kthread = true;
         let pinned = read_all(&file);
         assert!(
             pinned.contains("\nCpus_allowed:\t00000000,00000000\nCpus_allowed_list:\t\n"),

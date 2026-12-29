@@ -32122,10 +32122,14 @@ pub fn try_task_cpu_mask(task: &Process) -> Option<u64> {
         return None;
     }
     let online = sched_online_cpu_mask();
-    Some(if task.allowed_cpus == 0 {
+    let eligible = task.allowed_cpus & online;
+    // Match the scheduler's root-set fallback. Only an explicit kernel
+    // thread pin forbids migration when every requested CPU is offline.
+    let pinned = task.is_kthread && task.allowed_cpus != 0;
+    Some(if eligible == 0 && !pinned {
         online
     } else {
-        task.allowed_cpus & online
+        eligible
     })
 }
 
