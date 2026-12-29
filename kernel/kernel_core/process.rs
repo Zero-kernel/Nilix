@@ -40059,7 +40059,7 @@ enum MappingRss {
 /// reusable. Fault, heap, PT and reservation counters are read at each commit.
 #[derive(Default)]
 pub(crate) struct MprotectRss {
-    next_generation: u64,
+    next_generation: u32,
     mappings: Option<MappingRss>,
     #[cfg(test)]
     pub(crate) slow_samples: usize,
@@ -40073,7 +40073,8 @@ impl MprotectRss {
     pub(crate) fn observe_write(&mut self, mm: &mut MmLockGuard<'_>) {
         mm.quiesce_vma_readers();
         let generation = mm.write_generation();
-        if generation != self.next_generation || generation == u64::MAX {
+        // Never reuse an old snapshot once the per-MM generation saturates.
+        if generation != self.next_generation || generation == u32::MAX {
             self.mappings = None;
         }
         self.next_generation = generation.saturating_add(1);
@@ -42438,6 +42439,16 @@ mod process_hotpath_tests {
             core::mem::size_of::<MmState>() <= 888,
             "MmState size must stay within the 888-byte 1x boot CoreProcess budget"
         );
+        const {
+            assert!(
+                core::mem::size_of::<MmLock>() <= 920,
+                "MmLock size must stay within the 920-byte 1x boot CoreProcess budget"
+            );
+            assert!(
+                core::mem::size_of::<OwnerCpuMutex<Process>>() <= 3840,
+                "The guarded PCB must stay within the 3840-byte 1x boot CoreProcess budget"
+            );
+        }
     }
 
     #[test]

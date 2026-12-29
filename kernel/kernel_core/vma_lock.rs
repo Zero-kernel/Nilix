@@ -814,9 +814,6 @@ pub struct MmLock {
     /// Lock-free Release/Acquire mirror of `MmState::mm_exec_gen`, published
     /// automatically whenever a mutable `MmLockGuard` drops.
     exec_gen: AtomicU64,
-    /// Completed mutable guards. Only accessed under `inner`. Saturation
-    /// permanently disables reuse of snapshots across lock drops.
-    write_generation: AtomicU64,
 }
 
 impl Drop for MmLock {
@@ -839,7 +836,6 @@ impl MmLock {
             inner: OwnerCpuMutex::new(state),
             vma_table: AtomicPtr::new(ptr::null_mut()),
             exec_gen: AtomicU64::new(exec_gen),
-            write_generation: AtomicU64::new(0),
         }
     }
 
@@ -1026,8 +1022,8 @@ impl MmLockGuard<'_> {
     /// Generation before this guard commits. Read-only guards can still fold
     /// pending anonymous fault bytes, so this covers only the VMA maps.
     #[inline]
-    pub(crate) fn write_generation(&self) -> u64 {
-        self.mm.write_generation.load(Ordering::Relaxed)
+    pub(crate) fn write_generation(&self) -> u32 {
+        self.guard.write_generation()
     }
 
     /// Explicitly quiesce all concurrent per-VMA fault readers and fold any
@@ -1085,9 +1081,7 @@ impl Drop for MmLockGuard<'_> {
         if !self.write_active {
             return;
         }
-        self.mm
-            .write_generation
-            .store(self.write_generation().saturating_add(1), Ordering::Relaxed);
+        self.guard.advance_write_generation();
         self.mm
             .exec_gen
             .store(self.guard.mm_exec_gen, Ordering::Release);

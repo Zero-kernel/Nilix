@@ -96,6 +96,9 @@ fn cpu_token_exception() -> usize {
 pub struct OwnerCpuMutex<T: ?Sized> {
     owner: AtomicUsize,
     locked: AtomicBool,
+    /// Optional write tracking for wrappers such as MmLock. Fits alongside
+    /// `locked` in the existing header for MmState and Process payloads.
+    write_generation: AtomicU32,
     data: UnsafeCell<T>,
 }
 
@@ -119,6 +122,7 @@ impl<T> OwnerCpuMutex<T> {
         Self {
             owner: AtomicUsize::new(NO_OWNER),
             locked: AtomicBool::new(false),
+            write_generation: AtomicU32::new(0),
             data: UnsafeCell::new(value),
         }
     }
@@ -137,6 +141,7 @@ impl<T> OwnerCpuMutex<T> {
     pub unsafe fn init_in_place(slot: *mut Self, init_data: impl FnOnce(*mut T)) {
         core::ptr::addr_of_mut!((*slot).owner).write(AtomicUsize::new(NO_OWNER));
         core::ptr::addr_of_mut!((*slot).locked).write(AtomicBool::new(false));
+        core::ptr::addr_of_mut!((*slot).write_generation).write(AtomicU32::new(0));
         let data_ptr = UnsafeCell::raw_get(core::ptr::addr_of!((*slot).data));
         init_data(data_ptr);
     }
@@ -209,6 +214,22 @@ impl<T: ?Sized + core::fmt::Debug> core::fmt::Debug for OwnerCpuMutex<T> {
                 .field("data", &"<locked>")
                 .finish(),
         }
+    }
+}
+
+impl<T: ?Sized> OwnerCpuMutexGuard<'_, T> {
+    /// Tracked by the wrapper that decides which holds are writes. Access
+    /// is serialized by the guard. A saturated generation cannot prove reuse.
+    #[inline]
+    pub(crate) fn write_generation(&self) -> u32 {
+        self.lock.write_generation.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub(crate) fn advance_write_generation(&mut self) {
+        self.lock
+            .write_generation
+            .store(self.write_generation().saturating_add(1), Ordering::Relaxed);
     }
 }
 
@@ -580,6 +601,17 @@ mod tests {
     }
 
     #[test]
+    fn tracked_writes_saturate_instead_of_reusing_an_old_generation() {
+        let lock = OwnerCpuMutex::new(());
+        assert_eq!(lock.lock().write_generation(), 0);
+        lock.write_generation.store(u32::MAX - 1, Ordering::Relaxed);
+        lock.lock().advance_write_generation();
+        assert_eq!(lock.lock().write_generation(), u32::MAX);
+        lock.lock().advance_write_generation();
+        assert_eq!(lock.lock().write_generation(), u32::MAX);
+    }
+
+    #[test]
     fn nested_try_lock_fails_and_names_this_cpu() {
         // The reentry signature the shared-fault path diagnoses: a try-lock
         // that fails while the record names the CPU that is asking.
@@ -609,6 +641,7 @@ mod tests {
             {
                 let mut g = mutex.lock();
                 assert!(mutex.held_by_current_cpu());
+                assert_eq!(g.write_generation(), 0);
                 assert_eq!(g[0], 1);
                 assert_eq!(g[15], 46);
                 g[3] = 99;
