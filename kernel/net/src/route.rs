@@ -454,7 +454,7 @@ impl RouteTable {
         gateway: Option<Ipv4Addr>,
         ifindex: Option<u32>,
     ) -> Result<(), RouteError> {
-        self.del_v4_scoped_inner(dst, prefix_len, gateway, ifindex, false)
+        self.del_v4_filtered(dst, prefix_len, gateway, ifindex, None, false)
     }
 
     /// Delete an IPv4 route optionally restricted to `ifindex`, excluding
@@ -468,15 +468,18 @@ impl RouteTable {
         gateway: Option<Ipv4Addr>,
         ifindex: Option<u32>,
     ) -> Result<(), RouteError> {
-        self.del_v4_scoped_inner(dst, prefix_len, gateway, ifindex, true)
+        self.del_v4_filtered(dst, prefix_len, gateway, ifindex, None, true)
     }
 
-    fn del_v4_scoped_inner(
+    /// Delete the first visible route matching the prefix and all supplied filters.
+    /// A missing metric preserves the insertion-order behavior of scoped deletes.
+    pub fn del_v4_filtered(
         &mut self,
         dst: Ipv4Addr,
         prefix_len: u8,
         gateway: Option<Ipv4Addr>,
         ifindex: Option<u32>,
+        metric: Option<u32>,
         exclude_eth0: bool,
     ) -> Result<(), RouteError> {
         if prefix_len > 32 {
@@ -492,6 +495,7 @@ impl RouteTable {
                 && r.prefix_len == prefix_len
                 && gateway.map_or(true, |g| r.gateway == Some(g))
                 && ifindex.map_or(true, |idx| r.ifindex == idx)
+                && metric.is_none_or(|m| r.metric == m)
         });
         match pos {
             Some(idx) => {
@@ -1220,6 +1224,40 @@ mod tests {
                 ifindex: IFINDEX_ETH0,
             }
         );
+    }
+
+    #[test]
+    fn route_table_v4_metric_delete_respects_hidden_eth0() {
+        let mut table = RouteTable::new_loopback_only();
+        let hidden = Ipv4RouteEntry {
+            dst: Ipv4Addr([198, 51, 100, 0]),
+            prefix_len: 24,
+            gateway: None,
+            ifindex: IFINDEX_ETH0,
+            metric: 80,
+            flags: RTF_UP,
+        };
+        let visible = Ipv4RouteEntry {
+            ifindex: IFINDEX_LO,
+            metric: 20,
+            ..hidden
+        };
+        table.add_v4(hidden).unwrap();
+        table.add_v4(visible).unwrap();
+
+        // An exact metric must neither expose eth0 nor fall back to the visible route.
+        assert_eq!(
+            table.del_v4_filtered(hidden.dst, 24, None, None, Some(80), true),
+            Err(RouteError::NotFound)
+        );
+        assert!(table.routes_v4().contains(&hidden));
+        assert!(table.routes_v4().contains(&visible));
+
+        table
+            .del_v4_filtered(hidden.dst, 24, None, None, Some(80), false)
+            .unwrap();
+        assert!(!table.routes_v4().contains(&hidden));
+        assert!(table.routes_v4().contains(&visible));
     }
 
     #[test]

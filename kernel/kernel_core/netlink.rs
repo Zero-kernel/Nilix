@@ -5258,6 +5258,7 @@ fn handle_rtm_delroute(
     let mut dst = net::Ipv4Addr::UNSPECIFIED;
     let mut gateway: Option<net::Ipv4Addr> = None;
     let mut oif: Option<u32> = None;
+    let mut priority = 0;
 
     for attr in NlaIter::new(&body[RTMSG_LEN..]) {
         let (ty, val) = attr?;
@@ -5265,12 +5266,15 @@ fn handle_rtm_delroute(
             RTA_DST => dst = parse_nla_ipv4(val)?,
             RTA_GATEWAY => gateway = Some(parse_nla_ipv4(val)?),
             RTA_OIF => oif = Some(parse_nla_u32(val)?),
+            RTA_PRIORITY => priority = parse_nla_u32(val)?,
             _ => {}
         }
     }
 
+    // Linux IPv4 deletes treat both omitted and zero RTA_PRIORITY as a wildcard.
+    let metric = (priority != 0).then_some(priority);
     sock.net_ns
-        .del_v4_route_scoped(dst, dst_len, gateway, oif)
+        .del_v4_route_filtered(dst, dst_len, gateway, oif, metric)
         .map_err(map_route_err)?;
     let deleted_entry = net::Ipv4RouteEntry {
         dst: net::mask_v4_prefix(dst, dst_len),
@@ -5296,6 +5300,80 @@ pub(crate) static AUDIT_RING_TEST_LOCK: spin::Mutex<()> = spin::Mutex::new(());
 mod tests {
     use super::*;
     use crate::net_namespace::ROOT_NET_NAMESPACE;
+
+    #[test]
+    fn netlink_rtm_delroute_matches_ipv4_priority() {
+        const DST: [u8; 4] = [198, 51, 100, 0];
+        const GW: [u8; 4] = [192, 0, 2, 1];
+        const OIF: u32 = net::IFINDEX_LO;
+
+        mm::publish_heap_budgets();
+        let ns = NetNamespace::new_child(ROOT_NET_NAMESPACE.clone()).unwrap();
+        let sock = create_netlink_socket(ns.clone(), 3, NETLINK_ROUTE, 0).unwrap();
+        let send = |kind, gw: [u8; 4], oif, priority: Option<u32>| {
+            let mut req = NlMsgBuilder::new();
+            let mut flags = NLM_F_REQUEST | NLM_F_ACK;
+            if kind == RTM_NEWROUTE {
+                flags |= NLM_F_CREATE;
+            }
+            let start = req.begin_msg(kind, flags, 1, 0).unwrap();
+            let mut rtmsg = [0u8; RTMSG_LEN];
+            rtmsg[0] = RT_AF_INET;
+            rtmsg[1] = 24;
+            rtmsg[4] = RT_TABLE_MAIN;
+            rtmsg[7] = RTN_UNICAST;
+            req.push_bytes(&rtmsg).unwrap();
+            req.put_attr(RTA_DST, &DST).unwrap();
+            req.put_attr(RTA_GATEWAY, &gw).unwrap();
+            req.put_attr_u32(RTA_OIF, oif).unwrap();
+            if let Some(priority) = priority {
+                req.put_attr_u32(RTA_PRIORITY, priority).unwrap();
+            }
+            req.finish_msg(start).unwrap();
+            handle_netlink_send(&sock, req.buf.as_slice(), 100, true).unwrap();
+            sock.recv_with_commit(false, |reply, _| {
+                assert_eq!(parse_nl_hdr(reply).unwrap().nlmsg_type, NLMSG_ERROR);
+                parse_nla_i32(&reply[NLMSG_HDRLEN..NLMSG_HDRLEN + 4])
+            })
+            .unwrap()
+        };
+        let metrics = || {
+            ns.list_v4_routes()
+                .unwrap()
+                .as_slice()
+                .iter()
+                .filter(|r| r.dst.0 == DST && r.prefix_len == 24)
+                .map(|r| r.metric)
+                .collect::<Vec<_>>()
+        };
+
+        for (first, second, wildcard) in [(80, 20, None), (20, 80, Some(0))] {
+            for metric in [first, second] {
+                assert_eq!(send(RTM_NEWROUTE, GW, OIF, Some(metric)), 0);
+            }
+
+            // Each filter must match the same route. Failures leave both entries intact.
+            let missing = SyscallError::ESRCH as i32;
+            assert_eq!(send(RTM_DELROUTE, GW, OIF, Some(42)), missing);
+            assert_eq!(
+                send(RTM_DELROUTE, [192, 0, 2, 2], OIF, Some(second)),
+                missing
+            );
+            assert_eq!(send(RTM_DELROUTE, GW, 99, Some(second)), missing);
+            assert_eq!(metrics(), [first, second]);
+
+            assert_eq!(send(RTM_DELROUTE, GW, OIF, Some(second)), 0);
+            assert_eq!(metrics(), [first]);
+
+            // Restore the pair and exercise both forms of wildcard deletion.
+            assert_eq!(send(RTM_NEWROUTE, GW, OIF, Some(second)), 0);
+            assert_eq!(send(RTM_DELROUTE, GW, OIF, wildcard), 0);
+            assert_eq!(metrics(), [second]);
+            assert_eq!(send(RTM_DELROUTE, GW, OIF, Some(second)), 0);
+            assert!(metrics().is_empty());
+        }
+        close_netlink_socket(sock.id);
+    }
 
     #[test]
     fn netlink_route_veth_create_addr_route_and_dump() {
