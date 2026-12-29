@@ -3162,6 +3162,18 @@ impl OverlayFs {
         if self.metacopy_promos.lock().contains_key(&upper_key) {
             return Err(FsError::Again);
         }
+        // Route block-IO-throttled layers directly to `finalize_metacopy_from_staged_unlocked`
+        // so `io.max` admission, refunds, and `io.stat` settlement never execute under
+        // `topology::write()`.
+        if crate::traits::inode_is_block_io_throttled_dyn(
+            &**staged,
+            kernel_core::cgroup::IoDirection::Read,
+        ) || crate::traits::inode_is_block_io_throttled_dyn(
+            &**cur_upper,
+            kernel_core::cgroup::IoDirection::Write,
+        ) {
+            return Err(FsError::Again);
+        }
         let staged_size = match staged.stat() {
             Ok(st) => st.size,
             Err(e) => {

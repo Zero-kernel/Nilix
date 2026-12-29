@@ -10630,12 +10630,31 @@ impl IoBucketState {
 
     #[inline]
     fn clear_waiters(&mut self) {
-        self.byte_waiters.clear();
+        self.byte_waiters.clear_retaining_capacity();
     }
 
     #[inline]
     fn clear_iops_waiters(&mut self) {
-        self.iops_waiters.clear();
+        self.iops_waiters.clear_retaining_capacity();
+    }
+
+    fn take_unused_waiter_capacity(
+        &mut self,
+    ) -> (
+        Option<mm::RetiredAdmittedVecCapacity<(u64, u64, u64)>>,
+        Option<mm::RetiredAdmittedVecCapacity<(u64, u64, u64)>>,
+    ) {
+        let b = if self.bps.is_none() {
+            self.byte_waiters.take_empty_capacity()
+        } else {
+            None
+        };
+        let i = if self.iops.is_none() {
+            self.iops_waiters.take_empty_capacity()
+        } else {
+            None
+        };
+        (b, i)
     }
 
     #[inline]
@@ -10685,7 +10704,7 @@ impl IoBucketState {
         let mut idx = 0usize;
         while idx < self.byte_waiters.len() {
             if now_ns > self.byte_waiters.as_slice()[idx].2 {
-                let _ = self.byte_waiters.remove(idx);
+                let _ = self.byte_waiters.remove_retaining_capacity(idx);
             } else {
                 idx += 1;
             }
@@ -10693,7 +10712,7 @@ impl IoBucketState {
         let mut iidx = 0usize;
         while iidx < self.iops_waiters.len() {
             if now_ns > self.iops_waiters.as_slice()[iidx].2 {
-                let _ = self.iops_waiters.remove(iidx);
+                let _ = self.iops_waiters.remove_retaining_capacity(iidx);
             } else {
                 iidx += 1;
             }
@@ -10704,7 +10723,7 @@ impl IoBucketState {
         let mut idx = 0usize;
         while idx < self.byte_waiters.len() {
             if self.byte_waiters.as_slice()[idx].1 == waiter_id {
-                let _ = self.byte_waiters.remove(idx);
+                let _ = self.byte_waiters.remove_retaining_capacity(idx);
             } else {
                 idx += 1;
             }
@@ -10715,7 +10734,7 @@ impl IoBucketState {
         let mut idx = 0usize;
         while idx < self.iops_waiters.len() {
             if self.iops_waiters.as_slice()[idx].1 == waiter_id {
-                let _ = self.iops_waiters.remove(idx);
+                let _ = self.iops_waiters.remove_retaining_capacity(idx);
             } else {
                 idx += 1;
             }
@@ -10751,16 +10770,15 @@ impl IoBucketState {
             .position(|&(t, _, _)| iops_ticket < t)
             .unwrap_or(len);
         if len < IO_BYTE_WAITER_CAP {
-            if self
-                .iops_waiters
-                .try_push((iops_ticket, waiter_id, expires_at_ns))
-                .is_ok()
-            {
+            let entry = (iops_ticket, waiter_id, expires_at_ns);
+            let pushed = self.iops_waiters.push_reserved(entry).is_ok()
+                || self.iops_waiters.try_push(entry).is_ok();
+            if pushed {
                 let s = self.iops_waiters.as_mut_slice();
                 for i in (insert_pos..len).rev() {
                     s[i + 1] = s[i];
                 }
-                s[insert_pos] = (iops_ticket, waiter_id, expires_at_ns);
+                s[insert_pos] = entry;
             }
         } else if insert_pos < IO_BYTE_WAITER_CAP {
             let s = self.iops_waiters.as_mut_slice();
@@ -10790,16 +10808,15 @@ impl IoBucketState {
             .position(|&(t, _, _)| turn_ticket < t)
             .unwrap_or(len);
         if len < IO_BYTE_WAITER_CAP {
-            if self
-                .byte_waiters
-                .try_push((turn_ticket, waiter_id, expires_at_ns))
-                .is_ok()
-            {
+            let entry = (turn_ticket, waiter_id, expires_at_ns);
+            let pushed = self.byte_waiters.push_reserved(entry).is_ok()
+                || self.byte_waiters.try_push(entry).is_ok();
+            if pushed {
                 let s = self.byte_waiters.as_mut_slice();
                 for i in (insert_pos..len).rev() {
                     s[i + 1] = s[i];
                 }
-                s[insert_pos] = (turn_ticket, waiter_id, expires_at_ns);
+                s[insert_pos] = entry;
             }
         } else if insert_pos < IO_BYTE_WAITER_CAP {
             // Queue full: this waiter has a strictly older (smaller) ticket than
@@ -11224,6 +11241,29 @@ impl core::ops::DerefMut for IoThrottleInner {
 #[cfg(test)]
 static TEST_FAIL_IO_MAX_WRITE_RESERVE_DEV: AtomicU64 = AtomicU64::new(0);
 
+type RetiredWaiterPair = (
+    Option<mm::RetiredAdmittedVecCapacity<(u64, u64, u64)>>,
+    Option<mm::RetiredAdmittedVecCapacity<(u64, u64, u64)>>,
+);
+
+struct RetiredIoDeviceLimitCleanup {
+    _read_waiters: RetiredWaiterPair,
+    _write_waiters: RetiredWaiterPair,
+    _removed_entry: Option<IoDeviceBucketEntry>,
+    _retired_devices: Option<mm::RetiredAdmittedVecCapacity<IoDeviceBucketEntry>>,
+}
+
+impl RetiredIoDeviceLimitCleanup {
+    fn none() -> Self {
+        Self {
+            _read_waiters: (None, None),
+            _write_waiters: (None, None),
+            _removed_entry: None,
+            _retired_devices: None,
+        }
+    }
+}
+
 impl IoThrottleInner {
     const fn new() -> Self {
         Self {
@@ -11288,7 +11328,7 @@ impl IoThrottleInner {
         riops: Option<Option<u64>>,
         wiops: Option<Option<u64>>,
         now_ns: u64,
-    ) -> Result<bool, CgroupError> {
+    ) -> Result<(bool, RetiredIoDeviceLimitCleanup), CgroupError> {
         if let Some(pos) = self.devices.as_slice().iter().position(|e| e.dev == dev) {
             let needed = {
                 let entry = &self.devices.as_slice()[pos];
@@ -11317,11 +11357,28 @@ impl IoThrottleInner {
                 .write
                 .apply_limit(wbps, wiops, now_ns, &mut next_gen)?;
             let remove_entry = entry.is_all_unlimited();
+            let read_waiters = entry.read.take_unused_waiter_capacity();
+            let write_waiters = entry.write.take_unused_waiter_capacity();
             self.next_gen = next_gen;
-            if remove_entry {
-                let _ = self.devices.remove(pos);
-            }
-            return Ok(r_rel || w_rel);
+            let removed_entry = if remove_entry {
+                self.devices.remove_retaining_capacity(pos)
+            } else {
+                None
+            };
+            let retired_devs = if remove_entry {
+                self.devices.take_empty_capacity()
+            } else {
+                None
+            };
+            return Ok((
+                r_rel || w_rel,
+                RetiredIoDeviceLimitCleanup {
+                    _read_waiters: read_waiters,
+                    _write_waiters: write_waiters,
+                    _removed_entry: removed_entry,
+                    _retired_devices: retired_devs,
+                },
+            ));
         }
         let mut next_gen = self.next_gen;
         let mut entry = IoDeviceBucketEntry::new(dev);
@@ -11335,7 +11392,7 @@ impl IoThrottleInner {
             .write
             .apply_limit(wbps, wiops, now_ns, &mut next_gen)?;
         if entry.is_all_unlimited() {
-            return Ok(r_rel || w_rel);
+            return Ok((r_rel || w_rel, RetiredIoDeviceLimitCleanup::none()));
         }
         if self.devices.len() >= MAX_IO_DEVICE_LIMITS {
             return Err(CgroupError::OutOfMemory);
@@ -11345,7 +11402,7 @@ impl IoThrottleInner {
             .map_err(|_| CgroupError::OutOfMemory)?;
         self.next_gen = next_gen;
         self.devices.as_mut_slice().sort_unstable_by_key(|e| e.dev);
-        Ok(r_rel || w_rel)
+        Ok((r_rel || w_rel, RetiredIoDeviceLimitCleanup::none()))
     }
 }
 
@@ -11386,12 +11443,17 @@ impl IoThrottleState {
         new_iops: Option<Option<u64>>,
         now_ns: u64,
     ) -> Result<bool, CgroupError> {
-        let mut inner = self.state.lock();
-        let mut next_gen = inner.next_gen;
-        let relaxed = inner
-            .aggregate
-            .apply_limit(new_bps, new_iops, now_ns, &mut next_gen)?;
-        inner.next_gen = next_gen;
+        let (relaxed, retired) = {
+            let mut inner = self.state.lock();
+            let mut next_gen = inner.next_gen;
+            let relaxed = inner
+                .aggregate
+                .apply_limit(new_bps, new_iops, now_ns, &mut next_gen)?;
+            inner.next_gen = next_gen;
+            let retired = inner.aggregate.take_unused_waiter_capacity();
+            (relaxed, retired)
+        };
+        drop(retired);
         Ok(relaxed)
     }
 
@@ -11404,9 +11466,12 @@ impl IoThrottleState {
         wiops: Option<Option<u64>>,
         now_ns: u64,
     ) -> Result<bool, CgroupError> {
-        self.state
-            .lock()
-            .apply_device_limit(dev, rbps, wbps, riops, wiops, now_ns)
+        let (relaxed, cleanup) = {
+            let mut inner = self.state.lock();
+            inner.apply_device_limit(dev, rbps, wbps, riops, wiops, now_ns)?
+        };
+        drop(cleanup);
+        Ok(relaxed)
     }
 }
 
@@ -23337,13 +23402,6 @@ struct IoChargeLeaseBoxed {
 }
 
 impl IoChargeLeaseBoxed {
-    const fn empty() -> Self {
-        Self {
-            chain: CgroupArcChain::empty(),
-            debits: [IoLevelDebit::zero(); CGROUP_CHAIN_CAPACITY],
-        }
-    }
-
     #[inline]
     fn clear(&mut self) {
         for i in 0..self.chain.len {
@@ -23376,9 +23434,18 @@ struct AdmittedIoLeaseBox {
     _charge: mm::HeapCharge,
 }
 
+#[cfg(test)]
+static TEST_FORCE_IO_LEASE_OOM_CGID: AtomicU64 = AtomicU64::new(0);
+
 impl AdmittedIoLeaseBox {
     #[inline(never)]
     fn try_new(chain: CgroupArcChain) -> Option<Self> {
+        #[cfg(test)]
+        if let Some(origin) = chain.get(0) {
+            if origin.id != 0 && TEST_FORCE_IO_LEASE_OOM_CGID.load(Ordering::Acquire) == origin.id {
+                return None;
+            }
+        }
         let charge_bytes = mm::heap_admission::allocation_charge_bytes(
             core::mem::size_of::<IoChargeLeaseBoxed>(),
             core::mem::align_of::<IoChargeLeaseBoxed>(),
@@ -23407,14 +23474,14 @@ impl core::ops::DerefMut for AdmittedIoLeaseBox {
     }
 }
 
-/// Bounded static `.bss` pool backing strictly non-blocking (`try_lock`-only)
-/// non-root `IoChargeLease` admission so callers holding VFS/overlayfs locks
-/// never enter the global slab/buddy allocator or memory reclaim.
+/// Bounded zero-initialized `.bss` pool backing strictly non-blocking (`try_lock`-only)
+/// non-root `IoChargeLease` admission so callers never enter the global slab/buddy
+/// allocator or memory reclaim to allocate lease storage.
 const TRY_IO_LEASE_POOL_CAP: usize = 16;
 
 struct TryIoLeasePoolSlot {
     claimed: AtomicBool,
-    payload: core::cell::UnsafeCell<IoChargeLeaseBoxed>,
+    payload: core::cell::UnsafeCell<core::mem::MaybeUninit<IoChargeLeaseBoxed>>,
 }
 
 // SAFETY: Access to `payload` is strictly serialized by atomic `claimed`
@@ -23427,7 +23494,7 @@ impl TryIoLeasePoolSlot {
     const fn new() -> Self {
         Self {
             claimed: AtomicBool::new(false),
-            payload: core::cell::UnsafeCell::new(IoChargeLeaseBoxed::empty()),
+            payload: core::cell::UnsafeCell::new(core::mem::MaybeUninit::zeroed()),
         }
     }
 }
@@ -23452,6 +23519,19 @@ impl PooledIoLeaseSlot {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
                 .is_ok()
             {
+                // SAFETY: `claimed` CAS succeeded, granting exclusive access to
+                // `slot.payload`. Initialize every field of `IoChargeLeaseBoxed`
+                // in-place before constructing `PooledIoLeaseSlot`.
+                unsafe {
+                    let ptr = (*slot.payload.get()).as_mut_ptr();
+                    let nodes_ptr =
+                        core::ptr::addr_of_mut!((*ptr).chain.nodes) as *mut Option<CgroupArc>;
+                    for i in 0..CGROUP_CHAIN_CAPACITY {
+                        nodes_ptr.add(i).write(None);
+                    }
+                    core::ptr::addr_of_mut!((*ptr).chain.len).write(0);
+                    core::ptr::write_bytes(core::ptr::addr_of_mut!((*ptr).debits), 0, 1);
+                }
                 return Some(Self { idx: idx as u8 });
             }
         }
@@ -23460,25 +23540,27 @@ impl PooledIoLeaseSlot {
 
     #[inline]
     fn get(&self) -> &IoChargeLeaseBoxed {
-        // SAFETY: `self` uniquely owns `TRY_IO_LEASE_POOL[self.idx]` while claimed.
-        unsafe { &*TRY_IO_LEASE_POOL[self.idx as usize].payload.get() }
+        // SAFETY: `self` uniquely owns initialized `TRY_IO_LEASE_POOL[self.idx]` while claimed.
+        unsafe { (*TRY_IO_LEASE_POOL[self.idx as usize].payload.get()).assume_init_ref() }
     }
 
     #[inline]
     fn get_mut(&mut self) -> &mut IoChargeLeaseBoxed {
-        // SAFETY: `&mut self` uniquely borrows `TRY_IO_LEASE_POOL[self.idx]` while claimed.
-        unsafe { &mut *TRY_IO_LEASE_POOL[self.idx as usize].payload.get() }
+        // SAFETY: `&mut self` uniquely borrows initialized `TRY_IO_LEASE_POOL[self.idx]` while claimed.
+        unsafe { (*TRY_IO_LEASE_POOL[self.idx as usize].payload.get()).assume_init_mut() }
     }
 }
 
 impl Drop for PooledIoLeaseSlot {
     fn drop(&mut self) {
         let idx = self.idx as usize;
-        // SAFETY: `self` still holds exclusive ownership (`claimed == true`).
-        // Clear all `CgroupArc` refs and debits BEFORE releasing `claimed`.
+        // SAFETY: `self` still holds exclusive ownership (`claimed == true`) of
+        // an initialized `IoChargeLeaseBoxed`. Clear all `CgroupArc` refs and
+        // drop in place BEFORE releasing `claimed`.
         unsafe {
-            let payload = &mut *TRY_IO_LEASE_POOL[idx].payload.get();
-            payload.clear();
+            let ptr = (*TRY_IO_LEASE_POOL[idx].payload.get()).as_mut_ptr();
+            (*ptr).clear();
+            core::ptr::drop_in_place(ptr);
         }
         TRY_IO_LEASE_POOL[idx]
             .claimed
@@ -26084,12 +26166,18 @@ fn try_acquire_io_lease_trylock_for_device(
             }
         }
     }
-    let origin = match try_lookup_cgroup_status(cgroup_id) {
-        TryLookupCgroup::Found(cg) => cg,
-        TryLookupCgroup::NotFound | TryLookupCgroup::Contended => {
-            return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
-        }
+    // Hold `CGROUP_REGISTRY.try_read()` across the entire admission attempt so
+    // concurrent `delete_cgroup()` cannot remove any registered ancestor while
+    // `origin` and `slot.chain` are live. On any error return, Rust drops `slot`
+    // and `origin` BEFORE `reg_guard`, guaranteeing no strong count can hit 0
+    // and invoke `CgroupArcAllocator::deallocate()` under caller locks.
+    let Some(reg_guard) = CGROUP_REGISTRY.try_read() else {
+        return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
     };
+    let Some(origin) = reg_guard.get(&cgroup_id).cloned() else {
+        return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
+    };
+    let origin_id = origin.id;
     let Some(mut slot) = PooledIoLeaseSlot::try_claim() else {
         return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
     };
@@ -26199,8 +26287,10 @@ fn try_acquire_io_lease_trylock_for_device(
         }
     }
 
+    drop(origin);
+    drop(reg_guard);
     Ok(IoChargeLease {
-        origin_id: origin.id,
+        origin_id,
         dev,
         storage: IoChargeLeaseStorage::Pooled(slot),
         reserved_bytes: bytes,
@@ -42090,9 +42180,19 @@ mod cgroup_kill_race_tests {
         .expect("partial reservation charge");
 
         // Verify unlimited root cgroup takes the zero-allocation RootUnlimited fast path
-        // and records io.stat counters on finish without heap admission.
+        // and records both aggregate and per-device io.stat counters on finish.
         let root = root_cgroup();
         let before_read = root.stats.io_read_bytes.load(Ordering::Acquire);
+        let root_dev = IoDeviceKey::new(253, 92);
+        let read_root_dev_stat = |k: IoDeviceKey| -> (u64, u64) {
+            root.io_device_stats_snapshot()
+                .into_iter()
+                .flatten()
+                .find(|s| s.dev == k)
+                .map_or((0, 0), |s| (s.rbytes, s.rios))
+        };
+        let (wild_rbytes_before, wild_rios_before) = read_root_dev_stat(IoDeviceKey::WILDCARD);
+        let (dev_rbytes_before, dev_rios_before) = read_root_dev_stat(root_dev);
         let mut res =
             AsyncIoReservation::new_for_device(4096, IoDirection::Read, IoDeviceKey::WILDCARD);
         match res.try_advance_at(0, 1_000_000) {
@@ -42109,6 +42209,31 @@ mod cgroup_kill_race_tests {
         assert!(
             root.stats.io_read_bytes.load(Ordering::Acquire) >= before_read + 4096,
             "RootUnlimited lease finish must record io.stat read bytes"
+        );
+        let (wild_rbytes_after, wild_rios_after) = read_root_dev_stat(IoDeviceKey::WILDCARD);
+        assert!(
+            wild_rbytes_after >= wild_rbytes_before + 4096
+                && wild_rios_after >= wild_rios_before + 1,
+            "RootUnlimited wildcard finish must update io.stat device accumulator rbytes and rios"
+        );
+        let mut dev_res = AsyncIoReservation::new_for_device(4096, IoDirection::Read, root_dev);
+        match dev_res.try_advance_at(0, 1_000_000) {
+            AsyncIoStep::Admitted(lease) => {
+                assert!(matches!(lease.storage, IoChargeLeaseStorage::RootUnlimited));
+                lease.finish_at(4096, 1_000_000);
+            }
+            _ => panic!("unlimited root device reservation must admit immediately"),
+        }
+        let (dev_rbytes_after, dev_rios_after) = read_root_dev_stat(root_dev);
+        assert_eq!(
+            dev_rbytes_after - dev_rbytes_before,
+            4096,
+            "RootUnlimited per-device finish must record exact 4096 rbytes"
+        );
+        assert_eq!(
+            dev_rios_after - dev_rios_before,
+            1,
+            "RootUnlimited per-device finish must record exact 1 rios"
         );
 
         // Verify non-root cgroups use heap-admitted Boxed lease storage, retain
@@ -42223,5 +42348,119 @@ mod cgroup_kill_race_tests {
                 .load(Ordering::Acquire),
             "pooled lease slot must be released immediately after completion"
         );
+
+        // Verify pool exhaustion (claiming all 16 TRY_IO_LEASE_POOL slots) fails closed
+        // with WouldBlock BEFORE debiting tokens, and slots are cleanly reusable after drop.
+        {
+            let mut held: alloc::vec::Vec<IoChargeLease> = alloc::vec::Vec::new();
+            for _ in 0..TRY_IO_LEASE_POOL_CAP {
+                let l = try_acquire_io_lease_trylock_for_device(
+                    child_id,
+                    dev,
+                    64,
+                    IoDirection::Read,
+                    t,
+                    false,
+                )
+                .expect("pool slot within capacity must succeed");
+                assert!(matches!(l.storage, IoChargeLeaseStorage::Pooled(_)));
+                held.push(l);
+            }
+            let tokens_at_full_pool = read_dev_tokens(&child);
+            assert!(
+                matches!(
+                    try_acquire_io_lease_trylock_for_device(
+                        child_id,
+                        dev,
+                        64,
+                        IoDirection::Read,
+                        t,
+                        false,
+                    ),
+                    Err(TryLeaseFailure::WouldBlock(_))
+                ),
+                "17th concurrent try-lock lease must return WouldBlock when pool is full"
+            );
+            assert_eq!(
+                read_dev_tokens(&child),
+                tokens_at_full_pool,
+                "pool exhaustion must not debit tokens"
+            );
+            for l in held {
+                l.cancel_at(t);
+            }
+            assert!(
+                TRY_IO_LEASE_POOL
+                    .iter()
+                    .all(|s| !s.claimed.load(Ordering::Acquire)),
+                "canceling all 16 pooled leases must release every pool slot"
+            );
+            let reused = try_acquire_io_lease_trylock_for_device(
+                child_id,
+                dev,
+                64,
+                IoDirection::Read,
+                t,
+                false,
+            )
+            .expect("pooled slot must be reusable immediately after release");
+            reused.cancel_at(t);
+        }
+
+        // Verify deterministic OOM injection (scoped strictly to `child_id` for
+        // parallel test isolation) returns AsyncIoStep::OutOfMemory and
+        // IoThrottleStatus::OutOfMemory without retrying membership or debiting tokens.
+        {
+            struct ResetLeaseOomGuard;
+            impl Drop for ResetLeaseOomGuard {
+                fn drop(&mut self) {
+                    TEST_FORCE_IO_LEASE_OOM_CGID.store(0, Ordering::Release);
+                }
+            }
+            let tokens_before_oom = read_dev_tokens(&child);
+            TEST_FORCE_IO_LEASE_OOM_CGID.store(child_id, Ordering::Release);
+            let _oom_guard = ResetLeaseOomGuard;
+
+            let mut oom_res = AsyncIoReservation::new_for_device(512, IoDirection::Read, dev);
+            assert!(
+                matches!(
+                    oom_res.try_advance_at(child_id, t),
+                    AsyncIoStep::OutOfMemory
+                ),
+                "AdmittedIoLeaseBox allocation failure must yield AsyncIoStep::OutOfMemory"
+            );
+            assert!(oom_res.partial.is_none());
+
+            let mut cgid_calls = 0usize;
+            let sync_res = acquire_io_lease_inner_with_ptrace(
+                512,
+                IoDirection::Read,
+                dev,
+                || {
+                    cgid_calls += 1;
+                    child_id
+                },
+                || t,
+                || false,
+                |_| false,
+                || true,
+                |_, _| panic!("OOM must fail closed without sleeping"),
+            );
+            assert_eq!(sync_res.err(), Some(IoThrottleStatus::OutOfMemory));
+            assert_eq!(
+                cgid_calls, 1,
+                "OutOfMemory must abort immediately with zero membership retries"
+            );
+            assert!(
+                try_acquire_io_lease_nonblocking_for_device(child_id, dev, 512, IoDirection::Read)
+                    .is_none(),
+                "nonblocking boxed admission must fail closed on OOM"
+            );
+            assert_eq!(
+                read_dev_tokens(&child),
+                tokens_before_oom,
+                "OOM must leave device bucket tokens untouched"
+            );
+        }
     }
 }
