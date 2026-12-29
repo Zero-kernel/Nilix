@@ -3294,6 +3294,8 @@ impl Fat32Fs {
         on_disk_first_cluster: u32,
         prev_write_submitted: bool,
     ) {
+        let committed_mtime = meta.mtime;
+        let committed_ctime = meta.ctime;
         meta.size = restore_size;
         meta.first_cluster = restore_first_cluster;
         meta.mtime = restore_mtime;
@@ -3304,10 +3306,12 @@ impl Fat32Fs {
         let (restore_submitted, restore_res) = self.write_back_dir_entry_report_disk(meta);
         if restore_res.is_err() {
             if !restore_submitted && on_disk_first_cluster == 0 && restore_first_cluster != 0 {
-                // On-disk directory entry still records 0 while the chain head
-                // remains intact on FAT0; keep cache aligned with disk and block
-                // clean shutdown.
+                // On-disk directory entry still records 0 (with its committed
+                // timestamps) while the chain head remains intact on FAT0; keep
+                // cache aligned with disk and block clean shutdown.
                 meta.first_cluster = 0;
+                meta.mtime = committed_mtime;
+                meta.ctime = committed_ctime;
                 self.pending_reclaim_err.store(true, Ordering::Release);
             } else {
                 // Disk may hold stale/modified metadata that could not be
@@ -8225,102 +8229,108 @@ pub(crate) mod tests {
 
             // (e) Predecessor EOC write succeeds on FAT0, fails on FAT1, then
             //     compensating link restoration fails before modifying FAT0
-            //     (leaving FAT0 at EOC while FAT1 still links to tail) and
-            //     mirror EOC reconciliation fails on FAT1: must set BOTH
-            //     `indeterminate_disk_fault` and `pending_reclaim_err`.
-            let img_e = format_fat32_buffer(4096, 1);
-            let mem_e = MemBlockDevice::test_new("fat32-eoc-mirror-mem", img_e);
-            let disk_e = Arc::try_new(FatReadWriteFaultDisk {
-                inner: mem_e,
-                read_only: AtomicBool::new(false),
-                fail_write_sector: AtomicU64::new(u64::MAX),
-                fail_write_once: AtomicBool::new(false),
-                fail_read_sector: AtomicU64::new(u64::MAX),
-                fail_read_after_write_fail: AtomicBool::new(false),
-                write_attempted: AtomicBool::new(false),
-                write_failed: AtomicBool::new(false),
-                read_failed: AtomicBool::new(false),
-            })
-            .unwrap();
-            let dev_e: Arc<dyn BlockDevice> = Arc::clone(&disk_e) as Arc<dyn BlockDevice>;
-            let lease_e = Arc::as_ptr(&dev_e) as *const () as usize;
-            let fs_e = Fat32Fs::mount_with_options(dev_e, lease_e, Fat32MountOptions::default())
-                .expect("mount eoc mirror");
-            let root_e = fs_e.root_inode();
-            let fe = fs_e
-                .create(
-                    &root_e,
-                    "FE.TXT",
-                    FileMode::regular(0o644),
-                    &topo.setup(0, 0),
-                )
+            //     (leaving FAT0 at EOC while FAT1 still links to tail). Run
+            //     each outcome on a fresh fixture:
+            //     - `fail_mirror_reconcile = false`: FAT1 reconciles to EOC,
+            //       volume stays writable (`!indeterminate_disk_fault`) with
+            //       `pending_reclaim_err` set.
+            //     - `fail_mirror_reconcile = true`: FAT1 reconciliation fails,
+            //       setting BOTH `indeterminate_disk_fault` and
+            //       `pending_reclaim_err` from the originally divergent state.
+            for fail_mirror_reconcile in [false, true] {
+                let img_e = format_fat32_buffer(4096, 1);
+                let mem_e = MemBlockDevice::test_new("fat32-eoc-mirror-mem", img_e);
+                let disk_e = Arc::try_new(FatReadWriteFaultDisk {
+                    inner: mem_e,
+                    read_only: AtomicBool::new(false),
+                    fail_write_sector: AtomicU64::new(u64::MAX),
+                    fail_write_once: AtomicBool::new(false),
+                    fail_read_sector: AtomicU64::new(u64::MAX),
+                    fail_read_after_write_fail: AtomicBool::new(false),
+                    write_attempted: AtomicBool::new(false),
+                    write_failed: AtomicBool::new(false),
+                    read_failed: AtomicBool::new(false),
+                })
                 .unwrap();
-            let cs_e = fs_e.geom.cluster_size;
-            fe.write_at(0, &[0xCDu8; 512]).unwrap();
-            fe.write_at(cs_e as u64, &[0xCDu8; 512]).unwrap();
-            let fe_head = fs_e
-                .state
-                .lock()
-                .metas
-                .get(&fe.ino())
-                .unwrap()
-                .first_cluster;
-            let fe_chain = fs_e.collect_chain(fe_head).unwrap();
-            assert_eq!(fe_chain.len(), 2);
-            let fat0_e_sec =
-                fs_e.geom.fat_entry_offset(0, fe_chain[0]).unwrap() / fs_e.geom.dev_sector_size;
-            let fat1_e_sec =
-                fs_e.geom.fat_entry_offset(1, fe_chain[0]).unwrap() / fs_e.geom.dev_sector_size;
-            // 1. Write EOC on FAT0 while failing FAT1.
-            disk_e
-                .fail_write_sector
-                .store(fat1_e_sec, Ordering::Release);
-            let (eoc_fat0, eoc_res) =
-                fs_e.write_fat_entry_report_fat0(fe_chain[0], FAT32_EOC_WRITE);
-            assert!(eoc_fat0 && eoc_res.is_err());
-            // 2. Now fail FAT0 during restoration (leaving FAT0 at EOC) AND
-            //    fail FAT1 during mirror reconciliation (write_fat_mirrors_only):
-            //    first fail FAT0 write so `write_fat_entry` leaves FAT0 at EOC,
-            //    while keeping FAT1 failing on mirror reconcile via read/write.
-            disk_e.write_failed.store(false, Ordering::Release);
-            disk_e
-                .fail_write_sector
-                .store(fat0_e_sec, Ordering::Release);
-            // Actually test BOTH: (e1) FAT0 restore fails -> FAT1 mirror EOC reconcile
-            // succeeds (volume stays writable, only `pending_reclaim_err` set), then
-            // (e2) FAT1 also fails -> `indeterminate_disk_fault` set!
-            fs_e.restore_fat_link_or_record_fault(fe_chain[0], fe_chain[1]);
-            disk_e.fail_write_sector.store(u64::MAX, Ordering::Release);
-            assert!(
-                !fs_e.indeterminate_disk_fault.load(Ordering::Acquire)
-                    && fs_e.pending_reclaim_err.load(Ordering::Acquire),
-                "successful mirror EOC reconciliation must leave FAT copies aligned and set pending_reclaim_err"
-            );
-            // Verify FAT1 now agrees with FAT0 (EOC).
-            let mut fat1_raw = [0u8; 4];
-            fs_e.read_bytes(
-                fs_e.geom.fat_entry_offset(1, fe_chain[0]).unwrap(),
-                &mut fat1_raw,
-            )
-            .unwrap();
-            assert!(
-                (u32::from_le_bytes(fat1_raw) & FAT32_MASK) >= FAT32_EOC_MIN,
-                "FAT1 mirror must be reconciled to EOC when FAT0 rollback stays at EOC"
-            );
-            // (e2) Now fail FAT0 writes AND FAT1 RMW reads so FAT0 stays EOC
-            //      while `write_fat_mirrors_only` fails on FAT1: must fault closed!
-            disk_e.fail_read_sector.store(fat1_e_sec, Ordering::Release);
-            disk_e
-                .fail_write_sector
-                .store(fat0_e_sec, Ordering::Release);
-            fs_e.restore_fat_link_or_record_fault(fe_chain[0], fe_chain[1]);
-            disk_e.fail_write_sector.store(u64::MAX, Ordering::Release);
-            disk_e.fail_read_sector.store(u64::MAX, Ordering::Release);
-            assert!(
-                fs_e.indeterminate_disk_fault.load(Ordering::Acquire),
-                "failed mirror EOC reconciliation when FAT0 remains at EOC must fault closed"
-            );
-            assert_eq!(fs_e.shutdown_sync(), Err(FsError::Io));
+                let dev_e: Arc<dyn BlockDevice> = Arc::clone(&disk_e) as Arc<dyn BlockDevice>;
+                let lease_e = Arc::as_ptr(&dev_e) as *const () as usize;
+                let fs_e =
+                    Fat32Fs::mount_with_options(dev_e, lease_e, Fat32MountOptions::default())
+                        .expect("mount eoc mirror");
+                let root_e = fs_e.root_inode();
+                let fe = fs_e
+                    .create(
+                        &root_e,
+                        "FE.TXT",
+                        FileMode::regular(0o644),
+                        &topo.setup(0, 0),
+                    )
+                    .unwrap();
+                let cs_e = fs_e.geom.cluster_size;
+                fe.write_at(0, &[0xCDu8; 512]).unwrap();
+                fe.write_at(cs_e as u64, &[0xCDu8; 512]).unwrap();
+                let fe_head = fs_e
+                    .state
+                    .lock()
+                    .metas
+                    .get(&fe.ino())
+                    .unwrap()
+                    .first_cluster;
+                let fe_chain = fs_e.collect_chain(fe_head).unwrap();
+                assert_eq!(fe_chain.len(), 2);
+                let fat0_e_sec =
+                    fs_e.geom.fat_entry_offset(0, fe_chain[0]).unwrap() / fs_e.geom.dev_sector_size;
+                let fat1_e_sec =
+                    fs_e.geom.fat_entry_offset(1, fe_chain[0]).unwrap() / fs_e.geom.dev_sector_size;
+                // 1. Write EOC on FAT0 while failing FAT1 (creates FAT0=EOC, FAT1=linked divergence).
+                disk_e
+                    .fail_write_sector
+                    .store(fat1_e_sec, Ordering::Release);
+                let (eoc_fat0, eoc_res) =
+                    fs_e.write_fat_entry_report_fat0(fe_chain[0], FAT32_EOC_WRITE);
+                assert!(eoc_fat0 && eoc_res.is_err());
+                // 2. Fail FAT0 during compensating restoration (leaving FAT0 at EOC),
+                //    optionally also failing FAT1 RMW read during mirror reconciliation.
+                disk_e.write_failed.store(false, Ordering::Release);
+                disk_e.read_failed.store(false, Ordering::Release);
+                disk_e
+                    .fail_write_sector
+                    .store(fat0_e_sec, Ordering::Release);
+                if fail_mirror_reconcile {
+                    disk_e.fail_read_sector.store(fat1_e_sec, Ordering::Release);
+                }
+                fs_e.restore_fat_link_or_record_fault(fe_chain[0], fe_chain[1]);
+                disk_e.fail_write_sector.store(u64::MAX, Ordering::Release);
+                disk_e.fail_read_sector.store(u64::MAX, Ordering::Release);
+                assert!(disk_e.write_failed.load(Ordering::Acquire));
+                assert!(
+                    fs_e.pending_reclaim_err.load(Ordering::Acquire),
+                    "unreclaimed tail must set pending_reclaim_err (fail_mirror_reconcile={fail_mirror_reconcile})"
+                );
+                if fail_mirror_reconcile {
+                    assert!(disk_e.read_failed.load(Ordering::Acquire));
+                    assert!(
+                        fs_e.indeterminate_disk_fault.load(Ordering::Acquire),
+                        "failed mirror EOC reconciliation on divergent mirrors must fault closed"
+                    );
+                } else {
+                    assert!(
+                        !fs_e.indeterminate_disk_fault.load(Ordering::Acquire),
+                        "successful mirror EOC reconciliation must leave volume writable"
+                    );
+                    let mut fat1_raw = [0u8; 4];
+                    fs_e.read_bytes(
+                        fs_e.geom.fat_entry_offset(1, fe_chain[0]).unwrap(),
+                        &mut fat1_raw,
+                    )
+                    .unwrap();
+                    assert!(
+                        (u32::from_le_bytes(fat1_raw) & FAT32_MASK) >= FAT32_EOC_MIN,
+                        "FAT1 mirror must be reconciled to EOC when FAT0 rollback stays at EOC"
+                    );
+                }
+                assert_eq!(fs_e.shutdown_sync(), Err(FsError::Io));
+            }
         }
     }
 }
