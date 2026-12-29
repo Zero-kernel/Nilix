@@ -765,8 +765,7 @@ pub fn run_ext2_mutation_scratch_self_test() {
             root: RwLock::new(None),
             inode_cache: WeakArcCache::new(),
             orphan_lock: Mutex::new(namespace::OrphanIndex::new()),
-            orphan_retry: AtomicBool::new(false),
-            orphan_retry_epoch: AtomicU64::new(0),
+            orphan_retry_state: AtomicU64::new(0),
             orphan_scan_epoch: AtomicU64::new(0),
             orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
             next_export_gen: AtomicU64::new(1),
@@ -6679,8 +6678,7 @@ pub fn run_ext2_inode_cache_self_test() {
         root: RwLock::new(None),
         inode_cache: WeakArcCache::new(),
         orphan_lock: Mutex::new(namespace::OrphanIndex::new()),
-        orphan_retry: AtomicBool::new(false),
-        orphan_retry_epoch: AtomicU64::new(0),
+        orphan_retry_state: AtomicU64::new(0),
         orphan_scan_epoch: AtomicU64::new(0),
         orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
         next_export_gen: AtomicU64::new(1),
@@ -8963,11 +8961,14 @@ pub struct Ext2Fs {
     /// Canonical `(filesystem, inode-number) -> Arc<Ext2Inode>` identity.
     inode_cache: WeakArcCache<Ext2Inode>,
     orphan_lock: Mutex<namespace::OrphanIndex>,
-    /// A dropped dispatch or contended reaper needs the next explicit sync.
-    orphan_retry: AtomicBool,
-    /// Monotonic counter bumped on every overflow or retryable reaper failure
-    /// so a concurrent release cannot be cleared by a finishing scan pass.
-    orphan_retry_epoch: AtomicU64,
+    /// Packed atomic retry state:
+    /// - bit 0 (`ORPHAN_RETRY_PENDING`): dropped dispatch, overflow, or
+    ///   retryable reaper failure still needs a follow-up sweep.
+    /// - bit 1 (`ORPHAN_RETRY_PASS_FAILED`): an overflow-worker sweep hit a
+    ///   retryable failure without resetting its resumable scan cursor.
+    /// - bits 2..63: monotonic epoch bumped on every new retry publication so
+    ///   a finishing scan pass atomically CAS-clears only its own clean epoch.
+    orphan_retry_state: AtomicU64,
     /// Epoch of the active resumable scan pass across `orphan_lock`.
     orphan_scan_epoch: AtomicU64,
     /// Resumable scan cursor across `orphan_lock` links when searching for a
@@ -9201,8 +9202,7 @@ impl Ext2Fs {
             root: RwLock::new(None),
             inode_cache: WeakArcCache::new(),
             orphan_lock: Mutex::new(namespace::OrphanIndex::new()),
-            orphan_retry: AtomicBool::new(false),
-            orphan_retry_epoch: AtomicU64::new(0),
+            orphan_retry_state: AtomicU64::new(0),
             orphan_scan_epoch: AtomicU64::new(0),
             orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
             next_export_gen: AtomicU64::new(1),
@@ -26487,8 +26487,7 @@ mod barrier_tests {
             root: RwLock::new(None),
             inode_cache: WeakArcCache::new(),
             orphan_lock: Mutex::new(namespace::OrphanIndex::new()),
-            orphan_retry: AtomicBool::new(false),
-            orphan_retry_epoch: AtomicU64::new(0),
+            orphan_retry_state: AtomicU64::new(0),
             orphan_scan_epoch: AtomicU64::new(0),
             orphan_scan_cursor: core::sync::atomic::AtomicU32::new(0),
             next_export_gen: AtomicU64::new(1),
@@ -27215,14 +27214,99 @@ mod ext2_fastpath_tests {
             drop(dropped);
             fs.reap_released_orphan(ino);
         }
-        assert!(fs.orphan_retry.load(Ordering::Acquire));
+        assert!(fs.orphan_retry_pending());
         fs.reap_orphans(false).unwrap();
-        assert!(!fs.orphan_retry.load(Ordering::Acquire));
+        assert!(!fs.orphan_retry_pending());
         assert_eq!(fs.superblock.read().last_orphan, head);
         drop(held);
         fs.reap_orphans(false).unwrap();
         assert_eq!(fs.superblock.read().last_orphan, 0);
         assert_eq!(fs.superblock.read().free_inodes_count, 32 - 11);
+    }
+
+    #[test]
+    fn orphan_retry_state_machine_prevents_lost_retries_and_preserves_pass_failures() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = Arc::try_new(CoalescingCrashDevice::new(synthetic_4k_ext3_image())).unwrap();
+        let fs = Ext2Fs::mount(dev).unwrap();
+
+        // 1. Clean pass clears PENDING when epoch matches with no pass failure.
+        assert!(!fs.orphan_retry_pending());
+        fs.mark_orphan_retry();
+        assert!(fs.orphan_retry_pending());
+        let epoch1 = fs.orphan_retry_epoch();
+        assert_eq!(
+            fs.complete_orphan_retry_pass(epoch1),
+            namespace::OrphanRetryPassOutcome::Cleared
+        );
+        assert!(!fs.orphan_retry_pending());
+
+        // 2. Concurrent publication before PassDone prevents clearing PENDING
+        //    (eliminating both StoreLoad reordering and transient-false races).
+        fs.mark_orphan_retry();
+        let stale_epoch = fs.orphan_retry_epoch();
+        fs.mark_orphan_retry();
+        let fresh_epoch = fs.orphan_retry_epoch();
+        assert_ne!(stale_epoch, fresh_epoch);
+        assert_eq!(
+            fs.complete_orphan_retry_pass(stale_epoch),
+            namespace::OrphanRetryPassOutcome::NewEpochPending
+        );
+        assert!(fs.orphan_retry_pending());
+        assert_eq!(
+            fs.complete_orphan_retry_pass(fresh_epoch),
+            namespace::OrphanRetryPassOutcome::Cleared
+        );
+        assert!(!fs.orphan_retry_pending());
+
+        // 3. Retryable failure during an overflow sweep keeps the cursor's
+        //    epoch intact, preserves PENDING across PassDone, advances epoch
+        //    without immediate worker requeue, and lets a clean follow-up pass clear.
+        fs.mark_orphan_retry();
+        let failed_epoch = fs.orphan_retry_epoch();
+        fs.mark_orphan_retry_pass_failed();
+        assert_eq!(fs.orphan_retry_epoch(), failed_epoch);
+        assert_eq!(
+            fs.complete_orphan_retry_pass(failed_epoch),
+            namespace::OrphanRetryPassOutcome::DeferredAfterPassFailure
+        );
+        assert!(fs.orphan_retry_pending());
+        let next_epoch = fs.orphan_retry_epoch();
+        assert_ne!(next_epoch, failed_epoch);
+        assert_eq!(
+            fs.complete_orphan_retry_pass(next_epoch),
+            namespace::OrphanRetryPassOutcome::Cleared
+        );
+        assert!(!fs.orphan_retry_pending());
+
+        // 4. Synchronous pass clears pre-existing PENDING (with or without
+        //    PASS_FAILED) only if no concurrent publication or pass failure
+        //    intervened since entry.
+        fs.mark_orphan_retry();
+        fs.mark_orphan_retry_pass_failed();
+        let start_failed = fs.orphan_retry_state.load(Ordering::Acquire);
+        assert!(fs.complete_orphan_sync_pass(start_failed));
+        assert!(!fs.orphan_retry_pending());
+
+        fs.mark_orphan_retry();
+        let start_clean = fs.orphan_retry_state.load(Ordering::Acquire);
+        fs.mark_orphan_retry_pass_failed();
+        assert!(!fs.complete_orphan_sync_pass(start_clean));
+        assert!(fs.orphan_retry_pending());
+        let start_after_fail = fs.orphan_retry_state.load(Ordering::Acquire);
+        fs.mark_orphan_retry();
+        assert!(!fs.complete_orphan_sync_pass(start_after_fail));
+        assert!(fs.orphan_retry_pending());
+        let final_state = fs.orphan_retry_state.load(Ordering::Acquire);
+        assert!(fs.complete_orphan_sync_pass(final_state));
+        assert!(!fs.orphan_retry_pending());
+
+        // 5. Full-queue enqueue publishes retry BEFORE exposing OverflowMount.
+        namespace::assert_full_queue_enqueue_publishes_retry_before_overflow_mount(&fs);
+        let final_state = fs.orphan_retry_state.load(Ordering::Acquire);
+        assert!(fs.complete_orphan_sync_pass(final_state));
+        assert!(!fs.orphan_retry_pending());
     }
 
     #[test]
