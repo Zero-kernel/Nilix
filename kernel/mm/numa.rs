@@ -355,7 +355,9 @@ impl NumaTopology {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NumaNodeStats {
     pub numa_hit: u64,
+    /// Allocations on this node that preferred a different node.
     pub numa_miss: u64,
+    /// Allocations that preferred this node but succeeded elsewhere.
     pub numa_foreign: u64,
     pub interleave_hit: u64,
     pub local_node: u64,
@@ -431,12 +433,12 @@ pub fn record_numa_alloc(
         } else {
             // lint-fetch-add: allow (NUMA telemetry counter)
             NUMA_NODE_STATS[alloc_idx]
-                .numa_foreign
+                .numa_miss
                 .fetch_add(1, Ordering::Relaxed);
             if pref_idx < MAX_ACPI_NUMA_NODES {
                 // lint-fetch-add: allow (NUMA telemetry counter)
                 NUMA_NODE_STATS[pref_idx]
-                    .numa_miss
+                    .numa_foreign
                     .fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -806,6 +808,32 @@ mod tests {
         let sum: u8 = buf.iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
         buf[9] = 0u8.wrapping_sub(sum);
         buf
+    }
+
+    #[test]
+    fn numastat_hit_and_fallback_preserve_per_node_totals() {
+        // Use dedicated counter slots without changing the shared ACPI topology.
+        const PREFERRED: u16 = 14;
+        const FALLBACK: u16 = 15;
+        let mut preferred = node_stats_snapshot(PREFERRED);
+        let mut fallback = node_stats_snapshot(FALLBACK);
+
+        // Hitting the interleave target can still be remote to the CPU.
+        record_numa_alloc(PREFERRED, PREFERRED, FALLBACK, true);
+        preferred.numa_hit = preferred.numa_hit.wrapping_add(1);
+        preferred.interleave_hit = preferred.interleave_hit.wrapping_add(1);
+        preferred.other_node = preferred.other_node.wrapping_add(1);
+        assert_eq!(node_stats_snapshot(PREFERRED), preferred);
+        assert_eq!(node_stats_snapshot(FALLBACK), fallback);
+
+        // The same policy can fall back to CPU-local memory. Only the
+        // allocating node gains a page, paired with one foreign request.
+        record_numa_alloc(FALLBACK, PREFERRED, FALLBACK, true);
+        fallback.numa_miss = fallback.numa_miss.wrapping_add(1);
+        fallback.local_node = fallback.local_node.wrapping_add(1);
+        preferred.numa_foreign = preferred.numa_foreign.wrapping_add(1);
+        assert_eq!(node_stats_snapshot(FALLBACK), fallback);
+        assert_eq!(node_stats_snapshot(PREFERRED), preferred);
     }
 
     #[test]
