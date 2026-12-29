@@ -23,7 +23,11 @@ fn current_has_root_cap(cap_bit: u32) -> Result<bool, SyscallError> {
         let proc = process.lock();
         let creds_arc = proc.shared_credentials();
         let creds = creds_arc.try_read().ok_or(SyscallError::EAGAIN)?;
-        Ok(proc.user_ns.is_root() && creds.has_cap(cap_bit))
+        let ok = proc.user_ns.is_root() && creds.has_cap(cap_bit);
+        if ok {
+            proc.thread_group.mark_acct_su();
+        }
+        Ok(ok)
     })
     .ok_or(SyscallError::ESRCH)?
 }
@@ -959,7 +963,7 @@ pub(super) fn sys_io_pgetevents(
                 let mut proc = process.lock();
                 let old = proc.blocked;
                 proc.blocked = new_mask;
-                crate::process::bump_syscall_slow_event_seq();
+                proc.bump_task_slow_event_seq();
                 let released = proc.recalc_shared_signals_mask(true);
                 let rt = (released != 0).then(|| (Arc::clone(&proc.thread_group), released));
                 (old, rt)
@@ -984,11 +988,11 @@ pub(super) fn sys_io_pgetevents(
                     // Defer mask restoration until syscall-exit signal delivery invokes
                     // the handler for the signal that interrupted the wait.
                     p.poll_restore_blocked = Some(old_mask);
-                    crate::process::bump_syscall_slow_event_seq();
+                    p.bump_task_slow_event_seq();
                     None
                 } else {
                     p.blocked = old_mask;
-                    crate::process::bump_syscall_slow_event_seq();
+                    p.bump_task_slow_event_seq();
                     if p.thread_group.members() > 1 {
                         let released = p.recalc_shared_signals_mask(false);
                         (released != 0).then(|| (Arc::clone(&p.thread_group), released))

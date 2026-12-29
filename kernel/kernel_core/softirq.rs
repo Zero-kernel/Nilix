@@ -298,13 +298,32 @@ fn softirq_timer_handler() {
     crate::time::drain_deferred_tcp_timers();
     crate::time::drain_deferred_process_timers();
     crate::event_fd::drain_deferred_timerfds();
+    crate::cgroup::drain_deferred_psi_notifications();
+}
+
+/// Decide whether `SoftirqVec::NetTx` should immediately re-raise itself after
+/// a bounded paced TX pass. Suppresses tight re-raise loops when the underlying
+/// NIC TX ring reported `TxError::QueueFull` backpressure.
+#[inline]
+pub(crate) fn should_reraise_net_tx_softirq(
+    drained: usize,
+    fq_due: bool,
+    resched_pending: bool,
+    backpressured: bool,
+) -> bool {
+    !backpressured && fq_due && (drained > 0 || resched_pending)
 }
 
 fn softirq_net_tx_handler() {
     let drained = crate::time::drain_net_tx_paced();
-    if drained > 0
-        && net::fq_tx_next_wakeup_ns().is_some_and(|wake_ns| wake_ns <= crate::time::monotonic_ns())
-    {
+    let fq_due =
+        net::fq_tx_next_wakeup_ns().is_some_and(|wake_ns| wake_ns <= crate::time::monotonic_ns());
+    if should_reraise_net_tx_softirq(
+        drained,
+        fq_due,
+        net::fq_tx_resched_pending(),
+        net::fq_tx_backpressured(),
+    ) {
         raise_softirq(SoftirqVec::NetTx);
     }
     let slot = slot_for_cpu(current_cpu_id());
@@ -348,7 +367,9 @@ fn softirq_block_handler() {
 fn softirq_irq_poll_handler() {
     crate::syscall::drain_deferred_stdin_wakes();
     crate::evdev::drain_deferred_evdev_wakes();
+    crate::syscall::uring_security::drain_deferred_perf_wakes();
     crate::syscall::drain_socket_waiter_cleanup();
+    crate::cgroup::drain_deferred_psi_notifications();
 }
 
 fn softirq_tasklet_handler() {
@@ -457,6 +478,50 @@ pub fn local_softirq_pending() -> u32 {
         .pending
         .load(Ordering::Acquire)
         & SOFTIRQ_ALL_MASK
+}
+
+/// Lock-free check for whether `SoftirqVec::NetTx` is pending on the current CPU.
+#[inline]
+pub fn has_pending_net_tx_softirq() -> bool {
+    (local_softirq_pending() & SoftirqVec::NetTx.bit()) != 0
+}
+
+#[cfg(test)]
+pub(crate) fn clear_pending_softirq_for_test(vec: SoftirqVec) {
+    let cpu = current_cpu_id();
+    let prev = slot_for_cpu(cpu)
+        .pending
+        .fetch_and(!vec.bit(), Ordering::AcqRel);
+    if (prev & !vec.bit() & SOFTIRQ_ALL_MASK) == 0 {
+        cpu_local::clear_cpu_sched_pending_flag(cpu, cpu_local::SCHED_FLAG_SOFTIRQ_PENDING);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn set_pending_softirq_for_test(vec: SoftirqVec) {
+    let cpu = current_cpu_id();
+    slot_for_cpu(cpu)
+        .pending
+        .fetch_or(vec.bit(), Ordering::AcqRel);
+    cpu_local::set_cpu_sched_pending_flag(cpu, cpu_local::SCHED_FLAG_SOFTIRQ_PENDING);
+}
+
+/// Drain or hand off pending `SoftirqVec::NetTx` work when returning from a
+/// timer IRQ to Ring-3 user mode (where the interrupted task holds zero kernel
+/// locks and is back on its own kernel stack with `!in_irq()`). Prevents
+/// CPU-bound userspace loops without syscalls from delaying matured `sch_fq`
+/// paced TX packets until `ksoftirqd`'s 500 ms idle fallback timeout.
+pub fn drain_or_wake_net_tx_on_user_irq_exit() {
+    if !crate::scheduler_hook::process_deferred_work_ready() || !has_pending_net_tx_softirq() {
+        return;
+    }
+    let cpu = current_cpu_id();
+    let slot = slot_for_cpu(cpu);
+    if slot.ksoftirqd_running.load(Ordering::Acquire) {
+        wakeup_softirqd(cpu);
+    } else {
+        let _ = do_softirq_inline();
+    }
 }
 
 /// Monotonic counter bumped whenever a softirq handler delivers a self-stop
@@ -1143,24 +1208,43 @@ mod tests {
 
         // 1. `BhDisableGuard` suppresses inline execution and drains upon outer drop
         //    in strict priority order: HI (0) -> TIMER (1) -> NET_RX (3) -> RCU (7).
-        {
-            let _bh1 = BhDisableGuard::new();
-            assert!(in_softirq());
-            assert!(!current_cpu().preemptible());
-            {
-                let _bh2 = BhDisableGuard::new();
-                raise_softirq(SoftirqVec::Rcu);
-                raise_softirq(SoftirqVec::NetRx);
-                raise_softirq(SoftirqVec::Timer);
-                raise_softirq(SoftirqVec::Hi);
-                assert_eq!(do_softirq_inline(), 0);
+        //    Another hosted test may briefly hold a preemption guard on CPU 0 right
+        //    across `BhDisableGuard::drop`, causing `local_bh_enable()` to defer
+        //    inline dispatch; retry the whole attempt when that happens.
+        crate::retry_hosted_contention(|| {
+            if !current_cpu().preemptible() {
+                return None;
             }
-            // Still nested once; must not drain yet.
-            assert!(in_softirq());
-            assert_eq!(ORDER_LEN.load(Ordering::Acquire), 0);
-        }
-        assert!(!in_softirq());
-        assert!(current_cpu().preemptible());
+            slot.pending.store(0, Ordering::Release);
+            slot.ksoftirqd_running.store(false, Ordering::Release);
+            ORDER_LEN.store(0, Ordering::Release);
+            BURST_REMAINING.store(0, Ordering::Release);
+            {
+                let _bh1 = BhDisableGuard::new();
+                assert!(in_softirq());
+                assert!(!current_cpu().preemptible());
+                {
+                    let _bh2 = BhDisableGuard::new();
+                    raise_softirq(SoftirqVec::Rcu);
+                    raise_softirq(SoftirqVec::NetRx);
+                    raise_softirq(SoftirqVec::Timer);
+                    raise_softirq(SoftirqVec::Hi);
+                    assert_eq!(do_softirq_inline(), 0);
+                }
+                // Still nested once; must not drain yet.
+                assert!(in_softirq());
+                assert_eq!(ORDER_LEN.load(Ordering::Acquire), 0);
+            }
+            assert!(!in_softirq());
+            if ORDER_LEN.load(Ordering::Acquire) == 0 && local_softirq_pending() != 0 {
+                // Deferred because another hosted test held a preemption guard
+                // when `_bh1` dropped; wait for preemptibility and retry.
+                return None;
+            }
+            Some(())
+        });
+        // Another test may hold a preemption guard on this CPU for a moment.
+        crate::retry_hosted_contention(|| current_cpu().preemptible().then_some(()));
         assert_eq!(ORDER_LEN.load(Ordering::Acquire), 4);
         assert_eq!(
             &ORDER_LOG.lock()[..4],
@@ -1175,31 +1259,49 @@ mod tests {
         // 2. Burst exceeding `MAX_SOFTIRQ_RESTART` stops after 4 inline passes.
         //    When `ksoftirqd_ready == false`, `ksoftirqd_running` stays false so
         //    remaining work is never stranded on a non-existent kthread.
-        ORDER_LEN.store(0, Ordering::Release);
-        BURST_REMAINING.store(MAX_SOFTIRQ_RESTART + 2, Ordering::Release);
-        raise_softirq(SoftirqVec::NetRx);
-        let ran = do_softirq_inline();
-        assert_eq!(ran, MAX_SOFTIRQ_RESTART);
-        assert!(!slot.ksoftirqd_running.load(Ordering::Acquire));
-        assert_ne!(local_softirq_pending() & SoftirqVec::NetRx.bit(), 0);
-        // Second inline call finishes the remaining bursts.
-        let ran2 = do_softirq_inline();
-        assert_eq!(ran2, 3);
-        assert_eq!(local_softirq_pending(), 0);
+        //    Inline work also stops early after `MAX_SOFTIRQ_TIME_NS`, or when a
+        //    wake in another test sets `need_resched`. Repeat a burst cut short so.
+        let start_burst = |len: usize| {
+            slot.pending.store(0, Ordering::Release);
+            slot.ksoftirqd_running.store(false, Ordering::Release);
+            current_cpu().clear_need_resched();
+            ORDER_LEN.store(0, Ordering::Release);
+            BURST_REMAINING.store(len, Ordering::Release);
+            raise_softirq(SoftirqVec::NetRx);
+            do_softirq_inline()
+        };
+        crate::retry_hosted_contention(|| {
+            let ran = start_burst(MAX_SOFTIRQ_RESTART + 2);
+            assert!(ran <= MAX_SOFTIRQ_RESTART);
+            assert!(!slot.ksoftirqd_running.load(Ordering::Acquire));
+            assert_ne!(local_softirq_pending() & SoftirqVec::NetRx.bit(), 0);
+            if ran < MAX_SOFTIRQ_RESTART {
+                return None;
+            }
+            // Second inline call finishes the remaining bursts.
+            let ran2 = do_softirq_inline();
+            assert!(ran2 <= 3);
+            if ran2 < 3 {
+                return None;
+            }
+            assert_eq!(local_softirq_pending(), 0);
+            Some(())
+        });
 
         // 3. When `ksoftirqd_ready == true`, overflow sets `ksoftirqd_running = true`
         //    and increments `overflow_handoffs`.
-        let before_handoffs = slot.overflow_handoffs.load(Ordering::Relaxed);
         slot.ksoftirqd_ready.store(true, Ordering::Release);
-        BURST_REMAINING.store(MAX_SOFTIRQ_RESTART + 1, Ordering::Release);
-        raise_softirq(SoftirqVec::NetRx);
-        let ran3 = do_softirq_inline();
-        assert_eq!(ran3, MAX_SOFTIRQ_RESTART);
-        assert!(slot.ksoftirqd_running.load(Ordering::Acquire));
-        assert_eq!(
-            slot.overflow_handoffs.load(Ordering::Relaxed),
-            before_handoffs + 1
-        );
+        crate::retry_hosted_contention(|| {
+            let before_handoffs = slot.overflow_handoffs.load(Ordering::Relaxed);
+            let ran = start_burst(MAX_SOFTIRQ_RESTART + 1);
+            assert!(ran <= MAX_SOFTIRQ_RESTART);
+            assert!(slot.ksoftirqd_running.load(Ordering::Acquire));
+            assert_eq!(
+                slot.overflow_handoffs.load(Ordering::Relaxed),
+                before_handoffs + 1
+            );
+            (ran == MAX_SOFTIRQ_RESTART).then_some(())
+        });
         // Subsequent inline call defers while `ksoftirqd_running == true`.
         assert_eq!(do_softirq_inline(), 0);
 
@@ -1218,5 +1320,101 @@ mod tests {
         for name in SOFTIRQ_NAMES {
             assert!(text.contains(name), "missing softirq row {}", name);
         }
+    }
+
+    #[test]
+    fn net_tx_softirq_reraise_honors_resched_pending_and_backpressure() {
+        // Continuation when drained == 0 (another drainer held ownership) and eligible work remains.
+        assert!(should_reraise_net_tx_softirq(0, true, true, false));
+        // Continuation when packets were drained and eligible work still remains.
+        assert!(should_reraise_net_tx_softirq(16, true, false, false));
+        // No re-raise when nothing is due yet.
+        assert!(!should_reraise_net_tx_softirq(16, false, true, false));
+        // No re-raise when neither drained nor resched_pending.
+        assert!(!should_reraise_net_tx_softirq(0, true, false, false));
+        // Backpressure suppresses immediate spin re-raise even if due work remains.
+        assert!(!should_reraise_net_tx_softirq(16, true, true, true));
+        assert!(!should_reraise_net_tx_softirq(0, true, true, true));
+
+        // Verify user-IRQ-exit helper detects and drains pending NetTx softirq
+        // without requiring a syscall or ksoftirqd timeout.
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        register_default_softirqs();
+        let cpu = current_cpu_id();
+        let slot = slot_for_cpu(cpu);
+        let prev_ready = crate::scheduler_hook::process_deferred_work_ready();
+        let prev_ksoftirqd_ready = slot.ksoftirqd_ready.load(Ordering::Acquire);
+        let prev_ksoftirqd_running = slot.ksoftirqd_running.load(Ordering::Acquire);
+        let prev_pending = slot.pending.load(Ordering::Acquire);
+        let prev_sched_softirq = (current_cpu().sched_pending_flags.load(Ordering::Acquire)
+            & cpu_local::SCHED_FLAG_SOFTIRQ_PENDING)
+            != 0;
+        let net_tx_idx = SoftirqVec::NetTx as usize;
+        let saved_handler = SOFTIRQ_HANDLERS[net_tx_idx].load(Ordering::Acquire);
+        struct RestoreSoftirqTestState {
+            cpu: usize,
+            slot: &'static PerCpuSoftirq,
+            idx: usize,
+            saved_handler: usize,
+            prev_ready: bool,
+            prev_ksoftirqd_ready: bool,
+            prev_ksoftirqd_running: bool,
+            prev_pending: u32,
+            prev_sched_softirq: bool,
+        }
+        impl Drop for RestoreSoftirqTestState {
+            fn drop(&mut self) {
+                SOFTIRQ_HANDLERS[self.idx].store(self.saved_handler, Ordering::Release);
+                self.slot
+                    .ksoftirqd_ready
+                    .store(self.prev_ksoftirqd_ready, Ordering::Release);
+                self.slot
+                    .ksoftirqd_running
+                    .store(self.prev_ksoftirqd_running, Ordering::Release);
+                self.slot
+                    .pending
+                    .store(self.prev_pending, Ordering::Release);
+                if self.prev_sched_softirq {
+                    cpu_local::set_cpu_sched_pending_flag(
+                        self.cpu,
+                        cpu_local::SCHED_FLAG_SOFTIRQ_PENDING,
+                    );
+                } else {
+                    cpu_local::clear_cpu_sched_pending_flag(
+                        self.cpu,
+                        cpu_local::SCHED_FLAG_SOFTIRQ_PENDING,
+                    );
+                }
+                crate::scheduler_hook::set_process_deferred_work_ready_for_test(self.prev_ready);
+            }
+        }
+        let _restore = RestoreSoftirqTestState {
+            cpu,
+            slot,
+            idx: net_tx_idx,
+            saved_handler,
+            prev_ready,
+            prev_ksoftirqd_ready,
+            prev_ksoftirqd_running,
+            prev_pending,
+            prev_sched_softirq,
+        };
+        static USER_EXIT_NET_TX_RUNS: AtomicUsize = AtomicUsize::new(0);
+        fn count_net_tx() {
+            // lint-fetch-add: allow (test invocation counter)
+            USER_EXIT_NET_TX_RUNS.fetch_add(1, Ordering::AcqRel);
+        }
+        USER_EXIT_NET_TX_RUNS.store(0, Ordering::Release);
+        SOFTIRQ_HANDLERS[net_tx_idx].store(count_net_tx as *const () as usize, Ordering::Release);
+        crate::scheduler_hook::set_process_deferred_work_ready_for_test(true);
+        slot.ksoftirqd_ready.store(false, Ordering::Release);
+        slot.ksoftirqd_running.store(false, Ordering::Release);
+        slot.pending.store(0, Ordering::Release);
+
+        raise_softirq_irqoff(SoftirqVec::NetTx);
+        assert!(has_pending_net_tx_softirq());
+        drain_or_wake_net_tx_on_user_irq_exit();
+        assert_eq!(USER_EXIT_NET_TX_RUNS.load(Ordering::Acquire), 1);
+        assert!(!has_pending_net_tx_softirq());
     }
 }

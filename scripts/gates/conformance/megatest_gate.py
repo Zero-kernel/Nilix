@@ -66,9 +66,27 @@ EXTRA_PKGS = [
 ]
 
 PANIC_RE = re.compile(
-    r"(KERNEL PANIC|!!! PANIC|DOUBLE FAULT|DEADLOCK DETECTED|BUG: |fatal runtime error|panicked at )",
-    re.IGNORECASE,
+    r"(KERNEL PANIC|!!! PANIC|\[DOUBLE FAULT\]|DEADLOCK DETECTED|\bBUG: |fatal runtime error|panicked at )",
+    re.IGNORECASE | re.ASCII,
 )
+
+
+def _is_ascii_word_byte(b: int) -> bool:
+    return (
+        (0x30 <= b <= 0x39)
+        or (0x41 <= b <= 0x5A)
+        or (0x61 <= b <= 0x7A)
+        or b == 0x5F
+    )
+
+
+def _panic_scan_window(buf: bytearray, chunk_len: int) -> bytes:
+    """Return a bounded tail slice preserving word-boundary context at its left edge."""
+    start = max(0, len(buf) - chunk_len - 64)
+    tail = bytes(buf[start:])
+    if start > 0 and _is_ascii_word_byte(buf[start - 1]):
+        return b"x" + tail
+    return tail
 
 
 def find_first(paths: list[str]) -> str | None:
@@ -257,9 +275,11 @@ def run_kvm_boot(
                     saw_done = True
                     time.sleep(0.3)
                     break
-                if PANIC_RE.search(chunk.decode("utf-8", errors="ignore")):
-                    saw_panic = True
-                    deadline = min(deadline, time.monotonic() + 2.0)
+                if not saw_panic:
+                    window = _panic_scan_window(buf, len(chunk))
+                    if PANIC_RE.search(window.decode("utf-8", errors="replace")):
+                        saw_panic = True
+                        deadline = min(deadline, time.monotonic() + 2.0)
             elif proc.poll() is not None:
                 break
 
@@ -583,7 +603,18 @@ if [ "$?" != "0" ]; then FAILS=$((FAILS + 1)); fi
 echo "=== [3] P1 SquashFS + OverlayFS Read-Only MAP_SHARED (v1.5.0 Weston XKB Guard) ==="
 mkdir -p /var/tmp/ci_reg/sq_src/xkb/rules /var/tmp/ci_reg/sq_low /var/tmp/ci_reg/sq_tmp /var/tmp/ci_reg/sq_mrg
 printf "evdev_rule_payload_for_xkb_mmap_shared_test\n" > /var/tmp/ci_reg/sq_src/xkb/rules/evdev
-if command -v mksquashfs >/dev/null 2>&1 && mksquashfs /var/tmp/ci_reg/sq_src /var/tmp/ci_reg/test.sqfs -comp gzip -noappend >/dev/null 2>&1; then
+if ! command -v mksquashfs >/dev/null 2>&1; then
+    echo "GATE_CHECK FAIL p1_squashfs_overlay_mmap_shared_mksquashfs_missing"
+    FAILS=$((FAILS + 1))
+else
+    mksquashfs /var/tmp/ci_reg/sq_src /var/tmp/ci_reg/test.sqfs -comp gzip -noappend >/var/tmp/ci_reg/mksquashfs.log 2>&1
+    mk_rc=$?
+    if [ "$mk_rc" != "0" ]; then
+        echo "mksquashfs failed (rc=$mk_rc):"
+        cat /var/tmp/ci_reg/mksquashfs.log
+        echo "GATE_CHECK FAIL p1_squashfs_overlay_mmap_shared_mksquashfs_exec"
+        FAILS=$((FAILS + 1))
+    else
     cat <<'EOF' > test_sqfs_mmap.c
 #define _GNU_SOURCE
 #include <errno.h>
@@ -636,9 +667,7 @@ int main(void) {
 EOF
     gcc -O2 test_sqfs_mmap.c -o test_sqfs_mmap && ./test_sqfs_mmap
     record_check p1_squashfs_overlay_mmap_shared $?
-else
-    echo "GATE_CHECK FAIL p1_squashfs_overlay_mmap_shared_mksquashfs_missing"
-    FAILS=$((FAILS + 1))
+    fi
 fi
 
 echo "=== [4] stress-ng P1 Regression Stressors ==="

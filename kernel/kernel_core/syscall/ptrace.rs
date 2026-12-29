@@ -498,6 +498,9 @@ pub(crate) fn write_tracee_regs(
         f.r11 = new_r11;
         proc.ptrace_irq_rip_rflags
             .set_syscall(new_rip, safe_rflags, frame_ptr as u64);
+        if current_pid() == Some(proc.pid) {
+            cpu_local::current_cpu().set_syscall_iretq_pending(true);
+        }
     } else {
         f.rcx = new_rip;
         f.r11 = safe_rflags;
@@ -505,6 +508,7 @@ pub(crate) fn write_tracee_regs(
     proc.ptrace_orig_rax = new_regs.words[15];
     proc.fs_base = new_fs_base;
     proc.gs_base = new_gs_base;
+    crate::probes::cancel_uprobe_step_if_rip_changed(proc.pid, new_rip);
     Ok(())
 }
 
@@ -648,6 +652,9 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
                 if (rflags & RFLAGS_TF) != 0 {
                     proc.ptrace_irq_rip_rflags
                         .set_syscall(rip, rflags, frame_ptr as u64);
+                    if current_pid() == Some(proc.pid) {
+                        cpu_local::current_cpu().set_syscall_iretq_pending(true);
+                    }
                 }
             }
         }
@@ -675,6 +682,9 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
         // instruction first. Promote every `TF=1` syscall exit to `IRETQ`.
         proc.ptrace_irq_rip_rflags
             .set_syscall(f.rcx, new_rflags, frame_ptr as u64);
+        if current_pid() == Some(proc.pid) {
+            cpu_local::current_cpu().set_syscall_iretq_pending(true);
+        }
         proc.ptrace_single_step = true;
         Ok(())
     } else {
@@ -687,10 +697,18 @@ fn set_tracee_single_step(proc: &mut Process, enable: bool) -> Result<(), Syscal
 /// `IRETQ` instead of `SYSRETQ` whenever `RCX`/`R11` diverged from `RIP`/`RFLAGS`,
 /// even if a reschedule (`sched_yield`/preemption) cleared the per-CPU frame slot.
 pub fn take_current_syscall_iretq() -> Option<(u64, u64, u64)> {
-    let pid = current_pid()?;
-    let proc_arc = get_process(pid)?;
+    let Some(pid) = current_pid() else {
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
+        return None;
+    };
+    let Some(proc_arc) = get_process(pid) else {
+        cpu_local::current_cpu().set_syscall_iretq_pending(false);
+        return None;
+    };
     let mut proc = proc_arc.lock();
-    proc.ptrace_irq_rip_rflags.take_syscall()
+    let taken = proc.ptrace_irq_rip_rflags.take_syscall();
+    cpu_local::current_cpu().set_syscall_iretq_pending(false);
+    taken
 }
 
 /// Translate a sender's global PID (`sender_global_tgid`) into the tracee's
@@ -807,6 +825,59 @@ unsafe fn copy_tracee_direct_map_bytes(dst: *mut u8, src: *const u8, len: usize)
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ElfDemandReadAction {
+    /// Absent page lies wholly beyond `p_filesz` (pure anonymous BSS); synthesize zeros
+    /// without materializing physical frames or charging the target's cgroup.
+    FillZero,
+    /// Page contains file-backed bytes; fault it in via `handle_elf_demand_page_fault_checked`.
+    FaultIn,
+}
+
+#[inline]
+fn classify_elf_demand_read(
+    mm: &crate::process::MmState,
+    page_base: usize,
+) -> Option<ElfDemandReadAction> {
+    let seg = mm.elf_demand_segments.as_deref().and_then(|segs| {
+        segs.iter()
+            .find(|s| page_base >= s.page_base && page_base < s.page_end)
+    })?;
+    if crate::elf_loader::compute_elf_page_slice(
+        seg.seg_vaddr,
+        seg.file_offset,
+        seg.filesz,
+        page_base,
+    )
+    .is_none()
+    {
+        Some(ElfDemandReadAction::FillZero)
+    } else {
+        Some(ElfDemandReadAction::FaultIn)
+    }
+}
+
+/// Classify a write to an absent page against `MmState::elf_demand_segments`.
+/// Returns `Some(Ok(enforce_write_perm))` to fault the page in, `Some(Err(EFAULT))`
+/// when a non-forced write targets a read-only demand ELF segment, or `None` when
+/// `page_base` is outside `elf_demand_segments`.
+#[inline]
+fn classify_elf_demand_write(
+    mm: &crate::process::MmState,
+    page_base: usize,
+    force_write: bool,
+) -> Option<Result<bool, SyscallError>> {
+    let seg = mm.elf_demand_segments.as_deref().and_then(|segs| {
+        segs.iter()
+            .find(|s| page_base >= s.page_base && page_base < s.page_end)
+    })?;
+    if !seg.prot_write && !force_write {
+        Some(Err(SyscallError::EFAULT))
+    } else {
+        Some(Ok(!force_write))
+    }
+}
+
 /// Read an 8-byte word from a stopped tracee's address space.
 /// Follows canonical `Process -> MmState -> (SharedAnonRegion | AS_PT_LOCKS)` lock ordering.
 fn peek_tracee_word(
@@ -829,6 +900,7 @@ fn peek_tracee_word(
     enum PeekStep {
         Advanced(usize),
         NeedsSwapIn(usize, u64),
+        NeedsElfDemand(ProcessId, u64, usize, u64),
         Err(SyscallError),
     }
 
@@ -954,8 +1026,8 @@ fn peek_tracee_word(
                             Some((Arc::clone(region), index))
                         });
                     if let Some((region, index)) = shared_lookup {
-                        let res = region.with_slots(|slots| -> Result<(), SyscallError> {
-                            if let Some(shared) = slots[index] {
+                        let res = region.with_slot_ref(index, |slot| -> Result<(), SyscallError> {
+                            if let Some(shared) = slot {
                                 let phys = PhysAddr::new(shared.phys_addr as u64) + page_off as u64;
                                 let direct = mm::try_phys_to_virt(phys, chunk as u64)
                                     .ok_or(SyscallError::EIO)?;
@@ -975,6 +1047,20 @@ fn peek_tracee_word(
                         });
                         if let Err(e) = res {
                             break 'step PeekStep::Err(e);
+                        }
+                    } else if let Some(action) = classify_elf_demand_read(&mm_guard, page_base) {
+                        match action {
+                            ElfDemandReadAction::FillZero => {
+                                out[copied..copied + chunk].fill(0);
+                            }
+                            ElfDemandReadAction::FaultIn => {
+                                break 'step PeekStep::NeedsElfDemand(
+                                    proc.pid,
+                                    proc.generation,
+                                    page_base,
+                                    mm_guard.mm_exec_gen,
+                                );
+                            }
                         }
                     } else {
                         let is_lazy_zero =
@@ -1010,6 +1096,30 @@ fn peek_tracee_word(
                     Err(crate::swap::SwapInError::Fatal) => return Err(SyscallError::EIO),
                 }
             }
+            PeekStep::NeedsElfDemand(target_pid, target_gen, page_base, exec_gen) => {
+                match crate::fork::handle_elf_demand_page_fault_checked(
+                    target_pid, target_gen, page_base, exec_gen, false, false,
+                ) {
+                    Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::DeferredIoThrottle) => {
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    Err(crate::fork::ElfDemandFaultError::Retry) => {
+                        if wait_should_abort(caller_pid) {
+                            return Err(SyscallError::EINTR);
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(crate::fork::ElfDemandFaultError::Interrupted) => {
+                        return Err(SyscallError::EINTR);
+                    }
+                    Err(
+                        crate::fork::ElfDemandFaultError::Bus
+                        | crate::fork::ElfDemandFaultError::OutOfMemory
+                        | crate::fork::ElfDemandFaultError::Fatal,
+                    ) => return Err(SyscallError::EIO),
+                }
+            }
             PeekStep::Err(e) => return Err(e),
         }
     }
@@ -1031,6 +1141,32 @@ pub(crate) fn ptrace_cow_broken_flags(flags: PageTableFlags) -> PageTableFlags {
         new_flags.insert(PageTableFlags::WRITABLE);
     }
     new_flags
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SharedCacheWrite {
+    None,
+    MarkDirty,
+    Transient,
+}
+
+/// The direct-map store bypasses the user PTE. Carry its dirty bit into
+/// the normal msync/munmap harvest only for a stable shared page-cache
+/// mapping; reject mappings undergoing transient unmap/mprotect/mremap
+/// teardown so a remote store can never race past dirty-bit harvest.
+fn shared_cache_write_state(mm: &crate::process::MmState, va: usize) -> SharedCacheWrite {
+    let is_shared_file = mm
+        .file_regions
+        .range(..=va)
+        .next_back()
+        .is_some_and(|(&base, fr)| va - base < fr.len && fr.shared && fr.shared_pages.is_some());
+    if !is_shared_file {
+        return SharedCacheWrite::None;
+    }
+    match mm.vma_containing(va) {
+        Some((_, entry)) if !entry.has_transient() => SharedCacheWrite::MarkDirty,
+        _ => SharedCacheWrite::Transient,
+    }
 }
 
 /// Write an 8-byte word into a stopped tracee's address space, breaking both
@@ -1057,12 +1193,16 @@ fn poke_tracee_word(
     // `PAGE_REF_COUNT.release(old_phys)` MUST wait until after TLB shootdown.
     let mut deferred_release: [Option<(usize, PhysFrame)>; 2] = [None, None];
     let mut deferred_release_len = 0usize;
+    let mut flush_root_phys: u64 = 0;
+    let mut flush_start: usize = usize::MAX;
+    let mut flush_end: usize = 0;
     let mut need_tlb_flush = false;
     let mut written = 0usize;
 
     enum ChunkOutcome {
         Advanced(usize),
         NeedsSwapIn(usize, u64),
+        NeedsElfDemand(ProcessId, u64, usize, u64),
         NeedsHugeSplit(usize, alloc::sync::Arc<crate::process::MmLock>),
         Retry,
         Err(SyscallError),
@@ -1161,6 +1301,7 @@ fn poke_tracee_word(
                                 return (PresentCheck::Err(SyscallError::EIO), false);
                             }
                             let mut frame_out = leaf.frame();
+                            let mut dirty_leaf = None;
 
                             // Protect globally shared read-only `[vvar, vdso]` frames
                             // and direct-map-unmapped `memfd_secret(447)` pages.
@@ -1190,6 +1331,9 @@ fn poke_tracee_word(
                                             let _ = PAGE_REF_COUNT.restore_unique_claim(old_phys);
                                             return (PresentCheck::Err(SyscallError::EIO), false);
                                         }
+                                        flush_root_phys = root_phys;
+                                        flush_start = flush_start.min(page_base);
+                                        flush_end = flush_end.max(page_base.saturating_add(4096));
                                         need_tlb_flush = true;
                                     }
                                     CowUniqueClaim::Shared => {
@@ -1231,6 +1375,9 @@ fn poke_tracee_word(
                                             deferred_release_len += 1;
                                         }
                                         frame_out = new_frame;
+                                        flush_root_phys = root_phys;
+                                        flush_start = flush_start.min(page_base);
+                                        flush_end = flush_end.max(page_base.saturating_add(4096));
                                         need_tlb_flush = true;
                                     }
                                     CowUniqueClaim::Invalid => {
@@ -1249,6 +1396,14 @@ fn poke_tracee_word(
                                 if is_shared_ro {
                                     return (PresentCheck::Err(SyscallError::EIO), false);
                                 }
+                            } else {
+                                match shared_cache_write_state(&mm_guard, page_base) {
+                                    SharedCacheWrite::MarkDirty => dirty_leaf = Some(leaf),
+                                    SharedCacheWrite::Transient => {
+                                        return (PresentCheck::Err(SyscallError::EIO), false);
+                                    }
+                                    SharedCacheWrite::None => {}
+                                }
                             }
 
                             let phys = frame_out.start_address() + page_off as u64;
@@ -1262,6 +1417,9 @@ fn poke_tracee_word(
                                 bytes.as_ptr().add(written),
                                 chunk,
                             );
+                            if let Some(leaf) = dirty_leaf {
+                                leaf.mark_dirty();
+                            }
                             (PresentCheck::Handled, false)
                         },
                     )
@@ -1302,8 +1460,8 @@ fn poke_tracee_word(
                             if !writable {
                                 ChunkOutcome::Err(SyscallError::EIO)
                             } else {
-                                region.with_slots(|slots| {
-                                    if let Some(shared) = slots[index] {
+                                region.with_slot_mut(index, |slot| {
+                                    if let Some(shared) = *slot {
                                         let phys = PhysAddr::new(shared.phys_addr as u64)
                                             + page_off as u64;
                                         let Some(direct) = mm::try_phys_to_virt(phys, chunk as u64)
@@ -1364,7 +1522,7 @@ fn poke_tracee_word(
                                         page_slice.fill(0);
                                         page_slice[page_off..page_off + chunk]
                                             .copy_from_slice(&bytes[written..written + chunk]);
-                                        slots[index] = Some(SharedPage {
+                                        *slot = Some(SharedPage {
                                             phys_addr,
                                             owner: target_cgroup_id,
                                             secret_aliases: 0,
@@ -1375,6 +1533,13 @@ fn poke_tracee_word(
                                     }
                                 })
                             }
+                        } else if classify_elf_demand_write(&mm_guard, page_base, true).is_some() {
+                            ChunkOutcome::NeedsElfDemand(
+                                proc.pid,
+                                proc.generation,
+                                page_base,
+                                mm_guard.mm_exec_gen,
+                            )
                         } else {
                             // (b) Materialize a valid demand-paged private anonymous VMA
                             // (`MMAP_REGION_FLAG_LAZY_ANON`, non-PROT_NONE, non-transient),
@@ -1552,7 +1717,7 @@ fn poke_tracee_word(
                                             ),
                                         );
                                     }
-                                    need_tlb_flush = true;
+                                    // Non-present -> present mapping on x86-64 needs no TLB flush.
                                     ChunkOutcome::Advanced(chunk)
                                 }
                                 _ => {
@@ -1582,6 +1747,30 @@ fn poke_tracee_word(
                     Err(crate::swap::SwapInError::Fatal) => break Err(SyscallError::EIO),
                 }
             }
+            ChunkOutcome::NeedsElfDemand(target_pid, target_gen, page_base, exec_gen) => {
+                match crate::fork::handle_elf_demand_page_fault_checked(
+                    target_pid, target_gen, page_base, exec_gen, false, false,
+                ) {
+                    Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::DeferredIoThrottle) => {
+                        break Err(SyscallError::EAGAIN);
+                    }
+                    Err(crate::fork::ElfDemandFaultError::Retry) => {
+                        if wait_should_abort(caller_pid) {
+                            break Err(SyscallError::EINTR);
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(crate::fork::ElfDemandFaultError::Interrupted) => {
+                        break Err(SyscallError::EINTR);
+                    }
+                    Err(
+                        crate::fork::ElfDemandFaultError::Bus
+                        | crate::fork::ElfDemandFaultError::OutOfMemory
+                        | crate::fork::ElfDemandFaultError::Fatal,
+                    ) => break Err(SyscallError::EIO),
+                }
+            }
             ChunkOutcome::NeedsHugeSplit(page_base, mm_arc) => {
                 match super::memory::split_huge_pages_in_range(target_arc, &mm_arc, page_base, 4096)
                 {
@@ -1606,10 +1795,19 @@ fn poke_tracee_word(
         }
     };
 
-    // Unconditionally flush TLB BEFORE releasing any replaced old CoW frame
-    // references, even when a cross-page write failed on its second page.
+    // Unconditionally flush target address space TLB BEFORE releasing any
+    // replaced old CoW frame references, even when a cross-page write failed.
     if need_tlb_flush {
-        mm::flush_all_address_spaces();
+        let flush_len = flush_end.saturating_sub(flush_start);
+        if flush_root_phys != 0 && flush_len > 0 {
+            mm::flush_address_space_range(
+                PhysAddr::new(flush_root_phys),
+                VirtAddr::new(flush_start as u64),
+                flush_len,
+            );
+        } else {
+            mm::flush_all_address_spaces();
+        }
     }
     if deferred_release_len > 0 {
         let mut frame_alloc = FrameAllocator::new();
@@ -1624,12 +1822,13 @@ fn poke_tracee_word(
 
 /// Resolve an executable file byte offset (`uprobe` offset) for `binary_path`
 /// into a live user virtual address inside `target_pid` by validating
-/// `proc.exe_path` and inspecting both demand-loaded and eagerly-loaded ELF
-/// segments (P1-3).
-pub(crate) fn resolve_uprobe_user_va_for_pid(
+/// `proc.exe_path`, optional `(pid_gen, mm_exec_gen)` identity, and inspecting
+/// both demand-loaded and eagerly-loaded ELF segments (P1-3 / A16-M6).
+pub(crate) fn resolve_uprobe_user_va_for_pid_gen(
     target_pid: ProcessId,
     binary_path: &str,
     file_offset: u64,
+    expected_target_gen: Option<(u64, u64)>,
 ) -> Option<u64> {
     if binary_path.is_empty() || !binary_path.starts_with('/') {
         return None;
@@ -1639,6 +1838,14 @@ pub(crate) fn resolve_uprobe_user_va_for_pid(
     if matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated) {
         return None;
     }
+    if let Some((exp_pid_gen, exp_mm_exec_gen)) = expected_target_gen {
+        if !proc.is_perf_target_eligible()
+            || proc.generation != exp_pid_gen
+            || proc.mm.exec_gen() != exp_mm_exec_gen
+        {
+            return None;
+        }
+    }
     let exe_matches = proc
         .exe_path
         .as_deref()
@@ -1647,6 +1854,11 @@ pub(crate) fn resolve_uprobe_user_va_for_pid(
         return None;
     }
     let mm_guard = proc.mm.lock();
+    if let Some((_, exp_mm_exec_gen)) = expected_target_gen {
+        if mm_guard.mm_exec_gen != exp_mm_exec_gen {
+            return None;
+        }
+    }
     if let Some(segs) = mm_guard.elf_demand_segments.as_deref() {
         for seg in segs {
             if !seg.prot_exec {
@@ -1697,12 +1909,14 @@ pub(crate) fn resolve_uprobe_user_va_for_pid(
 /// update + `0xCC` patching inside a single leaf `(IF=0) slot.step_lock` critical
 /// section while `Process -> MmState -> AS_PT_LOCK` excludes concurrent `fork`,
 /// `munmap`, `mremap`, `execve`, and `exit`.
-pub(crate) fn patch_user_uprobe_byte_cow<F>(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn patch_user_uprobe_byte_cow_for_gen<F>(
     target_pid: ProcessId,
     user_va: u64,
     new_byte: Option<u8>,
     expected_existing_byte: Option<u8>,
     force_cow_restore: bool,
+    expected_target_gen: Option<(u64, u64)>,
     mut on_atomic_commit: F,
 ) -> Result<(u8, u64), SyscallError>
 where
@@ -1722,6 +1936,7 @@ where
     let page_off = (user_va & 0xfff) as usize;
 
     let mut deferred_release: Option<(usize, PhysFrame)> = None;
+    let mut flush_root_phys: u64 = 0;
     let mut need_tlb_flush = false;
     let mut tried_fault_in = false;
     let mut retries = 0usize;
@@ -1738,6 +1953,11 @@ where
             let proc = target_arc.lock();
             if proc.teardown_claimed.load(Ordering::Acquire)
                 || matches!(proc.state, ProcessState::Zombie | ProcessState::Terminated)
+                || expected_target_gen.is_some_and(|(exp_pid_gen, exp_mm_exec_gen)| {
+                    !proc.is_perf_target_eligible()
+                        || proc.generation != exp_pid_gen
+                        || proc.mm.exec_gen() != exp_mm_exec_gen
+                })
             {
                 StepOutcome::Err(SyscallError::ESRCH)
             } else if !force_cow_restore
@@ -1755,7 +1975,11 @@ where
                     StepOutcome::Err(SyscallError::EIO)
                 } else {
                     let mm_guard = proc.mm.lock();
-                    if mm_guard.fork_in_progress {
+                    if expected_target_gen
+                        .is_some_and(|(_, exp_mm_exec_gen)| mm_guard.mm_exec_gen != exp_mm_exec_gen)
+                    {
+                        StepOutcome::Err(SyscallError::ESRCH)
+                    } else if mm_guard.fork_in_progress {
                         StepOutcome::RetryFork
                     } else if mm_guard.is_secret_page(page_base)
                         || (mm_guard.vvar_va != 0 && page_base == mm_guard.vvar_va)
@@ -1999,6 +2223,7 @@ where
                                                         );
                                                         return Err(SyscallError::EIO);
                                                     }
+                                                    flush_root_phys = root_phys;
                                                     need_tlb_flush = true;
                                                 }
                                                 CowCommitPlan::ReplaceFrame {
@@ -2016,6 +2241,7 @@ where
                                                         return Err(SyscallError::EIO);
                                                     }
                                                     deferred_release = Some((old_phys, old_frame));
+                                                    flush_root_phys = root_phys;
                                                     need_tlb_flush = true;
                                                 }
                                             }
@@ -2095,7 +2321,14 @@ where
     };
 
     if need_tlb_flush {
-        mm::flush_all_address_spaces();
+        if flush_root_phys != 0 {
+            mm::flush_address_space_page(
+                PhysAddr::new(flush_root_phys),
+                VirtAddr::new(page_base as u64),
+            );
+        } else {
+            mm::flush_all_address_spaces();
+        }
     }
     if let Some((old_phys, old_frame)) = deferred_release {
         if matches!(PAGE_REF_COUNT.release(old_phys), CowPageRelease::Last) {
@@ -2712,8 +2945,18 @@ fn finish_wait_after_ptrace_resume(pid: ProcessId) -> WaitPtraceAction {
         PostWait::JobStop(gen, stop_sig, seq) => {
             let _ = crate::process::propagate_group_job_control(pid, false, Some(seq));
             crate::process::notify_parent_of_job_control_event(pid, true, stop_sig);
-            crate::process::wait_for_job_control_resume(pid, gen);
-            WaitPtraceAction::ContinueWait
+            // In-wait callers (e.g. `epoll_wait`, pipe/socket waits) own transient
+            // guards and admitted `HeapClass::BlockingIo` buffers on the syscall
+            // stack, so defer fatal termination back to syscall return instead of
+            // halting directly inside the stop barrier.
+            crate::process::wait_for_job_control_resume_opts(pid, gen, true);
+            if crate::process::has_pending_process_exit(pid)
+                || crate::process::wait_should_abort(pid)
+            {
+                WaitPtraceAction::AbortToSyscallExit
+            } else {
+                WaitPtraceAction::ContinueWait
+            }
         }
     }
 }
@@ -3848,13 +4091,14 @@ pub fn handle_ptrace_irq_stop(
 /// Clone/fork/vfork ptrace plan returned by [`prepare_child_ptrace_auto_attach`]
 /// before scheduler publication and consumed after commit to deliver parent-side
 /// `PTRACE_EVENT_{FORK,VFORK,CLONE,VFORK_DONE}` stops.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub(crate) struct ClonePtracePlan {
     pub event_code: u8,
     pub child_tracer_view_pid: u64,
     pub auto_attached: bool,
     pub tracer_pid: ProcessId,
     pub tracer_gen: u64,
+    pub tracer_group: Option<Arc<crate::process::ThreadGroup>>,
 }
 
 /// Pure Linux `kernel/fork.c` classification helper for fork/vfork/clone ptrace
@@ -3952,7 +4196,7 @@ pub(crate) fn prepare_child_ptrace_auto_attach(
         return Ok(None);
     };
 
-    let (tracer_pid_ns, tracer_tgid, tracer_ruid) = {
+    let (tracer_pid_ns, tracer_tgid, tracer_ruid, tracer_group) = {
         let mut tracer = tracer_arc.lock();
         if tracer.generation != tracer_gen
             || tracer.teardown_done.load(Ordering::Acquire)
@@ -3972,7 +4216,7 @@ pub(crate) fn prepare_child_ptrace_auto_attach(
         let ruid = tracer
             .try_credentials_read()
             .and_then(|c| tracer.user_ns.map_uid_from_ns(c.uid));
-        (pid_ns, tracer.tgid, ruid)
+        (pid_ns, tracer.tgid, ruid, Arc::clone(&tracer.thread_group))
     };
 
     let child_tracer_view_pid =
@@ -4056,28 +4300,30 @@ pub(crate) fn prepare_child_ptrace_auto_attach(
             alive
         };
         if !tracer_alive {
-            let mut child = child_arc.lock();
-            if child.tracer_pid == Some(tracer_pid) && child.tracer_generation == tracer_gen {
-                child.tracer_pid = None;
-                child.tracer_generation = 0;
-                child.ptrace_privileged_attach = false;
-                child.ptrace_options = 0;
-                child.ptrace_seized = false;
-                child.ptrace_request_stop_sig = 0;
-                child.ptrace_stop_event_code = 0;
-                child.ptrace_siginfo_valid = false;
-                child.ptrace_siginfo_uid_pending = false;
-                dec_active_ptrace_count();
-                if (options as u64 & PTRACE_O_EXITKILL) != 0 {
-                    child.group_fatal = true;
-                    child.term_sig = Signal::SIGKILL.as_u8();
-                    let _ = crate::process::request_process_exit_locked(
-                        &mut child,
-                        128 + 9,
-                        crate::get_ticks(),
-                    );
+            {
+                let mut child = child_arc.lock();
+                if child.tracer_pid == Some(tracer_pid) && child.tracer_generation == tracer_gen {
+                    child.tracer_pid = None;
+                    child.tracer_generation = 0;
+                    child.ptrace_privileged_attach = false;
+                    child.ptrace_options = 0;
+                    child.ptrace_seized = false;
+                    child.ptrace_request_stop_sig = 0;
+                    child.ptrace_stop_event_code = 0;
+                    child.ptrace_siginfo_valid = false;
+                    child.ptrace_siginfo_uid_pending = false;
+                    dec_active_ptrace_count();
+                    if (options as u64 & PTRACE_O_EXITKILL) != 0 {
+                        let _ = crate::process::request_deferred_sigkill_locked(
+                            &mut child,
+                            crate::get_ticks(),
+                        );
+                    }
                 }
             }
+            // Wake any tracer-group waiter (including surviving siblings) that
+            // observed the provisional auto-attachment before tracer exit cleared it.
+            crate::process::wake_thread_group_for_restored_wait_event(&tracer_group, child_pid);
             return Ok(None);
         }
         bump_syscall_slow_event_seq();
@@ -4089,20 +4335,24 @@ pub(crate) fn prepare_child_ptrace_auto_attach(
         auto_attached: auto_attach,
         tracer_pid,
         tracer_gen,
+        tracer_group: auto_attach.then_some(tracer_group),
     }))
 }
 
 /// Undo a pre-commit child ptrace auto-attachment when a subsequent fallible
 /// clone step fails before scheduler publication.
+///
+/// Always returns the pinned tracer `ThreadGroup` when `plan.auto_attached` is
+/// set—even if the tracer exited concurrently and already cleared
+/// `child.tracer_pid`—so surviving sibling waiters in the tracer's thread group
+/// are still woken after child rollback.
 pub(crate) fn rollback_child_ptrace_auto_attach(
     child_arc: &ProcessArc,
     plan: Option<ClonePtracePlan>,
-) {
-    let Some(plan) = plan else {
-        return;
-    };
+) -> Option<Arc<crate::process::ThreadGroup>> {
+    let plan = plan?;
     if !plan.auto_attached {
-        return;
+        return None;
     }
     let detached = {
         let mut child = child_arc.lock();
@@ -4131,6 +4381,7 @@ pub(crate) fn rollback_child_ptrace_auto_attach(
             }
         }
     }
+    plan.tracer_group
 }
 
 /// Deliver a parent-side `PTRACE_EVENT_{FORK,VFORK,CLONE}` stop after the child
@@ -4289,7 +4540,7 @@ pub fn handle_ptrace_first_user_entry_stop(
         }
     }
     if let Some(code) = fatal_kill {
-        crate::process::terminate_self_and_halt(pid, code);
+        crate::process::terminate_pending_exit_and_halt(pid, code);
     }
     if let Some(creds_arc) = refresh_creds {
         let ruid = creds_arc.begin_authorization().read().uid;
@@ -4304,7 +4555,7 @@ pub fn handle_ptrace_first_user_entry_stop(
 
     match park_ring3_interrupt_stop(frame, rip, rflags, Ring3TrapKind::TimerIrq, false) {
         PtraceTrapOutcome::Fatal(p, code) => {
-            crate::process::terminate_self_and_halt(p, code);
+            crate::process::terminate_pending_exit_and_halt(p, code);
         }
         PtraceTrapOutcome::ResumedWithHandler => {
             let mut fpu_state = if let Some(proc_arc) = get_process(pid) {
@@ -4354,7 +4605,7 @@ pub fn handle_ptrace_first_user_entry_stop(
         }
     });
     if let Some(code) = post_fatal {
-        crate::process::terminate_self_and_halt(pid, code);
+        crate::process::terminate_pending_exit_and_halt(pid, code);
     }
 }
 
@@ -4485,6 +4736,33 @@ pub(crate) fn maybe_deliver_ptrace_exit_event(pid: ProcessId, exit_code: i32) {
         let mut proc = proc_arc.lock();
         proc.term_sig = saved_term_sig;
         proc.core_dumped = saved_core_dumped;
+    }
+}
+
+/// Roll back a `PTRACE_TRACEME` attachment when the parent exited between
+/// reservation and commit. Preserves any outstanding `ptrace_irq_rip_rflags`
+/// syscall return overlay as well as any already-approved `ptrace_injected_sig`
+/// / `ptrace_injected_siginfo` pending delivery on syscall return (matching
+/// successful `PTRACE_TRACEME` and normal tracer-exit detach).
+fn rollback_traceme_attachment_locked(p: &mut Process, ppid: ProcessId, parent_gen: u64) -> bool {
+    if p.tracer_pid == Some(ppid) && p.tracer_generation == parent_gen {
+        p.tracer_pid = None;
+        p.tracer_generation = 0;
+        p.ptrace_privileged_attach = false;
+        p.ptrace_seized = false;
+        p.ptrace_options = 0;
+        p.ptrace_syscall_stop = false;
+        p.ptrace_single_step = false;
+        p.ptrace_forced_tf = false;
+        p.ptrace_disarm_tf = false;
+        p.ptrace_request_stop_sig = 0;
+        p.ptrace_stop_event_code = 0;
+        p.ptrace_stopped = false;
+        p.ptrace_stop_pending = false;
+        p.ptrace_stop_sig = 0;
+        true
+    } else {
+        false
     }
 }
 
@@ -4708,24 +4986,7 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
         };
         if parent_exited {
             let mut p = caller_arc.lock();
-            if p.tracer_pid == Some(ppid) && p.tracer_generation == parent_gen {
-                p.tracer_pid = None;
-                p.tracer_generation = 0;
-                p.ptrace_privileged_attach = false;
-                p.ptrace_seized = false;
-                p.ptrace_options = 0;
-                p.ptrace_syscall_stop = false;
-                p.ptrace_single_step = false;
-                p.ptrace_forced_tf = false;
-                p.ptrace_disarm_tf = false;
-                p.ptrace_request_stop_sig = 0;
-                p.ptrace_stop_event_code = 0;
-                p.ptrace_stopped = false;
-                p.ptrace_stop_pending = false;
-                p.ptrace_stop_sig = 0;
-                p.ptrace_irq_rip_rflags.clear();
-                p.ptrace_injected_sig = None;
-                p.ptrace_injected_siginfo = None;
+            if rollback_traceme_attachment_locked(&mut p, ppid, parent_gen) {
                 dec_active_ptrace_count();
             }
         }
@@ -4802,7 +5063,13 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
              cur_caller_user_ns: &Arc<crate::user_namespace::UserNamespace>|
              -> Result<(lsm::ProcessCtx, PtraceTargetAuth, bool), SyscallError> {
                 if t.teardown_claimed.load(Ordering::Acquire)
-                    || matches!(t.state, ProcessState::Zombie | ProcessState::Terminated)
+                    || t.procfs_unpublished
+                    || matches!(
+                        t.state,
+                        ProcessState::Provisioning
+                            | ProcessState::Zombie
+                            | ProcessState::Terminated
+                    )
                 {
                     return Err(SyscallError::ESRCH);
                 }
@@ -5774,13 +6041,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                     t.ptrace_injected_sig = None;
                     t.ptrace_injected_siginfo = None;
                     t.ptrace_deferred_sig = None;
-                    t.group_fatal = true;
-                    t.term_sig = Signal::SIGKILL.as_u8();
-                    fatal = crate::process::request_process_exit_locked(
-                        &mut t,
-                        128 + 9,
-                        crate::get_ticks(),
-                    );
+                    fatal =
+                        crate::process::request_deferred_sigkill_locked(&mut t, crate::get_ticks());
                 }
                 let mut queued_interrupt = false;
                 if is_detach {
@@ -5878,13 +6140,8 @@ pub(super) fn sys_ptrace(request: i64, pid: i32, addr: u64, data: u64) -> Syscal
                 t.ptrace_injected_sig = None;
                 t.ptrace_injected_siginfo = None;
                 t.ptrace_deferred_sig = None;
-                t.group_fatal = true;
-                t.term_sig = Signal::SIGKILL.as_u8();
-                let fatal = crate::process::request_process_exit_locked(
-                    &mut t,
-                    128 + 9,
-                    crate::get_ticks(),
-                );
+                let fatal =
+                    crate::process::request_deferred_sigkill_locked(&mut t, crate::get_ticks());
                 let kick = crate::process::resume_ptrace_stop_locked(&mut t, t_pid, t_gen);
                 (kick, fatal)
             };
@@ -6162,6 +6419,7 @@ fn read_remote_vm_chunk(
     enum ReadStep {
         Advanced(usize),
         NeedsSwapIn(usize, u64),
+        NeedsElfDemand(ProcessId, u64, usize, u64),
         Err(SyscallError),
     }
 
@@ -6286,8 +6544,8 @@ fn read_remote_vm_chunk(
                             Some((Arc::clone(region), index))
                         });
                     if let Some((region, index)) = shared_lookup {
-                        let res = region.with_slots(|slots| -> Result<(), SyscallError> {
-                            if let Some(shared) = slots[index] {
+                        let res = region.with_slot_ref(index, |slot| -> Result<(), SyscallError> {
+                            if let Some(shared) = slot {
                                 let phys = PhysAddr::new(shared.phys_addr as u64) + page_off as u64;
                                 let direct = mm::try_phys_to_virt(phys, chunk as u64)
                                     .ok_or(SyscallError::EFAULT)?;
@@ -6305,6 +6563,20 @@ fn read_remote_vm_chunk(
                         });
                         if let Err(e) = res {
                             break 'step ReadStep::Err(e);
+                        }
+                    } else if let Some(action) = classify_elf_demand_read(&mm_guard, page_base) {
+                        match action {
+                            ElfDemandReadAction::FillZero => {
+                                out[copied..copied + chunk].fill(0);
+                            }
+                            ElfDemandReadAction::FaultIn => {
+                                break 'step ReadStep::NeedsElfDemand(
+                                    proc.pid,
+                                    proc.generation,
+                                    page_base,
+                                    mm_guard.mm_exec_gen,
+                                );
+                            }
                         }
                     } else {
                         let is_lazy_zero =
@@ -6352,6 +6624,49 @@ fn read_remote_vm_chunk(
                     }
                 }
             }
+            ReadStep::NeedsElfDemand(target_pid, target_gen, page_base, exec_gen) => {
+                match crate::fork::handle_elf_demand_page_fault_checked(
+                    target_pid, target_gen, page_base, exec_gen, false, false,
+                ) {
+                    Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::DeferredIoThrottle) => {
+                        crate::cgroup::note_nonblocking_io_throttle_user_range(
+                            page_base, 4096, false,
+                        );
+                        return Err(SyscallError::EAGAIN);
+                    }
+                    Err(crate::fork::ElfDemandFaultError::Retry) => {
+                        if let Some(pid) = current_pid() {
+                            if wait_should_abort(pid) {
+                                return if copied > 0 {
+                                    Ok(copied)
+                                } else {
+                                    Err(SyscallError::EINTR)
+                                };
+                            }
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(crate::fork::ElfDemandFaultError::Interrupted) => {
+                        return if copied > 0 {
+                            Ok(copied)
+                        } else {
+                            Err(SyscallError::EINTR)
+                        };
+                    }
+                    Err(
+                        crate::fork::ElfDemandFaultError::Bus
+                        | crate::fork::ElfDemandFaultError::OutOfMemory
+                        | crate::fork::ElfDemandFaultError::Fatal,
+                    ) => {
+                        return if copied > 0 {
+                            Ok(copied)
+                        } else {
+                            Err(SyscallError::EFAULT)
+                        };
+                    }
+                }
+            }
             ReadStep::Err(e) => {
                 return if copied > 0 && !matches!(e, SyscallError::ESRCH | SyscallError::EPERM) {
                     Ok(copied)
@@ -6364,10 +6679,111 @@ fn read_remote_vm_chunk(
     Ok(copied)
 }
 
+/// Batches CoW TLB flushes and deferred old-frame releases across pages and
+/// bounce chunks so multi-page `process_vm_writev` / remote writes emit one
+/// targeted range shootdown per batch rather than one IPI per chunk/page.
+///
+/// `Drop` guarantees pending TLB invalidations always execute before old CoW
+/// frames are released, even on early error returns.
+const REMOTE_COW_FLUSH_BATCH_CAP: usize = 16;
+
+struct RemoteCowFlushBatch {
+    deferred: [Option<(usize, PhysFrame)>; REMOTE_COW_FLUSH_BATCH_CAP],
+    deferred_len: usize,
+    root_phys: u64,
+    flush_start: usize,
+    flush_end: usize,
+    need_tlb_flush: bool,
+}
+
+impl RemoteCowFlushBatch {
+    fn new() -> Self {
+        Self {
+            deferred: [None; REMOTE_COW_FLUSH_BATCH_CAP],
+            deferred_len: 0,
+            root_phys: 0,
+            flush_start: usize::MAX,
+            flush_end: 0,
+            need_tlb_flush: false,
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        self.need_tlb_flush || self.deferred_len > 0
+    }
+
+    fn record(
+        &mut self,
+        step_root_phys: u64,
+        step_page_base: usize,
+        deferred_release: Option<(usize, PhysFrame)>,
+    ) {
+        if self.need_tlb_flush
+            && ((self.root_phys != 0 && step_root_phys != self.root_phys)
+                || (self.root_phys == 0 && step_root_phys != 0)
+                || self.deferred_len >= REMOTE_COW_FLUSH_BATCH_CAP)
+        {
+            self.flush();
+        }
+        if !self.need_tlb_flush {
+            self.root_phys = step_root_phys;
+        } else if step_root_phys == 0 {
+            self.root_phys = 0;
+        }
+        self.flush_start = self.flush_start.min(step_page_base);
+        self.flush_end = self.flush_end.max(step_page_base.saturating_add(4096));
+        self.need_tlb_flush = true;
+        if let Some(old_entry) = deferred_release {
+            self.deferred[self.deferred_len] = Some(old_entry);
+            self.deferred_len += 1;
+        }
+        if self.deferred_len >= REMOTE_COW_FLUSH_BATCH_CAP {
+            self.flush();
+        }
+    }
+
+    fn flush(&mut self) {
+        if self.need_tlb_flush {
+            let flush_len = self.flush_end.saturating_sub(self.flush_start);
+            if self.root_phys != 0 && flush_len > 0 {
+                mm::flush_address_space_range(
+                    PhysAddr::new(self.root_phys),
+                    VirtAddr::new(self.flush_start as u64),
+                    flush_len,
+                );
+            } else {
+                mm::flush_all_address_spaces();
+            }
+            self.need_tlb_flush = false;
+            self.root_phys = 0;
+            self.flush_start = usize::MAX;
+            self.flush_end = 0;
+        }
+        if self.deferred_len > 0 {
+            let mut frame_alloc = FrameAllocator::new();
+            for slot in self.deferred.iter_mut().take(self.deferred_len) {
+                if let Some((old_phys, old_frame)) = slot.take() {
+                    if matches!(PAGE_REF_COUNT.release(old_phys), CowPageRelease::Last) {
+                        frame_alloc.deallocate_frame(old_frame);
+                    }
+                }
+            }
+            self.deferred_len = 0;
+        }
+    }
+}
+
+impl Drop for RemoteCowFlushBatch {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
 /// Write up to `src.len()` bytes into `target_arc` at `remote_addr`, respecting
 /// user write permissions (or `FOLL_FORCE` on private RO mappings when `force_write`
-/// is true for `/proc/[pid]/mem`), breaking CoW safely, and flushing TLB before
-/// dropping any replaced CoW frame.
+/// is true for `/proc/[pid]/mem`), breaking CoW safely, and recording any TLB
+/// shootdowns / replaced CoW frames in `cow_batch` so callers can amortize
+/// shootdowns across bounce chunks.
 #[allow(clippy::too_many_arguments)]
 fn write_remote_vm_chunk(
     target_arc: &ProcessArc,
@@ -6382,6 +6798,7 @@ fn write_remote_vm_chunk(
     caller_user_ns: &Arc<crate::user_namespace::UserNamespace>,
     is_self: bool,
     force_write: bool,
+    cow_batch: &mut RemoteCowFlushBatch,
 ) -> Result<usize, SyscallError> {
     if src.is_empty() {
         return Ok(0);
@@ -6389,13 +6806,17 @@ fn write_remote_vm_chunk(
     validate_remote_user_span(remote_addr, src.len())?;
 
     let mut written = 0usize;
+    let mut loop_outcome: Result<usize, SyscallError> = Ok(0);
     while written < src.len() {
         let mut deferred_release: Option<(usize, PhysFrame)> = None;
         let mut need_tlb_flush = false;
+        let mut step_root_phys: u64 = 0;
+        let mut step_page_base: usize = 0;
 
         enum StepRes {
             Advanced(usize),
             NeedsSwapIn(usize, u64),
+            NeedsElfDemand(ProcessId, u64, usize, u64, bool),
             NeedsHugeSplit(usize, alloc::sync::Arc<crate::process::MmLock>),
             Retry,
             Err(SyscallError),
@@ -6490,6 +6911,7 @@ fn write_remote_vm_chunk(
                             return (PresentCheck::Err(SyscallError::EFAULT), false);
                         }
                         let mut frame_out = leaf.frame();
+                        let mut dirty_leaf = None;
                         if (mm_guard.vvar_va != 0 && page_base == mm_guard.vvar_va)
                             || (mm_guard.vdso_va != 0 && page_base == mm_guard.vdso_va)
                             || crate::vdso::is_shared_frame(frame_out)
@@ -6523,6 +6945,8 @@ fn write_remote_vm_chunk(
                                         let _ = PAGE_REF_COUNT.restore_unique_claim(old_phys);
                                         return (PresentCheck::Err(SyscallError::EFAULT), false);
                                     }
+                                    step_root_phys = root_phys;
+                                    step_page_base = page_base;
                                     need_tlb_flush = true;
                                 }
                                 CowUniqueClaim::Shared => {
@@ -6555,6 +6979,8 @@ fn write_remote_vm_chunk(
                                     }
                                     deferred_release = Some((old_phys, old_frame));
                                     frame_out = new_frame;
+                                    step_root_phys = root_phys;
+                                    step_page_base = page_base;
                                     need_tlb_flush = true;
                                 }
                                 CowUniqueClaim::Invalid => {
@@ -6565,6 +6991,14 @@ fn write_remote_vm_chunk(
                             // Never allow FOLL_FORCE to mutate a read-only MAP_SHARED mapping.
                             if !force_write || is_shared_mapping {
                                 return (PresentCheck::Err(SyscallError::EFAULT), false);
+                            }
+                        } else {
+                            match shared_cache_write_state(&mm_guard, page_base) {
+                                SharedCacheWrite::MarkDirty => dirty_leaf = Some(leaf),
+                                SharedCacheWrite::Transient => {
+                                    return (PresentCheck::Err(SyscallError::EFAULT), false);
+                                }
+                                SharedCacheWrite::None => {}
                             }
                         }
 
@@ -6577,6 +7011,9 @@ fn write_remote_vm_chunk(
                             src.as_ptr().add(written),
                             chunk,
                         );
+                        if let Some(leaf) = dirty_leaf {
+                            leaf.mark_dirty();
+                        }
                         (PresentCheck::Handled, false)
                     },
                 )
@@ -6615,8 +7052,8 @@ fn write_remote_vm_chunk(
                         if !writable {
                             StepRes::Err(SyscallError::EFAULT)
                         } else {
-                            region.with_slots(|slots| {
-                                if let Some(shared) = slots[index] {
+                            region.with_slot_mut(index, |slot| {
+                                if let Some(shared) = *slot {
                                     let phys =
                                         PhysAddr::new(shared.phys_addr as u64) + page_off as u64;
                                     let Some(direct) = mm::try_phys_to_virt(phys, chunk as u64)
@@ -6669,7 +7106,7 @@ fn write_remote_vm_chunk(
                                     page_slice.fill(0);
                                     page_slice[page_off..page_off + chunk]
                                         .copy_from_slice(&src[written..written + chunk]);
-                                    slots[index] = Some(SharedPage {
+                                    *slot = Some(SharedPage {
                                         phys_addr,
                                         owner: target_cgroup_id,
                                         secret_aliases: 0,
@@ -6679,6 +7116,19 @@ fn write_remote_vm_chunk(
                                     StepRes::Advanced(chunk)
                                 }
                             })
+                        }
+                    } else if let Some(write_res) =
+                        classify_elf_demand_write(&mm_guard, page_base, force_write)
+                    {
+                        match write_res {
+                            Err(e) => break 'step StepRes::Err(e),
+                            Ok(enforce_write) => StepRes::NeedsElfDemand(
+                                proc.pid,
+                                proc.generation,
+                                page_base,
+                                mm_guard.mm_exec_gen,
+                                enforce_write,
+                            ),
                         }
                     } else {
                         let lazy_vma =
@@ -6840,7 +7290,7 @@ fn write_remote_vm_chunk(
                                         super::memory::MmapEntry::from_len_flags(vma_len, cleared),
                                     );
                                 }
-                                need_tlb_flush = true;
+                                // Non-present -> present mapping on x86-64 needs no TLB flush.
                                 StepRes::Advanced(chunk)
                             }
                             _ => {
@@ -6854,13 +7304,7 @@ fn write_remote_vm_chunk(
         };
 
         if need_tlb_flush {
-            mm::flush_all_address_spaces();
-        }
-        if let Some((old_phys, old_frame)) = deferred_release {
-            let mut frame_alloc = FrameAllocator::new();
-            if matches!(PAGE_REF_COUNT.release(old_phys), CowPageRelease::Last) {
-                frame_alloc.deallocate_frame(old_frame);
-            }
+            cow_batch.record(step_root_phys, step_page_base, deferred_release);
         }
 
         match step {
@@ -6868,28 +7312,78 @@ fn write_remote_vm_chunk(
                 written += n;
             }
             StepRes::NeedsSwapIn(page_base, raw) => {
+                cow_batch.flush();
                 match crate::swap::swap_in_remote_page(target_arc, page_base, raw) {
                     Ok(_) => {}
                     Err(crate::swap::SwapInError::Retry) => {
                         if wait_should_abort(caller_pid) {
-                            return if written > 0 {
+                            loop_outcome = if written > 0 {
                                 Ok(written)
                             } else {
                                 Err(SyscallError::EINTR)
                             };
+                            break;
                         }
                         crate::force_reschedule();
                     }
                     Err(crate::swap::SwapInError::Fatal) => {
-                        return if written > 0 {
+                        loop_outcome = if written > 0 {
                             Ok(written)
                         } else {
                             Err(SyscallError::EFAULT)
                         };
+                        break;
+                    }
+                }
+            }
+            StepRes::NeedsElfDemand(target_pid, target_gen, page_base, exec_gen, req_write) => {
+                cow_batch.flush();
+                match crate::fork::handle_elf_demand_page_fault_checked(
+                    target_pid, target_gen, page_base, exec_gen, req_write, false,
+                ) {
+                    Ok(_) => {}
+                    Err(crate::fork::ElfDemandFaultError::DeferredIoThrottle) => {
+                        crate::cgroup::note_nonblocking_io_throttle_remote_user_range(
+                            target_pid, target_gen, exec_gen, page_base, 4096, req_write,
+                        );
+                        loop_outcome = Err(SyscallError::EAGAIN);
+                        break;
+                    }
+                    Err(crate::fork::ElfDemandFaultError::Retry) => {
+                        if wait_should_abort(caller_pid) {
+                            loop_outcome = if written > 0 {
+                                Ok(written)
+                            } else {
+                                Err(SyscallError::EINTR)
+                            };
+                            break;
+                        }
+                        crate::force_reschedule();
+                    }
+                    Err(crate::fork::ElfDemandFaultError::Interrupted) => {
+                        loop_outcome = if written > 0 {
+                            Ok(written)
+                        } else {
+                            Err(SyscallError::EINTR)
+                        };
+                        break;
+                    }
+                    Err(
+                        crate::fork::ElfDemandFaultError::Bus
+                        | crate::fork::ElfDemandFaultError::OutOfMemory
+                        | crate::fork::ElfDemandFaultError::Fatal,
+                    ) => {
+                        loop_outcome = if written > 0 {
+                            Ok(written)
+                        } else {
+                            Err(SyscallError::EFAULT)
+                        };
+                        break;
                     }
                 }
             }
             StepRes::NeedsHugeSplit(page_base, mm_arc) => {
+                cow_batch.flush();
                 match super::memory::split_huge_pages_in_range_gen(
                     target_arc,
                     &mm_arc,
@@ -6900,35 +7394,41 @@ fn write_remote_vm_chunk(
                     Ok(()) => {}
                     Err(SyscallError::EAGAIN) => {
                         if wait_should_abort(caller_pid) {
-                            return if written > 0 {
+                            loop_outcome = if written > 0 {
                                 Ok(written)
                             } else {
                                 Err(SyscallError::EINTR)
                             };
+                            break;
                         }
                         crate::force_reschedule();
                     }
                     Err(err) => {
-                        return if written > 0 { Ok(written) } else { Err(err) };
+                        loop_outcome = if written > 0 { Ok(written) } else { Err(err) };
+                        break;
                     }
                 }
             }
             StepRes::Retry => {
+                cow_batch.flush();
                 if wait_should_abort(caller_pid) {
-                    return if written > 0 {
+                    loop_outcome = if written > 0 {
                         Ok(written)
                     } else {
                         Err(SyscallError::EINTR)
                     };
+                    break;
                 }
                 crate::force_reschedule();
             }
             StepRes::Err(e) => {
-                return if written > 0 { Ok(written) } else { Err(e) };
+                loop_outcome = if written > 0 { Ok(written) } else { Err(e) };
+                break;
             }
         }
+        loop_outcome = Ok(written);
     }
-    Ok(written)
+    loop_outcome
 }
 
 /// Copy `out.len()` bytes from `remote_addr` in `target_arc`'s verified address
@@ -6989,6 +7489,7 @@ pub(super) fn copy_to_process_vm(
         return Ok(());
     }
     let mut off = 0usize;
+    let mut cow_batch = RemoteCowFlushBatch::new();
     while off < src.len() {
         let addr = remote_addr.checked_add(off).ok_or(SyscallError::EFAULT)?;
         let n = write_remote_vm_chunk(
@@ -7004,12 +7505,14 @@ pub(super) fn copy_to_process_vm(
             user_ns,
             true,
             false,
+            &mut cow_batch,
         )?;
         if n == 0 {
             return Err(SyscallError::EFAULT);
         }
         off += n;
     }
+    cow_batch.flush();
     Ok(())
 }
 
@@ -7035,12 +7538,13 @@ where
 
     let caller_pid = current_pid().ok_or(SyscallError::ESRCH)?;
     let caller_arc = get_process(caller_pid).ok_or(SyscallError::ESRCH)?;
-    let (caller_pid_ns, caller) = {
+    let (caller_pid_ns, caller_mm_ptr, caller) = {
         let p = caller_arc.lock();
         let pid_ns = crate::pid_namespace::owning_namespace(&p.pid_ns_chain)
             .unwrap_or_else(|| Arc::clone(&crate::pid_namespace::ROOT_PID_NAMESPACE));
         (
             pid_ns,
+            Arc::as_ptr(&p.mm) as usize,
             RemoteVmCaller::capture(&p, RemoteVmMode::RealCreds)?,
         )
     };
@@ -7058,6 +7562,7 @@ where
         lsm_check(&caller_ctx, &target_ctx)?;
     }
     let is_self = target_global_pid == caller_pid;
+    let same_address_space = is_self || caller_mm_ptr == snap.expected_mm_ptr;
 
     if local_iovs.is_empty() || remote_iovs.is_empty() {
         return Ok(0);
@@ -7069,6 +7574,7 @@ where
     let mut r_off = 0usize;
     let mut total = 0usize;
     let mut bounce = [0u8; 1024];
+    let mut cow_batch = RemoteCowFlushBatch::new();
 
     while l_idx < local_iovs.len() && r_idx < remote_iovs.len() {
         let (l_base, l_len) = local_iovs.as_slice()[l_idx];
@@ -7135,6 +7641,11 @@ where
                 break;
             }
         } else {
+            if same_address_space && cow_batch.has_pending() {
+                // Flush before reading our own address space in case a later
+                // local iovec overlaps a CoW-replaced page we just wrote.
+                cow_batch.flush();
+            }
             if crate::usercopy::copy_from_user_safe(&mut bounce[..chunk], l_addr as *const u8)
                 .is_err()
             {
@@ -7157,6 +7668,7 @@ where
                 &caller.user_ns,
                 is_self,
                 false,
+                &mut cow_batch,
             ) {
                 Ok(n) => n,
                 Err(e) => return if total > 0 { Ok(total) } else { Err(e) },
@@ -7170,6 +7682,7 @@ where
         }
     }
 
+    cow_batch.flush();
     Ok(total)
 }
 
@@ -7449,6 +7962,7 @@ pub fn proc_mem_write(
         src.len(),
         false,
     );
+    let mut cow_batch = RemoteCowFlushBatch::new();
     match write_remote_vm_chunk(
         &target_arc,
         snap.expected_mm_ptr,
@@ -7462,8 +7976,12 @@ pub fn proc_mem_write(
         &caller_user_ns,
         is_self,
         true,
+        &mut cow_batch,
     ) {
-        Ok(n) => Ok(n),
+        Ok(n) => {
+            cow_batch.flush();
+            Ok(n)
+        }
         Err(SyscallError::ESRCH | SyscallError::EFAULT) => Err(SyscallError::EIO),
         Err(e) => Err(e),
     }
@@ -7943,14 +8461,30 @@ mod ptrace_tests {
         frame.rcx = 0x40_1000;
         frame.r11 = RFLAGS_BASE;
         proc.ptrace_irq_rip_rflags.clear();
-        let mut poke_rcx = read_tracee_regs(&proc).expect("read syscall regs");
-        poke_rcx.words[11] = 0x1111_2222_3333_4444; // POKEUSER(RCX, ...)
-        write_tracee_regs(&mut proc, &poke_rcx).expect("POKEUSER RCX at syscall stop");
-        let after_rcx = read_tracee_regs(&proc).expect("PEEKUSER after RCX edit");
-        assert_eq!(after_rcx.words[11], 0x1111_2222_3333_4444, "RCX preserved");
-        assert_eq!(after_rcx.words[16], 0x40_1000, "RIP unchanged");
-        assert!(proc.ptrace_irq_rip_rflags.is_syscall());
-        assert!(crate::process::has_pending_syscall_iretq());
+        let after_rcx = {
+            let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+            cpu_local::current_cpu().set_syscall_iretq_pending(false);
+            let mut poke_rcx = read_tracee_regs(&proc).expect("read syscall regs");
+            poke_rcx.words[11] = 0x1111_2222_3333_4444; // POKEUSER(RCX, ...)
+            write_tracee_regs(&mut proc, &poke_rcx).expect("POKEUSER RCX at syscall stop");
+            let after_rcx = read_tracee_regs(&proc).expect("PEEKUSER after RCX edit");
+            assert_eq!(after_rcx.words[11], 0x1111_2222_3333_4444, "RCX preserved");
+            assert_eq!(after_rcx.words[16], 0x40_1000, "RIP unchanged");
+            assert!(proc.ptrace_irq_rip_rflags.is_syscall());
+            assert!(
+                !crate::process::has_pending_syscall_iretq(),
+                "off-CPU tracee IRETQ overlay must not set current CPU's syscall_iretq_pending"
+            );
+            // When the tracee resumes immediately on its CPU without a context switch,
+            // `sync_current_cpu_iretq_pending_locked` must arm `has_pending_syscall_iretq`.
+            crate::process::sync_current_cpu_iretq_pending_locked(&proc);
+            assert!(
+                crate::process::has_pending_syscall_iretq(),
+                "immediate ptrace resume must arm current CPU's syscall_iretq_pending"
+            );
+            cpu_local::current_cpu().set_syscall_iretq_pending(false);
+            after_rcx
+        };
         let mut poke_r11 = after_rcx;
         poke_r11.words[6] = 0x5555_6666_7777_8888; // POKEUSER(R11, ...)
         write_tracee_regs(&mut proc, &poke_r11).expect("POKEUSER R11 at syscall stop");
@@ -7964,6 +8498,46 @@ mod ptrace_tests {
         );
         assert_eq!(frame.rcx, 0x1111_2222_3333_4444);
         assert_eq!(frame.r11, 0x5555_6666_7777_8888);
+
+        // Rolling back a `PTRACE_TRACEME` attachment after parent exit must
+        // clear tracer state while preserving an outstanding syscall IRETQ
+        // overlay and any detach-approved injected signal + siginfo.
+        proc.tracer_pid = Some(1);
+        proc.tracer_generation = 77;
+        proc.ptrace_stopped = true;
+        proc.ptrace_irq_rip_rflags
+            .set_syscall(0x40_1234, RFLAGS_BASE, expected_fp);
+        let injected_si = crate::signal::SigInfo {
+            signo: Signal::SIGUSR1.as_i32(),
+            errno: 0,
+            code: 0,
+            pid: 1,
+            uid: 0,
+            value: 0x1234_5678,
+            addr: 0,
+        };
+        proc.ptrace_injected_sig = Some(Signal::SIGUSR1);
+        proc.ptrace_injected_siginfo = Some(injected_si);
+        assert!(rollback_traceme_attachment_locked(&mut proc, 1, 77));
+        assert_eq!(proc.tracer_pid, None);
+        assert!(!proc.ptrace_stopped);
+        assert_eq!(
+            proc.ptrace_irq_rip_rflags.take_syscall(),
+            Some((0x40_1234, RFLAGS_BASE, expected_fp)),
+            "TRACEME rollback must preserve outstanding syscall IRETQ overlay"
+        );
+        assert_eq!(
+            proc.ptrace_injected_sig,
+            Some(Signal::SIGUSR1),
+            "TRACEME rollback must preserve pending detach-injected signal"
+        );
+        assert_eq!(
+            proc.ptrace_injected_siginfo,
+            Some(injected_si),
+            "TRACEME rollback must preserve pending detach-injected siginfo"
+        );
+        proc.ptrace_injected_sig = None;
+        proc.ptrace_injected_siginfo = None;
 
         // On `#DB` / IRQ stops, `ptrace_irq_rip_rflags` keeps user RCX and R11
         // completely separate from hardware RIP and RFLAGS across GETREGS/SETREGS/TF.
@@ -8432,5 +9006,301 @@ mod ptrace_tests {
         let parsed = crate::signal::SigInfo::from_wire_bytes(Signal::SIGTRAP.as_i32(), &si_bytes);
         assert_eq!(parsed.code, TRAP_HWBKPT);
         assert_eq!(parsed.addr, 0x602000);
+    }
+
+    #[test]
+    fn shared_cache_write_state_rejects_transient_unmap_and_mprotect() {
+        struct DummySharedBacking;
+        impl crate::process::MmapFileBacking for DummySharedBacking {
+            fn dev_ino(&self) -> (u64, u64) {
+                (7, 7)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Ok(0x2000)
+            }
+            fn read_at(&self, _off: u64, _dst: &mut [u8]) -> Result<usize, SyscallError> {
+                Ok(0)
+            }
+            fn is_writable(&self) -> bool {
+                true
+            }
+        }
+
+        let mut mm = crate::process::MmState::new(0x1000);
+        let va = 0x5000_0000usize;
+        assert_eq!(shared_cache_write_state(&mm, va), SharedCacheWrite::None);
+
+        let backing: Arc<dyn crate::process::MmapFileBacking> =
+            Arc::try_new(DummySharedBacking).unwrap();
+        let sfp =
+            crate::process::SharedFilePages::try_new(Arc::clone(&backing), true, 0, 1).unwrap();
+        let fr =
+            crate::process::FileMmapRegion::new(backing, 0, 0x1000, true, 0x1000, Some(sfp), false);
+        mm.file_regions.try_insert(va, fr).unwrap();
+
+        // Missing VMA entry fails closed as Transient.
+        assert_eq!(
+            shared_cache_write_state(&mm, va),
+            SharedCacheWrite::Transient
+        );
+
+        let base_flags = super::memory::MMAP_REGION_FLAG_SHARED
+            | super::memory::MMAP_REGION_FLAG_FILE
+            | super::memory::MMAP_REGION_FLAG_PROT_READ
+            | super::memory::MMAP_REGION_FLAG_PROT_WRITE;
+        let stable = super::memory::MmapEntry::from_len_flags(0x1000, base_flags);
+        mm.mmap_regions.try_insert(va, stable).unwrap();
+        assert_eq!(
+            shared_cache_write_state(&mm, va),
+            SharedCacheWrite::MarkDirty
+        );
+
+        // Concurrent munmap / mprotect / mremap marks transient before harvesting dirty PTEs.
+        mm.mmap_regions
+            .try_insert(va, stable.with_pending_unmap())
+            .unwrap();
+        assert_eq!(
+            shared_cache_write_state(&mm, va),
+            SharedCacheWrite::Transient
+        );
+
+        let mut mprotect_entry = stable;
+        mprotect_entry.set_pending_mprotect();
+        mm.mmap_regions.try_insert(va, mprotect_entry).unwrap();
+        assert_eq!(
+            shared_cache_write_state(&mm, va),
+            SharedCacheWrite::Transient
+        );
+    }
+
+    #[test]
+    fn ptrace_and_remote_vm_classify_demand_elf_and_bss_pages() {
+        struct DummyDemandBacking;
+        impl crate::process::MmapFileBacking for DummyDemandBacking {
+            fn dev_ino(&self) -> (u64, u64) {
+                (9, 9)
+            }
+            fn file_size(&self) -> Result<u64, SyscallError> {
+                Ok(0x2000)
+            }
+            fn read_at(&self, _off: u64, _dst: &mut [u8]) -> Result<usize, SyscallError> {
+                Ok(0)
+            }
+            fn is_writable(&self) -> bool {
+                false
+            }
+        }
+
+        let _counter_guard = crate::elf_loader::DEMAND_ELF_COUNTER_TEST_LOCK.lock();
+        let mut mm = crate::process::MmState::new(0x1000_0000);
+        let backing: Arc<dyn crate::process::MmapFileBacking> =
+            Arc::try_new(DummyDemandBacking).unwrap();
+        let file_base = 0x0040_0000usize;
+        let bss_base = 0x0041_0000usize;
+
+        mm.elf_demand_segments = Some(Arc::new(alloc::vec![
+            // Read-only file-backed demand segment spanning 3 pages with 0x1200 file bytes
+            // (page 0 and page 1 have file bytes; page 2 is pure BSS tail).
+            crate::elf_loader::DemandElfSegment::new(
+                file_base,
+                file_base + 0x3000,
+                file_base,
+                0,
+                0x1200,
+                true,
+                false,
+                true,
+                Arc::clone(&backing),
+            ),
+            // Writable pure anonymous BSS tail (filesz == 0).
+            crate::elf_loader::DemandElfSegment::new(
+                bss_base,
+                bss_base + 0x2000,
+                bss_base,
+                0,
+                0,
+                true,
+                true,
+                false,
+                Arc::clone(&backing),
+            ),
+        ]));
+
+        // Reads: file-backed / partial pages fault in; pure BSS pages synthesize zeros.
+        assert_eq!(
+            classify_elf_demand_read(&mm, file_base),
+            Some(ElfDemandReadAction::FaultIn)
+        );
+        assert_eq!(
+            classify_elf_demand_read(&mm, file_base + 0x1000),
+            Some(ElfDemandReadAction::FaultIn)
+        );
+        assert_eq!(
+            classify_elf_demand_read(&mm, file_base + 0x2000),
+            Some(ElfDemandReadAction::FillZero)
+        );
+        assert_eq!(
+            classify_elf_demand_read(&mm, bss_base),
+            Some(ElfDemandReadAction::FillZero)
+        );
+        assert_eq!(classify_elf_demand_read(&mm, bss_base + 0x2000), None);
+
+        // Writes: non-forced write to RO segment fails EFAULT; forced ptrace poke faults in
+        // with enforce_write = false; writable BSS faults in with enforce_write = !force_write.
+        assert_eq!(
+            classify_elf_demand_write(&mm, file_base, false),
+            Some(Err(SyscallError::EFAULT))
+        );
+        assert_eq!(
+            classify_elf_demand_write(&mm, file_base, true),
+            Some(Ok(false))
+        );
+        assert_eq!(
+            classify_elf_demand_write(&mm, bss_base, false),
+            Some(Ok(true))
+        );
+        assert_eq!(
+            classify_elf_demand_write(&mm, bss_base, true),
+            Some(Ok(false))
+        );
+        assert_eq!(
+            classify_elf_demand_write(&mm, bss_base + 0x2000, false),
+            None
+        );
+    }
+
+    #[test]
+    fn in_wait_ptrace_job_stop_fatal_abort_unwinds_epoll_waiter_and_blocking_io_admission() {
+        use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use mm::heap_admission::{set_current_owner, HeapOwner};
+        use mm::HeapClass;
+
+        let _epoll_lock = crate::HOSTED_WAIT_KEY_EPOLL_TEST_LOCK.lock();
+        let _cpu_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+
+        struct OwnerGuard;
+        impl Drop for OwnerGuard {
+            fn drop(&mut self) {
+                set_current_owner(None);
+            }
+        }
+        struct CurrentPidGuard(Option<ProcessId>);
+        impl Drop for CurrentPidGuard {
+            fn drop(&mut self) {
+                crate::process::set_current_pid(self.0);
+            }
+        }
+        struct JobStopHookGuard(usize);
+        impl Drop for JobStopHookGuard {
+            fn drop(&mut self) {
+                let _ = crate::process::swap_job_stop_hook_for_test(self.0);
+            }
+        }
+        struct EmergencyPidGuard {
+            pid: ProcessId,
+            was_set: bool,
+        }
+        impl Drop for EmergencyPidGuard {
+            fn drop(&mut self) {
+                if !self.was_set {
+                    crate::process::unregister_emergency_alloc_pid(self.pid);
+                }
+            }
+        }
+        struct OwnedSlotGuard(ProcessId);
+        impl Drop for OwnedSlotGuard {
+            fn drop(&mut self) {
+                let taken = {
+                    let mut table = crate::process::PROCESS_TABLE.lock();
+                    table.get_mut(self.0).and_then(Option::take)
+                };
+                drop(taken);
+            }
+        }
+
+        let [pid] = crate::process::reserve_test_pids::<1>();
+        // Install slot and emergency-bitmap cleanup guards IMMEDIATELY so any
+        // subsequent allocation failure cannot strand the reserved slot.
+        let _slot_guard = OwnedSlotGuard(pid);
+        let _emerg_guard = EmergencyPidGuard {
+            pid,
+            was_set: crate::process::is_emergency_alloc_pid(pid),
+        };
+        let task = remote_vm_task(pid);
+        {
+            let mut p = task.lock();
+            p.ptrace_injected_sig = Some(Signal::SIGSTOP);
+        }
+        let prev_placeholder = {
+            let mut table = crate::process::PROCESS_TABLE.lock();
+            table[pid].replace(Arc::clone(&task))
+        };
+        drop(prev_placeholder);
+        let _pid_guard = CurrentPidGuard(current_pid());
+        crate::process::set_current_pid(Some(pid));
+
+        // Hook `notify_job_stopped` to inject a fatal SIGKILL when the task
+        // enters the job-control stop barrier inside `finish_wait_after_ptrace_resume`.
+        static TARGET_PID: AtomicUsize = AtomicUsize::new(0);
+        static FIRED: AtomicBool = AtomicBool::new(false);
+        fn inject_sigkill_on_job_stop(stopped_pid: ProcessId) {
+            if stopped_pid == TARGET_PID.load(Ordering::Acquire)
+                && !FIRED.swap(true, Ordering::AcqRel)
+            {
+                if let Some(proc_arc) = get_process(stopped_pid) {
+                    let mut p = proc_arc.lock();
+                    let _ = crate::process::request_deferred_sigkill_locked(&mut p, 1);
+                }
+            }
+        }
+        TARGET_PID.store(pid, Ordering::Release);
+        FIRED.store(false, Ordering::Release);
+        let prev_hook = crate::process::swap_job_stop_hook_for_test(
+            inject_sigkill_on_job_stop as *const () as usize,
+        );
+        let _hook_guard = JobStopHookGuard(prev_hook);
+
+        let owner = HeapOwner::try_new().expect("private heap owner");
+        set_current_owner(Some(Arc::clone(&owner)));
+        let _owner_guard = OwnerGuard;
+        assert!(owner.is_empty());
+
+        let waiters_before = crate::wait_key::active_epoll_waiters_for_test();
+        let action = {
+            let _buf = crate::syscall::helpers::try_admitted_vec::<u64>(HeapClass::BlockingIo, 64)
+                .expect("admitted BlockingIo buffer");
+            let _waiter_guard = crate::wait_key::enter_epoll_wait();
+            assert!(!owner.is_empty(), "BlockingIo admission must be active");
+            assert_eq!(
+                crate::wait_key::active_epoll_waiters_for_test(),
+                waiters_before + 1
+            );
+            finish_wait_after_ptrace_resume(pid)
+        };
+
+        assert!(
+            matches!(action, WaitPtraceAction::AbortToSyscallExit),
+            "fatal SIGKILL during in-wait ptrace job-control stop must unwind to syscall exit"
+        );
+        assert!(FIRED.load(Ordering::Acquire));
+        assert_eq!(
+            crate::wait_key::active_epoll_waiters_for_test(),
+            waiters_before,
+            "EpollWaiterGuard must drop and restore ACTIVE_EPOLL_WAITERS"
+        );
+        assert!(
+            owner.is_empty(),
+            "admitted HeapClass::BlockingIo buffer must drop and release admission"
+        );
+        assert!(
+            crate::process::has_pending_process_exit(pid),
+            "pending fatal exit must remain queued for syscall-return consumption"
+        );
+        assert_eq!(
+            crate::process::take_pending_process_exit(pid),
+            Some(128 + 9)
+        );
+        assert_eq!(task.lock().thread_group.coredump_outcome(), (9, false));
     }
 }

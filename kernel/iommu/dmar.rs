@@ -201,8 +201,8 @@ struct DrhdRaw {
     header: DmarStructureHeader,
     /// Flags (bit 0: INCLUDE_PCI_ALL).
     flags: u8,
-    /// Reserved.
-    reserved: u8,
+    /// Register-set size (bits 3:0 = N, size is 2^N 4 KiB pages; 0 on legacy tables).
+    size: u8,
     /// PCI segment number.
     segment: u16,
     /// Register base address.
@@ -284,8 +284,10 @@ struct DeviceScopeRaw {
     scope_type: u8,
     /// Length of this entry.
     length: u8,
+    /// Scope flags (defined in newer VT-d revisions).
+    flags: u8,
     /// Reserved.
-    reserved: u16,
+    reserved: u8,
     /// Enumeration ID (for IOAPIC/HPET).
     enumeration_id: u8,
     /// Start bus number.
@@ -305,6 +307,8 @@ pub struct DmarTable {
     interrupt_remap_required: bool,
     /// Whether x2APIC mode requires opt-in.
     x2apic_opt_out: bool,
+    /// Whether firmware opted into pre-boot DMA protection (header flags bit 2).
+    dma_ctrl_platform_opt_in: bool,
     /// DRHD (DMA Remapping Hardware Unit) entries.
     drhd_entries: AdmittedVec<DrhdEntry>,
     /// RMRR (Reserved Memory Region) entries.
@@ -315,6 +319,8 @@ pub struct DmarTable {
 pub struct DrhdEntry {
     /// Whether this unit handles all PCI devices not in other units' scope.
     include_pci_all: bool,
+    /// Register-set size order N (2^N 4 KiB pages; 0 when legacy/unspecified).
+    register_size_order: u8,
     /// PCI segment number.
     segment: u16,
     /// Register base physical address.
@@ -376,6 +382,11 @@ impl DmarTable {
         self.interrupt_remap_required
     }
 
+    /// Check if platform opted into DMA control (DMAR header flags bit 2).
+    pub fn dma_ctrl_platform_opt_in(&self) -> bool {
+        self.dma_ctrl_platform_opt_in
+    }
+
     /// Get number of DRHD units.
     pub fn drhd_count(&self) -> usize {
         self.drhd_entries.len()
@@ -411,6 +422,16 @@ impl DrhdEntry {
     /// Get register base address.
     pub fn register_base(&self) -> u64 {
         self.register_base
+    }
+
+    /// Get DRHD register-set size order N (register set spans 2^N 4 KiB pages).
+    pub fn register_size_order(&self) -> u8 {
+        self.register_size_order
+    }
+
+    /// Get declared register-set size in bytes (4096 << N).
+    pub fn register_size_bytes(&self) -> u64 {
+        4096u64 << self.register_size_order
     }
 
     /// Get device scopes.
@@ -468,6 +489,21 @@ impl RmrrEntry {
         self.limit_address
             .checked_sub(self.base_address)
             .and_then(|span| span.checked_add(1))
+    }
+
+    /// Get PCI device scopes covered by this RMRR entry.
+    pub fn device_scopes(&self) -> &[DeviceScope] {
+        &self.device_scopes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_test(segment: u16, base_address: u64, limit_address: u64) -> Self {
+        Self {
+            segment,
+            base_address,
+            limit_address,
+            device_scopes: AdmittedVec::new(HeapClass::Device),
+        }
     }
 }
 
@@ -906,7 +942,7 @@ fn find_dmar_table(rsdp_phys: u64) -> Result<ValidatedDmarWindow, DmarError> {
 ///
 /// The caller must ensure that `[table_ptr, table_ptr + validated_len)` is a
 /// readable extent whose size was independently validated by the ACPI walker.
-unsafe fn parse_dmar_at(
+pub(crate) unsafe fn parse_dmar_at(
     table_ptr: *const u8,
     validated_len: usize,
 ) -> Result<DmarTable, DmarError> {
@@ -1186,9 +1222,8 @@ fn scan_device_scopes(
         if path_pairs > MAX_PATH_PAIRS_PER_SCOPE {
             return Err(DmarError::ResourceLimit);
         }
-        if table[current + 2] != 0 || table[current + 3] != 0 {
-            return Err(DmarError::InvalidStructure);
-        }
+        // Bytes 2..4 hold device-scope flags/reserved fields in newer VT-d
+        // revisions; ignore unknown flag bits instead of rejecting valid tables.
         let path_start = current + scope_header_len;
         for pair in 0..path_pairs {
             let device = table[path_start + pair * 2];
@@ -1250,12 +1285,12 @@ fn inspect_structure(
             if length < fixed_len {
                 return Err(DmarError::InvalidStructure);
             }
-            let flags = table[start + 4];
+            let size_order = table[start + 5] & 0x0f;
+            let register_size = 4096u64 << size_order;
             let register_base = read_u64(table, start + 8)?;
-            if flags & !0x01 != 0
-                || table[start + 5] != 0
-                || register_base == 0
-                || register_base & 0xfff != 0
+            if register_base == 0
+                || register_base & (register_size - 1) != 0
+                || register_base.checked_add(register_size).is_none()
             {
                 return Err(DmarError::InvalidStructure);
             }
@@ -1289,9 +1324,6 @@ fn inspect_structure(
             if length < fixed_len {
                 return Err(DmarError::InvalidStructure);
             }
-            // ATSR is not materialized yet, but its scope stream is still
-            // firmware syntax and must be validated and work-bounded.
-            scan_device_scopes(table, start + fixed_len, length - fixed_len, false, stats)?;
             InspectedStructureKind::Ignored
         }
         DMAR_TYPE_RHSA => {
@@ -1313,7 +1345,6 @@ fn inspect_structure(
             if length < fixed_len {
                 return Err(DmarError::InvalidStructure);
             }
-            scan_device_scopes(table, start + fixed_len, length - fixed_len, false, stats)?;
             InspectedStructureKind::Ignored
         }
         DMAR_TYPE_SIDP => {
@@ -1321,7 +1352,6 @@ fn inspect_structure(
             if length < fixed_len {
                 return Err(DmarError::InvalidStructure);
             }
-            scan_device_scopes(table, start + fixed_len, length - fixed_len, false, stats)?;
             InspectedStructureKind::Ignored
         }
         _ => InspectedStructureKind::Ignored,
@@ -1338,9 +1368,7 @@ fn scan_dmar_layout(table: &[u8]) -> Result<DmarParseStats, DmarError> {
 
     let dmar_offset = core::mem::size_of::<AcpiHeader>();
     let host_address_width = table[dmar_offset];
-    let flags = table[dmar_offset + 1];
     if !(31..=63).contains(&host_address_width)
-        || flags & !0x03 != 0
         || table[dmar_offset + 2..fixed_header_len]
             .iter()
             .any(|&byte| byte != 0)
@@ -1471,6 +1499,7 @@ fn parse_drhd(
 
     Ok(DrhdEntry {
         include_pci_all: (table[start + 4] & 0x01) != 0,
+        register_size_order: table[start + 5] & 0x0f,
         segment: read_u16(table, start + 6)?,
         register_base: read_u64(table, start + 8)?,
         device_scopes: parse_device_scopes(table, start + fixed_len, length - fixed_len, scopes)?,
@@ -1555,6 +1584,7 @@ fn materialize_dmar(table: &[u8], plan: DmarParseStats) -> Result<DmarTable, Dma
         host_address_width,
         interrupt_remap_required: (flags & 0x01) != 0,
         x2apic_opt_out: (flags & 0x02) != 0,
+        dma_ctrl_platform_opt_in: (flags & 0x04) != 0,
         drhd_entries,
         rmrr_entries,
     })
@@ -1921,28 +1951,90 @@ mod tests {
 
     #[test]
     fn total_scope_and_path_counts_include_skipped_structures() {
-        let minimal_scope = device_scope(DEVICE_SCOPE_PCI_ENDPOINT, 0, 0, &[]);
+        let minimal_scope = device_scope(0x7f, 0, 0, &[]);
         let mut full_scope_body = Vec::new();
         for _ in 0..MAX_DEVICE_SCOPES_PER_STRUCTURE {
             full_scope_body.extend_from_slice(&minimal_scope);
         }
         let mut structures = Vec::new();
         for _ in 0..(MAX_TOTAL_DEVICE_SCOPES / MAX_DEVICE_SCOPES_PER_STRUCTURE) {
-            structures.push(atsr_with_scope_bytes(&full_scope_body));
+            structures.push(rmrr_with_scope_bytes(&full_scope_body));
         }
-        structures.push(atsr_with_scope_bytes(&minimal_scope));
+        structures.push(rmrr_with_scope_bytes(&minimal_scope));
         let table = table_with_structures(structures);
         assert!(matches!(parse(&table), Err(DmarError::ResourceLimit)));
 
         let max_path = vec![(1, 0); MAX_PATH_PAIRS_PER_SCOPE];
-        let max_path_scope = device_scope(DEVICE_SCOPE_PCI_ENDPOINT, 0, 0, &max_path);
+        let max_path_scope = device_scope(0x7f, 0, 0, &max_path);
         let scope_count = MAX_TOTAL_PATH_PAIRS / MAX_PATH_PAIRS_PER_SCOPE + 1;
         let mut scope_body = Vec::new();
         for _ in 0..scope_count {
             scope_body.extend_from_slice(&max_path_scope);
         }
-        let table = table_with_structures(vec![atsr_with_scope_bytes(&scope_body)]);
+        let table = table_with_structures(vec![rmrr_with_scope_bytes(&scope_body)]);
         assert!(matches!(parse(&table), Err(DmarError::ResourceLimit)));
+    }
+
+    #[test]
+    fn accepts_modern_dmar_header_flags_drhd_size_and_scope_flags() {
+        let mut drhd_scope = device_scope(DEVICE_SCOPE_PCI_ENDPOINT, 0, 0, &[(1, 0)]);
+        drhd_scope[2] = 0x03; // newer VT-d device-scope flags
+        let mut drhd_body = vec![0x01, 0x01]; // INCLUDE_PCI_ALL, size order N=1 (8 KiB)
+        drhd_body.extend_from_slice(&0u16.to_le_bytes());
+        drhd_body.extend_from_slice(&0xfed9_0000u64.to_le_bytes());
+        drhd_body.extend_from_slice(&drhd_scope);
+        let drhd = structure(DMAR_TYPE_DRHD, &drhd_body);
+
+        let mut sidp_scope = device_scope(DEVICE_SCOPE_PCI_ENDPOINT, 0, 0, &[(2, 0)]);
+        sidp_scope[2] = 0x01; // non-zero SIDP scope flags byte
+        let sidp = sidp_with_scope_bytes(&sidp_scope);
+
+        // Ignored structures (ATSR/SATC/SIDP) should not fail on future scope payloads.
+        let satc = satc_with_scope_bytes(&[0xff, 0x05, 0xaa, 0xbb, 0xcc]);
+
+        let mut table = table_with_structures(vec![drhd, sidp, satc]);
+        let dmar_offset = core::mem::size_of::<AcpiHeader>();
+        table[dmar_offset + 1] = 0x05; // INTR_REMAP | DMA_CTRL_PLATFORM_OPT_IN
+        table = finish_table(table);
+
+        let parsed = parse(&table).expect("modern DMAR flags/size/scopes should parse");
+        assert!(parsed.interrupt_remap_required());
+        assert!(parsed.dma_ctrl_platform_opt_in());
+        assert_eq!(parsed.drhd_count(), 1);
+        let parsed_drhd = parsed.drhd_iter().next().unwrap();
+        assert_eq!(parsed_drhd.register_size_order(), 1);
+        assert_eq!(parsed_drhd.register_size_bytes(), 8192);
+        assert_eq!(parsed_drhd.device_scopes().len(), 1);
+
+        // N=0 declares a single 4 KiB register page (Intel VT-d §8.3).
+        let legacy_size = parse(&table_with_structures(vec![drhd_with_scope_bytes(&[])])).unwrap();
+        let legacy_drhd = legacy_size.drhd_iter().next().unwrap();
+        assert_eq!(legacy_drhd.register_size_order(), 0);
+        assert_eq!(legacy_drhd.register_size_bytes(), 4096);
+
+        // DRHD register_base must be aligned to its full declared register size (4096 << N).
+        let mut misaligned_body = vec![0x01, 0x01]; // size order N=1 (8 KiB)
+        misaligned_body.extend_from_slice(&0u16.to_le_bytes());
+        misaligned_body.extend_from_slice(&0xfed9_1000u64.to_le_bytes()); // only 4 KiB aligned
+        let misaligned = table_with_structures(vec![structure(DMAR_TYPE_DRHD, &misaligned_body)]);
+        assert!(matches!(
+            parse(&misaligned),
+            Err(DmarError::InvalidStructure)
+        ));
+    }
+
+    #[test]
+    fn accepts_more_than_eight_drhd_units() {
+        let mut structures = Vec::new();
+        for i in 0..12u64 {
+            let mut body = vec![0, 0];
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&(0xfed9_0000u64 + i * 0x1000).to_le_bytes());
+            structures.push(structure(DMAR_TYPE_DRHD, &body));
+        }
+        let table = table_with_structures(structures);
+        let parsed = parse(&table).expect("12 DRHD units should parse");
+        assert_eq!(parsed.drhd_count(), 12);
     }
 
     #[test]
@@ -1960,10 +2052,11 @@ mod tests {
         table = finish_table(table);
         assert!(matches!(parse(&table), Err(DmarError::InvalidStructure)));
 
+        // Unknown header flag bits are ignored for forward compatibility.
         let mut table = table_with_structures(vec![drhd_with_scope_bytes(&[])]);
-        table[dmar_offset + 1] = 0x80;
+        table[dmar_offset + 1] = 0x85;
         table = finish_table(table);
-        assert!(matches!(parse(&table), Err(DmarError::InvalidStructure)));
+        assert!(parse(&table).is_ok());
 
         let bad_path = device_scope(DEVICE_SCOPE_PCI_ENDPOINT, 0, 0, &[(32, 0)]);
         let table = table_with_structures(vec![drhd_with_scope_bytes(&bad_path)]);
@@ -2042,17 +2135,19 @@ mod tests {
 
     #[test]
     fn parsed_memory_budget_is_enforced_before_materialization() {
-        let requested_bytes = MAX_IOMMU_UNITS * core::mem::size_of::<DrhdEntry>()
-            + MAX_IOMMU_UNITS
+        const BUDGET_TEST_UNITS: usize = 8;
+        let requested_bytes = BUDGET_TEST_UNITS * core::mem::size_of::<DrhdEntry>()
+            + BUDGET_TEST_UNITS
                 * MAX_DEVICE_SCOPES_PER_STRUCTURE
                 * core::mem::size_of::<DeviceScope>();
         assert!(requested_bytes > MAX_DMAR_PARSED_BYTES);
 
         let mut structures = Vec::new();
-        for _ in 0..MAX_IOMMU_UNITS {
+        for _ in 0..BUDGET_TEST_UNITS {
             structures.push(drhd_with_repeated_scope(MAX_DEVICE_SCOPES_PER_STRUCTURE));
         }
         let table = table_with_structures(structures);
+        assert!(table.len() <= MAX_DMAR_TABLE_BYTES);
         assert!(matches!(parse(&table), Err(DmarError::ResourceLimit)));
     }
 

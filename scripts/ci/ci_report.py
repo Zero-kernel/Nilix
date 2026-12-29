@@ -19,6 +19,29 @@ def cell(value):
     return html.escape(str(value)).replace('|', '&#124;').replace('\n', '<br>')
 
 
+def parse_rust_test_log(content):
+    """Parse libtest JSONL verdict events, falling back to plain-text output."""
+    json_cases = []
+    for line in content.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith('{'):
+            continue
+        try:
+            event = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict) or event.get('type') != 'test':
+            continue
+        name = event.get('name')
+        status = event.get('event')
+        if not isinstance(name, str) or status not in ('ok', 'failed', 'ignored'):
+            continue
+        json_cases.append((name, 'FAILED' if status == 'failed' else status))
+    if json_cases:
+        return json_cases
+    return re.findall(r'^test (.+?) \.\.\. (ok|FAILED|ignored)\s*$', content, re.M)
+
+
 def report(root):
     lines = ['## Test results', '', '| Gate | Outcome | Exit | Seconds |',
              '| --- | --- | ---: | ---: |']
@@ -91,8 +114,10 @@ def report(root):
                      for row in path.read_text().splitlines())
         rust = ET.Element('testsuites')
         for log in sorted(path.parent.glob('*.log')):
+            if log.name.endswith(('.build.log', '.all.log', '.selected.log')):
+                continue
             content = re.sub(r'\x1b\[[0-9;]*m', '', log.read_text(encoding='utf8', errors='replace'))
-            cases = re.findall(r'^test (.+?) \.\.\. (ok|FAILED|ignored)\s*$', content, re.M)
+            cases = parse_rust_test_log(content)
             if not cases:
                 continue
             suite = ET.SubElement(rust, 'testsuite', name=log.stem, tests=str(len(cases)),

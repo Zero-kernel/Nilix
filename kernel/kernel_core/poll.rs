@@ -95,6 +95,17 @@ pub struct OwnedPollProbe {
     write: unsafe fn(*const ()) -> PollStatus,
     clone_owner: unsafe fn(*const ()) -> *const (),
     drop_owner: unsafe fn(*const ()),
+    readiness_epoch: Option<unsafe fn(*const ()) -> u64>,
+    readiness_snapshot: Option<unsafe fn(*const ()) -> (PollStatus, u64)>,
+    readiness_snapshot_with_notif: Option<unsafe fn(*const ()) -> (PollStatus, u64, u64)>,
+    latest_notif_id: Option<unsafe fn(*const ()) -> u64>,
+    terminal_retire_gen: Option<unsafe fn(*const ()) -> Option<u64>>,
+    terminal_retire_snapshot: Option<unsafe fn(*const ()) -> Option<(u64, u64)>>,
+    arm_retire_poll_overflow_pass: Option<unsafe fn(*const (), u64) -> bool>,
+    retire_poll_overflow_matches_pass: Option<unsafe fn(*const (), u64) -> Option<u64>>,
+    clear_retire_poll_overflow_pass: Option<unsafe fn(*const (), u64)>,
+    retire_uring_overflow_cutoff: Option<unsafe fn(*const ()) -> u64>,
+    clear_retire_uring_overflow: Option<unsafe fn(*const (), u64)>,
     lockfree: bool,
 }
 
@@ -126,6 +137,17 @@ impl OwnedPollProbe {
             write,
             clone_owner,
             drop_owner,
+            readiness_epoch: None,
+            readiness_snapshot: None,
+            readiness_snapshot_with_notif: None,
+            latest_notif_id: None,
+            terminal_retire_gen: None,
+            terminal_retire_snapshot: None,
+            arm_retire_poll_overflow_pass: None,
+            retire_poll_overflow_matches_pass: None,
+            clear_retire_poll_overflow_pass: None,
+            retire_uring_overflow_cutoff: None,
+            clear_retire_uring_overflow: None,
             lockfree: false,
         }
     }
@@ -154,7 +176,205 @@ impl OwnedPollProbe {
             write,
             clone_owner,
             drop_owner,
+            readiness_epoch: None,
+            readiness_snapshot: None,
+            readiness_snapshot_with_notif: None,
+            latest_notif_id: None,
+            terminal_retire_gen: None,
+            terminal_retire_snapshot: None,
+            arm_retire_poll_overflow_pass: None,
+            retire_poll_overflow_matches_pass: None,
+            clear_retire_poll_overflow_pass: None,
+            retire_uring_overflow_cutoff: None,
+            clear_retire_uring_overflow: None,
             lockfree: true,
+        }
+    }
+
+    /// Attach an exact, collision-free per-instance readiness generation callback
+    /// used by `EPOLLET` edge detection instead of the shared 256-slot hashed
+    /// `WAIT_KEY_EPOCHS` array.
+    ///
+    /// # Safety
+    ///
+    /// `readiness_epoch` must operate solely on the same live allocation as `ptr`
+    /// and perform only lock-free atomic loads.
+    #[inline]
+    pub unsafe fn with_readiness_epoch(
+        mut self,
+        readiness_epoch: unsafe fn(*const ()) -> u64,
+    ) -> Self {
+        self.readiness_epoch = Some(readiness_epoch);
+        self
+    }
+
+    /// Attach a coherent single-load `(PollStatus, exact_monotonic_epoch)`
+    /// snapshot callback so `EPOLLET` edge detection and readiness bits always
+    /// come from one atomic state observation (eliminating publication skew
+    /// between ring head / terminal HUP and generation counters).
+    ///
+    /// # Safety
+    ///
+    /// `readiness_snapshot` must operate solely on the same live allocation as
+    /// `ptr` and perform only lock-free atomic loads.
+    #[inline]
+    pub unsafe fn with_readiness_snapshot(
+        mut self,
+        readiness_snapshot: unsafe fn(*const ()) -> (PollStatus, u64),
+    ) -> Self {
+        self.readiness_snapshot = Some(readiness_snapshot);
+        self
+    }
+
+    /// Attach a seqlock-coherent `(PollStatus, exact_monotonic_epoch, notif_id)`
+    /// snapshot callback so eager nested `EPOLLET` parent scans ALWAYS pair
+    /// readiness status, generation, and notification token from ONE publication.
+    ///
+    /// # Safety
+    ///
+    /// `readiness_snapshot_with_notif` must operate solely on the same live
+    /// allocation as `ptr` and perform only lock-free atomic loads.
+    #[inline]
+    pub unsafe fn with_readiness_snapshot_with_notif(
+        mut self,
+        readiness_snapshot_with_notif: unsafe fn(*const ()) -> (PollStatus, u64, u64),
+    ) -> Self {
+        self.readiness_snapshot_with_notif = Some(readiness_snapshot_with_notif);
+        self
+    }
+
+    /// Attach a lock-free monotonic notification-token callback returning the
+    /// latest published deferred notification token (`0` if none), used by
+    /// terminal retirement overflow recovery so each retired event recovers
+    /// using its own immutable notification token.
+    ///
+    /// # Safety
+    ///
+    /// `latest_notif_id` must operate solely on the same live allocation as `ptr`
+    /// and perform only lock-free atomic loads.
+    #[inline]
+    pub unsafe fn with_latest_notif_id(
+        mut self,
+        latest_notif_id: unsafe fn(*const ()) -> u64,
+    ) -> Self {
+        self.latest_notif_id = Some(latest_notif_id);
+        self
+    }
+
+    /// Attach callbacks for pass-versioned retirement poll overflow recovery
+    /// (`terminal_retire_gen`, `arm_retire_poll_overflow_pass`,
+    /// `retire_poll_overflow_matches_pass`, `clear_retire_poll_overflow_pass`)
+    /// and `io_uring` retirement overflow hooks so concurrent overflows
+    /// published between recovery phases are never cleared before delivery and
+    /// watches admitted after retirement never replay stale overflow markers.
+    ///
+    /// # Safety
+    ///
+    /// Callbacks must operate solely on the same live allocation as `ptr` and
+    /// perform only lock-free atomic operations.
+    #[inline]
+    pub unsafe fn with_retire_overflow_hooks(
+        mut self,
+        terminal_retire_gen: unsafe fn(*const ()) -> Option<u64>,
+        terminal_retire_snapshot: unsafe fn(*const ()) -> Option<(u64, u64)>,
+        arm_retire_poll_overflow_pass: unsafe fn(*const (), u64) -> bool,
+        retire_poll_overflow_matches_pass: unsafe fn(*const (), u64) -> Option<u64>,
+        clear_retire_poll_overflow_pass: unsafe fn(*const (), u64),
+        retire_uring_overflow_cutoff: unsafe fn(*const ()) -> u64,
+        clear_retire_uring_overflow: unsafe fn(*const (), u64),
+    ) -> Self {
+        self.terminal_retire_gen = Some(terminal_retire_gen);
+        self.terminal_retire_snapshot = Some(terminal_retire_snapshot);
+        self.arm_retire_poll_overflow_pass = Some(arm_retire_poll_overflow_pass);
+        self.retire_poll_overflow_matches_pass = Some(retire_poll_overflow_matches_pass);
+        self.clear_retire_poll_overflow_pass = Some(clear_retire_poll_overflow_pass);
+        self.retire_uring_overflow_cutoff = Some(retire_uring_overflow_cutoff);
+        self.clear_retire_uring_overflow = Some(clear_retire_uring_overflow);
+        self
+    }
+
+    #[inline]
+    pub fn readiness_epoch(&self) -> Option<u64> {
+        self.readiness_epoch.map(|f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn has_exact_monotonic_epoch(&self) -> bool {
+        self.readiness_snapshot_with_notif.is_some()
+            || self.readiness_snapshot.is_some()
+            || self.readiness_epoch.is_some()
+    }
+
+    #[inline]
+    pub fn poll_status_read_with_epoch(&self) -> Option<(PollStatus, u64)> {
+        if let Some(f) = self.readiness_snapshot_with_notif {
+            let (st, ep, _) = unsafe { f(self.ptr) };
+            return Some((st, ep));
+        }
+        self.readiness_snapshot.map(|f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn poll_status_read_with_epoch_and_notif(&self) -> Option<(PollStatus, u64, u64)> {
+        if let Some(f) = self.readiness_snapshot_with_notif {
+            return Some(unsafe { f(self.ptr) });
+        }
+        self.readiness_snapshot.map(|f| {
+            let (st, ep) = unsafe { f(self.ptr) };
+            (st, ep, 0)
+        })
+    }
+
+    #[inline]
+    pub fn latest_notif_id(&self) -> u64 {
+        self.latest_notif_id.map_or(0, |f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn terminal_retire_gen(&self) -> Option<u64> {
+        self.terminal_retire_gen
+            .and_then(|f| unsafe { f(self.ptr) })
+    }
+
+    /// Seqlock-consistent `(terminal_retire_gen, latest_notif_id)` snapshot
+    /// returning `Some((gen, notif_id))` iff the target has reached terminal
+    /// retirement, guaranteeing `gen` and `notif_id` come from ONE coherent
+    /// publication without inspecting ring buffers.
+    #[inline]
+    pub fn terminal_retire_snapshot(&self) -> Option<(u64, u64)> {
+        self.terminal_retire_snapshot
+            .and_then(|f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn arm_retire_poll_overflow_pass(&self, pass_id: u64) -> bool {
+        self.arm_retire_poll_overflow_pass
+            .is_some_and(|f| unsafe { f(self.ptr, pass_id) })
+    }
+
+    #[inline]
+    pub fn retire_poll_overflow_matches_pass(&self, pass_id: u64) -> Option<u64> {
+        self.retire_poll_overflow_matches_pass
+            .and_then(|f| unsafe { f(self.ptr, pass_id) })
+    }
+
+    #[inline]
+    pub fn clear_retire_poll_overflow_pass(&self, pass_id: u64) {
+        if let Some(f) = self.clear_retire_poll_overflow_pass {
+            unsafe { f(self.ptr, pass_id) };
+        }
+    }
+
+    #[inline]
+    pub fn retire_uring_overflow_cutoff(&self) -> u64 {
+        self.retire_uring_overflow_cutoff
+            .map_or(0, |f| unsafe { f(self.ptr) })
+    }
+
+    #[inline]
+    pub fn clear_retire_uring_overflow(&self, expected_cutoff: u64) {
+        if let Some(f) = self.clear_retire_uring_overflow {
+            unsafe { f(self.ptr, expected_cutoff) };
         }
     }
 
@@ -184,6 +404,17 @@ impl Clone for OwnedPollProbe {
             write: self.write,
             clone_owner: self.clone_owner,
             drop_owner: self.drop_owner,
+            readiness_epoch: self.readiness_epoch,
+            readiness_snapshot: self.readiness_snapshot,
+            readiness_snapshot_with_notif: self.readiness_snapshot_with_notif,
+            latest_notif_id: self.latest_notif_id,
+            terminal_retire_gen: self.terminal_retire_gen,
+            terminal_retire_snapshot: self.terminal_retire_snapshot,
+            arm_retire_poll_overflow_pass: self.arm_retire_poll_overflow_pass,
+            retire_poll_overflow_matches_pass: self.retire_poll_overflow_matches_pass,
+            clear_retire_poll_overflow_pass: self.clear_retire_poll_overflow_pass,
+            retire_uring_overflow_cutoff: self.retire_uring_overflow_cutoff,
+            clear_retire_uring_overflow: self.clear_retire_uring_overflow,
             lockfree: self.lockfree,
         }
     }
@@ -215,6 +446,14 @@ enum OwnedDirectRwInner {
             &mut [u8],
             &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
         ) -> Result<usize, crate::syscall::SyscallError>,
+        read_partial_commit: Option<
+            unsafe fn(
+                *const (),
+                bool,
+                &mut [u8],
+                &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+            ) -> Result<usize, crate::syscall::SyscallError>,
+        >,
         write: unsafe fn(*const (), bool, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
         try_read_nonblock_commit: unsafe fn(
             *const (),
@@ -238,6 +477,11 @@ enum OwnedDirectRwInner {
             &mut [u8],
             &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
         ) -> Result<usize, crate::syscall::SyscallError>,
+        read_partial_commit: unsafe fn(
+            *const u8,
+            &mut [u8],
+            &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError>,
         read_uninit_commit: unsafe fn(
             *const u8,
             &mut [core::mem::MaybeUninit<u8>],
@@ -249,7 +493,9 @@ enum OwnedDirectRwInner {
             unsafe fn(*const u8, u64, &[u8], u32) -> Result<usize, crate::syscall::SyscallError>,
         sync_barrier: unsafe fn(*const u8, u32) -> Result<(), crate::syscall::SyscallError>,
         direct_io_align: unsafe fn(*const u8) -> Option<usize>,
+        is_append_mode: unsafe fn(*const u8) -> bool,
         drop_in_place: unsafe fn(*mut u8),
+        is_console: bool,
     },
 }
 
@@ -295,12 +541,66 @@ impl OwnedDirectRw {
             -> Option<Result<usize, crate::syscall::SyscallError>>,
         drop_owner: unsafe fn(*const (), bool),
     ) -> Self {
+        unsafe {
+            Self::from_raw_owned_with_partial_commit(
+                ptr,
+                is_write_end,
+                read_commit,
+                None,
+                write,
+                try_read_nonblock_commit,
+                try_write_nonblock,
+                drop_owner,
+            )
+        }
+    }
+
+    /// Build a type-erased direct I/O handle from one raw strong reference with
+    /// an optional genuine partial-commit read trampoline (e.g. pipes).
+    ///
+    /// # Safety
+    /// Same safety invariants as [`Self::from_raw_owned`].
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn from_raw_owned_with_partial_commit(
+        ptr: *const (),
+        is_write_end: bool,
+        read_commit: unsafe fn(
+            *const (),
+            bool,
+            &mut [u8],
+            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError>,
+        read_partial_commit: Option<
+            unsafe fn(
+                *const (),
+                bool,
+                &mut [u8],
+                &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+            ) -> Result<usize, crate::syscall::SyscallError>,
+        >,
+        write: unsafe fn(*const (), bool, &[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        try_read_nonblock_commit: unsafe fn(
+            *const (),
+            bool,
+            &mut [core::mem::MaybeUninit<u8>],
+            &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
+        )
+            -> Option<Result<usize, crate::syscall::SyscallError>>,
+        try_write_nonblock: unsafe fn(
+            *const (),
+            bool,
+            &[u8],
+        )
+            -> Option<Result<usize, crate::syscall::SyscallError>>,
+        drop_owner: unsafe fn(*const (), bool),
+    ) -> Self {
         debug_assert!(!ptr.is_null());
         Self {
             inner: OwnedDirectRwInner::Raw {
                 ptr,
                 is_write_end,
                 read_commit,
+                read_partial_commit,
                 write,
                 try_read_nonblock_commit,
                 try_write_nonblock,
@@ -326,6 +626,14 @@ impl OwnedDirectRw {
         ) -> Result<usize, crate::syscall::SyscallError> {
             let this = &*(raw as *const T);
             this.read_with_commit(buf, copyout)
+        }
+        unsafe fn read_partial_trampoline<T: DirectRwInline>(
+            raw: *const u8,
+            buf: &mut [u8],
+            copyout: &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+        ) -> Result<usize, crate::syscall::SyscallError> {
+            let this = &*(raw as *const T);
+            this.read_with_partial_commit(buf, copyout)
         }
         unsafe fn read_uninit_trampoline<T: DirectRwInline>(
             raw: *const u8,
@@ -371,9 +679,14 @@ impl OwnedDirectRw {
             let this = &*(raw as *const T);
             this.direct_io_align()
         }
+        unsafe fn is_append_mode_trampoline<T: DirectRwInline>(raw: *const u8) -> bool {
+            let this = &*(raw as *const T);
+            this.is_append_mode()
+        }
         unsafe fn drop_trampoline<T>(raw: *mut u8) {
             core::ptr::drop_in_place(raw as *mut T);
         }
+        let is_console = value.is_console_device();
         let mut buf = [core::mem::MaybeUninit::<u64>::uninit(); INLINE_DIRECT_RW_WORDS];
         unsafe {
             buf.as_mut_ptr().cast::<T>().write(value);
@@ -382,13 +695,16 @@ impl OwnedDirectRw {
             inner: OwnedDirectRwInner::Inline {
                 buf,
                 read_commit: read_trampoline::<T>,
+                read_partial_commit: read_partial_trampoline::<T>,
                 read_uninit_commit: read_uninit_trampoline::<T>,
                 write: write_trampoline::<T>,
                 pread: pread_trampoline::<T>,
                 pwrite: pwrite_trampoline::<T>,
                 sync_barrier: sync_barrier_trampoline::<T>,
                 direct_io_align: direct_io_align_trampoline::<T>,
+                is_append_mode: is_append_mode_trampoline::<T>,
                 drop_in_place: drop_trampoline::<T>,
+                is_console,
             },
         }
     }
@@ -400,6 +716,19 @@ impl OwnedDirectRw {
         matches!(self.inner, OwnedDirectRwInner::Inline { .. })
     }
 
+    /// Return `true` when this direct handle targets a VFS console character
+    /// device (`/dev/console`, console-backed `/dev/tty`, or ramfs `(5,0)/(5,1)`).
+    #[inline]
+    pub fn is_console_device(&self) -> bool {
+        matches!(
+            self.inner,
+            OwnedDirectRwInner::Inline {
+                is_console: true,
+                ..
+            }
+        )
+    }
+
     #[inline]
     pub fn direct_io_align(&self) -> Option<usize> {
         match &self.inner {
@@ -409,6 +738,58 @@ impl OwnedDirectRw {
                 direct_io_align,
                 ..
             } => unsafe { direct_io_align(storage.as_ptr().cast::<u8>()) },
+        }
+    }
+
+    #[inline]
+    pub fn is_append_mode(&self) -> bool {
+        match &self.inner {
+            OwnedDirectRwInner::Raw { .. } => false,
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                is_append_mode,
+                ..
+            } => unsafe { is_append_mode(storage.as_ptr().cast::<u8>()) },
+        }
+    }
+
+    #[inline]
+    pub fn read_with_partial_commit(
+        &self,
+        buf: &mut [u8],
+        copyout: &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        match &self.inner {
+            OwnedDirectRwInner::Raw {
+                ptr,
+                is_write_end,
+                read_commit,
+                read_partial_commit,
+                ..
+            } => {
+                if let Some(partial_fn) = read_partial_commit {
+                    return unsafe { partial_fn(*ptr, *is_write_end, buf, copyout) };
+                }
+                let mut copied = 0usize;
+                let n = unsafe {
+                    read_commit(*ptr, *is_write_end, buf, &mut |chunk| {
+                        let c = copyout(chunk)?;
+                        if c < chunk.len() {
+                            // Backend is all-or-nothing: abort so unread bytes are
+                            // never consumed/discarded on a partial scatter fault.
+                            return Err(crate::syscall::SyscallError::EFAULT);
+                        }
+                        copied = c;
+                        Ok(())
+                    })
+                }?;
+                Ok(copied.min(n))
+            }
+            OwnedDirectRwInner::Inline {
+                buf: storage,
+                read_partial_commit,
+                ..
+            } => unsafe { read_partial_commit(storage.as_ptr().cast::<u8>(), buf, copyout) },
         }
     }
 
@@ -583,6 +964,29 @@ pub trait DirectRwInline {
         copyout: &mut dyn FnMut(&[u8]) -> Result<(), crate::syscall::SyscallError>,
     ) -> Result<usize, crate::syscall::SyscallError>;
 
+    /// Like [`Self::read_with_commit`], but allows `copyout` to report a partial
+    /// prefix (`Ok(copied)` where `copied <= chunk.len()`) so multi-iovec
+    /// shared-offset `READV` commits only the successfully scattered prefix and
+    /// advances the OFD offset by `copied` when a later iovec faults.
+    fn read_with_partial_commit(
+        &self,
+        buf: &mut [u8],
+        copyout: &mut dyn FnMut(&[u8]) -> Result<usize, crate::syscall::SyscallError>,
+    ) -> Result<usize, crate::syscall::SyscallError> {
+        let mut committed = 0usize;
+        let n = self.read_with_commit(buf, &mut |chunk| {
+            let c = copyout(chunk)?;
+            if c < chunk.len() {
+                // Default all-or-nothing backend: abort transaction rather than
+                // consuming unread bytes on a partial scatter copyout fault.
+                return Err(crate::syscall::SyscallError::EFAULT);
+            }
+            committed = c;
+            Ok(())
+        })?;
+        Ok(committed.min(n))
+    }
+
     fn read_uninit_with_commit(
         &self,
         buf: &mut [core::mem::MaybeUninit<u8>],
@@ -619,6 +1023,14 @@ pub trait DirectRwInline {
 
     fn direct_io_align(&self) -> Option<usize> {
         None
+    }
+
+    fn is_append_mode(&self) -> bool {
+        false
+    }
+
+    fn is_console_device(&self) -> bool {
+        false
     }
 
     fn pwrite_flags(
@@ -710,6 +1122,12 @@ pub enum PollArm {
     FuseDev { conn_id: u64 },
     /// A `/dev/input/event0` descriptor (Copy-only client ID).
     Evdev { client_id: u64 },
+    /// A cgroup v2 PSI control file (`cpu.pressure`, `memory.pressure`, `io.pressure`).
+    CgroupPsi {
+        cgroup_id: u64,
+        resource: crate::cgroup::PsiResource,
+        trigger_id: u64,
+    },
 }
 
 impl PollArm {
@@ -743,12 +1161,15 @@ impl PollArm {
             }),
             Self::FuseDev { conn_id } => Some(WaitKey::FuseDev(*conn_id)),
             Self::Evdev { .. } => Some(WaitKey::Evdev(0)),
+            Self::CgroupPsi { trigger_id, .. } => {
+                (*trigger_id != 0).then_some(WaitKey::CgroupPsi(*trigger_id))
+            }
         }
     }
 
     /// True if this `PollArm` represents the write-end of a split-end pipe/FIFO
-    /// (`PollArm::Dyn { write_end: true, .. }`), distinguishing read-end vs
-    /// write-end open file descriptions that share one `WaitKey`.
+    /// (`PollArm::Dyn { write_end: true, .. }`) or an `O_RDWR` console descriptor,
+    /// distinguishing descriptors that share one primary `WaitKey`.
     #[inline]
     pub const fn is_write_end(&self) -> bool {
         matches!(
@@ -756,6 +1177,9 @@ impl PollArm {
             Self::Dyn {
                 write_end: true,
                 ..
+            } | Self::Console {
+                readable: true,
+                writable: true,
             }
         )
     }
