@@ -1236,12 +1236,12 @@ impl PsiTriggerEntry {
             return;
         }
         if !self.rate_bounded || rec.gaps_len <= 1 {
-            // Prune expired simple records first (`C23-M1`).
+            // Prune expired / zero-contribution simple records first (`C23-M1 / C26-M1`).
             let mut out = 0usize;
             for i in 0..self.simple_residuals_len {
                 let (s, e, a) = self.simple_residuals[i];
                 let alive = if self.rate_bounded {
-                    e > win_start
+                    e > win_start && a > win_start.saturating_sub(s)
                 } else {
                     s >= win_start
                 };
@@ -1304,12 +1304,23 @@ impl PsiTriggerEntry {
             self.simple_residuals_len += 1;
             return;
         }
-        // Multi-gap excluded-span rate-bounded IO residual (`B22-M4 / B23-m1 / B25-M3 / C25-M1`):
+        // Multi-gap excluded-span rate-bounded IO residual (`B22-M4 / B23-m1 / B25-M3 / C25-M1 / C26-M1`):
+        // Prune expired AND permanently zero-contribution records (`expired_gap >= amount_ns`)
+        // before capacity compaction so dead records never consume slots or merge into live neighbors.
         let mut out = 0usize;
         for i in 0..self.gapped_residuals_len {
-            if self.gapped_residuals[i].end_ns > win_start {
-                self.gapped_residuals[out] = self.gapped_residuals[i];
-                out += 1;
+            let r = self.gapped_residuals[i];
+            if r.end_ns > win_start {
+                let mut expired_gap = 0u64;
+                for &(gs, ge) in &r.gaps[..(r.gaps_len as usize)] {
+                    if gs < win_start {
+                        expired_gap = expired_gap.saturating_add(ge.min(win_start) - gs);
+                    }
+                }
+                if r.amount_ns > expired_gap {
+                    self.gapped_residuals[out] = r;
+                    out += 1;
+                }
             }
         }
         self.gapped_residuals_len = out;
@@ -1745,7 +1756,7 @@ impl PsiTriggerEntry {
         for i in 0..self.simple_residuals_len {
             let (rs, re, ra) = self.simple_residuals[i];
             let alive = if self.rate_bounded {
-                re > win_start
+                re > win_start && ra > win_start.saturating_sub(rs)
             } else {
                 rs >= win_start
             };
@@ -1767,8 +1778,6 @@ impl PsiTriggerEntry {
         for i in 0..self.gapped_residuals_len {
             let rec = self.gapped_residuals[i];
             if rec.end_ns > win_start {
-                self.gapped_residuals[g_out] = rec;
-                g_out += 1;
                 let mut expired_gap = 0u64;
                 let mut in_win_gap = 0u64;
                 for &(gs, ge) in &rec.gaps[..(rec.gaps_len as usize)] {
@@ -1780,8 +1789,12 @@ impl PsiTriggerEntry {
                             .saturating_add(ge.min(now_ns).saturating_sub(gs.max(win_start)));
                     }
                 }
-                let contrib = rec.amount_ns.saturating_sub(expired_gap).min(in_win_gap);
-                rolling_ns = rolling_ns.saturating_add(contrib);
+                if rec.amount_ns > expired_gap {
+                    self.gapped_residuals[g_out] = rec;
+                    g_out += 1;
+                    let contrib = rec.amount_ns.saturating_sub(expired_gap).min(in_win_gap);
+                    rolling_ns = rolling_ns.saturating_add(contrib);
+                }
             }
         }
         self.gapped_residuals_len = g_out;
@@ -6749,15 +6762,22 @@ impl PsiOverflowExtBuf {
             let prev = &mut self.compressed_heads[pos - 1];
             let inside_prev =
                 unit.first_seq != 0 && prev.last_seq != 0 && unit.first_seq <= prev.last_seq;
-            if inside_prev
+            let inside_has_protected_cut = inside_prev
                 && prev.is_exact()
                 && unit.is_exact()
-                && pending_lc_min_ts != u64::MAX
-                && prev.first_ts_ns < pending_lc_min_ts
-                && prev.last_ts_ns >= pending_lc_min_ts
-            {
-                // Split exact `prev + unit` across newly-active `pending_lc_min_ts`
-                // instead of irreversibly compressing across the lifecycle cut (`B25-M2`).
+                && (has_internal_cut(prev)
+                    || has_internal_cut(&unit)
+                    || (pending_lc_min_ts != u64::MAX
+                        && prev.first_ts_ns.min(unit.first_ts_ns) < pending_lc_min_ts
+                        && prev.last_ts_ns.max(unit.last_ts_ns) >= pending_lc_min_ts)
+                    || inflight.has_gap_between(
+                        prev.first_seq.min(unit.first_seq),
+                        prev.last_seq.max(unit.last_seq),
+                    ));
+            if inside_has_protected_cut {
+                // Split exact `prev + unit` across active lifecycle OR in-flight
+                // sequence boundaries instead of irreversibly compressing across
+                // a protected cut (`B25-M2 / A26-M1 / B26-M2`).
                 if let (
                     PsiSummaryDetail::Exact {
                         len: p_len,
@@ -6810,27 +6830,41 @@ impl PsiOverflowExtBuf {
                             j -= 1;
                         }
                     }
-                    let mut left = PsiOverflowSummary::new();
-                    let mut right = PsiOverflowSummary::new();
-                    for e in &evs[..tot] {
-                        let pid = (e.pid_raw != 0).then_some(e.pid_raw);
-                        let dst = if e.ts_ns < pending_lc_min_ts {
-                            &mut left
-                        } else {
-                            &mut right
-                        };
-                        dst.record_with_stalled_pid_with_mirrors(
-                            pid,
-                            e.runnable(),
-                            e.stalled(),
-                            e.known(),
-                            e.seq,
-                            e.ts_ns,
-                            base_full_total,
-                            trigger_mirrors,
-                        );
-                    }
-                    if left.active && right.active {
+                    let cut_idx = (1..tot).find(|&i| {
+                        (pending_lc_min_ts != u64::MAX
+                            && evs[i - 1].ts_ns < pending_lc_min_ts
+                            && evs[i].ts_ns >= pending_lc_min_ts)
+                            || inflight.has_gap_between(evs[i - 1].seq, evs[i].seq)
+                    });
+                    if let Some(split) = cut_idx {
+                        let mut left = PsiOverflowSummary::new();
+                        for e in &evs[..split] {
+                            let pid = (e.pid_raw != 0).then_some(e.pid_raw);
+                            left.record_with_stalled_pid_with_mirrors(
+                                pid,
+                                e.runnable(),
+                                e.stalled(),
+                                e.known(),
+                                e.seq,
+                                e.ts_ns,
+                                base_full_total,
+                                trigger_mirrors,
+                            );
+                        }
+                        let mut right = PsiOverflowSummary::new();
+                        for e in &evs[split..tot] {
+                            let pid = (e.pid_raw != 0).then_some(e.pid_raw);
+                            right.record_with_stalled_pid_with_mirrors(
+                                pid,
+                                e.runnable(),
+                                e.stalled(),
+                                e.known(),
+                                e.seq,
+                                e.ts_ns,
+                                base_full_total,
+                                trigger_mirrors,
+                            );
+                        }
                         *prev = left;
                         unit = right;
                     } else {
@@ -6874,6 +6908,33 @@ impl PsiOverflowExtBuf {
             self.compressed_heads[pos] = unit;
             self.compressed_heads_len = (n + 1) as u8;
             return None;
+        }
+        // Before evicting a head at capacity, reclaim any existing adjacent pair
+        // whose historical protected boundary has cleared under the current
+        // snapshot and lifecycle marker (`A26-M2 / B26-M1`).
+        if let Some(mi) = (0..(n - 1)).find(|&i| {
+            i + 1 != pos && can_merge(&self.compressed_heads[i], &self.compressed_heads[i + 1])
+        }) {
+            let right = self.compressed_heads[mi + 1];
+            self.compressed_heads[mi].append_chronological_with_mirrors(
+                &right,
+                base_full_total,
+                trigger_mirrors,
+            );
+            if mi + 2 < n {
+                self.compressed_heads.copy_within((mi + 2)..n, mi + 1);
+            }
+            let cur_n = n - 1;
+            let ins = if pos > mi + 1 { pos - 1 } else { pos };
+            if ins < cur_n {
+                self.compressed_heads.copy_within(ins..cur_n, ins + 1);
+            }
+            self.compressed_heads[ins] = unit;
+            self.compressed_heads_len = n as u8;
+            return None;
+        }
+        if pos == 0 {
+            return Some(unit);
         }
         let oldest = self.compressed_heads[0];
         self.compressed_heads.copy_within(1..n, 0);
@@ -37405,6 +37466,20 @@ mod cgroup_limit_tests {
                         None,
                         &empty_spans
                     ));
+                    // A26-m1 / C26-m1: assert incoming pair `(last, rec)` was actually chosen
+                    // immediately after the 65th update (`[315ms, 325ms]`, `1,001,000 ns`).
+                    assert_eq!(trig_c25m2_b.simple_residuals_len, 64);
+                    assert_eq!(
+                        trig_c25m2_b.simple_residuals[63],
+                        (t_c25m2 + 315_000_000, t_c25m2 + 325_000_000, 1_001_000),
+                        "A26-m1/C26-m1: bursty 65th update must merge incoming 1us into tail [315ms,325ms]"
+                    );
+                    assert_eq!(trig_c25m2_r.simple_residuals_len, 64);
+                    assert_eq!(
+                        trig_c25m2_r.simple_residuals[63],
+                        (t_c25m2 + 315_000_000, t_c25m2 + 325_000_000, 1_001_000),
+                        "A26-m1/C26-m1: rate-bounded 65th update must merge incoming 1us into tail [315ms,325ms]"
+                    );
                     cum_m2 += 2_000_000;
                     assert!(
                         trig_c25m2_b.update_with_evidence(
@@ -37467,6 +37542,45 @@ mod cgroup_limit_tests {
                             &empty_spans
                         ),
                         "A25-m1/B25-m1: identical-start bursty credits must coalesce losslessly (66ms must fire)"
+                    );
+
+                    // C26-M1: 12x 10ms multi-gap IO updates (1ms span + 1ms residual, except
+                    // 2nd residual = 0.5ms) + 13th (1ms exact + 2ms residual) at 505ms MUST prune
+                    // zero-contribution record 1 before compaction so 24.5ms threshold fires!
+                    let t_c26 = t_r16 + 33_900_000_000;
+                    let mut trig_c26 = PsiTriggerEntry::new_with_slot(
+                        914,
+                        true,
+                        24_500_000,
+                        500_000_000,
+                        0,
+                        t_c26,
+                        0,
+                        true,
+                    );
+                    let mut cum_c26 = 0u64;
+                    for k in 1..=12u64 {
+                        let t_end = t_c26 + k * 10_000_000;
+                        let res_ns = if k == 2 { 500_000 } else { 1_000_000 };
+                        cum_c26 += 1_000_000 + res_ns;
+                        let mut sp = PsiCompletedSpansSnapshot::empty();
+                        sp.spans[0] = (t_end - 9_000_000, t_end - 8_000_000, cum_c26);
+                        sp.len = 1;
+                        assert!(!trig_c26.update_with_evidence(cum_c26, t_end, None, &sp));
+                    }
+                    assert_eq!(trig_c26.gapped_residuals_len, 12);
+                    cum_c26 += 3_000_000;
+                    let mut sp13 = PsiCompletedSpansSnapshot::empty();
+                    sp13.spans[0] = (t_c26 + 503_000_000, t_c26 + 504_000_000, cum_c26);
+                    sp13.len = 1;
+                    assert!(
+                        trig_c26.update_with_evidence(
+                            cum_c26,
+                            t_c26 + 505_000_000,
+                            None,
+                            &sp13
+                        ),
+                        "C26-M1: dead zero-contribution gapped record must be pruned before compaction (24.5ms must fire)"
                     );
                 }
 
@@ -38678,6 +38792,134 @@ mod cgroup_limit_tests {
                         assert!(saw_lo && saw_hi, "B25-M2: both sides of lc_38 must survive");
                     }
                     drop(ov_r25c);
+
+                    // (b12) A26-M1 / B26-M2: `inside_prev` with exact `[31, 33, 35, 36]`,
+                    //       protected sequence `34`, and late arrival `32` MUST split cleanly
+                    //       into `[31, 32, 33]` and `[35, 36]` without compressing across `34`!
+                    let t_r26a = t_r16 + 63_000_000_000;
+                    let inf_34 = InflightPsiSeqSnapshot::from_seqs(&[34]);
+                    let mut ov_r26a = PsiOverflowState::new();
+                    let ext_26a = claim_psi_overflow_ext_slot().expect("ext slot for A26-M1");
+                    ov_r26a.ext_slot = Some(ext_26a);
+                    {
+                        let mut g = PSI_OVERFLOW_EXT_POOL[ext_26a as usize].buf.lock();
+                        for &s in &[31u64, 33, 35, 36] {
+                            let ev = PsiOverflowExtEntry::new(
+                                s,
+                                t_r26a + s * 1_000_000,
+                                pid_b as u64,
+                                (s & 1) == 0,
+                                false,
+                                true,
+                            );
+                            assert!(g
+                                .insert_compressed_entry(ev, u64::MAX, &inf0, 0, None)
+                                .is_none());
+                        }
+                        let e32 = PsiOverflowExtEntry::new(
+                            32,
+                            t_r26a + 32_000_000,
+                            pid_b as u64,
+                            true,
+                            false,
+                            true,
+                        );
+                        assert!(g
+                            .insert_compressed_entry(e32, u64::MAX, &inf_34, 0, None)
+                            .is_none());
+                        assert_eq!(g.compressed_heads_len, 2);
+                        assert_eq!(g.compressed_heads[0].first_seq, 31);
+                        assert_eq!(g.compressed_heads[0].last_seq, 33);
+                        assert_eq!(g.compressed_heads[1].first_seq, 35);
+                        assert_eq!(g.compressed_heads[1].last_seq, 36);
+                        assert!(
+                            g.compressed_heads[0].is_exact() && g.compressed_heads[1].is_exact(),
+                            "A26-M1/B26-M2: inside_prev must split across protected seq 34"
+                        );
+                    }
+                    drop(ov_r26a);
+
+                    // (b13) A26-M2 / B26-M1: changing snapshots that leave 30 compressed heads
+                    //       with cleared historical gaps MUST reclaim a mergeable adjacent head
+                    //       pair at capacity instead of evicting into 4 protected `mid_chunks`!
+                    let t_r26b = t_r16 + 64_000_000_000;
+                    let mut ov_r26b = PsiOverflowState::new();
+                    let ext_26b = claim_psi_overflow_ext_slot().expect("ext slot for A26-M2");
+                    ov_r26b.ext_slot = Some(ext_26b);
+                    let inf_persist = InflightPsiSeqSnapshot::from_seqs(&[21, 26, 31, 36]);
+                    for &base in &[17u64, 22, 27, 32] {
+                        let mut c = PsiOverflowSummary::new();
+                        for s in base..(base + 4) {
+                            c.record_with_stalled_pid_with_mirrors(
+                                Some(pid_b as u64),
+                                (s & 1) == 0,
+                                false,
+                                true,
+                                s,
+                                t_r26b + s * 1_000_000,
+                                0,
+                                None,
+                            );
+                        }
+                        ov_r26b.mid_chunks[ov_r26b.mid_len as usize] = c;
+                        ov_r26b.mid_len += 1;
+                    }
+                    {
+                        let mut g = PSI_OVERFLOW_EXT_POOL[ext_26b as usize].buf.lock();
+                        for k in 0..PSI_OVERFLOW_EXT_HEADS_CAP {
+                            let base = 37 + (k as u64) * 5;
+                            let prev_gap = base - 1;
+                            let inf_k =
+                                InflightPsiSeqSnapshot::from_seqs(&[21, 26, 31, 36, prev_gap]);
+                            for s in base..(base + 4) {
+                                let ev = PsiOverflowExtEntry::new(
+                                    s,
+                                    t_r26b + s * 1_000_000,
+                                    pid_b as u64,
+                                    (s & 1) == 0,
+                                    false,
+                                    true,
+                                );
+                                assert!(g
+                                    .insert_compressed_entry(ev, u64::MAX, &inf_k, 0, None)
+                                    .is_none());
+                            }
+                        }
+                        assert_eq!(g.compressed_heads_len as usize, PSI_OVERFLOW_EXT_HEADS_CAP);
+                        let new_gap = 37 + (PSI_OVERFLOW_EXT_HEADS_CAP as u64) * 5 - 1;
+                        let inf_new = InflightPsiSeqSnapshot::from_seqs(&[21, 26, 31, 36, new_gap]);
+                        let ev_new = PsiOverflowExtEntry::new(
+                            new_gap + 1,
+                            t_r26b + (new_gap + 1) * 1_000_000,
+                            pid_b as u64,
+                            false,
+                            false,
+                            true,
+                        );
+                        assert!(
+                            g.insert_compressed_entry(ev_new, u64::MAX, &inf_new, 0, None)
+                                .is_none(),
+                            "A26-M2/B26-M1: full compressed_heads must reclaim a cleared adjacent pair instead of evicting"
+                        );
+                        assert_eq!(g.compressed_heads_len as usize, PSI_OVERFLOW_EXT_HEADS_CAP);
+                    }
+                    for &late_s in &[36u64, 31, 26, 21] {
+                        ov_r26b.record_event(
+                            Some(pid_b as u64),
+                            (late_s & 1) == 0,
+                            late_s,
+                            t_r26b + late_s * 1_000_000,
+                            false,
+                            true,
+                            u64::MAX,
+                            &inf_persist,
+                        );
+                    }
+                    assert!(
+                        !ov_r26b.mid_out_of_order(),
+                        "A26-M2/B26-M1: mid_chunks must remain uncorrupted across persistent gaps"
+                    );
+                    drop(ov_r26b);
 
                     // (c) B-m1: saturated migration invalidation array preserves earliest 3 + max:
                     let mut tr_bm1 = IoPsiStallTracker::new();
