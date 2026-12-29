@@ -6527,6 +6527,15 @@ impl<const N: usize> PsiOverflowSpillArray<N> {
     }
 
     #[inline]
+    fn shift_left(&mut self, from: usize, len: usize) {
+        if from > 0 && len > 0 {
+            self.seq.copy_within(from..(from + len), 0);
+            self.ts_ns.copy_within(from..(from + len), 0);
+            self.pid_raw.copy_within(from..(from + len), 0);
+        }
+    }
+
+    #[inline]
     fn copy_range_from(&mut self, src: &Self, from: usize, len: usize) {
         self.seq[..len].copy_from_slice(&src.seq[from..(from + len)]);
         self.ts_ns[..len].copy_from_slice(&src.ts_ns[from..(from + len)]);
@@ -7966,7 +7975,7 @@ impl PsiOverflowState {
                                 unit_ev_idx += 1;
                                 let step_inf =
                                     make_step_inflight(&unit_evs[unit_ev_idx..unit_ev_len]);
-                                self.insert_summary_into_mid(
+                                self.insert_summary_into_mid_chunks_only(
                                     make_ev_unit(cur_ev),
                                     pending_lc_min_ts,
                                     &step_inf,
@@ -7996,7 +8005,7 @@ impl PsiOverflowState {
                                             let step_inf = make_step_inflight(
                                                 &unit_evs[unit_ev_idx..unit_ev_len],
                                             );
-                                            self.insert_summary_into_mid(
+                                            self.insert_summary_into_mid_chunks_only(
                                                 make_ev_unit(cur_ev),
                                                 pending_lc_min_ts,
                                                 &step_inf,
@@ -8007,7 +8016,7 @@ impl PsiOverflowState {
                                         }
                                         let step_inf =
                                             make_step_inflight(&unit_evs[unit_ev_idx..unit_ev_len]);
-                                        self.insert_summary_into_mid(
+                                        self.insert_summary_into_mid_chunks_only(
                                             make_ev_unit(*ex_ev),
                                             pending_lc_min_ts,
                                             &step_inf,
@@ -8020,7 +8029,7 @@ impl PsiOverflowState {
                                 }
                             }
                             let step_inf = make_step_inflight(&unit_evs[unit_ev_idx..unit_ev_len]);
-                            self.insert_summary_into_mid(
+                            self.insert_summary_into_mid_chunks_only(
                                 *ex,
                                 pending_lc_min_ts,
                                 &step_inf,
@@ -8098,6 +8107,132 @@ impl PsiOverflowState {
                     );
                 }
             }
+        }
+        self.insert_summary_into_mid_chunks_only(
+            unit,
+            pending_lc_min_ts,
+            inflight,
+            base_full_total,
+            trigger_mirrors,
+            allow_ext_spill,
+        );
+    }
+
+    /// Out-of-line boundary-aware lossless exact rebalancing (`A19-M5 / C20-M3 / C20-M4`)
+    /// so `evs[16]` + `rebuilt[4]` do not bloat `insert_summary_into_mid_chunks_only`'s frame.
+    #[inline(never)]
+    fn try_rebalance_exact_mid_chunks(
+        &mut self,
+        all: &[PsiOverflowSummary; PSI_OVERFLOW_MID_CHUNKS + 1],
+        pending_lc_min_ts: u64,
+        inflight: &InflightPsiSeqSnapshot,
+        base_full_total: u64,
+        trigger_mirrors: Option<&[PsiTriggerMirrorSlot; MAX_PSI_TRIGGERS_PER_RESOURCE]>,
+    ) -> bool {
+        if !all.iter().all(PsiOverflowSummary::is_exact) {
+            return false;
+        }
+        let total_exact: usize = all.iter().map(PsiOverflowSummary::exact_len).sum();
+        if total_exact > PSI_OVERFLOW_MID_CHUNKS * PSI_SUMMARY_EXACT_CAP {
+            return false;
+        }
+        let mut evs =
+            [PsiOverflowExtEntry::empty(); PSI_OVERFLOW_MID_CHUNKS * PSI_SUMMARY_EXACT_CAP];
+        let mut idx = 0usize;
+        for c in all {
+            if let PsiSummaryDetail::Exact {
+                len,
+                ts,
+                seq,
+                pid,
+                runnable_bits,
+                stalled_bits,
+                known_bits,
+            } = c.detail
+            {
+                let n = (len as usize).min(PSI_SUMMARY_EXACT_CAP);
+                for i in 0..n {
+                    evs[idx] = PsiOverflowExtEntry::new(
+                        seq[i],
+                        ts[i],
+                        pid[i] as u64,
+                        (runnable_bits & (1u8 << i)) != 0,
+                        (stalled_bits & (1u8 << i)) != 0,
+                        (known_bits & (1u8 << i)) != 0,
+                    );
+                    idx += 1;
+                }
+            }
+        }
+        for i in 1..idx {
+            let mut j = i;
+            while j > 0 && evs[j].before(&evs[j - 1]) {
+                evs.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+        let mut rebuilt = [PsiOverflowSummary::new(); PSI_OVERFLOW_MID_CHUNKS];
+        let mut out_m = 0usize;
+        let mut cur_len = 0usize;
+        let mut fits = true;
+        for i in 0..idx {
+            let e = evs[i];
+            let must_break = cur_len > 0
+                && (cur_len >= PSI_SUMMARY_EXACT_CAP
+                    || (pending_lc_min_ts != u64::MAX
+                        && evs[i - 1].ts_ns < pending_lc_min_ts
+                        && e.ts_ns >= pending_lc_min_ts)
+                    || inflight.has_gap_between(evs[i - 1].seq, e.seq));
+            if must_break {
+                out_m += 1;
+                cur_len = 0;
+                if out_m >= PSI_OVERFLOW_MID_CHUNKS {
+                    fits = false;
+                    break;
+                }
+            }
+            let pid = (e.pid_raw != 0).then_some(e.pid_raw);
+            rebuilt[out_m].record_with_stalled_pid_with_mirrors(
+                pid,
+                e.runnable(),
+                e.stalled(),
+                e.known(),
+                e.seq,
+                e.ts_ns,
+                base_full_total,
+                trigger_mirrors,
+            );
+            cur_len += 1;
+        }
+        if fits && cur_len > 0 {
+            let final_m = out_m + 1;
+            self.mid_chunks[..final_m].copy_from_slice(&rebuilt[..final_m]);
+            for slot in &mut self.mid_chunks[final_m..PSI_OVERFLOW_MID_CHUNKS] {
+                *slot = PsiOverflowSummary::new();
+            }
+            self.mid_len = final_m as u8;
+            return true;
+        }
+        false
+    }
+
+    /// Non-recursive insertion of a single summary chunk directly into
+    /// `self.mid_chunks[..mid_len]`, eliminating self-recursion from the
+    /// `ext_slot` drain loop and isolating `all: [PsiOverflowSummary; 5]`'s
+    /// stack frame.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn insert_summary_into_mid_chunks_only(
+        &mut self,
+        mut unit: PsiOverflowSummary,
+        pending_lc_min_ts: u64,
+        inflight: &InflightPsiSeqSnapshot,
+        base_full_total: u64,
+        trigger_mirrors: Option<&[PsiTriggerMirrorSlot; MAX_PSI_TRIGGERS_PER_RESOURCE]>,
+        allow_ext_spill: bool,
+    ) {
+        if !unit.active {
+            return;
         }
         let mlen = self.mid_len as usize;
         if mlen == 0 {
@@ -8245,87 +8380,14 @@ impl PsiOverflowState {
         // if ALL 5 chunks are `Exact` and total exact events fit within `4 * 4 = 16`,
         // partition them across `<= 4` exact chunks while NEVER grouping events
         // across an active `pending_lc_min_ts` cut or an active in-flight gap!
-        if all.iter().all(PsiOverflowSummary::is_exact) {
-            let total_exact: usize = all.iter().map(PsiOverflowSummary::exact_len).sum();
-            if total_exact <= PSI_OVERFLOW_MID_CHUNKS * PSI_SUMMARY_EXACT_CAP {
-                let mut evs =
-                    [PsiOverflowExtEntry::empty(); PSI_OVERFLOW_MID_CHUNKS * PSI_SUMMARY_EXACT_CAP];
-                let mut idx = 0usize;
-                for c in &all {
-                    if let PsiSummaryDetail::Exact {
-                        len,
-                        ts,
-                        seq,
-                        pid,
-                        runnable_bits,
-                        stalled_bits,
-                        known_bits,
-                    } = c.detail
-                    {
-                        let n = (len as usize).min(PSI_SUMMARY_EXACT_CAP);
-                        for i in 0..n {
-                            evs[idx] = PsiOverflowExtEntry::new(
-                                seq[i],
-                                ts[i],
-                                pid[i] as u64,
-                                (runnable_bits & (1u8 << i)) != 0,
-                                (stalled_bits & (1u8 << i)) != 0,
-                                (known_bits & (1u8 << i)) != 0,
-                            );
-                            idx += 1;
-                        }
-                    }
-                }
-                for i in 1..idx {
-                    let mut j = i;
-                    while j > 0 && evs[j].before(&evs[j - 1]) {
-                        evs.swap(j - 1, j);
-                        j -= 1;
-                    }
-                }
-                let mut rebuilt = [PsiOverflowSummary::new(); PSI_OVERFLOW_MID_CHUNKS];
-                let mut out_m = 0usize;
-                let mut cur_len = 0usize;
-                let mut fits = true;
-                for i in 0..idx {
-                    let e = evs[i];
-                    let must_break = cur_len > 0
-                        && (cur_len >= PSI_SUMMARY_EXACT_CAP
-                            || (pending_lc_min_ts != u64::MAX
-                                && evs[i - 1].ts_ns < pending_lc_min_ts
-                                && e.ts_ns >= pending_lc_min_ts)
-                            || inflight.has_gap_between(evs[i - 1].seq, e.seq));
-                    if must_break {
-                        out_m += 1;
-                        cur_len = 0;
-                        if out_m >= PSI_OVERFLOW_MID_CHUNKS {
-                            fits = false;
-                            break;
-                        }
-                    }
-                    let pid = (e.pid_raw != 0).then_some(e.pid_raw);
-                    rebuilt[out_m].record_with_stalled_pid_with_mirrors(
-                        pid,
-                        e.runnable(),
-                        e.stalled(),
-                        e.known(),
-                        e.seq,
-                        e.ts_ns,
-                        base_full_total,
-                        trigger_mirrors,
-                    );
-                    cur_len += 1;
-                }
-                if fits && cur_len > 0 {
-                    let final_m = out_m + 1;
-                    self.mid_chunks[..final_m].copy_from_slice(&rebuilt[..final_m]);
-                    for slot in &mut self.mid_chunks[final_m..PSI_OVERFLOW_MID_CHUNKS] {
-                        *slot = PsiOverflowSummary::new();
-                    }
-                    self.mid_len = final_m as u8;
-                    return;
-                }
-            }
+        if self.try_rebalance_exact_mid_chunks(
+            &all,
+            pending_lc_min_ts,
+            inflight,
+            base_full_total,
+            trigger_mirrors,
+        ) {
+            return;
         }
 
         // Evaluate minimum-cost adjacent merge `(tier, gap_ns, span_ns)`,
@@ -8444,7 +8506,7 @@ impl PsiOverflowState {
                     || inflight.has_gap_between(last_mid.first_seq, last_mid.last_seq)))
     }
 
-    #[inline]
+    #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     fn push_into_mid(
         &mut self,
@@ -8825,33 +8887,109 @@ impl PsiOverflowState {
         self.prepend_unplayed_with_mirrors(rem, pending_lc_min_ts, inflight, 0, None);
     }
 
+    #[inline]
+    fn clear_active_fields(&mut self) {
+        if let Some(idx) = self.ext_slot.take() {
+            release_psi_overflow_ext_slot(idx);
+        }
+        self.prefix_len = 0;
+        self.prefix_runnable_bits = 0;
+        self.prefix_stalled_bits = 0;
+        self.prefix_stalled_known_bits = 0;
+        self.mid_len = 0;
+        self.suffix_len = 0;
+        self.suffix_runnable_bits = 0;
+        self.suffix_stalled_bits = 0;
+        self.suffix_stalled_known_bits = 0;
+    }
+
+    /// Move all active overflow state from `self` into `dst` without allocating
+    /// a temporary `PsiOverflowState` on the stack, preserving `self.deleted`.
+    #[inline]
+    fn take_into(&mut self, dst: &mut Self) {
+        dst.clear_active_fields();
+        let plen = self.prefix_len as usize;
+        if plen > 0 {
+            dst.prefix_spill
+                .copy_range_from(&self.prefix_spill, 0, plen);
+            dst.prefix_len = self.prefix_len;
+            dst.prefix_runnable_bits = self.prefix_runnable_bits;
+            dst.prefix_stalled_bits = self.prefix_stalled_bits;
+            dst.prefix_stalled_known_bits = self.prefix_stalled_known_bits;
+            self.prefix_len = 0;
+            self.prefix_runnable_bits = 0;
+            self.prefix_stalled_bits = 0;
+            self.prefix_stalled_known_bits = 0;
+        }
+        let mlen = self.mid_len as usize;
+        if mlen > 0 {
+            dst.mid_chunks[..mlen].copy_from_slice(&self.mid_chunks[..mlen]);
+            dst.mid_len = self.mid_len;
+            self.mid_len = 0;
+        }
+        dst.ext_slot = self.ext_slot.take();
+        let slen = self.suffix_len as usize;
+        if slen > 0 {
+            dst.suffix_spill
+                .copy_range_from(&self.suffix_spill, 0, slen);
+            dst.suffix_len = self.suffix_len;
+            dst.suffix_runnable_bits = self.suffix_runnable_bits;
+            dst.suffix_stalled_bits = self.suffix_stalled_bits;
+            dst.suffix_stalled_known_bits = self.suffix_stalled_known_bits;
+            self.suffix_len = 0;
+            self.suffix_runnable_bits = 0;
+            self.suffix_stalled_bits = 0;
+            self.suffix_stalled_known_bits = 0;
+        }
+        dst.deleted = false;
+    }
+
     fn prepend_unplayed_with_mirrors(
         &mut self,
-        rem: PsiOverflowState,
+        mut rem: PsiOverflowState,
+        pending_lc_min_ts: u64,
+        inflight: &InflightPsiSeqSnapshot,
+        base_full_total: u64,
+        trigger_mirrors: Option<&[PsiTriggerMirrorSlot; MAX_PSI_TRIGGERS_PER_RESOURCE]>,
+    ) {
+        self.prepend_unplayed_from_with_mirrors(
+            &mut rem,
+            pending_lc_min_ts,
+            inflight,
+            base_full_total,
+            trigger_mirrors,
+        );
+    }
+
+    /// Prepend `rem` chronologically before `self` in-place (consuming `rem`)
+    /// without placing a temporary `PsiOverflowState` on the kernel stack.
+    #[inline(never)]
+    fn prepend_unplayed_from_with_mirrors(
+        &mut self,
+        rem: &mut PsiOverflowState,
         pending_lc_min_ts: u64,
         inflight: &InflightPsiSeqSnapshot,
         base_full_total: u64,
         trigger_mirrors: Option<&[PsiTriggerMirrorSlot; MAX_PSI_TRIGGERS_PER_RESOURCE]>,
     ) {
         if self.deleted || !rem.is_active() {
+            rem.clear_active_fields();
             return;
         }
+        rem.deleted = false;
+        let del = self.deleted;
         if !self.is_active() {
-            let del = self.deleted;
-            *self = rem;
+            rem.take_into(self);
             self.deleted = del;
             return;
         }
-        let del = self.deleted;
-        let mut cur = core::mem::replace(self, rem);
-        self.deleted = del;
-        if cur.has_mid() {
-            for idx in 0..(self.suffix_len as usize) {
-                let e = self.suffix_spill.get(idx);
-                let r = bitset_get(self.suffix_runnable_bits, idx);
-                let s = bitset_get(self.suffix_stalled_bits, idx);
-                let k = bitset_get(self.suffix_stalled_known_bits, idx);
-                self.push_into_mid(
+        if self.has_mid() {
+            for idx in 0..(rem.suffix_len as usize) {
+                let e = rem.suffix_spill.get(idx);
+                let r = bitset_get(rem.suffix_runnable_bits, idx);
+                let s = bitset_get(rem.suffix_stalled_bits, idx);
+                let k = bitset_get(rem.suffix_stalled_known_bits, idx);
+                rem.push_into_mid(
                     e,
                     r,
                     s,
@@ -8862,16 +9000,16 @@ impl PsiOverflowState {
                     trigger_mirrors,
                 );
             }
-            self.suffix_len = 0;
-            self.suffix_runnable_bits = 0;
-            self.suffix_stalled_bits = 0;
-            self.suffix_stalled_known_bits = 0;
-            for idx in 0..(cur.prefix_len as usize) {
-                let e = cur.prefix_spill.get(idx);
-                let r = bitset_get(cur.prefix_runnable_bits, idx);
-                let s = bitset_get(cur.prefix_stalled_bits, idx);
-                let k = bitset_get(cur.prefix_stalled_known_bits, idx);
-                self.push_into_mid(
+            rem.suffix_len = 0;
+            rem.suffix_runnable_bits = 0;
+            rem.suffix_stalled_bits = 0;
+            rem.suffix_stalled_known_bits = 0;
+            for idx in 0..(self.prefix_len as usize) {
+                let e = self.prefix_spill.get(idx);
+                let r = bitset_get(self.prefix_runnable_bits, idx);
+                let s = bitset_get(self.prefix_stalled_bits, idx);
+                let k = bitset_get(self.prefix_stalled_known_bits, idx);
+                rem.push_into_mid(
                     e,
                     r,
                     s,
@@ -8882,9 +9020,9 @@ impl PsiOverflowState {
                     trigger_mirrors,
                 );
             }
-            for c in &cur.mid_chunks[..(cur.mid_len as usize)] {
+            for c in &self.mid_chunks[..(self.mid_len as usize)] {
                 if c.active {
-                    self.insert_summary_into_mid(
+                    rem.insert_summary_into_mid(
                         *c,
                         pending_lc_min_ts,
                         inflight,
@@ -8894,7 +9032,7 @@ impl PsiOverflowState {
                     );
                 }
             }
-            if let Some(cur_ext_idx) = cur.ext_slot.take() {
+            if let Some(cur_ext_idx) = self.ext_slot.take() {
                 loop {
                     let cur_ch = PSI_OVERFLOW_EXT_POOL[cur_ext_idx as usize]
                         .buf
@@ -8903,7 +9041,7 @@ impl PsiOverflowState {
                     let Some(ch) = cur_ch else {
                         break;
                     };
-                    self.insert_summary_into_mid(
+                    rem.insert_summary_into_mid(
                         ch,
                         pending_lc_min_ts,
                         inflight,
@@ -8928,7 +9066,7 @@ impl PsiOverflowState {
                         break;
                     };
                     idx += 1;
-                    self.push_into_mid(
+                    rem.push_into_mid(
                         PsiOverflowEntry::new(ev.seq, ev.ts_ns, ev.pid_raw),
                         ev.runnable(),
                         ev.stalled(),
@@ -8941,13 +9079,13 @@ impl PsiOverflowState {
                 }
                 release_psi_overflow_ext_slot(cur_ext_idx);
             }
-            for idx in 0..(cur.suffix_len as usize) {
-                let e = cur.suffix_spill.get(idx);
-                let r = bitset_get(cur.suffix_runnable_bits, idx);
-                let s = bitset_get(cur.suffix_stalled_bits, idx);
-                let k = bitset_get(cur.suffix_stalled_known_bits, idx);
+            for idx in 0..(self.suffix_len as usize) {
+                let e = self.suffix_spill.get(idx);
+                let r = bitset_get(self.suffix_runnable_bits, idx);
+                let s = bitset_get(self.suffix_stalled_bits, idx);
+                let k = bitset_get(self.suffix_stalled_known_bits, idx);
                 let pid = (e.pid_raw != 0).then_some(e.pid_raw);
-                self.record_event_with_mirrors(
+                rem.record_event_with_mirrors(
                     pid,
                     r,
                     e.seq(),
@@ -8961,13 +9099,13 @@ impl PsiOverflowState {
                 );
             }
         } else {
-            for idx in 0..(cur.prefix_len as usize) {
-                let e = cur.prefix_spill.get(idx);
-                let r = bitset_get(cur.prefix_runnable_bits, idx);
-                let s = bitset_get(cur.prefix_stalled_bits, idx);
-                let k = bitset_get(cur.prefix_stalled_known_bits, idx);
+            for idx in 0..(self.prefix_len as usize) {
+                let e = self.prefix_spill.get(idx);
+                let r = bitset_get(self.prefix_runnable_bits, idx);
+                let s = bitset_get(self.prefix_stalled_bits, idx);
+                let k = bitset_get(self.prefix_stalled_known_bits, idx);
                 let pid = (e.pid_raw != 0).then_some(e.pid_raw);
-                self.record_event_with_mirrors(
+                rem.record_event_with_mirrors(
                     pid,
                     r,
                     e.seq(),
@@ -8980,13 +9118,13 @@ impl PsiOverflowState {
                     trigger_mirrors,
                 );
             }
-            for idx in 0..(cur.suffix_len as usize) {
-                let e = cur.suffix_spill.get(idx);
-                let r = bitset_get(cur.suffix_runnable_bits, idx);
-                let s = bitset_get(cur.suffix_stalled_bits, idx);
-                let k = bitset_get(cur.suffix_stalled_known_bits, idx);
+            for idx in 0..(self.suffix_len as usize) {
+                let e = self.suffix_spill.get(idx);
+                let r = bitset_get(self.suffix_runnable_bits, idx);
+                let s = bitset_get(self.suffix_stalled_bits, idx);
+                let k = bitset_get(self.suffix_stalled_known_bits, idx);
                 let pid = (e.pid_raw != 0).then_some(e.pid_raw);
-                self.record_event_with_mirrors(
+                rem.record_event_with_mirrors(
                     pid,
                     r,
                     e.seq(),
@@ -9000,6 +9138,8 @@ impl PsiOverflowState {
                 );
             }
         }
+        rem.take_into(self);
+        self.deleted = del;
     }
 
     #[inline]
@@ -9057,17 +9197,8 @@ impl PsiOverflowState {
     }
 
     #[inline]
-    fn take(&mut self) -> Self {
-        let del = self.deleted;
-        let mut out = core::mem::replace(self, Self::new());
-        out.deleted = false;
-        self.deleted = del;
-        out
-    }
-
-    #[inline]
     fn clear_on_delete(&mut self) {
-        *self = Self::new();
+        self.clear_active_fields();
         self.deleted = true;
     }
 }
@@ -9128,7 +9259,8 @@ impl Drop for ReservedPsiStashSlot {
     fn drop(&mut self) {
         if let Some(idx) = self.0.take() {
             if let Some(mut g) = PSI_STASH_POOL[idx as usize].state.try_lock() {
-                *g = PsiOverflowState::new();
+                g.clear_active_fields();
+                g.deleted = false;
             }
             PSI_STASH_POOL[idx as usize]
                 .claimed
@@ -9165,24 +9297,24 @@ impl IoPsiStallTracker {
             .unplayed_non_stalled_delta(self)
     }
 
-    /// Borrow-take the stashed overflow state while RETAINING exclusive ownership
-    /// of `self.stashed_overflow_slot` until replay either finishes completely
-    /// (`finish_owned_stashed_overflow`) or restores a remainder
-    /// (`restore_owned_stashed_overflow`) (`A17-M2 / B17-M2 / C17-M6`).
+    /// Borrow-take the stashed overflow state into `dst` while RETAINING exclusive
+    /// ownership of `self.stashed_overflow_slot` until replay either finishes
+    /// completely (`finish_owned_stashed_overflow`) or restores a remainder
+    /// (`restore_owned_stashed_overflow_from`) (`A17-M2 / B17-M2 / C17-M6`).
     #[inline]
-    fn borrow_take_stashed_overflow(&self) -> Option<(u8, PsiOverflowState)> {
+    fn borrow_take_stashed_overflow_into(&self, dst: &mut PsiOverflowState) -> Option<u8> {
         let idx = self.stashed_overflow_slot?;
         let mut g = PSI_STASH_POOL[idx as usize].state.try_lock()?;
-        let out = g.take();
-        Some((idx, out))
+        g.take_into(dst);
+        Some(idx)
     }
 
     #[inline]
-    fn restore_owned_stashed_overflow(&mut self, idx: u8, rem: PsiOverflowState) {
+    fn restore_owned_stashed_overflow_from(&mut self, idx: u8, rem: &mut PsiOverflowState) {
         debug_assert_eq!(self.stashed_overflow_slot, Some(idx));
         // Strictly nonblocking under exclusive slot ownership (`A18-m1`).
         if let Some(mut g) = PSI_STASH_POOL[idx as usize].state.try_lock() {
-            *g = rem;
+            rem.take_into(&mut g);
         }
     }
 
@@ -9191,7 +9323,8 @@ impl IoPsiStallTracker {
         debug_assert_eq!(self.stashed_overflow_slot, Some(idx));
         self.stashed_overflow_slot = None;
         if let Some(mut g) = PSI_STASH_POOL[idx as usize].state.try_lock() {
-            *g = PsiOverflowState::new();
+            g.clear_active_fields();
+            g.deleted = false;
         }
         PSI_STASH_POOL[idx as usize]
             .claimed
@@ -9199,10 +9332,10 @@ impl IoPsiStallTracker {
     }
 
     #[inline]
-    fn install_reserved_stashed_overflow(
+    fn install_reserved_stashed_overflow_from(
         &mut self,
         reserved: ReservedPsiStashSlot,
-        rem: PsiOverflowState,
+        rem: &mut PsiOverflowState,
         pending_lc_min_ts: u64,
         inflight: &InflightPsiSeqSnapshot,
         base_full_total: u64,
@@ -9210,7 +9343,7 @@ impl IoPsiStallTracker {
     ) {
         if let Some(idx) = self.stashed_overflow_slot {
             if let Some(mut g) = PSI_STASH_POOL[idx as usize].state.try_lock() {
-                g.prepend_unplayed_with_mirrors(
+                g.prepend_unplayed_from_with_mirrors(
                     rem,
                     pending_lc_min_ts,
                     inflight,
@@ -9223,7 +9356,7 @@ impl IoPsiStallTracker {
         }
         let idx = reserved.into_slot();
         if let Some(mut g) = PSI_STASH_POOL[idx as usize].state.try_lock() {
-            *g = rem;
+            rem.take_into(&mut g);
         }
         self.stashed_overflow_slot = Some(idx);
     }
@@ -11501,6 +11634,146 @@ pub struct CgroupNode {
 }
 
 impl CgroupNode {
+    /// Allocates and initializes a `CgroupNode` directly on the heap via
+    /// `Arc::try_new_uninit_in`, preventing a multi-kilobyte `CgroupNode`
+    /// temporary from being materialized on the kernel stack during root
+    /// initialization or `mkdir` (`new_child_with_fault`).
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_new_arc_in(
+        id: CgroupId,
+        parent_id: Option<CgroupId>,
+        parent: Option<CgroupWeak>,
+        depth: u32,
+        controllers: CgroupControllers,
+        cpuset_cpus_effective: u64,
+        cpuset_mems_effective: u64,
+        allocator: CgroupArcAllocator,
+    ) -> Result<CgroupArc, CgroupError> {
+        let mut uninit_arc = match Arc::<Self, CgroupArcAllocator>::try_new_uninit_in(allocator) {
+            Ok(arc) => arc,
+            Err(_) => {
+                allocator.cancel_failed_allocation();
+                return Err(CgroupError::OutOfMemory);
+            }
+        };
+        let slot = Arc::get_mut(&mut uninit_arc).expect("freshly allocated CgroupArc is unique");
+        let ptr = slot.as_mut_ptr();
+        // Compile-time exhaustiveness guard: fails to compile if any field is
+        // added to `CgroupNode` without initializing it in-place below.
+        let _exhaustive = |n: &CgroupNode| {
+            let CgroupNode {
+                id: _,
+                parent_id: _,
+                parent: _,
+                children: _,
+                depth: _,
+                controllers: _,
+                limits: _,
+                memory_max_atomic: _,
+                memory_high_atomic: _,
+                memory_min_atomic: _,
+                memory_low_atomic: _,
+                memory_oom_group_atomic: _,
+                cpu_weight_atomic: _,
+                stats: _,
+                processes: _,
+                membership_frozen: _,
+                ref_count: _,
+                deleted: _,
+                delegate_uid: _,
+                cpu_quota: _,
+                io_throttle: _,
+                io_psi_tracker: _,
+                io_psi_stalled_hints_seq: _,
+                io_psi_stalled_pid_hints: _,
+                io_psi_stalled_hints_overflow: _,
+                io_psi_pending_lc_pid_hints: _,
+                io_psi_pending_lc_hints_overflow: _,
+                psi_overflow_pending: _,
+                psi_pending_lifecycle: _,
+                psi_dirty_full: _,
+                io_psi_sync_stall_active: _,
+                psi_overflow_first_seq: _,
+                psi_stash_first_seq: _,
+                psi_pending_lifecycle_min_ts: _,
+                psi_overflow_owner_cpu: _,
+                io_psi_overflow: _,
+                frozen: _,
+                freeze_lock: _,
+                kill_seq: _,
+                active_kills: _,
+                cpuset_cpus_configured: _,
+                cpuset_cpus_effective: _,
+                cpuset_mems_configured: _,
+                cpuset_mems_effective: _,
+            } = n;
+        };
+        // SAFETY: `ptr` points to valid, aligned, uniquely owned uninitialized
+        // storage for `CgroupNode`. Every field listed in `_exhaustive` above
+        // is infallibly written exactly once before `assume_init()`.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).id).write(id);
+            core::ptr::addr_of_mut!((*ptr).parent_id).write(parent_id);
+            core::ptr::addr_of_mut!((*ptr).parent).write(parent);
+            core::ptr::addr_of_mut!((*ptr).children)
+                .write(Mutex::new(AdmittedSet::new(HeapClass::Cgroup)));
+            core::ptr::addr_of_mut!((*ptr).depth).write(depth);
+            core::ptr::addr_of_mut!((*ptr).controllers).write(controllers);
+            core::ptr::addr_of_mut!((*ptr).limits).write(Mutex::new(CgroupLimits::default()));
+            core::ptr::addr_of_mut!((*ptr).memory_max_atomic).write(AtomicU64::new(u64::MAX));
+            core::ptr::addr_of_mut!((*ptr).memory_high_atomic).write(AtomicU64::new(u64::MAX));
+            core::ptr::addr_of_mut!((*ptr).memory_min_atomic).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).memory_low_atomic).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).memory_oom_group_atomic).write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*ptr).cpu_weight_atomic).write(AtomicU32::new(100));
+            core::ptr::addr_of_mut!((*ptr).stats).write(CgroupStats::new());
+            core::ptr::addr_of_mut!((*ptr).processes)
+                .write(Mutex::new(AdmittedSet::new(HeapClass::Cgroup)));
+            core::ptr::addr_of_mut!((*ptr).membership_frozen).write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*ptr).ref_count).write(AtomicU32::new(1));
+            core::ptr::addr_of_mut!((*ptr).deleted).write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*ptr).delegate_uid).write(Mutex::new(None));
+            core::ptr::addr_of_mut!((*ptr).cpu_quota).write(CpuQuotaState::new());
+            core::ptr::addr_of_mut!((*ptr).io_throttle).write(IoThrottleState::new());
+            core::ptr::addr_of_mut!((*ptr).io_psi_tracker)
+                .write(Mutex::new(IoPsiStallTracker::new()));
+            core::ptr::addr_of_mut!((*ptr).io_psi_stalled_hints_seq).write(AtomicU32::new(0));
+            core::ptr::addr_of_mut!((*ptr).io_psi_stalled_pid_hints)
+                .write([const { AtomicU64::new(0) }; 16]);
+            core::ptr::addr_of_mut!((*ptr).io_psi_stalled_hints_overflow)
+                .write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*ptr).io_psi_pending_lc_pid_hints)
+                .write([const { AtomicU64::new(0) }; 8]);
+            core::ptr::addr_of_mut!((*ptr).io_psi_pending_lc_hints_overflow)
+                .write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*ptr).psi_overflow_pending)
+                .write(PsiOverflowPendingFlag::new());
+            core::ptr::addr_of_mut!((*ptr).psi_pending_lifecycle)
+                .write(PsiPendingLifecycleFlag::new());
+            core::ptr::addr_of_mut!((*ptr).psi_dirty_full).write(PsiDirtyFullFlag::new());
+            core::ptr::addr_of_mut!((*ptr).io_psi_sync_stall_active).write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*ptr).psi_overflow_first_seq).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).psi_stash_first_seq).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).psi_pending_lifecycle_min_ts)
+                .write(AtomicU64::new(u64::MAX));
+            core::ptr::addr_of_mut!((*ptr).psi_overflow_owner_cpu).write(AtomicU32::new(u32::MAX));
+            core::ptr::addr_of_mut!((*ptr).io_psi_overflow)
+                .write(Mutex::new(PsiOverflowState::new()));
+            core::ptr::addr_of_mut!((*ptr).frozen).write(AtomicBool::new(false));
+            core::ptr::addr_of_mut!((*ptr).freeze_lock).write(Mutex::new(()));
+            core::ptr::addr_of_mut!((*ptr).kill_seq).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).active_kills).write(AtomicU32::new(0));
+            core::ptr::addr_of_mut!((*ptr).cpuset_cpus_configured).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).cpuset_cpus_effective)
+                .write(AtomicU64::new(cpuset_cpus_effective));
+            core::ptr::addr_of_mut!((*ptr).cpuset_mems_configured).write(AtomicU64::new(0));
+            core::ptr::addr_of_mut!((*ptr).cpuset_mems_effective)
+                .write(AtomicU64::new(cpuset_mems_effective));
+            Ok(uninit_arc.assume_init())
+        }
+    }
+
     /// Creates the root cgroup node with all controllers enabled.
     fn try_new_root() -> Result<CgroupArc, CgroupError> {
         let bytes = arc_charge_bytes::<CgroupNode>().map_err(|_| CgroupError::OutOfMemory)?;
@@ -11509,61 +11782,7 @@ impl CgroupNode {
         let charge = reservation.commit().map_err(|_| CgroupError::OutOfMemory)?;
         let allocator = CgroupArcAllocator::try_install(charge, false, false)
             .map_err(|_| CgroupError::OutOfMemory)?;
-        match Arc::try_new_in(
-            Self {
-                id: 0,
-                parent_id: None,
-                parent: None,
-                children: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
-                depth: 0,
-                controllers: CgroupControllers::all(),
-                limits: Mutex::new(CgroupLimits::default()),
-                memory_max_atomic: AtomicU64::new(u64::MAX),
-                memory_high_atomic: AtomicU64::new(u64::MAX),
-                memory_min_atomic: AtomicU64::new(0),
-                memory_low_atomic: AtomicU64::new(0),
-                memory_oom_group_atomic: AtomicBool::new(false),
-                cpu_weight_atomic: AtomicU32::new(100),
-                stats: CgroupStats::new(),
-                processes: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
-                membership_frozen: AtomicBool::new(false),
-                ref_count: AtomicU32::new(1),
-                deleted: AtomicBool::new(false),
-                delegate_uid: Mutex::new(None),
-                cpu_quota: CpuQuotaState::new(), // CPU quota tracking
-                io_throttle: IoThrottleState::new(), // IO throttle state
-                io_psi_tracker: Mutex::new(IoPsiStallTracker::new()),
-                io_psi_stalled_hints_seq: AtomicU32::new(0),
-                io_psi_stalled_pid_hints: [const { AtomicU64::new(0) }; 16],
-                io_psi_stalled_hints_overflow: AtomicBool::new(false),
-                io_psi_pending_lc_pid_hints: [const { AtomicU64::new(0) }; 8],
-                io_psi_pending_lc_hints_overflow: AtomicBool::new(false),
-                psi_overflow_pending: PsiOverflowPendingFlag::new(),
-                psi_pending_lifecycle: PsiPendingLifecycleFlag::new(),
-                psi_dirty_full: PsiDirtyFullFlag::new(),
-                io_psi_sync_stall_active: AtomicBool::new(false),
-                psi_overflow_first_seq: AtomicU64::new(0),
-                psi_stash_first_seq: AtomicU64::new(0),
-                psi_pending_lifecycle_min_ts: AtomicU64::new(u64::MAX),
-                psi_overflow_owner_cpu: AtomicU32::new(u32::MAX),
-                io_psi_overflow: Mutex::new(PsiOverflowState::new()),
-                frozen: AtomicBool::new(false),
-                freeze_lock: Mutex::new(()),
-                kill_seq: AtomicU64::new(0),
-                active_kills: AtomicU32::new(0),
-                cpuset_cpus_configured: AtomicU64::new(0),
-                cpuset_cpus_effective: AtomicU64::new(0),
-                cpuset_mems_configured: AtomicU64::new(0),
-                cpuset_mems_effective: AtomicU64::new(1),
-            },
-            allocator,
-        ) {
-            Ok(root) => Ok(root),
-            Err(_) => {
-                allocator.cancel_failed_allocation();
-                Err(CgroupError::OutOfMemory)
-            }
-        }
+        Self::try_new_arc_in(0, None, None, 0, CgroupControllers::all(), 0, 1, allocator)
     }
 
     /// Returns this cgroup's unique identifier.
@@ -11987,65 +12206,16 @@ impl CgroupNode {
             fault.check_deallocate_unlocked,
         )
         .map_err(|_| CgroupError::OutOfMemory)?;
-        let node = match Arc::try_new_in(
-            CgroupNode {
-                id,
-                parent_id: Some(parent.id),
-                parent: Some(Arc::downgrade(parent)),
-                children: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
-                depth: next_depth,
-                controllers,
-                limits: Mutex::new(CgroupLimits::default()),
-                memory_max_atomic: AtomicU64::new(u64::MAX),
-                memory_high_atomic: AtomicU64::new(u64::MAX),
-                memory_min_atomic: AtomicU64::new(0),
-                memory_low_atomic: AtomicU64::new(0),
-                memory_oom_group_atomic: AtomicBool::new(false),
-                cpu_weight_atomic: AtomicU32::new(100),
-                stats: CgroupStats::new(),
-                processes: Mutex::new(AdmittedSet::new(HeapClass::Cgroup)),
-                membership_frozen: AtomicBool::new(false),
-                ref_count: AtomicU32::new(1),
-                deleted: AtomicBool::new(false),
-                delegate_uid: Mutex::new(None),
-                cpu_quota: CpuQuotaState::new(), // CPU quota tracking
-                io_throttle: IoThrottleState::new(), // IO throttle state
-                io_psi_tracker: Mutex::new(IoPsiStallTracker::new()),
-                io_psi_stalled_hints_seq: AtomicU32::new(0),
-                io_psi_stalled_pid_hints: [const { AtomicU64::new(0) }; 16],
-                io_psi_stalled_hints_overflow: AtomicBool::new(false),
-                io_psi_pending_lc_pid_hints: [const { AtomicU64::new(0) }; 8],
-                io_psi_pending_lc_hints_overflow: AtomicBool::new(false),
-                psi_overflow_pending: PsiOverflowPendingFlag::new(),
-                psi_pending_lifecycle: PsiPendingLifecycleFlag::new(),
-                psi_dirty_full: PsiDirtyFullFlag::new(),
-                io_psi_sync_stall_active: AtomicBool::new(false),
-                psi_overflow_first_seq: AtomicU64::new(0),
-                psi_stash_first_seq: AtomicU64::new(0),
-                psi_pending_lifecycle_min_ts: AtomicU64::new(u64::MAX),
-                psi_overflow_owner_cpu: AtomicU32::new(u32::MAX),
-                io_psi_overflow: Mutex::new(PsiOverflowState::new()),
-                frozen: AtomicBool::new(false),
-                freeze_lock: Mutex::new(()),
-                kill_seq: AtomicU64::new(0),
-                active_kills: AtomicU32::new(0),
-                cpuset_cpus_configured: AtomicU64::new(0),
-                cpuset_cpus_effective: AtomicU64::new(
-                    parent.cpuset_cpus_effective.load(Ordering::Acquire),
-                ),
-                cpuset_mems_configured: AtomicU64::new(0),
-                cpuset_mems_effective: AtomicU64::new(
-                    parent.cpuset_mems_effective.load(Ordering::Acquire),
-                ),
-            },
+        let node = Self::try_new_arc_in(
+            id,
+            Some(parent.id),
+            Some(Arc::downgrade(parent)),
+            next_depth,
+            controllers,
+            parent.cpuset_cpus_effective.load(Ordering::Acquire),
+            parent.cpuset_mems_effective.load(Ordering::Acquire),
             allocator,
-        ) {
-            Ok(node) => node,
-            Err(_) => {
-                allocator.cancel_failed_allocation();
-                return Err(CgroupError::OutOfMemory);
-            }
-        };
+        )?;
 
         enum PublishOutcome {
             Retry {
@@ -14093,27 +14263,22 @@ impl CgroupNode {
         None
     }
 
-    /// Settle a taken `PsiOverflowState` in strict chronological order
+    /// Settle a taken `PsiOverflowState` in-place in strict chronological order
     /// (`prefix_spill` -> `mid_chunks` -> `ext_slot` -> `suffix_spill`) under
-    /// `io_psi_tracker.lock()`. Propagates `budget` so softirq/IRQ replay never
-    /// exceeds 64 lifecycle ops (`B14-M12 / C14-M5`).
+    /// `io_psi_tracker.lock()`. Returns `Some(dirty_end_sync)` leaving the exact
+    /// unplayed remainder in `ov_state`, or `None` when `ov_state` is fully
+    /// consumed (with all active fields cleared). Propagates `budget` so
+    /// softirq/IRQ replay never exceeds 64 lifecycle ops (`B14-M12 / C14-M5`).
+    #[inline(never)]
     fn settle_taken_psi_overflow_locked(
         &self,
         tr: &mut IoPsiStallTracker,
-        mut ov_state: PsiOverflowState,
+        ov_state: &mut PsiOverflowState,
         mut budget: Option<&mut usize>,
-    ) -> Option<(PsiOverflowState, bool)> {
+    ) -> Option<bool> {
         if !ov_state.is_active() {
             return None;
         }
-        let copy_suffix = |dst: &mut PsiOverflowState, src: &PsiOverflowState, from: usize| {
-            let n = (src.suffix_len as usize).saturating_sub(from);
-            dst.suffix_spill.copy_range_from(&src.suffix_spill, from, n);
-            dst.suffix_len = n as u8;
-            dst.suffix_runnable_bits = src.suffix_runnable_bits >> from;
-            dst.suffix_stalled_bits = src.suffix_stalled_bits >> from;
-            dst.suffix_stalled_known_bits = src.suffix_stalled_known_bits >> from;
-        };
         // 1. Replay exact oldest `prefix_spill` entries (`B15-M10 / C15-M5`).
         for idx in 0..(ov_state.prefix_len as usize) {
             let e = ov_state.prefix_spill.get(idx);
@@ -14137,21 +14302,19 @@ impl CgroupNode {
                 )
             };
             if outcome != LifecycleUpToOutcome::Settled {
-                let mut rem = PsiOverflowState::new();
                 let rem_pref = (ov_state.prefix_len as usize) - idx;
-                rem.prefix_spill
-                    .copy_range_from(&ov_state.prefix_spill, idx, rem_pref);
-                rem.prefix_len = rem_pref as u8;
-                rem.prefix_runnable_bits = ov_state.prefix_runnable_bits >> idx;
-                rem.prefix_stalled_bits = ov_state.prefix_stalled_bits >> idx;
-                rem.prefix_stalled_known_bits = ov_state.prefix_stalled_known_bits >> idx;
-                rem.mid_chunks = ov_state.mid_chunks;
-                rem.mid_len = ov_state.mid_len;
-                rem.ext_slot = ov_state.ext_slot.take();
-                copy_suffix(&mut rem, &ov_state, 0);
-                return Some((rem, outcome == LifecycleUpToOutcome::DirtyEndSync));
+                ov_state.prefix_spill.shift_left(idx, rem_pref);
+                ov_state.prefix_len = rem_pref as u8;
+                ov_state.prefix_runnable_bits >>= idx;
+                ov_state.prefix_stalled_bits >>= idx;
+                ov_state.prefix_stalled_known_bits >>= idx;
+                return Some(outcome == LifecycleUpToOutcome::DirtyEndSync);
             }
         }
+        ov_state.prefix_len = 0;
+        ov_state.prefix_runnable_bits = 0;
+        ov_state.prefix_stalled_bits = 0;
+        ov_state.prefix_stalled_known_bits = 0;
         // 2. Replay strictly chronological `mid_chunks[..mid_len]`.
         for m_idx in 0..(ov_state.mid_len as usize) {
             let chunk = ov_state.mid_chunks[m_idx];
@@ -14161,21 +14324,19 @@ impl CgroupNode {
             if let Some((rem_chunk, dirty)) =
                 self.settle_single_mid_summary_locked(tr, chunk, budget.as_deref_mut())
             {
-                let mut rem = PsiOverflowState::new();
-                rem.mid_chunks[0] = rem_chunk;
+                ov_state.mid_chunks[0] = rem_chunk;
                 let mut out_m = 1usize;
                 for k in (m_idx + 1)..(ov_state.mid_len as usize) {
                     if ov_state.mid_chunks[k].active && out_m < PSI_OVERFLOW_MID_CHUNKS {
-                        rem.mid_chunks[out_m] = ov_state.mid_chunks[k];
+                        ov_state.mid_chunks[out_m] = ov_state.mid_chunks[k];
                         out_m += 1;
                     }
                 }
-                rem.mid_len = out_m as u8;
-                rem.ext_slot = ov_state.ext_slot.take();
-                copy_suffix(&mut rem, &ov_state, 0);
-                return Some((rem, dirty));
+                ov_state.mid_len = out_m as u8;
+                return Some(dirty);
             }
         }
+        ov_state.mid_len = 0;
         // 3. Replay `ext_slot` (`compressed_heads` then exact sorted `entries`,
         //    `A19-M5 / C19-M3 / C19-M4 / C20-M4 / A22-M1 / A22-M2 / B22-M2 / B22-M3 / C22-M1`).
         if let Some(ext_idx) = ov_state.ext_slot.take() {
@@ -14193,10 +14354,8 @@ impl CgroupNode {
                     if let Some(mut g) = PSI_OVERFLOW_EXT_POOL[ext_idx as usize].buf.try_lock() {
                         g.push_compressed_head_front(rem_ch);
                     }
-                    let mut rem = PsiOverflowState::new();
-                    rem.ext_slot = Some(ext_idx);
-                    copy_suffix(&mut rem, &ov_state, 0);
-                    return Some((rem, dirty));
+                    ov_state.ext_slot = Some(ext_idx);
+                    return Some(dirty);
                 }
             }
             let ext_len = PSI_OVERFLOW_EXT_POOL[ext_idx as usize]
@@ -14244,10 +14403,8 @@ impl CgroupNode {
                         }
                         g.len = rem_n;
                     }
-                    let mut rem = PsiOverflowState::new();
-                    rem.ext_slot = Some(ext_idx);
-                    copy_suffix(&mut rem, &ov_state, 0);
-                    return Some((rem, outcome == LifecycleUpToOutcome::DirtyEndSync));
+                    ov_state.ext_slot = Some(ext_idx);
+                    return Some(outcome == LifecycleUpToOutcome::DirtyEndSync);
                 }
             }
             release_psi_overflow_ext_slot(ext_idx);
@@ -14275,17 +14432,25 @@ impl CgroupNode {
                 )
             };
             if outcome != LifecycleUpToOutcome::Settled {
-                let mut rem = PsiOverflowState::new();
                 let rem_len = (ov_state.suffix_len as usize) - idx;
-                rem.prefix_spill
+                ov_state
+                    .prefix_spill
                     .copy_range_from(&ov_state.suffix_spill, idx, rem_len);
-                rem.prefix_len = rem_len as u8;
-                rem.prefix_runnable_bits = ov_state.suffix_runnable_bits >> idx;
-                rem.prefix_stalled_bits = ov_state.suffix_stalled_bits >> idx;
-                rem.prefix_stalled_known_bits = ov_state.suffix_stalled_known_bits >> idx;
-                return Some((rem, outcome == LifecycleUpToOutcome::DirtyEndSync));
+                ov_state.prefix_len = rem_len as u8;
+                ov_state.prefix_runnable_bits = ov_state.suffix_runnable_bits >> idx;
+                ov_state.prefix_stalled_bits = ov_state.suffix_stalled_bits >> idx;
+                ov_state.prefix_stalled_known_bits = ov_state.suffix_stalled_known_bits >> idx;
+                ov_state.suffix_len = 0;
+                ov_state.suffix_runnable_bits = 0;
+                ov_state.suffix_stalled_bits = 0;
+                ov_state.suffix_stalled_known_bits = 0;
+                return Some(outcome == LifecycleUpToOutcome::DirtyEndSync);
             }
         }
+        ov_state.suffix_len = 0;
+        ov_state.suffix_runnable_bits = 0;
+        ov_state.suffix_stalled_bits = 0;
+        ov_state.suffix_stalled_known_bits = 0;
         None
     }
 
@@ -14799,14 +14964,25 @@ impl CgroupNode {
     /// Blocking task-context drain of coalesced per-node overflow transitions
     /// (draining any stashed nonblocking remainder FIRST, then `io_psi_overflow`)
     /// under `io_psi_tracker.lock()`.
+    #[inline]
     fn drain_psi_overflow_locked(&self, tr: &mut IoPsiStallTracker) -> BlockingOvDrain {
-        if let Some((stash_idx, stashed)) = tr.borrow_take_stashed_overflow() {
-            if stashed.is_active() {
-                if let Some((rem, _dirty)) =
-                    self.settle_taken_psi_overflow_locked(tr, stashed, None)
+        if !tr.has_stashed_overflow() && !self.psi_overflow_pending.load(Ordering::Acquire) {
+            return BlockingOvDrain::Settled;
+        }
+        self.drain_psi_overflow_locked_slow(tr)
+    }
+
+    #[inline(never)]
+    fn drain_psi_overflow_locked_slow(&self, tr: &mut IoPsiStallTracker) -> BlockingOvDrain {
+        let mut ov_buf = PsiOverflowState::new();
+        if let Some(stash_idx) = tr.borrow_take_stashed_overflow_into(&mut ov_buf) {
+            if ov_buf.is_active() {
+                if self
+                    .settle_taken_psi_overflow_locked(tr, &mut ov_buf, None)
+                    .is_some()
                 {
                     // Retain already-owned `stash_idx` losslessly (`A17-M2 / B17-M2 / C17-M6`).
-                    tr.restore_owned_stashed_overflow(stash_idx, rem);
+                    tr.restore_owned_stashed_overflow_from(stash_idx, &mut ov_buf);
                     self.sync_stash_first_seq_locked(tr);
                     self.psi_overflow_pending.store(true, Ordering::SeqCst);
                     return BlockingOvDrain::StoppedAtDirtyEndSync;
@@ -14818,7 +14994,7 @@ impl CgroupNode {
         if !self.psi_overflow_pending.load(Ordering::Acquire) {
             return BlockingOvDrain::Settled;
         }
-        let ov = {
+        {
             let my_cpu = cpu_local::current_cpu_id() as u32;
             let mut guard = self.io_psi_overflow.lock();
             self.psi_overflow_owner_cpu.store(my_cpu, Ordering::Release);
@@ -14844,12 +15020,14 @@ impl CgroupNode {
             {
                 return BlockingOvDrain::BlockedByProducer;
             }
-            let taken = guard.take();
+            guard.take_into(&mut ov_buf);
             self.psi_overflow_first_seq.store(0, Ordering::SeqCst);
             self.psi_overflow_pending.store(false, Ordering::SeqCst);
-            taken
-        };
-        if let Some((rem, _dirty)) = self.settle_taken_psi_overflow_locked(tr, ov, None) {
+        }
+        if self
+            .settle_taken_psi_overflow_locked(tr, &mut ov_buf, None)
+            .is_some()
+        {
             let my_cpu = cpu_local::current_cpu_id() as u32;
             let mut guard = self.io_psi_overflow.lock();
             self.psi_overflow_owner_cpu.store(my_cpu, Ordering::Release);
@@ -14866,8 +15044,8 @@ impl CgroupNode {
             let inflight = snapshot_inflight_psi_seqs();
             let base_full = self.stats.psi.io.full_total_ns.load(Ordering::Acquire);
             let mirrors = self.stats.psi.io.trigger_mirrors_slice();
-            guard.prepend_unplayed_with_mirrors(
-                rem,
+            guard.prepend_unplayed_from_with_mirrors(
+                &mut ov_buf,
                 pending_lc_min_ts,
                 &inflight,
                 base_full,
@@ -14893,22 +15071,36 @@ impl CgroupNode {
 
     /// Strictly non-blocking softirq drain of coalesced per-node overflow
     /// transitions under an already-held `io_psi_tracker` guard.
-    /// NEVER acquires any blocking lock: uses `try_lock()` to `take()` (~50ns)
+    /// NEVER acquires any blocking lock: uses `try_lock()` to `take_into()` (~50ns)
     /// and if remainder restoration contends on `try_lock()`, stashes the
     /// unplayed remainder losslessly in `tr.stashed_overflow` AND publishes its
     /// exact earliest sequence in `psi_stash_first_seq` (`B15-M3 / A16-M1 / B16-M3 / C16-M4`).
+    #[inline]
     fn try_drain_psi_overflow_nonblocking(
         &self,
         tr: &mut IoPsiStallTracker,
         budget: &mut usize,
     ) -> SoftirqPsiOutcome {
-        if let Some((stash_idx, stashed)) = tr.borrow_take_stashed_overflow() {
-            if stashed.is_active() {
-                if let Some((rem, dirty_end_sync)) =
-                    self.settle_taken_psi_overflow_locked(tr, stashed, Some(budget))
+        if !tr.has_stashed_overflow() && !self.psi_overflow_pending.load(Ordering::Acquire) {
+            return SoftirqPsiOutcome::Settled;
+        }
+        self.try_drain_psi_overflow_nonblocking_slow(tr, budget)
+    }
+
+    #[inline(never)]
+    fn try_drain_psi_overflow_nonblocking_slow(
+        &self,
+        tr: &mut IoPsiStallTracker,
+        budget: &mut usize,
+    ) -> SoftirqPsiOutcome {
+        let mut ov_buf = PsiOverflowState::new();
+        if let Some(stash_idx) = tr.borrow_take_stashed_overflow_into(&mut ov_buf) {
+            if ov_buf.is_active() {
+                if let Some(dirty_end_sync) =
+                    self.settle_taken_psi_overflow_locked(tr, &mut ov_buf, Some(budget))
                 {
                     // Guaranteed lossless restoration into already-owned slot (`A17-M2 / B17-M2 / C17-M6`).
-                    tr.restore_owned_stashed_overflow(stash_idx, rem);
+                    tr.restore_owned_stashed_overflow_from(stash_idx, &mut ov_buf);
                     self.sync_stash_first_seq_locked(tr);
                     self.psi_overflow_pending.store(true, Ordering::SeqCst);
                     return if dirty_end_sync {
@@ -14930,7 +15122,7 @@ impl CgroupNode {
         let Some(reserved_stash) = ReservedPsiStashSlot::claim() else {
             return SoftirqPsiOutcome::RetrySoftirq;
         };
-        let taken = {
+        {
             let Some(mut guard) = self.io_psi_overflow.try_lock() else {
                 return SoftirqPsiOutcome::RetrySoftirq;
             };
@@ -14958,13 +15150,12 @@ impl CgroupNode {
             {
                 return SoftirqPsiOutcome::RetrySoftirq;
             }
-            let t = guard.take();
+            guard.take_into(&mut ov_buf);
             self.psi_overflow_first_seq.store(0, Ordering::SeqCst);
             self.psi_overflow_pending.store(false, Ordering::SeqCst);
-            t
-        };
-        if let Some((rem, dirty_end_sync)) =
-            self.settle_taken_psi_overflow_locked(tr, taken, Some(budget))
+        }
+        if let Some(dirty_end_sync) =
+            self.settle_taken_psi_overflow_locked(tr, &mut ov_buf, Some(budget))
         {
             #[cfg(test)]
             let force_contend = TEST_FORCE_PSI_OVERFLOW_RESTORE_CONTEND.load(Ordering::Acquire);
@@ -14990,8 +15181,8 @@ impl CgroupNode {
                 let inflight = snapshot_inflight_psi_seqs();
                 let base_full = self.stats.psi.io.full_total_ns.load(Ordering::Acquire);
                 let mirrors = self.stats.psi.io.trigger_mirrors_slice();
-                guard.prepend_unplayed_with_mirrors(
-                    rem,
+                guard.prepend_unplayed_from_with_mirrors(
+                    &mut ov_buf,
                     pending_lc_min_ts,
                     &inflight,
                     base_full,
@@ -15020,9 +15211,9 @@ impl CgroupNode {
                 let inflight = snapshot_inflight_psi_seqs();
                 let base_full = self.stats.psi.io.full_total_ns.load(Ordering::Acquire);
                 let mirrors = self.stats.psi.io.trigger_mirrors_slice();
-                tr.install_reserved_stashed_overflow(
+                tr.install_reserved_stashed_overflow_from(
                     reserved_stash,
-                    rem,
+                    &mut ov_buf,
                     pending_lc_min_ts,
                     &inflight,
                     base_full,
@@ -23006,6 +23197,34 @@ fn record_device_io_stat(
     table.overflow.dios = table.overflow.dios.saturating_add(dios);
 }
 
+/// Record completed logical I/O statistics on a single cgroup node.
+#[inline]
+fn record_io_completion_node(cgroup: &CgroupNode, dev: IoDeviceKey, bytes: u64, op: IoDirection) {
+    if bytes == 0 {
+        return;
+    }
+    if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::IO) {
+        match op {
+            IoDirection::Read => {
+                cgroup
+                    .stats
+                    .io_read_bytes
+                    .fetch_add(bytes, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+                cgroup.stats.io_read_ios.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+                record_device_io_stat(cgroup, dev, bytes, 0, 1, 0, 0, 0);
+            }
+            IoDirection::Write => {
+                cgroup
+                    .stats
+                    .io_write_bytes
+                    .fetch_add(bytes, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+                cgroup.stats.io_write_ios.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
+                record_device_io_stat(cgroup, dev, 0, bytes, 0, 1, 0, 0);
+            }
+        }
+    }
+}
+
 /// Record completed logical I/O statistics along an already-pinned ancestor chain
 /// without touching `CGROUP_REGISTRY`.
 fn record_io_completion_chain(
@@ -23018,26 +23237,7 @@ fn record_io_completion_chain(
         return;
     }
     for cgroup in chain.iter() {
-        if cgroup.id == 0 || cgroup.controllers.contains(CgroupControllers::IO) {
-            match op {
-                IoDirection::Read => {
-                    cgroup
-                        .stats
-                        .io_read_bytes
-                        .fetch_add(bytes, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
-                    cgroup.stats.io_read_ios.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
-                    record_device_io_stat(cgroup, dev, bytes, 0, 1, 0, 0, 0);
-                }
-                IoDirection::Write => {
-                    cgroup
-                        .stats
-                        .io_write_bytes
-                        .fetch_add(bytes, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
-                    cgroup.stats.io_write_ios.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (statistics counter)
-                    record_device_io_stat(cgroup, dev, 0, bytes, 0, 1, 0, 0);
-                }
-            }
-        }
+        record_io_completion_node(cgroup, dev, bytes, op);
     }
 }
 
@@ -23064,6 +23264,89 @@ pub fn record_io_discard(cgroup_id: CgroupId, dev: IoDeviceKey, bytes: u64) {
     }
 }
 
+/// Heap-boxed chain + per-level debit payload for [`IoChargeLease`] so holding
+/// or returning an `IoChargeLease` across deep VFS / `io_uring` call stacks
+/// stays compact (40 bytes on stack instead of ~3 KiB).
+struct IoChargeLeaseBoxed {
+    chain: CgroupArcChain,
+    debits: [IoLevelDebit; CGROUP_CHAIN_CAPACITY],
+}
+
+impl IoChargeLeaseBoxed {
+    #[inline(never)]
+    fn try_new_boxed(chain: CgroupArcChain) -> Option<alloc::boxed::Box<Self>> {
+        let mut uninit = alloc::boxed::Box::<Self>::try_new_uninit().ok()?;
+        let ptr = uninit.as_mut_ptr();
+        // SAFETY: Every field of `IoChargeLeaseBoxed` is initialized before `assume_init`,
+        // and all-zero bytes is a valid `IoLevelDebit::default()` representation (8 `u64`s).
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).chain).write(chain);
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*ptr).debits), 0, 1);
+            Some(uninit.assume_init())
+        }
+    }
+}
+
+enum IoChargeLeaseStorage {
+    /// Zero-allocation fast path for unlimited root-cgroup (`id == 0`) I/O.
+    RootUnlimited,
+    /// Full up-to-33-level ancestor chain and per-level debits on heap.
+    Boxed(alloc::boxed::Box<IoChargeLeaseBoxed>),
+}
+
+/// Zero-allocation fast path for root-cgroup (`id == 0`) I/O when no root
+/// aggregate or matching per-device `io.max` limit is active.
+#[inline]
+fn try_fast_root_unlimited_lease(
+    dev: IoDeviceKey,
+    bytes: u64,
+    op: IoDirection,
+    try_lock_only: bool,
+    revalidate_current: bool,
+) -> Result<Option<IoChargeLease>, TryLeaseFailure> {
+    let root = root_cgroup();
+    let guard = if try_lock_only {
+        match root.io_throttle.state.try_lock() {
+            Some(g) => g,
+            None => return Err(TryLeaseFailure::WouldBlock(0)),
+        }
+    } else {
+        root.io_throttle.state.lock()
+    };
+    let agg_limited =
+        guard.aggregate.bps.is_some_and(|v| v > 0) || guard.aggregate.iops.is_some_and(|v| v > 0);
+    if agg_limited {
+        return Ok(None);
+    }
+    if dev != IoDeviceKey::WILDCARD {
+        if let Some(entry) = guard.devices.as_slice().iter().find(|e| e.dev == dev) {
+            let db = match op {
+                IoDirection::Read => &entry.read,
+                IoDirection::Write => &entry.write,
+            };
+            if db.bps.is_some_and(|v| v > 0) || db.iops.is_some_and(|v| v > 0) {
+                return Ok(None);
+            }
+        }
+    }
+    if revalidate_current {
+        match crate::process::try_current_authoritative_io_cgroup_id() {
+            Some(0) => {}
+            Some(_) => return Err(TryLeaseFailure::Migrated),
+            None => return Err(TryLeaseFailure::WouldBlock(0)),
+        }
+    }
+    drop(guard);
+    Ok(Some(IoChargeLease {
+        origin_id: 0,
+        dev,
+        storage: IoChargeLeaseStorage::RootUnlimited,
+        reserved_bytes: bytes,
+        op,
+        settled: false,
+    }))
+}
+
 /// RAII cgroup I/O charge lease holding strong references to the exact pinned
 /// ancestor chain and per-level debits from admission through completion.
 ///
@@ -23079,8 +23362,7 @@ pub fn record_io_discard(cgroup_id: CgroupId, dev: IoDeviceKey, bytes: u64) {
 pub struct IoChargeLease {
     origin_id: CgroupId,
     dev: IoDeviceKey,
-    chain: CgroupArcChain,
-    debits: [IoLevelDebit; CGROUP_CHAIN_CAPACITY],
+    storage: IoChargeLeaseStorage,
     reserved_bytes: u64,
     op: IoDirection,
     settled: bool,
@@ -23114,21 +23396,31 @@ impl IoChargeLease {
             return;
         }
         self.settled = true;
-        if actual_bytes < self.reserved_bytes {
-            let unused_bytes = self.reserved_bytes - actual_bytes;
-            let refund_iops = if actual_bytes == 0 { 1 } else { 0 };
-            refund_io_debits(
-                &self.chain,
-                self.dev,
-                self.op,
-                &self.debits,
-                unused_bytes,
-                refund_iops,
-                now_ns,
-            );
-        }
-        if actual_bytes > 0 {
-            record_io_completion_chain(&self.chain, self.dev, actual_bytes, self.op);
+        match &self.storage {
+            IoChargeLeaseStorage::RootUnlimited => {
+                if actual_bytes > 0 {
+                    let root = root_cgroup();
+                    record_io_completion_node(&root, self.dev, actual_bytes, self.op);
+                }
+            }
+            IoChargeLeaseStorage::Boxed(b) => {
+                if actual_bytes < self.reserved_bytes {
+                    let unused_bytes = self.reserved_bytes - actual_bytes;
+                    let refund_iops = if actual_bytes == 0 { 1 } else { 0 };
+                    refund_io_debits(
+                        &b.chain,
+                        self.dev,
+                        self.op,
+                        &b.debits,
+                        unused_bytes,
+                        refund_iops,
+                        now_ns,
+                    );
+                }
+                if actual_bytes > 0 {
+                    record_io_completion_chain(&b.chain, self.dev, actual_bytes, self.op);
+                }
+            }
         }
     }
 
@@ -23139,15 +23431,17 @@ impl IoChargeLease {
             return;
         }
         self.settled = true;
-        refund_io_debits(
-            &self.chain,
-            self.dev,
-            self.op,
-            &self.debits,
-            self.reserved_bytes,
-            1,
-            now_ns,
-        );
+        if let IoChargeLeaseStorage::Boxed(b) = &self.storage {
+            refund_io_debits(
+                &b.chain,
+                self.dev,
+                self.op,
+                &b.debits,
+                self.reserved_bytes,
+                1,
+                now_ns,
+            );
+        }
     }
 
     /// Settle this lease with the actual number of bytes transferred by the
@@ -23300,78 +23594,83 @@ pub fn try_acquire_io_lease_nonblocking_for_device(
     if bytes == 0 {
         return None;
     }
+    if cgroup_id == 0 {
+        if let Ok(Some(lease)) = try_fast_root_unlimited_lease(dev, bytes, op, false, false) {
+            return Some(lease);
+        }
+    }
     let origin = lookup_cgroup(cgroup_id)?;
     let chain = collect_io_chain_to_root(&origin).ok()?;
+    let mut lease_box = IoChargeLeaseBoxed::try_new_boxed(chain)?;
     let now_ns = io_throttle_now_ns();
-    let mut guards = lock_io_chain_root_to_leaf(&chain);
-    let mut debits = [IoLevelDebit::default(); CGROUP_CHAIN_CAPACITY];
+    {
+        let mut guards = lock_io_chain_root_to_leaf(&lease_box.chain);
 
-    let bucket_ready = |bucket: &mut IoBucketState| -> bool {
-        bucket.refill(now_ns);
-        if let Some(bps) = bucket.bps.filter(|&v| v > 0) {
-            if bytes > IoBucketState::byte_burst_cap(bps)
-                || bucket.has_waiters()
-                || bucket.byte_tokens < bytes
+        let bucket_ready = |bucket: &mut IoBucketState| -> bool {
+            bucket.refill(now_ns);
+            if let Some(bps) = bucket.bps.filter(|&v| v > 0) {
+                if bytes > IoBucketState::byte_burst_cap(bps)
+                    || bucket.has_waiters()
+                    || bucket.byte_tokens < bytes
+                {
+                    return false;
+                }
+            }
+            if bucket.iops.is_some_and(|v| v > 0)
+                && (bucket.has_iops_waiters() || bucket.iops_tokens == 0)
             {
                 return false;
             }
-        }
-        if bucket.iops.is_some_and(|v| v > 0)
-            && (bucket.has_iops_waiters() || bucket.iops_tokens == 0)
-        {
-            return false;
-        }
-        true
-    };
+            true
+        };
 
-    for index in (0..chain.len).rev() {
-        let inner = guards[index].as_deref_mut()?;
-        let (agg, dev_b) = inner.both_buckets_mut(dev, op);
-        if !bucket_ready(agg) {
-            return None;
-        }
-        if let Some(db) = dev_b {
-            if !bucket_ready(db) {
+        for index in (0..lease_box.chain.len).rev() {
+            let inner = guards[index].as_deref_mut()?;
+            let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+            if !bucket_ready(agg) {
                 return None;
             }
+            if let Some(db) = dev_b {
+                if !bucket_ready(db) {
+                    return None;
+                }
+            }
         }
-    }
 
-    for index in (0..chain.len).rev() {
-        let Some(inner) = guards[index].as_deref_mut() else {
-            continue;
-        };
-        let (agg, dev_b) = inner.both_buckets_mut(dev, op);
-        if agg.bps.is_some_and(|v| v > 0) {
-            agg.byte_tokens = agg.byte_tokens.saturating_sub(bytes);
-            debits[index].byte_debit = bytes;
-            debits[index].byte_gen = agg.byte_gen;
-        }
-        if agg.iops.is_some_and(|v| v > 0) {
-            agg.iops_tokens = agg.iops_tokens.saturating_sub(1);
-            debits[index].iops_debit = 1;
-            debits[index].iops_gen = agg.iops_gen;
-        }
-        if let Some(db) = dev_b {
-            if db.bps.is_some_and(|v| v > 0) {
-                db.byte_tokens = db.byte_tokens.saturating_sub(bytes);
-                debits[index].dev_byte_debit = bytes;
-                debits[index].dev_byte_gen = db.byte_gen;
+        for index in (0..lease_box.chain.len).rev() {
+            let Some(inner) = guards[index].as_deref_mut() else {
+                continue;
+            };
+            let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+            if agg.bps.is_some_and(|v| v > 0) {
+                agg.byte_tokens = agg.byte_tokens.saturating_sub(bytes);
+                lease_box.debits[index].byte_debit = bytes;
+                lease_box.debits[index].byte_gen = agg.byte_gen;
             }
-            if db.iops.is_some_and(|v| v > 0) {
-                db.iops_tokens = db.iops_tokens.saturating_sub(1);
-                debits[index].dev_iops_debit = 1;
-                debits[index].dev_iops_gen = db.iops_gen;
+            if agg.iops.is_some_and(|v| v > 0) {
+                agg.iops_tokens = agg.iops_tokens.saturating_sub(1);
+                lease_box.debits[index].iops_debit = 1;
+                lease_box.debits[index].iops_gen = agg.iops_gen;
+            }
+            if let Some(db) = dev_b {
+                if db.bps.is_some_and(|v| v > 0) {
+                    db.byte_tokens = db.byte_tokens.saturating_sub(bytes);
+                    lease_box.debits[index].dev_byte_debit = bytes;
+                    lease_box.debits[index].dev_byte_gen = db.byte_gen;
+                }
+                if db.iops.is_some_and(|v| v > 0) {
+                    db.iops_tokens = db.iops_tokens.saturating_sub(1);
+                    lease_box.debits[index].dev_iops_debit = 1;
+                    lease_box.debits[index].dev_iops_gen = db.iops_gen;
+                }
             }
         }
     }
-    drop(guards);
 
     Some(IoChargeLease {
         origin_id: origin.id,
         dev,
-        chain,
-        debits,
+        storage: IoChargeLeaseStorage::Boxed(lease_box),
         reserved_bytes: bytes,
         op,
         settled: false,
@@ -24112,8 +24411,9 @@ struct PartialIoReservation {
     /// disabled intermediate nodes) so PSI settlement never loses surviving
     /// ancestors if an intermediate cgroup is deleted while parked.
     psi_ancestry: CgroupArcChain,
-    chain: CgroupArcChain,
-    debits: [IoLevelDebit; CGROUP_CHAIN_CAPACITY],
+    /// Heap-boxed IO ancestor chain + per-level debits, transferred directly into
+    /// `IoChargeLease` upon admission with zero extra allocation or stack copy.
+    lease: Option<alloc::boxed::Box<IoChargeLeaseBoxed>>,
     /// Snapshot of every participating level's `(agg_byte_gen, dev_byte_gen)`
     /// (including unlimited ancestors) captured before bytes are reserved so
     /// enabling a previously unlimited ancestor or device limit mid-reservation
@@ -24126,38 +24426,46 @@ struct PartialIoReservation {
 }
 
 impl PartialIoReservation {
-    fn new(
+    #[inline(never)]
+    fn try_new_boxed(
         origin_id: CgroupId,
         dev: IoDeviceKey,
         op: IoDirection,
         chain: CgroupArcChain,
         psi_ancestry: CgroupArcChain,
         waiter_id: u64,
-    ) -> Self {
-        Self {
-            origin_id,
-            dev,
-            op,
-            psi_ancestry,
-            chain,
-            debits: [IoLevelDebit::default(); CGROUP_CHAIN_CAPACITY],
-            initial_byte_gens: [(0, 0); CGROUP_CHAIN_CAPACITY],
-            gens_captured: false,
-            reserved_bytes: 0,
-            waiter_id,
-            settled: false,
+    ) -> Option<alloc::boxed::Box<Self>> {
+        let lease = IoChargeLeaseBoxed::try_new_boxed(chain)?;
+        let mut uninit = alloc::boxed::Box::<Self>::try_new_uninit().ok()?;
+        let ptr = uninit.as_mut_ptr();
+        // SAFETY: Every field of `PartialIoReservation` is initialized before `assume_init`,
+        // and all-zero bytes is valid for `[(u64, u64); CGROUP_CHAIN_CAPACITY]`.
+        unsafe {
+            core::ptr::addr_of_mut!((*ptr).origin_id).write(origin_id);
+            core::ptr::addr_of_mut!((*ptr).dev).write(dev);
+            core::ptr::addr_of_mut!((*ptr).op).write(op);
+            core::ptr::addr_of_mut!((*ptr).psi_ancestry).write(psi_ancestry);
+            core::ptr::addr_of_mut!((*ptr).lease).write(Some(lease));
+            core::ptr::write_bytes(core::ptr::addr_of_mut!((*ptr).initial_byte_gens), 0, 1);
+            core::ptr::addr_of_mut!((*ptr).gens_captured).write(false);
+            core::ptr::addr_of_mut!((*ptr).reserved_bytes).write(0);
+            core::ptr::addr_of_mut!((*ptr).waiter_id).write(waiter_id);
+            core::ptr::addr_of_mut!((*ptr).settled).write(false);
+            Some(uninit.assume_init())
         }
     }
 
-    fn into_lease(mut self, total_bytes: u64) -> IoChargeLease {
+    fn into_lease(mut self: alloc::boxed::Box<Self>, total_bytes: u64) -> IoChargeLease {
         self.settled = true;
-        clear_io_priority_waiter(&self.chain, self.waiter_id);
-        let chain = core::mem::replace(&mut self.chain, CgroupArcChain::empty());
+        let lease_box = self
+            .lease
+            .take()
+            .expect("partial reservation lease present");
+        clear_io_priority_waiter(&lease_box.chain, self.waiter_id);
         IoChargeLease {
             origin_id: self.origin_id,
             dev: self.dev,
-            chain,
-            debits: self.debits,
+            storage: IoChargeLeaseStorage::Boxed(lease_box),
             reserved_bytes: total_bytes,
             op: self.op,
             settled: false,
@@ -24167,18 +24475,20 @@ impl PartialIoReservation {
     fn cancel_at(&mut self, now_ns: u64) {
         if !self.settled {
             self.settled = true;
-            clear_io_priority_waiter(&self.chain, self.waiter_id);
-            if self.reserved_bytes > 0 {
-                refund_io_debits(
-                    &self.chain,
-                    self.dev,
-                    self.op,
-                    &self.debits,
-                    self.reserved_bytes,
-                    0,
-                    now_ns,
-                );
-                self.reserved_bytes = 0;
+            if let Some(ref lease_box) = self.lease {
+                clear_io_priority_waiter(&lease_box.chain, self.waiter_id);
+                if self.reserved_bytes > 0 {
+                    refund_io_debits(
+                        &lease_box.chain,
+                        self.dev,
+                        self.op,
+                        &lease_box.debits,
+                        self.reserved_bytes,
+                        0,
+                        now_ns,
+                    );
+                    self.reserved_bytes = 0;
+                }
             }
         }
     }
@@ -24224,7 +24534,7 @@ pub struct AsyncIoReservation {
     bytes: u64,
     op: IoDirection,
     dev: IoDeviceKey,
-    partial: Option<PartialIoReservation>,
+    partial: Option<alloc::boxed::Box<PartialIoReservation>>,
     waiter_id: u64,
     /// Unified monotonic FIFO priority ticket shared by BOTH byte and IOPS
     /// waiter queues across the entire hierarchy. Rotating this single ticket
@@ -24239,6 +24549,27 @@ pub struct AsyncIoReservation {
 }
 
 impl AsyncIoReservation {
+    /// Worst-case heap admission bytes for a parked `AsyncIoReservation`
+    /// including its lazily boxed `PartialIoReservation` and `IoChargeLeaseBoxed`.
+    pub fn parked_heap_charge_bytes() -> Option<usize> {
+        let a = mm::heap_admission::allocation_charge_bytes(
+            core::mem::size_of::<Self>(),
+            core::mem::align_of::<Self>(),
+        )
+        .ok()?;
+        let b = mm::heap_admission::allocation_charge_bytes(
+            core::mem::size_of::<PartialIoReservation>(),
+            core::mem::align_of::<PartialIoReservation>(),
+        )
+        .ok()?;
+        let c = mm::heap_admission::allocation_charge_bytes(
+            core::mem::size_of::<IoChargeLeaseBoxed>(),
+            core::mem::align_of::<IoChargeLeaseBoxed>(),
+        )
+        .ok()?;
+        a.checked_add(b)?.checked_add(c)
+    }
+
     /// Create a fresh reservation for `bytes` in direction `op` on `dev`.
     pub fn new_for_device(bytes: u64, op: IoDirection, dev: IoDeviceKey) -> Self {
         let waiter_id = NEXT_IO_WAITER_ID.fetch_add(1, Ordering::Relaxed); // lint-fetch-add: allow (monotonic waiter ID)
@@ -24458,7 +24789,9 @@ impl AsyncIoReservation {
     /// already-reserved bytes (e.g. before entering a potentially indefinite ptrace stop).
     pub fn release_waiter_turns(&self) {
         if let Some(ref p) = self.partial {
-            clear_io_priority_waiter(&p.chain, p.waiter_id);
+            if let Some(ref lease_box) = p.lease {
+                clear_io_priority_waiter(&lease_box.chain, p.waiter_id);
+            }
         }
     }
 
@@ -24492,6 +24825,20 @@ impl AsyncIoReservation {
     /// participating ancestor's `byte_gen` changed (including enabling a
     /// previously unlimited ancestor or per-device rule).
     pub fn try_advance_at(&mut self, cgid: CgroupId, now_ns: u64) -> AsyncIoStep {
+        // Zero-allocation fast path for unlimited root-cgroup (`id == 0`) I/O
+        // kept out of the slow-path stack frame so hot disk reads/writes stay tiny.
+        if cgid == 0 && self.partial.is_none() {
+            if let Ok(Some(lease)) =
+                try_fast_root_unlimited_lease(self.dev, self.bytes, self.op, false, false)
+            {
+                return AsyncIoStep::Admitted(lease);
+            }
+        }
+        self.try_advance_at_slow(cgid, now_ns)
+    }
+
+    #[inline(never)]
+    fn try_advance_at_slow(&mut self, cgid: CgroupId, now_ns: u64) -> AsyncIoStep {
         // Bound same-timestamp restart loops (e.g. concurrent limit reconfig storms).
         for _ in 0..4 {
             if self.partial.as_ref().is_some_and(|p| p.origin_id != cgid) {
@@ -24502,6 +24849,13 @@ impl AsyncIoReservation {
             }
 
             if self.partial.is_none() {
+                if cgid == 0 {
+                    if let Ok(Some(lease)) =
+                        try_fast_root_unlimited_lease(self.dev, self.bytes, self.op, false, false)
+                    {
+                        return AsyncIoStep::Admitted(lease);
+                    }
+                }
                 let origin = if cgid == 0 {
                     root_cgroup()
                 } else {
@@ -24513,20 +24867,27 @@ impl AsyncIoReservation {
                 let Ok((chain, psi_ancestry)) = collect_io_and_psi_chains_to_root(&origin) else {
                     return AsyncIoStep::OriginMissing;
                 };
-                self.partial = Some(PartialIoReservation::new(
+                let Some(boxed) = PartialIoReservation::try_new_boxed(
                     origin.id,
                     self.dev,
                     self.op,
                     chain,
                     psi_ancestry,
                     self.waiter_id,
-                ));
+                ) else {
+                    return AsyncIoStep::OriginMissing;
+                };
+                self.partial = Some(boxed);
             }
 
             let res = self
                 .partial
-                .as_mut()
+                .as_deref_mut()
                 .expect("partial reservation initialized");
+            let lease_box = res
+                .lease
+                .as_deref_mut()
+                .expect("partial reservation lease initialized");
             let waiter_id = self.waiter_id;
             let mut turn_ticket = self.turn_ticket;
             let bytes = self.bytes;
@@ -24538,7 +24899,7 @@ impl AsyncIoReservation {
             let mut throttled_level_mask: u64 = 0;
 
             {
-                let mut guards = lock_io_chain_root_to_leaf(&res.chain);
+                let mut guards = lock_io_chain_root_to_leaf(&lease_box.chain);
 
                 let mut any_limited = false;
                 let mut any_bps_limited = false;
@@ -24551,7 +24912,7 @@ impl AsyncIoReservation {
                 let mut agg_fifo_blocked_mask: u64 = 0;
                 let mut dev_fifo_blocked_mask: u64 = 0;
 
-                for index in (0..res.chain.len).rev() {
+                for index in (0..lease_box.chain.len).rev() {
                     let Some(inner) = guards[index].as_deref_mut() else {
                         continue;
                     };
@@ -24567,10 +24928,10 @@ impl AsyncIoReservation {
                     if !res.gens_captured || res.reserved_bytes == 0 {
                         res.initial_byte_gens[index] = (agg.byte_gen, cur_dev_gen);
                     } else if res.initial_byte_gens[index] != (agg.byte_gen, cur_dev_gen)
-                        || (res.debits[index].byte_debit > 0
-                            && res.debits[index].byte_gen != agg.byte_gen)
-                        || (res.debits[index].dev_byte_debit > 0
-                            && res.debits[index].dev_byte_gen != cur_dev_gen)
+                        || (lease_box.debits[index].byte_debit > 0
+                            && lease_box.debits[index].byte_gen != agg.byte_gen)
+                        || (lease_box.debits[index].dev_byte_debit > 0
+                            && lease_box.debits[index].dev_byte_gen != cur_dev_gen)
                     {
                         // Any participating level (including a previously unlimited
                         // ancestor or per-device rule) changed byte epoch while bytes
@@ -24617,7 +24978,7 @@ impl AsyncIoReservation {
                 if !restart_for_gen_change {
                     res.gens_captured = true;
                     if !any_limited || bytes == 0 {
-                        for index in (0..res.chain.len).rev() {
+                        for index in (0..lease_box.chain.len).rev() {
                             if let Some(inner) = guards[index].as_deref_mut() {
                                 inner.aggregate.remove_all_waiters(waiter_id);
                                 if let Some(db) = inner.device_bucket_mut(dev, op) {
@@ -24632,7 +24993,7 @@ impl AsyncIoReservation {
 
                         // Case 1: Fast path — remaining bytes AND 1 IOPS ready right now.
                         if all_bytes_ready && all_iops_ready {
-                            for index in (0..res.chain.len).rev() {
+                            for index in (0..lease_box.chain.len).rev() {
                                 let Some(inner) = guards[index].as_deref_mut() else {
                                     continue;
                                 };
@@ -24640,28 +25001,30 @@ impl AsyncIoReservation {
                                 agg.remove_all_waiters(waiter_id);
                                 if agg.bps.is_some_and(|v| v > 0) && remaining > 0 {
                                     agg.byte_tokens = agg.byte_tokens.saturating_sub(remaining);
-                                    res.debits[index].byte_debit =
-                                        res.debits[index].byte_debit.saturating_add(remaining);
-                                    res.debits[index].byte_gen = agg.byte_gen;
+                                    lease_box.debits[index].byte_debit = lease_box.debits[index]
+                                        .byte_debit
+                                        .saturating_add(remaining);
+                                    lease_box.debits[index].byte_gen = agg.byte_gen;
                                 }
                                 if agg.iops.is_some_and(|v| v > 0) {
                                     agg.iops_tokens = agg.iops_tokens.saturating_sub(1);
-                                    res.debits[index].iops_debit = 1;
-                                    res.debits[index].iops_gen = agg.iops_gen;
+                                    lease_box.debits[index].iops_debit = 1;
+                                    lease_box.debits[index].iops_gen = agg.iops_gen;
                                 }
                                 if let Some(db) = dev_b {
                                     db.remove_all_waiters(waiter_id);
                                     if db.bps.is_some_and(|v| v > 0) && remaining > 0 {
                                         db.byte_tokens = db.byte_tokens.saturating_sub(remaining);
-                                        res.debits[index].dev_byte_debit = res.debits[index]
+                                        lease_box.debits[index].dev_byte_debit = lease_box.debits
+                                            [index]
                                             .dev_byte_debit
                                             .saturating_add(remaining);
-                                        res.debits[index].dev_byte_gen = db.byte_gen;
+                                        lease_box.debits[index].dev_byte_gen = db.byte_gen;
                                     }
                                     if db.iops.is_some_and(|v| v > 0) {
                                         db.iops_tokens = db.iops_tokens.saturating_sub(1);
-                                        res.debits[index].dev_iops_debit = 1;
-                                        res.debits[index].dev_iops_gen = db.iops_gen;
+                                        lease_box.debits[index].dev_iops_debit = 1;
+                                        lease_box.debits[index].dev_iops_gen = db.iops_gen;
                                     }
                                 }
                             }
@@ -24684,15 +25047,15 @@ impl AsyncIoReservation {
                             } else {
                                 0
                             };
-                            for index in (0..res.chain.len).rev() {
+                            for index in (0..lease_box.chain.len).rev() {
                                 let Some(inner) = guards[index].as_deref_mut() else {
                                     continue;
                                 };
                                 let (agg, dev_b) = inner.both_buckets_mut(dev, op);
-                                if refund_prev > 0 && res.debits[index].byte_debit > 0 {
-                                    let r = res.debits[index].byte_debit.min(refund_prev);
-                                    agg.refund_bytes(r, res.debits[index].byte_gen, now_ns);
-                                    res.debits[index].byte_debit = 0;
+                                if refund_prev > 0 && lease_box.debits[index].byte_debit > 0 {
+                                    let r = lease_box.debits[index].byte_debit.min(refund_prev);
+                                    agg.refund_bytes(r, lease_box.debits[index].byte_gen, now_ns);
+                                    lease_box.debits[index].byte_debit = 0;
                                 }
                                 let mut level_throttled = false;
                                 if let Some(iops) = agg.iops.filter(|&v| v > 0) {
@@ -24720,10 +25083,16 @@ impl AsyncIoReservation {
                                     }
                                 }
                                 if let Some(db) = dev_b {
-                                    if refund_prev > 0 && res.debits[index].dev_byte_debit > 0 {
-                                        let r = res.debits[index].dev_byte_debit.min(refund_prev);
-                                        db.refund_bytes(r, res.debits[index].dev_byte_gen, now_ns);
-                                        res.debits[index].dev_byte_debit = 0;
+                                    if refund_prev > 0 && lease_box.debits[index].dev_byte_debit > 0
+                                    {
+                                        let r =
+                                            lease_box.debits[index].dev_byte_debit.min(refund_prev);
+                                        db.refund_bytes(
+                                            r,
+                                            lease_box.debits[index].dev_byte_gen,
+                                            now_ns,
+                                        );
+                                        lease_box.debits[index].dev_byte_debit = 0;
                                     }
                                     if let Some(iops) = db.iops.filter(|&v| v > 0) {
                                         if db.iops_tokens == 0
@@ -24757,7 +25126,7 @@ impl AsyncIoReservation {
                             let byte_waiter_expires = wait_until
                                 .max(now_ns.saturating_add(1_000))
                                 .saturating_add(IO_PRIORITY_WAITER_TTL_NS);
-                            for index in (0..res.chain.len).rev() {
+                            for index in (0..lease_box.chain.len).rev() {
                                 let Some(inner) = guards[index].as_deref_mut() else {
                                     continue;
                                 };
@@ -24797,25 +25166,30 @@ impl AsyncIoReservation {
                             if !allow_incremental_byte_debit && res.reserved_bytes > 0 {
                                 let prev = res.reserved_bytes;
                                 res.reserved_bytes = 0;
-                                for index in (0..res.chain.len).rev() {
+                                for index in (0..lease_box.chain.len).rev() {
                                     let Some(inner) = guards[index].as_deref_mut() else {
                                         continue;
                                     };
                                     let (agg, dev_b) = inner.both_buckets_mut(dev, op);
-                                    if res.debits[index].byte_debit > 0 {
-                                        let r = res.debits[index].byte_debit.min(prev);
-                                        agg.refund_bytes(r, res.debits[index].byte_gen, now_ns);
-                                        res.debits[index].byte_debit = 0;
+                                    if lease_box.debits[index].byte_debit > 0 {
+                                        let r = lease_box.debits[index].byte_debit.min(prev);
+                                        agg.refund_bytes(
+                                            r,
+                                            lease_box.debits[index].byte_gen,
+                                            now_ns,
+                                        );
+                                        lease_box.debits[index].byte_debit = 0;
                                     }
                                     if let Some(db) = dev_b {
-                                        if res.debits[index].dev_byte_debit > 0 {
-                                            let r = res.debits[index].dev_byte_debit.min(prev);
+                                        if lease_box.debits[index].dev_byte_debit > 0 {
+                                            let r =
+                                                lease_box.debits[index].dev_byte_debit.min(prev);
                                             db.refund_bytes(
                                                 r,
-                                                res.debits[index].dev_byte_gen,
+                                                lease_box.debits[index].dev_byte_gen,
                                                 now_ns,
                                             );
-                                            res.debits[index].dev_byte_debit = 0;
+                                            lease_box.debits[index].dev_byte_debit = 0;
                                         }
                                     }
                                 }
@@ -24827,24 +25201,25 @@ impl AsyncIoReservation {
                                 && min_avail_bytes > 0
                             {
                                 let take = remaining.min(min_avail_bytes);
-                                for index in (0..res.chain.len).rev() {
+                                for index in (0..lease_box.chain.len).rev() {
                                     let Some(inner) = guards[index].as_deref_mut() else {
                                         continue;
                                     };
                                     let (agg, dev_b) = inner.both_buckets_mut(dev, op);
                                     if agg.bps.is_some_and(|v| v > 0) {
                                         agg.byte_tokens = agg.byte_tokens.saturating_sub(take);
-                                        res.debits[index].byte_debit =
-                                            res.debits[index].byte_debit.saturating_add(take);
-                                        res.debits[index].byte_gen = agg.byte_gen;
+                                        lease_box.debits[index].byte_debit =
+                                            lease_box.debits[index].byte_debit.saturating_add(take);
+                                        lease_box.debits[index].byte_gen = agg.byte_gen;
                                     }
                                     if let Some(db) = dev_b {
                                         if db.bps.is_some_and(|v| v > 0) {
                                             db.byte_tokens = db.byte_tokens.saturating_sub(take);
-                                            res.debits[index].dev_byte_debit = res.debits[index]
+                                            lease_box.debits[index].dev_byte_debit = lease_box
+                                                .debits[index]
                                                 .dev_byte_debit
                                                 .saturating_add(take);
-                                            res.debits[index].dev_byte_gen = db.byte_gen;
+                                            lease_box.debits[index].dev_byte_gen = db.byte_gen;
                                         }
                                     }
                                 }
@@ -24854,7 +25229,7 @@ impl AsyncIoReservation {
                             }
 
                             if remaining == 0 && all_iops_ready {
-                                for index in (0..res.chain.len).rev() {
+                                for index in (0..lease_box.chain.len).rev() {
                                     let Some(inner) = guards[index].as_deref_mut() else {
                                         continue;
                                     };
@@ -24862,15 +25237,15 @@ impl AsyncIoReservation {
                                     agg.remove_all_waiters(waiter_id);
                                     if agg.iops.is_some_and(|v| v > 0) {
                                         agg.iops_tokens = agg.iops_tokens.saturating_sub(1);
-                                        res.debits[index].iops_debit = 1;
-                                        res.debits[index].iops_gen = agg.iops_gen;
+                                        lease_box.debits[index].iops_debit = 1;
+                                        lease_box.debits[index].iops_gen = agg.iops_gen;
                                     }
                                     if let Some(db) = dev_b {
                                         db.remove_all_waiters(waiter_id);
                                         if db.iops.is_some_and(|v| v > 0) {
                                             db.iops_tokens = db.iops_tokens.saturating_sub(1);
-                                            res.debits[index].dev_iops_debit = 1;
-                                            res.debits[index].dev_iops_gen = db.iops_gen;
+                                            lease_box.debits[index].dev_iops_debit = 1;
+                                            lease_box.debits[index].dev_iops_gen = db.iops_gen;
                                         }
                                     }
                                 }
@@ -24899,7 +25274,7 @@ impl AsyncIoReservation {
                                 let mut agg_one_byte_wait = [0u64; CGROUP_CHAIN_CAPACITY];
                                 let mut dev_one_byte_wait = [0u64; CGROUP_CHAIN_CAPACITY];
                                 let mut highest_bps_blocked: Option<usize> = None;
-                                for index in (0..res.chain.len).rev() {
+                                for index in (0..lease_box.chain.len).rev() {
                                     if let Some(inner) = guards[index].as_deref() {
                                         let mut level_bps_blocked = ((agg_fifo_blocked_mask
                                             | dev_fifo_blocked_mask)
@@ -24942,7 +25317,7 @@ impl AsyncIoReservation {
                                         }
                                     }
                                 }
-                                for index in (0..res.chain.len).rev() {
+                                for index in (0..lease_box.chain.len).rev() {
                                     let Some(inner) = guards[index].as_deref_mut() else {
                                         continue;
                                     };
@@ -25034,7 +25409,7 @@ impl AsyncIoReservation {
                                                 agg_one_byte_wait[index]
                                             };
                                             let mut other_max_one_byte_wait = 0u64;
-                                            for j in 0..res.chain.len {
+                                            for j in 0..lease_box.chain.len {
                                                 if j != index || is_dev {
                                                     other_max_one_byte_wait =
                                                         other_max_one_byte_wait
@@ -25146,7 +25521,7 @@ impl AsyncIoReservation {
                                 }
                             } else {
                                 // All bytes reserved (`remaining == 0`), waiting only for final IOPS.
-                                for index in (0..res.chain.len).rev() {
+                                for index in (0..lease_box.chain.len).rev() {
                                     let Some(inner) = guards[index].as_deref_mut() else {
                                         continue;
                                     };
@@ -25202,7 +25577,7 @@ impl AsyncIoReservation {
                 while mask != 0 {
                     let index = mask.trailing_zeros() as usize;
                     mask &= mask - 1;
-                    if let Some(cg) = res.chain.get(index) {
+                    if let Some(cg) = lease_box.chain.get(index) {
                         self.counted_throttle_cgroups.note_unique(cg);
                     }
                 }
@@ -25253,6 +25628,7 @@ impl Drop for AsyncIoReservation {
 ///   and charges IO PSI using actual measured monotonic stall time.
 /// - Returns `Err(IoThrottleStatus::WouldBlock)` (cancelling/refunding any
 ///   partial reservation) whenever `can_sleep_fn()` is false.
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn acquire_io_lease_inner_with_ptrace<FCgid, FNow, FFatal, FPtrace, FCanSleep, FSleep>(
     bytes: u64,
@@ -25434,6 +25810,16 @@ fn try_acquire_io_lease_trylock_for_device(
     if bytes == 0 {
         return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
     }
+    if cgroup_id == 0 {
+        match try_fast_root_unlimited_lease(dev, bytes, op, true, revalidate_current) {
+            Ok(Some(lease)) => return Ok(lease),
+            Ok(None) => {}
+            Err(TryLeaseFailure::Migrated) => return Err(TryLeaseFailure::Migrated),
+            Err(TryLeaseFailure::WouldBlock(_)) => {
+                return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
+            }
+        }
+    }
     let origin = match try_lookup_cgroup_status(cgroup_id) {
         TryLookupCgroup::Found(cg) => cg,
         TryLookupCgroup::NotFound | TryLookupCgroup::Contended => {
@@ -25443,113 +25829,115 @@ fn try_acquire_io_lease_trylock_for_device(
     let Ok(chain) = collect_io_chain_to_root(&origin) else {
         return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
     };
-    let Some(mut guards) = try_lock_io_chain_root_to_leaf(&chain) else {
+    let Some(mut lease_box) = IoChargeLeaseBoxed::try_new_boxed(chain) else {
         return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
     };
-    let mut debits = [IoLevelDebit::default(); CGROUP_CHAIN_CAPACITY];
-    let mut max_wait_until: Option<u64> = None;
-
-    let mut check_bucket = |bucket: &mut IoBucketState| -> bool {
-        bucket.refill(now_ns);
-        let mut ready = true;
-        if let Some(bps) = bucket.bps.filter(|&v| v > 0) {
-            if bytes > IoBucketState::byte_burst_cap(bps)
-                || bucket.has_waiters()
-                || bucket.byte_tokens < bytes
-            {
-                let mut until = bucket.byte_wait_until(bps, bytes, now_ns);
-                if until <= now_ns {
-                    // Waiter priority contention with full tokens: enforce a
-                    // non-zero future retry deadline matching the blocking path.
-                    until = now_ns.saturating_add(1_000_000);
-                }
-                max_wait_until = Some(max_wait_until.map_or(until, |cur| cur.max(until)));
-                ready = false;
-            }
-        }
-        if let Some(iops) = bucket.iops.filter(|&v| v > 0) {
-            if bucket.has_iops_waiters() || bucket.iops_tokens == 0 {
-                let mut until = bucket.iops_wait_until(iops, now_ns);
-                if until <= now_ns {
-                    until = now_ns.saturating_add(1_000_000);
-                }
-                max_wait_until = Some(max_wait_until.map_or(until, |cur| cur.max(until)));
-                ready = false;
-            }
-        }
-        ready
-    };
-
-    let mut all_ready = true;
-    for index in (0..chain.len).rev() {
-        let Some(inner) = guards[index].as_deref_mut() else {
+    {
+        let Some(mut guards) = try_lock_io_chain_root_to_leaf(&lease_box.chain) else {
             return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
         };
-        let (agg, dev_b) = inner.both_buckets_mut(dev, op);
-        if !check_bucket(agg) {
-            all_ready = false;
-        }
-        if let Some(db) = dev_b {
-            if !check_bucket(db) {
+        let mut max_wait_until: Option<u64> = None;
+
+        let mut check_bucket = |bucket: &mut IoBucketState| -> bool {
+            bucket.refill(now_ns);
+            let mut ready = true;
+            if let Some(bps) = bucket.bps.filter(|&v| v > 0) {
+                if bytes > IoBucketState::byte_burst_cap(bps)
+                    || bucket.has_waiters()
+                    || bucket.byte_tokens < bytes
+                {
+                    let mut until = bucket.byte_wait_until(bps, bytes, now_ns);
+                    if until <= now_ns {
+                        // Waiter priority contention with full tokens: enforce a
+                        // non-zero future retry deadline matching the blocking path.
+                        until = now_ns.saturating_add(1_000_000);
+                    }
+                    max_wait_until = Some(max_wait_until.map_or(until, |cur| cur.max(until)));
+                    ready = false;
+                }
+            }
+            if let Some(iops) = bucket.iops.filter(|&v| v > 0) {
+                if bucket.has_iops_waiters() || bucket.iops_tokens == 0 {
+                    let mut until = bucket.iops_wait_until(iops, now_ns);
+                    if until <= now_ns {
+                        until = now_ns.saturating_add(1_000_000);
+                    }
+                    max_wait_until = Some(max_wait_until.map_or(until, |cur| cur.max(until)));
+                    ready = false;
+                }
+            }
+            ready
+        };
+
+        let mut all_ready = true;
+        for index in (0..lease_box.chain.len).rev() {
+            let Some(inner) = guards[index].as_deref_mut() else {
+                return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000)));
+            };
+            let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+            if !check_bucket(agg) {
                 all_ready = false;
             }
-        }
-    }
-    if !all_ready {
-        return Err(TryLeaseFailure::WouldBlock(
-            max_wait_until
-                .unwrap_or_else(|| now_ns.saturating_add(1_000))
-                .max(now_ns.saturating_add(1_000)),
-        ));
-    }
-
-    // Revalidate live cgroup membership WHILE bucket guards are held and BEFORE
-    // mutating any bucket tokens: `try_current_authoritative_io_cgroup_id()`
-    // uses strictly `try_lock`/`try_read` (cannot deadlock), and any migration
-    // or PCB contention returns cleanly with zero debits and zero blocking rollback.
-    if revalidate_current {
-        match crate::process::try_current_authoritative_io_cgroup_id() {
-            Some(live_cgid) if live_cgid == origin.id => {}
-            Some(_) => return Err(TryLeaseFailure::Migrated),
-            None => return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000))),
-        }
-    }
-
-    for index in (0..chain.len).rev() {
-        let Some(inner) = guards[index].as_deref_mut() else {
-            continue;
-        };
-        let (agg, dev_b) = inner.both_buckets_mut(dev, op);
-        if agg.bps.is_some_and(|v| v > 0) {
-            agg.byte_tokens = agg.byte_tokens.saturating_sub(bytes);
-            debits[index].byte_debit = bytes;
-            debits[index].byte_gen = agg.byte_gen;
-        }
-        if agg.iops.is_some_and(|v| v > 0) {
-            agg.iops_tokens = agg.iops_tokens.saturating_sub(1);
-            debits[index].iops_debit = 1;
-            debits[index].iops_gen = agg.iops_gen;
-        }
-        if let Some(db) = dev_b {
-            if db.bps.is_some_and(|v| v > 0) {
-                db.byte_tokens = db.byte_tokens.saturating_sub(bytes);
-                debits[index].dev_byte_debit = bytes;
-                debits[index].dev_byte_gen = db.byte_gen;
-            }
-            if db.iops.is_some_and(|v| v > 0) {
-                db.iops_tokens = db.iops_tokens.saturating_sub(1);
-                debits[index].dev_iops_debit = 1;
-                debits[index].dev_iops_gen = db.iops_gen;
+            if let Some(db) = dev_b {
+                if !check_bucket(db) {
+                    all_ready = false;
+                }
             }
         }
+        if !all_ready {
+            return Err(TryLeaseFailure::WouldBlock(
+                max_wait_until
+                    .unwrap_or_else(|| now_ns.saturating_add(1_000))
+                    .max(now_ns.saturating_add(1_000)),
+            ));
+        }
+
+        // Revalidate live cgroup membership WHILE bucket guards are held and BEFORE
+        // mutating any bucket tokens: `try_current_authoritative_io_cgroup_id()`
+        // uses strictly `try_lock`/`try_read` (cannot deadlock), and any migration
+        // or PCB contention returns cleanly with zero debits and zero blocking rollback.
+        if revalidate_current {
+            match crate::process::try_current_authoritative_io_cgroup_id() {
+                Some(live_cgid) if live_cgid == origin.id => {}
+                Some(_) => return Err(TryLeaseFailure::Migrated),
+                None => return Err(TryLeaseFailure::WouldBlock(now_ns.saturating_add(1_000))),
+            }
+        }
+
+        for index in (0..lease_box.chain.len).rev() {
+            let Some(inner) = guards[index].as_deref_mut() else {
+                continue;
+            };
+            let (agg, dev_b) = inner.both_buckets_mut(dev, op);
+            if agg.bps.is_some_and(|v| v > 0) {
+                agg.byte_tokens = agg.byte_tokens.saturating_sub(bytes);
+                lease_box.debits[index].byte_debit = bytes;
+                lease_box.debits[index].byte_gen = agg.byte_gen;
+            }
+            if agg.iops.is_some_and(|v| v > 0) {
+                agg.iops_tokens = agg.iops_tokens.saturating_sub(1);
+                lease_box.debits[index].iops_debit = 1;
+                lease_box.debits[index].iops_gen = agg.iops_gen;
+            }
+            if let Some(db) = dev_b {
+                if db.bps.is_some_and(|v| v > 0) {
+                    db.byte_tokens = db.byte_tokens.saturating_sub(bytes);
+                    lease_box.debits[index].dev_byte_debit = bytes;
+                    lease_box.debits[index].dev_byte_gen = db.byte_gen;
+                }
+                if db.iops.is_some_and(|v| v > 0) {
+                    db.iops_tokens = db.iops_tokens.saturating_sub(1);
+                    lease_box.debits[index].dev_iops_debit = 1;
+                    lease_box.debits[index].dev_iops_gen = db.iops_gen;
+                }
+            }
+        }
     }
-    drop(guards);
 
     Ok(IoChargeLease {
         origin_id: origin.id,
         dev,
-        chain,
-        debits,
+        storage: IoChargeLeaseStorage::Boxed(lease_box),
         reserved_bytes: bytes,
         op,
         settled: false,
@@ -25564,6 +25952,7 @@ fn try_acquire_io_lease_trylock_for_device(
 /// current PCB, `CGROUP_REGISTRY`, and `io_throttle` buckets) so callers holding
 /// VFS or topology locks (e.g. overlayfs metacopy finalization) never spin on a
 /// PCB or bucket lock during admission or rollback.
+#[inline(never)]
 pub fn try_acquire_io_lease_nonblocking_current_for_device(
     bytes: u64,
     op: IoDirection,
@@ -37000,7 +37389,7 @@ mod cgroup_limit_tests {
                             "C19-m2: stall initialization must settle known_other_runnable == Some(1) before synthetic overflow replay"
                         );
                         tr.last_applied_seq = 0;
-                        let rem = cg_c.settle_taken_psi_overflow_locked(&mut tr, ov, None);
+                        let rem = cg_c.settle_taken_psi_overflow_locked(&mut tr, &mut ov, None);
                         assert!(
                             rem.is_none(),
                             "C18-m1: constructed overflow must be completely consumed on replay"
@@ -38286,7 +38675,7 @@ mod cgroup_limit_tests {
                         ));
                         tr.last_applied_seq = 0;
                         assert!(cg_c
-                            .settle_taken_psi_overflow_locked(&mut tr, ov, None)
+                            .settle_taken_psi_overflow_locked(&mut tr, &mut ov, None)
                             .is_none());
                     }
                     assert!(cg_c.settle_pending_lifecycle_blocking());
@@ -38362,7 +38751,7 @@ mod cgroup_limit_tests {
                         assert_eq!(tr.known_other_runnable, Some(1));
                         tr.last_applied_seq = 0;
                         assert!(cg_c
-                            .settle_taken_psi_overflow_locked(&mut tr, ov, None)
+                            .settle_taken_psi_overflow_locked(&mut tr, &mut ov, None)
                             .is_none());
                         assert_eq!(tr.last_applied_seq, 60);
                         assert_eq!(tr.known_other_runnable, Some(1));
@@ -38597,21 +38986,20 @@ mod cgroup_limit_tests {
                             PendingIoPsiOpKind::BeginAsync,
                         ));
                         let mut zero_budget = 0usize;
-                        let rem = cg_c
+                        let _dirty = cg_c
                             .settle_taken_psi_overflow_locked(
                                 &mut tr,
-                                ov_old,
+                                &mut ov_old,
                                 Some(&mut zero_budget),
                             )
-                            .expect("B-M2/C20-M6: replay must pause inside ext_slot at 33ms")
-                            .0;
-                        assert_eq!(rem.mid_len, 0);
-                        assert!(rem.ext_slot.is_some());
-                        // Restore `rem` ahead of `ov_live` (which has inline mid_chunk 77):
-                        ov_live.prepend_unplayed(rem, u64::MAX, &inf0);
+                            .expect("B-M2/C20-M6: replay must pause inside ext_slot at 33ms");
+                        assert_eq!(ov_old.mid_len, 0);
+                        assert!(ov_old.ext_slot.is_some());
+                        // Restore `ov_old` ahead of `ov_live` (which has inline mid_chunk 77):
+                        ov_live.prepend_unplayed(ov_old, u64::MAX, &inf0);
                         assert!(!ov_live.mid_out_of_order());
                         assert!(cg_c
-                            .settle_taken_psi_overflow_locked(&mut tr, ov_live, None)
+                            .settle_taken_psi_overflow_locked(&mut tr, &mut ov_live, None)
                             .is_none());
                         assert_eq!(
                             tr.last_applied_seq, 93,
@@ -38662,7 +39050,7 @@ mod cgroup_limit_tests {
                         ));
                         tr.last_applied_seq = 0;
                         assert!(cg_c
-                            .settle_taken_psi_overflow_locked(&mut tr, ov_lc, None)
+                            .settle_taken_psi_overflow_locked(&mut tr, &mut ov_lc, None)
                             .is_none());
                     }
                     assert!(cg_c.settle_pending_lifecycle_blocking());
@@ -38716,7 +39104,7 @@ mod cgroup_limit_tests {
                         assert_eq!(tr.known_other_runnable, Some(1));
                         tr.last_applied_seq = 0;
                         assert!(cg_c
-                            .settle_taken_psi_overflow_locked(&mut tr, ov_inf, None)
+                            .settle_taken_psi_overflow_locked(&mut tr, &mut ov_inf, None)
                             .is_none());
                         assert_eq!(tr.last_applied_seq, 200);
                         assert_eq!(tr.known_other_runnable, Some(1));
@@ -38785,7 +39173,7 @@ mod cgroup_limit_tests {
                             assert_eq!(tr.known_other_runnable, Some(1));
                             tr.last_applied_seq = 0;
                             assert!(cg_c
-                                .settle_taken_psi_overflow_locked(&mut tr, ov_4g, None)
+                                .settle_taken_psi_overflow_locked(&mut tr, &mut ov_4g, None)
                                 .is_none());
                             assert_eq!(tr.last_applied_seq, 181);
                             assert_eq!(tr.known_other_runnable, Some(0));
@@ -38852,7 +39240,7 @@ mod cgroup_limit_tests {
                             let mut tr = cg_c.io_psi_tracker.lock();
                             tr.last_applied_seq = 0;
                             assert!(cg_c
-                                .settle_taken_psi_overflow_locked(&mut tr, ov_r22a, None)
+                                .settle_taken_psi_overflow_locked(&mut tr, &mut ov_r22a, None)
                                 .is_none());
                             assert!(!tr.full_state_dirty);
                             assert_eq!(tr.last_applied_seq, 184);
@@ -38916,7 +39304,7 @@ mod cgroup_limit_tests {
                             let mut tr = cg_c.io_psi_tracker.lock();
                             tr.last_applied_seq = 0;
                             assert!(cg_c
-                                .settle_taken_psi_overflow_locked(&mut tr, ov_r22b, None)
+                                .settle_taken_psi_overflow_locked(&mut tr, &mut ov_r22b, None)
                                 .is_none());
                             assert!(!tr.full_state_dirty);
                             assert_eq!(tr.last_applied_seq, 186);
@@ -41398,5 +41786,78 @@ mod cgroup_kill_race_tests {
         assert_eq!(child_cg.task_count(), 0);
         assert_eq!(child_cg.stats.pids_current.load(Ordering::Acquire), 0);
         assert_eq!(parent_cg.stats.pids_current.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn test_io_lease_compact_stack_layout_and_root_fast_path() {
+        // Guard against stack-frame bloat on deep VFS / io-wq / syscall paths
+        // (regression check for kernel stack guard double-fault on SMP disk I/O).
+        assert!(
+            core::mem::size_of::<IoChargeLease>() <= 64,
+            "IoChargeLease must remain compact on stack, got {} bytes",
+            core::mem::size_of::<IoChargeLease>()
+        );
+        assert!(
+            core::mem::size_of::<AsyncIoStep>() <= 64,
+            "AsyncIoStep must remain compact on stack, got {} bytes",
+            core::mem::size_of::<AsyncIoStep>()
+        );
+        assert!(
+            core::mem::size_of::<AsyncIoReservation>() <= 512,
+            "AsyncIoReservation must remain compact on stack, got {} bytes",
+            core::mem::size_of::<AsyncIoReservation>()
+        );
+        assert!(
+            AsyncIoReservation::parked_heap_charge_bytes().is_some_and(|b| {
+                b >= core::mem::size_of::<AsyncIoReservation>()
+                    + core::mem::size_of::<PartialIoReservation>()
+                    + core::mem::size_of::<IoChargeLeaseBoxed>()
+            }),
+            "parked_heap_charge_bytes must cover AsyncIoReservation + PartialIoReservation + IoChargeLeaseBoxed"
+        );
+
+        // Verify unlimited root cgroup takes the zero-allocation RootUnlimited fast path
+        // and records aggregate io.stat counters on finish without leaking or mutating limits.
+        let root = root_cgroup();
+        let before_read = root.stats.io_read_bytes.load(Ordering::Acquire);
+        let mut res =
+            AsyncIoReservation::new_for_device(4096, IoDirection::Read, IoDeviceKey::WILDCARD);
+        match res.try_advance_at(0, 1_000_000) {
+            AsyncIoStep::Admitted(lease) => {
+                assert_eq!(lease.origin_cgroup_id(), 0);
+                assert!(
+                    matches!(lease.storage, IoChargeLeaseStorage::RootUnlimited),
+                    "unlimited root cgroup should use zero-allocation RootUnlimited storage"
+                );
+                lease.finish_at(4096, 1_000_000);
+            }
+            _ => panic!("unlimited root reservation must admit immediately"),
+        }
+        assert!(
+            root.stats.io_read_bytes.load(Ordering::Acquire) >= before_read + 4096,
+            "RootUnlimited lease finish must record io.stat read bytes"
+        );
+
+        // Verify non-root cgroups use Boxed lease storage and properly debit/refund.
+        let child = CgroupNode::new_child(&root, CgroupControllers::IO).expect("create io child");
+        let child_id = child.id();
+        let dev = IoDeviceKey::new(253, 91);
+        child
+            .set_io_max_device_limit(dev, Some(Some(8192)), None, None, None)
+            .expect("set child io.max");
+        let mut cres = AsyncIoReservation::new_for_device(2048, IoDirection::Read, dev);
+        match cres.try_advance_at(child_id, 2_000_000) {
+            AsyncIoStep::Admitted(lease) => {
+                assert_eq!(lease.origin_cgroup_id(), child_id);
+                assert!(
+                    matches!(lease.storage, IoChargeLeaseStorage::Boxed(_)),
+                    "non-root cgroup should use heap-boxed lease storage"
+                );
+                lease.finish_at(1024, 2_000_000);
+            }
+            _ => panic!("child reservation within burst must admit immediately"),
+        }
+        assert_eq!(child.stats.io_read_bytes.load(Ordering::Acquire), 1024);
+        assert!(delete_cgroup(child_id).is_ok());
     }
 }

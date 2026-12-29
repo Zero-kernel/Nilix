@@ -2438,11 +2438,8 @@ impl AdmittedAsyncIoReservation {
         op: crate::cgroup::IoDirection,
         dev: crate::cgroup::IoDeviceKey,
     ) -> Result<Self, SyscallError> {
-        let charge_bytes = mm::heap_admission::allocation_charge_bytes(
-            core::mem::size_of::<crate::cgroup::AsyncIoReservation>(),
-            core::mem::align_of::<crate::cgroup::AsyncIoReservation>(),
-        )
-        .map_err(|_| SyscallError::ENOMEM)?;
+        let charge_bytes = crate::cgroup::AsyncIoReservation::parked_heap_charge_bytes()
+            .ok_or(SyscallError::ENOMEM)?;
         let reservation = mm::heap_admission::try_reserve(mm::HeapClass::Cgroup, charge_bytes)
             .map_err(|_| SyscallError::ENOMEM)?;
         let inner = alloc::boxed::Box::try_new(crate::cgroup::AsyncIoReservation::new_for_device(
