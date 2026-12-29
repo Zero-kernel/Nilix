@@ -35841,6 +35841,64 @@ mod tests {
     }
 
     #[test]
+    fn fstatat_empty_path_resolves_cwd_and_file_descriptors() {
+        use kernel_core::process::{self, Process, ProcessNameSnapshot, ProcessState};
+
+        const AT_FDCWD: i32 = -100;
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        lsm::init();
+        let vfs = fixture();
+        vfs.create_trusted("/work", FileMode::directory(0o755))
+            .unwrap();
+        vfs.create_trusted("/file", FileMode::regular(0o644))
+            .unwrap();
+        let file = vfs
+            .open_trusted("/file", OpenFlags::new(OpenFlags::O_RDONLY), 0)
+            .unwrap();
+        let [pid] = process::reserve_test_pids::<1>();
+        let name = ProcessNameSnapshot::from_parts("fstatat", "");
+        let task = Process::try_new_pcb(pid, 1, name, 120).unwrap();
+        let fs = context_at(&vfs, "/", "/work", 0).fs;
+        let fd = {
+            let mut pcb = task.lock();
+            pcb.state = ProcessState::Running;
+            pcb.fs.replace(fs);
+            pcb.allocate_fd(file).unwrap()
+        };
+        struct RestoreTask {
+            previous: Option<process::ProcessId>,
+            pid: process::ProcessId,
+            task: process::ProcessArc,
+        }
+        impl Drop for RestoreTask {
+            fn drop(&mut self) {
+                process::set_current_pid(self.previous);
+                process::remove_process_for_test(self.pid, &self.task);
+            }
+        }
+        process::insert_process_for_test(pid, task.clone());
+        let _restore = RestoreTask {
+            previous: process::current_pid(),
+            pid,
+            task,
+        };
+        process::set_current_pid(Some(pid));
+
+        let inode = |dirfd, path| vfs.stat_at(dirfd, path, true, true).map(|(st, _)| st.ino);
+        let file_ino = vfs.stat("/file").unwrap().ino;
+        assert_eq!(inode(AT_FDCWD, ""), Ok(vfs.stat("/work").unwrap().ino));
+        assert_eq!(inode(fd, ""), Ok(file_ino));
+        for bad_fd in [-1, i32::MAX] {
+            assert_eq!(inode(bad_fd, ""), Err(FsError::BadFd));
+            assert_eq!(inode(bad_fd, "/file"), Ok(file_ino));
+        }
+        assert_eq!(
+            vfs.stat_at(AT_FDCWD, "", true, false).err(),
+            Some(FsError::NotFound)
+        );
+    }
+
+    #[test]
     fn fast_at_dirfd_stat_access_readlink_open_utimens_and_cache_invalidation() {
         let _serial = crate::HEAP_TEST_LOCK.lock();
         mm::publish_heap_budgets();

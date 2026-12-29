@@ -1279,6 +1279,15 @@ fn resolve_syscall_caller(
     pid_on_cpu(cpu).map(|pid| (cpu, pid))
 }
 
+/// The descriptor-only leaf cannot resolve the current directory. Other
+/// negative dirfds still need its pathname check before returning EBADF.
+#[cfg(not(feature = "kcov"))]
+#[inline]
+fn tier1_fstatat_empty_path_eligible(dirfd: i32, flags: i32) -> bool {
+    const AT_EMPTY_PATH: i32 = 0x1000;
+    flags == AT_EMPTY_PATH && dirfd != AT_FDCWD
+}
+
 /// Tier-1 out-of-line fast path for usercopy, FD, VFS, MM, pipe,
 /// poll/select/epoll, socket-meta, and timerfd leaf syscalls on clean cached tasks.
 ///
@@ -2102,7 +2111,7 @@ fn try_dispatch_tier1_leaf(
                 None => return None,
             }
         }
-        262 if (arg3 as i32) == 0x1000 => {
+        262 if tier1_fstatat_empty_path_eligible(arg0 as i32, arg3 as i32) => {
             let is_root_user_ns = slot.is_root_user_ns();
             let files_ptr = slot.files_table_ptr();
             if !slot.verify_seqlock() {
@@ -8252,6 +8261,19 @@ mod dispatch_parity_tests {
     use alloc::string::String;
     use alloc::vec::Vec;
     use seccomp::syscall_table::{DispatchStatus, DispatchedSyscall, SYSCALL_TABLE};
+
+    #[cfg(not(feature = "kcov"))]
+    #[test]
+    fn fstatat_empty_path_leaf_defers_cwd_to_full_dispatch() {
+        const AT_EMPTY_PATH: i32 = 0x1000;
+        assert!(!tier1_fstatat_empty_path_eligible(AT_FDCWD, AT_EMPTY_PATH));
+        for fd in [0, 7, -1] {
+            assert!(tier1_fstatat_empty_path_eligible(fd, AT_EMPTY_PATH));
+            for flags in [0, AT_EMPTY_PATH | 0x100, AT_EMPTY_PATH | 0x800] {
+                assert!(!tier1_fstatat_empty_path_eligible(fd, flags));
+            }
+        }
+    }
 
     #[test]
     fn syscall_fallback_uses_only_the_running_cpu_for_caller_lookup() {
