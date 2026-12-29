@@ -3071,9 +3071,16 @@ pub fn prune_non_clamped_archives_with_pass2_odd_seq_for_test() {
 }
 
 #[cfg(test)]
+static BLOCKING_HIST_ARCH_CONTENDED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
+static BLOCKING_PUB_MONO_ARCH_CONTENDED: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(test)]
 pub fn with_hist_archive_lock_held_until_blocking_fold_for_test<R>(f: impl FnOnce() -> R) -> R {
     extern crate std;
     let stop = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(AtomicBool::new(false));
     struct JoinGuardArch(Option<std::thread::JoinHandle<()>>, Arc<AtomicBool>);
     impl JoinGuardArch {
         fn join_checked(mut self) {
@@ -3091,24 +3098,25 @@ pub fn with_hist_archive_lock_held_until_blocking_fold_for_test<R>(f: impl FnOnc
             }
         }
     }
-    let before = crate::sched_policy::pub_exhaust_blocking_fold_entered_count();
+    let before_fold = crate::sched_policy::pub_exhaust_blocking_fold_entered_count();
+    let before_contended = BLOCKING_HIST_ARCH_CONTENDED.load(Ordering::Acquire);
     let (tx, rx) = std::sync::mpsc::channel();
     let stop_bg = Arc::clone(&stop);
+    let obs_bg = Arc::clone(&observed);
     let guard = JoinGuardArch(
         Some(std::thread::spawn(move || {
             let _lock = WEIGHT_HIST_EVICTED_ARCHIVE.lock();
             let _ = tx.send(());
             let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while crate::sched_policy::pub_exhaust_blocking_fold_entered_count() == before
-                && !stop_bg.load(Ordering::Acquire)
-            {
+            while !stop_bg.load(Ordering::Acquire) {
+                if BLOCKING_HIST_ARCH_CONTENDED.load(Ordering::Acquire) > before_contended {
+                    obs_bg.store(true, Ordering::Release);
+                    break;
+                }
                 if std::time::Instant::now() >= dl {
                     break;
                 }
                 std::thread::yield_now();
-            }
-            for _ in 0..256 {
-                core::hint::spin_loop();
             }
         })),
         stop,
@@ -3118,8 +3126,82 @@ pub fn with_hist_archive_lock_held_until_blocking_fold_for_test<R>(f: impl FnOnc
     let res = f();
     guard.join_checked();
     assert!(
-        crate::sched_policy::pub_exhaust_blocking_fold_entered_count() > before,
-        "foreground exhausted publisher accounting must deterministically enter blocking fold while archive lock is held (A40-04 / B40-05 / C40-M1)"
+        observed.load(Ordering::Acquire),
+        "background hist-archive locker must observe actual blocking try_lock failure before timeout (C41-m1)"
+    );
+    assert!(
+        BLOCKING_HIST_ARCH_CONTENDED.load(Ordering::Acquire) > before_contended,
+        "foreground blocking hist-archive lookup must observe real lock contention (C41-m1)"
+    );
+    assert!(
+        crate::sched_policy::pub_exhaust_blocking_fold_entered_count() > before_fold,
+        "foreground exhausted publisher accounting must enter blocking fold while archive lock is held (A40-04 / B40-05 / C40-M1)"
+    );
+    res
+}
+
+#[cfg(test)]
+pub fn with_pub_mono_archive_lock_held_until_blocking_contended_for_test<R>(
+    f: impl FnOnce() -> R,
+) -> R {
+    extern crate std;
+    let stop = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(AtomicBool::new(false));
+    struct JoinGuardPubArch(Option<std::thread::JoinHandle<()>>, Arc<AtomicBool>);
+    impl JoinGuardPubArch {
+        fn join_checked(mut self) {
+            self.1.store(true, Ordering::Release);
+            if let Some(h) = self.0.take() {
+                h.join().expect("bg pub-mono archive locker must not panic");
+            }
+        }
+    }
+    impl Drop for JoinGuardPubArch {
+        fn drop(&mut self) {
+            self.1.store(true, Ordering::Release);
+            if let Some(h) = self.0.take() {
+                let _ = h.join();
+            }
+        }
+    }
+    let before_fold = crate::sched_policy::pub_exhaust_blocking_fold_entered_count();
+    let before_contended = BLOCKING_PUB_MONO_ARCH_CONTENDED.load(Ordering::Acquire);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let stop_bg = Arc::clone(&stop);
+    let obs_bg = Arc::clone(&observed);
+    let guard = JoinGuardPubArch(
+        Some(std::thread::spawn(move || {
+            let _lock = WEIGHT_PUB_MONO_EVICTED_ARCHIVE.lock();
+            let _ = tx.send(());
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !stop_bg.load(Ordering::Acquire) {
+                if BLOCKING_PUB_MONO_ARCH_CONTENDED.load(Ordering::Acquire) > before_contended {
+                    obs_bg.store(true, Ordering::Release);
+                    break;
+                }
+                if std::time::Instant::now() >= dl {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+        })),
+        stop,
+    );
+    rx.recv_timeout(std::time::Duration::from_secs(5))
+        .expect("bg pub-mono archive locker ready");
+    let res = f();
+    guard.join_checked();
+    assert!(
+        observed.load(Ordering::Acquire),
+        "background pub-mono archive locker must observe actual blocking try_lock failure before timeout (C41-m2)"
+    );
+    assert!(
+        BLOCKING_PUB_MONO_ARCH_CONTENDED.load(Ordering::Acquire) > before_contended,
+        "foreground blocking pub-mono archive lookup must observe real lock contention (C41-m2)"
+    );
+    assert!(
+        crate::sched_policy::pub_exhaust_blocking_fold_entered_count() > before_fold,
+        "foreground exhausted publisher accounting must enter blocking fold while pub-mono archive lock is held (C41-m2)"
     );
     res
 }
@@ -3680,7 +3762,17 @@ fn try_weight_gen_committed_or_archived_pub_info_inner(
     }
     without_irqs_cgroup(|| {
         let arch = if block_on_arch {
-            WEIGHT_PUB_MONO_EVICTED_ARCHIVE.lock()
+            if let Some(g) = WEIGHT_PUB_MONO_EVICTED_ARCHIVE.try_lock() {
+                g
+            } else {
+                #[cfg(test)]
+                let _ = BLOCKING_PUB_MONO_ARCH_CONTENDED.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                    |v| Some(v.saturating_add(1)),
+                );
+                WEIGHT_PUB_MONO_EVICTED_ARCHIVE.lock()
+            }
         } else if let Some(g) = WEIGHT_PUB_MONO_EVICTED_ARCHIVE.try_lock() {
             g
         } else {
@@ -4867,7 +4959,17 @@ fn collect_archived_weight_transitions_paged(
     };
     without_irqs_cgroup(|| {
         let arch = if block_on_arch {
-            WEIGHT_HIST_EVICTED_ARCHIVE.lock()
+            if let Some(g) = WEIGHT_HIST_EVICTED_ARCHIVE.try_lock() {
+                g
+            } else {
+                #[cfg(test)]
+                let _ = BLOCKING_HIST_ARCH_CONTENDED.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                    |v| Some(v.saturating_add(1)),
+                );
+                WEIGHT_HIST_EVICTED_ARCHIVE.lock()
+            }
         } else if let Some(g) = WEIGHT_HIST_EVICTED_ARCHIVE.try_lock() {
             g
         } else {
@@ -5661,7 +5763,17 @@ fn weight_transition_scale_at_gen_or_archived_inner(
     }
     without_irqs_cgroup(|| {
         let arch = if block_on_arch {
-            WEIGHT_HIST_EVICTED_ARCHIVE.lock()
+            if let Some(g) = WEIGHT_HIST_EVICTED_ARCHIVE.try_lock() {
+                g
+            } else {
+                #[cfg(test)]
+                let _ = BLOCKING_HIST_ARCH_CONTENDED.fetch_update(
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                    |v| Some(v.saturating_add(1)),
+                );
+                WEIGHT_HIST_EVICTED_ARCHIVE.lock()
+            }
         } else if let Some(g) = WEIGHT_HIST_EVICTED_ARCHIVE.try_lock() {
             g
         } else {
@@ -17877,6 +17989,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn fault_memory_charge_soft_deferred_allows_pt_overshoot_and_tracks_pin() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         init();
         let node = create_cgroup(0, CgroupControllers::MEMORY).expect("create soft-pt test cgroup");
@@ -18686,6 +18799,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn memcg_subtree_reclaim_and_high_breach_queue_reclaim_only_target_subtree() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
         let parent = create_cgroup(0, CgroupControllers::MEMORY).expect("parent");
         let child = create_cgroup(parent.id(), CgroupControllers::MEMORY).expect("child");
         let sibling = create_cgroup(0, CgroupControllers::MEMORY).expect("sibling");
@@ -18754,6 +18868,7 @@ mod cgroup_limit_tests {
 
     #[test]
     fn batch11a_delegated_migrate_requires_delegated_lca() {
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         init();
         let strict = create_cgroup(0, CgroupControllers::MEMORY).expect("strict");
@@ -19442,6 +19557,7 @@ mod cgroup_kill_race_tests {
     #[test]
     fn cgroup_kill_subtree_races_with_fork_window_and_signals_provisioning_child() {
         let _hosted_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         init();
 
@@ -19647,6 +19763,7 @@ mod cgroup_kill_race_tests {
     #[test]
     fn cgroup_kill_subtree_concurrent_fork_attach_stress() {
         let _hosted_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _throttle_serial = THROTTLE_TEST_LOCK.lock();
         mm::publish_heap_budgets();
         init();
 
