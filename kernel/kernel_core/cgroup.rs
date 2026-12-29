@@ -10638,12 +10638,7 @@ impl IoBucketState {
         self.iops_waiters.clear_retaining_capacity();
     }
 
-    fn take_unused_waiter_capacity(
-        &mut self,
-    ) -> (
-        Option<mm::RetiredAdmittedVecCapacity<(u64, u64, u64)>>,
-        Option<mm::RetiredAdmittedVecCapacity<(u64, u64, u64)>>,
-    ) {
+    fn take_unused_waiter_capacity(&mut self) -> RetiredWaiterPair {
         let b = if self.bps.is_none() {
             self.byte_waiters.take_empty_capacity()
         } else {
@@ -11581,24 +11576,32 @@ impl IoThrottleState {
         res
     }
 
+    fn apply_limit_deferred(
+        &self,
+        new_bps: Option<Option<u64>>,
+        new_iops: Option<Option<u64>>,
+        now_ns: u64,
+    ) -> (Result<bool, CgroupError>, RetiredWaiterPair) {
+        let mut inner = self.state.lock();
+        let mut next_gen = inner.next_gen;
+        let res = inner
+            .aggregate
+            .apply_limit(new_bps, new_iops, now_ns, &mut next_gen);
+        if res.is_ok() {
+            inner.next_gen = next_gen;
+        }
+        let retired = inner.aggregate.take_unused_waiter_capacity();
+        (res, retired)
+    }
+
+    #[cfg(test)]
     fn apply_limit(
         &self,
         new_bps: Option<Option<u64>>,
         new_iops: Option<Option<u64>>,
         now_ns: u64,
     ) -> Result<bool, CgroupError> {
-        let (res, retired) = {
-            let mut inner = self.state.lock();
-            let mut next_gen = inner.next_gen;
-            let res = inner
-                .aggregate
-                .apply_limit(new_bps, new_iops, now_ns, &mut next_gen);
-            if res.is_ok() {
-                inner.next_gen = next_gen;
-            }
-            let retired = inner.aggregate.take_unused_waiter_capacity();
-            (res, retired)
-        };
+        let (res, retired) = self.apply_limit_deferred(new_bps, new_iops, now_ns);
         drop(retired);
         res
     }
@@ -13095,10 +13098,13 @@ impl CgroupNode {
                 .check_apply_limit_capacity(bps_update, iops_update)?;
         }
 
-        // Apply updates
+        // Apply updates (defer any retired aggregate IO waiter backing drop
+        // until AFTER releasing `self.limits.lock()` on both Ok and Err).
         let mut wake_unthrottled = false;
-        {
+        let mut retired_io_waiters: RetiredWaiterPair = (None, None);
+        let apply_res: Result<(), CgroupError> = {
             let mut limits = self.limits.lock();
+            let mut res = Ok(());
             if updated.io_max_bytes_per_sec.is_some() || updated.io_max_iops_per_sec.is_some() {
                 let bps_update = updated
                     .io_max_bytes_per_sec
@@ -13106,59 +13112,70 @@ impl CgroupNode {
                 let iops_update = updated
                     .io_max_iops_per_sec
                     .map(|v| (v != u64::MAX).then_some(v));
-                let io_relaxed =
-                    self.io_throttle
-                        .apply_limit(bps_update, iops_update, io_throttle_now_ns())?;
-                wake_unthrottled |= io_relaxed;
+                let (io_res, retired) = self.io_throttle.apply_limit_deferred(
+                    bps_update,
+                    iops_update,
+                    io_throttle_now_ns(),
+                );
+                retired_io_waiters = retired;
+                match io_res {
+                    Ok(io_relaxed) => wake_unthrottled |= io_relaxed,
+                    Err(err) => res = Err(err),
+                }
             }
-            if let Some(v) = updated.cpu_weight {
-                limits.cpu_weight = Some(v);
-                self.cpu_weight_atomic.store(v, Ordering::Release);
-                bump_cpu_weight_generation();
+            if res.is_ok() {
+                if let Some(v) = updated.cpu_weight {
+                    limits.cpu_weight = Some(v);
+                    self.cpu_weight_atomic.store(v, Ordering::Release);
+                    bump_cpu_weight_generation();
+                }
+                if let Some(v) = updated.cpu_max {
+                    limits.cpu_max = Some(v);
+                    wake_unthrottled |= self.cpu_quota.apply_limit(v.0, v.1);
+                }
+                if let Some(v) = updated.memory_max {
+                    limits.memory_max = Some(v);
+                    self.memory_max_atomic.store(v, Ordering::Release);
+                }
+                if let Some(v) = updated.memory_high {
+                    limits.memory_high = Some(v);
+                    self.memory_high_atomic.store(v, Ordering::Release);
+                }
+                if let Some(v) = updated.memory_min {
+                    limits.memory_min = Some(v);
+                    self.memory_min_atomic.store(v, Ordering::Release);
+                }
+                if let Some(v) = updated.memory_low {
+                    limits.memory_low = Some(v);
+                    self.memory_low_atomic.store(v, Ordering::Release);
+                }
+                if let Some(v) = updated.memory_oom_group {
+                    limits.memory_oom_group = Some(v);
+                    self.memory_oom_group_atomic.store(v, Ordering::Release);
+                }
+                if let Some(v) = updated.pids_max {
+                    limits.pids_max = Some(v);
+                }
+                if let Some(v) = updated.io_max_bytes_per_sec {
+                    limits.io_max_bytes_per_sec = if v == u64::MAX { None } else { Some(v) };
+                }
+                if let Some(v) = updated.io_max_iops_per_sec {
+                    limits.io_max_iops_per_sec = if v == u64::MAX { None } else { Some(v) };
+                }
+                if let Some(v) = updated.fds_max {
+                    limits.fds_max = Some(v);
+                }
+                if let Some(v) = updated.ports_max {
+                    limits.ports_max = Some(v);
+                }
+                if let Some(v) = updated.vfs_dir_max {
+                    limits.vfs_dir_max = Some(v);
+                }
             }
-            if let Some(v) = updated.cpu_max {
-                limits.cpu_max = Some(v);
-                wake_unthrottled |= self.cpu_quota.apply_limit(v.0, v.1);
-            }
-            if let Some(v) = updated.memory_max {
-                limits.memory_max = Some(v);
-                self.memory_max_atomic.store(v, Ordering::Release);
-            }
-            if let Some(v) = updated.memory_high {
-                limits.memory_high = Some(v);
-                self.memory_high_atomic.store(v, Ordering::Release);
-            }
-            if let Some(v) = updated.memory_min {
-                limits.memory_min = Some(v);
-                self.memory_min_atomic.store(v, Ordering::Release);
-            }
-            if let Some(v) = updated.memory_low {
-                limits.memory_low = Some(v);
-                self.memory_low_atomic.store(v, Ordering::Release);
-            }
-            if let Some(v) = updated.memory_oom_group {
-                limits.memory_oom_group = Some(v);
-                self.memory_oom_group_atomic.store(v, Ordering::Release);
-            }
-            if let Some(v) = updated.pids_max {
-                limits.pids_max = Some(v);
-            }
-            if let Some(v) = updated.io_max_bytes_per_sec {
-                limits.io_max_bytes_per_sec = if v == u64::MAX { None } else { Some(v) };
-            }
-            if let Some(v) = updated.io_max_iops_per_sec {
-                limits.io_max_iops_per_sec = if v == u64::MAX { None } else { Some(v) };
-            }
-            if let Some(v) = updated.fds_max {
-                limits.fds_max = Some(v);
-            }
-            if let Some(v) = updated.ports_max {
-                limits.ports_max = Some(v);
-            }
-            if let Some(v) = updated.vfs_dir_max {
-                limits.vfs_dir_max = Some(v);
-            }
-        }
+            res
+        };
+        drop(retired_io_waiters);
+        apply_res?;
         if wake_unthrottled {
             let _ = crate::signal::kernel_kick_reschedule();
         }
@@ -23583,6 +23600,9 @@ struct AdmittedIoLeaseBox {
 #[cfg(test)]
 static TEST_FORCE_IO_LEASE_OOM_CGID: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(test)]
+static TEST_FORCE_PARTIAL_RESERVATION_OOM_CGID: AtomicU64 = AtomicU64::new(0);
+
 impl AdmittedIoLeaseBox {
     #[inline(never)]
     fn try_new(chain: CgroupArcChain) -> Option<Self> {
@@ -24966,6 +24986,12 @@ impl AdmittedPartialIoReservation {
         waiter_id: u64,
     ) -> Option<Self> {
         let lease = AdmittedIoLeaseBox::try_new(chain)?;
+        #[cfg(test)]
+        if origin_id != 0
+            && TEST_FORCE_PARTIAL_RESERVATION_OOM_CGID.load(Ordering::Acquire) == origin_id
+        {
+            return None;
+        }
         let charge_bytes = mm::heap_admission::allocation_charge_bytes(
             core::mem::size_of::<PartialIoReservation>(),
             core::mem::align_of::<PartialIoReservation>(),
@@ -42403,6 +42429,78 @@ mod cgroup_kill_race_tests {
             "RootUnlimited per-device finish must record exact 1 rios"
         );
 
+        // Verify root fast-path exclusion under aggregate and matching directional
+        // device limits, while opposite direction and unrelated devices remain eligible.
+        {
+            let excl_dev = IoDeviceKey::new(253, 94);
+            let other_dev = IoDeviceKey::new(253, 95);
+            struct ResetRootIoThrottleGuard {
+                root: CgroupArc,
+                dev: IoDeviceKey,
+            }
+            impl Drop for ResetRootIoThrottleGuard {
+                fn drop(&mut self) {
+                    let now = io_throttle_now_ns();
+                    let _ = self
+                        .root
+                        .io_throttle
+                        .apply_limit(Some(None), Some(None), now);
+                    let _ = self.root.io_throttle.apply_device_limit(
+                        self.dev,
+                        Some(None),
+                        Some(None),
+                        Some(None),
+                        Some(None),
+                        now,
+                    );
+                }
+            }
+            let _reset_root = ResetRootIoThrottleGuard {
+                root: root.clone(),
+                dev: excl_dev,
+            };
+            let now = io_throttle_now_ns();
+            root.io_throttle
+                .apply_limit(Some(Some(1024 * 1024)), None, now)
+                .expect("set temporary root aggregate bps limit");
+            assert!(
+                matches!(
+                    try_fast_root_unlimited_lease(excl_dev, 4096, IoDirection::Read, false, false),
+                    Ok(None)
+                ),
+                "active root aggregate limit must exclude RootUnlimited fast path"
+            );
+            root.io_throttle
+                .apply_limit(Some(None), None, now)
+                .expect("clear temporary root aggregate bps limit");
+            root.io_throttle
+                .apply_device_limit(excl_dev, Some(Some(1024 * 1024)), None, None, None, now)
+                .expect("set temporary root device read bps limit");
+            assert!(
+                matches!(
+                    try_fast_root_unlimited_lease(excl_dev, 4096, IoDirection::Read, false, false),
+                    Ok(None)
+                ),
+                "matching root device+direction limit must exclude RootUnlimited fast path"
+            );
+            match try_fast_root_unlimited_lease(excl_dev, 4096, IoDirection::Write, false, false) {
+                Ok(Some(l)) => {
+                    assert!(matches!(l.storage, IoChargeLeaseStorage::RootUnlimited));
+                    l.cancel_at(now);
+                }
+                _ => panic!(
+                    "opposite direction on same root device must keep RootUnlimited fast path"
+                ),
+            }
+            match try_fast_root_unlimited_lease(other_dev, 4096, IoDirection::Read, false, false) {
+                Ok(Some(l)) => {
+                    assert!(matches!(l.storage, IoChargeLeaseStorage::RootUnlimited));
+                    l.cancel_at(now);
+                }
+                _ => panic!("unrelated device must preserve RootUnlimited fast path"),
+            }
+        }
+
         // Verify non-root cgroups use heap-admitted Boxed lease storage, retain
         // the lease box's HeapCharge AFTER dropping AsyncIoReservation, and
         // refund unused debits accurately on short completion.
@@ -42627,6 +42725,87 @@ mod cgroup_kill_race_tests {
                 read_dev_tokens(&child),
                 tokens_before_oom,
                 "OOM must leave device bucket tokens untouched"
+            );
+        }
+
+        // Verify second-stage OOM (`PartialIoReservation` allocation failure AFTER
+        // `AdmittedIoLeaseBox` succeeds) drops the already-admitted lease cleanly,
+        // releases its HeapClass::Cgroup charge, leaves tokens untouched, and
+        // propagates OutOfMemory on both async and sync admission paths.
+        {
+            struct ResetPartialOomGuard;
+            impl Drop for ResetPartialOomGuard {
+                fn drop(&mut self) {
+                    TEST_FORCE_PARTIAL_RESERVATION_OOM_CGID.store(0, Ordering::Release);
+                }
+            }
+            let tokens_before_partial_oom = read_dev_tokens(&child);
+            let snap_before = mm::heap_class_snapshot(HeapClass::Cgroup);
+            TEST_FORCE_PARTIAL_RESERVATION_OOM_CGID.store(child_id, Ordering::Release);
+            let _partial_oom_guard = ResetPartialOomGuard;
+
+            for _ in 0..16 {
+                let mut oom_res = AsyncIoReservation::new_for_device(512, IoDirection::Read, dev);
+                assert!(
+                    matches!(
+                        oom_res.try_advance_at(child_id, t),
+                        AsyncIoStep::OutOfMemory
+                    ),
+                    "PartialIoReservation OOM after AdmittedIoLeaseBox must yield AsyncIoStep::OutOfMemory"
+                );
+                assert!(oom_res.partial.is_none());
+            }
+            let mut cgid_calls = 0usize;
+            let sync_res = acquire_io_lease_inner_with_ptrace(
+                512,
+                IoDirection::Read,
+                dev,
+                || {
+                    cgid_calls += 1;
+                    child_id
+                },
+                || t,
+                || false,
+                |_| false,
+                || true,
+                |_, _| panic!("PartialIoReservation OOM must fail closed without sleeping"),
+            );
+            assert_eq!(sync_res.err(), Some(IoThrottleStatus::OutOfMemory));
+            assert_eq!(cgid_calls, 1);
+            assert_eq!(
+                read_dev_tokens(&child),
+                tokens_before_partial_oom,
+                "PartialIoReservation OOM must leave device bucket tokens untouched"
+            );
+            let snap_after = mm::heap_class_snapshot(HeapClass::Cgroup);
+            assert!(
+                snap_after.committed_bytes < snap_before.committed_bytes + lease_charge * 8,
+                "repeated PartialIoReservation OOM must release AdmittedIoLeaseBox charge (before={}, after={}, lease_charge={})",
+                snap_before.committed_bytes,
+                snap_after.committed_bytes,
+                lease_charge
+            );
+        }
+
+        // Verify `CgroupNode::set_limit` clears and retires aggregate waiter
+        // capacity cleanly (dropped outside `self.limits.lock()`).
+        {
+            let mut set_agg = CgroupLimits::default();
+            set_agg.io_max_bytes_per_sec = Some(8192);
+            child
+                .set_limit(set_agg)
+                .expect("set aggregate io.max via set_limit");
+            let mut clear_agg = CgroupLimits::default();
+            clear_agg.io_max_bytes_per_sec = Some(u64::MAX);
+            child
+                .set_limit(clear_agg)
+                .expect("clear aggregate io.max via set_limit");
+            let inner = child.io_throttle.state.lock();
+            assert_eq!(inner.aggregate.bps, None);
+            assert_eq!(
+                inner.aggregate.byte_waiters.capacity(),
+                0,
+                "clearing aggregate io.max via set_limit must retire waiter capacity"
             );
         }
 

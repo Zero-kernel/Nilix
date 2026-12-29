@@ -6313,18 +6313,25 @@ impl Inode for OverlayInode {
             return Ok(false);
         }
         let fs = self.upgrade_fs()?;
-        let needs_data_copy = {
+        let (needs_data_copy, already_promoted) = {
             let guard = self.inner.read();
             if guard.removed {
                 return Err(FsError::NotFound);
             }
             match guard.upper {
-                Some(_) => data_required && guard.metacopy,
-                None => data_required || !fs.config.metacopy,
+                Some(_) => {
+                    let needs = data_required && guard.metacopy;
+                    (needs, !needs)
+                }
+                None => (data_required || !fs.config.metacopy, false),
             }
         };
         if !needs_data_copy {
-            return Ok(false);
+            // If another task already finished promoting this regular inode to
+            // upper before we entered unlocked preparation, return `Ok(true)`
+            // so the caller retries cleanly instead of propagating spurious
+            // `EAGAIN` (bounded by the caller's retry cap).
+            return Ok(already_promoted);
         }
         fs.copy_up_data_standalone(self, false)?;
         Ok(true)
@@ -9370,9 +9377,16 @@ mod tests {
         let mut buf = [0u8; 64];
         let n = hardened.read_at(0, &mut buf).expect("read promoted");
         assert_eq!(&buf[..n], payload);
+        assert!(
+            hardened
+                .prepare_io_copy_up_unlocked(true)
+                .expect("concurrently already-promoted inode must return retryable Ok(true)"),
+            "already-promoted upper inode must return Ok(true) so racing link/rename/setattr retries instead of leaking EAGAIN"
+        );
 
         // 2. Metacopy upper over disk-backed lower must also defer `copy_up_data_with_context`
-        //    under `topology::write()` regardless of initial size.
+        //    AND `finalize_metacopy_from_staged` (when staged/upper is disk-backed) out of
+        //    `topology::write()` regardless of initial size.
         let orig_ovl = ovl
             .lookup(&ovl.root_inode(), "orig.bin")
             .expect("lookup orig.bin");
@@ -9398,6 +9412,47 @@ mod tests {
                 ovl.copy_up_data_with_context(orig_node, false, &ctx).err(),
                 Some(FsError::Again),
                 "metacopy data promotion over disk-backed lower must defer out of topology::write()"
+            );
+            let cur_upper = orig_node
+                .inner
+                .read()
+                .upper
+                .clone()
+                .expect("metacopy upper");
+            let work_layer = ovl.work_layer().expect("work layer");
+            let raw_staged = work_layer
+                .fs
+                .create(
+                    &work_layer.root,
+                    "disk_staged",
+                    FileMode::regular(0o600),
+                    &ctx,
+                )
+                .expect("create raw staged");
+            assert_eq!(raw_staged.write_at(0, payload), Ok(payload.len()));
+            // lint-fallible: BOUNDED(test-only fixture)
+            let disk_staged: Arc<dyn Inode> = Arc::new(DiskBackedInode {
+                inner: raw_staged,
+                fs_id: work_layer.fs.fs_id(),
+            });
+            assert_eq!(
+                ovl.finalize_metacopy_from_staged(
+                    orig_node,
+                    &cur_upper,
+                    &disk_staged,
+                    "disk_staged",
+                    &ctx,
+                )
+                .err(),
+                Some(FsError::Again),
+                "disk-backed staged metacopy finalization must defer to unlocked helper"
+            );
+            let _ = work_layer.fs.unlink(
+                &work_layer.root,
+                "disk_staged",
+                disk_staged.ino(),
+                Some(false),
+                &ctx,
             );
         }
 
