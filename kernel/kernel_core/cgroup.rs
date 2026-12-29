@@ -25506,7 +25506,7 @@ impl AsyncIoReservation {
                         }
                         admitted = true;
                     } else {
-                        let mut remaining = bytes.saturating_sub(res.reserved_bytes);
+                        let remaining = bytes.saturating_sub(res.reserved_bytes);
                         let all_bytes_ready = !any_bps_limited || remaining <= min_avail_bytes;
 
                         // Case 1: Fast path — remaining bytes AND 1 IOPS ready right now.
@@ -25548,7 +25548,7 @@ impl AsyncIoReservation {
                             }
                             res.reserved_bytes = bytes;
                             admitted = true;
-                        } else if all_bytes_ready && !all_iops_ready {
+                        } else if all_bytes_ready {
                             // Case 2: Pure IOPS wait — refund any burst-fitting partial byte
                             // debit and enqueue into FIFO IOPS waiter queues.
                             // - On levels strictly ABOVE `deepest_iops_blocked` (`index > d`),
@@ -25673,12 +25673,12 @@ impl AsyncIoReservation {
                                 }
                             }
                         } else {
-                            // Case 3: Byte deficit, oversized request, or final IOPS wait
-                            // after incremental byte reservation. When the request fits
-                            // within burst capacity and IOPS is currently unavailable,
-                            // transactionally refund any previously reserved partial bytes
-                            // so partial credit is never hoarded during simultaneous deficits.
-                            let mut made_byte_progress = false;
+                            // Case 3: Only a byte deficit can reach this branch. A refund
+                            // increases the deficit and even taking every available byte
+                            // leaves work for a later retry through Case 1 or Case 2.
+                            debug_assert!(any_bps_limited && remaining > min_avail_bytes);
+                            // Release partial credit while waiting for IOPS unless the
+                            // request needs multiple bursts to make progress.
                             let allow_incremental_byte_debit =
                                 all_iops_ready || bytes > min_burst_cap;
                             if !allow_incremental_byte_debit && res.reserved_bytes > 0 {
@@ -25711,14 +25711,11 @@ impl AsyncIoReservation {
                                         }
                                     }
                                 }
-                                remaining = bytes;
                             }
-                            if allow_incremental_byte_debit
-                                && any_bps_limited
-                                && remaining > 0
-                                && min_avail_bytes > 0
-                            {
-                                let take = remaining.min(min_avail_bytes);
+                            let made_byte_progress =
+                                allow_incremental_byte_debit && min_avail_bytes > 0;
+                            if made_byte_progress {
+                                let take = min_avail_bytes;
                                 for index in (0..lease_box.chain.len).rev() {
                                     let Some(inner) = guards[index].as_deref_mut() else {
                                         continue;
@@ -25742,33 +25739,12 @@ impl AsyncIoReservation {
                                     }
                                 }
                                 res.reserved_bytes = res.reserved_bytes.saturating_add(take);
-                                remaining = bytes.saturating_sub(res.reserved_bytes);
-                                made_byte_progress = true;
                             }
 
-                            if remaining == 0 && all_iops_ready {
-                                for index in (0..lease_box.chain.len).rev() {
-                                    let Some(inner) = guards[index].as_deref_mut() else {
-                                        continue;
-                                    };
-                                    let (agg, dev_b) = inner.both_buckets_mut(dev, op);
-                                    agg.remove_all_waiters(waiter_id);
-                                    if agg.iops.is_some_and(|v| v > 0) {
-                                        agg.iops_tokens = agg.iops_tokens.saturating_sub(1);
-                                        lease_box.debits[index].iops_debit = 1;
-                                        lease_box.debits[index].iops_gen = agg.iops_gen;
-                                    }
-                                    if let Some(db) = dev_b {
-                                        db.remove_all_waiters(waiter_id);
-                                        if db.iops.is_some_and(|v| v > 0) {
-                                            db.iops_tokens = db.iops_tokens.saturating_sub(1);
-                                            lease_box.debits[index].dev_iops_debit = 1;
-                                            lease_box.debits[index].dev_iops_gen = db.iops_gen;
-                                        }
-                                    }
-                                }
-                                admitted = true;
-                            } else if remaining > 0 && any_bps_limited {
+                            // Compute waiter turns and deadlines from the updated balance.
+                            {
+                                let remaining = bytes.saturating_sub(res.reserved_bytes);
+                                debug_assert!(remaining > 0);
                                 // Only rotate oversized requests (`bytes > min_burst_cap`)
                                 // behind newly arrived contenders after making byte
                                 // progress; burst-fitting requests keep their unified
@@ -26036,50 +26012,6 @@ impl AsyncIoReservation {
                                 if wait_until == 0 && (blocked_by_head_waiter || made_byte_progress)
                                 {
                                     wait_until = now_ns.saturating_add(1_000_000);
-                                }
-                            } else {
-                                // All bytes reserved (`remaining == 0`), waiting only for final IOPS.
-                                for index in (0..lease_box.chain.len).rev() {
-                                    let Some(inner) = guards[index].as_deref_mut() else {
-                                        continue;
-                                    };
-                                    let mut level_throttled = false;
-                                    let mut update_iops_waiter = |bucket: &mut IoBucketState| {
-                                        bucket.remove_waiter(waiter_id);
-                                        if let Some(iops) = bucket.iops.filter(|&v| v > 0) {
-                                            if bucket.iops_tokens == 0
-                                                || bucket
-                                                    .is_iops_blocked_by_head(waiter_id, turn_ticket)
-                                            {
-                                                let backoff = (NS_PER_SEC / iops.max(1))
-                                                    .clamp(1_000, 10_000_000);
-                                                let level_until = if bucket.iops_tokens == 0 {
-                                                    bucket.iops_wait_until(iops, now_ns)
-                                                } else {
-                                                    now_ns.saturating_add(backoff)
-                                                };
-                                                let expires_at = level_until
-                                                    .saturating_add(IO_PRIORITY_WAITER_TTL_NS);
-                                                bucket.enqueue_or_refresh_iops_waiter(
-                                                    turn_ticket,
-                                                    waiter_id,
-                                                    expires_at,
-                                                );
-                                                wait_until = wait_until.max(level_until);
-                                                level_throttled = true;
-                                            } else {
-                                                bucket.remove_iops_waiter(waiter_id);
-                                            }
-                                        }
-                                    };
-                                    let (agg, dev_b) = inner.both_buckets_mut(dev, op);
-                                    update_iops_waiter(agg);
-                                    if let Some(db) = dev_b {
-                                        update_iops_waiter(db);
-                                    }
-                                    if level_throttled {
-                                        throttled_level_mask |= 1u64 << index;
-                                    }
                                 }
                             }
                         }
@@ -31701,6 +31633,105 @@ mod cgroup_limit_tests {
         bucket.byte_rem_num = 0;
         let until = bucket.byte_wait_until(1, 1u64 << 55, 100);
         assert_eq!(until, u64::MAX);
+    }
+
+    #[test]
+    fn io_max_byte_deficit_stays_pending_until_retry() {
+        let _psi_softirq = HostedPsiSoftirqGuard::enter();
+        let _cg_reg = THROTTLE_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        let dev = IoDeviceKey::new(8, 16);
+        let op = IoDirection::Read;
+
+        // Identical aggregate and device limits give the two buckets tied deadlines.
+        // The byte burst is 16 when enabled. Each row finishes after one second.
+        for (bps, bytes, available, iops, held, final_tokens) in [
+            (None, 6, u64::MAX, 0, 0, u64::MAX), // IOPS only
+            (Some(4), 6, 2, 0, 0, 0),            // Both limits exhausted
+            (Some(4), 6, 2, 1, 2, 0),            // Partial debit, then refund
+            (Some(4), 17, 16, 0, 16, 3),         // Over burst, even without IOPS
+        ] {
+            let cg = create_cgroup(0, CgroupControllers::IO).expect("create io cgroup");
+            cg.set_limit(CgroupLimits {
+                io_max_bytes_per_sec: bps,
+                io_max_iops_per_sec: Some(1),
+                ..Default::default()
+            })
+            .unwrap();
+            cg.set_io_max_device_limit(dev, bps.map(Some), None, Some(Some(1)), None)
+                .unwrap();
+            let start = io_throttle_now_ns();
+            let end = start + NS_PER_SEC;
+            {
+                let mut state = cg.io_throttle.state.lock();
+                let (agg, db) = state.both_buckets_mut(dev, op);
+                for bucket in [agg, db.unwrap()] {
+                    bucket.refill(start);
+                    bucket.byte_tokens = available;
+                    bucket.iops_tokens = iops;
+                }
+            }
+
+            let mut request = AsyncIoReservation::new_for_device(bytes, op, dev);
+            let mut pending = |now, deadline, reserved, tokens, ops| {
+                let AsyncIoStep::Pending { wait_until_ns } = request.try_advance_at(cg.id(), now)
+                else {
+                    panic!("expected pending for {bytes} bytes at {now}");
+                };
+                assert_eq!(wait_until_ns, deadline);
+                let partial = request.partial.as_ref().unwrap();
+                assert_eq!(partial.reserved_bytes, reserved);
+                let debit = partial.lease.as_ref().unwrap().debits[0];
+                assert_eq!(
+                    (debit.byte_debit, debit.dev_byte_debit),
+                    (reserved, reserved)
+                );
+                assert_eq!((debit.iops_debit, debit.dev_iops_debit), (0, 0));
+                let state = cg.io_throttle.state.lock();
+                for bucket in [&state.aggregate, state.device_bucket(dev, op).unwrap()] {
+                    assert_eq!((bucket.byte_tokens, bucket.iops_tokens), (tokens, ops));
+                }
+            };
+            let over_burst = bytes > 16;
+            let first_deadline = if over_burst {
+                start + NS_PER_SEC / 4
+            } else {
+                end
+            };
+            pending(start, first_deadline, held, available - held, iops);
+            if iops > 0 {
+                // Both empty byte buckets retain their turn on a tie. Losing the
+                // last IOPS token before either refills must refund both debits.
+                let mut state = cg.io_throttle.state.lock();
+                let (agg, db) = state.both_buckets_mut(dev, op);
+                for bucket in [agg, db.unwrap()] {
+                    assert!(bucket.has_waiters());
+                    bucket.iops_tokens = 0;
+                }
+                drop(state);
+                pending(start, end, 0, available, 0);
+            } else if over_burst {
+                // The last byte is ready on retry. Keep earlier progress while
+                // waiting only for IOPS, then debit that last byte exactly once.
+                pending(first_deadline, end, held, 1, 0);
+            }
+
+            let AsyncIoStep::Admitted(lease) = request.try_advance_at(cg.id(), end) else {
+                panic!("expected admission for {bytes} bytes after refill");
+            };
+            assert_eq!(lease.reserved_bytes(), bytes);
+            lease.finish_at(bytes, end);
+            let stats = cg.get_stats();
+            assert_eq!((stats.io_read_bytes, stats.io_read_ios), (bytes, 1));
+            assert_eq!(stats.io_throttle_events, 1);
+            let state = cg.io_throttle.state.lock();
+            for bucket in [&state.aggregate, state.device_bucket(dev, op).unwrap()] {
+                assert_eq!((bucket.byte_tokens, bucket.iops_tokens), (final_tokens, 0));
+                assert!(!bucket.has_waiters() && !bucket.has_iops_waiters());
+            }
+            drop(state);
+            delete_cgroup(cg.id()).expect("delete io cgroup");
+        }
     }
 
     #[test]
