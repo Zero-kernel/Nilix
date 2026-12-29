@@ -348,8 +348,8 @@ pub(super) fn sys_unshare(flags: u64) -> SyscallResult {
                 }
             })?;
 
-            materialize_namespace(&current_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
-            materialize_namespace(&new_ns).map_err(|_| SyscallError::ENOMEM)?;
+            materialize_namespace(&current_mount_ns)?;
+            materialize_namespace(&new_ns)?;
             let guard = PreparedMountTableGuard {
                 ns: Arc::clone(&new_ns),
                 armed: true,

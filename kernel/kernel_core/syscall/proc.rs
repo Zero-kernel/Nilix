@@ -1636,8 +1636,8 @@ fn sys_clone_with_extra(
                     }
                     _ => SyscallError::ENOMEM,
                 })?;
-                materialize_namespace(&p_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
-                materialize_namespace(&ns).map_err(|_| SyscallError::ENOMEM)?;
+                materialize_namespace(&p_mount_ns)?;
+                materialize_namespace(&ns)?;
                 let guard = PreparedMountTableGuard {
                     ns: Arc::clone(&ns),
                     armed: true,
@@ -2369,8 +2369,8 @@ fn sys_clone_with_extra(
                     //
                     // Fix: Materialize both parent and child mount tables NOW to
                     // snapshot the parent's mount state at clone time.
-                    materialize_namespace(&parent_mount_ns).map_err(|_| SyscallError::ENOMEM)?;
-                    materialize_namespace(&ns).map_err(|_| SyscallError::ENOMEM)?;
+                    materialize_namespace(&parent_mount_ns)?;
+                    materialize_namespace(&ns)?;
                     // The VFS mount-table registry is a second
                     // publication surface.  Own the exact new namespace table
                     // until the child is scheduler-visible; every intervening

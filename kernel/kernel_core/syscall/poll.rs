@@ -501,6 +501,55 @@ pub(super) fn poll_probe(kind: &FdKind) -> i16 {
     }
 }
 
+/// Submitter-aware fallible readiness probe for asynchronous consumers
+/// (`io_uring` `POLL_ADD`): propagates `Err(SyscallError::ENOMEM)` when an
+/// `FdKind::Epoll` readiness snapshot allocation fails under memory pressure,
+/// and evaluates controlling-terminal console ownership against the
+/// generation-validated `(pid, generation)` of the submitting task rather than
+/// a background workqueue thread (including through nested `EpollTarget::Console`
+/// watches).
+pub(crate) fn try_poll_probe_for_caller(
+    kind: &FdKind,
+    caller_pid_gen: Option<(ProcessId, u64)>,
+) -> Result<i16, SyscallError> {
+    use crate::poll::*;
+    match kind {
+        FdKind::Epoll { epoll_id } => match crate::epoll::get_epoll_instance(*epoll_id) {
+            None => Ok(POLLIN | POLLERR | POLLHUP),
+            Some(ep) => Ok(status_to_bits(
+                &ep.try_poll_readiness_for_caller(caller_pid_gen)?,
+            )),
+        },
+        FdKind::Stdin => {
+            let allowed = match caller_pid_gen {
+                Some((pid, gen)) => crate::process::console_input_allowed_for_pid_gen(pid, gen),
+                None => crate::process::console_input_allowed(),
+            };
+            if !allowed {
+                Ok(POLLERR)
+            } else if drivers::keyboard_available() > 0 {
+                Ok(POLLIN | POLLRDNORM)
+            } else {
+                Ok(0)
+            }
+        }
+        FdKind::ConsoleDevice { readable, writable } => {
+            let output = if *writable && drivers::vga_buffer::serial_tx_user_space_available() {
+                POLLOUT | POLLWRNORM
+            } else {
+                0
+            };
+            let input = if *readable {
+                try_poll_probe_for_caller(&FdKind::Stdin, caller_pid_gen)?
+            } else {
+                0
+            };
+            Ok(output | input)
+        }
+        _ => Ok(poll_probe(kind)),
+    }
+}
+
 /// One readiness scan: re-snapshot kinds, probe each, mask against interest.
 /// Returns the count of fds with non-zero revents.
 pub(super) fn poll_scan(pid: ProcessId, entries: &mut [PollEntry]) -> Result<usize, SyscallError> {

@@ -394,12 +394,17 @@ type SchedulerCleanupCallback = fn(ProcessId, u64);
 /// `(pid, generation)` (mirrors RF178-33 / P1-B scheduler cleanup).
 type IpcCleanupCallback = fn(ProcessId, ProcessId, cap::NamespaceId, u64); // (pid, tgid, ipc_ns_id, generation)
 
-/// Exit-time robust-futex callback. The process subsystem invokes this once
-/// after publishing `Zombie`, while the dying task's address space is still
-/// retained. The callback receives the generation-bound identity plus the TID
-/// as observed in the task's owning PID namespace (captured before teardown
-/// detaches that namespace chain), so the userspace owner word can be matched
-/// without leaking or guessing a global PID.
+/// Exit-time robust-futex callback. Normally invoked immediately after
+/// publishing `Zombie` (before asynchronous `kacctd` accounting enqueue);
+/// invoked earlier—strictly after `claim_exit_locked()` publishes
+/// `teardown_claimed` and while the dying task's address space is still
+/// retained—on PID 1's pre-Zombie durability flush (before dirty `MAP_SHARED`
+/// harvest and `invoke_vfs_shutdown_sync()`, so PID 1 never holds a robust or
+/// PI futex across blocking shutdown-sync I/O). The callback receives the
+/// generation-bound identity plus the TID as observed in the task's owning PID
+/// namespace (captured before teardown detaches that namespace chain), so the
+/// userspace owner word can be matched without leaking or guessing a global
+/// PID.
 pub type RobustFutexCleanupCallback = fn(ProcessId, ProcessId, u64, ProcessId); // (pid, tgid, generation, owner_tid)
 
 /// identity-bound token for a pre-staged scheduler admission.
@@ -619,9 +624,9 @@ fn console_owner_allows(
 
 /// Called outside PCB and keyboard locks by both standard-fd and VFS paths.
 pub fn console_input_allowed() -> bool {
-    let ring0_debug_shell_owns_console = compliance::policy().debug_interfaces_enabled
-        && !cfg!(feature = "busybox_gate")
-        && !ring3_init_active();
+    let ring0_debug_shell_owns_console = !cfg!(feature = "busybox_gate")
+        && !ring3_init_active()
+        && compliance::policy().debug_interfaces_enabled;
     if ring0_debug_shell_owns_console {
         return false;
     }
@@ -635,6 +640,38 @@ pub fn console_input_allowed() -> bool {
             job.pgid,
             p.thread_group.has_console_ctty() && job == fg,
         )
+    });
+    let tty_owner = ((fg.sid != 0).then_some(fg.sid), fg.pgid);
+    console_owner_allows(false, caller, tty_owner)
+}
+
+/// Evaluate controlling-terminal / foreground process-group console input
+/// ownership for an explicit generation-validated task `(pid, expected_gen)`
+/// (used by background `io_uring` async poll workers so rechecks validate the
+/// submitting task rather than the workqueue thread). Returns `false` if the
+/// task has exited or its PID has been recycled to a newer generation.
+pub fn console_input_allowed_for_pid_gen(pid: ProcessId, expected_gen: u64) -> bool {
+    let ring0_debug_shell_owns_console = !cfg!(feature = "busybox_gate")
+        && !ring3_init_active()
+        && compliance::policy().debug_interfaces_enabled;
+    if ring0_debug_shell_owns_console {
+        return false;
+    }
+    let fg = console_tty_owner();
+    let caller = get_process(pid).and_then(|proc| {
+        let p = proc.lock();
+        if p.generation != expected_gen
+            || matches!(p.state, ProcessState::Zombie | ProcessState::Terminated)
+        {
+            return None;
+        }
+        let job = p.thread_group.job();
+        Some((
+            p.tgid,
+            job.sid,
+            job.pgid,
+            p.thread_group.has_console_ctty() && job == fg,
+        ))
     });
     let tty_owner = ((fg.sid != 0).then_some(fg.sid), fg.pgid);
     console_owner_allows(false, caller, tty_owner)
@@ -1994,6 +2031,11 @@ impl SharedFilePages {
                 }
             }
             if !any_pinned {
+                #[cfg(test)]
+                if clear_dirty && TEST_HARVEST_FAKE_DIRTY_ROOT.load(Ordering::Acquire) == root_phys
+                {
+                    flushed_any = true;
+                }
                 va = chunk_end;
                 continue;
             }
@@ -2049,12 +2091,11 @@ impl SharedFilePages {
             }
         }
         if flushed_any {
-            // Flush TLB on the current CPU (and peers if multithreaded) so the
-            // next Ring-3 store re-sets hardware `DIRTY` in the leaf PTE.
-            mm::tlb_shootdown::flush_current_as_range(
-                x86_64::VirtAddr::new(clipped_start as u64),
-                clipped_end - clipped_start,
-            );
+            // Flush TLB specifically for `root_phys` (NOT `flush_current_as_range`)
+            // because a self-exiting non-leader thread may have already switched
+            // its local CR3 to boot CR3 during `perform_exit_clear_child_tid()`
+            // while sibling CPUs still execute on `root_phys`.
+            flush_harvested_dirty_range(root_phys, clipped_start, clipped_end - clipped_start);
         }
     }
 
@@ -8995,6 +9036,33 @@ static JOB_BANKS: [Mutex<JobBank>; JOB_BANK_COUNT] = [const {
     })
 }; JOB_BANK_COUNT];
 
+/// Per-`JobSlot` `.bss` storage for privileged/AT_SECURE `execve` perf
+/// revocation generations and their paired pre-exec task CPU cutoffs.
+/// Indexed by `ThreadGroup.job.0` (`0..PROCESS_ARC_CHARGE_SLOTS`) so
+/// `ThreadGroup` stays within the 168-byte 1x `CoreProcess` boot budget.
+struct PerfExecRevocationSlot {
+    gen: AtomicU64,
+    cpu_ns: AtomicU64,
+}
+
+impl PerfExecRevocationSlot {
+    const fn new() -> Self {
+        Self {
+            gen: AtomicU64::new(0),
+            cpu_ns: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    fn reset(&self) {
+        self.cpu_ns.store(0, Ordering::Release);
+        self.gen.store(0, Ordering::Release);
+    }
+}
+
+static TG_PERF_EXEC_REVOCATION: [PerfExecRevocationSlot; PROCESS_ARC_CHARGE_SLOTS] =
+    [const { PerfExecRevocationSlot::new() }; PROCESS_ARC_CHARGE_SLOTS];
+
 /// Per-thread-group BSD process accounting (`acct(2)`) accumulators stored
 /// out-of-line in `.bss` indexed by the group's unique `JobSlot(u16)` so
 /// `ThreadGroup` stays within the 168-byte 1x boot `CoreProcess` PCB budget
@@ -9524,7 +9592,9 @@ impl JobSlot {
                     return None;
                 }
                 state.occupied |= 1u64 << bit;
-                Some(Self((bank * 64 + bit) as u16))
+                let idx = bank * 64 + bit;
+                TG_PERF_EXEC_REVOCATION[idx].reset();
+                Some(Self(idx as u16))
             });
             if let Some(slot) = slot {
                 slot.acct().reset(time::current_timestamp_ms());
@@ -9571,6 +9641,7 @@ impl Drop for JobSlot {
         drop(old);
         with_irq_safe_lock(&JOB_BANKS[index / 64], |state| {
             let bit = index % 64;
+            TG_PERF_EXEC_REVOCATION[index].reset();
             state.jobs[bit] = JobGroup::NONE;
             state.occupied &= !(1u64 << bit);
         });
@@ -9790,6 +9861,8 @@ pub struct ThreadGroup {
     itimer_pending_sigs: core::sync::atomic::AtomicU8,
 }
 
+const _: () = assert!(core::mem::size_of::<ThreadGroup>() <= 168);
+
 impl Drop for ThreadGroup {
     fn drop(&mut self) {
         self.disarm_cpu_itimers();
@@ -9862,6 +9935,45 @@ impl ThreadGroup {
         self.id.load(Ordering::Acquire)
     }
 
+    #[inline]
+    fn perf_exec_revocation_slot(&self) -> &'static PerfExecRevocationSlot {
+        &TG_PERF_EXEC_REVOCATION[self.job.0 as usize]
+    }
+
+    #[inline]
+    fn reset_perf_exec_revocation(&self) {
+        self.perf_exec_revocation_slot().reset();
+    }
+
+    /// Monotonic counter bumped on each privileged/AT_SECURE `execve`.
+    #[inline]
+    pub fn perf_exec_revocation_gen(&self) -> u64 {
+        self.perf_exec_revocation_slot().gen.load(Ordering::Acquire)
+    }
+
+    /// Authoritative pre-exec task CPU time (in ns) paired with the most recent
+    /// `perf_exec_revocation_gen` bump.
+    #[inline]
+    pub fn perf_exec_revocation_cpu_ns(&self) -> u64 {
+        self.perf_exec_revocation_slot()
+            .cpu_ns
+            .load(Ordering::Acquire)
+    }
+
+    /// Publish the authoritative pre-exec task CPU cutoff (`Release`) before
+    /// advancing the privileged-exec perf revocation generation (`SeqCst`).
+    #[inline]
+    pub fn record_perf_exec_revocation(&self, cpu_ns: u64) -> u64 {
+        let slot = self.perf_exec_revocation_slot();
+        slot.cpu_ns.store(cpu_ns, Ordering::Release);
+        slot.gen
+            .fetch_update(Ordering::SeqCst, Ordering::Acquire, |g| {
+                Some(g.wrapping_add(1))
+            })
+            .unwrap_or(0)
+            .wrapping_add(1)
+    }
+
     /// Cache-line-isolated slow-event sequence bucket for this thread group.
     #[inline]
     pub fn slow_event_slot(&self) -> u16 {
@@ -9894,6 +10006,7 @@ impl ThreadGroup {
         self.child_waiters.store(0, Ordering::Release);
         self.job.with_job(|job| *job = JobGroup::NONE);
         self.has_execed.store(false, Ordering::Release);
+        self.reset_perf_exec_revocation();
         self.ctty.store(0, Ordering::Release);
         self.job_wait_state.store(0, Ordering::Release);
         self.core_dump_claimed.store(false, Ordering::Release);
@@ -10431,6 +10544,7 @@ impl ThreadGroup {
         self.ctty.store(parent.ctty_raw(), Ordering::Release);
         if !core::ptr::eq(self, parent) {
             self.has_execed.store(false, Ordering::Release);
+            self.reset_perf_exec_revocation();
             let acct = self.job.acct();
             acct.forked.store(true, Ordering::Release);
             acct.flags.store(0, Ordering::Release);
@@ -10892,6 +11006,14 @@ impl ThreadGroup {
         let previous = self.live.fetch_sub(1, Ordering::AcqRel);
         assert!(previous >= 1, "GAP-5 G8: live member count underflow");
         previous == 1
+    }
+
+    /// Atomically decrement `live` from `1` to `0` iff this caller is the sole
+    /// remaining live member of the thread group.
+    pub(crate) fn try_leave_if_last_live(&self) -> bool {
+        self.live
+            .compare_exchange(1, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
     }
 
     /// G7: the group's process-directed pending set.
@@ -12340,12 +12462,28 @@ pub struct Process {
     /// guard for exactly-once, while a pre-set Zombie no longer suppresses it.
     pub teardown_claimed: core::sync::atomic::AtomicBool,
 
+    /// Published (Release) once exit-time robust-futex and PI-futex ownership
+    /// cleanup (`notify_robust_futex_cleanup` -> `walk_dying_robust_list` +
+    /// `release_pi_states_of`) has COMPLETED for this task. Allows a
+    /// `FUTEX_LOCK_PI` waiter spinning in `wait_for_pi_owner_exit()` (such as a
+    /// userspace FUSE daemon servicing PID 1's `invoke_vfs_shutdown_sync()`) to
+    /// observe `PiOwnerLiveness::Dead` and retry immediately once futex
+    /// ownership is released, without waiting for `teardown_done` across
+    /// blocking shutdown-sync I/O.
+    pub futex_cleanup_done: core::sync::atomic::AtomicBool,
+
     /// Published (Release) when heavy teardown has COMPLETED. A
     /// Zombie is reapable ONLY when this is set — this blocks the reaper
     /// (`wait_process`/`cleanup_zombie`/`sys_wait4`) from freeing the PCB before
     /// the deferred `terminate_process` has actually torn it down (cgroup / pid-ns
     /// / futex / FPU-owner / watchdog), which would strand those charges (BREAK #1).
     pub teardown_done: core::sync::atomic::AtomicBool,
+
+    /// Authoritative exit CPU-time cutoff (in ns) captured atomically under the
+    /// PCB lock when `teardown_claimed` (or terminal `Zombie`/`Terminated` state)
+    /// first makes the task ineligible for `perf_event`s, ensuring lazy and
+    /// eager exit retirement always freeze the exact same `task_clock` cutoff.
+    pub(crate) perf_exit_cpu_ns: Option<u64>,
 
     /// per-PCB socket-wait timeout marker (replaces the global heap
     /// `SocketWaiters.timed_out: BTreeMap` whose `insert` allocated a node in
@@ -12442,6 +12580,18 @@ const _: () = assert!(
 );
 
 impl Process {
+    /// Return `true` when this task is eligible to be targeted by or sampled for
+    /// a `perf_event` (excluding `Provisioning`, `teardown_claimed`, `Zombie`,
+    /// and `Terminated` tasks).
+    #[inline]
+    pub(crate) fn is_perf_target_eligible(&self) -> bool {
+        !self.teardown_claimed.load(Ordering::Acquire)
+            && !matches!(
+                self.state,
+                ProcessState::Provisioning | ProcessState::Zombie | ProcessState::Terminated
+            )
+    }
+
     /// Test-profile support for borrowing an owned, unscheduled syscall stack.
     /// Queue nonpublication remains the caller's separately audited obligation.
     #[cfg(feature = "namespace_probe")]
@@ -13268,7 +13418,9 @@ impl Process {
                 seccomp_generation: _,
                 watchdog_handle: _,
                 teardown_claimed: _,
+                futex_cleanup_done: _,
                 teardown_done: _,
+                perf_exit_cpu_ns: _,
                 socket_timeout_marker: _,
                 wq_timeout_marker: _,
                 active_wait_seq: _,
@@ -13526,7 +13678,9 @@ impl Process {
         addr_of_mut!((*dst).watchdog_handle).write(None);
         // Teardown bookkeeping starts unclaimed / not-done.
         addr_of_mut!((*dst).teardown_claimed).write(core::sync::atomic::AtomicBool::new(false));
+        addr_of_mut!((*dst).futex_cleanup_done).write(core::sync::atomic::AtomicBool::new(false));
         addr_of_mut!((*dst).teardown_done).write(core::sync::atomic::AtomicBool::new(false));
+        addr_of_mut!((*dst).perf_exit_cpu_ns).write(None);
         // KCOV: coverage not initialized at birth
         #[cfg(feature = "kcov")]
         addr_of_mut!((*dst).kcov).write(None);
@@ -17592,7 +17746,9 @@ fn try_pop_recycled_pcb_for_fork(
                 seccomp_generation: _,
                 watchdog_handle: _,
                 teardown_claimed: _,
+                futex_cleanup_done: _,
                 teardown_done: _,
+                perf_exit_cpu_ns: _,
                 socket_timeout_marker: _,
                 wq_timeout_marker: _,
                 active_wait_seq: _,
@@ -17771,7 +17927,9 @@ fn try_pop_recycled_pcb_for_fork(
         proc.seccomp_generation = 0;
         proc.watchdog_handle = None;
         proc.teardown_claimed.store(false, Ordering::Release);
+        proc.futex_cleanup_done.store(false, Ordering::Release);
         proc.teardown_done.store(false, Ordering::Release);
+        proc.perf_exit_cpu_ns = None;
         proc.socket_timeout_marker.store(0, Ordering::Release);
         proc.wq_timeout_marker.store(0, Ordering::Release);
         proc.active_wait_seq.store(0, Ordering::Release);
@@ -30497,6 +30655,40 @@ pub fn try_with_process_ref<R>(
     Some(table.get(pid).and_then(|slot| slot.as_ref()).map(f))
 }
 
+#[cfg(test)]
+pub(crate) fn insert_test_pcb_slot(process: ProcessArc) -> ProcessId {
+    let mut table = PROCESS_TABLE.lock();
+    // Skip PID 0 (idle) and PID 1 (init) so hosted unit tests calling
+    // `terminate_process` on a synthetic PID never trigger the init-exit
+    // bare-metal diagnostics path (`serial_hold_stats`).
+    let idx = table.len().max(2);
+    while table.len() <= idx {
+        table.try_push(None).expect("grow PROCESS_TABLE for test");
+    }
+    {
+        let mut p = process.lock();
+        p.pid = idx;
+        p.tid = idx;
+        p.tgid = idx;
+    }
+    table[idx] = Some(process);
+    idx
+}
+
+#[cfg(test)]
+pub(crate) fn replace_test_pcb_slot(pid: ProcessId, process: Option<ProcessArc>) {
+    let mut table = PROCESS_TABLE.lock();
+    if let Some(slot) = table.get_mut(pid) {
+        if let Some(ref arc) = process {
+            let mut p = arc.lock();
+            p.pid = pid;
+            p.tid = pid;
+            p.tgid = pid;
+        }
+        *slot = process;
+    }
+}
+
 /// Find any live (non-Zombie, non-Terminated) thread ID belonging to thread group `tgid`.
 /// Used by uprobe disarm / CoW-reclaim paths when the thread-group leader exited while
 /// sibling threads in the same address space are still alive (P0-3).
@@ -30703,10 +30895,13 @@ fn notify_ipc_process_cleanup(
     }
 }
 
-/// Invoke the robust-futex walker after a task publishes `Zombie`. No PCB lock
-/// is held here; the callback may snapshot user-memory metadata and temporarily
-/// switch to the target address space. A missing callback is a safe no-op during
-/// early boot, before the IPC subsystem has registered its implementation.
+/// Invoke the robust-futex walker and PI-owner release during exit teardown
+/// (immediately after publishing `Zombie` for ordinary tasks, or after
+/// `claim_exit_locked()` and before blocking shutdown-sync I/O on PID 1's
+/// pre-Zombie durability flush). No PCB lock is held here; the callback may
+/// snapshot user-memory metadata and temporarily switch to the target address
+/// space. A missing callback is a safe no-op during early boot, before the IPC
+/// subsystem has registered its implementation.
 fn notify_robust_futex_cleanup(
     pid: ProcessId,
     tgid: ProcessId,
@@ -33088,6 +33283,8 @@ fn claim_exit_locked(proc: &mut Process) -> bool {
         return false;
     }
     proc.pending_kill.store(false, Ordering::Release);
+    proc.perf_exit_cpu_ns
+        .get_or_insert(proc.cpu_time.saturating_mul(1_000_000));
     register_emergency_alloc_pid(proc.pid);
     clear_stopped_locked(proc);
     proc.ptrace_stopped = false;
@@ -33096,6 +33293,8 @@ fn claim_exit_locked(proc: &mut Process) -> bool {
 
 fn publish_zombie_locked(proc: &mut Process, exit_code: i32) {
     debug_assert!(proc.teardown_claimed.load(Ordering::Acquire));
+    proc.perf_exit_cpu_ns
+        .get_or_insert(proc.cpu_time.saturating_mul(1_000_000));
     proc.state = ProcessState::Zombie;
     proc.dl.release_bandwidth();
     proc.exit_code = Some(exit_code);
@@ -33555,6 +33754,8 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let exit_fds: ExtractedExitFds;
         let exit_fs_handle: Option<Arc<crate::fs_context::FsContextHandle>>;
         let exit_fs_state: Option<crate::fs_context::FsContextState>;
+        let exit_perf_gen: u64;
+        let exit_perf_cpu_ns: u64;
         let exit_seccomp: SeccompState;
         let exit_rt_sigqueue: crate::signal::RtSigQueue;
         let mut exit_shared_rt_sigqueue: Option<crate::signal::RtSigQueue> = None;
@@ -33585,7 +33786,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         let mut creds_for_exit_uid: Option<Arc<SharedCredentials>> = None;
         let mut captured_exit_uid: Option<u32> = None;
         let had_ptrace_attachments: bool;
-        let has_robust_list: bool;
         let exit_user_ns_id: u64;
         let exit_session_keyring: i32;
         // Removed mmap_snapshot (allocation-free validation)
@@ -33621,6 +33821,13 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // mounts) always execute in live, sleepable context.
             (exit_fs_handle, exit_fs_state) =
                 release_fs_on_exit_locked(&mut proc, detached_fs_sentinel);
+            // Capture per-task perf_event exit snapshot before publishing Zombie.
+            // Because `claim_exit_locked` already latched `teardown_claimed = true`,
+            // no concurrent `perf_event_open` can attach to this task after
+            // this critical section.
+            exit_perf_gen = proc.generation;
+            let fallback_perf_cpu_ns = proc.cpu_time.saturating_mul(1_000_000);
+            exit_perf_cpu_ns = *proc.perf_exit_cpu_ns.get_or_insert(fallback_perf_cpu_ns);
         }
         // A perf descriptor can wait for the current thread's own step.
         // Release it first, then run all potentially sleeping destructors
@@ -33637,6 +33844,36 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         drop(exit_fds);
         drop(exit_fs_handle);
         drop(exit_fs_state);
+        // Retire every perf_event targeting this exiting task (leader or
+        // non-leader thread) strictly outside PCB locks and before Zombie.
+        crate::syscall::uring_security::detach_perf_events_for_exit(
+            pid,
+            exit_perf_gen,
+            exit_perf_cpu_ns,
+        );
+        if tgid == 1 {
+            // Complete init thread-group exit-time user memory writes
+            // (`robust_list` OWNER_DIED marks and `clear_child_tid` zeroing),
+            // harvest dirty `MAP_SHARED` PTEs, and when this task atomically
+            // claims the authoritative last-live transition (`1 -> 0`) while no
+            // active `kacctd` accounting worker exists, latch accounting
+            // shutdown and flush filesystems in live sleepable context before
+            // `publish_zombie_locked()`. When `kacctd` IS active, defer
+            // `invoke_vfs_shutdown_sync()` to `kacctd`'s shutdown handoff so
+            // PID 1's own exit accounting record drains to disk strictly before
+            // filesystem shutdown sync runs.
+            let outcome = run_pid1_pre_zombie_flush_with(
+                &process,
+                pid,
+                tgid,
+                crate::acct::try_latch_shutdown_without_worker,
+                notify_robust_futex_cleanup,
+                perform_exit_clear_child_tid,
+                harvest_and_stage_dirty_shared_mappings_for_exit,
+                crate::syscall::invoke_vfs_shutdown_sync,
+            );
+            pid1_vfs_synced_pre_zombie = outcome.vfs_synced_pre_zombie;
+        }
         {
             let mut proc = process.lock();
             // G7 (review D3): group signals this task claimed but never
@@ -33707,8 +33944,12 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 // pending work), latch terminal accounting shutdown and run
                 // VFS shutdown sync BEFORE `publish_zombie_locked()` while PID 1
                 // is still a live, sleepable process (zero VFS I/O or heap
-                // allocation in Zombie context).
-                if tgid == 1 && crate::acct::try_latch_shutdown_without_worker() {
+                // allocation in Zombie context). Skip if
+                // `run_pid1_pre_zombie_flush_with()` already latched and synced.
+                if tgid == 1
+                    && !pid1_vfs_synced_pre_zombie
+                    && crate::acct::try_latch_shutdown_without_worker()
+                {
                     crate::syscall::invoke_vfs_shutdown_sync();
                     pid1_vfs_synced_pre_zombie = true;
                 }
@@ -33809,7 +34050,6 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
                 core::mem::replace(&mut proc.children, AdmittedVec::new(HeapClass::CoreProcess));
             // 获取 clear_child_tid 信息用于线程退出通知
             clear_child_tid = proc.clear_child_tid;
-            has_robust_list = proc.robust_list_head != 0;
             exit_user_ns_id = proc.user_ns.id().raw();
             exit_session_keyring = core::mem::replace(&mut proc.session_keyring, 0);
             generation = proc.generation;
@@ -34015,13 +34255,20 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             let _ = request_exit_group_atomic(pid, &group, exit_code);
         }
 
-        // Walk and release userspace robust futexes while the
-        // dying task's address space is still retained. This callback is
-        // deliberately before deferred reaping/free_process_resources(); the
-        // post-reap IPC callback cannot safely dereference the user list.
-        if has_robust_list {
-            notify_robust_futex_cleanup(pid, tgid, generation, robust_owner_tid);
-        }
+        // Walk and release userspace robust futexes AND PI-futex ownership while
+        // the dying task's address space is still retained, unconditionally on
+        // every exit that did not already complete pre-Zombie futex cleanup
+        // (including PI-only owners with `robust_list_head == 0`). This callback
+        // is deliberately before deferred reaping / `teardown_done` so an
+        // unreaped zombie can never retain PI ownership.
+        run_post_zombie_futex_cleanup_if_needed(
+            &process,
+            pid,
+            tgid,
+            generation,
+            robust_owner_tid,
+            notify_robust_futex_cleanup,
+        );
 
         // N-8: Reclaim thread, process, and unshared session keyrings on exit.
         crate::syscall::cleanup_process_keyrings(
@@ -34334,86 +34581,7 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // sibling that loads the word while it is cleared byte by byte can see
         // its own TID in it.
         if clear_child_tid != 0 && memory_space != 0 {
-            let tid_addr = clear_child_tid as usize;
-            let self_exit = current_pid() == Some(pid);
-
-            // If the page holding `clear_child_tid` was swapped out before
-            // registration (or is in a transient `PTE_SWAP_WP` state), bring it
-            // resident from schedulable (`IF=1`) context OUTSIDE
-            // `with_temporary_address_space` before performing the guarded write.
-            // Self-exit already pre-resolved this while `Running` (before
-            // publishing `Zombie`), so only remote teardown needs to swap in here.
-            if !self_exit
-                && (crate::swap::has_active_swap() || mm::thp::has_thp_collapse_wp_started())
-            {
-                #[cfg(all(target_arch = "x86_64", target_os = "none"))]
-                let can_swap_in = x86_64::instructions::interrupts::are_enabled();
-                #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
-                let can_swap_in = true;
-                if can_swap_in {
-                    let _ = crate::swap::try_swap_in_user_range_for_pid_access(
-                        pid,
-                        tid_addr,
-                        core::mem::size_of::<u32>(),
-                        true,
-                    );
-                }
-            }
-
-            // 写入 0 到 clear_child_tid 地址（SMAP + fault-tolerant）
-            // Self-exiting threads are already executing on their own `memory_space`,
-            // skipping `with_temporary_address_space` (`TEMP_AS_ACTIVE_COUNT` SeqCst
-            // bounce + IRQ disable + CR3 read).
-            let cleared =
-                if self_exit && mm::tlb_shootdown::current_cpu_cr3() == memory_space as u64 {
-                    store_user_tid_word(tid_addr, 0).is_ok()
-                } else {
-                    unsafe {
-                        use x86_64::structures::paging::PhysFrame;
-                        use x86_64::PhysAddr;
-
-                        let target = PhysAddr::try_new(memory_space as u64)
-                            .ok()
-                            .filter(|_| memory_space & 0xfff == 0)
-                            .map(PhysFrame::containing_address);
-                        target.is_some_and(|target| {
-                            mm::tlb_shootdown::with_temporary_address_space(target, || {
-                                store_user_tid_word(tid_addr, 0).is_ok()
-                            })
-                        })
-                    }
-                };
-            process.lock().clear_child_tid = 0;
-
-            // Perf Phase 7: For a self-exiting non-leader CLONE_VM thread, switch
-            // this CPU off the shared CR3 STRICTLY BEFORE waking the joining parent
-            // via `clear_child_tid` futex. This ensures `TRACKED_CR3[this_cpu]` is
-            // already `boot_cr3` when the woken parent immediately calls `munmap`
-            // on the exited thread's stack, avoiding an unnecessary SMP TLB shootdown IPI.
-            if tgid != pid && self_exit {
-                activate_memory_space(0, Some(0));
-            }
-
-            if cleared {
-                // 唤醒等待在 clear_child_tid 地址上的 futex
-                let woken = notify_futex_wake(tgid, tid_addr, 1);
-                if woken > 0 {
-                    // Gate address-revealing log behind debug_assertions
-                    kprintln!(
-                        "  Woke {} waiters on clear_child_tid=0x{:x}",
-                        woken,
-                        clear_child_tid
-                    );
-                    let _ = woken; // suppress unused warning in release
-                }
-            } else {
-                // A misaligned word can fault after a partial byte copy.
-                #[cfg(debug_assertions)]
-                kprintln!(
-                    "[terminate_process] clear_child_tid write to 0x{:x} failed; no wake",
-                    clear_child_tid
-                );
-            }
+            perform_exit_clear_child_tid(&process, pid, tgid, clear_child_tid, memory_space);
         }
 
         // N4: If this exiting task is a `CLONE_VFORK` child that never called
@@ -34701,26 +34869,21 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
         // `group` and the other locals drop before the caller's
         // terminal switch abandons this stack.
         drop(group);
+        if pid == 1 {
+            PID1_CI_EXIT_COORDINATOR.note_leader_teardown();
+        }
         teardown_completed = true;
     }
-    // EXT-CI: emit only after synchronous teardown, parent notification and
-    // local guard/Arc drops. This is not a scheduler-retirement or global
-    // quiescence claim; the host retains a tail window and final diagnostics.
-    // Trigger PID 1 final shutdown strictly once when thread group 1's last
-    // live member finishes teardown (never on an early `SYS_exit` by the
-    // leader while a sibling thread is still alive).
+    // EXT-CI: emit strictly once after BOTH leader teardown AND PID 1's
+    // authoritative last-live group accounting/durability shutdown (either
+    // pre-Zombie no-worker sync or `kacctd`'s async drain + VFS shutdown sync)
+    // have completed.
     if is_pid1_group_exit {
         if pid1_vfs_synced_pre_zombie {
             // VFS shutdown sync already completed in live sleepable context
-            // before `publish_zombie_locked()`; emit CI-EXIT and flush serial
-            // without any allocation or VFS I/O in Zombie context.
-            if teardown_completed {
-                klog_always!(
-                    "CI-EXIT pid=1 code={} stage=teardown-complete",
-                    pid1_group_exit_code
-                );
-            }
-            drivers::vga_buffer::flush_serial_sync();
+            // before `publish_zombie_locked()`; record group shutdown and emit
+            // CI-EXIT once both leader teardown and group shutdown have finished.
+            complete_pid1_group_shutdown_marker(pid1_group_exit_code, teardown_completed);
         } else if !crate::acct::request_pid1_shutdown_handoff(
             pid1_group_exit_code,
             teardown_completed,
@@ -34728,15 +34891,15 @@ pub fn terminate_process(pid: ProcessId, exit_code: i32) {
             // Unreachable on bare metal because `try_latch_shutdown_without_worker()`
             // latches pre-Zombie shutdown whenever `kacctd` is not already `Running`,
             // and a running `kacctd` stays live across PID 1 teardown. Never run
-            // allocating/blocking VFS sync in Zombie context; only emit the marker.
-            if teardown_completed {
-                klog_always!(
-                    "CI-EXIT pid=1 code={} stage=teardown-complete",
-                    pid1_group_exit_code
-                );
-            }
+            // allocating/blocking VFS sync in Zombie context; only complete the marker.
+            complete_pid1_group_shutdown_marker(pid1_group_exit_code, teardown_completed);
+        } else if pid == 1 {
             drivers::vga_buffer::flush_serial_sync();
         }
+    } else if pid == 1 {
+        // Leader exited before its last-live sibling; if group shutdown already
+        // completed while leader teardown was still finishing, emit CI-EXIT now.
+        maybe_emit_pid1_ci_exit_marker();
     }
 }
 
@@ -35326,8 +35489,15 @@ pub(crate) fn commit_exec_memory_space_swap(
     new_user_memory_space: usize,
     at_secure: bool,
     detached_mm: Option<(Arc<MmLock>, HeapReservation)>,
-) -> (usize, usize, bool, Option<Arc<MmLock>>, u64) {
-    let (table, old_space, old_user_space, displaced_old_mm, old_exec_gen) = loop {
+) -> (
+    usize,
+    usize,
+    bool,
+    Option<Arc<MmLock>>,
+    u64,
+    crate::syscall::uring_security::ExecPerfDetach,
+) {
+    let (table, old_space, old_user_space, displaced_old_mm, old_exec_gen, perf_detach) = loop {
         let table = PROCESS_TABLE.lock();
         let mut proc = process.lock();
         let old_space = proc.memory_space;
@@ -35343,11 +35513,37 @@ pub(crate) fn commit_exec_memory_space_swap(
             };
             mm.apply_exec_access(at_secure, &proc.user_ns);
         }
+        // Only mutate perf revocation generation AFTER the fallible MM lock
+        // retry above has succeeded (zero partial retries). Captures task
+        // generation, old exec_gen, revocation generation, and CPU-time cutoff
+        // for deferred ledger draining in `syscall/exec.rs` outside PCB locks.
+        let exec_proc_gen = proc.generation;
+        let exec_cpu_ns = proc.cpu_time.saturating_mul(1_000_000);
+        let new_revocation_gen = if at_secure {
+            proc.thread_group.record_perf_exec_revocation(exec_cpu_ns)
+        } else {
+            proc.thread_group.perf_exec_revocation_gen()
+        };
+        let perf_detach = crate::syscall::uring_security::ExecPerfDetach {
+            pid,
+            generation: exec_proc_gen,
+            old_exec_gen,
+            new_revocation_gen,
+            exec_cpu_ns,
+            revoked_unpriv: at_secure,
+        };
         // The mm guard publishes the generation before either root is visible.
         let displaced = detached_mm.map(|(new_mm, res)| proc.commit_detached_mm(new_mm, res));
         proc.memory_space = new_memory_space;
         proc.user_memory_space = new_user_memory_space;
-        break (table, old_space, old_user_space, displaced, old_exec_gen);
+        break (
+            table,
+            old_space,
+            old_user_space,
+            displaced,
+            old_exec_gen,
+            perf_detach,
+        );
     };
     let still_shared = old_space != 0
         && table.iter().enumerate().any(|(idx, slot)| {
@@ -35378,6 +35574,7 @@ pub(crate) fn commit_exec_memory_space_swap(
         owns_old_space,
         returned_old_mm,
         old_exec_gen,
+        perf_detach,
     )
 }
 
@@ -35594,6 +35791,11 @@ pub(crate) fn console_tty_get_sid(
 
 pub(crate) fn console_tty_owner() -> JobGroup {
     with_irq_safe_lock(&CONSOLE_TTY, |tty| *tty)
+}
+
+#[cfg(test)]
+pub(crate) fn set_console_tty_owner_for_test(job: JobGroup) -> JobGroup {
+    with_irq_safe_lock(&CONSOLE_TTY, |tty| core::mem::replace(tty, job))
 }
 
 pub(crate) fn console_tty_take_signals() -> (JobGroup, u64, u64) {
@@ -38207,6 +38409,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                     AdmittedVec::new(HeapClass::CoreProcess),
                 );
                 let watchdog_handle = proc.watchdog_handle.take();
+                let unsched_gen = proc.generation;
                 let final_ppid = proc.ppid;
                 let joined_cpuset = final_ppid == 0;
                 let cpuset_id = proc.cpuset_id;
@@ -38249,6 +38452,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
                     keep_address_space,
                     pid_ns_chain,
                     watchdog_handle,
+                    unsched_gen,
                     joined_cpuset,
                     cpuset_id,
                     nproc_release,
@@ -38275,6 +38479,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
         keep_address_space,
         pid_ns_chain,
         watchdog_handle,
+        unsched_gen,
         joined_cpuset,
         cpuset_id,
         nproc_release,
@@ -38284,6 +38489,7 @@ pub fn cleanup_unscheduled_process(pid: ProcessId) {
     {
         drop(nproc_release);
         drop(retired_parent_children);
+        crate::syscall::uring_security::detach_perf_events_for_exit(pid, unsched_gen, 0);
         // Observability: Unregister watchdog before releasing other resources.
         if let Some(handle) = watchdog_handle {
             if unregister_watchdog(&handle).is_err() {
@@ -38558,6 +38764,451 @@ impl DeferredProcessTeardown {
         self.fds.clear_retaining_capacity();
         self.fds
     }
+}
+
+/// Coordinates exactly-once emission of PID 1's `CI-EXIT` completion marker
+/// after BOTH leader (`pid == 1`) teardown AND the init thread group's
+/// authoritative last-live accounting + filesystem durability shutdown have
+/// completed.
+struct Pid1CiExitCoordinator {
+    group_exit_code: core::sync::atomic::AtomicI32,
+    teardown_completed: AtomicBool,
+    state: core::sync::atomic::AtomicU8,
+}
+
+impl Pid1CiExitCoordinator {
+    const LEADER_DONE: u8 = 1 << 0;
+    const GROUP_DONE: u8 = 1 << 1;
+    const EMITTED: u8 = 1 << 2;
+    const READY: u8 = Self::LEADER_DONE | Self::GROUP_DONE;
+
+    const fn new() -> Self {
+        Self {
+            group_exit_code: core::sync::atomic::AtomicI32::new(0),
+            teardown_completed: AtomicBool::new(false),
+            state: core::sync::atomic::AtomicU8::new(0),
+        }
+    }
+
+    fn note_leader_teardown(&self) {
+        self.state.fetch_or(Self::LEADER_DONE, Ordering::AcqRel);
+    }
+
+    fn note_group_shutdown(&self, exit_code: i32, teardown_completed: bool) {
+        self.group_exit_code.store(exit_code, Ordering::Release);
+        self.teardown_completed
+            .store(teardown_completed, Ordering::Release);
+        self.state.fetch_or(Self::GROUP_DONE, Ordering::AcqRel);
+    }
+
+    fn try_claim_marker(&self) -> Option<(i32, bool)> {
+        if self
+            .state
+            .compare_exchange(
+                Self::READY,
+                Self::READY | Self::EMITTED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            Some((
+                self.group_exit_code.load(Ordering::Acquire),
+                self.teardown_completed.load(Ordering::Acquire),
+            ))
+        } else {
+            None
+        }
+    }
+}
+
+static PID1_CI_EXIT_COORDINATOR: Pid1CiExitCoordinator = Pid1CiExitCoordinator::new();
+
+fn maybe_emit_pid1_ci_exit_marker() {
+    if let Some((code, teardown_ok)) = PID1_CI_EXIT_COORDINATOR.try_claim_marker() {
+        if teardown_ok {
+            klog_always!("CI-EXIT pid=1 code={} stage=teardown-complete", code);
+        }
+        drivers::vga_buffer::flush_serial_sync();
+    } else {
+        drivers::vga_buffer::flush_serial_sync();
+    }
+}
+
+/// Record completion of PID 1's authoritative last-live group shutdown (after
+/// accounting drain and `invoke_vfs_shutdown_sync()`) and emit the canonical
+/// `CI-EXIT` marker once BOTH leader teardown and group shutdown are complete.
+pub(crate) fn complete_pid1_group_shutdown_marker(exit_code: i32, teardown_completed: bool) {
+    PID1_CI_EXIT_COORDINATOR.note_group_shutdown(exit_code, teardown_completed);
+    maybe_emit_pid1_ci_exit_marker();
+}
+
+/// Outcome of [`run_pid1_pre_zombie_flush_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Pid1PreZombieOutcome {
+    /// `true` iff this task atomically claimed the thread group's last-live
+    /// transition (`1 -> 0`) before `publish_zombie_locked()`.
+    claimed_last_live: bool,
+    /// `true` iff no active `kacctd` accounting worker existed so accounting
+    /// shutdown was latched and `on_sync` (`invoke_vfs_shutdown_sync`) ran in
+    /// live sleepable context before `publish_zombie_locked()`.
+    vfs_synced_pre_zombie: bool,
+}
+
+/// Execute PID 1's pre-Zombie durability sequence in strict order:
+/// 1. `robust_list` and PI-futex cleanup (clearing `robust_list_head` and
+///    publishing `futex_cleanup_done` afterward so the post-Zombie path skips
+///    a second walk),
+/// 2. `clear_child_tid` zeroing + futex wake,
+/// 3. dirty `MAP_SHARED` PTE harvest & page-cache staging,
+/// 4. atomic last-live claim (`ThreadGroup::try_leave_if_last_live`, `1 -> 0`)
+///    with NPROC freeze,
+/// 5. conditional no-worker accounting shutdown latch (`try_latch_no_worker`)
+///    followed by VFS shutdown durability sweep (`on_sync`). When `kacctd` IS
+///    active (`try_latch_no_worker() == false`), `on_sync` is deferred to
+///    `kacctd`'s shutdown handoff so PID 1's own exit accounting record drains
+///    to disk strictly before VFS shutdown sync executes.
+///
+/// Returns [`Pid1PreZombieOutcome`] indicating whether this call claimed the
+/// last-live transition and whether pre-Zombie VFS shutdown sync ran.
+#[allow(clippy::too_many_arguments)]
+fn run_pid1_pre_zombie_flush_with(
+    process: &ProcessArc,
+    pid: ProcessId,
+    tgid: ProcessId,
+    try_latch_no_worker: impl FnOnce() -> bool,
+    mut on_robust: impl FnMut(ProcessId, ProcessId, u64, ProcessId),
+    mut on_clear_tid: impl FnMut(&ProcessArc, ProcessId, ProcessId, u64, usize),
+    mut on_harvest: impl FnMut(&ProcessArc),
+    mut on_sync: impl FnMut(),
+) -> Pid1PreZombieOutcome {
+    let (p1_has_robust, p1_clear_child_tid, p1_gen, p1_owner_tid, p1_mm_space) = {
+        let proc = process.lock();
+        let owner_tid =
+            crate::pid_namespace::pid_in_owning_namespace(&proc.pid_ns_chain).unwrap_or(pid);
+        (
+            proc.robust_list_head != 0,
+            proc.clear_child_tid,
+            proc.generation,
+            owner_tid,
+            proc.memory_space,
+        )
+    };
+    on_robust(pid, tgid, p1_gen, p1_owner_tid);
+    {
+        let mut proc = process.lock();
+        if p1_has_robust {
+            proc.robust_list_head = 0;
+        }
+        proc.futex_cleanup_done.store(true, Ordering::Release);
+    }
+    if p1_clear_child_tid != 0 && p1_mm_space != 0 {
+        on_clear_tid(process, pid, tgid, p1_clear_child_tid, p1_mm_space);
+    }
+    on_harvest(process);
+    // Atomically claim the last-live transition (`1 -> 0`) under the PCB lock
+    // BEFORE latching accounting shutdown and running `invoke_vfs_shutdown_sync()`
+    // so a racing sibling cannot make this task become last-live only *after*
+    // VFS shutdown completes.
+    let claimed_last_live = {
+        let mut proc = process.lock();
+        if !proc.group_live {
+            true
+        } else if proc.thread_group.try_leave_if_last_live() {
+            // Freeze this task's NPROC charge at committed live-set departure
+            // (`group_live -> false`), mirroring `terminate_process`'s ordinary
+            // `leave_live` branch so the charge transitions exactly once.
+            proc.freeze_nproc_on_exit_locked();
+            proc.group_live = false;
+            true
+        } else {
+            false
+        }
+    };
+    let mut vfs_synced_pre_zombie = false;
+    if claimed_last_live && try_latch_no_worker() {
+        on_sync();
+        vfs_synced_pre_zombie = true;
+    }
+    Pid1PreZombieOutcome {
+        claimed_last_live,
+        vfs_synced_pre_zombie,
+    }
+}
+
+/// Run post-Zombie robust-futex and PI-futex ownership cleanup if pre-Zombie
+/// cleanup did not already complete (`!futex_cleanup_done`), unconditionally
+/// regardless of `robust_list_head` so PI-only non-init non-accounting zombies
+/// always release PI ownership before `teardown_done` (never stranding queued
+/// waiters until reaping).
+fn run_post_zombie_futex_cleanup_if_needed(
+    process: &ProcessArc,
+    pid: ProcessId,
+    tgid: ProcessId,
+    generation: u64,
+    owner_tid: ProcessId,
+    mut on_robust: impl FnMut(ProcessId, ProcessId, u64, ProcessId),
+) -> bool {
+    if process.lock().futex_cleanup_done.load(Ordering::Acquire) {
+        return false;
+    }
+    on_robust(pid, tgid, generation, owner_tid);
+    {
+        let mut proc = process.lock();
+        proc.robust_list_head = 0;
+        proc.futex_cleanup_done.store(true, Ordering::Release);
+    }
+    true
+}
+
+/// Clear `clear_child_tid` in `process`'s address space and wake one futex
+/// waiter on success. Used on the normal post-Zombie exit path as well as
+/// PID 1's pre-Zombie durability flush (strictly before dirty `MAP_SHARED`
+/// harvest and `invoke_vfs_shutdown_sync()`).
+fn perform_exit_clear_child_tid(
+    process: &ProcessArc,
+    pid: ProcessId,
+    tgid: ProcessId,
+    clear_child_tid: u64,
+    memory_space: usize,
+) {
+    let tid_addr = clear_child_tid as usize;
+    let self_exit = current_pid() == Some(pid);
+
+    // If the page holding `clear_child_tid` was swapped out before
+    // registration (or is in a transient `PTE_SWAP_WP` state), bring it
+    // resident from schedulable (`IF=1`) context OUTSIDE
+    // `with_temporary_address_space` before performing the guarded write.
+    // Self-exit already pre-resolved this while `Running` (before
+    // publishing `Zombie`), so only remote teardown needs to swap in here.
+    if !self_exit && (crate::swap::has_active_swap() || mm::thp::has_thp_collapse_wp_started()) {
+        #[cfg(all(target_arch = "x86_64", target_os = "none"))]
+        let can_swap_in = x86_64::instructions::interrupts::are_enabled();
+        #[cfg(not(all(target_arch = "x86_64", target_os = "none")))]
+        let can_swap_in = true;
+        if can_swap_in {
+            let _ = crate::swap::try_swap_in_user_range_for_pid_access(
+                pid,
+                tid_addr,
+                core::mem::size_of::<u32>(),
+                true,
+            );
+        }
+    }
+
+    // 写入 0 到 clear_child_tid 地址（SMAP + fault-tolerant）
+    // Self-exiting threads are already executing on their own `memory_space`,
+    // skipping `with_temporary_address_space` (`TEMP_AS_ACTIVE_COUNT` SeqCst
+    // bounce + IRQ disable + CR3 read).
+    let cleared = if self_exit && mm::tlb_shootdown::current_cpu_cr3() == memory_space as u64 {
+        store_user_tid_word(tid_addr, 0).is_ok()
+    } else {
+        unsafe {
+            use x86_64::structures::paging::PhysFrame;
+            use x86_64::PhysAddr;
+
+            let target = PhysAddr::try_new(memory_space as u64)
+                .ok()
+                .filter(|_| memory_space & 0xfff == 0)
+                .map(PhysFrame::containing_address);
+            target.is_some_and(|target| {
+                mm::tlb_shootdown::with_temporary_address_space(target, || {
+                    store_user_tid_word(tid_addr, 0).is_ok()
+                })
+            })
+        }
+    };
+    process.lock().clear_child_tid = 0;
+
+    // Perf Phase 7: For a self-exiting non-leader CLONE_VM thread, switch
+    // this CPU off the shared CR3 STRICTLY BEFORE waking the joining parent
+    // via `clear_child_tid` futex. This ensures `TRACKED_CR3[this_cpu]` is
+    // already `boot_cr3` when the woken parent immediately calls `munmap`
+    // on the exited thread's stack, avoiding an unnecessary SMP TLB shootdown IPI.
+    if tgid != pid && self_exit {
+        activate_memory_space(0, Some(0));
+    }
+
+    if cleared {
+        // 唤醒等待在 clear_child_tid 地址上的 futex
+        let woken = notify_futex_wake(tgid, tid_addr, 1);
+        if woken > 0 {
+            // Gate address-revealing log behind debug_assertions
+            kprintln!(
+                "  Woke {} waiters on clear_child_tid=0x{:x}",
+                woken,
+                clear_child_tid
+            );
+            let _ = woken; // suppress unused warning in release
+        }
+    } else {
+        // A misaligned word can fault after a partial byte copy.
+        #[cfg(debug_assertions)]
+        kprintln!(
+            "[terminate_process] clear_child_tid write to 0x{:x} failed; no wake",
+            clear_child_tid
+        );
+    }
+}
+
+#[cfg(test)]
+static TEST_HARVEST_TLB_FLUSH_HOOK: Mutex<Option<fn(u64, usize, usize)>> = Mutex::new(None);
+#[cfg(test)]
+static TEST_HARVEST_FAKE_DIRTY_ROOT: AtomicU64 = AtomicU64::new(0);
+
+/// Flush TLB translations for `[start, start + len)` strictly in address space
+/// `root_phys` after clearing hardware `DIRTY` PTE bits. Targets `root_phys`
+/// explicitly via [`mm::tlb_shootdown::flush_address_space_range`] so sibling
+/// CPUs running `root_phys` receive the shootdown even when the local CPU has
+/// already switched to boot CR3 (e.g., self-exiting non-leader PID 1 threads).
+#[inline]
+fn flush_harvested_dirty_range(root_phys: u64, start: usize, len: usize) {
+    #[cfg(test)]
+    if let Some(hook) = *TEST_HARVEST_TLB_FLUSH_HOOK.lock() {
+        hook(root_phys, start, len);
+        return;
+    }
+    if let Ok(phys) = x86_64::PhysAddr::try_new(root_phys) {
+        mm::tlb_shootdown::flush_address_space_range(
+            phys,
+            x86_64::VirtAddr::new(start as u64),
+            len,
+        );
+    } else {
+        mm::tlb_shootdown::flush_all_address_spaces();
+    }
+}
+
+/// Harvest and stage all dirty `MAP_SHARED` file-backed pages for `process`
+/// while it is still schedulable (`Running`), strictly outside PCB and `MmLock`
+/// spinlocks and without heap allocation. Used before PID 1's pre-Zombie
+/// `invoke_vfs_shutdown_sync()` so dirty shared mappings reach durable media
+/// before `CI-EXIT`.
+fn harvest_and_stage_dirty_shared_mappings_for_exit(process: &ProcessArc) {
+    let (memory_space, mm_arc) = {
+        let proc = process.lock();
+        (proc.memory_space, Arc::clone(&proc.mm))
+    };
+    if memory_space == 0 {
+        return;
+    }
+    let mut last_base: Option<usize> = None;
+    loop {
+        let next = {
+            let mm = mm_arc.lock();
+            let start_bound = match last_base {
+                Some(prev) => core::ops::Bound::Excluded(prev),
+                None => core::ops::Bound::Unbounded,
+            };
+            let found = mm
+                .file_regions
+                .range((start_bound, core::ops::Bound::Unbounded))
+                .find(|(_, fr)| fr.shared && fr.shared_pages.is_some())
+                .map(|(&base, fr)| {
+                    let (fp_start, fp_end) = fr.file_page_range();
+                    (
+                        base,
+                        fr.len,
+                        fr.file_offset,
+                        fp_start,
+                        fp_end,
+                        Arc::clone(fr.shared_pages.as_ref().unwrap()),
+                        fr.peer_state.clone(),
+                    )
+                });
+            found
+        };
+        let Some((base, len, file_offset, fp_start, fp_end, sfp, peer_state)) = next else {
+            break;
+        };
+        last_base = Some(base);
+        sfp.harvest_dirty_ptes_for_root(
+            memory_space as u64,
+            base,
+            file_offset,
+            base,
+            base.saturating_add(len),
+            true,
+        );
+        if let Err(err) = sfp.sync_range(fp_start, fp_end, false, false) {
+            if let Some(ref peer) = peer_state {
+                peer.record_writeback_error(err);
+            }
+        }
+    }
+}
+
+/// Return `true` if the current CPU is executing a normal runnable task
+/// (`pid != 0` with `ProcessState::Running` or `ProcessState::Ready`) that may
+/// safely execute sleepable deferred work without risking switching away while
+/// `Stopped`, `Blocked`, or `Zombie`.
+pub(crate) fn current_task_is_runnable_for_sleepable_drain() -> bool {
+    let Some(pid) = current_pid() else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    with_process_ref(pid, |proc_arc| {
+        proc_arc
+            .try_lock()
+            .is_some_and(|p| matches!(p.state, ProcessState::Running | ProcessState::Ready))
+    })
+    .unwrap_or(false)
+}
+
+#[cfg(any(test, feature = "host_harness", not(target_os = "none")))]
+fn test_pid_placeholder() -> &'static ProcessArc {
+    // Never dropped, so that filling a slot does not free it under the table lock.
+    static PLACEHOLDER: spin::Once<ProcessArc> = spin::Once::new();
+    PLACEHOLDER.call_once(|| {
+        let name = ProcessNameSnapshot::from_parts("reserved", "");
+        let pcb = Process::try_new_pcb(0, 0, name, 120).expect("create placeholder pcb");
+        pcb.lock().state = ProcessState::Provisioning;
+        pcb
+    })
+}
+
+#[cfg(any(test, feature = "host_harness", not(target_os = "none")))]
+pub fn insert_process_for_test(pid: ProcessId, proc_arc: ProcessArc) {
+    let placeholder = test_pid_placeholder();
+    let displaced = {
+        let mut table = PROCESS_TABLE.lock();
+        while table.len() <= pid {
+            table.try_push(None).expect("grow PROCESS_TABLE for test");
+        }
+        assert!(
+            table[pid]
+                .as_ref()
+                .is_none_or(|slot| Arc::ptr_eq(slot, placeholder)),
+            "insert_process_for_test: slot {} already occupied",
+            pid
+        );
+        note_process_table_insert_locked();
+        table[pid].replace(proc_arc)
+    };
+    drop(displaced);
+}
+
+#[cfg(any(test, feature = "host_harness", not(target_os = "none")))]
+pub fn remove_process_for_test(pid: ProcessId, expected: &ProcessArc) {
+    let removed = {
+        let mut table = PROCESS_TABLE.lock();
+        if pid < table.len()
+            && table[pid]
+                .as_ref()
+                .is_some_and(|slot| Arc::ptr_eq(slot, expected))
+        {
+            let old = table[pid].take();
+            if old.is_some() {
+                note_process_table_remove_locked();
+            }
+            old
+        } else {
+            None
+        }
+    };
+    drop(removed);
 }
 
 /// Detach a sole-owner dying task's user address space and collect its cgroup
@@ -40090,16 +40741,9 @@ fn oom_resident_pages(state: &MmState) -> u64 {
 /// Each slot gets a placeholder that every scan skips. Empty slots would not be
 /// safe: when a process of another test goes away and all slots are empty,
 /// `reclaim_empty_process_table` frees the whole table.
-#[cfg(test)]
-pub(crate) fn reserve_test_pids<const N: usize>() -> [ProcessId; N] {
-    // Never dropped, so that filling a slot does not free it under the table lock.
-    static PLACEHOLDER: spin::Once<ProcessArc> = spin::Once::new();
-    let placeholder = PLACEHOLDER.call_once(|| {
-        let name = ProcessNameSnapshot::from_parts("reserved", "");
-        let pcb = Process::try_new_pcb(0, 0, name, 120).expect("create placeholder pcb");
-        pcb.lock().state = ProcessState::Provisioning;
-        pcb
-    });
+#[cfg(any(test, feature = "host_harness", not(target_os = "none")))]
+pub fn reserve_test_pids<const N: usize>() -> [ProcessId; N] {
+    let placeholder = test_pid_placeholder();
     let mut table = PROCESS_TABLE.write();
     let pad = 2usize.saturating_sub(table.len());
     table
@@ -41378,14 +42022,17 @@ mod process_hotpath_tests {
             "preparation preserves parent policy"
         );
         let parent_gen = shared_mm.exec_gen();
-        let (old_s, old_u, owns_old, owned_mm, old_gen) = commit_exec_memory_space_swap(
-            child_slot,
-            &child,
-            NEW_AS,
-            NEW_USER_AS,
-            true,
-            Some((new_mm1, res1)),
-        );
+        let (old_s, old_u, owns_old, owned_mm, old_gen, perf_detach1) =
+            commit_exec_memory_space_swap(
+                child_slot,
+                &child,
+                NEW_AS,
+                NEW_USER_AS,
+                true,
+                Some((new_mm1, res1)),
+            );
+        assert!(perf_detach1.revoked_unpriv);
+        assert_eq!(child.lock().thread_group.perf_exec_revocation_gen(), 1);
         assert_eq!(old_gen, parent_gen);
         assert_eq!(shared_mm.exec_gen(), parent_gen);
         assert_ne!(child.lock().mm.exec_gen(), parent_gen);
@@ -41422,7 +42069,7 @@ mod process_hotpath_tests {
         shared_mm.lock().dumpable = false;
         new_mm2.lock().apply_exec_access(false, &exec_ns);
         assert!(!shared_mm.lock().dumpable);
-        let (old_s2, old_u2, owns_old2, owned_mm2, _) = commit_exec_memory_space_swap(
+        let (old_s2, old_u2, owns_old2, owned_mm2, _, perf_detach2) = commit_exec_memory_space_swap(
             child_slot,
             &child,
             NEW_AS,
@@ -41430,6 +42077,8 @@ mod process_hotpath_tests {
             false,
             Some((new_mm2, res2)),
         );
+        assert!(!perf_detach2.revoked_unpriv);
+        assert_eq!(child.lock().thread_group.perf_exec_revocation_gen(), 1);
         assert_eq!((old_s2, old_u2), (SHARED_AS, SHARED_USER_AS));
         assert!(
             owns_old2,
@@ -41452,7 +42101,7 @@ mod process_hotpath_tests {
         let old_gen = child.lock().mm.exec_gen();
         let next_ns = crate::user_namespace::root_user_namespace();
         child.lock().user_ns = Arc::clone(&next_ns);
-        let (_, _, _, _, retired_gen) = commit_exec_memory_space_swap(
+        let (_, _, _, _, retired_gen, perf_detach3) = commit_exec_memory_space_swap(
             child_slot,
             &child,
             SHARED_AS,
@@ -41460,6 +42109,8 @@ mod process_hotpath_tests {
             true,
             None,
         );
+        assert!(perf_detach3.revoked_unpriv);
+        assert_eq!(child.lock().thread_group.perf_exec_revocation_gen(), 2);
         assert_eq!(retired_gen, old_gen);
         let c = child.lock();
         assert_eq!(
@@ -42239,16 +42890,16 @@ mod process_hotpath_tests {
             "Process PCB size must stay within the 3776-byte 1x boot CoreProcess budget"
         );
         assert!(
+            core::mem::size_of::<ThreadGroup>() <= 168,
+            "ThreadGroup size must stay within the 168-byte 1x boot CoreProcess budget"
+        );
+        assert!(
             core::mem::size_of::<SharedCredentials>() <= 160,
             "SharedCredentials size must stay within the 160-byte 1x boot CoreProcess budget"
         );
         assert!(
             core::mem::size_of::<MmState>() <= 888,
             "MmState size must stay within the 888-byte 1x boot CoreProcess budget"
-        );
-        assert!(
-            core::mem::size_of::<ThreadGroup>() <= 168,
-            "ThreadGroup size must stay within the 168-byte 1x boot CoreProcess budget"
         );
     }
 
@@ -43535,6 +44186,454 @@ mod cap_clone_reconcile_tests {
             stop_barrier_step(StopBarrierObservation::Fatal(137), false),
             StopBarrierStep::ReturnFatal(137)
         );
+    }
+
+    #[test]
+    fn pid1_pre_zombie_flush_orders_exit_writes_before_shared_harvest_and_sync() {
+        mm::publish_heap_budgets();
+        let pcb = Process::try_new_pcb(
+            1,
+            0,
+            ProcessNameSnapshot::from_parts("init-order-test", ""),
+            120,
+        )
+        .expect("alloc init test pcb");
+        {
+            let mut p = pcb.lock();
+            p.state = ProcessState::Running;
+            p.teardown_claimed.store(true, Ordering::Release);
+            p.memory_space = 0x5000;
+            p.robust_list_head = 0x7000_0000;
+            p.clear_child_tid = 0x7000_1000;
+        }
+
+        // Case 1: No active `kacctd` worker (`try_latch_no_worker() == true`) ->
+        // robust/PI cleanup -> clear_child_tid -> MAP_SHARED harvest -> pre-Zombie sync.
+        let stages: spin::Mutex<alloc::vec::Vec<&'static str>> =
+            spin::Mutex::new(alloc::vec::Vec::new());
+        let outcome = run_pid1_pre_zombie_flush_with(
+            &pcb,
+            1,
+            1,
+            || {
+                assert_eq!(
+                    pcb.lock().thread_group.live(),
+                    0,
+                    "try_latch_no_worker must run strictly after claiming last-live"
+                );
+                stages.lock().push("latch_no_worker");
+                true
+            },
+            |pid, tgid, _gen, owner_tid| {
+                assert_eq!((pid, tgid, owner_tid), (1, 1, 1));
+                assert!(pcb.lock().teardown_claimed.load(Ordering::Acquire));
+                assert_eq!(pcb.lock().state, ProcessState::Running);
+                stages.lock().push("robust");
+            },
+            |proc_arc, pid, tgid, ctid, mm_space| {
+                assert_eq!((pid, tgid, ctid, mm_space), (1, 1, 0x7000_1000, 0x5000));
+                assert_eq!(
+                    proc_arc.lock().robust_list_head,
+                    0,
+                    "robust_list_head must be cleared immediately after robust cleanup"
+                );
+                proc_arc.lock().clear_child_tid = 0;
+                stages.lock().push("clear_tid");
+            },
+            |proc_arc| {
+                assert_eq!(proc_arc.lock().robust_list_head, 0);
+                assert_eq!(proc_arc.lock().clear_child_tid, 0);
+                stages.lock().push("harvest");
+            },
+            || {
+                stages.lock().push("sync");
+            },
+        );
+        assert!(
+            outcome.claimed_last_live && outcome.vfs_synced_pre_zombie,
+            "last-live PID 1 without active kacctd must claim last-live and run pre-Zombie sync"
+        );
+        assert_eq!(
+            stages.lock().as_slice(),
+            &["robust", "clear_tid", "harvest", "latch_no_worker", "sync"],
+            "PID 1 exit-time writes and MAP_SHARED harvest must precede shutdown sync"
+        );
+        assert_eq!(pcb.lock().robust_list_head, 0);
+        assert_eq!(pcb.lock().clear_child_tid, 0);
+        assert!(
+            !pcb.lock().group_live,
+            "claiming last-live must clear group_live so leave_live is not double-decremented"
+        );
+
+        // Case 2: Active `kacctd` worker (`try_latch_no_worker() == false`) ->
+        // robust/PI cleanup -> clear_child_tid -> MAP_SHARED harvest, while
+        // deferring VFS shutdown sync to `kacctd` handoff so PID 1's own
+        // accounting record drains to disk strictly before VFS shutdown sync.
+        {
+            let mut p = pcb.lock();
+            p.group_live = true;
+            p.thread_group.live.store(1, Ordering::Release);
+            p.futex_cleanup_done.store(false, Ordering::Release);
+            p.robust_list_head = 0x7000_2000;
+            p.clear_child_tid = 0x7000_3000;
+        }
+        let deferred_stages: spin::Mutex<alloc::vec::Vec<&'static str>> =
+            spin::Mutex::new(alloc::vec::Vec::new());
+        let outcome_worker_active = run_pid1_pre_zombie_flush_with(
+            &pcb,
+            1,
+            1,
+            || {
+                deferred_stages.lock().push("latch_busy");
+                false
+            },
+            |_, _, _, _| deferred_stages.lock().push("robust"),
+            |proc_arc, _, _, _, _| {
+                proc_arc.lock().clear_child_tid = 0;
+                deferred_stages.lock().push("clear_tid");
+            },
+            |_| deferred_stages.lock().push("harvest"),
+            || deferred_stages.lock().push("sync"),
+        );
+        assert!(
+            outcome_worker_active.claimed_last_live && !outcome_worker_active.vfs_synced_pre_zombie,
+            "when kacctd is active, PID 1 must defer VFS shutdown sync to kacctd handoff"
+        );
+        assert_eq!(
+            deferred_stages.lock().as_slice(),
+            &["robust", "clear_tid", "harvest", "latch_busy"],
+            "pre-Zombie sync must not run ahead of kacctd accounting drain"
+        );
+
+        // Non-last-live sibling thread (`live == 2`) must defer durability sync
+        // to the actual last-live thread.
+        {
+            let mut p = pcb.lock();
+            p.group_live = true;
+            p.thread_group.live.store(2, Ordering::Release);
+            p.futex_cleanup_done.store(false, Ordering::Release);
+        }
+        let non_last_stages: spin::Mutex<alloc::vec::Vec<&'static str>> =
+            spin::Mutex::new(alloc::vec::Vec::new());
+        let outcome_non_last = run_pid1_pre_zombie_flush_with(
+            &pcb,
+            1,
+            1,
+            || true,
+            |_, _, _, _| non_last_stages.lock().push("robust"),
+            |_, _, _, _, _| {},
+            |proc_arc| {
+                assert!(
+                    proc_arc.lock().futex_cleanup_done.load(Ordering::Acquire),
+                    "futex_cleanup_done must be published immediately after unconditional robust/PI cleanup"
+                );
+                non_last_stages.lock().push("harvest");
+            },
+            || non_last_stages.lock().push("sync"),
+        );
+        assert!(
+            !outcome_non_last.claimed_last_live && !outcome_non_last.vfs_synced_pre_zombie,
+            "non-last-live PID 1 thread must defer sync to actual last live member"
+        );
+        assert_eq!(non_last_stages.lock().as_slice(), &["robust", "harvest"]);
+        assert!(
+            pcb.lock().futex_cleanup_done.load(Ordering::Acquire),
+            "unconditional robust/PI cleanup must run even with zero robust_list_head"
+        );
+        assert!(
+            pcb.lock().group_live,
+            "non-last-live thread must keep group_live=true for leave_live()"
+        );
+        assert_eq!(pcb.lock().thread_group.live(), 2);
+
+        // A-R12-MAJOR-1: Ordinary non-init, accounting-disabled PI-only exit
+        // (`robust_list_head == 0`, `futex_cleanup_done == false`) MUST still
+        // invoke post-Zombie robust/PI cleanup and publish `futex_cleanup_done`
+        // strictly BEFORE `teardown_done`, and MUST NOT invoke a second cleanup
+        // once `futex_cleanup_done` is already true.
+        {
+            let pi_only = Process::try_new_pcb(
+                43,
+                1,
+                ProcessNameSnapshot::from_parts("pi-only-exit", ""),
+                120,
+            )
+            .expect("alloc pi-only test pcb");
+            let gen = {
+                let mut p = pi_only.lock();
+                p.state = ProcessState::Zombie;
+                p.teardown_claimed.store(true, Ordering::Release);
+                p.robust_list_head = 0;
+                p.generation
+            };
+            let calls = core::sync::atomic::AtomicUsize::new(0);
+            let ran = run_post_zombie_futex_cleanup_if_needed(
+                &pi_only,
+                43,
+                43,
+                gen,
+                43,
+                |pid, tgid, g, tid| {
+                    assert_eq!((pid, tgid, g, tid), (43, 43, gen, 43));
+                    assert!(
+                        !pi_only.lock().teardown_done.load(Ordering::Acquire),
+                        "PI-only cleanup must run strictly before teardown_done"
+                    );
+                    // lint-fetch-add: allow
+                    calls.fetch_add(1, Ordering::AcqRel);
+                },
+            );
+            assert!(
+                ran,
+                "PI-only exit with zero robust_list_head must run post-Zombie cleanup"
+            );
+            assert_eq!(calls.load(Ordering::Acquire), 1);
+            assert!(
+                pi_only.lock().futex_cleanup_done.load(Ordering::Acquire),
+                "post-Zombie PI-only cleanup must publish futex_cleanup_done"
+            );
+            assert!(
+                !pi_only.lock().teardown_done.load(Ordering::Acquire),
+                "futex_cleanup_done is published before teardown_done"
+            );
+            let ran_again =
+                run_post_zombie_futex_cleanup_if_needed(&pi_only, 43, 43, gen, 43, |_, _, _, _| {
+                    // lint-fetch-add: allow
+                    calls.fetch_add(1, Ordering::AcqRel);
+                });
+            assert!(
+                !ran_again,
+                "post-Zombie cleanup must skip when futex_cleanup_done is already set"
+            );
+            assert_eq!(calls.load(Ordering::Acquire), 1);
+        }
+
+        // A-MAJOR-4: PID 1 CI-EXIT marker coordinator must wait for BOTH
+        // leader teardown AND last-live group shutdown (including `kacctd`
+        // handoff completion), emit exactly once, and preserve the canonical
+        // group exit code regardless of completion order.
+        let coord_leader_first = Pid1CiExitCoordinator::new();
+        coord_leader_first.note_leader_teardown();
+        assert_eq!(
+            coord_leader_first.try_claim_marker(),
+            None,
+            "leader exiting before last-live sibling/kacctd must NOT emit CI-EXIT early"
+        );
+        coord_leader_first.note_group_shutdown(42, true);
+        assert_eq!(
+            coord_leader_first.try_claim_marker(),
+            Some((42, true)),
+            "group shutdown completing after leader teardown must emit canonical group exit code"
+        );
+        assert_eq!(
+            coord_leader_first.try_claim_marker(),
+            None,
+            "CI-EXIT marker must be emitted at most once"
+        );
+
+        let coord_single = Pid1CiExitCoordinator::new();
+        coord_single.note_leader_teardown();
+        coord_single.note_group_shutdown(0, true);
+        assert_eq!(coord_single.try_claim_marker(), Some((0, true)));
+        assert_eq!(coord_single.try_claim_marker(), None);
+
+        // Reverse order: group shutdown (or `kacctd` completion) finishes
+        // BEFORE leader finishes teardown.
+        let coord_group_first = Pid1CiExitCoordinator::new();
+        coord_group_first.note_group_shutdown(139, true);
+        assert_eq!(
+            coord_group_first.try_claim_marker(),
+            None,
+            "group shutdown completing before leader teardown must NOT emit CI-EXIT early"
+        );
+        coord_group_first.note_leader_teardown();
+        assert_eq!(
+            coord_group_first.try_claim_marker(),
+            Some((139, true)),
+            "leader finishing teardown after group shutdown must emit canonical group exit code"
+        );
+        assert_eq!(coord_group_first.try_claim_marker(), None);
+
+        // A-R20-MAJOR-2 / A-R21-MINOR-1 / C-R21-MINOR-2: Exercise the REAL
+        // production `harvest_and_stage_dirty_shared_mappings_for_exit()` ->
+        // `SharedFilePages::harvest_dirty_ptes_for_root()` path after a
+        // self-exiting non-leader PID 1 thread executes `clear_child_tid`
+        // (switching the local CPU off `PROC_ROOT` to `BOOT_ROOT`) while a
+        // sibling remains live on `PROC_ROOT`. Verifies the production harvest
+        // call site dispatches explicit `root_phys` (`PROC_ROOT`) shootdown
+        // rather than `flush_current_as_range()` (`BOOT_ROOT`).
+        {
+            let _serial = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+            const PROC_ROOT: u64 = 0x2000_0000;
+            const BOOT_ROOT: u64 = 0x1000_0000;
+            const VMA_BASE: usize = 0x0000_7000_0000;
+            let prev_cr3 = mm::tlb_shootdown::current_cpu_cr3();
+            struct RestoreCr3(u64);
+            impl Drop for RestoreCr3 {
+                fn drop(&mut self) {
+                    TEST_HARVEST_FAKE_DIRTY_ROOT.store(0, Ordering::Release);
+                    *TEST_HARVEST_TLB_FLUSH_HOOK.lock() = None;
+                    mm::tlb_shootdown::track_cr3_switch(self.0);
+                }
+            }
+            let _restore = RestoreCr3(prev_cr3);
+            mm::tlb_shootdown::track_cr3_switch(PROC_ROOT);
+            TEST_HARVEST_FAKE_DIRTY_ROOT.store(PROC_ROOT, Ordering::Release);
+
+            static OBSERVED_FLUSH: spin::Mutex<Option<(u64, u64, usize, usize)>> =
+                spin::Mutex::new(None);
+            *OBSERVED_FLUSH.lock() = None;
+            fn record_flush(root_phys: u64, start: usize, len: usize) {
+                let cur_cr3 = mm::tlb_shootdown::current_cpu_cr3();
+                *OBSERVED_FLUSH.lock() = Some((root_phys, cur_cr3, start, len));
+            }
+            *TEST_HARVEST_TLB_FLUSH_HOOK.lock() = Some(record_flush);
+
+            struct DummySharedBacking;
+            impl MmapFileBacking for DummySharedBacking {
+                fn dev_ino(&self) -> (u64, u64) {
+                    (0xfe01, 0x0001)
+                }
+                fn file_size(&self) -> Result<u64, crate::syscall::SyscallError> {
+                    Ok(4096)
+                }
+                fn read_at(
+                    &self,
+                    _offset: u64,
+                    _dst: &mut [u8],
+                ) -> Result<usize, crate::syscall::SyscallError> {
+                    Ok(0)
+                }
+                fn is_writable(&self) -> bool {
+                    true
+                }
+            }
+            let backing: Arc<dyn MmapFileBacking> = Arc::new(DummySharedBacking);
+            let sfp = SharedFilePages::try_new(Arc::clone(&backing), true, 0, 1)
+                .expect("alloc worker sfp");
+            let fr = FileMmapRegion::new(backing, 0, 4096, true, 4096, Some(sfp), true);
+
+            let worker = Process::try_new_pcb(
+                2,
+                0,
+                ProcessNameSnapshot::from_parts("init-worker", ""),
+                120,
+            )
+            .expect("alloc init non-leader test pcb");
+            {
+                let mut p = worker.lock();
+                p.tgid = 1;
+                p.state = ProcessState::Running;
+                p.teardown_claimed.store(true, Ordering::Release);
+                p.memory_space = PROC_ROOT as usize;
+                p.clear_child_tid = 0x7000_1000;
+                p.group_live = true;
+                p.thread_group.live.store(2, Ordering::Release);
+                p.mm.lock()
+                    .file_regions
+                    .try_insert(VMA_BASE, fr)
+                    .expect("insert worker fr");
+            }
+            let outcome_worker = run_pid1_pre_zombie_flush_with(
+                &worker,
+                2,
+                1,
+                || true,
+                |_, _, _, _| {},
+                |proc_arc, pid, tgid, _ctid, _mm_space| {
+                    assert_ne!(tgid, pid);
+                    proc_arc.lock().clear_child_tid = 0;
+                    // Mirror `perform_exit_clear_child_tid()` switching a
+                    // self-exiting non-leader CLONE_VM thread to boot CR3.
+                    mm::tlb_shootdown::track_cr3_switch(BOOT_ROOT);
+                },
+                |proc_arc| {
+                    assert_eq!(
+                        mm::tlb_shootdown::current_cpu_cr3(),
+                        BOOT_ROOT,
+                        "local CPU must already be on boot CR3 during non-leader harvest"
+                    );
+                    harvest_and_stage_dirty_shared_mappings_for_exit(proc_arc);
+                },
+                || {},
+            );
+            assert!(!outcome_worker.claimed_last_live && !outcome_worker.vfs_synced_pre_zombie);
+            assert_eq!(
+                *OBSERVED_FLUSH.lock(),
+                Some((PROC_ROOT, BOOT_ROOT, VMA_BASE, 4096)),
+                "production harvest_dirty_ptes_for_root must target PROC_ROOT explicitly even after local CPU switched to BOOT_ROOT"
+            );
+        }
+
+        // B-R21-4: Early PID 1 last-live claim (`try_leave_if_last_live`) must
+        // freeze the task's NPROC charge once under the PCB lock when clearing
+        // `group_live`, transitioning from live-group to frozen without
+        // double-decrementing in `terminate_process`'s later departure check.
+        {
+            const PID1_NPROC_UID: u32 = 454_991;
+            let iso_ns = crate::user_namespace::UserNamespace::new_child(Arc::clone(
+                &crate::user_namespace::ROOT_USER_NAMESPACE,
+            ))
+            .expect("iso user ns for pid1 nproc test");
+            let ns_id = iso_ns.id().raw();
+            let pid1_nproc = Process::try_new_pcb(
+                1,
+                0,
+                ProcessNameSnapshot::from_parts("init-nproc-freeze", ""),
+                120,
+            )
+            .expect("alloc init-nproc test pcb");
+            let res = NprocReservation::try_acquire_standalone(
+                NprocIdentity::new(Arc::clone(&iso_ns), PID1_NPROC_UID),
+                16,
+                false,
+            )
+            .expect("acquire nproc reservation");
+            {
+                let mut p = pid1_nproc.lock();
+                p.user_ns = Arc::clone(&iso_ns);
+                p.state = ProcessState::Running;
+                p.teardown_claimed.store(true, Ordering::Release);
+                p.group_live = true;
+                p.thread_group.live.store(1, Ordering::Release);
+                let disarmed = res.attach_to_pcb_locked(&mut p, 0);
+                drop(disarmed);
+                p.commit_pending_nproc_locked();
+                assert!(
+                    p.nproc_is_live_group(),
+                    "committed PID 1 must begin with live-group NPROC charge"
+                );
+            }
+            assert_eq!(nproc_count_for((ns_id, PID1_NPROC_UID)), 1);
+            let out_nproc = run_pid1_pre_zombie_flush_with(
+                &pid1_nproc,
+                1,
+                1,
+                || false,
+                |_, _, _, _| {},
+                |_, _, _, _, _| {},
+                |_| {},
+                || {},
+            );
+            assert!(out_nproc.claimed_last_live && !out_nproc.vfs_synced_pre_zombie);
+            {
+                let p = pid1_nproc.lock();
+                assert!(!p.group_live);
+                assert!(
+                    !p.nproc_is_live_group(),
+                    "early last-live claim must freeze PID 1's NPROC charge"
+                );
+                assert_eq!(
+                    p.thread_group.nproc().lock().live_tasks,
+                    0,
+                    "live_tasks must drop to 0 on early last-live freeze"
+                );
+            }
+            // Charge stays counted as frozen zombie until logical reap.
+            assert_eq!(nproc_count_for((ns_id, PID1_NPROC_UID)), 1);
+            drop(pid1_nproc);
+            assert_eq!(nproc_count_for((ns_id, PID1_NPROC_UID)), 0);
+        }
     }
 
     #[test]

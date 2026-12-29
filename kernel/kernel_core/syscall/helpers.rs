@@ -7,7 +7,7 @@ use super::*;
 // ============================================================================
 
 pub(super) use alloc::collections::VecDeque;
-pub(super) use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+pub(super) use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering as AtomicOrdering};
 
 /// stdin 等待队列 (`(pid, wait_gen)` tokens matched against `Process::active_stdin_wait_gen`)
 ///
@@ -63,7 +63,13 @@ pub fn init_blocking_waiter_registries() -> Result<(), ()> {
 /// Global (not per-CPU) because: (a) keyboard IRQ may fire on any CPU,
 /// (b) the blocked process may call stdin_finish_wait() on a different CPU,
 /// (c) any CPU's reschedule_if_needed() should be able to drain the wake.
-pub(super) static STDIN_WAKE_PENDING: AtomicBool = AtomicBool::new(false);
+const STDIN_WAKE_URING_BIT: u8 = 1 << 0;
+const STDIN_WAKE_EPOLL_BIT: u8 = 1 << 1;
+const STDIN_WAKE_WAITERS_BIT: u8 = 1 << 2;
+const STDIN_WAKE_ALL_BITS: u8 =
+    STDIN_WAKE_URING_BIT | STDIN_WAKE_EPOLL_BIT | STDIN_WAKE_WAITERS_BIT;
+pub(super) static STDIN_WAKE_PENDING_BITS: AtomicU8 = AtomicU8::new(0);
+static STDIN_PENDING_EPOLL_NOTIF: AtomicU64 = AtomicU64::new(0);
 
 /// 准备等待 stdin 输入（第一阶段）
 ///
@@ -235,7 +241,7 @@ pub(super) fn stdin_finish_wait() -> bool {
             StdinLoopCheck::Continue => {}
         }
 
-        if STDIN_WAKE_PENDING.load(AtomicOrdering::Acquire) {
+        if STDIN_WAKE_PENDING_BITS.load(AtomicOrdering::Acquire) != 0 {
             continue;
         }
         if crate::process::blocked_wait_work_pending() {
@@ -298,6 +304,18 @@ pub(super) fn stdin_finish_wait() -> bool {
     false
 }
 
+#[inline]
+fn with_irq_disabled<R>(f: impl FnOnce() -> R) -> R {
+    #[cfg(target_os = "none")]
+    {
+        x86_64::instructions::interrupts::without_interrupts(f)
+    }
+    #[cfg(not(target_os = "none"))]
+    {
+        f()
+    }
+}
+
 /// Wake all currently blocked console stdin waiters after a controlling
 /// terminal or foreground process group handoff (`TIOCSCTTY`, `TIOCNOTTY`,
 /// `TIOCSPGRP`) so stale waiters re-validate `console_input_allowed()` and
@@ -306,14 +324,13 @@ pub(super) fn stdin_finish_wait() -> bool {
 /// Called from syscall context with NO `Process`, `PROCESS_TABLE`, or
 /// `STDIN_WAITERS` lock held.
 pub(crate) fn wake_all_stdin_waiters_on_handoff() {
-    crate::wait_key::bump_wait_key_epoch_irq(crate::wait_key::WaitKey::ConsoleStdin);
-    let _ = crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::ConsoleStdin);
+    crate::wait_key::notify_wait_key(crate::wait_key::WaitKey::ConsoleStdin);
 
     let now = crate::get_ticks();
     loop {
         let mut batch = [(0usize, 0u64); 64];
         let mut count = 0usize;
-        x86_64::instructions::interrupts::without_interrupts(|| {
+        with_irq_disabled(|| {
             let mut waiters = STDIN_WAITERS.lock();
             while count < batch.len() {
                 let Some(entry) = waiters.pop_front() else {
@@ -348,7 +365,12 @@ pub(crate) fn wake_all_stdin_waiters_on_handoff() {
 /// `drain_deferred_stdin_wakes()` in process context.
 pub fn wake_stdin_waiters() {
     crate::wait_key::bump_wait_key_epoch_irq(crate::wait_key::WaitKey::ConsoleStdin);
-    STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
+    // Allocate one unified monotonic token from `URING_POLL_SUB_GEN_SEQ` AFTER
+    // input publication so derived epoll deduplication and derived `io_uring`
+    // publication-time cutoffs share the exact originating IRQ boundary.
+    let notif = crate::syscall::uring_security::next_uring_poll_sub_gen();
+    STDIN_PENDING_EPOLL_NOTIF.fetch_max(notif, AtomicOrdering::AcqRel);
+    STDIN_WAKE_PENDING_BITS.fetch_or(STDIN_WAKE_ALL_BITS, AtomicOrdering::Release);
     crate::scheduler_hook::notify_deferred_work(crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES);
 }
 
@@ -366,27 +388,51 @@ pub fn wake_stdin_waiters() {
 /// SOCKET_WAITERS pattern (lines 724-843).
 pub fn drain_deferred_stdin_wakes() {
     // Fast path: no wake pending (read-before-swap avoids cross-CPU RMW traffic)
-    if !STDIN_WAKE_PENDING.load(AtomicOrdering::Acquire)
-        || !STDIN_WAKE_PENDING.swap(false, AtomicOrdering::AcqRel)
-    {
+    if STDIN_WAKE_PENDING_BITS.load(AtomicOrdering::Acquire) == 0 {
         return;
+    }
+    let bits = STDIN_WAKE_PENDING_BITS.swap(0, AtomicOrdering::AcqRel);
+    if bits == 0 {
+        return;
+    }
+    let epoll_notif = STDIN_PENDING_EPOLL_NOTIF.load(AtomicOrdering::Acquire);
+
+    // Dispatch direct root `io_uring` `POLL_ADD` subscriptions under an
+    // independent completion bit so contention on epoll hub locks or
+    // `STDIN_WAITERS` never replays a completed root `io_uring` wake.
+    if (bits & STDIN_WAKE_URING_BIT) != 0 {
+        crate::wait_key::dispatch_io_uring_root_irq(
+            crate::wait_key::WaitKey::ConsoleStdin,
+            epoll_notif,
+        );
     }
 
     // Notify event-driven poll/select and epoll watchers of ConsoleStdin
-    // using non-blocking try_lock semantics (re-arm flag if contended).
-    if !crate::wait_key::try_notify_wait_key(crate::wait_key::WaitKey::ConsoleStdin) {
-        STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
+    // using non-blocking try_lock semantics with a stable monotonic
+    // `epoll_notif` token so partial contention retries never replay
+    // already-delivered epoll subscribers or derived `io_uring` wakes.
+    if (bits & STDIN_WAKE_EPOLL_BIT) != 0
+        && !crate::wait_key::try_notify_wait_key_no_epoch_dedup(
+            crate::wait_key::WaitKey::ConsoleStdin,
+            epoll_notif,
+        )
+    {
+        STDIN_WAKE_PENDING_BITS.fetch_or(STDIN_WAKE_EPOLL_BIT, AtomicOrdering::Release);
         crate::scheduler_hook::notify_deferred_work(
             crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
         );
+    }
+
+    if (bits & STDIN_WAKE_WAITERS_BIT) == 0 {
+        return;
     }
 
     // Use try_lock instead of blocking lock to avoid IRQ deadlock
     let mut waiters = match STDIN_WAITERS.try_lock() {
         Some(w) => w,
         None => {
-            // Contended - re-set flag and defer to next reschedule
-            STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
+            // Contended - re-set ONLY the waiters bit and defer to next reschedule
+            STDIN_WAKE_PENDING_BITS.fetch_or(STDIN_WAKE_WAITERS_BIT, AtomicOrdering::Release);
             crate::scheduler_hook::notify_deferred_work(
                 crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
             );
@@ -409,9 +455,10 @@ pub fn drain_deferred_stdin_wakes() {
                         return; // 只唤醒一个
                     }
                 } else {
-                    // PCB contended - re-queue and defer so we never lose a wakeup
+                    // PCB contended - re-queue and defer ONLY the waiters bit
                     waiters.push_front((pid, wait_gen));
-                    STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
+                    STDIN_WAKE_PENDING_BITS
+                        .fetch_or(STDIN_WAKE_WAITERS_BIT, AtomicOrdering::Release);
                     crate::scheduler_hook::notify_deferred_work(
                         crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
                     );
@@ -422,9 +469,9 @@ pub fn drain_deferred_stdin_wakes() {
                 // Process gone - continue to next waiter
             }
             None => {
-                // PROCESS_TABLE contended - re-queue this PID and defer
+                // PROCESS_TABLE contended - re-queue this PID and defer ONLY the waiters bit
                 waiters.push_front((pid, wait_gen));
-                STDIN_WAKE_PENDING.store(true, AtomicOrdering::Release);
+                STDIN_WAKE_PENDING_BITS.fetch_or(STDIN_WAKE_WAITERS_BIT, AtomicOrdering::Release);
                 crate::scheduler_hook::notify_deferred_work(
                     crate::scheduler_hook::DEFERRED_BIT_STDIN_WAKES,
                 );
@@ -2244,7 +2291,7 @@ pub type VfsStatNofollowCallback = fn(&str) -> Result<VfsStat, SyscallError>;
 ///
 /// Parameter: Arc<MountNamespace> to materialize
 pub type MountNsMaterializeCallback =
-    fn(&alloc::sync::Arc<crate::mount_namespace::MountNamespace>) -> Result<(), ()>;
+    fn(&alloc::sync::Arc<crate::mount_namespace::MountNamespace>) -> Result<(), SyscallError>;
 /// Remove an eagerly materialized table for a namespace that never
 /// reached PCB publication. Namespace IDs are globally unique and are the VFS
 /// table identity, so rollback cannot target a successor.
@@ -3302,7 +3349,7 @@ pub fn test_is_mount_ns_callback_registered() -> bool {
 /// was not called before this function is invoked.
 pub(super) fn materialize_namespace(
     ns: &Arc<crate::mount_namespace::MountNamespace>,
-) -> Result<(), ()> {
+) -> Result<(), SyscallError> {
     // Enhancement: Mandatory callback - panic if not registered.
     // Copy the fn pointer out immediately to avoid holding lock during callback.
     // MountNsMaterializeCallback is `fn(...)` which is Copy, so we dereference
@@ -3565,6 +3612,7 @@ pub(super) fn tx_error_to_syscall(err: net::TxError) -> SyscallError {
         // only through resolution seams and the pre-registration window.
         net::TxError::NeighborUnresolved => SyscallError::EHOSTUNREACH,
         net::TxError::InvalidBuffer => SyscallError::EINVAL,
+        net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
         net::TxError::NoMemory => SyscallError::ENOMEM,
         net::TxError::NoBuffers => SyscallError::ENOBUFS,
         net::TxError::IoError => SyscallError::EIO,

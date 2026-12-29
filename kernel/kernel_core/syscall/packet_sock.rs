@@ -687,8 +687,10 @@ pub(super) fn send_packet_buffer(
             net::stack::transmit_packet_frame(ns_id, target_ifindex, data).map_err(
                 |e| match e {
                     net::TxError::InvalidBuffer => SyscallError::EINVAL,
+                    net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
                     net::TxError::LinkDown => SyscallError::ENETDOWN,
                     net::TxError::FirewallDenied => SyscallError::EPERM,
+                    net::TxError::QueueFull => SyscallError::ENOBUFS,
                     net::TxError::NoMemory | net::TxError::NoBuffers => SyscallError::ENOMEM,
                     _ => SyscallError::EIO,
                 },
@@ -724,8 +726,10 @@ pub(super) fn send_packet_buffer(
                 net::stack::transmit_packet_frame(ns_id, target_ifindex, data).map_err(
                     |e| match e {
                         net::TxError::InvalidBuffer => SyscallError::EINVAL,
+                        net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
                         net::TxError::LinkDown => SyscallError::ENETDOWN,
                         net::TxError::FirewallDenied => SyscallError::EPERM,
+                        net::TxError::QueueFull => SyscallError::ENOBUFS,
                         net::TxError::NoMemory | net::TxError::NoBuffers => SyscallError::ENOMEM,
                         _ => SyscallError::EIO,
                     },
@@ -753,8 +757,10 @@ pub(super) fn send_packet_buffer(
             net::stack::transmit_packet_frame(ns_id, target_ifindex, frame.as_slice()).map_err(
                 |e| match e {
                     net::TxError::InvalidBuffer => SyscallError::EINVAL,
+                    net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
                     net::TxError::LinkDown => SyscallError::ENETDOWN,
                     net::TxError::FirewallDenied => SyscallError::EPERM,
+                    net::TxError::QueueFull => SyscallError::ENOBUFS,
                     net::TxError::NoMemory | net::TxError::NoBuffers => SyscallError::ENOMEM,
                     _ => SyscallError::EIO,
                 },
@@ -797,8 +803,10 @@ pub(super) fn send_packet_buffer(
 
                 net::stack::transmit_raw_ipv4(ns_id, pkt.as_slice()).map_err(|e| match e {
                     net::TxError::InvalidBuffer => SyscallError::EINVAL,
+                    net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
                     net::TxError::LinkDown => SyscallError::ENETUNREACH,
                     net::TxError::FirewallDenied => SyscallError::EPERM,
+                    net::TxError::QueueFull => SyscallError::ENOBUFS,
                     net::TxError::NoMemory | net::TxError::NoBuffers => SyscallError::ENOMEM,
                     _ => SyscallError::EIO,
                 })?;
@@ -842,8 +850,10 @@ pub(super) fn send_packet_buffer(
 
                 net::stack::transmit_raw_ipv4(ns_id, pkt.as_slice()).map_err(|e| match e {
                     net::TxError::InvalidBuffer => SyscallError::EINVAL,
+                    net::TxError::MessageTooLarge => SyscallError::EMSGSIZE,
                     net::TxError::LinkDown => SyscallError::ENETUNREACH,
                     net::TxError::FirewallDenied => SyscallError::EPERM,
+                    net::TxError::QueueFull => SyscallError::ENOBUFS,
                     net::TxError::NoMemory | net::TxError::NoBuffers => SyscallError::ENOMEM,
                     _ => SyscallError::EIO,
                 })?;
