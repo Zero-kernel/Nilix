@@ -9219,9 +9219,12 @@ impl UnresolvedWeightSeg {
     }
 }
 
-/// Maximum chained unresolved dequeue/wakeup epochs tracked out-of-line in
-/// `.bss` `ExecAcctExt` (`A30-04 / B30-07 / B30-08 / C30-M3`).
-pub const MAX_DEFERRED_LAG_EPOCHS: usize = 8;
+/// Inline chained unresolved dequeue/wakeup epochs stored out-of-line in
+/// `.bss` `ExecAcctExt` (`A30-04 / B30-07 / B30-08 / C30-M3`). Kept compact at
+/// `2` inline epochs (~35 MiB smaller `.bss` than 8 inline slots) while
+/// `dual_carry_*` folds post-sample/zero-exec epochs in O(1) without consuming
+/// `DEFERRED_EPOCH_OVERFLOW` (`B32-04 / C32-M5`).
+pub const MAX_DEFERRED_LAG_EPOCHS: usize = 2;
 
 /// Chronological dequeue-lag & early-placement epoch record stored out-of-line
 /// in `.bss` `ExecAcctExt` (zero impact on `size_of::<Process>()`).
@@ -9251,6 +9254,15 @@ pub struct DeferredDequeueEpoch {
     pub place_slice_ns: u64,
     /// Destination `weight` active at early `place()` (`B30-07`).
     pub place_weight: u64,
+    /// Destination cgroup, policy, nice, weight generation, and resolved scale
+    /// active at early `place()` so same-cgroup (or same-subtree) early
+    /// placements clamp at their resolved weight while unrelated migrations
+    /// keep their destination clamp (`B30-07 / B32-08`).
+    pub place_cgid: u64,
+    pub place_weight_gen: u64,
+    pub place_policy: u32,
+    pub place_resolved_scale: u32,
+    pub place_nice: i8,
     /// Resolved committed cgroup scale for `cgid` (carried chronologically
     /// into subsequent zero-execution same-cgroup epochs — `A31-08 / B31-08 / C31-M3`).
     pub resolved_scale: u64,
@@ -9289,6 +9301,11 @@ impl DeferredDequeueEpoch {
             place_applied_vlag: 0,
             place_slice_ns: 0,
             place_weight: 0,
+            place_cgid: 0,
+            place_weight_gen: 0,
+            place_policy: 0,
+            place_resolved_scale: 0,
+            place_nice: 0,
             resolved_scale: 0,
             pending_commit_gen: 0,
             pending_commit_seq: 0,
@@ -9467,6 +9484,27 @@ pub struct ExecAcctExt {
     /// Number of closed `DeferredDequeueEpoch` records carrying a non-zero
     /// snapshotted `pending_commit_gen` awaiting flush (`A31-01 / B31-05`).
     pub deferred_pending_commit_count: u16,
+    /// Exact O(1) dual commit/abort carry state folding arbitrarily many
+    /// closed post-sample or zero-execution `DeferredDequeueEpoch`s in strict
+    /// chronological order without ever exhausting `DEFERRED_EPOCH_OVERFLOW` or
+    /// discarding an active epoch (`B32-04 / C32-M5`).
+    pub dual_carry_active: bool,
+    pub dual_carry_gen: u64,
+    pub dual_carry_seq: u64,
+    pub dual_carry_corr_commit: i64,
+    pub dual_carry_corr_abort: i64,
+    pub dual_carried_cgid_commit: u64,
+    pub dual_carried_scale_commit: u32,
+    pub dual_carried_cgid_abort: u64,
+    pub dual_carried_scale_abort: u32,
+    pub dual_direct_commit_vdelta_ns: u64,
+    pub dual_direct_abort_vdelta_ns: u64,
+    pub dual_commit_cgid: u64,
+    pub dual_commit_post_scale: u32,
+    pub dual_commit_reached: bool,
+    pub dual_prior_cgid: u64,
+    pub dual_prior_gen: u64,
+    pub dual_prior_scale: u32,
     /// Monotonic per-task epoch counter tagging newly queued segments and
     /// `pending_commit_*` scalars so coalescing/compaction/folding never cross
     /// dequeue or early-placement boundaries (`A30-05 / B30-09 / B30-15`).
@@ -9530,6 +9568,23 @@ impl ExecAcctExt {
             deferred_epoch_overflow_head: 0,
             deferred_epoch_overflow_tail: 0,
             deferred_pending_commit_count: 0,
+            dual_carry_active: false,
+            dual_carry_gen: 0,
+            dual_carry_seq: 0,
+            dual_carry_corr_commit: 0,
+            dual_carry_corr_abort: 0,
+            dual_carried_cgid_commit: 0,
+            dual_carried_scale_commit: 0,
+            dual_carried_cgid_abort: 0,
+            dual_carried_scale_abort: 0,
+            dual_direct_commit_vdelta_ns: 0,
+            dual_direct_abort_vdelta_ns: 0,
+            dual_commit_cgid: 0,
+            dual_commit_post_scale: 0,
+            dual_commit_reached: false,
+            dual_prior_cgid: 0,
+            dual_prior_gen: 0,
+            dual_prior_scale: 0,
             cur_dequeue_epoch: 0,
             pending_commit_epoch: 0,
             has_unplaced_unresolved: false,
@@ -9548,6 +9603,7 @@ impl ExecAcctExt {
             || self.unresolved_overflow_head != 0
             || self.pending_commit_gen != 0
             || self.deferred_pending_commit_count > 0
+            || self.dual_carry_gen != 0
             || has_spill
     }
 
@@ -14555,6 +14611,8 @@ impl Process {
                     self.cgroup_id,
                 )
                 || (ext.pending_commit_gen != 0 && ext.pending_commit_cgid == self.cgroup_id)
+                || (ext.dual_carry_gen != 0 && ext.dual_commit_cgid == self.cgroup_id)
+                || ext.deferred_pending_commit_count > 0
         };
         if has_unresolved_for_self {
             // Unresolved commit-stage execution for `self.cgroup_id` is still
