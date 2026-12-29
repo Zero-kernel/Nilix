@@ -42850,4 +42850,147 @@ mod cgroup_kill_race_tests {
             );
         }
     }
+
+    #[test]
+    fn test_early_boot_if0_io_admission_and_post_boot_if0_rejection() {
+        let _hosted_lock = crate::HOSTED_CPU_CONTEXT_TEST_LOCK.lock();
+        let _cg_reg = super::HOSTED_CGROUP_REGISTRY_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        init();
+
+        struct RestoreBootState {
+            prev_ready: bool,
+            prev_pid: Option<crate::process::ProcessId>,
+        }
+        impl Drop for RestoreBootState {
+            fn drop(&mut self) {
+                crate::scheduler_hook::set_process_deferred_work_ready_for_test(self.prev_ready);
+                crate::process::set_current_pid(self.prev_pid);
+            }
+        }
+        let _restore = RestoreBootState {
+            prev_ready: crate::scheduler_hook::process_deferred_work_ready(),
+            prev_pid: crate::process::current_pid(),
+        };
+        crate::process::set_current_pid(None);
+        crate::scheduler_hook::set_process_deferred_work_ready_for_test(false);
+
+        let root = root_cgroup();
+        let dev = IoDeviceKey::new(253, 96);
+        let before_read = root.stats.io_read_bytes.load(Ordering::Acquire);
+
+        // 1. Exact early-boot `[9/9]` state (`IF == 0`, `process_deferred_work_ready() == false`,
+        //    `current_pid() == None`, BSP non-IRQ preemptible): multi-chunk 64 KiB reads (like
+        //    loading `/mnt/sbin/nilix-init` from ext2) MUST admit via `RootUnlimited` without
+        //    returning `WouldBlock` (`FsError::Again`), while `current_task_can_sleep_for_io()`
+        //    remains strictly `false`.
+        crate::process::with_forced_irqs_disabled_for_test(true, true, || {
+            assert!(
+                crate::process::current_context_is_basic_task_context(),
+                "early-boot BSP with IF=0 and no task must allow unthrottled IO admission"
+            );
+            assert!(
+                !crate::process::current_task_can_sleep_for_io(),
+                "early-boot BSP with IF=0 must never permit blocking throttle sleep"
+            );
+            for _ in 0..4 {
+                let lease =
+                    acquire_io_lease_current_for_device(65536, IoDirection::Read, dev, true)
+                        .expect("early-boot 64 KiB read must admit without WouldBlock");
+                assert!(matches!(lease.storage, IoChargeLeaseStorage::RootUnlimited));
+                lease.finish(65536);
+            }
+            let nb_lease =
+                try_acquire_io_lease_nonblocking_current_for_device(65536, IoDirection::Read, dev)
+                    .expect("early-boot nonblocking read must admit without WouldBlock");
+            assert!(matches!(
+                nb_lease.storage,
+                IoChargeLeaseStorage::RootUnlimited
+            ));
+            nb_lease.finish(65536);
+
+            // If a root limit were somehow exhausted during early boot, admission MUST
+            // fail closed with `WouldBlock` rather than sleeping with IF=0.
+            struct ResetRootLimit(CgroupArc, IoDeviceKey);
+            impl Drop for ResetRootLimit {
+                fn drop(&mut self) {
+                    let _ = self.0.io_throttle.apply_device_limit(
+                        self.1,
+                        Some(None),
+                        Some(None),
+                        Some(None),
+                        Some(None),
+                        io_throttle_now_ns(),
+                    );
+                }
+            }
+            let _reset_root = ResetRootLimit(root.clone(), dev);
+            root.io_throttle
+                .apply_device_limit(
+                    dev,
+                    Some(Some(1024)),
+                    None,
+                    None,
+                    None,
+                    io_throttle_now_ns(),
+                )
+                .expect("set tight root dev limit");
+            assert_eq!(
+                acquire_io_lease_current_for_device(65536, IoDirection::Read, dev, true).err(),
+                Some(IoThrottleStatus::WouldBlock),
+                "exhausted early-boot limit must fail closed without sleeping under IF=0"
+            );
+        });
+        assert!(
+            root.stats.io_read_bytes.load(Ordering::Acquire) >= before_read + 5 * 65536,
+            "early-boot RootUnlimited finishes must record io.stat read bytes"
+        );
+
+        // 2. Non-BSP / IRQ / preempt-disabled during early boot with IF=0 must fail closed.
+        crate::process::with_forced_irqs_disabled_for_test(true, false, || {
+            assert!(!crate::process::current_context_is_basic_task_context());
+            assert_eq!(
+                acquire_io_lease_current_for_device(65536, IoDirection::Read, dev, true).err(),
+                Some(IoThrottleStatus::WouldBlock)
+            );
+        });
+
+        // 3. Softirq active MUST fail closed even during early-boot BSP with IF=0.
+        assert!(
+            !crate::process::basic_task_context_allows_io(true, false, true, false, false),
+            "softirq during early boot must fail closed"
+        );
+        assert!(
+            !crate::process::basic_task_context_allows_io(true, true, true, true, true),
+            "softirq post-boot must fail closed"
+        );
+
+        // 4. Live PID (`current_pid().is_some()`) with IF=0 must fail closed even before
+        //    `process_deferred_work_ready()`.
+        crate::process::set_current_pid(Some(1));
+        crate::process::with_forced_irqs_disabled_for_test(true, true, || {
+            assert!(!crate::process::current_context_is_basic_task_context());
+            assert_eq!(
+                acquire_io_lease_current_for_device(65536, IoDirection::Read, dev, true).err(),
+                Some(IoThrottleStatus::WouldBlock)
+            );
+        });
+        crate::process::set_current_pid(None);
+
+        // 5. Post-boot (`process_deferred_work_ready() == true`) with IF=0 MUST fail closed
+        //    on both blocking and non-blocking paths.
+        crate::scheduler_hook::set_process_deferred_work_ready_for_test(true);
+        crate::process::with_forced_irqs_disabled_for_test(true, true, || {
+            assert!(!crate::process::current_context_is_basic_task_context());
+            assert!(!crate::process::current_task_can_sleep_for_io());
+            assert_eq!(
+                acquire_io_lease_current_for_device(65536, IoDirection::Read, dev, true).err(),
+                Some(IoThrottleStatus::WouldBlock)
+            );
+            assert!(matches!(
+                try_acquire_io_lease_nonblocking_current_for_device(65536, IoDirection::Read, dev),
+                Err((IoThrottleStatus::WouldBlock, _))
+            ));
+        });
+    }
 }

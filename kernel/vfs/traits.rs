@@ -9807,4 +9807,157 @@ mod durability_tests {
         drop(_ov);
         let _ = kernel_core::cgroup::delete_cgroup(cg.id());
     }
+
+    #[test]
+    fn early_boot_multi_chunk_disk_file_read_without_current_pid() {
+        let _serial = crate::HEAP_TEST_LOCK.lock();
+        mm::publish_heap_budgets();
+        kernel_core::cgroup::init();
+
+        struct BootInitDiskInode {
+            payload: alloc::vec::Vec<u8>,
+            dev: kernel_core::cgroup::IoDeviceKey,
+        }
+
+        impl Inode for BootInitDiskInode {
+            fn ino(&self) -> u64 {
+                9001
+            }
+            fn fs_id(&self) -> u64 {
+                9001
+            }
+            fn is_file(&self) -> bool {
+                true
+            }
+            fn is_disk_backed(&self) -> bool {
+                true
+            }
+            fn io_device_key(
+                &self,
+                _op: kernel_core::cgroup::IoDirection,
+            ) -> kernel_core::cgroup::IoDeviceKey {
+                self.dev
+            }
+            fn stat(&self) -> Result<Stat, FsError> {
+                Ok(Stat {
+                    dev: 9001,
+                    ino: 9001,
+                    mode: FileMode::regular(0o755),
+                    nlink: 1,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    size: self.payload.len() as u64,
+                    blksize: 4096,
+                    blocks: (self.payload.len() as u64).div_ceil(512),
+                    atime: crate::types::TimeSpec::new(0, 0),
+                    mtime: crate::types::TimeSpec::new(0, 0),
+                    ctime: crate::types::TimeSpec::new(0, 0),
+                })
+            }
+            fn open(
+                self: Arc<Self>,
+                flags: OpenFlags,
+                prepared: PreparedFileHandle,
+            ) -> Result<FileDescriptor, FsError> {
+                let inode: Arc<dyn Inode> = self;
+                Ok(prepared.finalize(inode, flags, true))
+            }
+            fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, FsError> {
+                let off = usize::try_from(offset).unwrap_or(self.payload.len());
+                if off >= self.payload.len() {
+                    return Ok(0);
+                }
+                let take = buf.len().min(self.payload.len() - off);
+                buf[..take].copy_from_slice(&self.payload[off..off + take]);
+                Ok(take)
+            }
+            fn write_at(&self, _offset: u64, _data: &[u8]) -> Result<usize, FsError> {
+                Err(FsError::ReadOnly)
+            }
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+        }
+
+        struct RestorePid(Option<kernel_core::process::ProcessId>);
+        impl Drop for RestorePid {
+            fn drop(&mut self) {
+                kernel_core::process::set_current_pid(self.0);
+            }
+        }
+        let _restore_pid = RestorePid(kernel_core::process::current_pid());
+        kernel_core::process::set_current_pid(None);
+
+        let total_len = 256 * 1024 + 137;
+        // lint-fallible: BOUNDED(test-only fixture)
+        let mut expected = alloc::vec![0u8; total_len];
+        for (i, b) in expected.iter_mut().enumerate() {
+            *b = (i.wrapping_mul(31) ^ 0x5A) as u8;
+        }
+        struct BootInitMockFs(Arc<dyn Inode>);
+        impl FileSystem for BootInitMockFs {
+            fn fs_id(&self) -> u64 {
+                9001
+            }
+            fn fs_type(&self) -> &'static str {
+                "boot_init_ext2"
+            }
+            fn root_inode(&self) -> Arc<dyn Inode> {
+                Arc::clone(&self.0)
+            }
+            fn lookup(
+                &self,
+                _parent: &Arc<dyn Inode>,
+                _name: &str,
+            ) -> Result<Arc<dyn Inode>, FsError> {
+                Err(FsError::NotFound)
+            }
+        }
+        // lint-fallible: BOUNDED(test-only fixture)
+        let inode: Arc<dyn Inode> = Arc::new(BootInitDiskInode {
+            payload: expected.clone(),
+            dev: kernel_core::cgroup::IoDeviceKey::new(253, 97),
+        });
+        // lint-fallible: BOUNDED(test-only fixture)
+        let mock_fs: Arc<dyn FileSystem> = Arc::new(BootInitMockFs(Arc::clone(&inode)));
+        let fd = inode
+            .open(
+                OpenFlags::new(OpenFlags::O_RDONLY),
+                PreparedFileHandle::try_new()
+                    .expect("prepared handle")
+                    .bind_filesystem(mock_fs),
+            )
+            .expect("open disk init inode");
+        let file = fd
+            .as_any()
+            .downcast_ref::<FileHandle>()
+            .expect("FileHandle");
+
+        let root = kernel_core::cgroup::root_cgroup();
+        let before_read = root.get_stats().io_read_bytes;
+        // Mirror `prepare_usermode_from_vfs`: 64 KiB chunked read loop until EOF.
+        // lint-fallible: BOUNDED(test-only fixture)
+        let mut got = alloc::vec::Vec::new();
+        // lint-fallible: BOUNDED(test-only fixture)
+        let mut chunk = alloc::vec![0u8; 65536];
+        loop {
+            match file.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    got.try_reserve(n).expect("reserve test buffer");
+                    got.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) => panic!("early-boot multi-chunk disk read must not fail: {:?}", e),
+            }
+        }
+        assert_eq!(got, expected);
+        assert!(
+            root.get_stats().io_read_bytes >= before_read + total_len as u64,
+            "early-boot FileHandle::read must attribute read bytes to root io.stat"
+        );
+    }
 }

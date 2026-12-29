@@ -24696,22 +24696,91 @@ pub fn classify_demand_fault_interrupt(pid: ProcessId) -> DemandFaultInterruptAc
     DemandFaultInterruptAction::ReturnToUser
 }
 
-/// Lock-free local-CPU context check: returns `true` ONLY when the current CPU
-/// has interrupts enabled, is preemptible, and is not in hard-IRQ, softirq, or
-/// soft-progress context (never reads cross-CPU `nmi_active()`). Safe to call
-/// BEFORE any blocking `PROCESS_TABLE` / PCB lock acquisition.
+#[cfg(test)]
+mod test_irq_ctx {
+    extern crate std;
+    std::thread_local! {
+        pub(super) static FORCE_IRQS_DISABLED: core::cell::Cell<bool> =
+            const { core::cell::Cell::new(false) };
+        pub(super) static FORCE_NON_IRQ_PREEMPTIBLE_BSP: core::cell::Cell<bool> =
+            const { core::cell::Cell::new(true) };
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn with_forced_irqs_disabled_for_test<R>(
+    irqs_disabled: bool,
+    non_irq_preemptible_bsp: bool,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct ResetGuard(bool, bool);
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            test_irq_ctx::FORCE_IRQS_DISABLED.with(|c| c.set(self.0));
+            test_irq_ctx::FORCE_NON_IRQ_PREEMPTIBLE_BSP.with(|c| c.set(self.1));
+        }
+    }
+    let prev_irqs = test_irq_ctx::FORCE_IRQS_DISABLED.with(|c| c.replace(irqs_disabled));
+    let prev_bsp =
+        test_irq_ctx::FORCE_NON_IRQ_PREEMPTIBLE_BSP.with(|c| c.replace(non_irq_preemptible_bsp));
+    let _guard = ResetGuard(prev_irqs, prev_bsp);
+    f()
+}
+
 #[inline]
-pub fn current_context_is_basic_task_context() -> bool {
-    if crate::softirq::in_softirq() {
+pub(crate) const fn basic_task_context_allows_io(
+    in_softirq: bool,
+    preemptible_irqs_on: bool,
+    early_boot_bsp_preemptible: bool,
+    deferred_work_ready: bool,
+    has_current_pid: bool,
+) -> bool {
+    if in_softirq {
         return false;
     }
+    if preemptible_irqs_on {
+        return true;
+    }
+    !deferred_work_ready && !has_current_pid && early_boot_bsp_preemptible
+}
+
+/// Fast, lock-free check that the current execution context is safe to enter
+/// cgroup I/O admission (never reads cross-CPU `nmi_active()`):
+/// - Post-boot (once `process_deferred_work_ready()` is published): requires
+///   interrupts enabled, preemptible, and not in hard-IRQ, softirq, or
+///   soft-progress context.
+/// - Single-BSP early boot (before `sti` / `process_deferred_work_ready()` and
+///   while `current_pid().is_none()`, e.g. loading Ring-3 init from `/mnt` ext2
+///   at boot stage `[9/9]`): allows `IF == 0` ONLY on BSP CPU 0 outside IRQ,
+///   softirq, soft-progress, and preempt-disabled contexts. Note that
+///   [`current_task_can_sleep_for_io`] remains strictly `false` in this phase so
+///   early-boot I/O can never block or reschedule.
+#[inline]
+pub fn current_context_is_basic_task_context() -> bool {
+    let in_softirq = crate::softirq::in_softirq();
+    let deferred_ready = crate::scheduler_hook::process_deferred_work_ready();
+    let has_pid = current_pid().is_some();
     #[cfg(test)]
     {
-        true
+        let irqs_disabled = test_irq_ctx::FORCE_IRQS_DISABLED.with(|c| c.get());
+        let bsp_preemptible = test_irq_ctx::FORCE_NON_IRQ_PREEMPTIBLE_BSP.with(|c| c.get());
+        basic_task_context_allows_io(
+            in_softirq,
+            !irqs_disabled,
+            bsp_preemptible,
+            deferred_ready,
+            has_pid,
+        )
     }
     #[cfg(not(test))]
     {
-        cpu_local::current_cpu_is_preemptible_task_context()
+        basic_task_context_allows_io(
+            in_softirq,
+            cpu_local::current_cpu_is_preemptible_task_context(),
+            cpu_local::current_cpu_is_non_irq_preemptible_bsp(),
+            deferred_ready,
+            has_pid,
+        )
     }
 }
 
@@ -24719,15 +24788,18 @@ pub fn current_context_is_basic_task_context() -> bool {
 /// interrupts-enabled task context that may safely block/reschedule in cgroup I/O
 /// throttling without stranding a zombie or deadlocking an IRQ/spinlock holder.
 pub fn current_task_can_sleep_for_io() -> bool {
-    if !current_context_is_basic_task_context() {
+    if crate::softirq::in_softirq() {
         return false;
     }
     #[cfg(test)]
     {
-        true
+        !test_irq_ctx::FORCE_IRQS_DISABLED.with(|c| c.get())
     }
     #[cfg(not(test))]
     {
+        if !cpu_local::current_cpu_is_preemptible_task_context() {
+            return false;
+        }
         let Some(pid) = current_pid() else {
             return false;
         };
