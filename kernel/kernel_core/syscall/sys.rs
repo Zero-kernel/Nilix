@@ -1385,7 +1385,7 @@ pub(super) fn check_setpriority_permission(
 /// Sum `(user_ticks, sys_ticks)` across all live tasks belonging to `tgid` PLUS
 /// already-reaped sibling ticks in `group`, under a single `PROCESS_TABLE.lock()`
 /// hold so an exiting worker reaped by `cleanup_zombie_inner` is counted once.
-fn thread_group_user_sys_ticks_total(
+pub(super) fn thread_group_user_sys_ticks_total(
     tgid: ProcessId,
     group: &crate::process::ThreadGroup,
 ) -> (u64, u64) {
@@ -1522,7 +1522,7 @@ pub(super) fn sys_getrusage(
 
 /// Build a `SysInfo` snapshot (respecting cgroup memory virtualization as in `/proc/meminfo`).
 fn build_sysinfo(cached_cgroup_id: Option<crate::cgroup::CgroupId>) -> SysInfo {
-    let uptime_secs = (crate::time::get_ticks() / 1000) as i64;
+    let uptime_secs = crate::time::current_boottime_ns().div_ceil(1_000_000_000) as i64;
     let procs = crate::process::live_process_count().min(u16::MAX as usize) as u16;
 
     // parity: if the caller is inside a non-root cgroup with a finite
@@ -1565,6 +1565,7 @@ fn build_sysinfo(cached_cgroup_id: Option<crate::cgroup::CgroupId>) -> SysInfo {
     let totalram = (total_pages as u64).saturating_mul(4096);
     let freeram = (free_pages as u64).saturating_mul(4096);
     let bufferram = mm::page_cache::PAGE_CACHE.nr_pages().saturating_mul(4096);
+    let (total_kb, used_kb) = crate::swap::swap_stats_kb();
 
     SysInfo {
         uptime: uptime_secs,
@@ -1573,8 +1574,8 @@ fn build_sysinfo(cached_cgroup_id: Option<crate::cgroup::CgroupId>) -> SysInfo {
         freeram,
         sharedram: 0,
         bufferram,
-        totalswap: 0,
-        freeswap: 0,
+        totalswap: (total_kb as u64).saturating_mul(1024),
+        freeswap: (total_kb.saturating_sub(used_kb) as u64).saturating_mul(1024),
         procs,
         pad: 0,
         _pad2: 0,
@@ -2051,7 +2052,7 @@ pub(super) fn sys_setpriority(which: i32, who: u32, prio: i32) -> SyscallResult 
 
 /// `getcpu(cpu, node, tcache)` (Linux x86_64 syscall 309).
 ///
-/// Writes the current logical CPU ID to `*cpu` (if non-NULL) and NUMA node `0`
+/// Writes the current logical CPU ID to `*cpu` (if non-NULL) and its NUMA node
 /// to `*node` (if non-NULL). `tcache` is deprecated and ignored per Linux ABI.
 #[inline]
 pub(super) fn sys_getcpu_on_cpu(
@@ -2061,7 +2062,7 @@ pub(super) fn sys_getcpu_on_cpu(
     node_ptr: *mut u32,
 ) -> SyscallResult {
     let cpu_id = cpu as u32;
-    let node_id = 0u32;
+    let node_id = u32::from(mm::numa::node_for_cpu(cpu_id as usize));
 
     if !cpu_ptr.is_null() && !node_ptr.is_null() {
         crate::usercopy::copy_to_user_u32_pair_on_cpu(cpu, pid, cpu_ptr, cpu_id, node_ptr, node_id)
@@ -2091,7 +2092,7 @@ pub(super) fn sys_getcpu_on_cpu(
 
 pub(super) fn sys_getcpu(cpu_ptr: *mut u32, node_ptr: *mut u32, _tcache: usize) -> SyscallResult {
     let cpu_id = cpu_local::current_cpu_id() as u32;
-    let node_id = 0u32;
+    let node_id = u32::from(mm::numa::node_for_cpu(cpu_id as usize));
 
     if !cpu_ptr.is_null() && !node_ptr.is_null() {
         crate::usercopy::copy_to_user_u32_pair(cpu_ptr, cpu_id, node_ptr, node_id)

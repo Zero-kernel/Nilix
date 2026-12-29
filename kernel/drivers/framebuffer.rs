@@ -41,19 +41,11 @@ fn flush_interval_elapsed(now: u64, last: u64) -> bool {
 
 #[inline]
 fn encode_pixel(color: u32, format: PixelFormat) -> u32 {
+    // The palette uses 0x00RRGGBB. GOP names the channels in memory order.
+    let [_, r, g, b] = color.to_be_bytes();
     match format {
-        PixelFormat::Rgb => {
-            let r = (color >> 16) & 0xFF;
-            let g = (color >> 8) & 0xFF;
-            let b = color & 0xFF;
-            (r << 16) | (g << 8) | b
-        }
-        PixelFormat::Bgr => {
-            let r = (color >> 16) & 0xFF;
-            let g = (color >> 8) & 0xFF;
-            let b = color & 0xFF;
-            (b << 16) | (g << 8) | r
-        }
+        PixelFormat::Rgb => u32::from_le_bytes([r, g, b, 0]),
+        PixelFormat::Bgr => u32::from_le_bytes([b, g, r, 0]),
         PixelFormat::Unknown => color,
     }
 }
@@ -2020,6 +2012,39 @@ mod tests {
     use std::vec;
 
     #[test]
+    fn gop_console_glyph_and_clear_use_channel_byte_order() {
+        let mut vram = [u32::MAX; CHAR_WIDTH * CHAR_HEIGHT];
+        let mut writer = Box::new(FramebufferWriter::new());
+        writer.fb_base = vram.as_mut_ptr() as u64;
+        writer.width = CHAR_WIDTH as u32;
+        writer.height = CHAR_HEIGHT as u32;
+        writer.stride = writer.width * 4;
+        writer.max_col = 1;
+        writer.max_row = 1;
+        writer.fb_size = vram.len() * 4;
+        writer.initialized = true;
+
+        for (format, red, blue) in [
+            (PixelFormat::Rgb, [0xAA, 0, 0, 0], [0, 0, 0xAA, 0]),
+            (PixelFormat::Bgr, [0, 0, 0xAA, 0], [0xAA, 0, 0, 0]),
+        ] {
+            writer.pixel_format = format;
+            for (sgr, fg, bg) in [("\x1b[31;44m", red, blue), ("\x1b[34;41m", blue, red)] {
+                writer.write_string(sgr);
+                writer.clear_screen();
+                assert!(vram.iter().all(|p| p.to_ne_bytes() == bg));
+                writer.write_byte(b'A');
+                for (row, &bits) in get_font_bitmap('A').iter().enumerate() {
+                    for col in 0..CHAR_WIDTH {
+                        let expected = if bits & (0x80 >> col) != 0 { fg } else { bg };
+                        assert_eq!(vram[row * CHAR_WIDTH + col].to_ne_bytes(), expected);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn shadow_ring_scroll_and_diff_flush_renders_exact_pixels() {
         // 4 columns x 3 rows => 32 x 48 pixels (RGB).
         let width = 32u32;
@@ -2071,12 +2096,12 @@ mod tests {
                     let px = char_col * CHAR_WIDTH + gx;
                     let py = char_row * CHAR_HEIGHT + gy;
                     let expected = if (bits >> (7 - gx)) & 1 != 0 {
-                        encode_pixel(ANSI_PALETTE[FG_INDEX as usize], PixelFormat::Rgb)
+                        [0xAA, 0xAA, 0xAA, 0]
                     } else {
-                        encode_pixel(ANSI_PALETTE[BG_INDEX as usize], PixelFormat::Rgb)
+                        [0; 4]
                     };
                     assert_eq!(
-                        vram[py * (stride as usize) + px],
+                        vram[py * (stride as usize) + px].to_ne_bytes(),
                         expected,
                         "pixel mismatch for '{}' at cell ({},{}) offset ({},{})",
                         ch,
@@ -2122,7 +2147,7 @@ mod tests {
         assert_eq!(writer.presented_styles[0][1], DEFAULT_STYLE);
         assert!(vram[CHAR_WIDTH * 2..CHAR_WIDTH * 4]
             .iter()
-            .all(|&p| p == ANSI_PALETTE[1]));
+            .all(|&p| p.to_ne_bytes() == [0xAA, 0, 0, 0]));
         assert!(vram.contains(&ANSI_PALETTE[2]));
         assert!(vram.contains(&ANSI_PALETTE[FG_INDEX as usize]));
         assert!(!writer.redraw_pending);
@@ -2294,7 +2319,7 @@ mod tests {
         assert_eq!(&writer.presented[0][..3], b"Z! ");
         assert_eq!(writer.presented_styles[0][0], (4 << 4) | 3);
         assert_eq!(writer.presented_styles[0][1], DEFAULT_STYLE);
-        assert!(vram.contains(&ANSI_PALETTE[3]));
-        assert!(vram.contains(&ANSI_PALETTE[4]));
+        assert!(vram.contains(&encode_pixel(ANSI_PALETTE[3], PixelFormat::Rgb)));
+        assert!(vram.contains(&encode_pixel(ANSI_PALETTE[4], PixelFormat::Rgb)));
     }
 }

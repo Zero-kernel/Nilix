@@ -48,7 +48,7 @@ const INVALID_LAPIC_ID: u32 = u32::MAX;
 const INVALID_CPU_ID: usize = usize::MAX;
 
 /// Size of LAPIC ID reverse mapping table (covers all 8-bit LAPIC IDs)
-const LAPIC_ID_REVERSE_MAP_SIZE: usize = 256;
+pub const LAPIC_ID_REVERSE_MAP_SIZE: usize = 256;
 
 /// Architected xAPIC MMIO base address (Intel SDM reset default).
 ///
@@ -1900,11 +1900,12 @@ pub fn register_cpu_id(cpu_id: usize, lapic_id: u32) {
         LAPIC_ID_REVERSE_MAP[previous_lapic as usize].store(INVALID_CPU_ID, Ordering::Release);
     }
 
-    // Publish forward first and reverse second. A concurrent reader can only
-    // observe an incomplete mapping and fail closed because it validates both
-    // directions in `registered_cpu_mapping_matches`.
+    // Publish forward first, reverse second, and presence bit last while still
+    // holding `CPU_ID_REGISTRATION_LOCK` so readers never observe a present CPU
+    // with an incomplete or rejected registration.
     LAPIC_ID_MAP[cpu_id].store(lapic_id, Ordering::Release);
     LAPIC_ID_REVERSE_MAP[lapic_id as usize].store(cpu_id, Ordering::Release);
+    PRESENT_CPU_MASK.fetch_or(1u64 << cpu_id, Ordering::Release);
 }
 
 /// Get the maximum number of supported CPUs
@@ -2131,12 +2132,26 @@ pub fn init_ap(
         );
 }
 
+/// Bitmap of present CPU IDs (bit N = CPU N is present in the platform,
+/// even if currently offline via hotplug).
+static PRESENT_CPU_MASK: AtomicU64 = AtomicU64::new(1); // Bit 0 set for BSP
+
 /// Bitmap of online CPU IDs (bit N = CPU N is online).
 ///
 /// Authoritative mask for scheduler affinity and cpuset validation. Only bits
 /// corresponding to registered CPUs (via `register_cpu_id`) that have called
 /// `mark_cpu_online` are set. BSP (CPU 0) is marked online at init.
 static ONLINE_CPU_MASK: AtomicU64 = AtomicU64::new(1); // Bit 0 set for BSP
+
+/// Get the present CPU mask (bit N = CPU N is present in the system).
+///
+/// Always includes every online CPU and retains present CPUs that have been
+/// taken offline so sysfs hotplug controls (`/sys/devices/system/cpu/cpuN/online`)
+/// remain reachable to bring them back online.
+#[inline]
+pub fn present_cpu_mask() -> u64 {
+    PRESENT_CPU_MASK.load(Ordering::Acquire) | ONLINE_CPU_MASK.load(Ordering::Acquire)
+}
 
 /// Get the number of online CPUs.
 ///
@@ -2408,6 +2423,7 @@ pub fn mark_cpu_online_with_id(cpu_id: usize) {
     let current = ONLINE_CPU_MASK.load(Ordering::Relaxed);
     let next = online_mask_after_publish(current, cpu_id)
         .expect("validated CPU ID unexpectedly exceeded online-mask capacity");
+    PRESENT_CPU_MASK.fetch_or(1u64 << cpu_id, Ordering::Release);
     ONLINE_CPU_MASK.store(next, Ordering::Release);
 }
 

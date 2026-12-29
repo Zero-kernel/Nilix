@@ -542,6 +542,10 @@ pub struct MutationContext<'a> {
     /// namespace mutations so an interrupted in-flight RPC reconciles VFS
     /// state if the daemon eventually replies with success.
     late_completion: Mutex<Option<LateCompletionCallback>>,
+    /// Shared rename-commit mirror attached alongside `late_completion` so
+    /// `mark_rename_committed()` publishes directly to the late callback even
+    /// if the callback executes concurrently before `rpc()` returns.
+    late_rename_committed: Mutex<Option<alloc::sync::Arc<AtomicBool>>>,
     /// Optional post-publication compensating cleanup (e.g. `FUSE_FORGET`
     /// after a synchronous post-RPC local allocation/parse failure), drained
     /// strictly AFTER `commit_unlocked_plan` finishes (or on field `Drop`).
@@ -577,6 +581,9 @@ impl MutationContext<'_> {
     #[inline]
     pub(crate) fn mark_rename_committed(&self) {
         self.rename_committed.store(true, Ordering::Release);
+        if let Some(ref flag) = *self.late_rename_committed.lock() {
+            flag.store(true, Ordering::Release);
+        }
     }
 
     #[inline]
@@ -627,6 +634,14 @@ impl MutationContext<'_> {
     }
 
     #[inline]
+    pub(crate) fn set_late_rename_committed_flag(
+        &self,
+        flag: Option<alloc::sync::Arc<AtomicBool>>,
+    ) {
+        *self.late_rename_committed.lock() = flag;
+    }
+
+    #[inline]
     pub(crate) fn take_late_completion(&self) -> Option<LateCompletionCallback> {
         self.late_completion.lock().take()
     }
@@ -656,6 +671,7 @@ impl WriteGuard {
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
+            late_rename_committed: Mutex::new(None),
             post_publish_cleanup: DeferredPostPublishCleanup::new(),
         }
     }
@@ -682,6 +698,7 @@ impl WriteGuard {
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
+            late_rename_committed: Mutex::new(None),
             post_publish_cleanup: DeferredPostPublishCleanup::new(),
         })
     }
@@ -714,6 +731,7 @@ impl WriteGuard {
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
+            late_rename_committed: Mutex::new(None),
             post_publish_cleanup: DeferredPostPublishCleanup::new(),
         })
     }
@@ -732,6 +750,7 @@ impl WriteGuard {
             create_succeeded: AtomicBool::new(false),
             created_nodeid: AtomicU64::new(0),
             late_completion: Mutex::new(None),
+            late_rename_committed: Mutex::new(None),
             post_publish_cleanup: DeferredPostPublishCleanup::new(),
         }
     }

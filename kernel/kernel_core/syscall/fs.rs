@@ -4647,7 +4647,13 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
             if ctty_raw != crate::process::ThreadGroup::CTTY_NONE {
                 return Err(SyscallError::EPERM);
             }
-            crate::process::console_tty_attach(job, steal, privileged)?;
+            let stolen_sid = crate::process::console_tty_attach(job, steal, privileged)?;
+            if let Some(prev_sid) = stolen_sid {
+                crate::process::clear_session_ctty(
+                    prev_sid,
+                    crate::process::ThreadGroup::CTTY_CONSOLE,
+                );
+            }
             let claim = proc_arc.lock().thread_group.try_claim_ctty_console();
             match claim {
                 Ok(()) => {
@@ -4683,6 +4689,7 @@ pub(super) fn sys_ioctl(fd: i32, cmd: u64, arg: u64) -> SyscallResult {
                 if let Some((old_fg, drained_bits)) =
                     crate::process::console_tty_release_session_for_hangup(job)
                 {
+                    crate::process::clear_session_console_ctty(job);
                     wake_all_stdin_waiters_on_handoff();
                     // POSIX: notify former foreground process group with SIGHUP + SIGCONT
                     // before draining non-stop latched TTY signals so a latched Ctrl-Z

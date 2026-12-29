@@ -345,6 +345,227 @@ fn check_ipc_owner(perm: &IpcPerm, euid: u32, has_cap_sys_admin: bool) -> Result
     }
 }
 
+/// Slots are local to an IPC namespace and live exactly as long as the ID
+/// entry. Removing a lower slot must not renumber a concurrent enumeration.
+struct SysvEntry<T> {
+    ns: u64,
+    slot: usize,
+    object: Arc<T>,
+}
+
+struct PreparedSysvInsert<T> {
+    entries: Option<mm::PreparedAdmittedMapCapacity<i32, SysvEntry<T>>>,
+    slot_index: Option<mm::PreparedAdmittedMapCapacity<(u64, usize), i32>>,
+    occupied_words: Option<mm::PreparedAdmittedMapCapacity<(u64, usize), u64>>,
+    ns_free_hint: Option<mm::PreparedAdmittedMapCapacity<u64, usize>>,
+}
+
+struct SysvTable<T, const WORDS: usize> {
+    entries: AdmittedMap<i32, SysvEntry<T>>,
+    /// Namespace-local `(ns, slot) -> id` index for O(log N) `id_at` and `max_index`.
+    slot_index: AdmittedMap<(u64, usize), i32>,
+    /// Non-zero 64-bit slot occupancy masks per `(ns, word_idx)`.
+    occupied_words: AdmittedMap<(u64, usize), u64>,
+    /// Lower-bound word index for the first free slot in each namespace.
+    ns_free_hint: AdmittedMap<u64, usize>,
+}
+
+impl<T, const WORDS: usize> SysvTable<T, WORDS> {
+    const fn new() -> Self {
+        Self {
+            entries: AdmittedMap::new(HeapClass::CoreProcess),
+            slot_index: AdmittedMap::new(HeapClass::CoreProcess),
+            occupied_words: AdmittedMap::new(HeapClass::CoreProcess),
+            ns_free_hint: AdmittedMap::new(HeapClass::CoreProcess),
+        }
+    }
+
+    fn get(&self, id: &i32) -> Option<&Arc<T>> {
+        self.entries.get(id).map(|entry| &entry.object)
+    }
+
+    // Choose a slot before committing the quota or publishing a key.
+    // The same write lock protects the table until install_and_insert_reserved.
+    fn free_slot(&self, ns: u64) -> Result<usize, SyscallError> {
+        let start_word = self.ns_free_hint.get(&ns).copied().unwrap_or(0).min(WORDS);
+        for word_idx in start_word..WORDS {
+            let mask = self
+                .occupied_words
+                .get(&(ns, word_idx))
+                .copied()
+                .unwrap_or(0);
+            if mask != u64::MAX {
+                return Ok(word_idx * 64 + mask.trailing_ones() as usize);
+            }
+        }
+        Err(SyscallError::ENOSPC)
+    }
+
+    fn prepare_insert(&self, ns: u64, slot: usize) -> Result<PreparedSysvInsert<T>, SyscallError> {
+        let word_idx = slot / 64;
+        let entries = self
+            .entries
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let slot_index = self
+            .slot_index
+            .prepare_capacity_for(1)
+            .map_err(|_| SyscallError::ENOMEM)?;
+        let occupied_words = if self.occupied_words.contains_key(&(ns, word_idx)) {
+            None
+        } else {
+            self.occupied_words
+                .prepare_capacity_for(1)
+                .map_err(|_| SyscallError::ENOMEM)?
+        };
+        let ns_free_hint = if self.ns_free_hint.contains_key(&ns) {
+            None
+        } else {
+            self.ns_free_hint
+                .prepare_capacity_for(1)
+                .map_err(|_| SyscallError::ENOMEM)?
+        };
+        Ok(PreparedSysvInsert {
+            entries,
+            slot_index,
+            occupied_words,
+            ns_free_hint,
+        })
+    }
+
+    fn install_and_insert_reserved(
+        &mut self,
+        prepared: PreparedSysvInsert<T>,
+        ns: u64,
+        slot: usize,
+        id: i32,
+        object: Arc<T>,
+    ) {
+        if let Some(p) = prepared.entries {
+            let _ = self.entries.install_prepared_deferred(p);
+        }
+        if let Some(p) = prepared.slot_index {
+            let _ = self.slot_index.install_prepared_deferred(p);
+        }
+        if let Some(p) = prepared.occupied_words {
+            let _ = self.occupied_words.install_prepared_deferred(p);
+        }
+        if let Some(p) = prepared.ns_free_hint {
+            let _ = self.ns_free_hint.install_prepared_deferred(p);
+        }
+        let _ = self
+            .entries
+            .insert_unique_reserved(id, SysvEntry { ns, slot, object });
+        let _ = self.slot_index.insert_unique_reserved((ns, slot), id);
+        let word_idx = slot / 64;
+        let bit = 1u64 << (slot % 64);
+        let next_mask = if let Some(mask) = self.occupied_words.get_mut(&(ns, word_idx)) {
+            *mask |= bit;
+            *mask
+        } else {
+            let _ = self
+                .occupied_words
+                .insert_unique_reserved((ns, word_idx), bit);
+            bit
+        };
+        let mut next_hint = self.ns_free_hint.get(&ns).copied().unwrap_or(0);
+        if word_idx == next_hint && next_mask == u64::MAX {
+            while next_hint < WORDS
+                && self
+                    .occupied_words
+                    .get(&(ns, next_hint))
+                    .copied()
+                    .unwrap_or(0)
+                    == u64::MAX
+            {
+                next_hint += 1;
+            }
+        }
+        if let Some(hint) = self.ns_free_hint.get_mut(&ns) {
+            *hint = next_hint;
+        } else {
+            let _ = self.ns_free_hint.insert_unique_reserved(ns, next_hint);
+        }
+    }
+
+    fn detach_slot_bookkeeping(&mut self, ns: u64, slot: usize, retain_capacity: bool) {
+        if retain_capacity {
+            let _ = self.slot_index.remove_retaining_capacity(&(ns, slot));
+        } else {
+            let _ = self.slot_index.remove(&(ns, slot));
+        }
+        let word_idx = slot / 64;
+        let bit = 1u64 << (slot % 64);
+        let mut clear_word = false;
+        if let Some(mask) = self.occupied_words.get_mut(&(ns, word_idx)) {
+            *mask &= !bit;
+            clear_word = *mask == 0;
+        }
+        if clear_word {
+            if retain_capacity {
+                let _ = self
+                    .occupied_words
+                    .remove_retaining_capacity(&(ns, word_idx));
+            } else {
+                let _ = self.occupied_words.remove(&(ns, word_idx));
+            }
+        }
+        let ns_empty = self
+            .slot_index
+            .range((ns, 0)..=(ns, usize::MAX))
+            .next()
+            .is_none();
+        if ns_empty {
+            if retain_capacity {
+                let _ = self.ns_free_hint.remove_retaining_capacity(&ns);
+            } else {
+                let _ = self.ns_free_hint.remove(&ns);
+            }
+        } else if let Some(hint) = self.ns_free_hint.get_mut(&ns) {
+            if word_idx < *hint {
+                *hint = word_idx;
+            }
+        }
+    }
+
+    fn remove(&mut self, id: &i32) -> Option<Arc<T>> {
+        let entry = self.entries.remove(id)?;
+        self.detach_slot_bookkeeping(entry.ns, entry.slot, false);
+        Some(entry.object)
+    }
+
+    fn remove_retaining_capacity(&mut self, id: &i32) -> Option<Arc<T>> {
+        let entry = self.entries.remove_retaining_capacity(id)?;
+        self.detach_slot_bookkeeping(entry.ns, entry.slot, true);
+        Some(entry.object)
+    }
+
+    fn in_namespace(&self, ns: u64) -> impl Iterator<Item = &SysvEntry<T>> {
+        self.slot_index
+            .range((ns, 0)..=(ns, usize::MAX))
+            .filter_map(|(_, id)| self.entries.get(id))
+    }
+
+    fn max_index(&self, ns: u64) -> usize {
+        self.slot_index
+            .range((ns, 0)..=(ns, usize::MAX))
+            .next_back()
+            .map(|(&(_, slot), _)| slot)
+            .unwrap_or(0)
+    }
+
+    fn id_at(&self, ns: u64, index: i32) -> Result<i32, SyscallError> {
+        let slot = usize::try_from(index).map_err(|_| SyscallError::EINVAL)?;
+        if slot >= WORDS * 64 {
+            return Err(SyscallError::EINVAL);
+        }
+        self.slot_index
+            .get(&(ns, slot))
+            .copied()
+            .ok_or(SyscallError::EINVAL)
+    }
+}
+
 /// RAII token representing one incremented `shm_nattch` reference from
 /// `shm_prepare_attach`. Call [`Self::disarm`] strictly when transferring
 /// ownership to a `SharedAnonRegion` (whose `Drop` calls `shm_on_detach`).
@@ -396,7 +617,6 @@ static SHM_SEGMENT_DROP_HOOK: Mutex<Option<(i32, fn())>> = Mutex::new(None);
 
 pub struct ShmSegment {
     pub id: i32,
-    ipc_ns_id: u64,
     inner: Mutex<ShmInner>,
     _arc_charge: HeapCharge,
 }
@@ -476,10 +696,14 @@ fn mq_queue_charge_bytes(maxmsg: usize, msgsize: usize) -> Result<u64, SyscallEr
 }
 
 static NEXT_SHM_ID: AtomicU64 = AtomicU64::new(1);
-static SHM_TABLE: RwLock<AdmittedMap<i32, Arc<ShmSegment>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+static SHM_TABLE: RwLock<SysvTable<ShmSegment, { SHM_MAX_SEGMENTS.div_ceil(64) }>> =
+    RwLock::new(SysvTable::new());
 static SHM_KEYS: RwLock<AdmittedMap<(u64, i32), i32>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+
+pub(crate) fn shm_id_at(ipc_ns_id: u64, index: i32) -> Result<i32, SyscallError> {
+    SHM_TABLE.read().id_at(ipc_ns_id, index)
+}
 
 pub fn shm_get(
     ipc_ns_id: u64,
@@ -552,7 +776,6 @@ pub fn shm_get(
     };
     let mut seg = Arc::try_new(ShmSegment {
         id: 0,
-        ipc_ns_id,
         inner: Mutex::new(ShmInner {
             ipc_ns_id,
             perm,
@@ -603,14 +826,15 @@ pub fn shm_get(
     SHM_NS_LEDGER
         .check_reserve(ns_principal, 1, ns_policy)
         .map_err(map_ipc_ns_ledger_err)?;
-    let id = alloc_sysv_id(&NEXT_SHM_ID, &table)?;
-    let prepared_table = match table.prepare_capacity_for(1) {
+    let slot = table.free_slot(ipc_ns_id)?;
+    let id = alloc_sysv_id(&NEXT_SHM_ID, &table.entries)?;
+    let prepared_table = match table.prepare_insert(ipc_ns_id, slot) {
         Ok(p) => p,
-        Err(_) => {
+        Err(err) => {
             drop(keys);
             drop(table);
             drop(seg);
-            return Err(SyscallError::ENOMEM);
+            return Err(err);
         }
     };
     let prepared_keys = if key != IPC_PRIVATE {
@@ -630,9 +854,6 @@ pub fn shm_get(
     let ns_quota = SHM_NS_LEDGER
         .try_reserve(ns_principal, 1, ns_policy)
         .map_err(map_ipc_ns_ledger_err)?;
-    if let Some(p) = prepared_table {
-        let _ = table.install_prepared_deferred(p);
-    }
     if let Some(p) = prepared_keys {
         let _ = keys.install_prepared_deferred(p);
     }
@@ -645,7 +866,7 @@ pub fn shm_get(
         inner.perm.seq = id as u16;
         inner.ns_quota = Some(ns_quota);
     }
-    let _ = table.insert_unique_reserved(id, seg);
+    table.install_and_insert_reserved(prepared_table, ipc_ns_id, slot, id, seg);
     Ok(id)
 }
 
@@ -853,31 +1074,32 @@ pub fn shm_rmid(
     Ok(())
 }
 
-pub fn shm_info_limits() -> ShmInfoLimits {
-    ShmInfoLimits {
+pub fn shm_info_limits(ipc_ns_id: u64) -> (usize, ShmInfoLimits) {
+    let limits = ShmInfoLimits {
         shmmax: SHM_MAX_SIZE as u64,
         shmmin: 1,
         shmmni: SHM_MAX_SEGMENTS as u64,
         shmseg: SHM_MAX_SEGMENTS as u64,
         shmall: (SHM_MAX_SEGMENTS as u64).saturating_mul(SHM_MAX_SIZE as u64) / 4096,
         _unused: [0; 4],
-    }
+    };
+    (SHM_TABLE.read().max_index(ipc_ns_id), limits)
 }
 
-pub fn shm_info_stats(ipc_ns_id: u64) -> ShmInfoStats {
+pub fn shm_info_stats(ipc_ns_id: u64) -> (usize, ShmInfoStats) {
     let table = SHM_TABLE.read();
+    let mut max_index = 0;
     let mut used = 0i32;
     let mut tot_pages = 0u64;
     let mut rss_pages = 0u64;
-    for (_, seg) in table.iter() {
-        let inner = seg.inner.lock();
-        if inner.ipc_ns_id == ipc_ns_id {
-            used = used.saturating_add(1);
-            tot_pages = tot_pages.saturating_add(((inner.segsz + 0xfff) / 0x1000) as u64);
-            rss_pages = rss_pages.saturating_add(inner.backing.resident_pages() as u64);
-        }
+    for entry in table.in_namespace(ipc_ns_id) {
+        let inner = entry.object.inner.lock();
+        max_index = max_index.max(entry.slot);
+        used = used.saturating_add(1);
+        tot_pages = tot_pages.saturating_add(((inner.segsz + 0xfff) / 0x1000) as u64);
+        rss_pages = rss_pages.saturating_add(inner.backing.resident_pages() as u64);
     }
-    ShmInfoStats {
+    let info = ShmInfoStats {
         used_ids: used,
         _pad: 0,
         shm_tot: tot_pages,
@@ -885,7 +1107,8 @@ pub fn shm_info_stats(ipc_ns_id: u64) -> ShmInfoStats {
         shm_swp: 0,
         swap_attempts: 0,
         swap_successes: 0,
-    }
+    };
+    (max_index, info)
 }
 
 // ============================================================================
@@ -913,7 +1136,6 @@ struct SemInner {
 
 pub struct SemArray {
     pub id: i32,
-    ipc_ns_id: u64,
     wait_q: net::WaitQueue,
     inner: Mutex<SemInner>,
     _arc_charge: HeapCharge,
@@ -921,8 +1143,8 @@ pub struct SemArray {
 
 static NEXT_SEM_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_SEM_GEN: AtomicU64 = AtomicU64::new(1);
-static SEM_TABLE: RwLock<AdmittedMap<i32, Arc<SemArray>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+static SEM_TABLE: RwLock<SysvTable<SemArray, { SEM_MAX_ARRAYS.div_ceil(64) }>> =
+    RwLock::new(SysvTable::new());
 static SEM_KEYS: RwLock<AdmittedMap<(u64, i32), i32>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
 
@@ -1095,6 +1317,10 @@ static SEM_UNDO_ACTIVE: AtomicBool = AtomicBool::new(false);
 static SEM_UNDO_TABLE: Mutex<AdmittedMap<usize, SemUndoLedger>> =
     Mutex::new(AdmittedMap::new(HeapClass::CoreProcess));
 
+pub(crate) fn sem_id_at(ipc_ns_id: u64, index: i32) -> Result<i32, SyscallError> {
+    SEM_TABLE.read().id_at(ipc_ns_id, index)
+}
+
 pub fn sem_get(
     ipc_ns_id: u64,
     key: i32,
@@ -1158,7 +1384,6 @@ pub fn sem_get(
     let mut arr = if let Some(mut reused) = try_pop_recycled_sysv(&SEM_RECYCLE_POOL) {
         if let Some(inst) = Arc::get_mut(&mut reused) {
             inst.id = 0;
-            inst.ipc_ns_id = ipc_ns_id;
             let inner = inst.inner.get_mut();
             inner.ipc_ns_id = ipc_ns_id;
             inner.generation = 0;
@@ -1202,7 +1427,6 @@ pub fn sem_get(
             .map_err(|_| SyscallError::ENOMEM)?;
         Arc::try_new(SemArray {
             id: 0,
-            ipc_ns_id,
             wait_q: net::WaitQueue::new(HeapClass::CoreProcess),
             inner: Mutex::new(SemInner {
                 ipc_ns_id,
@@ -1226,19 +1450,15 @@ pub fn sem_get(
         SEM_NS_LEDGER
             .check_reserve(ns_principal, 1, ns_policy)
             .map_err(map_ipc_ns_ledger_err)?;
-        let id = alloc_sysv_id(&NEXT_SEM_ID, &table)?;
+        let slot = table.free_slot(ipc_ns_id)?;
+        let id = alloc_sysv_id(&NEXT_SEM_ID, &table.entries)?;
         let generation = NEXT_SEM_GEN
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
             .map_err(|_| SyscallError::ENOSPC)?;
-        let prepared_table = table
-            .prepare_capacity_for(1)
-            .map_err(|_| SyscallError::ENOMEM)?;
+        let prepared_table = table.prepare_insert(ipc_ns_id, slot)?;
         let ns_quota = SEM_NS_LEDGER
             .try_reserve(ns_principal, 1, ns_policy)
             .map_err(map_ipc_ns_ledger_err)?;
-        if let Some(p) = prepared_table {
-            let _ = table.install_prepared_deferred(p);
-        }
         if let Some(inst) = Arc::get_mut(&mut arr) {
             inst.id = id;
             let inner = inst.inner.get_mut();
@@ -1246,7 +1466,7 @@ pub fn sem_get(
             inner.perm.seq = id as u16;
             inner.ns_quota = Some(ns_quota);
         }
-        let _ = table.insert_unique_reserved(id, arr);
+        table.install_and_insert_reserved(prepared_table, ipc_ns_id, slot, id, arr);
         return Ok(id);
     }
 
@@ -1282,13 +1502,12 @@ pub fn sem_get(
     SEM_NS_LEDGER
         .check_reserve(ns_principal, 1, ns_policy)
         .map_err(map_ipc_ns_ledger_err)?;
-    let id = alloc_sysv_id(&NEXT_SEM_ID, &table)?;
+    let slot = table.free_slot(ipc_ns_id)?;
+    let id = alloc_sysv_id(&NEXT_SEM_ID, &table.entries)?;
     let generation = NEXT_SEM_GEN
         .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| v.checked_add(1))
         .map_err(|_| SyscallError::ENOSPC)?;
-    let prepared_table = table
-        .prepare_capacity_for(1)
-        .map_err(|_| SyscallError::ENOMEM)?;
+    let prepared_table = table.prepare_insert(ipc_ns_id, slot)?;
     let prepared_keys = if key != IPC_PRIVATE {
         keys.prepare_capacity_for(1)
             .map_err(|_| SyscallError::ENOMEM)?
@@ -1298,9 +1517,6 @@ pub fn sem_get(
     let ns_quota = SEM_NS_LEDGER
         .try_reserve(ns_principal, 1, ns_policy)
         .map_err(map_ipc_ns_ledger_err)?;
-    if let Some(p) = prepared_table {
-        let _ = table.install_prepared_deferred(p);
-    }
     if let Some(p) = prepared_keys {
         let _ = keys.install_prepared_deferred(p);
     }
@@ -1314,7 +1530,7 @@ pub fn sem_get(
         inner.perm.seq = id as u16;
         inner.ns_quota = Some(ns_quota);
     }
-    let _ = table.insert_unique_reserved(id, arr);
+    table.install_and_insert_reserved(prepared_table, ipc_ns_id, slot, id, arr);
     Ok(id)
 }
 
@@ -2152,26 +2368,30 @@ pub fn sem_nsems(ipc_ns_id: u64, semid: i32) -> Result<usize, SyscallError> {
     Ok(inner.sems.len())
 }
 
-pub fn sem_info(ipc_ns_id: u64, stats: bool) -> SemInfo {
+pub fn sem_info(ipc_ns_id: u64, stats: bool) -> (usize, SemInfo) {
+    let table = SEM_TABLE.read();
+    let mut max_index = 0;
     let (used_arrays, total_sems) = if stats {
-        let table = SEM_TABLE.read();
         let mut arrays = 0i32;
         let mut sems = 0i32;
-        for (_, arr) in table.iter() {
-            let inner = arr.inner.lock();
-            if inner.ipc_ns_id == ipc_ns_id && !inner.removed {
+        for entry in table.in_namespace(ipc_ns_id) {
+            let inner = entry.object.inner.lock();
+            if !inner.removed {
+                max_index = max_index.max(entry.slot);
                 arrays = arrays.saturating_add(1);
                 sems = sems.saturating_add(inner.sems.len() as i32);
             }
         }
         (arrays, sems)
     } else {
+        max_index = table.max_index(ipc_ns_id);
         (
             SEM_MAX_ARRAYS as i32,
             (SEM_MAX_ARRAYS * SEM_MAX_NSEMS) as i32,
         )
     };
-    SemInfo {
+    const SEM_USZ: i32 = 20;
+    let info = SemInfo {
         semmap: SEM_MAX_NSEMS as i32,
         semmni: SEM_MAX_ARRAYS as i32,
         semmns: (SEM_MAX_ARRAYS * SEM_MAX_NSEMS) as i32,
@@ -2179,10 +2399,11 @@ pub fn sem_info(ipc_ns_id: u64, stats: bool) -> SemInfo {
         semmsl: SEM_MAX_NSEMS as i32,
         semopm: SEM_MAX_OPS as i32,
         semume: SEM_MAX_OPS as i32,
-        semusz: used_arrays,
+        semusz: if stats { used_arrays } else { SEM_USZ },
         semvmx: SEM_VMX,
-        semaem: total_sems,
-    }
+        semaem: if stats { total_sems } else { SEM_VMX },
+    };
+    (max_index, info)
 }
 
 // ============================================================================
@@ -2273,7 +2494,6 @@ struct MsgQueueInner {
 
 pub struct SysvMsgQueue {
     pub id: i32,
-    ipc_ns_id: u64,
     rx_wait: net::WaitQueue,
     tx_wait: net::WaitQueue,
     inner: Mutex<MsgQueueInner>,
@@ -2281,10 +2501,14 @@ pub struct SysvMsgQueue {
 }
 
 static NEXT_MSG_ID: AtomicU64 = AtomicU64::new(1);
-static MSG_TABLE: RwLock<AdmittedMap<i32, Arc<SysvMsgQueue>>> =
-    RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+static MSG_TABLE: RwLock<SysvTable<SysvMsgQueue, { MSG_MAX_QUEUES.div_ceil(64) }>> =
+    RwLock::new(SysvTable::new());
 static MSG_KEYS: RwLock<AdmittedMap<(u64, i32), i32>> =
     RwLock::new(AdmittedMap::new(HeapClass::CoreProcess));
+
+pub(crate) fn msg_id_at(ipc_ns_id: u64, index: i32) -> Result<i32, SyscallError> {
+    MSG_TABLE.read().id_at(ipc_ns_id, index)
+}
 
 pub fn msg_get(
     ipc_ns_id: u64,
@@ -2339,7 +2563,6 @@ pub fn msg_get(
     let mut q = if let Some(mut reused) = try_pop_recycled_sysv(&MSG_RECYCLE_POOL) {
         if let Some(inst) = Arc::get_mut(&mut reused) {
             inst.id = 0;
-            inst.ipc_ns_id = ipc_ns_id;
             let inner = inst.inner.get_mut();
             inner.ipc_ns_id = ipc_ns_id;
             inner.perm = new_perm;
@@ -2365,7 +2588,6 @@ pub fn msg_get(
             .map_err(|_| SyscallError::ENOMEM)?;
         Arc::try_new(SysvMsgQueue {
             id: 0,
-            ipc_ns_id,
             rx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
             tx_wait: net::WaitQueue::new(HeapClass::CoreProcess),
             inner: Mutex::new(MsgQueueInner {
@@ -2394,23 +2616,19 @@ pub fn msg_get(
         MSG_NS_LEDGER
             .check_reserve(ns_principal, 1, ns_policy)
             .map_err(map_ipc_ns_ledger_err)?;
-        let id = alloc_sysv_id(&NEXT_MSG_ID, &table)?;
-        let prepared_table = table
-            .prepare_capacity_for(1)
-            .map_err(|_| SyscallError::ENOMEM)?;
+        let slot = table.free_slot(ipc_ns_id)?;
+        let id = alloc_sysv_id(&NEXT_MSG_ID, &table.entries)?;
+        let prepared_table = table.prepare_insert(ipc_ns_id, slot)?;
         let ns_quota = MSG_NS_LEDGER
             .try_reserve(ns_principal, 1, ns_policy)
             .map_err(map_ipc_ns_ledger_err)?;
-        if let Some(p) = prepared_table {
-            let _ = table.install_prepared_deferred(p);
-        }
         if let Some(inst) = Arc::get_mut(&mut q) {
             inst.id = id;
             let inner = inst.inner.get_mut();
             inner.perm.seq = id as u16;
             inner.ns_quota = Some(ns_quota);
         }
-        let _ = table.insert_unique_reserved(id, q);
+        table.install_and_insert_reserved(prepared_table, ipc_ns_id, slot, id, q);
         return Ok(id);
     }
 
@@ -2443,10 +2661,9 @@ pub fn msg_get(
     MSG_NS_LEDGER
         .check_reserve(ns_principal, 1, ns_policy)
         .map_err(map_ipc_ns_ledger_err)?;
-    let id = alloc_sysv_id(&NEXT_MSG_ID, &table)?;
-    let prepared_table = table
-        .prepare_capacity_for(1)
-        .map_err(|_| SyscallError::ENOMEM)?;
+    let slot = table.free_slot(ipc_ns_id)?;
+    let id = alloc_sysv_id(&NEXT_MSG_ID, &table.entries)?;
+    let prepared_table = table.prepare_insert(ipc_ns_id, slot)?;
     let prepared_keys = if key != IPC_PRIVATE {
         keys.prepare_capacity_for(1)
             .map_err(|_| SyscallError::ENOMEM)?
@@ -2456,9 +2673,6 @@ pub fn msg_get(
     let ns_quota = MSG_NS_LEDGER
         .try_reserve(ns_principal, 1, ns_policy)
         .map_err(map_ipc_ns_ledger_err)?;
-    if let Some(p) = prepared_table {
-        let _ = table.install_prepared_deferred(p);
-    }
     if let Some(p) = prepared_keys {
         let _ = keys.install_prepared_deferred(p);
     }
@@ -2471,11 +2685,10 @@ pub fn msg_get(
         inner.perm.seq = id as u16;
         inner.ns_quota = Some(ns_quota);
     }
-    let _ = table.insert_unique_reserved(id, q);
+    table.install_and_insert_reserved(prepared_table, ipc_ns_id, slot, id, q);
     Ok(id)
 }
 
-#[allow(clippy::too_many_arguments)]
 /// Non-blocking fast path for `msgsnd(69)` (returns `None` if queue is full and blocking).
 #[allow(clippy::too_many_arguments)]
 pub fn try_msg_send_nonblock(
@@ -3075,15 +3288,17 @@ pub fn msg_ctl_rmid(
     Ok(())
 }
 
-pub fn msg_info(ipc_ns_id: u64, stats: bool) -> MsgInfo {
+pub fn msg_info(ipc_ns_id: u64, stats: bool) -> (usize, MsgInfo) {
+    let table = MSG_TABLE.read();
+    let mut max_index = 0;
     let (used_q, total_msgs, total_bytes) = if stats {
-        let table = MSG_TABLE.read();
         let mut qn = 0i32;
         let mut mn = 0i32;
         let mut bn = 0i32;
-        for (_, q) in table.iter() {
-            let inner = q.inner.lock();
-            if inner.ipc_ns_id == ipc_ns_id && !inner.removed {
+        for entry in table.in_namespace(ipc_ns_id) {
+            let inner = entry.object.inner.lock();
+            if !inner.removed {
+                max_index = max_index.max(entry.slot);
                 qn = qn.saturating_add(1);
                 mn = mn.saturating_add(inner.msgs.len() as i32);
                 bn = bn.saturating_add(inner.cbytes as i32);
@@ -3091,13 +3306,14 @@ pub fn msg_info(ipc_ns_id: u64, stats: bool) -> MsgInfo {
         }
         (qn, mn, bn)
     } else {
+        max_index = table.max_index(ipc_ns_id);
         (
             MSG_MAX_QUEUES as i32,
             1024,
             (MSG_DEFAULT_QBYTES / 1024) as i32,
         )
     };
-    MsgInfo {
+    let info = MsgInfo {
         msgpool: used_q,
         msgmap: total_msgs,
         msgmax: MSG_MAX_SIZE as i32,
@@ -3107,7 +3323,8 @@ pub fn msg_info(ipc_ns_id: u64, stats: bool) -> MsgInfo {
         msgtql: total_bytes,
         msgseg: 0xffff,
         _pad: 0,
-    }
+    };
+    (max_index, info)
 }
 
 // ============================================================================
@@ -4293,10 +4510,9 @@ impl NamespaceCleanup {
         }
     }
 
-    fn sysv_batch<T>(
+    fn sysv_batch<T, const WORDS: usize>(
         &mut self,
-        registry: &RwLock<AdmittedMap<i32, Arc<T>>>,
-        belongs: impl Fn(&T) -> bool,
+        registry: &RwLock<SysvTable<T, WORDS>>,
         remove: impl Fn(i32),
     ) -> bool {
         use core::ops::Bound::{Excluded, Unbounded};
@@ -4309,19 +4525,19 @@ impl NamespaceCleanup {
             Some(b) => Excluded(b),
             None => Unbounded,
         };
-        for (&id, entry) in table.range((Unbounded, upper)).rev() {
+        for (&id, entry) in table.entries.range((Unbounded, upper)).rev() {
             if visited >= CLEANUP_VISIT_BUDGET {
                 more = true;
                 break;
             }
-            if belongs(entry) {
+            if entry.ns == self.ns {
                 if matched == CLEANUP_BATCH {
                     more = true;
                     break;
                 }
                 // Keep the object alive until after RMID has released the
                 // registry and key locks. Existing waiters see removal.
-                batch[matched] = Some((id, Arc::clone(entry)));
+                batch[matched] = Some((id, Arc::clone(&entry.object)));
                 matched += 1;
             }
             self.before = Some(id);
@@ -4341,33 +4557,21 @@ impl NamespaceCleanup {
         let ns = self.ns;
         let (done, next) = match self.phase {
             CleanupPhase::Shm => (
-                self.sysv_batch(
-                    &SHM_TABLE,
-                    |seg| seg.ipc_ns_id == ns,
-                    |id| {
-                        let _ = shm_rmid(ns, id, 0, true);
-                    },
-                ),
+                self.sysv_batch(&SHM_TABLE, |id| {
+                    let _ = shm_rmid(ns, id, 0, true);
+                }),
                 CleanupPhase::Sem,
             ),
             CleanupPhase::Sem => (
-                self.sysv_batch(
-                    &SEM_TABLE,
-                    |arr| arr.ipc_ns_id == ns,
-                    |id| {
-                        let _ = sem_ctl_rmid(ns, id, 0, true);
-                    },
-                ),
+                self.sysv_batch(&SEM_TABLE, |id| {
+                    let _ = sem_ctl_rmid(ns, id, 0, true);
+                }),
                 CleanupPhase::Msg,
             ),
             CleanupPhase::Msg => (
-                self.sysv_batch(
-                    &MSG_TABLE,
-                    |queue| queue.ipc_ns_id == ns,
-                    |id| {
-                        let _ = msg_ctl_rmid(ns, id, 0, true);
-                    },
-                ),
+                self.sysv_batch(&MSG_TABLE, |id| {
+                    let _ = msg_ctl_rmid(ns, id, 0, true);
+                }),
                 CleanupPhase::Mq,
             ),
             CleanupPhase::Mq => return unlink_namespace_mqs(ns),
@@ -4426,6 +4630,123 @@ mod tests {
     use super::*;
 
     #[test]
+    fn sysv_info_indices_match_namespace_objects() {
+        mm::publish_heap_budgets();
+        let ns = 0x5e05;
+        let other = 0x5e06;
+        let flags = IPC_CREAT | 0o600;
+        let create = |ns, key, n| {
+            let msg = msg_get(ns, key, flags, 1000, 1000, false).unwrap();
+            let sem = sem_get(ns, key, n, flags, 1000, 1000, false).unwrap();
+            let shm = shm_get(ns, key, n as usize * 4096, flags, 20, 1000, 1000, false).unwrap();
+            (msg, sem, shm)
+        };
+        let remove = |ns, (msg, sem, shm)| {
+            msg_ctl_rmid(ns, msg, 1000, false).unwrap();
+            sem_ctl_rmid(ns, sem, 1000, false).unwrap();
+            shm_rmid(ns, shm, 1000, false).unwrap();
+        };
+        let check_slot = |ns, index, (msg, sem, shm)| {
+            assert_eq!(msg_id_at(ns, index), Ok(msg));
+            assert_eq!(sem_id_at(ns, index), Ok(sem));
+            assert_eq!(shm_id_at(ns, index), Ok(shm));
+        };
+        let check_empty = |ns, index| {
+            assert_eq!(msg_id_at(ns, index), Err(SyscallError::EINVAL));
+            assert_eq!(sem_id_at(ns, index), Err(SyscallError::EINVAL));
+            assert_eq!(shm_id_at(ns, index), Err(SyscallError::EINVAL));
+        };
+        let check_info = |ns, max_index: usize, count: i32, total: i32| {
+            let (msg_max, msg) = msg_info(ns, true);
+            let (sem_max, sem) = sem_info(ns, true);
+            let (shm_max, shm) = shm_info_stats(ns);
+            assert_eq!(msg_max, max_index);
+            assert_eq!(sem_max, max_index);
+            assert_eq!(shm_max, max_index);
+            assert_eq!(msg_info(ns, false).0, max_index);
+            let (sem_limits_max, sem_limits) = sem_info(ns, false);
+            assert_eq!(sem_limits_max, max_index);
+            assert_eq!(sem_limits.semusz, 20);
+            assert_eq!(sem_limits.semaem, SEM_VMX);
+            assert_eq!(shm_info_limits(ns).0, max_index);
+            assert_eq!(msg.msgpool, count);
+            assert_eq!(sem.semusz, count);
+            assert_eq!(shm.used_ids, count);
+            assert_eq!(sem.semaem, total);
+            assert_eq!(shm.shm_tot, total as u64);
+            for ledger in [&MSG_NS_LEDGER, &SEM_NS_LEDGER, &SHM_NS_LEDGER] {
+                assert_eq!(ledger.owner_used(OwnerKey::IpcNamespace(ns)), count as u64);
+            }
+        };
+
+        let first = create(ns, IPC_PRIVATE, 1);
+        let sibling = create(other, 17005, 3);
+        let second = create(ns, 17005, 2);
+        check_info(ns, 1, 2, 3);
+        check_info(other, 0, 1, 3);
+        check_slot(ns, 0, first);
+        check_slot(ns, 1, second);
+        check_slot(other, 0, sibling);
+        check_empty(other, 1);
+        check_empty(ns, -1);
+        check_empty(ns, i32::MAX);
+
+        // Indexed STAT uses the resolved ID, then the normal DAC check.
+        let id = msg_id_at(ns, 1).unwrap();
+        assert_eq!(
+            msg_ctl_stat(ns, id, 2000, 2000, false).unwrap_err(),
+            SyscallError::EACCES
+        );
+        assert_eq!(
+            msg_ctl_stat(ns, id, 2000, 2000, true).unwrap().msg_perm.key,
+            17005
+        );
+        assert_eq!(
+            msg_ctl_stat(other, id, 2000, 2000, true).unwrap_err(),
+            SyscallError::EINVAL
+        );
+
+        remove(ns, first);
+        check_empty(ns, 0);
+        check_slot(ns, 1, second);
+        check_info(ns, 1, 1, 2);
+        let replacement = create(ns, IPC_PRIVATE, 1);
+        check_slot(ns, 0, replacement);
+        check_slot(ns, 1, second);
+        remove(ns, second);
+        check_info(ns, 0, 1, 1);
+        remove(ns, replacement);
+        check_info(ns, 0, 0, 0);
+        check_empty(ns, 0);
+        check_slot(other, 0, sibling);
+        remove(other, sibling);
+    }
+
+    #[test]
+    fn sysv_high_ids_and_sparse_slots_are_independent() {
+        mm::publish_heap_budgets();
+        let mut table = SysvTable::<(), 2>::new();
+        let object = Arc::try_new(()).unwrap();
+        let insert = |table: &mut SysvTable<(), 2>, id| {
+            let slot = table.free_slot(7).unwrap();
+            let prepared = table.prepare_insert(7, slot).unwrap();
+            table.install_and_insert_reserved(prepared, 7, slot, id, Arc::clone(&object));
+        };
+        for index in 0..=64 {
+            insert(&mut table, i32::MAX - index);
+        }
+        for index in 0..64 {
+            table.remove(&(i32::MAX - index));
+        }
+        assert_eq!(table.max_index(7), 64);
+        assert_eq!(table.id_at(7, 64), Ok(i32::MAX - 64));
+        assert_eq!(table.id_at(7, 0), Err(SyscallError::EINVAL));
+        insert(&mut table, 100_000);
+        assert_eq!(table.id_at(7, 0), Ok(100_000));
+        assert_eq!(table.id_at(7, 64), Ok(i32::MAX - 64));
+    }
+
+    #[test]
     fn namespace_final_drop_retires_objects_and_preserves_active_handles() {
         use crate::ipc_namespace::{drain_ipc_retirements, IpcNamespace, ROOT_IPC_NAMESPACE};
         let child = IpcNamespace::new_child(Arc::clone(&ROOT_IPC_NAMESPACE)).unwrap();
@@ -4464,11 +4785,11 @@ mod tests {
         // A namespace FD, child or ongoing syscall can still hold the Arc.
         let bit = crate::scheduler_hook::DEFERRED_BIT_IPC_RETIREMENT;
         assert_eq!(cpu_local::deferred_work_bits_raw() & bit, 0);
-        assert!(SEM_TABLE.read().contains_key(&sem));
+        assert!(SEM_TABLE.read().entries.contains_key(&sem));
         assert!(get_mq(closed).is_some());
         drop(pin);
         // No table lock or teardown in the last Arc's destructor.
-        assert!(MSG_TABLE.read().contains_key(&msg));
+        assert!(MSG_TABLE.read().entries.contains_key(&msg));
         let mut steps = 0;
         while cpu_local::claim_deferred_work_bits(bit) & bit != 0 {
             assert!(drain_ipc_retirements());
@@ -4477,14 +4798,19 @@ mod tests {
         }
         assert!(steps >= 4);
         assert!(!SHM_KEYS.read().contains_key(&(ns, key)));
-        assert!(!SHM_TABLE.read().contains_key(&unused));
+        assert!(!SHM_TABLE.read().entries.contains_key(&unused));
         assert!(SHM_TABLE.read().get(&shm).unwrap().inner.lock().marked_rmid);
+        assert_eq!(shm_id_at(ns, 0), Ok(shm));
+        assert_eq!(shm_id_at(ns, 1), Err(SyscallError::EINVAL));
+        assert_eq!(SHM_NS_LEDGER.owner_used(OwnerKey::IpcNamespace(ns)), 1);
         drop(attached);
         drop(pages);
-        assert!(!SHM_TABLE.read().contains_key(&shm));
-        assert!(!SEM_TABLE.read().contains_key(&sem));
+        assert!(!SHM_TABLE.read().entries.contains_key(&shm));
+        assert_eq!(shm_id_at(ns, 0), Err(SyscallError::EINVAL));
+        assert_eq!(SHM_NS_LEDGER.owner_used(OwnerKey::IpcNamespace(ns)), 0);
+        assert!(!SEM_TABLE.read().entries.contains_key(&sem));
         assert!(!SEM_KEYS.read().contains_key(&(ns, key)));
-        assert!(!MSG_TABLE.read().contains_key(&msg));
+        assert!(!MSG_TABLE.read().entries.contains_key(&msg));
         assert!(!MSG_KEYS.read().contains_key(&(ns, key)));
         assert_eq!(MSG_KEYS.read().get(&(other, key)), Some(&sibling));
         msg_ctl_rmid(other, sibling, 1000, false).unwrap();

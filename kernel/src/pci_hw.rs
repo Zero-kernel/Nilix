@@ -1671,55 +1671,9 @@ static XHCI_PORT_CHANGE_MASK: AtomicU32 = AtomicU32::new(0);
 /// slot ID that must be disabled in process context.
 static XHCI_ORPHAN_SLOTS_PENDING: AtomicBool = AtomicBool::new(false);
 
-/// Translate USB HID Usage Page 0x07 keyboard usage code into PS/2 Set 1 make code
-/// so USB HID keyboards seamlessly feed `/dev/input/event0`.
-fn hid_usage_to_ps2_make(usage: u8) -> Option<u8> {
-    let make = match usage {
-        0x04 => 0x1E,                       // A
-        0x05 => 0x30,                       // B
-        0x06 => 0x2E,                       // C
-        0x07 => 0x20,                       // D
-        0x08 => 0x12,                       // E
-        0x09 => 0x21,                       // F
-        0x0A => 0x22,                       // G
-        0x0B => 0x23,                       // H
-        0x0C => 0x17,                       // I
-        0x0D => 0x24,                       // J
-        0x0E => 0x25,                       // K
-        0x0F => 0x26,                       // L
-        0x10 => 0x32,                       // M
-        0x11 => 0x31,                       // N
-        0x12 => 0x18,                       // O
-        0x13 => 0x19,                       // P
-        0x14 => 0x10,                       // Q
-        0x15 => 0x13,                       // R
-        0x16 => 0x1F,                       // S
-        0x17 => 0x14,                       // T
-        0x18 => 0x16,                       // U
-        0x19 => 0x2F,                       // V
-        0x1A => 0x11,                       // W
-        0x1B => 0x2D,                       // X
-        0x1C => 0x15,                       // Y
-        0x1D => 0x2C,                       // Z
-        0x1E..=0x27 => usage - 0x1E + 0x02, // 1..0
-        0x28 => 0x1C,                       // Enter
-        0x29 => 0x01,                       // Esc
-        0x2A => 0x0E,                       // Backspace
-        0x2B => 0x0F,                       // Tab
-        0x2C => 0x39,                       // Space
-        0xE0 => 0x1D,                       // Left Ctrl
-        0xE1 => 0x2A,                       // Left Shift
-        0xE2 => 0x38,                       // Left Alt
-        0xE5 => 0x36,                       // Right Shift
-        _ => return None,
-    };
-    Some(make)
-}
-
 fn xhci_hid_key_to_evdev(usage: u8, pressed: bool) {
-    if let Some(make) = hid_usage_to_ps2_make(usage) {
-        let scancode = if pressed { make } else { make | 0x80 };
-        kernel_core::evdev::push_ps2_scancode_irq(scancode);
+    if let Some(keycode) = drivers::usb_xhci::hid_usage_to_linux_keycode(usage) {
+        kernel_core::evdev::push_key_event_irq(keycode, pressed);
     }
 }
 

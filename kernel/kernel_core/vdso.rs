@@ -395,6 +395,16 @@ static CAL_START_TSC: AtomicU64 = AtomicU64::new(0);
 static CAL_DONE: AtomicBool = AtomicBool::new(false);
 static VVAR_UPDATE_LOCK: AtomicBool = AtomicBool::new(false);
 
+// TSC_AUX carries only the CPU number. The vDSO's fast path supplies a
+// constant node of zero, so other topologies must use its syscall fallback.
+fn getcpu_fast_flag() -> u64 {
+    if mm::numa::online_nodes_mask() == 1 && cpu_local::identity_published_mask() != 0 {
+        VVAR_FLAG_RDTSCP_CPU
+    } else {
+        0
+    }
+}
+
 /// Ensure the global immortal `vvar` and `vdso` physical frames are allocated,
 /// populated, and permanently pinned in `PAGE_REF_COUNT`.
 pub fn ensure_vdso_frames() -> Result<(PhysFrame<Size4KiB>, PhysFrame<Size4KiB>), SyscallError> {
@@ -426,10 +436,7 @@ pub fn ensure_vdso_frames() -> Result<(PhysFrame<Size4KiB>, PhysFrame<Size4KiB>)
         let vvar = &*(vvar_ptr as *const VvarData);
         let (mono, tsc) = crate::time::resync_tsc_from_hpet_and_read();
         let wall = crate::time::wall_clock_offset_ns();
-        let mut flags = 0u64;
-        if cpu_local::identity_published_mask() != 0 {
-            flags |= VVAR_FLAG_RDTSCP_CPU;
-        }
+        let flags = getcpu_fast_flag();
         vvar.monotonic_ns.store(mono, Ordering::Relaxed);
         vvar.wall_offset_ns.store(wall, Ordering::Relaxed);
         vvar.tsc_base.store(tsc, Ordering::Relaxed);
@@ -564,10 +571,7 @@ pub fn update_vvar_time(monotonic_ns: u64, wall_offset_ns: u64, tsc_now: u64) {
 
     let mut mult = prev_mult;
     let mut max_delta = prev_max_delta;
-    let mut flags = prev_flags;
-    if cpu_local::identity_published_mask() != 0 {
-        flags |= VVAR_FLAG_RDTSCP_CPU;
-    }
+    let mut flags = (prev_flags & !VVAR_FLAG_RDTSCP_CPU) | getcpu_fast_flag();
 
     if !CAL_DONE.load(Ordering::Relaxed) {
         if !crate::time::invariant_tsc_available() {

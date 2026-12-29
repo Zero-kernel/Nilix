@@ -46,6 +46,12 @@ const DEFAULT_QUEUE_SIZE: u16 = 128;
 /// Maximum pending requests.
 const MAX_PENDING: usize = 64;
 
+const SUPPORTED_FEATURES: u64 = VIRTIO_F_VERSION_1
+    | blk_features::VIRTIO_BLK_F_RO
+    | blk_features::VIRTIO_BLK_F_FLUSH
+    | blk_features::VIRTIO_BLK_F_BLK_SIZE
+    | blk_features::VIRTIO_BLK_F_TOPOLOGY;
+
 // ============================================================================
 // Timeout Resource Tracking
 // ============================================================================
@@ -491,6 +497,52 @@ impl VirtQueue {
 // VirtIO Block Device
 // ============================================================================
 
+/// Read only negotiated fields, so a capacity-only config needs just eight bytes.
+/// The physical size is a topology hint and never changes logical or wire LBAs.
+///
+/// Wraps the multi-field / 64-bit configuration reads in a VirtIO 1.2 §2.5.1
+/// `config_generation` consistency loop with a bounded retry budget, using
+/// aligned 32-bit loads for capacity halves and `blk_size` (VirtIO 1.2
+/// §§4.1.3.1 & 4.2.2.2) and a byte read for `physical_block_exp`.
+fn read_geometry(
+    features: u64,
+    config_gen: impl Fn() -> u32,
+    read_u32: impl Fn(usize) -> Option<u32>,
+    read_u8: impl Fn(usize) -> Option<u8>,
+) -> Result<(BlockGeometry, u32), BlockError> {
+    const MAX_CONFIG_GEN_RETRIES: usize = 32;
+    for _ in 0..MAX_CONFIG_GEN_RETRIES {
+        let gen_before = config_gen();
+        core::sync::atomic::fence(Ordering::Acquire);
+        let cap_lo = read_u32(0).ok_or(BlockError::NotSupported)?;
+        let cap_hi = read_u32(4).ok_or(BlockError::NotSupported)?;
+        let capacity = u64::from(cap_lo) | (u64::from(cap_hi) << 32);
+        let logical = if features & blk_features::VIRTIO_BLK_F_BLK_SIZE != 0 {
+            read_u32(20).ok_or(BlockError::NotSupported)?
+        } else {
+            crate::DEFAULT_SECTOR_SIZE
+        };
+        // VirtIO 1.2 §5.2.4 gives log2(logical blocks per physical block).
+        let physical_block_exp = if features & blk_features::VIRTIO_BLK_F_TOPOLOGY != 0 {
+            read_u8(24).ok_or(BlockError::NotSupported)?
+        } else {
+            0
+        };
+        core::sync::atomic::fence(Ordering::Acquire);
+        if config_gen() != gen_before {
+            core::hint::spin_loop();
+            continue;
+        }
+        let geometry = BlockGeometry::from_virtio(capacity, logical)?;
+        let physical = 1u32
+            .checked_shl(u32::from(physical_block_exp))
+            .and_then(|blocks| logical.checked_mul(blocks))
+            .ok_or(BlockError::Invalid)?;
+        return Ok((geometry, physical));
+    }
+    Err(BlockError::Io)
+}
+
 /// VirtIO block device.
 pub struct VirtioBlkDevice {
     /// Device name.
@@ -512,6 +564,8 @@ pub struct VirtioBlkDevice {
     queue: VirtQueue,
     /// Checked byte capacity and logical-sector units.
     geometry: BlockGeometry,
+    /// Physical block size in bytes, validated alongside the logical geometry.
+    physical_block_size: u32,
     /// Read-only flag.
     read_only: bool,
     /// Negotiated features.
@@ -621,6 +675,21 @@ impl SyncRequestData<'_> {
 // with internal locking for synchronization.
 unsafe impl Send for VirtioBlkDevice {}
 unsafe impl Sync for VirtioBlkDevice {}
+
+/// Verify that geometry read after device reset still matches the published
+/// `(geometry, physical_block_size)` before restoring `DRIVER_OK`.
+fn validate_reset_geometry(
+    expected: (BlockGeometry, u32),
+    observed: Result<(BlockGeometry, u32), BlockError>,
+) -> Result<(), BlockError> {
+    if observed == Ok(expected) {
+        return Ok(());
+    }
+    Err(match observed {
+        Err(BlockError::NotSupported) => BlockError::NotSupported,
+        _ => BlockError::Offline,
+    })
+}
 
 impl VirtioBlkDevice {
     /// Probe for a virtio-blk device using MMIO transport.
@@ -749,16 +818,7 @@ impl VirtioBlkDevice {
             )?;
             return Err(BlockError::NotSupported);
         }
-        let mut driver_features = VIRTIO_F_VERSION_1;
-        if device_features & blk_features::VIRTIO_BLK_F_RO != 0 {
-            driver_features |= blk_features::VIRTIO_BLK_F_RO;
-        }
-        if device_features & blk_features::VIRTIO_BLK_F_FLUSH != 0 {
-            driver_features |= blk_features::VIRTIO_BLK_F_FLUSH;
-        }
-        if device_features & blk_features::VIRTIO_BLK_F_BLK_SIZE != 0 {
-            driver_features |= blk_features::VIRTIO_BLK_F_BLK_SIZE;
-        }
+        let driver_features = device_features & SUPPORTED_FEATURES;
 
         // Write driver features
         transport.write_driver_features(driver_features);
@@ -774,44 +834,24 @@ impl VirtioBlkDevice {
             return Err(BlockError::NotSupported);
         }
 
-        // Capacity is the only mandatory virtio-blk config field. Read
-        // exactly its eight bytes so a spec-valid minimal device-config window is
-        // accepted. `blk_size` lives at offset 20 and is required/read only when
-        // VIRTIO_BLK_F_BLK_SIZE was actually negotiated.
-        let mut capacity_bytes = [0u8; 8];
-        if !transport.read_config_bytes(0, &mut capacity_bytes) {
-            Self::reset_probe_transport(
-                transport,
-                pci_id,
-                iommu_attached,
-                "capacity window too small",
-            )?;
-            return Err(BlockError::NotSupported);
-        }
-        let capacity = u64::from_le_bytes(capacity_bytes);
-        let sector_size = if driver_features & blk_features::VIRTIO_BLK_F_BLK_SIZE != 0 {
-            let mut block_size_bytes = [0u8; 4];
-            if !transport.read_config_bytes(20, &mut block_size_bytes) {
-                Self::reset_probe_transport(
-                    transport,
-                    pci_id,
-                    iommu_attached,
-                    "block-size window too small",
-                )?;
-                return Err(BlockError::NotSupported);
-            }
-            u32::from_le_bytes(block_size_bytes)
-        } else {
-            512
-        };
-        let geometry = match BlockGeometry::from_virtio(capacity, sector_size) {
-            Ok(geometry) => geometry,
+        let (geometry, physical_block_size) = match read_geometry(
+            driver_features,
+            || transport.config_generation(),
+            |offset| transport.read_config_u32(offset),
+            |offset| {
+                let mut byte = [0u8; 1];
+                transport
+                    .read_config_bytes(offset, &mut byte)
+                    .then_some(byte[0])
+            },
+        ) {
+            Ok(sizes) => sizes,
             Err(error) => {
                 Self::reset_probe_transport(
                     transport,
                     pci_id,
                     iommu_attached,
-                    "invalid logical block geometry",
+                    "invalid block geometry",
                 )?;
                 return Err(error);
             }
@@ -1025,6 +1065,7 @@ impl VirtioBlkDevice {
             virtqueue_dma: Mutex::new(Some(virtqueue_dma)),
             queue,
             geometry,
+            physical_block_size,
             read_only,
             features: driver_features,
             lock: Mutex::new(()),
@@ -1500,6 +1541,7 @@ impl VirtioBlkDevice {
                 || (reset_device_features & blk_features::VIRTIO_BLK_F_RO)
                     != (driver_features & blk_features::VIRTIO_BLK_F_RO)
             {
+                let status = self.transport.status();
                 self.transport.set_status(status | VIRTIO_STATUS_FAILED);
                 klog!(
                     Error,
@@ -1526,33 +1568,28 @@ impl VirtioBlkDevice {
                 return Err(BlockError::NotSupported);
             }
 
-            // Device configuration is not immutable across a
-            // reset. Re-read the authoritative capacity and negotiated block
-            // size before publishing DRIVER_OK; if geometry changed, keep the
-            // device failed rather than issuing requests with stale bounds.
-            let mut capacity_bytes = [0u8; 8];
-            if !self.transport.read_config_bytes(0, &mut capacity_bytes) {
-                self.transport.set_status(VIRTIO_STATUS_FAILED);
-                return Err(BlockError::NotSupported);
-            }
-            let reset_capacity = u64::from_le_bytes(capacity_bytes);
-            let reset_sector_size = if driver_features & blk_features::VIRTIO_BLK_F_BLK_SIZE != 0 {
-                let mut block_size_bytes = [0u8; 4];
-                if !self.transport.read_config_bytes(20, &mut block_size_bytes) {
-                    self.transport.set_status(VIRTIO_STATUS_FAILED);
-                    return Err(BlockError::NotSupported);
-                }
-                u32::from_le_bytes(block_size_bytes)
-            } else {
-                512
-            };
-            if BlockGeometry::from_virtio(reset_capacity, reset_sector_size) != Ok(self.geometry) {
-                self.transport.set_status(VIRTIO_STATUS_FAILED);
+            // Revalidate the entire published geometry before restoring DRIVER_OK.
+            let reset_geometry = read_geometry(
+                driver_features,
+                || self.transport.config_generation(),
+                |offset| self.transport.read_config_u32(offset),
+                |offset| {
+                    let mut byte = [0u8; 1];
+                    self.transport
+                        .read_config_bytes(offset, &mut byte)
+                        .then_some(byte[0])
+                },
+            );
+            if let Err(err) =
+                validate_reset_geometry((self.geometry, self.physical_block_size), reset_geometry)
+            {
+                let status = self.transport.status();
+                self.transport.set_status(status | VIRTIO_STATUS_FAILED);
                 klog!(
                     Error,
                     "[virtio-blk] geometry changed or became invalid across reset"
                 );
-                return Err(BlockError::Offline);
+                return Err(err);
             }
 
             // Validate queue size is still compatible.
@@ -2285,6 +2322,10 @@ impl BlockDevice for VirtioBlkDevice {
         self.geometry.sector_size()
     }
 
+    fn physical_block_size(&self) -> u32 {
+        self.physical_block_size
+    }
+
     fn max_sectors_per_bio(&self) -> u32 {
         // Conservative limit for now
         128
@@ -2842,6 +2883,157 @@ fn quarantine_in_flight_buffers<T>(buffers: &mut [RequestSlot<T>]) {
 mod tests {
     use super::*;
     use alloc::vec;
+
+    fn config_geometry(offered: u64, config: &[u8]) -> Result<(BlockGeometry, u32), BlockError> {
+        read_geometry(
+            offered & SUPPORTED_FEATURES,
+            || 0,
+            |offset| {
+                let bytes: [u8; 4] = config.get(offset..offset + 4)?.try_into().ok()?;
+                Some(u32::from_le_bytes(bytes))
+            },
+            |offset| config.get(offset).copied(),
+        )
+    }
+
+    #[test]
+    fn read_geometry_retries_on_config_generation_change_and_rejects_instability() {
+        use blk_features::{VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_TOPOLOGY};
+        use core::cell::Cell;
+
+        let features = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_TOPOLOGY;
+        let mut torn = [0u8; 25];
+        torn[..8].copy_from_slice(&0u64.to_le_bytes()); // Invalid if accepted without retry
+        torn[20..24].copy_from_slice(&512u32.to_le_bytes());
+        torn[24] = 31; // Invalid exponent if accepted without retry
+
+        let mut stable = [0u8; 25];
+        stable[..8].copy_from_slice(&256u64.to_le_bytes());
+        stable[20..24].copy_from_slice(&512u32.to_le_bytes());
+        stable[24] = 3;
+
+        // First snapshot experiences a 32-bit MMIO generation change whose low
+        // 8 bits match (0x0000_0001 -> 0x0000_0101); second is stable.
+        let gen_reads = Cell::new(0u32);
+        let attempt = Cell::new(0u32);
+        let (geom, physical) = read_geometry(
+            features,
+            || {
+                let call = gen_reads.get();
+                gen_reads.set(call + 1);
+                if call == 0 {
+                    0x0000_0001
+                } else {
+                    0x0000_0101
+                }
+            },
+            |offset| {
+                let cur = if offset == 0 {
+                    let a = attempt.get();
+                    attempt.set(a + 1);
+                    a
+                } else {
+                    attempt.get().saturating_sub(1)
+                };
+                let src = if cur == 0 { &torn } else { &stable };
+                let bytes: [u8; 4] = src.get(offset..offset + 4)?.try_into().ok()?;
+                Some(u32::from_le_bytes(bytes))
+            },
+            |offset| {
+                let cur = attempt.get().saturating_sub(1);
+                let src = if cur == 0 { &torn } else { &stable };
+                src.get(offset).copied()
+            },
+        )
+        .expect("retry after 32-bit config_generation change should succeed with stable snapshot");
+        assert_eq!(geom.capacity_sectors(), 256);
+        assert_eq!((geom.sector_size(), physical), (512, 4096));
+
+        // Persistent instability must fail closed after bounded retries.
+        let always_changing = Cell::new(0u32);
+        let err = read_geometry(
+            features,
+            || {
+                let g = always_changing.get();
+                always_changing.set(g.wrapping_add(0x100));
+                g
+            },
+            |offset| {
+                let bytes: [u8; 4] = stable.get(offset..offset + 4)?.try_into().ok()?;
+                Some(u32::from_le_bytes(bytes))
+            },
+            |offset| stable.get(offset).copied(),
+        );
+        assert_eq!(err, Err(BlockError::Io));
+    }
+
+    #[test]
+    fn topology_preserves_logical_capacity_and_wire_sectors() {
+        use blk_features::{VIRTIO_BLK_F_BLK_SIZE, VIRTIO_BLK_F_TOPOLOGY};
+
+        let mut config = [0; 25];
+        config[..8].copy_from_slice(&128u64.to_le_bytes());
+        config[20..24].copy_from_slice(&512u32.to_le_bytes());
+        config[24] = 3;
+        let features = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_TOPOLOGY;
+        let (geometry, physical) = config_geometry(features, &config).unwrap();
+        assert_eq!((geometry.sector_size(), physical), (512, 4096));
+        assert_eq!(geometry.capacity_sectors(), 128);
+        assert_eq!(geometry.virtio_header_sector(1, 512), Ok(1));
+
+        // Reset must reject even a change confined to the physical block size.
+        config[24] = 0;
+        let changed = config_geometry(features, &config);
+        assert_eq!(changed, Ok((geometry, 512)));
+        assert_eq!(
+            validate_reset_geometry((geometry, physical), changed),
+            Err(BlockError::Offline)
+        );
+        assert_eq!(
+            validate_reset_geometry((geometry, physical), Ok((geometry, physical))),
+            Ok(())
+        );
+        assert_eq!(
+            validate_reset_geometry((geometry, physical), Err(BlockError::NotSupported)),
+            Err(BlockError::NotSupported)
+        );
+        config[20..24].copy_from_slice(&4096u32.to_le_bytes());
+        config[24] = 1;
+        let (large, physical) = config_geometry(features, &config).unwrap();
+        assert_eq!((large.sector_size(), physical), (4096, 8192));
+        assert_eq!(large.capacity_sectors(), 16);
+        assert_eq!(large.virtio_header_sector(1, 4096), Ok(8));
+
+        // Only read fields negotiated independently of each other.
+        let size = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_BLK_SIZE;
+        let topology = VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_TOPOLOGY;
+        assert_eq!(config_geometry(size, &config[..24]), Ok((large, 4096)));
+        assert_eq!(config_geometry(topology, &config), Ok((geometry, 1024)));
+        assert_eq!(
+            config_geometry(VIRTIO_F_VERSION_1, &config[..8]),
+            Ok((geometry, 512))
+        );
+    }
+
+    #[test]
+    fn topology_rejects_short_config_and_overflow() {
+        let mut config = [0; 25];
+        config[..8].copy_from_slice(&128u64.to_le_bytes());
+        config[20..24].copy_from_slice(&512u32.to_le_bytes());
+        for len in [7, 23, 24] {
+            assert_eq!(
+                config_geometry(SUPPORTED_FEATURES, &config[..len]),
+                Err(BlockError::NotSupported)
+            );
+        }
+        for exp in [23, 32, u8::MAX] {
+            config[24] = exp;
+            assert_eq!(
+                config_geometry(SUPPORTED_FEATURES, &config),
+                Err(BlockError::Invalid)
+            );
+        }
+    }
 
     #[test]
     fn wait_budget_is_monotonic_and_bounded() {
