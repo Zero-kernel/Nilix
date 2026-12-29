@@ -174,7 +174,9 @@ static TOPOLOGY_READS: AtomicU64 = AtomicU64::new(0);
 #[inline]
 pub fn cpu_topology(cpu_id: usize) -> CpuTopology {
     #[cfg(test)]
-    TOPOLOGY_READS.fetch_add(1, Ordering::Relaxed);
+    TOPOLOGY_READS
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+        .expect("test probe count overflow");
 
     if cpu_id < MAX_TOPOLOGY_CPUS {
         CpuTopology::unpack(CPU_TOPOLOGY[cpu_id].load(Ordering::Acquire), cpu_id)
