@@ -6851,6 +6851,10 @@ fn handle_elf_demand_page_fault_inner(
                     frame_alloc.deallocate_frame(frame);
                     return Err(ElfDemandFaultError::Interrupted);
                 }
+                Err(crate::syscall::SyscallError::ENOMEM) => {
+                    frame_alloc.deallocate_frame(frame);
+                    return Err(ElfDemandFaultError::OutOfMemory);
+                }
                 Err(crate::syscall::SyscallError::EAGAIN) => {
                     frame_alloc.deallocate_frame(frame);
                     return Err(if crate::cgroup::has_deferred_nonblocking_io_throttle() {

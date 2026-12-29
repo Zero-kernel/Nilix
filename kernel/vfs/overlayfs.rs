@@ -2811,6 +2811,20 @@ impl OverlayFs {
             .stat()
             .map(|s| s.size)
             .unwrap_or(upper_stat.size);
+        // Route non-empty block-IO-throttled data copy-up to unlocked copy-up so
+        // `io.max` admission, refunds, and `io.stat` settlement never execute
+        // under `topology::write()`.
+        if lower_size > 0
+            && (crate::traits::inode_is_block_io_throttled_dyn(
+                &*lower_inode,
+                kernel_core::cgroup::IoDirection::Read,
+            ) || crate::traits::inode_is_block_io_throttled_dyn(
+                &*upper_inode,
+                kernel_core::cgroup::IoDirection::Write,
+            ))
+        {
+            return Err(FsError::Again);
+        }
         upper_inode.truncate(0)?;
 
         let copy_res = copy_file_data_sparse(&*lower_inode, &*upper_inode, lower_size, false);
@@ -2907,6 +2921,20 @@ impl OverlayFs {
 
         let upper_inode: Arc<dyn Inode> = match lower_stat.mode.file_type {
             FileType::Regular => {
+                // Route non-empty block-IO-throttled regular-file copy-up to
+                // unlocked copy-up so `io.max` admission and settlement never
+                // execute under `topology::write()`.
+                if lower_stat.size > 0
+                    && (crate::traits::inode_is_block_io_throttled_dyn(
+                        &*lower_inode,
+                        kernel_core::cgroup::IoDirection::Read,
+                    ) || crate::traits::inode_is_block_io_throttled_dyn(
+                        &*work_layer.root,
+                        kernel_core::cgroup::IoDirection::Write,
+                    ))
+                {
+                    return Err(FsError::Again);
+                }
                 // Stage in `workdir` under a unique temporary name.
                 let seq = self.alloc_work_seq()?;
                 let tmp_name = try_work_tmp_name(".copyup-", seq)?;

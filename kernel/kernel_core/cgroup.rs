@@ -11251,6 +11251,7 @@ struct RetiredIoDeviceLimitCleanup {
     _write_waiters: RetiredWaiterPair,
     _removed_entry: Option<IoDeviceBucketEntry>,
     _retired_devices: Option<mm::RetiredAdmittedVecCapacity<IoDeviceBucketEntry>>,
+    _prepared_devices: Option<mm::PreparedAdmittedVecCapacity<IoDeviceBucketEntry>>,
 }
 
 impl RetiredIoDeviceLimitCleanup {
@@ -11260,6 +11261,7 @@ impl RetiredIoDeviceLimitCleanup {
             _write_waiters: (None, None),
             _removed_entry: None,
             _retired_devices: None,
+            _prepared_devices: None,
         }
     }
 }
@@ -11328,7 +11330,7 @@ impl IoThrottleInner {
         riops: Option<Option<u64>>,
         wiops: Option<Option<u64>>,
         now_ns: u64,
-    ) -> Result<(bool, RetiredIoDeviceLimitCleanup), CgroupError> {
+    ) -> (Result<bool, CgroupError>, RetiredIoDeviceLimitCleanup) {
         if let Some(pos) = self.devices.as_slice().iter().position(|e| e.dev == dev) {
             let needed = {
                 let entry = &self.devices.as_slice()[pos];
@@ -11336,26 +11338,76 @@ impl IoThrottleInner {
                     + entry.write.generations_needed_for(wbps, wiops)
             };
             if needed > 0 && self.next_gen.max(1).checked_add(needed).is_none() {
-                return Err(CgroupError::OutOfMemory);
+                return (
+                    Err(CgroupError::OutOfMemory),
+                    RetiredIoDeviceLimitCleanup::none(),
+                );
             }
             // Preflight BOTH directions' waiter queue allocations BEFORE
             // mutating either bucket so a failed write-side reservation never
-            // leaves a partial read-side update committed.
+            // leaves a partial read-side update committed or leaks unused capacity.
             let entry = &mut self.devices.as_mut_slice()[pos];
-            entry.read.reserve_waiter_queues_for(rbps, riops)?;
+            if let Err(err) = entry.read.reserve_waiter_queues_for(rbps, riops) {
+                let cleanup = RetiredIoDeviceLimitCleanup {
+                    _read_waiters: entry.read.take_unused_waiter_capacity(),
+                    _write_waiters: entry.write.take_unused_waiter_capacity(),
+                    _removed_entry: None,
+                    _retired_devices: None,
+                    _prepared_devices: None,
+                };
+                return (Err(err), cleanup);
+            }
             #[cfg(test)]
             if (wbps.flatten().is_some() || wiops.flatten().is_some())
                 && TEST_FAIL_IO_MAX_WRITE_RESERVE_DEV.load(Ordering::Acquire)
                     == (((dev.major as u64) << 32) | (dev.minor as u64))
             {
-                return Err(CgroupError::OutOfMemory);
+                let cleanup = RetiredIoDeviceLimitCleanup {
+                    _read_waiters: entry.read.take_unused_waiter_capacity(),
+                    _write_waiters: entry.write.take_unused_waiter_capacity(),
+                    _removed_entry: None,
+                    _retired_devices: None,
+                    _prepared_devices: None,
+                };
+                return (Err(CgroupError::OutOfMemory), cleanup);
             }
-            entry.write.reserve_waiter_queues_for(wbps, wiops)?;
+            if let Err(err) = entry.write.reserve_waiter_queues_for(wbps, wiops) {
+                let cleanup = RetiredIoDeviceLimitCleanup {
+                    _read_waiters: entry.read.take_unused_waiter_capacity(),
+                    _write_waiters: entry.write.take_unused_waiter_capacity(),
+                    _removed_entry: None,
+                    _retired_devices: None,
+                    _prepared_devices: None,
+                };
+                return (Err(err), cleanup);
+            }
             let mut next_gen = self.next_gen;
-            let r_rel = entry.read.apply_limit(rbps, riops, now_ns, &mut next_gen)?;
-            let w_rel = entry
-                .write
-                .apply_limit(wbps, wiops, now_ns, &mut next_gen)?;
+            let r_rel = match entry.read.apply_limit(rbps, riops, now_ns, &mut next_gen) {
+                Ok(v) => v,
+                Err(err) => {
+                    let cleanup = RetiredIoDeviceLimitCleanup {
+                        _read_waiters: entry.read.take_unused_waiter_capacity(),
+                        _write_waiters: entry.write.take_unused_waiter_capacity(),
+                        _removed_entry: None,
+                        _retired_devices: None,
+                        _prepared_devices: None,
+                    };
+                    return (Err(err), cleanup);
+                }
+            };
+            let w_rel = match entry.write.apply_limit(wbps, wiops, now_ns, &mut next_gen) {
+                Ok(v) => v,
+                Err(err) => {
+                    let cleanup = RetiredIoDeviceLimitCleanup {
+                        _read_waiters: entry.read.take_unused_waiter_capacity(),
+                        _write_waiters: entry.write.take_unused_waiter_capacity(),
+                        _removed_entry: None,
+                        _retired_devices: None,
+                        _prepared_devices: None,
+                    };
+                    return (Err(err), cleanup);
+                }
+            };
             let remove_entry = entry.is_all_unlimited();
             let read_waiters = entry.read.take_unused_waiter_capacity();
             let write_waiters = entry.write.take_unused_waiter_capacity();
@@ -11370,39 +11422,123 @@ impl IoThrottleInner {
             } else {
                 None
             };
-            return Ok((
-                r_rel || w_rel,
+            return (
+                Ok(r_rel || w_rel),
                 RetiredIoDeviceLimitCleanup {
                     _read_waiters: read_waiters,
                     _write_waiters: write_waiters,
                     _removed_entry: removed_entry,
                     _retired_devices: retired_devs,
+                    _prepared_devices: None,
                 },
-            ));
+            );
+        }
+        let any_new_limit = [rbps, wbps, riops, wiops]
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|v| v > 0 && v != u64::MAX);
+        if !any_new_limit {
+            return (Ok(false), RetiredIoDeviceLimitCleanup::none());
+        }
+        if self.devices.len() >= MAX_IO_DEVICE_LIMITS {
+            return (
+                Err(CgroupError::OutOfMemory),
+                RetiredIoDeviceLimitCleanup::none(),
+            );
         }
         let mut next_gen = self.next_gen;
         let mut entry = IoDeviceBucketEntry::new(dev);
         let needed = entry.read.generations_needed_for(rbps, riops)
             + entry.write.generations_needed_for(wbps, wiops);
         if needed > 0 && next_gen.max(1).checked_add(needed).is_none() {
-            return Err(CgroupError::OutOfMemory);
+            return (
+                Err(CgroupError::OutOfMemory),
+                RetiredIoDeviceLimitCleanup::none(),
+            );
         }
-        let r_rel = entry.read.apply_limit(rbps, riops, now_ns, &mut next_gen)?;
-        let w_rel = entry
-            .write
-            .apply_limit(wbps, wiops, now_ns, &mut next_gen)?;
-        if entry.is_all_unlimited() {
-            return Ok((r_rel || w_rel, RetiredIoDeviceLimitCleanup::none()));
+        let prepared_devs = match self.devices.prepare_capacity_for(1) {
+            Ok(p) => p,
+            Err(_) => {
+                return (
+                    Err(CgroupError::OutOfMemory),
+                    RetiredIoDeviceLimitCleanup::none(),
+                );
+            }
+        };
+        let r_rel = match entry.read.apply_limit(rbps, riops, now_ns, &mut next_gen) {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    Err(err),
+                    RetiredIoDeviceLimitCleanup {
+                        _read_waiters: (None, None),
+                        _write_waiters: (None, None),
+                        _removed_entry: Some(entry),
+                        _retired_devices: None,
+                        _prepared_devices: prepared_devs,
+                    },
+                );
+            }
+        };
+        let w_rel = match entry.write.apply_limit(wbps, wiops, now_ns, &mut next_gen) {
+            Ok(v) => v,
+            Err(err) => {
+                return (
+                    Err(err),
+                    RetiredIoDeviceLimitCleanup {
+                        _read_waiters: (None, None),
+                        _write_waiters: (None, None),
+                        _removed_entry: Some(entry),
+                        _retired_devices: None,
+                        _prepared_devices: prepared_devs,
+                    },
+                );
+            }
+        };
+        let retired_devs = if let Some(prepared) = prepared_devs {
+            match self.devices.install_prepared_deferred(prepared) {
+                Ok(ret) => Some(ret),
+                Err(_) => {
+                    return (
+                        Err(CgroupError::OutOfMemory),
+                        RetiredIoDeviceLimitCleanup {
+                            _read_waiters: (None, None),
+                            _write_waiters: (None, None),
+                            _removed_entry: Some(entry),
+                            _retired_devices: None,
+                            _prepared_devices: None,
+                        },
+                    );
+                }
+            }
+        } else {
+            None
+        };
+        if let Err(entry) = self.devices.push_reserved(entry) {
+            return (
+                Err(CgroupError::OutOfMemory),
+                RetiredIoDeviceLimitCleanup {
+                    _read_waiters: (None, None),
+                    _write_waiters: (None, None),
+                    _removed_entry: Some(entry),
+                    _retired_devices: retired_devs,
+                    _prepared_devices: None,
+                },
+            );
         }
-        if self.devices.len() >= MAX_IO_DEVICE_LIMITS {
-            return Err(CgroupError::OutOfMemory);
-        }
-        self.devices
-            .try_push(entry)
-            .map_err(|_| CgroupError::OutOfMemory)?;
         self.next_gen = next_gen;
         self.devices.as_mut_slice().sort_unstable_by_key(|e| e.dev);
-        Ok((r_rel || w_rel, RetiredIoDeviceLimitCleanup::none()))
+        (
+            Ok(r_rel || w_rel),
+            RetiredIoDeviceLimitCleanup {
+                _read_waiters: (None, None),
+                _write_waiters: (None, None),
+                _removed_entry: None,
+                _retired_devices: retired_devs,
+                _prepared_devices: None,
+            },
+        )
     }
 }
 
@@ -11429,12 +11565,20 @@ impl IoThrottleState {
         new_bps: Option<Option<u64>>,
         new_iops: Option<Option<u64>>,
     ) -> Result<(), CgroupError> {
-        let mut inner = self.state.lock();
-        let needed = inner.aggregate.generations_needed_for(new_bps, new_iops);
-        if needed > 0 && inner.next_gen.max(1).checked_add(needed).is_none() {
-            return Err(CgroupError::OutOfMemory);
-        }
-        inner.aggregate.reserve_waiter_queues_for(new_bps, new_iops)
+        let (res, retired) = {
+            let mut inner = self.state.lock();
+            let needed = inner.aggregate.generations_needed_for(new_bps, new_iops);
+            if needed > 0 && inner.next_gen.max(1).checked_add(needed).is_none() {
+                (Err(CgroupError::OutOfMemory), (None, None))
+            } else {
+                match inner.aggregate.reserve_waiter_queues_for(new_bps, new_iops) {
+                    Ok(()) => (Ok(()), (None, None)),
+                    Err(err) => (Err(err), inner.aggregate.take_unused_waiter_capacity()),
+                }
+            }
+        };
+        drop(retired);
+        res
     }
 
     fn apply_limit(
@@ -11443,18 +11587,20 @@ impl IoThrottleState {
         new_iops: Option<Option<u64>>,
         now_ns: u64,
     ) -> Result<bool, CgroupError> {
-        let (relaxed, retired) = {
+        let (res, retired) = {
             let mut inner = self.state.lock();
             let mut next_gen = inner.next_gen;
-            let relaxed = inner
+            let res = inner
                 .aggregate
-                .apply_limit(new_bps, new_iops, now_ns, &mut next_gen)?;
-            inner.next_gen = next_gen;
+                .apply_limit(new_bps, new_iops, now_ns, &mut next_gen);
+            if res.is_ok() {
+                inner.next_gen = next_gen;
+            }
             let retired = inner.aggregate.take_unused_waiter_capacity();
-            (relaxed, retired)
+            (res, retired)
         };
         drop(retired);
-        Ok(relaxed)
+        res
     }
 
     fn apply_device_limit(
@@ -11466,12 +11612,12 @@ impl IoThrottleState {
         wiops: Option<Option<u64>>,
         now_ns: u64,
     ) -> Result<bool, CgroupError> {
-        let (relaxed, cleanup) = {
+        let (res, cleanup) = {
             let mut inner = self.state.lock();
-            inner.apply_device_limit(dev, rbps, wbps, riops, wiops, now_ns)?
+            inner.apply_device_limit(dev, rbps, wbps, riops, wiops, now_ns)
         };
         drop(cleanup);
-        Ok(relaxed)
+        res
     }
 }
 
@@ -23651,8 +23797,12 @@ fn try_fast_root_unlimited_lease(
 ///   across every debited ancestor level.
 ///
 /// # Lock Discipline
-/// Always drop or settle `IoChargeLease` OUTSIDE OFD/filesystem/device/page-cache
-/// locks so refunding acquires only `io_throttle.state` locks.
+/// Always drop or settle `IoChargeLease` OUTSIDE filesystem/device/page-cache/
+/// topology locks so refunding and accounting acquire only leaf
+/// `io_throttle.state` and `io_dev_stats` locks (nested demand-fault copyout
+/// under a sleeping OFD `SharedFilePosGuard` enters `NonBlockingIoThrottleGuard`
+/// so throttle sleeps cannot occur while keeping leaf settlement strictly below
+/// the OFD position lock).
 pub struct IoChargeLease {
     origin_id: CgroupId,
     dev: IoDeviceKey,
@@ -42183,7 +42333,25 @@ mod cgroup_kill_race_tests {
         // and records both aggregate and per-device io.stat counters on finish.
         let root = root_cgroup();
         let before_read = root.stats.io_read_bytes.load(Ordering::Acquire);
-        let root_dev = IoDeviceKey::new(253, 92);
+        let snap_before = root.io_device_stats_snapshot();
+        let active_concrete = snap_before
+            .iter()
+            .flatten()
+            .filter(|s| s.dev != IoDeviceKey::WILDCARD)
+            .count();
+        // Use a fresh synthetic device when root's 16-entry table has room, or reuse
+        // an existing concrete entry if earlier tests in any shuffle order already
+        // filled all 16 concrete slots (avoiding order-dependent overflow folding).
+        let root_dev = if active_concrete < MAX_IO_DEVICE_STATS {
+            IoDeviceKey::new(253, 92)
+        } else {
+            snap_before
+                .iter()
+                .flatten()
+                .find(|s| s.dev != IoDeviceKey::WILDCARD)
+                .expect("full root device stats table contains a concrete entry")
+                .dev
+        };
         let read_root_dev_stat = |k: IoDeviceKey| -> (u64, u64) {
             root.io_device_stats_snapshot()
                 .into_iter()
@@ -42212,8 +42380,7 @@ mod cgroup_kill_race_tests {
         );
         let (wild_rbytes_after, wild_rios_after) = read_root_dev_stat(IoDeviceKey::WILDCARD);
         assert!(
-            wild_rbytes_after >= wild_rbytes_before + 4096
-                && wild_rios_after >= wild_rios_before + 1,
+            wild_rbytes_after >= wild_rbytes_before + 4096 && wild_rios_after > wild_rios_before,
             "RootUnlimited wildcard finish must update io.stat device accumulator rbytes and rios"
         );
         let mut dev_res = AsyncIoReservation::new_for_device(4096, IoDirection::Read, root_dev);
@@ -42460,6 +42627,47 @@ mod cgroup_kill_race_tests {
                 read_dev_tokens(&child),
                 tokens_before_oom,
                 "OOM must leave device bucket tokens untouched"
+            );
+        }
+
+        // Verify failed write-side waiter preflight detaches unused read-side
+        // waiter capacity on an existing unlimited-read device entry (no leaked charge).
+        {
+            struct ResetWriteReserveGuard;
+            impl Drop for ResetWriteReserveGuard {
+                fn drop(&mut self) {
+                    TEST_FAIL_IO_MAX_WRITE_RESERVE_DEV.store(0, Ordering::Release);
+                }
+            }
+            let dev_preflight = IoDeviceKey::new(253, 93);
+            child
+                .set_io_max_device_limit(dev_preflight, None, Some(Some(8192)), None, None)
+                .expect("install write-only device rule");
+            let dev_code = ((dev_preflight.major as u64) << 32) | (dev_preflight.minor as u64);
+            TEST_FAIL_IO_MAX_WRITE_RESERVE_DEV.store(dev_code, Ordering::Release);
+            let _wr_guard = ResetWriteReserveGuard;
+            assert_eq!(
+                child.set_io_max_device_limit(
+                    dev_preflight,
+                    Some(Some(4096)),
+                    Some(Some(16384)),
+                    None,
+                    None,
+                ),
+                Err(CgroupError::OutOfMemory)
+            );
+            let inner = child.io_throttle.state.lock();
+            let r_bucket = inner
+                .device_bucket(dev_preflight, IoDirection::Read)
+                .expect("device entry remains present");
+            assert_eq!(
+                r_bucket.bps, None,
+                "failed preflight must not mutate read bps"
+            );
+            assert_eq!(
+                r_bucket.byte_waiters.capacity(),
+                0,
+                "failed write-side preflight must release newly reserved unused read waiter capacity"
             );
         }
     }
